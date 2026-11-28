@@ -71,9 +71,11 @@ segment (including its stored filter payload):
 
     docker compose up -d minio createbuckets
 
-MinIO serves an S3-compatible API on `localhost:9000` (web console on `:9001`,
-credentials `kosha` / `kosha-dev-secret`) with the `dsearch-dev` bucket
-auto-created.
+The `minio` service serves an S3-compatible API on `localhost:9000` (web
+console on `:9001`, credentials `kosha` / `kosha-dev-secret`) with the
+`dsearch-dev` bucket auto-created. It runs [RustFS](https://github.com/rustfs/rustfs)
+under the old service name: the `minio/minio` and `minio/mc` images are no
+longer published.
 
 ### Which Docker image
 
@@ -115,7 +117,7 @@ this checkout needs the key as well:
       -e KOSHA_ROLE=standalone \
       kosha:latest
 
-Or bring up the whole local stack (MinIO + Postgres + server): `docker compose up --build`.
+Or bring up the whole local stack (S3 + Postgres + server): `docker compose up --build`.
 That compose file builds the image itself (`image: kosha:latest`) and sets
 `KOSHA_API_KEY=sk-kosha-dev`.
 
