@@ -23,6 +23,7 @@ from .transport import (
     KoshaRequestError,
     Transport,
     json_default,
+    resolve_connection_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -112,35 +113,12 @@ class KoshaClient:
         #   1. ``hosts`` arg (opensearchpy-compatible)
         #   2. ``KOSHA_HOST`` env var (customer-friendly)
         #   3. Fallback to localhost:8080 (dev)
-        import os as _os
-
-        if hosts is None:
-            hosts = _os.environ.get("KOSHA_HOST") or kwargs.get("kosha_url")
-        if isinstance(hosts, str):
-            kosha_url = hosts.rstrip("/")
-        elif isinstance(hosts, (list, tuple)) and len(hosts) > 0:
-            h = hosts[0]
-            if isinstance(h, str):
-                kosha_url = h.rstrip("/")
-            elif isinstance(h, dict):
-                scheme = h.get("scheme", "http")
-                host = h.get("host", "localhost")
-                port = h.get("port", 8080)
-                kosha_url = f"{scheme}://{host}:{port}"
-            else:
-                kosha_url = "http://localhost:8080"
-        else:
-            kosha_url = kwargs.get("kosha_url", "http://localhost:8080")
-
-        # Resolve API key: explicit arg > http_auth tuple > env var.
-        resolved_api_key = api_key
-        if resolved_api_key is None and http_auth is not None:
-            if isinstance(http_auth, tuple) and len(http_auth) == 2:
-                resolved_api_key = http_auth[1]  # (user, key) backward compat
-            elif isinstance(http_auth, str):
-                resolved_api_key = http_auth
-        if resolved_api_key is None:
-            resolved_api_key = _os.environ.get("KOSHA_API_KEY")
+        kosha_url, resolved_api_key = resolve_connection_config(
+            hosts,
+            http_auth=http_auth,
+            api_key=api_key,
+            kosha_url=kwargs.get("kosha_url"),
+        )
 
         # Use the v1 proto-defined path template for all requests.
         self._transport = Transport(
@@ -2039,7 +2017,58 @@ class KoshaClient:
     def close(self) -> None:
         pass
 
+    def __enter__(self) -> KoshaClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     # ── Native /v1 helpers (#351; same behaviour as the TS and Go SDKs) ────
+
+    def namespace(self, name: str) -> native.Namespace:
+        """Return an immutable native ``/v1`` handle on namespace ``name``."""
+        return native.Namespace(self._transport, name, consistency=self._consistency)
+
+    def create_namespace(
+        self,
+        name: str,
+        schema: dict | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict:
+        native.validate_namespace_name(name)
+        body: dict[str, Any] = {"namespace": name}
+        if schema is not None:
+            body["schema"] = schema
+        if headers is not None:
+            return self._transport.request("POST", "v1/namespaces", body, headers=headers)
+        return self._transport.request("POST", "v1/namespaces", body)
+
+    def list_namespaces(self, *, headers: dict[str, str] | None = None) -> dict:
+        if headers is not None:
+            return self._transport.request("GET", "v1/namespaces", headers=headers)
+        return self._transport.request("GET", "v1/namespaces")
+
+    def delete_namespace(
+        self, name: str, *, headers: dict[str, str] | None = None
+    ) -> dict:
+        native.validate_namespace_name(name)
+        path = native.ns_path(name)
+        if headers is not None:
+            return self._transport.request("DELETE", path, headers=headers)
+        return self._transport.request("DELETE", path)
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        """Send a low-level request through the shared retry and error pipeline."""
+        if headers is not None:
+            return self._transport.request(method, path, body, headers=headers)
+        return self._transport.request(method, path, body)
 
     def search_all(
         self, namespace: str, body: dict, page_size: int | None = None
@@ -2060,7 +2089,12 @@ class KoshaClient:
         ``from``, ``search_after``, ``rerank`` and kNN or hybrid bodies are
         rejected with ``KoshaConfigError`` (a ``ValueError``).
         """
-        return native.search_all(self._transport, namespace, body, page_size)
+        return native.search_all(
+            self._transport,
+            namespace,
+            native._apply_consistency(body, self._consistency),
+            page_size,
+        )
 
     def bulk_index(
         self,

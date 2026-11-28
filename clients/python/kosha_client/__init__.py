@@ -21,8 +21,21 @@ and behave like the TypeScript and Go SDKs' ``searchAll`` / ``bulkIndex``.
 """
 
 from .agent import AgentTools
+from .async_client import AsyncKoshaClient, AsyncNamespace
+from .async_transport import AsyncTransport
 from .client import KoshaClient
-from .native import BulkError, KoshaConfigError
+from .native import AsyncSearchIterator, BulkError, KoshaConfigError, Namespace
 from .transport import KoshaRequestError
 
-__all__ = ["AgentTools", "BulkError", "KoshaClient", "KoshaConfigError", "KoshaRequestError"]
+__all__ = [
+    "AgentTools",
+    "AsyncKoshaClient",
+    "AsyncNamespace",
+    "AsyncSearchIterator",
+    "AsyncTransport",
+    "BulkError",
+    "KoshaClient",
+    "KoshaConfigError",
+    "KoshaRequestError",
+    "Namespace",
+]

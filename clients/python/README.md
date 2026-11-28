@@ -81,6 +81,42 @@ pass `max_bytes_per_batch`, so the cap can be set to a tenant's
 own bodies, not OpenSearch DSL, and behave like `searchAll` / `bulkIndex`
 in the TypeScript and Go SDKs.
 
+**Async client and namespace handles (`AsyncKoshaClient`).** `AsyncKoshaClient`
+(`kosha_client/async_client.py`) provides native `/v1` client and immutable
+`namespace(name)` APIs (`upsert`, `merge`, `search`, `search_all`, `bulk_index`,
+`exists`, `delete_by_query`, `read`, `flush`, `stats`, `put_schema`, `get_schema`,
+`branch`, `list_branches`) over nonblocking `asyncio` HTTP/1.1 with no extra
+runtime dependencies. The same native `namespace(name)` handle is available on
+synchronous `KoshaClient` so identical documents and query options work in both
+variants. Serialization, `KoshaRequestError` / `KoshaConfigError` / `BulkError`,
+idempotency rules, and `RETRY.md` retry defaults are shared with `Transport`.
+
+```python
+import asyncio
+from kosha_client import AsyncKoshaClient
+
+async def main() -> None:
+    async with AsyncKoshaClient("http://localhost:8080", api_key="sk-...") as client:
+        ns = client.namespace("docs")
+        await ns.upsert([{"id": "d1", "fields": [{"name": "body", "field_type": "Text", "value": "hello"}]}])
+        page = await ns.search({"query_text": "hello", "max_results": 5})
+        async for hit in ns.search_all({"query_text": ""}, page_size=100):
+            print(hit["doc_id"])
+
+asyncio.run(main())
+```
+
+- **Lifecycle:** prefer `async with AsyncKoshaClient(...) as client:`, which
+  always calls `await client.aclose()` on normal or exceptional exit to close
+  pooled and active connections. Calling `aclose()` directly is idempotent;
+  requests on a closed client raise `RuntimeError` without network I/O.
+- **Cancellation:** cancelling an `asyncio.Task` awaiting a request, backoff
+  sleep, `search_all()` iterator, or `bulk_index()` immediately aborts in-flight
+  sockets, stops any retry or dispatch loop, cleans up child tasks, and
+  propagates `asyncio.CancelledError`.
+- **Bounded concurrency example:** see `examples/async_agent_retrieval.py` for
+  parallel agent retrieval bounded with `asyncio.Semaphore`.
+
 ## Supported APIs
 
 `KoshaClient` stands in for `opensearchpy.OpenSearch`. These methods are implemented:
@@ -279,6 +315,10 @@ re-indexes it anyway. With `--per-page`, pages beyond a shortened file's new len
 
 ### Unreleased
 
+- `AsyncKoshaClient`, `AsyncNamespace`, `AsyncTransport`, and matching
+  synchronous `Namespace` handles with nonblocking `asyncio` HTTP/1.1,
+  cancellation safety, `async with` / `aclose()` connection cleanup, and
+  bounded-concurrency example `examples/async_agent_retrieval.py` (issue #595).
 - `AgentTools` and the `kosha-mcp` MCP server (stdio and streamable HTTP), behind the new
   `mcp` extra (issue #584), with `glob` (#585) and `read` (#586) tools. See "Agent tools and
   the MCP server".
