@@ -215,13 +215,15 @@ def docker_argv(engine: str, data_dir: str) -> list[str]:
         # A kept VM can already hold the Kosha cache on the root volume.
         # The watermark must not mark this index read-only because of that.
         "cluster.routing.allocation.disk.threshold_enabled=false",
-        "ingest.geoip.downloader.enabled=false",
         f"{spec['heap_env']}=-Xms{HEAP} -Xmx{HEAP}",
     ]
     if engine == "opensearch":
         env += ["DISABLE_SECURITY_PLUGIN=true", "DISABLE_INSTALL_DEMO_CONFIG=true"]
     else:
         env += [
+            # Elasticsearch-only. OpenSearch 3.10.1 refuses to start with
+            # "unknown setting [ingest.geoip.downloader.enabled]".
+            "ingest.geoip.downloader.enabled=false",
             "xpack.security.enabled=false",
             "xpack.security.http.ssl.enabled=false",
             "xpack.security.transport.ssl.enabled=false",
