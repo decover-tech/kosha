@@ -784,6 +784,61 @@ fn limits_file_overrides_plan_quotas_field_by_field() {
     assert_eq!(limiter.limits("globex"), None);
 }
 
+/// Billing plan quotas (`unpaid.limits` in `k8s/saas/billing-plans.json`)
+/// override the cell-wide `default_plan` (`saas-default` in
+/// `k8s/saas/tenant-limits.json`), while an explicit per-tenant entry in
+/// `tenant-limits.json` still overrides both (#660).
+#[test]
+fn billing_plan_quotas_override_file_default_plan_but_not_tenant_entry() {
+    let saas_catalog = include_str!("../../../k8s/saas/billing-plans.json");
+    let f = fixture(saas_catalog, false, oct().start_ms());
+    let file = tenant_limits::LimitsConfig::parse(
+        r#"{
+            "default_plan": "saas-default",
+            "plans": {"saas-default": {"qps": 50, "namespaces": 100, "vector_dims": 4096}},
+            "tenants": {"vip": {"qps": 250}}
+        }"#,
+        None,
+    )
+    .unwrap();
+    let file_only = tenant_limits::TenantLimiter::new(Arc::new(
+        tenant_limits::ConfigLimitsProvider::from_config(file),
+    ));
+    let limiter = file_only.with_plan_defaults(f.state.billing.clone().unwrap());
+
+    // Before billing refreshes, everyone gets the file's `saas-default`.
+    let pre = limiter.limits("sandbox-user").unwrap();
+    assert_eq!((pre.qps, pre.namespaces), (Some(50.0), Some(100)));
+
+    f.refresh();
+
+    // After refresh, an `unpaid` tenant gets the tight sandbox limits, while
+    // inheriting unset fields (`vector_dims`) from `saas-default`.
+    let sandbox = limiter.limits("sandbox-user").unwrap();
+    assert_eq!(
+        (
+            sandbox.qps,
+            sandbox.namespaces,
+            sandbox.docs_per_namespace,
+            sandbox.vector_dims
+        ),
+        (Some(5.0), Some(2), Some(1_000), Some(4096))
+    );
+
+    // An explicit per-tenant entry in `tenant-limits.json` overrides both.
+    let vip = limiter.limits("vip").unwrap();
+    assert_eq!((vip.qps, vip.namespaces), (Some(250.0), Some(2)));
+
+    // Moving the tenant to `launch` (which sets no custom quotas) restores `saas-default`.
+    f.admin_ok(
+        "POST /v1/admin/billing/accounts",
+        serde_json::json!({"tenant": "sandbox-user", "plan": "launch"}),
+    );
+    f.refresh();
+    let paid = limiter.limits("sandbox-user").unwrap();
+    assert_eq!((paid.qps, paid.namespaces), (Some(50.0), Some(100)));
+}
+
 /// The Stripe secret key goes to the configured base URL, so that must be
 /// https, or this machine.
 #[test]
