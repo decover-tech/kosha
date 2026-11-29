@@ -3562,6 +3562,8 @@ impl AppState {
                 let mut heals = self.knn_self_heals.lock().unwrap();
                 heals.retain(|_, at| at.elapsed() < KNN_SELF_HEAL_INTERVAL);
                 if heals.contains_key(&key) {
+                    self.metrics
+                        .record_knn_self_heal(metrics::KnnSelfHeal::RateLimited);
                     eprintln!(
                         "WARN: kNN self-heal: segment {} re-downloaded its vector index less \
                          than {} s ago and is still corrupt (corrupt in S3?); not fetching \
@@ -3586,6 +3588,8 @@ impl AppState {
                 // could be reopened corrupt in between and stay cached.
                 Ok(Some(0)) => {
                     self.searcher.forget_segment(ns, segment);
+                    self.metrics
+                        .record_knn_self_heal(metrics::KnnSelfHeal::Reopened);
                     eprintln!(
                         "WARN: kNN self-heal: segment {} has no fetched vector index file to \
                          evict; reopening it, not rate-limited{rid}",
@@ -3594,6 +3598,8 @@ impl AppState {
                 }
                 Ok(Some(bytes)) => {
                     self.searcher.forget_segment(ns, segment);
+                    self.metrics
+                        .record_knn_self_heal(metrics::KnnSelfHeal::Evicted);
                     self.knn_self_heals
                         .lock()
                         .unwrap()
@@ -3604,15 +3610,24 @@ impl AppState {
                         segment.0
                     );
                 }
-                Ok(None) => eprintln!(
-                    "WARN: kNN self-heal: segment {} is in use by another search; \
-                     its corrupt vector index stays until a later 503 retries{rid}",
-                    segment.0
-                ),
-                Err(e) => eprintln!(
-                    "ERROR: kNN self-heal: evicting the vector index of segment {} failed: {e}{rid}",
-                    segment.0
-                ),
+                Ok(None) => {
+                    self.metrics
+                        .record_knn_self_heal(metrics::KnnSelfHeal::InUse);
+                    eprintln!(
+                        "WARN: kNN self-heal: segment {} is in use by another search; \
+                         its corrupt vector index stays until a later 503 retries{rid}",
+                        segment.0
+                    )
+                }
+                Err(e) => {
+                    self.metrics
+                        .record_knn_self_heal(metrics::KnnSelfHeal::Failed);
+                    eprintln!(
+                        "ERROR: kNN self-heal: evicting the vector index of segment {} failed: \
+                         {e}{rid}",
+                        segment.0
+                    )
+                }
             }
         }
     }
@@ -10072,6 +10087,7 @@ fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String
                     &ns,
                     manifest.version,
                     &phases.knn_failed_segments,
+                    &phases.knn_corrupt_segments,
                     knn_degraded,
                 )
             }) {
@@ -10716,6 +10732,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                         &ns,
                         manifest.version,
                         &phases.knn_failed_segments,
+                        &phases.knn_corrupt_segments,
                         degraded,
                     )
                 })
@@ -12697,17 +12714,25 @@ const KNN_SELF_HEAL_INTERVAL: Duration = Duration::from_secs(600);
 /// request is a 429 whatever else went wrong. Not cached: only a 200 enters
 /// the result cache. A corrupt vector index is not fixed by re-checking
 /// presence; the handler heals it after this, once its own pins are
-/// released ([`AppState::heal_corrupt_vector_indexes`]).
+/// released ([`AppState::heal_corrupt_vector_indexes`]). Counted in
+/// `kosha_knn_failed_searches_total`, as `corrupt_index` when any failed
+/// segment is in `corrupt` (`SearchPhaseStats::knn_corrupt_segments`).
 fn knn_failed_response(
     state: &AppState,
     ns: &NamespaceId,
     manifest_version: u64,
     failed: &[kosha_core::SegmentId],
+    corrupt: &[kosha_core::SegmentId],
     degraded: u32,
 ) -> Option<String> {
     if failed.is_empty() {
         return None;
     }
+    state.metrics.record_knn_failed(if corrupt.is_empty() {
+        metrics::KnnFailure::SegmentError
+    } else {
+        metrics::KnnFailure::CorruptIndex
+    });
     // As on a search error: a failed segment may be missing a scoring-set
     // file (`vector.offsets`, `vector.idx`) that the cached verdict still
     // calls local, and the retry `Retry-After` invites must re-check it.
@@ -18945,6 +18970,28 @@ mod tests {
         assert!(shed.starts_with("HTTP/1.1 429"), "{shed}");
     }
 
+    /// The current value of one series of `state`'s metrics (0 if absent).
+    fn metric_value(state: &AppState, name: &str, labels: &[(&str, &str)]) -> f64 {
+        let text = state.metrics.render(&metrics::Scrape::default());
+        let samples = metrics::tests::parse_exposition(&text).unwrap();
+        metrics::tests::value(&samples, name, labels).unwrap_or(0.0)
+    }
+
+    /// `kosha_knn_failed_searches_total{cause}` on `state`.
+    fn knn_failed_searches(state: &AppState, cause: &str) -> f64 {
+        metric_value(
+            state,
+            "kosha_knn_failed_searches_total",
+            &[("cause", cause)],
+        )
+    }
+
+    /// `kosha_knn_self_heals_total{outcome}` on `state`.
+    #[cfg(feature = "s3")]
+    fn knn_self_heals(state: &AppState, outcome: &str) -> f64 {
+        metric_value(state, "kosha_knn_self_heals_total", &[("outcome", outcome)])
+    }
+
     /// Finding 31 / run10: a kNN search whose vector posting is gone when
     /// it is scored loses that segment's neighbours. Both POST routes (the
     /// legacy `/search` and the v1 route the Python client uses) must
@@ -18996,6 +19043,7 @@ mod tests {
         let body = json(&resp);
         assert_eq!(body["knn_degraded_segments"], 0, "{body}");
         assert_eq!(body["results"].as_array().unwrap().len(), 2, "{body}");
+        assert_eq!(knn_failed_searches(&state, "segment_error"), 0.0);
         // The open reader's `vector.idx` vanishes (as an evicted or never
         // written span does): the next probe of the posting fails.
         let manifest = state.indexer.manifest(&ns).unwrap();
@@ -19015,6 +19063,9 @@ mod tests {
             assert_eq!(body["knn_degraded_segments"], 1, "{route}: {body}");
             assert!(body["results"].is_null(), "no partial page: {body}");
         }
+        // Finding 38: each 503 is counted, not only logged.
+        assert_eq!(knn_failed_searches(&state, "segment_error"), 2.0);
+        assert_eq!(knn_failed_searches(&state, "corrupt_index"), 0.0);
     }
 
     /// The staging shape of the same failure (run10): the scoring set is
@@ -19069,6 +19120,7 @@ mod tests {
             serde_json::from_str(&resp[resp.find("\r\n\r\n").unwrap() + 4..]).unwrap();
         assert_eq!(body["reason"], "knn_segments_unavailable", "{body}");
         assert_eq!(body["knn_failed_segments"], 2, "{body}");
+        assert_eq!(knn_failed_searches(&state, "segment_error"), 1.0);
     }
 
     #[cfg(feature = "s3")]
@@ -19226,6 +19278,9 @@ mod tests {
         let (status, body) = search(&state);
         assert_eq!(status, 503, "{body}");
         assert_eq!(body["reason"], "knn_segments_unavailable", "{body}");
+        assert_eq!(knn_failed_searches(&state, "corrupt_index"), 1.0);
+        assert_eq!(knn_failed_searches(&state, "segment_error"), 0.0);
+        assert_eq!(knn_self_heals(&state, "evicted"), 2.0, "one per segment");
         for dir in &seg_paths {
             assert!(!dir.join("vector.idx").exists(), "evicted for re-download");
             assert!(
@@ -19237,6 +19292,7 @@ mod tests {
         assert_eq!(status, 200, "the retry re-downloads and heals: {body}");
         assert_eq!(body["knn_degraded_segments"], 0, "{body}");
         assert_eq!(body["results"], want, "{body}");
+        assert_eq!(knn_failed_searches(&state, "corrupt_index"), 1.0);
     }
 
     /// A heal refused because another search holds the segment keeps the
@@ -19275,6 +19331,8 @@ mod tests {
         for dir in &seg_paths {
             assert!(dir.join("vector.idx").exists(), "pinned: not evicted");
         }
+        assert_eq!(knn_self_heals(&state, "in_use"), 2.0);
+        assert_eq!(knn_self_heals(&state, "evicted"), 0.0);
         // Released: the next 503 heals, and the retry answers in full.
         state.cache.unpin_all(&keys);
         assert_eq!(search(&state).0, 503);
@@ -19317,6 +19375,13 @@ mod tests {
             assert_eq!(status, 503, "{body}");
         }
         assert_eq!(vector_gets(), second, "no download per request");
+        assert_eq!(knn_failed_searches(&state, "corrupt_index"), 5.0);
+        assert_eq!(knn_self_heals(&state, "evicted"), 2.0, "the first heal");
+        assert_eq!(
+            knn_self_heals(&state, "rate_limited"),
+            8.0,
+            "four later 503s x two segments"
+        );
     }
 
     /// The 503's contract: nothing for a search with no failed segment
@@ -19326,13 +19391,13 @@ mod tests {
     fn knn_failed_response_is_a_503_with_retry_after_and_request_id() {
         let state = test_state();
         let ns = NamespaceId("acme/x".into());
-        assert!(knn_failed_response(&state, &ns, 1, &[], 1).is_none());
+        assert!(knn_failed_response(&state, &ns, 1, &[], &[], 1).is_none());
         api_error::begin_request(Some("ev-123"));
         let failed = [
             kosha_core::SegmentId("seg-a".into()),
             kosha_core::SegmentId("seg-b".into()),
         ];
-        let resp = knn_failed_response(&state, &ns, 1, &failed, 3).unwrap();
+        let resp = knn_failed_response(&state, &ns, 1, &failed, &[], 3).unwrap();
         api_error::begin_request(None);
         assert!(resp.starts_with("HTTP/1.1 503"), "{resp}");
         assert!(resp.contains("\r\nretry-after: 1\r\n"), "{resp}");

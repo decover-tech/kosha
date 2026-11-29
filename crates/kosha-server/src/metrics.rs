@@ -271,6 +271,67 @@ pub(crate) enum LeaseOutcome {
     Timeout,
 }
 
+/// `kosha_knn_failed_searches_total{cause}`: why a kNN search was answered
+/// 503 `knn_segments_unavailable` (#488).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KnnFailure {
+    /// A segment's vector postings could not be read when scored (evicted,
+    /// a dropped span write, a failed ranged fetch). A retry can succeed.
+    SegmentError,
+    /// At least one failed segment's vector index loaded corrupt: the
+    /// request also runs the self-heal ([`KnnSelfHeal`]).
+    CorruptIndex,
+}
+
+impl KnnFailure {
+    const ALL: [KnnFailure; 2] = [Self::SegmentError, Self::CorruptIndex];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SegmentError => "segment_error",
+            Self::CorruptIndex => "corrupt_index",
+        }
+    }
+}
+
+/// `kosha_knn_self_heals_total{outcome}`: what the self-heal did for one
+/// segment whose vector index loaded corrupt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KnnSelfHeal {
+    /// Evicted the fetched vector index files; the next search downloads
+    /// them again.
+    Evicted,
+    /// No fetched vector index file to evict; the reader was reopened.
+    Reopened,
+    /// Healed less than `KNN_SELF_HEAL_INTERVAL` ago and still corrupt
+    /// (corrupt in S3?): not fetched again yet.
+    RateLimited,
+    /// Another search holds the segment; left for a later 503.
+    InUse,
+    /// Evicting the files failed.
+    Failed,
+}
+
+impl KnnSelfHeal {
+    const ALL: [KnnSelfHeal; 5] = [
+        Self::Evicted,
+        Self::Reopened,
+        Self::RateLimited,
+        Self::InUse,
+        Self::Failed,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Evicted => "evicted",
+            Self::Reopened => "reopened",
+            Self::RateLimited => "rate_limited",
+            Self::InUse => "in_use",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// One tenant's figures in one cache (one of [`CACHES`]).
 #[derive(Clone, Debug)]
 pub(crate) struct CacheTenantSample {
@@ -558,6 +619,8 @@ pub(crate) struct Metrics {
     hydrations: [Counter; 3],
     lease_outcomes: [Counter; 3],
     knn_degraded_segments: Counter,
+    knn_failed_searches: [Counter; KnnFailure::ALL.len()],
+    knn_self_heals: [Counter; KnnSelfHeal::ALL.len()],
     tenant_rejections: Family<Labels, Counter>,
     tenant_rejection_reasons: [Counter; crate::tenant_limits::RejectReason::ALL.len()],
     legacy_requests: Family<Labels, Counter>,
@@ -665,6 +728,31 @@ impl Metrics {
             "Segments a kNN search could not search by vector and skipped",
         );
 
+        // Each label value resolved once (and so exported at 0 from the
+        // start): recording is an atomic add.
+        let knn_failed_family = Family::<Labels, Counter>::default();
+        registry.register(
+            "kosha_knn_failed_searches",
+            "kNN searches answered 503 because segments were lost to errors, by cause",
+            knn_failed_family.clone(),
+        );
+        let knn_failed_searches = KnnFailure::ALL.map(|c| {
+            knn_failed_family
+                .get_or_create(&labels(&[("cause", c.as_str())]))
+                .clone()
+        });
+        let knn_heal_family = Family::<Labels, Counter>::default();
+        registry.register(
+            "kosha_knn_self_heals",
+            "Corrupt vector index self-heals, per segment, by outcome",
+            knn_heal_family.clone(),
+        );
+        let knn_self_heals = KnnSelfHeal::ALL.map(|o| {
+            knn_heal_family
+                .get_or_create(&labels(&[("outcome", o.as_str())]))
+                .clone()
+        });
+
         let tenant_rejections = Family::<Labels, Counter>::default();
         registry.register(
             "kosha_tenant_rejections",
@@ -714,6 +802,8 @@ impl Metrics {
             hydrations,
             lease_outcomes,
             knn_degraded_segments,
+            knn_failed_searches,
+            knn_self_heals,
             tenant_rejections,
             tenant_rejection_reasons,
             legacy_requests,
@@ -786,6 +876,16 @@ impl Metrics {
             self.knn_degraded_segments
                 .inc_by(u64::from(knn_degraded_segments));
         }
+    }
+
+    /// One kNN search answered 503 `knn_segments_unavailable`.
+    pub(crate) fn record_knn_failed(&self, cause: KnnFailure) {
+        self.knn_failed_searches[cause as usize].inc();
+    }
+
+    /// One segment's corrupt-vector-index self-heal.
+    pub(crate) fn record_knn_self_heal(&self, outcome: KnnSelfHeal) {
+        self.knn_self_heals[outcome as usize].inc();
     }
 
     pub(crate) fn record_queue_shed(&self) {
@@ -1152,6 +1252,8 @@ pub(crate) mod tests {
             "kosha_hydrations_total",
             "kosha_hydration_lease_outcome_total",
             "kosha_knn_degraded_segments_total",
+            "kosha_knn_failed_searches_total",
+            "kosha_knn_self_heals_total",
             "kosha_segment_checksum_failures_total",
             "kosha_span_writes_total",
             "kosha_span_writes_dropped_bytes_total",
