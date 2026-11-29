@@ -2473,6 +2473,29 @@ pub fn dir_error(dir: &std::path::Path, e: std::io::Error) -> std::io::Error {
     std::io::Error::new(e.kind(), format!("cannot create {}: {e}", dir.display()))
 }
 
+/// The process's observer of files and directories removed from the local
+/// segment cache (kosha-cache's evictions), set once by the one cache of
+/// directory contents that must hear of them: kosha-segment's span listing
+/// cache, which cannot see an unlink landing in the same filesystem
+/// timestamp tick as a listing it holds. Lives here because neither crate
+/// depends on the other.
+static LOCAL_REMOVAL_OBSERVER: std::sync::OnceLock<fn(&std::path::Path)> =
+    std::sync::OnceLock::new();
+
+/// Register `observer` for [`note_local_removal`]. `false` when another
+/// one is registered already (there is one by design).
+pub fn observe_local_removals(observer: fn(&std::path::Path)) -> bool {
+    LOCAL_REMOVAL_OBSERVER.set(observer).is_ok()
+}
+
+/// `path` (a file or a directory under the local cache root) was just
+/// removed. Call after the removal, whether or not it fully succeeded.
+pub fn note_local_removal(path: &std::path::Path) {
+    if let Some(observer) = LOCAL_REMOVAL_OBSERVER.get() {
+        observer(path);
+    }
+}
+
 impl StorageBackend for LocalStorage {
     fn read(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
         Ok(std::fs::read(self.root.join(path))?)

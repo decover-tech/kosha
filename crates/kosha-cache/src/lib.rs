@@ -860,13 +860,16 @@ impl Cache {
         let mut result = Ok(());
         if path.is_file() {
             removed = path.metadata().map(|m| m.len()).unwrap_or(0);
-            ignore_not_found(std::fs::remove_file(&path))?;
+            let unlinked = ignore_not_found(std::fs::remove_file(&path));
+            kosha_core::note_local_removal(&path);
+            unlinked?;
             tenant = Some(tenant_of_file_key(key));
         } else if path.is_dir() {
             removed = dir_size(&path);
             // A walk that fails part-way has still unlinked files: those
             // are forgotten below and the survivors stay counted.
             result = ignore_not_found(std::fs::remove_dir_all(&path));
+            kosha_core::note_local_removal(&path);
             tenant = Some(tenant_of_dir_key(key));
         }
         // Only bytes the cache counted leave the totals: a directory can
@@ -1009,7 +1012,9 @@ impl Cache {
         let mut removed_bytes = 0u64;
         let mut gone = HashSet::new();
         for (path, rel, len) in doomed {
-            match ignore_not_found(std::fs::remove_file(&path)) {
+            let unlinked = ignore_not_found(std::fs::remove_file(&path));
+            kosha_core::note_local_removal(&path);
+            match unlinked {
                 Ok(()) => {
                     removed_bytes += len;
                     gone.insert(rel);
@@ -1067,6 +1072,7 @@ impl Cache {
         // unlinked files. Those leave the accounting; the survivors stay
         // counted, and the error is returned after.
         let result = std::fs::remove_dir_all(&path);
+        kosha_core::note_local_removal(&path);
         let left = self.keys_on_disk_under(&path);
         let mut tracked = self.tracked.lock().unwrap();
         let mut freed = 0u64;
@@ -1112,7 +1118,9 @@ impl Cache {
         // aborts early), and forgetting those would leave them on disk
         // and untracked until a restart rescans the cache.
         let result = if dir.is_dir() {
-            std::fs::remove_dir_all(&dir)
+            let removed = std::fs::remove_dir_all(&dir);
+            kosha_core::note_local_removal(&dir);
+            removed
         } else {
             Ok(())
         };
@@ -1149,7 +1157,9 @@ impl Cache {
     /// Clear the entire cache.
     pub fn clear(&self) -> Result<(), KoshaError> {
         if self.cache_dir.exists() {
-            std::fs::remove_dir_all(&self.cache_dir)?;
+            let removed = std::fs::remove_dir_all(&self.cache_dir);
+            kosha_core::note_local_removal(&self.cache_dir);
+            removed?;
             std::fs::create_dir_all(&self.cache_dir)?;
         }
         let mut recency = self.recency.lock().unwrap();

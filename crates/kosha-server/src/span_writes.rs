@@ -366,22 +366,36 @@ impl SpanWriteQueue {
             self.skipped.fetch_add(1, Ordering::Relaxed);
             return true;
         }
-        let tmp = span.dir().join(format!(
-            ".tmp.{}.{}",
+        // The temp file goes next to the span directory, not in it (same
+        // filesystem, so the rename stays atomic): creating it would change
+        // the directory's mtime behind the span listing cache's back, and
+        // the listing it holds would be dropped instead of added to.
+        let dir = span.dir();
+        let tmp = dir.with_file_name(format!(
+            ".{}.tmp.{}.{}",
+            dir.file_name().unwrap_or_default().to_string_lossy(),
             std::process::id(),
             TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         // Only the span directory is created: a segment directory that is
         // gone (the segment was deleted or collected since the fetch) is
         // not brought back for one span.
-        let written = create_span_dir(span.dir())
-            .and_then(|_| {
-                let mut f = fs::File::create(&tmp)?;
-                f.write_all(span.bytes())?;
-                crate::writeback::start(&f, 0, 0);
-                Ok(())
-            })
-            .and_then(|_| fs::rename(&tmp, &dest));
+        let written = (|| {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(span.bytes())?;
+            crate::writeback::start(&f, 0, 0);
+            drop(f);
+            // `None` when this write created the directory.
+            let before = if create_span_dir(dir)? {
+                None
+            } else {
+                fs::metadata(dir)?.modified().ok()
+            };
+            fs::rename(&tmp, &dest)?;
+            // Before the pending span is released (after this returns).
+            span_cache::note_span_written(dir, span.start(), span.end(), before);
+            Ok::<_, std::io::Error>(())
+        })();
         match written {
             Ok(()) => {
                 self.written.fetch_add(1, Ordering::Relaxed);
@@ -493,10 +507,12 @@ impl SpanWriteQueue {
     }
 }
 
-fn create_span_dir(dir: &Path) -> std::io::Result<()> {
+/// Create the span directory `dir`; `true` when this call created it.
+fn create_span_dir(dir: &Path) -> std::io::Result<bool> {
     match fs::create_dir(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        other => other,
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -550,6 +566,55 @@ mod tests {
             .persist(&seg, "ns/seg", "vector.idx", 1000, bytes)
             .is_none());
         assert_eq!(writes.queued_bytes(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The writer's spans are listed from the cache the moment they land
+    /// (no temp file is ever in, or left next to, the span directory), and
+    /// the disk cache's eviction of one takes it out of the cached listing
+    /// at once, even when the unlink leaves the directory's mtime as it was
+    /// (one timestamp tick; forced here).
+    #[test]
+    fn landed_spans_and_evictions_reach_the_cached_listing_at_once() {
+        let (root, cache) = fixture("listing");
+        let seg = root.join("ns/seg");
+        let file = "doc_vectors.bin";
+        let writes = SpanWriteQueue::new(1 << 20, 1 << 20);
+        for start in [0u64, 100] {
+            assert!(writes
+                .persist(&seg, "ns/seg", file, start, vec![3u8; 10])
+                .is_none());
+        }
+        writes.drain(&cache);
+        let dir = span_cache::spans_dir(&seg, file);
+        let names = |d: &Path| -> Vec<String> {
+            let mut v: Vec<String> = fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            names(&dir),
+            vec![
+                span_cache::span_file_name(0, 10),
+                span_cache::span_file_name(100, 110)
+            ]
+        );
+        assert_eq!(names(&seg), vec![format!("{file}.spans")]);
+        assert_eq!(SpanIndex::load(&seg, file).spans(), &[(0, 10), (100, 110)]);
+
+        let at = fs::metadata(&dir).unwrap().modified().unwrap();
+        let key = format!(
+            "ns/seg/{file}.spans/{}",
+            span_cache::span_file_name(100, 110)
+        );
+        assert_eq!(cache.evict(&key).unwrap(), 10);
+        fs::File::open(&dir).unwrap().set_modified(at).unwrap();
+        let idx = SpanIndex::load(&seg, file);
+        assert_eq!(idx.spans(), &[(0, 10)]);
+        assert!(!idx.covers(100, 110));
         let _ = fs::remove_dir_all(&root);
     }
 

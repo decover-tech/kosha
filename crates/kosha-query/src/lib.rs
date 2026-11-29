@@ -9637,6 +9637,8 @@ impl Searcher {
             };
             page_idx.push(i);
         }
+        // Page segments handed to the hydrator.
+        let mut hydrated: Vec<usize> = Vec::new();
         if let Some(ensure_doc_store) = doc_store_hydrator {
             let mut page_segs: Vec<(usize, Vec<u32>)> = Vec::new();
             for (cand, &i) in candidates.iter().zip(&page_idx) {
@@ -9654,6 +9656,7 @@ impl Searcher {
                 }
             }
             if !page_segs.is_empty() {
+                hydrated = page_segs.iter().map(|(i, _)| *i).collect();
                 let request: Vec<PageSegment<'_>> = page_segs
                     .into_iter()
                     .map(|(i, doc_seqs)| {
@@ -9669,9 +9672,12 @@ impl Searcher {
                 ensure_doc_store(&request);
             }
         }
-        // Fresh listings for the reads: the hydrator just added spans.
-        for (_, _, spans) in &mut page_readers {
-            *spans = Default::default();
+        // Fresh listings for the segments the hydrator just added spans to.
+        // The others keep theirs: every page document there was local when
+        // it was taken, and a read that misses (a span evicted since) lists
+        // again before giving up (`read_local_range_reusing`).
+        for i in hydrated {
+            page_readers[i].2 = Default::default();
         }
 
         // Materialize fields / highlights only for the returned page — the

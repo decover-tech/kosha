@@ -305,10 +305,28 @@ pub struct SpanIndex {
 /// Why the modification time is enough: a span appears by a rename into
 /// the directory and disappears by an unlink, and both change the
 /// directory's mtime; span files are never rewritten in place (see
-/// kosha-server's `SpanWriteQueue::write`). A listing is only cached when the
-/// directory had been quiet for [`LISTING_QUIET`] when it was taken, so a
-/// change landing in the same timestamp tick as the listing cannot hide
-/// behind an equal mtime.
+/// kosha-server's `SpanWriteQueue::write`). A listing taken by a reader is
+/// only cached when the directory had been quiet for [`LISTING_QUIET`] when
+/// it was taken, so a change landing in the same timestamp tick as the
+/// listing cannot hide behind an equal mtime.
+///
+/// That rule alone kept a directory that is still being written to
+/// uncached: every load listed it until 2 s after its last write, 6–48 ms
+/// at 1K–6K spans, twice per page segment (run14, `fqr14-7f-e-2-*`). So the
+/// process's own changes are told to the cache instead of only bumping the
+/// mtime:
+/// - the span writer reports each span it renames in
+///   ([`note_span_written`]), which adds it to the cached listing, or (no
+///   listing, or the directory changed in some other way since) lists the
+///   directory on the writer's thread and caches that;
+/// - the disk cache reports each removal ([`kosha_core::note_local_removal`]),
+///   which drops the directory's listing.
+///
+/// Both bump the directory's generation ([`listing_gen`]), and a listing is
+/// only cached outside the quiet rule when no generation moved while it was
+/// taken, so a reported change can never be lost to a listing taken around
+/// it. A change nobody reports (another process; none writes span
+/// directories) is still seen through the mtime.
 type ListingCache = RwLock<Listings>;
 
 /// A cached listing: the directory's mtime when listed, its spans, and
@@ -376,7 +394,136 @@ type Garbage = (Option<Listings>, Option<Arc<Vec<(u64, u64)>>>);
 
 fn listing_cache() -> &'static ListingCache {
     static CACHE: OnceLock<ListingCache> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
+    CACHE.get_or_init(|| {
+        if !kosha_core::observe_local_removals(note_removed) {
+            eprintln!(
+                "ERROR: span listing cache could not observe disk cache removals \
+                 (another observer is registered); listings of written directories \
+                 may miss an eviction"
+            );
+        }
+        Default::default()
+    })
+}
+
+/// Stripes of [`listing_gen`].
+const LISTING_GEN_STRIPES: usize = 64;
+
+/// Bumped (under the listing cache's write lock) by every reported change
+/// to a span directory of the stripe: a span written, a file or directory
+/// removed. Outside [`Listings`] so dropping every listing (the bounds)
+/// never resets one, which could make a stale generation match again.
+static LISTING_GENS: [AtomicU64; LISTING_GEN_STRIPES] =
+    [const { AtomicU64::new(0) }; LISTING_GEN_STRIPES];
+
+/// The generation of span directory `dir`'s stripe.
+fn listing_gen(dir: &Path) -> &'static AtomicU64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    dir.hash(&mut h);
+    &LISTING_GENS[h.finish() as usize % LISTING_GEN_STRIPES]
+}
+
+/// The span file `[start, end)` was just renamed into span directory
+/// `dir` by this process, whose mtime was `before` just before the rename
+/// (`None`: the writer created the directory, so a listing held for the
+/// path describes an older directory). Call before the span's
+/// [`PendingSpan`] is released, so no reader misses the span in between.
+///
+/// When the cached listing is the one of the directory as it was before
+/// the rename (its mtime is `before`), the span is added to it. Otherwise
+/// the directory changed in some other way since it was listed (or was not
+/// listed), so it is listed here, on the writer's thread rather than on
+/// the next reader's, and cached unless another reported change landed
+/// meanwhile or the mtime moved.
+pub fn note_span_written(dir: &Path, start: u64, end: u64, before: Option<SystemTime>) {
+    if !listing_cache_enabled() {
+        return;
+    }
+    let gen = listing_gen(dir);
+    let (garbage, relist_at, seen) = {
+        let mut cache = listing_cache()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        gen.fetch_add(1, Ordering::Relaxed);
+        let after = dir_mtime(dir);
+        // A copy: readers may share the old vector.
+        let added = match (cache.map.get(dir), before) {
+            (Some((at, spans, _)), Some(before)) if *at == before => {
+                let mut added = Vec::with_capacity(spans.len() + 1);
+                added.extend_from_slice(spans);
+                if let Err(i) = added.binary_search(&(start, end)) {
+                    added.insert(i, (start, end));
+                }
+                Some(Arc::new(added))
+            }
+            _ => None,
+        };
+        let (garbage, relist_at) = match (added, after) {
+            (Some(spans), Some(after)) => (
+                cache.store(
+                    dir.to_path_buf(),
+                    after,
+                    spans,
+                    LISTING_CACHE_MAX_DIRS,
+                    LISTING_CACHE_MAX_BYTES,
+                ),
+                None,
+            ),
+            (_, after) => ((None, cache.remove(dir)), after),
+        };
+        (garbage, relist_at, gen.load(Ordering::Relaxed))
+    };
+    drop(garbage);
+    if let Some(at) = relist_at {
+        store_unless_changed(SpanIndex::list(dir.to_path_buf()), at, gen, seen);
+    }
+}
+
+/// Cache `listed`, taken after `dir`'s mtime was `at` and its generation
+/// `seen`, unless either moved since: a reported change (the generation)
+/// or any other (the mtime) may have landed after the listing passed it.
+fn store_unless_changed(listed: SpanIndex, at: SystemTime, gen: &AtomicU64, seen: u64) {
+    let garbage = {
+        let mut cache = listing_cache()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if gen.load(Ordering::Relaxed) != seen || dir_mtime(&listed.dir) != Some(at) {
+            return;
+        }
+        cache.store(
+            listed.dir.clone(),
+            at,
+            Arc::clone(&listed.on_disk),
+            LISTING_CACHE_MAX_DIRS,
+            LISTING_CACHE_MAX_BYTES,
+        )
+    };
+    drop(garbage);
+}
+
+/// The disk cache removed `path` (see [`kosha_core::note_local_removal`]):
+/// a span file, whose directory's listing is dropped, or a directory, whose
+/// own listing is (a removed directory is otherwise seen at once, being
+/// gone, and a span directory created again is reported by its writer).
+fn note_removed(path: &Path) {
+    if !listing_cache_enabled() {
+        return;
+    }
+    let garbage: Vec<_> = {
+        let mut cache = listing_cache()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        [Some(path), path.parent()]
+            .into_iter()
+            .flatten()
+            .filter_map(|dir| {
+                listing_gen(dir).fetch_add(1, Ordering::Relaxed);
+                cache.remove(dir)
+            })
+            .collect()
+    };
+    drop(garbage);
 }
 
 /// How long a span directory must have been unmodified for its listing to
@@ -455,16 +602,18 @@ impl SpanIndex {
                 ..Self::default()
             };
         };
-        if let Some((at, spans, _)) = listing_cache()
+        let stale = match listing_cache()
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .map
             .get(&dir)
         {
-            if *at == before {
+            Some((at, spans, _)) if *at == before => {
                 return Self::from_disk(dir, Arc::clone(spans));
             }
-        }
+            Some((at, _, _)) => Some(*at),
+            None => None,
+        };
         let listed = Self::list(dir);
         // Cache only a listing of a directory that did not change while
         // it was listed and had been quiet for a while before that.
@@ -485,8 +634,12 @@ impl SpanIndex {
                     LISTING_CACHE_MAX_DIRS,
                     LISTING_CACHE_MAX_BYTES,
                 )
-            } else {
+            } else if stale.is_some() && cache.map.get(&listed.dir).map(|l| l.0) == stale {
+                // Only the listing this load found stale: one cached since
+                // (by the span writer) may be current.
                 (None, cache.remove(&listed.dir))
+            } else {
+                (None, None)
             }
         };
         drop(garbage);
@@ -495,6 +648,8 @@ impl SpanIndex {
 
     /// The directory, listed now.
     fn list(dir: PathBuf) -> Self {
+        #[cfg(test)]
+        tests::SCANS.with(|n| n.set(n.get() + 1));
         let mut spans = Vec::new();
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -879,6 +1034,313 @@ pub fn coalesce_capped(mut ranges: Vec<(u64, u64)>, max_gap: u64, max_len: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Directory scans ([`SpanIndex::list`]) this thread made.
+        pub(super) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn scans() -> usize {
+        SCANS.with(|n| n.get())
+    }
+
+    /// Tests that report changes: one at a time, so one test's generation
+    /// bumps never stop another's listing from being cached.
+    static REPORTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// What kosha-server's span writer does: the bytes go to a temp file
+    /// next to the span directory, then are renamed in and reported.
+    fn write_reported(seg: &Path, file: &str, start: u64, bytes: &[u8]) {
+        let dir = spans_dir(seg, file);
+        let tmp = seg.join(format!(".{file}.spans.tmp.{start}"));
+        fs::write(&tmp, bytes).unwrap();
+        let created = match fs::create_dir(&dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => panic!("{e}"),
+        };
+        let before = (!created).then(|| dir_mtime(&dir).unwrap());
+        let end = start + bytes.len() as u64;
+        fs::rename(&tmp, dir.join(span_file_name(start, end))).unwrap();
+        note_span_written(&dir, start, end, before);
+    }
+
+    /// What the disk cache does on an eviction of one span file.
+    fn evict_reported(seg: &Path, file: &str, start: u64, end: u64) {
+        let path = spans_dir(seg, file).join(span_file_name(start, end));
+        fs::remove_file(&path).unwrap();
+        kosha_core::note_local_removal(&path);
+    }
+
+    /// A load that is served from the cached listing, with no scan.
+    fn load_cached(seg: &Path, file: &str) -> SpanIndex {
+        let n = scans();
+        let index = SpanIndex::load(seg, file);
+        assert_eq!(scans(), n, "{} was listed again", seg.display());
+        index
+    }
+
+    #[test]
+    fn a_reported_write_is_listed_at_once_without_a_scan() {
+        let _one = REPORTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let seg = tmp("reported-write");
+        let file = "doc_vectors.bin";
+        // The writer creates the directory: it lists it (one span) itself.
+        write_reported(&seg, file, 0, &[1; 8]);
+        assert_eq!(load_cached(&seg, file).spans(), &[(0, 8)]);
+        // Inside what was the quiet window, every write lands in the
+        // cached listing and the next load sees it without listing.
+        for i in 1..20u64 {
+            let n = scans();
+            write_reported(&seg, file, i * 100, &[2; 8]);
+            assert_eq!(scans(), n, "the writer added to the listing, no scan");
+            let index = load_cached(&seg, file);
+            assert_eq!(index.spans().len(), i as usize + 1);
+            assert!(index.covers(i * 100, i * 100 + 8));
+            assert_eq!(index.read(i * 100, i * 100 + 8), Some(vec![2; 8]));
+        }
+        // No temp file is left, in the span directory or next to it.
+        let names = |d: &Path| -> Vec<String> {
+            fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert!(names(&spans_dir(&seg, file))
+            .iter()
+            .all(|n| parse_span_file_name(n).is_some()));
+        assert_eq!(names(&seg), vec![format!("{file}{SPANS_SUFFIX}")]);
+        let _ = fs::remove_dir_all(&seg);
+    }
+
+    #[test]
+    fn a_reported_eviction_is_seen_at_once_even_within_the_mtime_tick() {
+        let _one = REPORTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let seg = tmp("reported-evict");
+        let file = "doc_store.bin";
+        write_reported(&seg, file, 0, &[1; 8]);
+        write_reported(&seg, file, 100, &[2; 8]);
+        assert_eq!(load_cached(&seg, file).spans(), &[(0, 8), (100, 108)]);
+        // An unlink landing in the listing's timestamp tick leaves the
+        // mtime equal (forced here by putting it back); the report alone
+        // must take the span out.
+        let at = dir_mtime(&spans_dir(&seg, file)).unwrap();
+        evict_reported(&seg, file, 100, 108);
+        set_dir_mtime(&seg, file, at);
+        let index = SpanIndex::load(&seg, file);
+        assert_eq!(index.spans(), &[(0, 8)]);
+        assert!(!index.covers(100, 108));
+        // The writer's next span puts the directory back in the cache.
+        write_reported(&seg, file, 200, &[3; 8]);
+        assert_eq!(load_cached(&seg, file).spans(), &[(0, 8), (200, 208)]);
+        let _ = fs::remove_dir_all(&seg);
+    }
+
+    #[test]
+    fn a_span_directory_created_again_is_not_served_its_old_listing() {
+        let _one = REPORTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let seg = tmp("recreated");
+        let file = "doc_vectors.bin";
+        write_reported(&seg, file, 0, &[1; 8]);
+        write_reported(&seg, file, 100, &[1; 8]);
+        let at = dir_mtime(&spans_dir(&seg, file)).unwrap();
+        assert_eq!(load_cached(&seg, file).spans().len(), 2);
+        // Removed by something that reports nothing (a segment directory
+        // dropped whole), then created again by the writer in the same
+        // timestamp tick (forced): the old listing must not come back.
+        fs::remove_dir_all(spans_dir(&seg, file)).unwrap();
+        assert!(SpanIndex::load(&seg, file).is_empty());
+        let dir = spans_dir(&seg, file);
+        fs::create_dir(&dir).unwrap();
+        set_dir_mtime(&seg, file, at);
+        fs::write(dir.join(span_file_name(500, 508)), [5; 8]).unwrap();
+        set_dir_mtime(&seg, file, at);
+        note_span_written(&dir, 500, 508, None);
+        assert_eq!(SpanIndex::load(&seg, file).spans(), &[(500, 508)]);
+        let _ = fs::remove_dir_all(&seg);
+    }
+
+    #[test]
+    fn temp_and_torn_files_are_never_listed() {
+        let _one = REPORTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let seg = tmp("never-torn");
+        let file = "doc_store.bin";
+        write_reported(&seg, file, 0, &[1; 8]);
+        let dir = spans_dir(&seg, file);
+        // A temp file in the directory (the old writer's layout) and a span
+        // still being written (length short of its name): neither counts,
+        // whether listed by a reader or by the writer.
+        fs::write(dir.join(".tmp.1.2"), [0; 8]).unwrap();
+        fs::write(dir.join(span_file_name(100, 200)), [0; 10]).unwrap();
+        assert_eq!(SpanIndex::load(&seg, file).spans(), &[(0, 8)]);
+        write_reported(&seg, file, 300, &[3; 8]);
+        assert_eq!(SpanIndex::load(&seg, file).spans(), &[(0, 8), (300, 308)]);
+        // Listed by the writer from scratch (its listing was dropped).
+        kosha_core::note_local_removal(&dir);
+        write_reported(&seg, file, 400, &[4; 8]);
+        assert_eq!(
+            load_cached(&seg, file).spans(),
+            &[(0, 8), (300, 308), (400, 408)]
+        );
+        let _ = fs::remove_dir_all(&seg);
+    }
+
+    /// Writers, evictors and readers on one directory at once. A load never
+    /// claims a span that was not renamed in whole or that a reported
+    /// eviction finished removing before the load started, and never misses
+    /// one whose report finished before it started; at the end the cached
+    /// listing equals the directory.
+    #[test]
+    fn concurrent_writes_evictions_and_loads_agree_with_the_directory() {
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        let _one = REPORTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let seg = tmp("stress");
+        let file = "doc_vectors.bin";
+        write_reported(&seg, file, 0, &[9; 8]);
+        // Spans renamed in whole (added just before the rename).
+        let renamed = Arc::new(Mutex::new(HashSet::<(u64, u64)>::from([(0, 8)])));
+        // Spans written and reported, and not yet picked for eviction.
+        let live = Arc::new(Mutex::new(vec![(0u64, 8u64)]));
+        // Spans whose reported eviction finished.
+        let evicted = Arc::new(Mutex::new(HashSet::<(u64, u64)>::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for w in 0..3u64 {
+            let (seg, renamed, live) = (seg.clone(), renamed.clone(), live.clone());
+            threads.push(std::thread::spawn(move || {
+                for i in 0..300u64 {
+                    let start = (1 + w * 1000 + i) * 64;
+                    let dir = spans_dir(&seg, file);
+                    let tmp = seg.join(format!(".{file}.spans.tmp.{start}"));
+                    fs::write(&tmp, [7; 16]).unwrap();
+                    let before = dir_mtime(&dir);
+                    renamed.lock().unwrap().insert((start, start + 16));
+                    fs::rename(&tmp, dir.join(span_file_name(start, start + 16))).unwrap();
+                    note_span_written(&dir, start, start + 16, before);
+                    // Reported: every load from here on sees it.
+                    assert!(SpanIndex::load(&seg, file).covers(start, start + 16));
+                    live.lock().unwrap().push((start, start + 16));
+                }
+            }));
+        }
+        {
+            let (seg, live, evicted, stop) =
+                (seg.clone(), live.clone(), evicted.clone(), stop.clone());
+            threads.push(std::thread::spawn(move || {
+                let mut n = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let victim = {
+                        let mut live = live.lock().unwrap();
+                        n += 1;
+                        let len = live.len();
+                        (len > 4).then(|| live.swap_remove((n as usize * 7) % len))
+                    };
+                    if let Some((s, e)) = victim {
+                        evict_reported(&seg, file, s, e);
+                        evicted.lock().unwrap().insert((s, e));
+                    }
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let (seg, renamed, evicted, stop) =
+                (seg.clone(), renamed.clone(), evicted.clone(), stop.clone());
+            readers.push(std::thread::spawn(move || {
+                let mut loads = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let gone: HashSet<_> = evicted.lock().unwrap().clone();
+                    let index = SpanIndex::load(&seg, file);
+                    let renamed = renamed.lock().unwrap();
+                    for span in index.spans() {
+                        assert!(renamed.contains(span), "{span:?} listed, never written");
+                        assert!(!gone.contains(span), "{span:?} listed after its eviction");
+                    }
+                    loads += 1;
+                }
+                loads
+            }));
+        }
+        let writers: Vec<_> = threads.drain(..3).collect();
+        for t in writers {
+            t.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for t in threads {
+            t.join().unwrap();
+        }
+        let loads: u64 = readers.into_iter().map(|r| r.join().unwrap()).sum();
+        assert!(loads > 0);
+        let truth = SpanIndex::list(spans_dir(&seg, file));
+        assert_eq!(SpanIndex::load(&seg, file).spans(), truth.spans());
+        let expect: Vec<(u64, u64)> = {
+            let mut v = live.lock().unwrap().clone();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(truth.spans(), &expect[..]);
+        let _ = fs::remove_dir_all(&seg);
+    }
+
+    /// `cargo test --release -p kosha-segment --lib -- --ignored --nocapture
+    /// listing_under_an_active_writer`: `SpanIndex::load` on a directory of
+    /// N spans while a writer adds one every 2 ms, reported (this process's
+    /// span writer now) or not (the writer before: temp file in the
+    /// directory, a rename, nothing reported).
+    #[test]
+    #[ignore = "microbench"]
+    fn listing_under_an_active_writer() {
+        let _one = REPORTING.lock().unwrap_or_else(PoisonError::into_inner);
+        for n in [1000u64, 3000, 6000] {
+            for reported in [false, true] {
+                let seg = tmp(&format!("bench-{n}-{reported}"));
+                let file = "doc_vectors.bin";
+                let len = 6152u64;
+                let dir = spans_dir(&seg, file);
+                fs::create_dir_all(&dir).unwrap();
+                for i in 0..n {
+                    let s = 4096 + i * 10 * len;
+                    fs::write(dir.join(span_file_name(s, s + len)), vec![0; len as usize]).unwrap();
+                }
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let writer = {
+                    let (seg, dir, stop) = (seg.clone(), dir.clone(), stop.clone());
+                    std::thread::spawn(move || {
+                        let mut s = 1u64 << 40;
+                        while !stop.load(Ordering::Relaxed) {
+                            if reported {
+                                write_reported(&seg, file, s, &vec![0; len as usize]);
+                            } else {
+                                let tmp = dir.join(format!(".tmp.0.{s}"));
+                                fs::write(&tmp, vec![0; len as usize]).unwrap();
+                                fs::rename(&tmp, dir.join(span_file_name(s, s + len))).unwrap();
+                            }
+                            s += len;
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    })
+                };
+                std::thread::sleep(Duration::from_millis(50));
+                let iters = 200;
+                let n0 = scans();
+                let t = std::time::Instant::now();
+                for _ in 0..iters {
+                    std::hint::black_box(SpanIndex::load(&seg, file).spans().len());
+                }
+                let ms = t.elapsed().as_secs_f64() * 1e3 / iters as f64;
+                let listed = scans() - n0;
+                stop.store(true, Ordering::Relaxed);
+                writer.join().unwrap();
+                println!(
+                    "spans={n:>5} writer={:<10} load {ms:8.4} ms/op, {listed:>3}/{iters} loads listed",
+                    if reported { "reported" } else { "unreported" }
+                );
+                let _ = fs::remove_dir_all(&seg);
+            }
+        }
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let dir =
