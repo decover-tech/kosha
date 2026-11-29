@@ -41,9 +41,11 @@ hits=$(grep -rnE "$pattern" "${existing[@]}" | grep -v 'legacy-route-ok' | grep 
 # transport.request("GET", "stats"). kosha_client's own `_request(method,
 # "index", ...)` names an operation that it maps to /v1/namespaces/{ns}/...
 # (client.py _V1_ACTIONS, pinned by the client tests), so that file is not
-# checked by this pattern.
+# checked by this pattern. Likewise the native handles' `_call(method,
+# "search", ...)` in native.py and async_client.py joins the action onto
+# ns_path(ns, action) = /v1/namespaces/{ns}/{action}.
 bare='"(GET|POST|PUT|DELETE)",[[:space:]]*([A-Za-z_][A-Za-z_0-9.]*,[[:space:]]*)?f?["'"'"'](index|search|flush|delete|replace|exists|stats|healthz)["'"'"']'
-bare_hits=$(grep -rnE "$bare" "${existing[@]}" | grep -v '^clients/python/kosha_client/client.py:' | grep -v 'legacy-route-ok' || true)
+bare_hits=$(grep -rnE "$bare" "${existing[@]}" | grep -vE '^clients/python/kosha_client/(client|native|async_client)\.py:' | grep -v 'legacy-route-ok' || true)
 
 if [ -n "$hits$bare_hits" ]; then
   echo "legacy unversioned routes are still called (use /v1/namespaces/{ns}/...):"
