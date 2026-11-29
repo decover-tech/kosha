@@ -214,11 +214,35 @@ def main() -> None:
 
     print(f"forcemerge max_num_segments={args.max_num_segments} per shard...")
     t0 = time.time()
-    session.post(
+    # wait_for_completion defaults to true; say it anyway. Run 46221508057
+    # reported primaries.segments.count=181 after a 110s call that claimed
+    # to finish, so the response body and a second call are recorded when
+    # the count is still above one segment per shard.
+    merge = session.post(
         f"{args.host}/{args.index}/_forcemerge",
-        params={"max_num_segments": args.max_num_segments},
+        params={"max_num_segments": args.max_num_segments, "wait_for_completion": "true"},
         timeout=args.forcemerge_timeout,
-    ).raise_for_status()
+    )
+    if merge.status_code >= 300:
+        raise RuntimeError(f"{merge.status_code} POST {merge.url}: {merge.text[:800]}")
+    forcemerge_body = merge.text[:800]
+    facts_after = cluster_facts(session, args.host, args.index)
+    segments_after = facts_after.get("segments_count")
+    expected = args.shards * args.max_num_segments
+    forcemerge_again = None
+    if isinstance(segments_after, int) and segments_after > expected:
+        print(
+            f"segments_count={segments_after} after forcemerge "
+            f"(expected <= {expected}); calling forcemerge once more"
+        )
+        again = session.post(
+            f"{args.host}/{args.index}/_forcemerge",
+            params={"max_num_segments": args.max_num_segments, "wait_for_completion": "true"},
+            timeout=args.forcemerge_timeout,
+        )
+        forcemerge_again = {"status": again.status_code, "body": again.text[:800]}
+        if again.status_code >= 300:
+            print(f"WARN: second forcemerge refused: {again.text[:400]}")
     forcemerge_s = time.time() - t0
     print(f"forcemerge done in {forcemerge_s:.1f}s")
 
@@ -247,6 +271,8 @@ def main() -> None:
         "bulk_s": round(bulk_s, 3),
         "refresh_s": round(refresh_s, 3),
         "forcemerge_s": round(forcemerge_s, 3),
+        "forcemerge_response": forcemerge_body,
+        "forcemerge_retry": forcemerge_again,
         "docs_per_sec_bulk": (docs_sent / bulk_s) if bulk_s else None,
         "data_dir_bytes": du_bytes(args.data_dir) if args.data_dir else None,
         "concurrent_segment_search": concurrent,
