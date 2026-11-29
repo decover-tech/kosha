@@ -47,7 +47,6 @@ configMapGenerator:
 patches:
   - path: configmap-patch.yaml
   - path: hpa-query-patch.yaml
-  - path: deployment-ingest-cache-patch.yaml
   - path: cronjob-usage-reconcile-patch.yaml
   # Plans volume and the SaaS secrets, for all three Deployments.
   - path: deployment-saas-patch.yaml

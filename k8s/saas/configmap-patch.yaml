@@ -35,6 +35,15 @@ data:
   KOSHA_BILLING_PLANS_WATCH: "on"
   KOSHA_BILLING_PROVIDER: stripe
   KOSHA_BILLING_SCHEDULER: "on"
+  # Segment cache under its own subdirectory of the node's NVMe mount. In
+  # prod the SaaS ingest pod shares the single instance-store node (hostPath
+  # /var/lib/kosha-cache, mode 1777, SELinux-labelled by the node's user
+  # data) with the Decover backend cell, whose cache is data/ at the root.
+  # The engine creates saas/data itself, as its own uid. A separate hostPath
+  # would land on the root EBS volume, owned by root, and the pod could not
+  # write to it.
+  KOSHA_CACHE_DIR: /var/cache/kosha/saas
+  KOSHA_DATA_DIR: /var/cache/kosha/saas/data
   # Where Stripe sends a user back after checkout or the billing portal: the
   # getkosha.dev console (kosha-web). Without it self-service checkout is off
   # and no new tenant could leave the `unpaid` plan.
