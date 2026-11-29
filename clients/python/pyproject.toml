@@ -2,6 +2,9 @@
 name = "kosha-client"
 version = "0.4.0"
 description = "OpenSearch-compatible Python client for the Kosha search engine"
+# The PyPI page. release-clients.yml runs `twine check --strict`, which fails
+# without it.
+readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 authors = [
@@ -32,3 +35,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]
+# Without this the wheel also ships `tests/` as a top-level `tests` package
+# in site-packages.
+include = ["kosha_client*"]

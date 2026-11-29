@@ -9,7 +9,7 @@ Usage:
     KOSHA_HOST=http://localhost:8080 KOSHA_API_KEY=sk-kosha-dev python scripts/quickstart.py
 
 Or for a hosted instance:
-    KOSHA_HOST=https://app.kosha.io KOSHA_API_KEY=sk-acme-corp-xxx python scripts/quickstart.py
+    KOSHA_HOST=https://api.getkosha.dev KOSHA_API_KEY=sk-acme-corp-xxx python scripts/quickstart.py
 
 What it demonstrates:
     1. Health check

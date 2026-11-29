@@ -43,7 +43,7 @@ pip install kosha-client
 from kosha_client import KoshaClient
 
 client = KoshaClient(
-    hosts="https://app.kosha.io",
+    hosts="https://api.getkosha.dev",
     api_key="sk-acme-corp-xxx",
 )
 client.ping()  # True

@@ -342,6 +342,11 @@ re-indexes it anyway. With `--per-page`, pages beyond a shortened file's new len
 
 ### 0.4.0
 
+- Packaging: the distribution now carries this README as its PyPI description, and the wheel
+  no longer installs a top-level `tests` package. 0.3.1 was tagged but never reached PyPI
+  (the release check failed on the missing description), so this is the first 0.3+ release
+  on PyPI; 0.2.x clients cannot index or search against a server with the legacy routes off,
+  which is the default.
 - Hosted `kosha-mcp`: `--transport http --auth oauth` serves the MCP endpoint as an OAuth
   protected resource, verifying JWT access tokens against the issuer's JWKS and swapping each
   token's grant for its tenant key, behind the new `hosted` extra (issue #624). Container
