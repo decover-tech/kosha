@@ -23,6 +23,10 @@ recovery drill, see [Backups and namespace point-in-time recovery](../docs/opera
                 fair admission, /v1 only, SSE-KMS, S3 WAL, metering,
                 billing, console, usage reconcile (see "Multi-tenant SaaS
                 cells" and ../docs/deployment-model.md)
+      ingest-worker/
+                sandboxed ingest worker pod (#629): parses untrusted uploads
+                from S3 with no catalog credentials, CPU/memory limits and
+                per-file timeouts; writes to Kosha with the tenant's key
 
 ## Query/ingest split and request routing
 
@@ -458,6 +462,41 @@ off, and with the launch catalog no new tenant could ever start.
    test card, waits for the webhook to move the tenant to `launch`, and checks
    that a write and a search then succeed.
 
+**Production SaaS cell (`us-east-1`, #631).** Follow the exact same steps as
+stage on the prod EKS cluster (`us-east-1`), with production credentials and
+observability wired before opening public sign-up:
+
+1. **Stripe live keys:** configure the prod webhook endpoint
+   `https://api.getkosha.dev/v1/billing/webhooks/stripe` in Stripe live mode and
+   store the live `stripe-api-key` (`sk_live_...`) and `stripe-webhook-secret`
+   (`whsec_...`) in `kosha-secret` alongside the prod RDS `database-url`
+   (`sslmode=verify-full` + `kosha-pg-ca`), `bootstrap-api-key`,
+   `admin-bootstrap-key`, and `internal-api-key`.
+2. **Install the cell:** run `scripts/kosha_cluster.py --context <prod-eks> install --overlay saas`
+   with the prod S3 segment bucket (`us-east-1`), prod IRSA role, prod KMS key,
+   `--console-public-url https://app.getkosha.dev`, and
+   `--billing-return-url https://app.getkosha.dev/dashboard/billing`.
+3. **Sandboxed ingest worker (`k8s/ingest-worker`):** deploy the dedicated
+   `kosha-ingest-worker` pod (`kustomize build k8s/ingest-worker`) with its own
+   `ServiceAccount` (`kosha-ingest-worker`) whose IRSA role grants access ONLY
+   to the upload bucket (never the segment bucket), and `kosha-ingest-worker-secret`
+   holding `mcp-internal-token` (no Postgres `DATABASE_URL`, no admin key).
+4. **Dashboards, alerts and runbooks:** load
+   [docs/operations/alerts.yml](../docs/operations/alerts.yml) into Prometheus
+   (validated with `promtool check rules` / `promtool test rules`), provision
+   the Grafana panels and on-call/status-page setup from
+   [docs/operations/managed-service.md](../docs/operations/managed-service.md).
+5. **Release gates:** run both end-to-end gate scripts against prod with a
+   throwaway tenant before opening sign-up:
+
+   ```sh
+   KOSHA_HOST=https://api.getkosha.dev KOSHA_ADMIN_KEY=<admin credential> \
+     python3 scripts/saas_checkout_gate.py
+
+   KOSHA_MCP_URL=https://mcp.getkosha.dev KOSHA_MCP_TOKEN=<access token> \
+     python3 scripts/saas_mcp_gate.py
+   ```
+
 **Onboarding a tenant** goes through the cell's control plane, never a new
 cluster: self-service through the console once sign-up is open, or an
 operator calls `POST /v1/admin/orgs`, then `.../projects`, `.../tenants` and
@@ -708,6 +747,29 @@ another namespace reads (#208); move or delete those by hand.
 
 Do this for each environment before it takes a build past #262, or right
 after (the data is invisible, not lost, until it is moved).
+
+#### Via GitHub Actions (recommended for EKS)
+
+Use the **Migrate Pre-#262 Namespaces** workflow
+(`.github/workflows/migrate-namespaces.yml`) from the Actions tab or via
+`gh workflow run migrate-namespaces.yml`:
+
+1. `mode=list-unreachable` — read-only; prints unreachable bare namespaces
+   in the step summary.
+2. `mode=dry-run` with either `tenant=<tenant>` (maps every bare id `b` to
+   `<tenant>/<b>`) or `namespace_map=bare1=tenant/name1,bare2=tenant/name2`
+   (or JSON). With `manage_writer=true` (default), the workflow stops
+   `deploy/kosha`, runs the Job, and always restores `deploy/kosha`
+   afterward. Set `skip_wal_check=true` if the cluster uses a local WAL.
+3. `mode=run` with the same `tenant` / `namespace_map` (defaults to
+   `keep_source=true`). On success it restores `deploy/kosha` and restarts
+   `deploy/kosha-query`.
+4. `mode=verify` (pass the same `namespace_map` for per-namespace checks,
+   or leave both blank to verify no unreachable bare namespaces remain).
+5. Once verified, rerun `mode=run` with `keep_source=false` to delete the
+   old S3 source objects.
+
+#### Manual `kubectl` procedure
 
 1. List what needs moving and pick the tenant for each namespace (the
    tenant of the API key its clients use; `default` for `KOSHA_API_KEY`).

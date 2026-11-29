@@ -1,0 +1,314 @@
+name: Migrate Pre-#262 Namespaces
+
+# One-off operational rollout for #344: moves pre-#262 bare-named namespaces
+# to tenant-scoped `<tenant>/<name>` ids on EKS using the Job spec in
+# k8s/base/job-migrate-namespace.yaml.
+#
+# Typical sequence (see k8s/README.md, "Migrating pre-#262 namespaces"):
+#   1. mode=list-unreachable               (read-only: inspect bare ids)
+#   2. mode=dry-run   + tenant or map      (stops writer, plans batch, restores writer)
+#   3. mode=run       + keep_source=true   (stops writer, migrates, restores writer + restarts query pods)
+#   4. mode=verify    + same map/blank     (read-only: confirms no bare ids remain)
+#   5. (optional) mode=run + keep_source=false to delete kept source objects in S3.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        # production is deliberately not offered yet — matches deploy.yml;
+        # add it back to `options` (and switch runs-on to prod-runner-kosha)
+        # once production AWS/EKS OIDC and ARC runner access are wired up.
+        description: "Target environment"
+        required: true
+        type: choice
+        options:
+          - staging
+        default: staging
+      mode:
+        description: "Migration step to run"
+        required: true
+        type: choice
+        options:
+          - list-unreachable
+          - dry-run
+          - run
+          - verify
+        default: list-unreachable
+      tenant:
+        description: "Single-tenant target (--all-unreachable --tenant <tenant>). Leave blank if using namespace_map."
+        required: false
+        type: string
+        default: ""
+      namespace_map:
+        description: "Explicit bare=tenant/name pairs (comma-, semicolon-, or newline-separated) or JSON. Overrides tenant."
+        required: false
+        type: string
+        default: ""
+      image_tag:
+        description: "Image tag to run (blank = main for staging, latest for production)."
+        required: false
+        type: string
+        default: ""
+      keep_source:
+        description: "Pass --keep-source during run (keep old S3 objects until verified)."
+        required: false
+        type: boolean
+        default: true
+      skip_wal_check:
+        description: "Pass --skip-wal-check during dry-run/run (only needed with local WAL after writer is stopped)."
+        required: false
+        type: boolean
+        default: false
+      manage_writer:
+        description: "During dry-run/run, scale deploy/kosha to 0 before the Job, restore it afterward, and restart deploy/kosha-query after a successful run."
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: migrate-namespaces-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    name: Migrate namespaces (${{ inputs.environment }} / ${{ inputs.mode }})
+    runs-on: nonprod-runner-kosha
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write # AWS OIDC
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate inputs
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          TENANT: ${{ inputs.tenant }}
+          NAMESPACE_MAP: ${{ inputs.namespace_map }}
+        run: |
+          set -euo pipefail
+          if [[ "$MODE" == "dry-run" || "$MODE" == "run" ]]; then
+            if [[ -n "$TENANT" && -n "$NAMESPACE_MAP" ]]; then
+              echo "::error::Provide either tenant or namespace_map, not both."
+              exit 1
+            fi
+            if [[ -z "$TENANT" && -z "$NAMESPACE_MAP" ]]; then
+              echo "::error::mode=${MODE} requires either tenant or namespace_map."
+              exit 1
+            fi
+          fi
+          if [[ -n "$TENANT" && "$TENANT" == *"/"* ]]; then
+            echo "::error::tenant must not contain '/': ${TENANT}"
+            exit 1
+          fi
+
+      - name: Resolve AWS region
+        id: region
+        shell: bash
+        run: |
+          region="${{ secrets.KOSHA_AWS_REGION }}"
+          echo "value=${region:-us-east-1}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
+          aws-region: ${{ steps.region.outputs.value }}
+
+      - name: Login to Amazon ECR
+        if: inputs.environment == 'staging'
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Install AWS CLI v2
+        shell: bash
+        run: |
+          curl -sS "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+          unzip -q /tmp/awscliv2.zip -d /tmp
+          rm /tmp/awscliv2.zip
+          sudo /tmp/aws/install --update
+          rm -rf /tmp/aws/
+
+      - uses: azure/setup-kubectl@v4
+
+      - name: Update kubeconfig
+        shell: bash
+        run: |
+          aws eks update-kubeconfig --region "${{ steps.region.outputs.value }}" --name "${{ secrets.EKS_CLUSTER_NAME }}"
+
+      - name: Resolve image
+        id: image
+        shell: bash
+        env:
+          ENV_NAME: ${{ inputs.environment }}
+          RAW_TAG: ${{ inputs.image_tag }}
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          if [[ "$ENV_NAME" == "staging" ]]; then
+            default_tag="main"
+            repo="${ECR_REGISTRY}/decover/kosha"
+          else
+            default_tag="latest"
+            repo="decoverai/kosha"
+          fi
+          tag="${RAW_TAG#v}"
+          tag="${tag:-$default_tag}"
+          echo "ref=${repo}:${tag}" >> "$GITHUB_OUTPUT"
+          echo "Using image: ${repo}:${tag}"
+
+      - name: Stop ingest writer
+        id: stop-writer
+        if: (inputs.mode == 'dry-run' || inputs.mode == 'run') && inputs.manage_writer
+        shell: bash
+        run: |
+          set -euo pipefail
+          orig_replicas=$(kubectl -n kosha get deployment/kosha -o jsonpath='{.spec.replicas}')
+          orig_replicas="${orig_replicas:-1}"
+          echo "orig_replicas=${orig_replicas}" >> "$GITHUB_OUTPUT"
+          if [[ "$orig_replicas" -eq 0 ]]; then
+            echo "scaled_down=false" >> "$GITHUB_OUTPUT"
+            echo "deployment/kosha is already scaled to 0"
+            exit 0
+          fi
+          echo "Waiting 5s for idle flush before stopping deployment/kosha (replicas=${orig_replicas})..."
+          sleep 5
+          kubectl -n kosha scale deployment/kosha --replicas=0
+          echo "scaled_down=true" >> "$GITHUB_OUTPUT"
+          kubectl -n kosha rollout status deployment/kosha --timeout=5m
+          kubectl -n kosha wait --for=delete pod -l app=kosha,role=ingest --timeout=3m || true
+
+      - name: Run migration Job
+        id: migrate-job
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.image.outputs.ref }}
+          MODE: ${{ inputs.mode }}
+          TENANT: ${{ inputs.tenant }}
+          NAMESPACE_MAP: ${{ inputs.namespace_map }}
+          KEEP_SOURCE: ${{ inputs.keep_source }}
+          SKIP_WAL_CHECK: ${{ inputs.skip_wal_check }}
+        run: |
+          set -euo pipefail
+
+          # Build namespaces.map ConfigMap content.
+          MAP_FILE=$(mktemp)
+          LOG_FILE=$(mktemp)
+          trap 'rm -f "$MAP_FILE" "$LOG_FILE"' EXIT
+
+          trimmed="${NAMESPACE_MAP#"${NAMESPACE_MAP%%[![:space:]]*}"}"
+          if [[ -z "$trimmed" ]]; then
+            printf '# empty\n' > "$MAP_FILE"
+          elif [[ "$trimmed" == "{"* || "$trimmed" == "["* ]]; then
+            printf '%s\n' "$NAMESPACE_MAP" > "$MAP_FILE"
+          else
+            # Support single-line GitHub UI input ("a=t/a,b=t/b" or ";") as well as multi-line.
+            printf '%s\n' "$NAMESPACE_MAP" | tr ',;' '\n' > "$MAP_FILE"
+          fi
+
+          kubectl -n kosha create configmap kosha-migrate-namespace-map \
+            --from-file=namespaces.map="$MAP_FILE" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          # Build EXTRA_ARGS for dry-run / run (never passed to list-unreachable or verify).
+          EXTRA_ARGS=""
+          if [[ "$MODE" == "run" && "$KEEP_SOURCE" == "true" ]]; then
+            EXTRA_ARGS="${EXTRA_ARGS} --keep-source"
+          fi
+          if [[ ("$MODE" == "dry-run" || "$MODE" == "run") && "$SKIP_WAL_CHECK" == "true" ]]; then
+            EXTRA_ARGS="${EXTRA_ARGS} --skip-wal-check"
+          fi
+          EXTRA_ARGS="${EXTRA_ARGS# }"
+
+          # Delete any previous Job so the immutable pod spec can be recreated.
+          kubectl -n kosha delete job kosha-migrate-namespace --ignore-not-found=true --wait=true
+
+          # Render the Job document from k8s/base/job-migrate-namespace.yaml with
+          # the resolved image and runtime env vars.
+          kubectl create -f k8s/base/job-migrate-namespace.yaml --dry-run=client -o json \
+            | jq --arg image "$IMAGE_REF" \
+                 --arg mode "$MODE" \
+                 --arg tenant "$TENANT" \
+                 --arg extra "$EXTRA_ARGS" '
+                (.items // [.])
+                | map(select(.kind == "Job"))[0]
+                | .spec.template.spec.containers[0].image = $image
+                | .spec.template.spec.containers[0].env |= map(
+                    if .name == "MODE" then .value = $mode
+                    elif .name == "TENANT" then .value = $tenant
+                    elif .name == "EXTRA_ARGS" then .value = $extra
+                    else .
+                    end
+                  )
+              ' \
+            | kubectl apply -f -
+
+          # Wait for the Job pod to be created and leave Pending.
+          echo "Waiting for kosha-migrate-namespace pod to start..."
+          pod=""
+          for _ in $(seq 1 60); do
+            pod=$(kubectl -n kosha get pods -l job-name=kosha-migrate-namespace -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+            if [[ -n "$pod" ]]; then
+              phase=$(kubectl -n kosha get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+              if [[ "$phase" == "Running" || "$phase" == "Succeeded" || "$phase" == "Failed" ]]; then
+                break
+              fi
+            fi
+            sleep 3
+          done
+          if [[ -z "$pod" ]]; then
+            echo "::error::Timed out waiting for kosha-migrate-namespace pod to be scheduled."
+            kubectl -n kosha describe job/kosha-migrate-namespace || true
+            exit 1
+          fi
+
+          # Stream logs until the container exits, saving a copy for the step summary.
+          kubectl -n kosha logs -f "pod/${pod}" | tee "$LOG_FILE" || true
+
+          # Wait briefly for the Job controller to record Complete or Failed.
+          status=""
+          for _ in $(seq 1 30); do
+            complete=$(kubectl -n kosha get job/kosha-migrate-namespace -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}' 2>/dev/null || true)
+            failed=$(kubectl -n kosha get job/kosha-migrate-namespace -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || true)
+            if [[ "$complete" == "True" ]]; then
+              status="complete"
+              break
+            elif [[ "$failed" == "True" ]]; then
+              status="failed"
+              break
+            fi
+            sleep 2
+          done
+
+          {
+            echo "### migrate-namespace (${{ inputs.environment }} / ${MODE})"
+            echo ""
+            echo '```text'
+            tail -n 200 "$LOG_FILE"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$status" != "complete" ]]; then
+            echo "::error::Migration Job did not complete successfully (status=${status:-unknown})."
+            kubectl -n kosha describe job/kosha-migrate-namespace || true
+            exit 1
+          fi
+
+      - name: Restore ingest writer
+        if: always() && steps.stop-writer.outputs.scaled_down == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          orig="${{ steps.stop-writer.outputs.orig_replicas }}"
+          echo "Restoring deployment/kosha to replicas=${orig}..."
+          kubectl -n kosha scale deployment/kosha --replicas="$orig"
+          kubectl -n kosha rollout status deployment/kosha --timeout=10m
+
+      - name: Restart query pods
+        if: success() && inputs.mode == 'run' && inputs.manage_writer
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl -n kosha rollout restart deployment/kosha-query
+          kubectl -n kosha rollout status deployment/kosha-query --timeout=20m

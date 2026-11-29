@@ -21,6 +21,13 @@ import os
 from typing import Any, Callable
 
 from .agent import DEFAULT_MAX_RESULTS, AgentTools
+from .ingest_jobs import (
+    DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_UPLOAD_PREFIX,
+    IngestJobManager,
+    JobNotFoundError,
+    S3UploadStore,
+)
 from .native import KoshaConfigError
 from .transport import KoshaRequestError
 
@@ -33,9 +40,12 @@ or `glob` (paths, e.g. "/contracts/**/*.pdf"), and size result sets with
 `count` / `aggregate` before paging through them. Every hit has an `id` and,
 when indexed with one, a `path`. Long field values are cut to a snippet
 (`truncated_fields` names them); `read` returns the full text, or a line,
-page or byte range of it. A failed call starts with a stable code:
-`payment_required` and `quota_exceeded` carry a billing link to give the
-user; `not_found`, `invalid_query` and `invalid_argument` mean fix the call."""
+page or byte range of it. To load local PDF, DOCX, HTML or text files into a
+hosted index, call `upload_files` to get signed S3 PUT URLs and `curl` lines,
+run the uploads, then poll `ingest_status` until finished. A failed call
+starts with a stable code: `payment_required` and `quota_exceeded` carry a
+billing link to give the user; `not_found`, `invalid_query` and
+`invalid_argument` mean fix the call."""
 
 READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 WRITES = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
@@ -75,6 +85,8 @@ def error_code(error: Exception) -> str:
     """The stable tool error code for a failed call."""
     if isinstance(error, KoshaConfigError):
         return "invalid_argument"
+    if isinstance(error, JobNotFoundError):
+        return "not_found"
     if not isinstance(error, KoshaRequestError):
         return "internal"
     code = error.code or ""
@@ -185,12 +197,36 @@ def oauth_resolver(tools_for_key: Callable[[str], AgentTools]) -> Resolver:
     return resolve
 
 
+def _caller_identity(tools: AgentTools, default_tenant: str | None = None) -> tuple[str, str | None]:
+    """Return ``(tenant, grant)`` for the active tool call."""
+    try:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+
+        token = get_access_token()
+    except Exception:  # noqa: BLE001
+        token = None
+    grant = getattr(token, "grant", None) if token is not None else None
+    tenant = getattr(token, "tenant", None) if token is not None else None
+    if not tenant:
+        try:
+            acct = tools.account()
+            if isinstance(acct, dict) and isinstance(acct.get("tenant"), str) and acct["tenant"]:
+                tenant = acct["tenant"]
+        except Exception:  # noqa: BLE001
+            tenant = None
+    if not tenant:
+        tenant = default_tenant or grant or "default"
+    return str(tenant), grant
+
+
 def build_server(
     tools: AgentTools | None,
     allow_writes: bool = False,
     *,
     resolver: Resolver | None = None,
     billing_url: str | None = None,
+    ingest_manager: IngestJobManager | None = None,
+    default_tenant: str | None = None,
     **settings: Any,
 ):
     """An ``mcp`` ``FastMCP`` server whose tools call ``tools`` (or, in
@@ -208,7 +244,7 @@ def build_server(
         _CURRENT.set(tools)
         try:
             return fn(**kwargs)
-        except (KoshaRequestError, KoshaConfigError) as e:
+        except (KoshaRequestError, KoshaConfigError, JobNotFoundError) as e:
             # A live Checkout session only for callers granted billing.
             return tool_error(e, tools if may_bill else None, billing_url)
 
@@ -415,6 +451,45 @@ def build_server(
             is shown once: hand it to the user and do not repeat it later."""
             return _tools().create_api_key(description, scopes, indexes, expires_at)
 
+    if ingest_manager is not None:
+
+        @tool(SCOPE_READ, READ_ONLY)
+        def ingest_status(job_id: str) -> dict:
+            """Report per-file progress and errors for an upload ingest job
+            started by `upload_files`."""
+            tenant, _ = _caller_identity(_tools(), default_tenant)
+            return ingest_manager.get_status(tenant=tenant, job_id=job_id)
+
+        if allow_writes:
+
+            @tool(SCOPE_WRITE, WRITES)
+            def upload_files(
+                files: list[dict],
+                index: str | None = None,
+                per_page: bool = False,
+                force: bool = False,
+            ) -> dict:
+                """Request signed S3 PUT URLs (15-minute expiry, size-capped)
+                and ready-to-run `curl` commands to upload local PDF, DOCX,
+                HTML or text files into a hosted index. Each entry in `files`
+                is {"path": "/contracts/a.pdf", "size_bytes": 12345,
+                "local_path": "./contracts/a.pdf"} (`size_bytes` and
+                `local_path` are optional; passing `size_bytes` enforces the
+                exact size in the signed URL). Uploads land under your tenant
+                prefix and enqueue a background ingest job; poll progress with
+                `ingest_status(job_id)`."""
+                active = _tools()
+                target_index = active._ns(index)
+                tenant, grant = _caller_identity(active, default_tenant)
+                return ingest_manager.create_upload_job(
+                    tenant=tenant,
+                    index=target_index,
+                    files=files,
+                    grant=grant,
+                    per_page=per_page,
+                    force=force,
+                )
+
     @server.custom_route("/healthz", methods=["GET"])
     async def healthz(_request: Any) -> Any:
         from starlette.responses import PlainTextResponse
@@ -511,7 +586,54 @@ def main(argv: list[str] | None = None) -> None:
         help="billing page for payment_required/quota_exceeded errors when Kosha "
         "cannot start a Checkout (KOSHA_BILLING_URL)",
     )
+    parser.add_argument(
+        "--upload-bucket",
+        default=os.environ.get("KOSHA_UPLOAD_BUCKET"),
+        help="S3 bucket for signed file uploads (`upload_files` / `ingest_status`; "
+        "KOSHA_UPLOAD_BUCKET)",
+    )
+    parser.add_argument(
+        "--upload-prefix",
+        default=os.environ.get("KOSHA_UPLOAD_PREFIX", DEFAULT_UPLOAD_PREFIX),
+        help="key prefix inside --upload-bucket (KOSHA_UPLOAD_PREFIX, default ingest/)",
+    )
+    parser.add_argument(
+        "--upload-region",
+        default=os.environ.get("KOSHA_UPLOAD_REGION") or os.environ.get("AWS_REGION"),
+        help="AWS region for --upload-bucket (KOSHA_UPLOAD_REGION / AWS_REGION)",
+    )
+    parser.add_argument(
+        "--upload-endpoint-url",
+        default=os.environ.get("KOSHA_UPLOAD_ENDPOINT_URL"),
+        help="custom S3 endpoint URL for --upload-bucket (KOSHA_UPLOAD_ENDPOINT_URL)",
+    )
+    parser.add_argument(
+        "--upload-sqs-queue-url",
+        default=os.environ.get("KOSHA_UPLOAD_SQS_QUEUE_URL"),
+        help="optional SQS queue URL notified when an upload job is enqueued "
+        "(KOSHA_UPLOAD_SQS_QUEUE_URL)",
+    )
+    parser.add_argument(
+        "--upload-max-file-bytes",
+        type=int,
+        default=int(os.environ.get("KOSHA_UPLOAD_MAX_FILE_BYTES", str(DEFAULT_MAX_FILE_BYTES))),
+        help="maximum size in bytes of one uploaded file (KOSHA_UPLOAD_MAX_FILE_BYTES)",
+    )
     args = parser.parse_args(argv)
+
+    ingest_manager: IngestJobManager | None = None
+    if args.upload_bucket:
+        store = S3UploadStore(
+            args.upload_bucket,
+            region=args.upload_region,
+            endpoint_url=args.upload_endpoint_url,
+            sqs_queue_url=args.upload_sqs_queue_url,
+        )
+        ingest_manager = IngestJobManager(
+            store,
+            prefix=args.upload_prefix,
+            max_file_bytes=args.upload_max_file_bytes,
+        )
 
     settings: dict[str, Any] = {"host": args.host, "port": args.port}
     if args.auth == "oauth":
@@ -542,13 +664,20 @@ def main(argv: list[str] | None = None) -> None:
             allow_writes=True,
             resolver=oauth_resolver(tools_for_key),
             billing_url=args.billing_url,
+            ingest_manager=ingest_manager,
             **settings,
         )
     else:
         if args.transport == "http" and not args.allow_remote and not _is_loopback(args.host):
             parser.error(f"--host {args.host} is not loopback; pass --allow-remote to bind it")
         tools = AgentTools(namespace=args.namespace)
-        server = build_server(tools, args.allow_writes, billing_url=args.billing_url, **settings)
+        server = build_server(
+            tools,
+            args.allow_writes,
+            billing_url=args.billing_url,
+            ingest_manager=ingest_manager,
+            **settings,
+        )
     server.run("streamable-http" if args.transport == "http" else "stdio")
 
 

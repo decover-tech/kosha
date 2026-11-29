@@ -51,12 +51,18 @@ spec:
             - configMapRef:
                 name: kosha-config
           env:
-            # "dry-run" plans the whole batch and changes nothing; "run"
-            # moves; "verify" re-checks a finished migration (read-only).
+            # "list-unreachable" lists bare namespaces (read-only); "dry-run"
+            # plans the whole batch and changes nothing; "run" moves;
+            # "verify" re-checks a finished migration (read-only).
             - name: MODE
               value: dry-run
+            # Optional: set to a tenant id to move every unreachable bare
+            # namespace b -> <TENANT>/<b> (--all-unreachable --tenant) instead
+            # of reading namespaces.map. Leave empty to use namespaces.map.
+            - name: TENANT
+              value: ""
             # e.g. "--keep-source" for prod's first run, "--skip-wal-check"
-            # with a local WAL (see above). Not used by verify.
+            # with a local WAL (see above). Not used by list-unreachable or verify.
             - name: EXTRA_ARGS
               value: ""
             - name: DATABASE_URL
@@ -70,11 +76,38 @@ spec:
             - |
               set -eu
               MAP=/etc/kosha-migrate/namespaces.map
+              has_map_entries() {
+                grep -Eq '^[[:space:]]*[^#[:space:]]' "$MAP" 2>/dev/null
+              }
               case "${MODE}" in
-                dry-run) exec kosha-server migrate-namespace --map "$MAP" --dry-run ${EXTRA_ARGS} ;;
-                run)     exec kosha-server migrate-namespace --map "$MAP" ${EXTRA_ARGS} ;;
-                verify)  exec kosha-server migrate-namespace --verify --map "$MAP" ;;
-                *) echo "MODE must be dry-run, run or verify"; exit 2 ;;
+                list-unreachable)
+                  exec kosha-server migrate-namespace --list-unreachable
+                  ;;
+                dry-run)
+                  if [ -n "${TENANT:-}" ]; then
+                    exec kosha-server migrate-namespace --all-unreachable --tenant "${TENANT}" --dry-run ${EXTRA_ARGS}
+                  else
+                    exec kosha-server migrate-namespace --map "$MAP" --dry-run ${EXTRA_ARGS}
+                  fi
+                  ;;
+                run)
+                  if [ -n "${TENANT:-}" ]; then
+                    exec kosha-server migrate-namespace --all-unreachable --tenant "${TENANT}" ${EXTRA_ARGS}
+                  else
+                    exec kosha-server migrate-namespace --map "$MAP" ${EXTRA_ARGS}
+                  fi
+                  ;;
+                verify)
+                  if [ -n "${TENANT:-}" ] || ! has_map_entries; then
+                    exec kosha-server migrate-namespace --verify --all-unreachable
+                  else
+                    exec kosha-server migrate-namespace --verify --map "$MAP"
+                  fi
+                  ;;
+                *)
+                  echo "MODE must be list-unreachable, dry-run, run or verify"
+                  exit 2
+                  ;;
               esac
           volumeMounts:
             - name: map
