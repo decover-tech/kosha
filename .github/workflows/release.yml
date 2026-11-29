@@ -309,7 +309,11 @@ jobs:
   deploy-staging:
     name: Deploy to EKS (staging)
     needs: merge
-    if: github.ref == 'refs/heads/main'
+    # always(): build-arm64 is skipped on pushes to main, and a job whose
+    # `if` has no status function gets an implicit success(), which is false
+    # when any upstream job (not just `merge`) was skipped. Without it this
+    # job was silently skipped on every push to main.
+    if: always() && needs.merge.result == 'success' && github.ref == 'refs/heads/main'
     runs-on: nonprod-runner-kosha
     environment: staging
     permissions:
@@ -337,7 +341,8 @@ jobs:
   deploy-production:
     name: Deploy to EKS (production)
     needs: merge
-    if: startsWith(github.ref, 'refs/tags/v')
+    # always(): see deploy-staging.
+    if: always() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v')
     runs-on: prod-runner-kosha
     environment: production
     permissions:
