@@ -9767,6 +9767,78 @@ fn rabitq_bound_shortlist_len(scored: &[(u32, f64)], errors: &[f32], k: usize) -
         .count()
 }
 
+/// The candidates a quantized probe rescores exactly, best estimate first:
+/// the top [`exact_shortlist_len`] by estimate, except that on a RaBitQ
+/// column candidates with the same estimate and error bound, bit for bit,
+/// take one slot between them (at most `k` of them are kept: no more can
+/// be hits).
+///
+/// Why: identical vectors in a posting have one code, so one estimate and
+/// one estimate error, and the error bound covers each estimate, not the
+/// block. A block over-estimated past its bound used to fill the shortlist
+/// and push out the true neighbours below it (`knn-085`, exp-codes-rerank
+/// §4); counted once, it takes one slot. Without duplicates this is the
+/// old shortlist. Rescored candidates are at most `k` x the slots, and
+/// every one is read exactly: no copy is assumed to score like another.
+fn rescore_shortlist(
+    scored: Vec<(u32, f64)>,
+    errors: &[f32],
+    k: usize,
+    factor_len: usize,
+    rabitq: bool,
+) -> Vec<(u32, f64)> {
+    let slots = exact_shortlist_len(&scored, errors, k, factor_len, rabitq);
+    if !rabitq || errors.len() != scored.len() || slots == 0 || scored.len() <= slots {
+        return top_k_by_score(scored, slots);
+    }
+    let by_estimate = |a: &(u32, f64, f32), b: &(u32, f64, f32)| {
+        b.1.total_cmp(&a.1)
+            .then(a.2.total_cmp(&b.2))
+            .then(a.0.cmp(&b.0))
+    };
+    let mut all: Vec<(u32, f64, f32)> = scored
+        .iter()
+        .zip(errors)
+        .map(|(&(id, s), &e)| (id, s, e))
+        .collect();
+    // The best `pool` estimates, widened while duplicates leave fewer than
+    // `slots` distinct ones among them (each pass is one select).
+    let mut pool = slots.saturating_mul(2);
+    loop {
+        let pool_len = pool.min(all.len());
+        if pool_len < all.len() {
+            all.select_nth_unstable_by(pool_len - 1, by_estimate);
+        }
+        let mut best = all[..pool_len].to_vec();
+        best.sort_unstable_by(by_estimate);
+        let (mut out, mut groups, mut copies) = (Vec::new(), 0usize, 0usize);
+        let mut last: Option<(u64, u32)> = None;
+        let mut complete = pool_len == all.len();
+        for &(id, s, e) in &best {
+            let key = (s.to_bits(), e.to_bits());
+            if last != Some(key) {
+                if groups == slots {
+                    // A new estimate past the last slot: every slot's run
+                    // ended inside the pool.
+                    complete = true;
+                    break;
+                }
+                groups += 1;
+                copies = 0;
+                last = Some(key);
+            }
+            if copies < k {
+                out.push((id, s));
+                copies += 1;
+            }
+        }
+        if complete {
+            return out;
+        }
+        pool = pool.saturating_mul(4);
+    }
+}
+
 fn exact_shortlist_len(
     scored: &[(u32, f64)],
     errors: &[f32],
@@ -11781,11 +11853,11 @@ impl SegmentReader {
         hydration_limit: ShortlistHydrationLimit,
     ) -> Result<(Vec<(u32, f64)>, usize), KoshaError> {
         let factor_len = k.saturating_mul(self.vector_rescore_factor.max(1));
-        let limit = exact_shortlist_len(&probed.scored, &probed.errors, k, factor_len, rabitq);
-        let mut seqs: Vec<_> = top_k_by_score(probed.scored, limit)
-            .into_iter()
-            .map(|(seq, _)| seq)
-            .collect();
+        let mut seqs: Vec<_> =
+            rescore_shortlist(probed.scored, &probed.errors, k, factor_len, rabitq)
+                .into_iter()
+                .map(|(seq, _)| seq)
+                .collect();
         if seqs.is_empty() {
             return Ok((Vec::new(), probed.postings));
         }
@@ -12532,8 +12604,7 @@ impl SegmentReader {
             return scored;
         }
         let factor_len = k.saturating_mul(self.vector_rescore_factor);
-        let shortlist_len = exact_shortlist_len(&scored, errors, k, factor_len, vi.rabitq);
-        let mut shortlist = top_k_by_score(scored, shortlist_len);
+        let mut shortlist = rescore_shortlist(scored, errors, k, factor_len, vi.rabitq);
         if let Some(field) = vi.field.as_deref() {
             let rescored = self.rescore_exact(field, query, &mut shortlist);
             if rescored > 0 {
@@ -19826,7 +19897,9 @@ mod rabitq_duplicate_cluster_tests {
     /// estimates as `VectorPosting::for_each_similarity` emits them, the
     /// shortlist of `rescore_probed_shortlist` (floor `k * 4`, bound
     /// shortlist at the code's epsilon0, cap x8), exact rescore, top `k`.
-    fn probe(q: &[f32], docs: &[Vec<f32>], estimator: RaBitQEstimator) -> Vec<u32> {
+    /// `dedup`: the engine's [`rescore_shortlist`]; `false` is the rule
+    /// before it, where every copy of a block takes a slot.
+    fn probe(q: &[f32], docs: &[Vec<f32>], estimator: RaBitQEstimator, dedup: bool) -> Vec<u32> {
         let rotation = RaBitQRotation::new(DIM);
         let mut centroid = vec![0f32; DIM];
         docs.iter()
@@ -19842,8 +19915,13 @@ mod rabitq_duplicate_cluster_tests {
             scored.push((id as u32, sim.clamp(-1.0, 1.0) as f64));
             errors.push(err);
         }
-        let limit = exact_shortlist_len(&scored, &errors, K, K * 4, true);
-        let exact: Vec<(u32, f64)> = top_k_by_score(scored, limit)
+        let shortlist = if dedup {
+            rescore_shortlist(scored, &errors, K, K * 4, true)
+        } else {
+            let limit = exact_shortlist_len(&scored, &errors, K, K * 4, true);
+            top_k_by_score(scored, limit)
+        };
+        let exact: Vec<(u32, f64)> = shortlist
             .into_iter()
             .map(|(id, _)| {
                 (
@@ -19862,12 +19940,17 @@ mod rabitq_duplicate_cluster_tests {
     #[test]
     #[ignore]
     fn duplicate_block_miss_rate_by_estimator() {
-        let (mut l_only, mut p_only, mut both, mut n) = (0, 0, 0, 0);
+        let (mut l_only, mut p_only, mut both, mut n, mut dedup_misses) = (0, 0, 0, 0, 0);
         for h in 1000..1100u64 {
             for l in 5000..5060u64 {
                 let (q, docs) = posting(h, l, 20, 48);
-                let lm = !tenth_is_high(&probe(&q, &docs, RaBitQEstimator::Lut), 20);
-                let pm = !tenth_is_high(&probe(&q, &docs, RaBitQEstimator::Popcount4), 20);
+                let lm = !tenth_is_high(&probe(&q, &docs, RaBitQEstimator::Lut, false), 20);
+                let pm = !tenth_is_high(&probe(&q, &docs, RaBitQEstimator::Popcount4, false), 20);
+                for e in [RaBitQEstimator::Lut, RaBitQEstimator::Popcount4] {
+                    if !tenth_is_high(&probe(&q, &docs, e, true), 20) {
+                        dedup_misses += 1;
+                    }
+                }
                 n += 1;
                 match (lm, pm) {
                     (true, true) => {
@@ -19882,7 +19965,10 @@ mod rabitq_duplicate_cluster_tests {
                 }
             }
         }
-        println!("n={n} both={both} lut_only={l_only} pop_only={p_only}");
+        println!(
+            "n={n} both={both} lut_only={l_only} pop_only={p_only} \
+             duplicate_aware_misses={dedup_misses}"
+        );
     }
 
     /// Whether the 10th hit is a copy of the true 10th neighbour.
@@ -19890,39 +19976,172 @@ mod rabitq_duplicate_cluster_tests {
         ids.len() == K && (9..9 + high).contains(&(ids[9] as usize))
     }
 
-    /// A duplicate block past the rescore floor defeats the rule, and the
-    /// estimator does not guard it (the duplicate-aware shortlist, #647,
-    /// is the fix).
+    /// A duplicate block is one slot in the rescore shortlist.
     ///
     /// The miss needs the low block's estimate to sit more than both
-    /// bounds above the high block's. The error comes from the 1-bit data
-    /// code, which both estimators share (Popcount4 only adds the query's
-    /// 4-bit rounding in quadrature, ~2% wider here), so they miss on
-    /// nearly the same inputs. Measured over 6,000 direction pairs of this
-    /// fixture (`h` 1000..1100 x `l` 5000..5060, 20 high / 48 low copies,
-    /// `duplicate_block_miss_rate_by_estimator`): LUT misses 24, Popcount4
-    /// 23; 15 both, 9 only LUT, 8 only Popcount4. The pair below is one
-    /// both miss. That Popcount4 passed `knn-085` in the
-    /// replay is one draw of this, not a property to rely on.
+    /// bounds above the high block's, with more copies than the shortlist
+    /// has slots. The error comes from the 1-bit data code, which both
+    /// estimators share (Popcount4 only adds the query's 4-bit rounding in
+    /// quadrature, ~2% wider here), so they miss on nearly the same inputs.
+    /// Measured over 6,000 direction pairs of this fixture (`h` 1000..1100
+    /// x `l` 5000..5060, 20 high / 48 low copies,
+    /// `duplicate_block_miss_rate_by_estimator`) with every copy taking a
+    /// slot: LUT misses 24, Popcount4 23 (15 both). With the duplicate-aware
+    /// shortlist: 0 under either. The pair below is one both missed.
     #[test]
-    fn duplicate_block_past_the_rescore_floor_is_missed_by_either_estimator() {
+    fn duplicate_block_takes_one_rescore_slot_under_either_estimator() {
         let estimators = [RaBitQEstimator::Lut, RaBitQEstimator::Popcount4];
-        // Within the floor (9 + 20 + 20 <= k * 4 = 40): rescued either way.
+        // Within the floor (9 + 20 + 20 <= k * 4 = 40): found either way.
         let (q, docs) = posting(1021, 5041, 20, 20);
         for e in estimators {
-            assert!(tenth_is_high(&probe(&q, &docs, e), 20), "{e:?}");
+            for dedup in [false, true] {
+                assert!(tenth_is_high(&probe(&q, &docs, e, dedup), 20), "{e:?}");
+            }
         }
-        // 48 copies of the over-estimated vector fill the shortlist past
-        // the floor, and the high block is outside both bounds: missed
-        // under the engine rule at epsilon0 1.9 by both estimators.
+        // 48 copies of the over-estimated vector, past the floor, with the
+        // high block outside both bounds: missed by both estimators when
+        // every copy takes a slot ...
         let (q, docs) = posting(1021, 5041, 20, 48);
         for e in estimators {
-            let ids = probe(&q, &docs, e);
+            let ids = probe(&q, &docs, e, false);
             assert!(!tenth_is_high(&ids, 20), "{e:?}: {ids:?}");
             assert!(
                 (9 + 20..9 + 20 + 48).contains(&(ids[9] as usize)),
                 "{e:?}: {ids:?}"
             );
         }
+        // ... and found by both when the block takes one slot.
+        for e in estimators {
+            let ids = probe(&q, &docs, e, true);
+            assert!(tenth_is_high(&ids, 20), "{e:?}: {ids:?}");
+        }
+        // Without duplicates the shortlist is the old one; with them, a
+        // block is one slot of at most k copies, and the slots it frees go
+        // to the next distinct estimates.
+        let distinct: Vec<(u32, f64)> = (0..500).map(|i| (i, 0.9 - i as f64 * 1e-3)).collect();
+        let tight = vec![1e-4f32; 500];
+        let ids = |v: Vec<(u32, f64)>| v.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(rescore_shortlist(distinct.clone(), &tight, K, 40, true)),
+            ids(top_k_by_score(distinct.clone(), 40))
+        );
+        let mut dups = vec![(1000u32, 0.95f64); 100];
+        dups.iter_mut()
+            .enumerate()
+            .for_each(|(i, d)| d.0 += i as u32);
+        dups.extend(distinct);
+        let errors = vec![1e-4f32; 600];
+        // The rule counts the 100 copies (all within bound of the k-th):
+        // 100 slots, the block one of them.
+        let slots = exact_shortlist_len(&dups, &errors, K, 40, true);
+        assert_eq!(slots, 100);
+        let short = ids(rescore_shortlist(dups, &errors, K, 40, true));
+        assert_eq!(
+            short.len(),
+            K + slots - 1,
+            "k copies of the block + 99 distinct"
+        );
+        assert_eq!(short[..K], (1000..1000 + K as u32).collect::<Vec<_>>()[..]);
+        assert_eq!(short[K..], (0..slots as u32 - 1).collect::<Vec<_>>()[..]);
+    }
+
+    /// A block far past the shortlist's x8 cap (1,000 copies over 320
+    /// slots), so the pool widens past its first pass.
+    #[test]
+    fn a_thousand_copy_block_is_one_slot_and_the_pool_widens() {
+        let mut dups: Vec<(u32, f64)> = (0..1000).map(|i| (10_000 + i, 0.95)).collect();
+        dups.extend((0..500).map(|i| (i, 0.9 - i as f64 * 1e-3)));
+        let errors = vec![1e-4f32; dups.len()];
+        let slots = exact_shortlist_len(&dups, &errors, K, 40, true);
+        assert_eq!(slots, 320, "the cap binds");
+        // First pass: 2 x 320 = 640 candidates, all copies of the block.
+        let short: Vec<u32> = rescore_shortlist(dups, &errors, K, 40, true)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(short.len(), K + 319);
+        assert!(short[..K].iter().all(|&id| id >= 10_000));
+        assert_eq!(short[K..], (0..319).collect::<Vec<_>>()[..]);
+    }
+
+    /// Engine level, on a written RaBitQ segment: 1,000 copies of a vector
+    /// 4e-5 below the true 10th neighbour (20 copies), searched with every
+    /// posting probed. The seed is the first whose on-disk codes put more
+    /// than the x8 cap (320) of candidates above every copy of the true
+    /// block by estimate, so a shortlist where each copy takes a slot
+    /// cannot reach it; the probe must still return it.
+    #[test]
+    fn written_segment_finds_the_true_tenth_under_a_block_past_the_cap() {
+        let (high, low) = (20usize, 1000usize);
+        let unit_q = unit(vector(42));
+        for l_seed in 5000..5040u64 {
+            let (q, docs) = posting(1021, l_seed, high, low);
+            let dir = std::env::temp_dir()
+                .join(format!("kosha-rabitq-dup-{}-{l_seed}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let mut w = SegmentWriter::new(SegmentId("dup".into()), dir.clone())
+                .with_vector_store_mode(VectorStoreMode::Sidecar)
+                .with_vector_quantization(
+                    VectorQuantizationConfig::default()
+                        .with_field("emb", VectorQuantization::RaBitQ),
+                );
+            for (i, d) in docs.iter().enumerate() {
+                w.add_document(
+                    DocumentId(format!("d{i:05}")),
+                    vec![Field::vector("emb", d.clone())],
+                );
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            // Estimates exactly as the probe makes them, from the files.
+            let idx = fs::read(dir.join("vector.idx")).unwrap();
+            let (dim, _, version) = parse_vector_idx_header(&idx).unwrap();
+            let postings =
+                parse_vector_offsets(&fs::read(dir.join("vector.offsets")).unwrap(), dim, version)
+                    .unwrap();
+            let query = rabitq_query_for(&unit_q);
+            let mut estimates = Vec::new();
+            for p in &postings {
+                let bytes = &idx[p.offset as usize..p.offset as usize + p.length as usize];
+                let VectorPosting::RaBitQ {
+                    code_bytes,
+                    ids,
+                    codes,
+                    bits,
+                } = decode_posting_entries(bytes, dim, version)
+                else {
+                    panic!("RaBitQ column");
+                };
+                let centroid_dot = kosha_vector_spfresh::dot(&unit_q, &p.centroid);
+                for (i, (&id, code)) in ids.iter().zip(&codes).enumerate() {
+                    let entry = &bits[i * code_bytes..(i + 1) * code_bytes];
+                    estimates.push((id as usize, query.estimate(code, entry, centroid_dot).0));
+                }
+            }
+            let is_high = |id: usize| (9..9 + high).contains(&id);
+            let best_high = estimates
+                .iter()
+                .filter(|(id, _)| is_high(*id))
+                .map(|(_, e)| *e)
+                .fold(f32::MIN, f32::max);
+            let above = estimates.iter().filter(|(_, e)| *e > best_high).count();
+            if above <= 320 {
+                fs::remove_dir_all(&dir).ok();
+                continue;
+            }
+            let reader = SegmentReader::open(dir.clone()).unwrap();
+            let (hits, _) = reader
+                .knn_search_within_filtered("emb", &q, K, f32::MAX, usize::MAX, None)
+                .expect("lazy index")
+                .unwrap();
+            let ids: Vec<usize> = hits.iter().map(|(id, _)| *id as usize).collect();
+            assert_eq!(ids[..9], (0..9).collect::<Vec<_>>()[..], "{ids:?}");
+            assert!(
+                is_high(ids[9]),
+                "{above} candidates above the true block: {ids:?}"
+            );
+            fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        panic!("no seed put the block above the true one past the cap");
     }
 }
