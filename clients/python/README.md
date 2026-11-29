@@ -246,8 +246,10 @@ time; nothing is stored on disk and any replica can serve any request (stateless
 HTTP, JSON responses). Each tool call builds its own client with the caller's key, so the
 server needs no `KOSHA_API_KEY`. All tools are registered, and the token's scopes decide what
 a call may do: `kosha:read` (search, read and account tools), `kosha:write` (`index_documents`,
-`branch`, `create_index`, `delete_index`, `create_api_key`) and `kosha:billing` (`usage`,
-`billing_link`). A call outside them returns `permission_denied`. `GET /healthz` answers
+`branch`, `create_index`, `delete_index`) and `kosha:billing` (`usage`, `billing_link`, and
+the Checkout link in a `payment_required` or `quota_exceeded` error). `create_api_key` needs
+both `kosha:write` and `kosha:billing`, since the key outlives the grant. A call outside them
+returns `permission_denied`. `GET /healthz` answers
 `ok`. Install with the `hosted` extra (`pip install 'kosha-client[hosted]'`), which adds
 `pyjwt[crypto]`.
 

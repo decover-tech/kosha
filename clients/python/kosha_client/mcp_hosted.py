@@ -129,7 +129,9 @@ class JwtGrantVerifier:
         if key_resolver is None:
             import jwt
 
-            jwks = jwt.PyJWKClient(jwks_url or _jwks_url(issuer), cache_keys=True, lifespan=300)
+            # The JWK set is cached for five minutes as a whole; per-key
+            # caching (`cache_keys`) would keep trusting a removed key.
+            jwks = jwt.PyJWKClient(jwks_url or _jwks_url(issuer), cache_keys=False, lifespan=300)
             key_resolver = lambda token: jwks.get_signing_key_from_jwt(token).key  # noqa: E731
         self.issuer = issuer
         self.audiences = list(audiences)
@@ -145,7 +147,9 @@ class JwtGrantVerifier:
             self._key(token),
             algorithms=list(ALGORITHMS),
             audience=self.audiences,
-            issuer=self.issuer,
+            # The metadata advertises the issuer with a trailing slash
+            # (pydantic URL normalization); accept either form.
+            issuer=[self.issuer.rstrip("/"), self.issuer.rstrip("/") + "/"],
             leeway=self.leeway,
             options={"require": ["exp", "iss", "aud", "grant"]},
         )

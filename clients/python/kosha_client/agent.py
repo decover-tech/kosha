@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
 from typing import Any
 
 from .native import KoshaConfigError, _is_descending, ns_path, sort_value_of
@@ -332,8 +333,11 @@ class AgentTools:
         return {"index": name, "deleted": bool(res.get("acknowledged", True))}
 
     def usage(self) -> dict:
-        """Metered usage this period, total and per index (``GET /v1/usage``)."""
-        res = self._transport.request("GET", "v1/usage")
+        """Metered usage this billing period (the UTC calendar month to
+        date), total and per index (``GET /v1/usage``)."""
+        now = datetime.now(timezone.utc)
+        start = int(now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
+        res = self._transport.request("GET", f"v1/usage?from={start}")
         return {k: res[k] for k in ("tenant", "from", "to", "total", "namespaces") if k in res}
 
     def billing_link(self, kind: str = "auto", return_url: str | None = None) -> dict:
@@ -366,7 +370,7 @@ class AgentTools:
         it to those namespaces; ``expires_at`` is Unix seconds. The secret is
         in the result once and cannot be read again."""
         body: dict[str, Any] = {"description": description, "scopes": list(scopes or ["read"])}
-        if indexes:
+        if indexes is not None:
             body["namespaces"] = list(indexes)
         if expires_at is not None:
             body["expires_at"] = int(expires_at)

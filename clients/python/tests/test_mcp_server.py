@@ -37,7 +37,7 @@ class FakeTransport:
 
     def request(self, method, path, body=None, headers=None):  # noqa: ANN001
         self.calls.append((method, path, body))
-        answer = self.routes.get((method, path))
+        answer = self.routes.get((method, path.split("?")[0]))
         if isinstance(answer, Exception):
             raise answer
         if answer is not None:
@@ -132,11 +132,16 @@ def test_account_and_index_tools():
     assert tr.calls[-1] == ("POST", "v1/namespaces", {"namespace": "notes"})
     assert call(s, "delete_index", {"index": "notes"})[2] == {"index": "notes", "deleted": True}
     assert call(s, "usage", {})[2]["total"] == {"queries": 2}
+    assert tr.calls[-1][1].startswith("v1/usage?from=")
     # auto: no billing customer yet, so the portal 404s and checkout answers.
     assert call(s, "billing_link", {})[2] == {"kind": "checkout", "url": "https://checkout.test/cs_1"}
     out = call(s, "create_api_key", {"scopes": ["read"], "indexes": ["docs"]})[2]
     assert out["api_key"] == "sk-new"
     assert tr.calls[-1][2] == {"description": "", "scopes": ["read"], "namespaces": ["docs"]}
+    # An explicit empty list is passed on (the server refuses it), never
+    # dropped into a tenant-wide key.
+    call(s, "create_api_key", {"indexes": []})
+    assert tr.calls[-1][2]["namespaces"] == []
 
 
 def test_account_with_billing_off():
@@ -295,7 +300,13 @@ def hosted(keypair):
 
     def tools_for_key(api_key):
         keys_seen.append(api_key)
-        return make_tools({("GET", "v1/namespaces"): {"namespaces": [{"name": api_key}]}})[0]
+        return make_tools(
+            {
+                ("GET", "v1/namespaces"): {"namespaces": [{"name": api_key}]},
+                ("POST", "v1/namespaces/docs/documents"): api_error(402, "payment_required"),
+                ("POST", "v1/billing/checkout"): {"id": "cs", "url": "https://checkout.test/cs"},
+            }
+        )[0]
 
     s = build_server(
         None,
@@ -438,3 +449,33 @@ def test_grant_exchange_wire_format(monkeypatch):
     assert sent[0].get_method() == "POST"
     with pytest.raises(mcp_hosted.GrantRevoked):
         ex.key_for("gone")
+
+
+def test_create_api_key_needs_write_and_billing(hosted, keypair):
+    client, keys_seen, _ = hosted
+    private, _ = keypair
+    r = rpc(client, token(private), params={"name": "create_api_key", "arguments": {}})
+    result = r.json()["result"]
+    assert result["isError"]
+    assert result["content"][0]["text"].startswith("permission_denied: ")
+    assert "kosha:billing" in result["content"][0]["text"]
+    assert keys_seen == []
+
+
+def test_checkout_link_only_with_billing_scope(hosted, keypair):
+    client, _, _ = hosted
+    private, _ = keypair
+    args = {"name": "index_documents", "arguments": {"documents": [{"id": "1", "fields": {}}]}}
+    result = rpc(client, token(private), params=args).json()["result"]
+    assert result["isError"]
+    assert result["content"][0]["text"].startswith("payment_required: ")
+    assert "checkout.test" not in result["content"][0]["text"]
+    billing = token(private, scope="kosha:read kosha:write kosha:billing")
+    result = rpc(client, billing, params=args).json()["result"]
+    assert "https://checkout.test/cs" in result["content"][0]["text"]
+
+
+def test_issuer_with_trailing_slash_is_accepted(hosted, keypair):
+    client, _, _ = hosted
+    private, _ = keypair
+    assert list_indexes(client, token(private, iss=ISSUER + "/")).status_code == 200
