@@ -1,0 +1,33 @@
+# Billing on staging: the plans catalog and the Stripe test-mode secrets for
+# ingest, query and indexer. Every pod validates billing settings at
+# startup (KOSHA_BILLING_PROVIDER=stripe refuses to start without
+# KOSHA_STRIPE_API_KEY), so all three get the same values.
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: billing-plans
+    configMap:
+      name: kosha-stage-plans
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts/-
+  value:
+    name: billing-plans
+    mountPath: /etc/kosha/plans
+    readOnly: true
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: KOSHA_STRIPE_API_KEY
+    valueFrom:
+      secretKeyRef:
+        name: kosha-secret
+        key: stripe-api-key
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: KOSHA_STRIPE_WEBHOOK_SECRET
+    valueFrom:
+      secretKeyRef:
+        name: kosha-secret
+        key: stripe-webhook-secret
+        optional: true

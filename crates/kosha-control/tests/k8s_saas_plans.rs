@@ -107,3 +107,23 @@ fn launch_prices() {
         6_750
     );
 }
+
+/// Staging (`k8s/stage`) runs billing in Stripe test mode on a cell shared
+/// with internal tenants. Its catalog must be the SaaS one minus
+/// `default_plan`, so tenants without a billing account stay unbilled while
+/// kosha-web signups (put on `unpaid` explicitly) see the real prices.
+#[test]
+fn stage_catalog_is_saas_without_default_plan() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |p: &str| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(root.join(p)).expect(p)).expect(p)
+    };
+    let stage_text = std::fs::read_to_string(root.join("k8s/stage/billing-plans.json")).unwrap();
+    let stage = Catalog::parse(&stage_text).expect("valid stage catalog");
+    assert_eq!(stage.default_plan, None);
+    assert_eq!(stage.upgrade_plan.as_deref(), Some("launch"));
+
+    let mut saas = read("k8s/saas/billing-plans.json");
+    saas.as_object_mut().unwrap().remove("default_plan");
+    assert_eq!(read("k8s/stage/billing-plans.json"), saas);
+}
