@@ -518,6 +518,9 @@ class AsyncTransport(_BaseTransport):
 
         if conn is None:
             conn = await self._open_connection(scheme, host, port, proxy_url)
+            if self._closed:
+                conn.close_nowait()
+                raise RuntimeError("AsyncTransport is closed")
             self._pool.track_active(conn)
 
         state["conn"] = conn
