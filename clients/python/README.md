@@ -327,6 +327,7 @@ returns `permission_denied`. `GET /healthz` answers
 | `semantic_search` | `POST /search` with `knn` | `query` (server-side embedder) or `vector`; `hybrid` fuses BM25 and kNN with RRF. |
 | `filter` | `POST /search` with only `filter` | Unscored; with `sort`, a full page returns `next_search_after` for the next one (`_id` breaks ties). |
 | `glob` | `POST /search` with a `glob` filter on `path`, sorted by `path` | `/contracts/**/*.pdf`; `case_insensitive`; hits are `id` and `path` unless `include_fields` names more; pages with `next_search_after`. |
+| `ls` | `POST /search` with a `prefix` filter on `path`, sorted by `path` | Lists immediate subdirectories (with document counts) and direct files under `prefix` (default `/`); composes with an optional `filter`. |
 | `read` | `POST /read` | By `id` or `path`: whole, `start_line`/`end_line`, `page` or `byte_start`/`byte_end`. `field` defaults to `body` (`AgentTools(text_field=...)`), where `kosha-ingest` stores text. Over `max_bytes` (64 KiB) it is `truncated`: read on from `byte_end`. |
 | `count` | `POST /search`, `max_results: 0`, `exact_total_hits` | Returns `{"count", "relation"}`. |
 | `aggregate` | `POST /search` with `aggs` | No hits returned. |

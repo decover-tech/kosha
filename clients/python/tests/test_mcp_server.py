@@ -20,6 +20,7 @@ READ_TOOLS = [
     "glob",
     "list_branches",
     "list_indexes",
+    "ls",
     "read",
     "search",
     "semantic_search",
