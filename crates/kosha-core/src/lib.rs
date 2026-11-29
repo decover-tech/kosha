@@ -2489,7 +2489,9 @@ pub fn observe_local_removals(observer: fn(&std::path::Path)) -> bool {
 }
 
 /// `path` (a file or a directory under the local cache root) was just
-/// removed. Call after the removal, whether or not it fully succeeded.
+/// removed. Call after the removal, whether or not it fully succeeded,
+/// and while holding no lock other threads wait on: the observer takes
+/// its own lock.
 pub fn note_local_removal(path: &std::path::Path) {
     if let Some(observer) = LOCAL_REMOVAL_OBSERVER.get() {
         observer(path);

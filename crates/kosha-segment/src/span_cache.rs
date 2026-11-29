@@ -441,12 +441,18 @@ pub fn note_span_written(dir: &Path, start: u64, end: u64, before: Option<System
         return;
     }
     let gen = listing_gen(dir);
+    // Stat before taking the lock: no syscall under it, so a slow disk
+    // never holds up every reader (nor the disk cache's removals, which
+    // report through it). A change landing between this stat and the lock
+    // only makes `after` older than the directory: either its report
+    // follows (and is applied to, or drops, this listing), or the next
+    // reader finds the mtime moved and lists.
+    let after = dir_mtime(dir);
     let (garbage, relist_at, seen) = {
         let mut cache = listing_cache()
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         gen.fetch_add(1, Ordering::Relaxed);
-        let after = dir_mtime(dir);
         // A copy: readers may share the old vector.
         let added = match (cache.map.get(dir), before) {
             (Some((at, spans, _)), Some(before)) if *at == before => {
@@ -483,12 +489,18 @@ pub fn note_span_written(dir: &Path, start: u64, end: u64, before: Option<System
 /// Cache `listed`, taken after `dir`'s mtime was `at` and its generation
 /// `seen`, unless either moved since: a reported change (the generation)
 /// or any other (the mtime) may have landed after the listing passed it.
+/// The mtime is checked before the lock (no syscall under it); a change
+/// after that check is caught like any change to a cached listing: by
+/// its report, or by the mtime on the next load.
 fn store_unless_changed(listed: SpanIndex, at: SystemTime, gen: &AtomicU64, seen: u64) {
+    if dir_mtime(&listed.dir) != Some(at) {
+        return;
+    }
     let garbage = {
         let mut cache = listing_cache()
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        if gen.load(Ordering::Relaxed) != seen || dir_mtime(&listed.dir) != Some(at) {
+        if gen.load(Ordering::Relaxed) != seen {
             return;
         }
         cache.store(
