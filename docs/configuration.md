@@ -396,7 +396,10 @@ What is recorded:
 `GET /v1/usage` (the caller's tenant) and `GET /v1/admin/usage[?tenant=]` (admin key) summarize the
 raw events over `?from=&to=` (Unix seconds, `to` exclusive; default the last 30 days). The summary
 adds `bytes_queried`, the billing meter for query volume: each search priced at its namespace's
-`stored_bytes` snapshot current at that hour. It does not depend on what the search read, so it is
+`stored_bytes` snapshot current at that hour. `billable_bytes_queried` is the same with each search
+counted on the curve of "Billing" (a 1.28 GB floor, discounts above 32 GB and 128 GB), and
+`billable_bytes_written` sums each write request's billed bytes (a 10 KB floor and a batch discount),
+which a write records next to `bytes_written`. It does not depend on what the search read, so it is
 the same for whole-file, ranged and fully cached searches. `stored_byte_hours` is the sum of the
 hourly snapshots in the window; an hour with no writer running has no snapshot and contributes
 nothing (`stored_snapshots` counts the hours that did). `vector_dimensions_written` is summed.
@@ -545,11 +548,22 @@ binary out before the file.
 - `kind` is `free` (included amounts are hard limits, nothing is charged), `usage` (use above the
   included amount is charged) or `enterprise` (rated like `usage`, never restricted automatically
   for non-payment).
-- `meters` prices the billable meters: `queries`, `bytes_queried`, `bytes_written` (see "Usage
-  metering"), `stored_bytes`, the average bytes stored over the month (byte-hours divided by the
-  hours in the month), and `vector_dimensions`, the average vector dimensions stored, likewise. On
-  a free plan `stored_bytes` and `vector_dimensions` are compared with what is stored now. The first `included` are free; the rest cost `unit_price_cents` per `unit`.
-  A meter a plan does not list is neither charged nor limited.
+- `meters` prices the billable meters: `queries`, `bytes_queried`, `bytes_written`,
+  `bytes_returned` (see "Usage metering"), `stored_bytes`, the average bytes stored over the month
+  (byte-hours divided by the hours in the month), `vector_dimensions`, the average vector dimensions
+  stored, likewise, and the two curve-priced meters below. On a free plan `stored_bytes` and
+  `vector_dimensions` are compared with what is stored now. The first `included` are free; the rest
+  cost `unit_price_cents` per `unit`. A meter a plan does not list is neither charged nor limited.
+- `billable_bytes_queried` counts each search at its namespace's size like `bytes_queried`, but at
+  least 1.28 GB, and only 20% of the part between 32 GB and 128 GB and 4% of the part above
+  128 GB. `billable_bytes_written` counts each write request's logical bytes with a 10 KB floor,
+  less a batch discount of `min(0.5, max(0, 0.2 * (log10(KB) - 1)))` (50% from about 3.2 MB).
+  Sizes are decimal (1 GB = 10^9 bytes). Writes metered by a binary older than #617 carry no
+  `billable_bytes_written`.
+- `minimum_cents` is the least a month costs on the plan. When its lines (base fee included) add
+  up to less, a `minimum` line makes up the difference; usage above it is charged as usual, unlike
+  `base_fee_cents`, which is charged on top. Both are prorated over the part of a month spent on
+  the plan. A free plan can have neither.
 - `limits` are the plan's tenant quota defaults, with the fields of a plan in
   `KOSHA_TENANT_LIMITS_FILE` ("Tenant limits"). Where that file also gives the tenant a limit, the
   file wins, field by field.
@@ -655,8 +669,10 @@ closes only last month, so turning it on does not invoice history; close older m
 `{error, reason, plan, state}`:
 
 - `free_tier_exceeded` (also `meter`, `used`, `included`): on a free plan, a meter's month-to-date
-  use has reached its included amount. `queries` and `bytes_queried` block searches;
-  `bytes_written` and `stored_bytes` (what is stored now) block writes. Moving the tenant to a paid
+  use has reached its included amount. `queries`, `bytes_queried`, `billable_bytes_queried` and
+  `bytes_returned` block searches; `bytes_written`, `billable_bytes_written`, `stored_bytes` (what
+  is stored now) and `vector_dimensions` block writes. A meter included at 0 blocks from the first
+  request, which is how the SaaS overlay's `unpaid` plan requires a card before any use. Moving the tenant to a paid
   plan (`POST /v1/admin/billing/accounts`, `{"tenant", "plan"}`) lifts it, as does the next month.
 - `billing_read_only`: an invoice is `read_only_after_days` past due. Writes are refused; searches
   and deletes are not.

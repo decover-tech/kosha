@@ -1,3 +1,41 @@
 {
-  "plans": {}
+  "default_plan": "unpaid",
+  "upgrade_plan": "launch",
+  "plans": {
+    "unpaid": {
+      "kind": "free",
+      "meters": {
+        "queries": {},
+        "billable_bytes_written": {},
+        "stored_bytes": {}
+      }
+    },
+    "launch": {
+      "kind": "usage",
+      "minimum_cents": 800,
+      "meters": {
+        "stored_bytes": {"unit": 10000000000, "unit_price_cents": 165},
+        "billable_bytes_written": {"unit": 1000000000, "unit_price_cents": 100},
+        "billable_bytes_queried": {"unit": 1000000000000000, "unit_price_cents": 50}
+      }
+    },
+    "scale": {
+      "kind": "usage",
+      "minimum_cents": 12800,
+      "meters": {
+        "stored_bytes": {"unit": 10000000000, "unit_price_cents": 165},
+        "billable_bytes_written": {"unit": 1000000000, "unit_price_cents": 100},
+        "billable_bytes_queried": {"unit": 1000000000000000, "unit_price_cents": 50}
+      }
+    },
+    "enterprise": {
+      "kind": "enterprise",
+      "minimum_cents": 204800,
+      "meters": {
+        "stored_bytes": {"unit": 1000000000000, "unit_price_cents": 22275},
+        "billable_bytes_written": {"unit": 1000000000, "unit_price_cents": 135},
+        "billable_bytes_queried": {"unit": 100000000000000000, "unit_price_cents": 6750}
+      }
+    }
+  }
 }

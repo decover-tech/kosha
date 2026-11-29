@@ -15,10 +15,16 @@
 //! [`BillingPeriod`]) into invoice line items. Money is integer cents; each
 //! line is rounded half up, and an invoice's total is the sum of its lines,
 //! so the total a payment provider computes from the lines is the same
-//! number. The four billable meters ([`billable`]) come from the usage
-//! summary of #348: `queries`, `bytes_queried`, `bytes_written`, and
+//! number. The billable meters ([`billable`]) come from the usage summary
+//! of #348: `queries`, `bytes_queried`, `bytes_written`, `bytes_returned`,
 //! `stored_bytes` (the average bytes stored over the month, i.e. byte-hours
-//! divided by the hours in the month).
+//! divided by the hours in the month), `vector_dimensions`, and the two
+//! curve-priced meters `billable_bytes_queried` and `billable_bytes_written`
+//! (see `usage::billable_bytes_queried` and `usage::billable_write_bytes`).
+//!
+//! A plan may have a monthly minimum ([`Plan::minimum_cents`]): when its
+//! lines add up to less, a `minimum` line makes up the difference. Unlike
+//! the base fee it is not charged on top of usage.
 //!
 //! # Free tier and non-payment
 //!
@@ -92,21 +98,36 @@ pub mod billable {
     pub const BYTES_QUERIED: &str = "bytes_queried";
     /// Logical bytes of accepted document writes.
     pub const BYTES_WRITTEN: &str = "bytes_written";
+    /// For each search, [`crate::usage::billable_bytes_queried`] of its
+    /// namespace's size: a 1.28 GB floor and discounts above 32 GB and
+    /// 128 GB.
+    pub const BILLABLE_BYTES_QUERIED: &str = "billable_bytes_queried";
+    /// For each write request, [`crate::usage::billable_write_bytes`] of
+    /// its logical bytes: a 10 KB floor and a batch discount.
+    pub const BILLABLE_BYTES_WRITTEN: &str = "billable_bytes_written";
+    /// Bytes of search responses.
+    pub const BYTES_RETURNED: &str = "bytes_returned";
     /// Average bytes stored over the period.
     pub const STORED_BYTES: &str = "stored_bytes";
     /// Average vector dimensions stored over the period (dimension-hours
     /// divided by the hours in the period), like `stored_bytes`.
     pub const VECTOR_DIMENSIONS: &str = "vector_dimensions";
     /// Every meter a plan may price.
-    pub const ALL: [&str; 5] = [
+    pub const ALL: [&str; 8] = [
         QUERIES,
         BYTES_QUERIED,
+        BILLABLE_BYTES_QUERIED,
         BYTES_WRITTEN,
+        BILLABLE_BYTES_WRITTEN,
+        BYTES_RETURNED,
         STORED_BYTES,
         VECTOR_DIMENSIONS,
     ];
     /// The invoice line of a plan's monthly base fee (not a meter).
     pub const BASE_FEE: &str = "base_fee";
+    /// The invoice line that brings a period up to the plan's monthly
+    /// minimum (not a meter).
+    pub const MINIMUM: &str = "minimum";
 }
 
 const DAY_MS: u64 = 86_400_000;
@@ -286,6 +307,12 @@ pub struct Plan {
     /// Charged once per period, whatever the usage.
     #[serde(default)]
     pub base_fee_cents: u64,
+    /// The least a period costs. When the period's lines (base fee
+    /// included) add up to less, a [`billable::MINIMUM`] line makes up the
+    /// difference; usage above it is charged as usual. Prorated like the
+    /// base fee when the plan covers part of a period.
+    #[serde(default)]
+    pub minimum_cents: u64,
     /// Terms per billable meter ([`billable::ALL`]). A meter not listed is
     /// neither charged nor limited.
     #[serde(default)]
@@ -434,6 +461,9 @@ impl Catalog {
             if plan.kind == PlanKind::Free && plan.base_fee_cents != 0 {
                 return Err(format!("plan {name:?}: a free plan cannot have a base fee"));
             }
+            if plan.kind == PlanKind::Free && plan.minimum_cents != 0 {
+                return Err(format!("plan {name:?}: a free plan cannot have a minimum"));
+            }
             let q = &plan.limits;
             for (field, rate) in [
                 ("qps", q.qps),
@@ -473,7 +503,13 @@ impl Catalog {
 pub struct UsageTotals {
     pub queries: u64,
     pub bytes_queried: u64,
+    #[serde(default)]
+    pub billable_bytes_queried: u64,
     pub bytes_written: u64,
+    #[serde(default)]
+    pub billable_bytes_written: u64,
+    #[serde(default)]
+    pub bytes_returned: u64,
     pub stored_byte_hours: u64,
     /// Bytes stored now: the sum of each namespace's latest snapshot.
     pub stored_bytes_latest: u64,
@@ -493,7 +529,10 @@ impl UsageTotals {
         Self {
             queries: total.queries,
             bytes_queried: total.bytes_queried,
+            billable_bytes_queried: total.billable_bytes_queried,
             bytes_written: total.bytes_written,
+            billable_bytes_written: total.billable_bytes_written,
+            bytes_returned: total.bytes_returned,
             stored_byte_hours: total.stored_byte_hours,
             stored_bytes_latest: total.stored_bytes_latest.unwrap_or(0),
             vector_dimension_hours: total.vector_dimension_hours,
@@ -507,7 +546,10 @@ impl UsageTotals {
         match meter {
             billable::QUERIES => self.queries,
             billable::BYTES_QUERIED => self.bytes_queried,
+            billable::BILLABLE_BYTES_QUERIED => self.billable_bytes_queried,
             billable::BYTES_WRITTEN => self.bytes_written,
+            billable::BILLABLE_BYTES_WRITTEN => self.billable_bytes_written,
+            billable::BYTES_RETURNED => self.bytes_returned,
             billable::STORED_BYTES => self.stored_byte_hours / period_hours.max(1),
             billable::VECTOR_DIMENSIONS => self.vector_dimension_hours / period_hours.max(1),
             _ => 0,
@@ -585,7 +627,28 @@ pub fn rate(plan: &Plan, totals: &UsageTotals, period_hours: u64) -> Vec<LineIte
             plan: None,
         });
     }
+    if let Some(line) = minimum_line(plan.minimum_cents, &lines, None) {
+        lines.push(line);
+    }
     lines
+}
+
+/// The line that brings `lines` up to `minimum_cents`, or `None` when they
+/// already reach it (or there is no minimum).
+fn minimum_line(minimum_cents: u64, lines: &[LineItem], plan: Option<&str>) -> Option<LineItem> {
+    let short = minimum_cents
+        .checked_sub(total_cents(lines))
+        .filter(|c| *c > 0)?;
+    Some(LineItem {
+        meter: billable::MINIMUM.to_string(),
+        quantity: 1,
+        included: 0,
+        billable: 1,
+        unit: 1,
+        unit_price_cents: short,
+        amount_cents: short,
+        plan: plan.map(str::to_string),
+    })
 }
 
 /// One stretch of a period spent on one plan (see "Plan changes inside a
@@ -714,6 +777,7 @@ pub fn rate_prorated(
     }
     let mut lines = Vec::new();
     for (name, plan, totals, ms) in stretches {
+        let stretch_start = lines.len();
         if plan.base_fee_cents > 0 {
             let amount = prorate(plan.base_fee_cents, *ms, period_ms);
             lines.push(LineItem {
@@ -741,6 +805,10 @@ pub fn rate_prorated(
                 amount_cents: charge_cents(billable, terms.unit, terms.unit_price_cents),
                 plan: Some(name.to_string()),
             });
+        }
+        let minimum = prorate(plan.minimum_cents, *ms, period_ms);
+        if let Some(line) = minimum_line(minimum, &lines[stretch_start..], Some(name)) {
+            lines.push(line);
         }
     }
     lines
@@ -899,9 +967,15 @@ impl TenantStanding {
             _ => {}
         }
         let restricted: &[&str] = match operation {
-            Operation::Query => &[billable::QUERIES, billable::BYTES_QUERIED],
+            Operation::Query => &[
+                billable::QUERIES,
+                billable::BYTES_QUERIED,
+                billable::BILLABLE_BYTES_QUERIED,
+                billable::BYTES_RETURNED,
+            ],
             Operation::Write => &[
                 billable::BYTES_WRITTEN,
+                billable::BILLABLE_BYTES_WRITTEN,
                 billable::STORED_BYTES,
                 billable::VECTOR_DIMENSIONS,
             ],
@@ -2438,6 +2512,7 @@ mod tests {
                 r#"{"p": {"kind": "free", "base_fee_cents": 1}}"#,
                 "base fee",
             ),
+            (r#"{"p": {"kind": "free", "minimum_cents": 1}}"#, "minimum"),
             (
                 r#"{"p": {"kind": "usage", "limits": {"qps": 0}}}"#,
                 "positive",
@@ -2518,6 +2593,109 @@ mod tests {
         // A free plan rates to zero whatever the usage.
         let free = catalog.plan("free").unwrap();
         assert_eq!(total_cents(&rate(free, &totals, 744)), 0);
+    }
+
+    fn launch_catalog() -> Catalog {
+        Catalog::parse(
+            r#"{
+              "default_plan": "unpaid",
+              "upgrade_plan": "launch",
+              "plans": {
+                "unpaid": {"kind": "free",
+                           "meters": {"queries": {}, "billable_bytes_written": {},
+                                      "stored_bytes": {}}},
+                "launch": {"kind": "usage", "minimum_cents": 800,
+                           "meters": {
+                             "billable_bytes_written": {"unit": 1000000000, "unit_price_cents": 100},
+                             "billable_bytes_queried": {"unit": 1000000000000000, "unit_price_cents": 50},
+                             "stored_bytes": {"unit": 10000000000, "unit_price_cents": 165}}}
+              }
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_monthly_minimum_tops_up_usage_below_it_and_nothing_above_it() {
+        let catalog = launch_catalog();
+        let launch = catalog.plan("launch").unwrap();
+        // 0.5 GB written = 50 cents: the minimum line adds 750.
+        let light = UsageTotals {
+            billable_bytes_written: 500_000_000,
+            ..Default::default()
+        };
+        let lines = rate(launch, &light, 720);
+        let minimum = lines.iter().find(|l| l.meter == "minimum").unwrap();
+        assert_eq!(minimum.amount_cents, 750);
+        assert_eq!(total_cents(&lines), 800);
+        // No usage at all: the whole minimum.
+        assert_eq!(
+            total_cents(&rate(launch, &UsageTotals::default(), 720)),
+            800
+        );
+        // 20 GB written and 100 GB stored all month = 2000 + 1650: no minimum line.
+        let heavy = UsageTotals {
+            billable_bytes_written: 20_000_000_000,
+            stored_byte_hours: 100_000_000_000 * 720,
+            ..Default::default()
+        };
+        let lines = rate(launch, &heavy, 720);
+        assert!(lines.iter().all(|l| l.meter != "minimum"));
+        assert_eq!(total_cents(&lines), 3650);
+    }
+
+    #[test]
+    fn the_minimum_is_prorated_over_the_part_of_the_month_on_the_plan() {
+        let catalog = launch_catalog();
+        let unpaid = catalog.plan("unpaid").unwrap();
+        let launch = catalog.plan("launch").unwrap();
+        let period_ms = 30 * DAY_MS;
+        // Unpaid for the first half, launch for the second, no usage.
+        let lines = rate_prorated(
+            &[
+                ("unpaid", unpaid, UsageTotals::default(), period_ms / 2),
+                ("launch", launch, UsageTotals::default(), period_ms / 2),
+            ],
+            720,
+            period_ms,
+        );
+        let minimum: Vec<_> = lines.iter().filter(|l| l.meter == "minimum").collect();
+        assert_eq!(minimum.len(), 1);
+        assert_eq!(minimum[0].amount_cents, 400);
+        assert_eq!(minimum[0].plan.as_deref(), Some("launch"));
+        assert_eq!(total_cents(&lines), 400);
+    }
+
+    #[test]
+    fn curve_priced_meters_are_billed_and_an_unpaid_plan_blocks_writes() {
+        let catalog = launch_catalog();
+        let launch = catalog.plan("launch").unwrap();
+        // 10M searches of a 1 GB namespace: 10M x 1.28 GB = 12.8 PB = 640 cents.
+        let totals = UsageTotals {
+            billable_bytes_queried: 10_000_000 * 1_280_000_000,
+            ..Default::default()
+        };
+        let lines = rate(launch, &totals, 720);
+        let queried = lines
+            .iter()
+            .find(|l| l.meter == "billable_bytes_queried")
+            .unwrap();
+        assert_eq!(queried.amount_cents, 640);
+        assert_eq!(total_cents(&lines), 800);
+
+        // Every meter of the unpaid plan includes nothing: writes and
+        // searches are refused from the first request.
+        let unpaid = catalog.plan("unpaid").unwrap();
+        let standing = TenantStanding {
+            plan: "unpaid".into(),
+            kind: PlanKind::Free,
+            state: AccountState::Active,
+            free_tier_exceeded: free_tier_excess(unpaid, &UsageTotals::default()),
+            oldest_unpaid_due_ms: None,
+        };
+        assert!(standing.block(Operation::Write).is_some());
+        assert!(standing.block(Operation::Query).is_some());
+        assert!(standing.block(Operation::Account).is_none());
     }
 
     #[test]

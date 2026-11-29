@@ -383,10 +383,12 @@ customer.
 | Console | `KOSHA_CONSOLE=on`, `KOSHA_SIGNUP=off` until a mailer (`KOSHA_MAILER=smtp`) and paid plans exist |
 | Roles and HA | ingest (1, `Recreate`), query (3 to 12 via HPA, zone spread, PDB `minAvailable: 2`), indexer (1) |
 
-`billing-plans.json` ships empty and the `saas-default` limits are
-conservative guardrails: both wait on the pricing hypothesis (TODO in the
-decision record). Edit them in place; pods reload both files without a
-restart.
+`billing-plans.json` holds the launch prices (`unpaid` default plan, then
+`launch`, `scale`, `enterprise`; see the decision record), and the
+`saas-default` limits are conservative guardrails. Edit them in place; pods
+reload both files without a restart. A catalog that uses `minimum_cents` or
+the `billable_*` meters needs a binary with #615-#618: roll the binary out
+before the file.
 
 **Before installing**, in addition to the [fresh-install
 prerequisites](#fresh-install-on-an-existing-cluster):

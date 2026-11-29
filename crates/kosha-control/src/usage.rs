@@ -36,6 +36,11 @@ pub mod meter {
     /// Logical bytes of the documents in an accepted write: for each
     /// document its id, plus each field's name and value as submitted.
     pub const BYTES_WRITTEN: &str = "bytes_written";
+    /// What an accepted write request is billed for: its `bytes_written`
+    /// with a floor of [`super::WRITE_FLOOR_BYTES`] and the batch discount
+    /// of [`super::billable_write_bytes`]. One value per request, so the
+    /// discount follows the size of each request, not of the hour.
+    pub const BILLABLE_BYTES_WRITTEN: &str = "billable_bytes_written";
     /// Documents in an accepted write.
     pub const DOCUMENTS_WRITTEN: &str = "documents_written";
     /// Vector dimensions in an accepted write: each flat vector's
@@ -71,6 +76,60 @@ pub const HOUR_MS: u64 = 3_600_000;
 /// Snapshots are hourly, so two days covers a long writer outage without
 /// scanning a namespace's whole history.
 pub const STORED_CARRY_LOOKBACK_MS: u64 = 48 * HOUR_MS;
+
+// ─── Billable quantities ────────────────────────────────────────────────────
+//
+// Two meters are billed on a curve rather than as recorded, the way
+// turbopuffer bills them: a search counts at least a minimum namespace
+// size and less per byte for large namespaces, and a write request counts
+// at least a minimum size and less per byte for large batches. Sizes are
+// decimal (1 GB = 10^9 bytes, 1 KB = 1,000 bytes).
+
+/// The least a search counts toward `billable_bytes_queried`: 1.28 GB.
+pub const QUERY_FLOOR_BYTES: u64 = 1_280_000_000;
+/// The part of a namespace above this size counts at
+/// [`QUERY_TIER1_PERCENT`] per search: 32 GB.
+pub const QUERY_TIER1_FROM_BYTES: u64 = 32_000_000_000;
+/// The part of a namespace above this size counts at
+/// [`QUERY_TIER2_PERCENT`] per search: 128 GB.
+pub const QUERY_TIER2_FROM_BYTES: u64 = 128_000_000_000;
+/// Share counted between 32 GB and 128 GB (80% off).
+pub const QUERY_TIER1_PERCENT: u64 = 20;
+/// Share counted above 128 GB (96% off).
+pub const QUERY_TIER2_PERCENT: u64 = 4;
+
+/// The bytes one search of a namespace of `stored_bytes` counts toward
+/// `billable_bytes_queried`: at least [`QUERY_FLOOR_BYTES`], the first
+/// 32 GB in full, the next 96 GB at 20%, the rest at 4%.
+pub fn billable_bytes_queried(stored_bytes: u64) -> u64 {
+    let size = stored_bytes.max(QUERY_FLOOR_BYTES);
+    let base = size.min(QUERY_TIER1_FROM_BYTES);
+    let tier1 = size
+        .min(QUERY_TIER2_FROM_BYTES)
+        .saturating_sub(QUERY_TIER1_FROM_BYTES);
+    let tier2 = size.saturating_sub(QUERY_TIER2_FROM_BYTES);
+    base.saturating_add(tier1 * QUERY_TIER1_PERCENT / 100)
+        .saturating_add(tier2 / 100 * QUERY_TIER2_PERCENT)
+}
+
+/// The least a write request counts toward `billable_bytes_written`: 10 KB.
+pub const WRITE_FLOOR_BYTES: u64 = 10_000;
+
+/// What a write request of `logical_bytes` is billed for: at least
+/// [`WRITE_FLOOR_BYTES`], less the batch discount
+/// `min(0.5, max(0, 0.2 * (log10(KB) - 1)))`, which applies to every byte
+/// of the request and reaches 50% at about 3.2 MB. Rounded half up.
+pub fn billable_write_bytes(logical_bytes: u64) -> u64 {
+    let bytes = logical_bytes.max(WRITE_FLOOR_BYTES);
+    let kb = bytes as f64 / 1_000.0;
+    let discount = (0.2 * (kb.log10() - 1.0)).clamp(0.0, 0.5);
+    let billable = (bytes as f64 * (1.0 - discount)).round();
+    if billable >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        billable as u64
+    }
+}
 
 /// One usage event. `id` must be unique per event and stable across
 /// retries of the same event.
@@ -147,7 +206,13 @@ pub struct NamespaceUsage {
     /// it is the same whether a search read whole files, byte ranges or
     /// nothing at all (a warm or result-cached search).
     pub bytes_queried: u64,
+    /// Derived like `bytes_queried`, but each search counts
+    /// [`billable_bytes_queried`] of its namespace's size: the 1.28 GB
+    /// floor and the discounts above 32 GB and 128 GB.
+    pub billable_bytes_queried: u64,
     pub bytes_written: u64,
+    /// Sum of each write request's [`billable_write_bytes`].
+    pub billable_bytes_written: u64,
     pub documents_written: u64,
     /// Sum of the hourly stored-bytes snapshots in the window: byte-hours.
     /// An hour without a snapshot (no writer running) contributes nothing;
@@ -177,7 +242,13 @@ impl NamespaceUsage {
         self.bytes_returned = self.bytes_returned.saturating_add(other.bytes_returned);
         self.bytes_fetched = self.bytes_fetched.saturating_add(other.bytes_fetched);
         self.bytes_queried = self.bytes_queried.saturating_add(other.bytes_queried);
+        self.billable_bytes_queried = self
+            .billable_bytes_queried
+            .saturating_add(other.billable_bytes_queried);
         self.bytes_written = self.bytes_written.saturating_add(other.bytes_written);
+        self.billable_bytes_written = self
+            .billable_bytes_written
+            .saturating_add(other.billable_bytes_written);
         self.documents_written = self
             .documents_written
             .saturating_add(other.documents_written);
@@ -246,6 +317,9 @@ pub fn summarize(buckets: &[UsageBucket], carry_in: &[UsageGauge]) -> Vec<Namesp
             meter::BYTES_RETURNED => usage.bytes_returned = usage.bytes_returned.saturating_add(q),
             meter::BYTES_FETCHED => usage.bytes_fetched = usage.bytes_fetched.saturating_add(q),
             meter::BYTES_WRITTEN => usage.bytes_written = usage.bytes_written.saturating_add(q),
+            meter::BILLABLE_BYTES_WRITTEN => {
+                usage.billable_bytes_written = usage.billable_bytes_written.saturating_add(q)
+            }
             meter::DOCUMENTS_WRITTEN => {
                 usage.documents_written = usage.documents_written.saturating_add(q)
             }
@@ -296,6 +370,12 @@ pub fn summarize(buckets: &[UsageBucket], carry_in: &[UsageGauge]) -> Vec<Namesp
                     .usage
                     .bytes_queried
                     .saturating_add(hour.queries.saturating_mul(size));
+                if hour.queries > 0 {
+                    acc.usage.billable_bytes_queried = acc
+                        .usage
+                        .billable_bytes_queried
+                        .saturating_add(hour.queries.saturating_mul(billable_bytes_queried(size)));
+                }
             }
             acc.usage.tenant = tenant;
             acc.usage.namespace = namespace;
@@ -895,5 +975,89 @@ mod tests {
             },
         ];
         assert_eq!(summarize(&buckets, &[])[0].bytes_queried, u64::MAX);
+    }
+
+    const GB: u64 = 1_000_000_000;
+
+    #[test]
+    fn billable_bytes_queried_has_a_floor_and_two_discount_tiers() {
+        // Below the floor every search counts 1.28 GB.
+        assert_eq!(billable_bytes_queried(0), 1_280_000_000);
+        assert_eq!(billable_bytes_queried(10_000_000), 1_280_000_000);
+        // Up to 32 GB a search counts the namespace's size.
+        assert_eq!(billable_bytes_queried(20 * GB), 20 * GB);
+        assert_eq!(billable_bytes_queried(32 * GB), 32 * GB);
+        // 64 GB: 32 GB in full plus 20% of the next 32 GB.
+        assert_eq!(billable_bytes_queried(64 * GB), 32 * GB + 32 * GB / 5);
+        // 1 TB: 32 GB, 20% of 96 GB, 4% of the 872 GB above 128 GB.
+        assert_eq!(
+            billable_bytes_queried(1_000 * GB),
+            32 * GB + 96 * GB / 5 + 872 * GB / 25
+        );
+        assert!(billable_bytes_queried(u64::MAX) < u64::MAX);
+    }
+
+    #[test]
+    fn billable_write_bytes_matches_the_published_reference_points() {
+        // 1 KB is billed as the 10 KB floor; no discount at 10 KB.
+        assert_eq!(billable_write_bytes(1_000), 10_000);
+        assert_eq!(billable_write_bytes(10_000), 10_000);
+        // 128 KB: about 22% off, about 100 KB billable.
+        let b = billable_write_bytes(128_000);
+        assert!((99_000..=101_000).contains(&b), "{b}");
+        // 512 KB: about 34% off, about 337 KB billable.
+        let b = billable_write_bytes(512_000);
+        assert!((336_000..=338_000).contains(&b), "{b}");
+        // 6 MB and 256 MB: the 50% cap.
+        assert_eq!(billable_write_bytes(6_000_000), 3_000_000);
+        assert_eq!(billable_write_bytes(256_000_000), 128_000_000);
+        // The discount never makes a larger request cheaper than a smaller one.
+        let mut last = 0;
+        for kb in (1..20_000).step_by(7) {
+            let b = billable_write_bytes(kb * 1_000);
+            assert!(b >= last, "{kb} KB billed {b} < {last}");
+            last = b;
+        }
+    }
+
+    #[test]
+    fn billable_meters_are_summed_and_priced_per_search() {
+        let store = MemoryUsageStore::new();
+        store
+            .record(&[
+                stored("small", 1, 1_000),
+                query("s1", "small", H + 1),
+                query("s2", "small", H + 2),
+                stored("big", 1, 64 * GB),
+                query("b1", "big", H + 3),
+                event(
+                    "w1",
+                    "small",
+                    H + 4,
+                    &[
+                        (meter::BYTES_WRITTEN, 1_000),
+                        (meter::BILLABLE_BYTES_WRITTEN, 10_000),
+                    ],
+                ),
+                event(
+                    "w2",
+                    "small",
+                    H + 5,
+                    &[
+                        (meter::BYTES_WRITTEN, 6_000_000),
+                        (meter::BILLABLE_BYTES_WRITTEN, 3_000_000),
+                    ],
+                ),
+            ])
+            .unwrap();
+        let usage = usage_summary(&store, Some("acme"), H, 2 * H).unwrap();
+        let big = usage.iter().find(|u| u.namespace == "big").unwrap();
+        let small = usage.iter().find(|u| u.namespace == "small").unwrap();
+        assert_eq!(small.bytes_queried, 2_000);
+        assert_eq!(small.billable_bytes_queried, 2 * 1_280_000_000);
+        assert_eq!(big.bytes_queried, 64 * GB);
+        assert_eq!(big.billable_bytes_queried, 32 * GB + 32 * GB / 5);
+        assert_eq!(small.bytes_written, 6_001_000);
+        assert_eq!(small.billable_bytes_written, 3_010_000);
     }
 }
