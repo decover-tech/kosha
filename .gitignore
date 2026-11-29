@@ -19,6 +19,10 @@
 
 # Python build artifacts
 **/dist/
+# setuptools' build/ under a package: pip builds a local path in place, and
+# build_py keeps a build/lib copy that is not older than its source, so a
+# committed one shadows the checkout (finding 41).
+/clients/*/build/
 
 # Local dev volumes (docker-compose)
 /volumes
