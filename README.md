@@ -17,7 +17,7 @@ Kosha splits those roles. Segment files in S3 are the only copy that has to surv
 
 ## 60-second quickstart
 
-The published image is [`decoverai/kosha`](https://hub.docker.com/r/decoverai/kosha) (`:latest` and `:0.1.0` for releases, `:main` on every merge to `main`). The server refuses to start until it has an API key. This container keeps segments on its own disk and the catalog in memory: stop the container and the data is gone. For MinIO, Postgres, and a restart-safe stack, use [the development compose file](docs/development.md#local-s3-minio).
+The published image is [`decoverai/kosha`](https://hub.docker.com/r/decoverai/kosha) (`:latest` and the version, e.g. `:0.2.0`, for releases, `:main` on every merge to `main`). The server refuses to start until it has an API key. This container keeps segments on its own disk and the catalog in memory: stop the container and the data is gone. For MinIO, Postgres, and a restart-safe stack, use [the development compose file](docs/development.md#local-s3-minio).
 
 ```bash
 docker run --rm -p 8080:8080 \
