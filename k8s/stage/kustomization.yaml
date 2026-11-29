@@ -22,11 +22,12 @@ resources:
 # the overlay): every tenant is on a plan, `unpaid` by default, exactly as in
 # prod. Move internal tenants to a paid plan with
 # POST /v1/admin/billing/accounts {"tenant", "plan"}.
-generatorOptions:
-  disableNameSuffixHash: true
-
+# Scoped to this generator: the deploy job's kosha-secret keeps its hash
+# suffix, so a changed secret still rolls the pods.
 configMapGenerator:
   - name: kosha-stage-plans
+    options:
+      disableNameSuffixHash: true
     files:
       - billing-plans.json
 
