@@ -3,8 +3,8 @@
 
 The send loop, the percentile, and the query order are query_bench.py's,
 the same ones query_bench_opensearch.py uses. The table is opened once per
-process through the Iceberg REST catalog (``lance.dataset(namespace_client=,
-table_id=)``); that one catalog lookup is reported as ``catalog_open_ms``
+process through the Iceberg REST catalog (``lance_compare.catalog_location``,
+then ``lance.dataset`` on that URI); that one lookup plus open is reported as ``catalog_open_ms``
 and is not part of any query latency. Each query is an OR ``MatchQuery`` on
 the pre-trimmed text column, top 10, projecting ``id`` + ``_score``
 (``ids``) or also the stored passage (``source``).
@@ -38,8 +38,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import lance
-import lance_namespace
-import lance_namespace_impls  # noqa: F401  registers the "iceberg" impl
 from lance.query import FullTextOperator, MatchQuery
 
 import lance_compare
@@ -51,10 +49,8 @@ def open_table(root: str, region: str, index_cache: int, metadata_cache: int):
         index_cache_size_bytes=index_cache, metadata_cache_size_bytes=metadata_cache
     )
     t0 = time.time()
-    ns = lance_namespace.connect("iceberg", lance_compare.namespace_properties(root))
     ds = lance.dataset(
-        namespace_client=ns,
-        table_id=lance_compare.TABLE_ID,
+        lance_compare.catalog_location(root),
         storage_options={"region": region},
         session=session,
     )

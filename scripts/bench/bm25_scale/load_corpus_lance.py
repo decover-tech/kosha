@@ -4,11 +4,12 @@ in an Iceberg REST catalog, and build its BM25 full-text index.
 
 1. Create the namespace in the Iceberg REST catalog (lance-namespace's
    ``iceberg`` impl).
-2. ``lance.write_dataset(..., namespace_client=, table_id=, mode="create")``:
-   the impl declares the table in the catalog (``table_type=lance``) and
-   returns its S3 location; Lance writes the data there.
-3. Re-open the table through the catalog and build one INVERTED index on
-   the pre-trimmed text column (see lance_compare.INDEX_COLUMN).
+2. Declare the table in the catalog (``table_type=lance``); the catalog
+   returns its S3 location and Lance writes the data there.
+3. Re-resolve the location through the catalog, re-open the table, and
+   build one INVERTED index on the pre-trimmed text column (see
+   lance_compare.INDEX_COLUMN). See lance_compare.catalog_declare for why
+   Lance gets the catalog's URI rather than the namespace client.
 
 The caller (vm/run_lance.sh) empties the S3 prefix first, so the timings
 are a full load and not an append.
@@ -131,35 +132,25 @@ def main() -> None:
         batches = limited(batches, args.limit_docs)
     reader = pa.RecordBatchReader.from_batches(SCHEMA, batches)
 
+    declared = lance_compare.catalog_declare(args.root)
+    print(f"catalog declared {'.'.join(lance_compare.TABLE_ID)} at {declared}", flush=True)
     t0 = time.time()
-    lance.write_dataset(
-        reader,
-        namespace_client=ns,
-        table_id=lance_compare.TABLE_ID,
-        mode="create",
-        storage_options=storage,
-    )
+    lance.write_dataset(reader, declared, mode="create", storage_options=storage)
     write_s = time.time() - t0
     rows_written = min(counter[0], args.limit_docs) if args.limit_docs else counter[0]
     print(f"WRITE-COMPLETE {rows_written:,} rows in {write_s:.1f}s", flush=True)
 
-    # Re-open through the catalog, the way the query client will.
-    ds = lance.dataset(
-        namespace_client=connect(args.root),
-        table_id=lance_compare.TABLE_ID,
-        storage_options=storage,
-    )
-    location = ds.uri
+    # Re-resolve through the catalog, the way the query client will.
+    location = lance_compare.catalog_location(args.root)
+    if location.rstrip("/") != declared.rstrip("/"):
+        raise SystemExit(f"catalog location changed: declared {declared}, describe {location}")
+    ds = lance.dataset(location, storage_options=storage)
     t1 = time.time()
     ds.create_scalar_index(lance_compare.INDEX_COLUMN, "INVERTED", **lance_compare.INDEX_PARAMS)
     index_s = time.time() - t1
     print(f"INDEX-COMPLETE in {index_s:.1f}s", flush=True)
 
-    ds = lance.dataset(
-        namespace_client=connect(args.root),
-        table_id=lance_compare.TABLE_ID,
-        storage_options=storage,
-    )
+    ds = lance.dataset(lance_compare.catalog_location(args.root), storage_options=storage)
     summary = {
         "engine": "lance",
         "pylance_version": lance.__version__,

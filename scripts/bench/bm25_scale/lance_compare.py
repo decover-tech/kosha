@@ -4,8 +4,8 @@
 Lance is the table and index format. An Iceberg REST catalog is the
 catalog: the table is declared through lance-namespace's Iceberg REST
 implementation, and both the loader and the query client resolve the
-table's S3 location through that catalog (``lance.dataset(namespace_client=,
-table_id=)``), not from a hard-coded URI. Iceberg's spec only allows
+table's S3 location through that catalog (``catalog_declare`` /
+``catalog_location``), not from a hard-coded URI. Iceberg's spec only allows
 Parquet/ORC/Avro data files, so the catalog entry is a Lance table
 (``table_type=lance``) whose data and full-text index are Lance files.
 
@@ -115,6 +115,40 @@ def normalize(text: str) -> str:
 
 def namespace_properties(root: str) -> dict:
     return {"endpoint": CATALOG_ENDPOINT, "root": root.rstrip("/")}
+
+
+def catalog_declare(root: str) -> str:
+    """Declare the table in the Iceberg REST catalog and return the S3
+    location the catalog assigned. The table's location comes from the
+    catalog, not from this harness.
+
+    Lance itself is then given that URI, not the namespace client: with a
+    namespace client on an object-store path, pylance 14.0.3 calls back into
+    the namespace for storage options with a request type that
+    lance-namespace-impls 0.4.2's iceberg impl cannot read
+    (``'DictWithModelDump' object has no attribute 'load_detailed_metadata'``,
+    run 46236430104). That callback only vends credentials, which the
+    fixture does not do; the instance profile is used either way."""
+    import lance_namespace
+    import lance_namespace_impls  # noqa: F401  registers "iceberg"
+
+    ns = lance_namespace.connect("iceberg", namespace_properties(root))
+    resp = ns.declare_table(lance_namespace.DeclareTableRequest(id=TABLE_ID))
+    if not resp.location:
+        raise RuntimeError("catalog returned no location for the declared table")
+    return resp.location
+
+
+def catalog_location(root: str) -> str:
+    """Resolve the table's location through the Iceberg REST catalog."""
+    import lance_namespace
+    import lance_namespace_impls  # noqa: F401  registers "iceberg"
+
+    ns = lance_namespace.connect("iceberg", namespace_properties(root))
+    resp = ns.describe_table(lance_namespace.DescribeTableRequest(id=TABLE_ID))
+    if not resp.location:
+        raise RuntimeError("catalog returned no location for the table")
+    return resp.location
 
 
 def table_location(root: str) -> str:
