@@ -28,7 +28,11 @@ if want python; then
 echo "--- python ($MODE)"
 python3 -m venv "$WORK/py"
 if [ "$MODE" = published ]; then "$WORK/py/bin/pip" install -q "kosha-client==$PY_VERSION"
-else "$WORK/py/bin/pip" install -q "$CLIENTS/python"; fi
+else
+  # Build from a clean copy: the checkout's tracked build/ directory can be stale.
+  mkdir -p "$WORK/pysrc" && (cd "$CLIENTS/python" && tar --exclude=./build --exclude='*.egg-info' -cf - .) | tar -C "$WORK/pysrc" -xf -
+  "$WORK/py/bin/pip" install -q "$WORK/pysrc"
+fi
 (cd "$WORK" && "$WORK/py/bin/python" "$HERE/python/quickstart.py")
 fi
 
