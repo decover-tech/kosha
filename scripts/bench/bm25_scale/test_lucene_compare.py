@@ -57,12 +57,13 @@ class IndexAndQuery(unittest.TestCase):
     def test_cache_modes(self):
         self.assertEqual(
             lucene_compare.cache_index_settings("off"),
-            {"index.requests.cache.enable": False, "index.queries.cache.enabled": False},
+            {"index.requests.cache.enable": False},
         )
         self.assertEqual(
             lucene_compare.cache_index_settings("defaults"),
-            {"index.requests.cache.enable": True, "index.queries.cache.enabled": True},
+            {"index.requests.cache.enable": True},
         )
+        self.assertNotIn("queries.cache", json.dumps(lucene_compare.cache_index_settings("off")))
         self.assertEqual(lucene_compare.search_params("off"), {"request_cache": "false"})
         self.assertEqual(lucene_compare.search_params("defaults"), {})
 
@@ -96,6 +97,7 @@ class Container(unittest.TestCase):
         self.assertIn("DISABLE_SECURITY_PLUGIN=true", argv)
         self.assertIn("discovery.type=single-node", argv)
         self.assertNotIn("xpack.security.enabled=false", text)
+        self.assertNotIn("ingest.geoip.downloader.enabled=false", text)
         self.assertIn("/usr/share/opensearch/data", text)
 
     def test_elasticsearch_image_and_security_off(self):
@@ -104,6 +106,7 @@ class Container(unittest.TestCase):
         self.assertIn("docker.elastic.co/elasticsearch/elasticsearch:9.5.7", argv)
         self.assertIn("ES_JAVA_OPTS=-Xms31g -Xmx31g", argv)
         self.assertIn("xpack.security.enabled=false", argv)
+        self.assertIn("ingest.geoip.downloader.enabled=false", argv)
         self.assertNotIn("DISABLE_SECURITY_PLUGIN=true", text)
         self.assertIn("/usr/share/elasticsearch/data", text)
 

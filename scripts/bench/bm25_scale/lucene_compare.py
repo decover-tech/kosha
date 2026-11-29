@@ -161,11 +161,17 @@ def index_body(shards: int = DEFAULT_SHARDS, replicas: int = DEFAULT_REPLICAS) -
 def cache_index_settings(mode: str) -> dict:
     """Flat index settings for one measured phase.
 
-    ``off`` is the Kosha ``no_cache`` analogue: request cache and query
-    cache both disabled. ``defaults`` puts both back to the engine default
-    (enabled). On a ``size > 0`` search the default request cache still does
-    not store the hit list; the phase records cache hit/miss deltas so the
-    run shows whether either cache engaged.
+    Only the request cache is toggled. ``index.queries.cache.enabled`` is
+    static on OpenSearch 3 and on Elasticsearch: putting it in this body
+    makes ``PUT /{index}/_settings`` return 400 and reject the whole
+    update, which is what stopped run 46221508057 after a finished 10M
+    load. The query cache stays at the engine default (enabled), set when
+    the index is created. A BM25 ``match`` is a scoring query, so that
+    cache does not store its hits. ``off`` still disables the request
+    cache and the search sends ``request_cache=false``. ``defaults`` turns
+    the request cache back on and omits the parameter. A default request
+    cache does not store a ``size > 0`` hit list; the phase records the
+    hit and miss deltas.
     """
     if mode == "off":
         enabled = False
@@ -173,10 +179,7 @@ def cache_index_settings(mode: str) -> dict:
         enabled = True
     else:
         raise ValueError(f"cache mode must be 'off' or 'defaults', got {mode!r}")
-    return {
-        "index.requests.cache.enable": enabled,
-        "index.queries.cache.enabled": enabled,
-    }
+    return {"index.requests.cache.enable": enabled}
 
 
 def search_params(mode: str) -> dict:
@@ -215,13 +218,15 @@ def docker_argv(engine: str, data_dir: str) -> list[str]:
         # A kept VM can already hold the Kosha cache on the root volume.
         # The watermark must not mark this index read-only because of that.
         "cluster.routing.allocation.disk.threshold_enabled=false",
-        "ingest.geoip.downloader.enabled=false",
         f"{spec['heap_env']}=-Xms{HEAP} -Xmx{HEAP}",
     ]
     if engine == "opensearch":
         env += ["DISABLE_SECURITY_PLUGIN=true", "DISABLE_INSTALL_DEMO_CONFIG=true"]
     else:
         env += [
+            # Elasticsearch only. OpenSearch 3.10.1 exits on startup with
+            # "unknown setting [ingest.geoip.downloader.enabled]" (run 46172591591).
+            "ingest.geoip.downloader.enabled=false",
             "xpack.security.enabled=false",
             "xpack.security.http.ssl.enabled=false",
             "xpack.security.transport.ssl.enabled=false",
