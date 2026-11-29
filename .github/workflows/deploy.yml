@@ -54,7 +54,7 @@ jobs:
       - uses: ./.github/actions/deploy-eks
         with:
           environment: ${{ inputs.environment }}
-          overlay: ${{ inputs.overlay == 'default' && '' || inputs.overlay }}
+          overlay: ${{ inputs.overlay }}
           image_tag: ${{ inputs.image_tag }}
           aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
           database_url: ${{ secrets.KOSHA_DATABASE_URL }}

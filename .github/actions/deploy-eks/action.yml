@@ -135,6 +135,9 @@ runs:
       shell: bash
       run: |
         overlay="${{ inputs.overlay }}"
+        if [[ "$overlay" == "default" ]]; then
+          overlay=""
+        fi
         if [[ "${{ inputs.environment }}" == "staging" ]]; then
           overlay="${overlay:-stage}"
           default_tag="main"
