@@ -35,8 +35,9 @@ data:
   KOSHA_BILLING_PLANS_WATCH: "on"
   KOSHA_BILLING_PROVIDER: stripe
   KOSHA_BILLING_SCHEDULER: "on"
-  # Organizations and the console (#345). Sign-up stays closed until a mailer
-  # is configured (KOSHA_MAILER=smtp, KOSHA_SMTP_*, KOSHA_MAIL_FROM); until
-  # then accounts come from invites or the operator.
-  KOSHA_CONSOLE: "on"
+  # Built-in /console is off in SaaS cells (#623): customers sign in through
+  # the kosha-web account service, which provisions users, organizations,
+  # tenants and API keys via /v1/admin/*. Self-hosted deployments can still
+  # enable the built-in console with KOSHA_CONSOLE=on.
+  KOSHA_CONSOLE: "off"
   KOSHA_SIGNUP: "off"
