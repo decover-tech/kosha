@@ -86,7 +86,7 @@ rank_details, fused_score, rerank_score}`. Unknown response fields stay on
 the native response.
 
 `diagnostics` carries every correctness signal the server sent:
-`consistency_fallback` (an eventual read served stale), `knn_degraded_segments`,
+`consistency_fallback` (why a strong read was served as eventual), `knn_degraded_segments`,
 `knn_filtered_candidates`, `knn_mode`, `exhaustive_search_count`,
 `rerank_degraded` and `rerank_degraded_reason` (the rerank step was skipped),
 and `timings`. Check them; the SDKs never drop them.

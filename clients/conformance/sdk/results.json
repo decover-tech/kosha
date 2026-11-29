@@ -10,7 +10,7 @@
        ],
        "total_hits": 10000, "total_hits_relation": "gte",
        "aggregations": {"by_year": {"buckets": [{"key": "2024", "doc_count": 2}]}},
-       "consistency_fallback": true, "knn_degraded_segments": 1, "rerank_degraded": true, "rerank_degraded_reason": "timeout",
+       "consistency_fallback": "publication in progress", "knn_degraded_segments": 1, "rerank_degraded": true, "rerank_degraded_reason": "timeout",
        "timings": {"total_ms": 3}, "some_future_field": 1
      },
      "result": {
@@ -21,7 +21,7 @@
        ],
        "total": 10000, "total_exact": false,
        "aggregations": {"by_year": {"buckets": [{"key": "2024", "doc_count": 2}]}},
-       "diagnostics": {"consistency_fallback": true, "knn_degraded_segments": 1, "rerank_degraded": true, "rerank_degraded_reason": "timeout", "timings": {"total_ms": 3}}
+       "diagnostics": {"consistency_fallback": "publication in progress", "knn_degraded_segments": 1, "rerank_degraded": true, "rerank_degraded_reason": "timeout", "timings": {"total_ms": 3}}
      }},
     {"name": "empty exact",
      "wire": {"results": [], "total_hits": 0, "total_hits_relation": "eq"},

@@ -196,7 +196,7 @@ export interface SearchHit<T = Record<string, unknown>> {
 
 /** Correctness and degradation signals the server reported for this request. */
 export interface SearchDiagnostics {
-  consistencyFallback?: boolean;
+  consistencyFallback?: string;
   exhaustiveSearchCount?: number;
   knnDegradedSegments?: number;
   knnFilteredCandidates?: number;

@@ -69,13 +69,13 @@ def test_search_keeps_diagnostics_and_rank_details(monkeypatch):
     wire = {
         "results": [{"doc_id": "1", "score": 1.0, "fields": [], "rank_details": {"lexical_rank": 1}}],
         "total_hits": 1,
-        "consistency_fallback": True,
+        "consistency_fallback": "publication in progress",
         "rerank_degraded": True,
     }
     client, _ = client_with(monkeypatch, lambda *a: wire)
     with warnings.catch_warnings():
         warnings.simplefilter("error", KoshaCompatibilityWarning)
         out = client.search(index="docs", body={"query": {"match_all": {}}})
-    assert out["kosha"]["consistency_fallback"] is True
+    assert out["kosha"]["consistency_fallback"] == "publication in progress"
     assert out["kosha"]["rerank_degraded"] is True
     assert out["hits"]["hits"][0]["_rank_details"] == {"lexical_rank": 1}

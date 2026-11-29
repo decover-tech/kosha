@@ -161,7 +161,7 @@ func TestNamespaceFacade(t *testing.T) {
 		case strings.HasSuffix(path, "/search") && body["query_text"] == "boom":
 			return 400, map[string]any{"error": "bad", "code": "invalid_argument"}
 		case strings.HasSuffix(path, "/search"):
-			return 200, map[string]any{"results": []any{}, "total_hits": 10000, "total_hits_relation": "gte", "consistency_fallback": true}
+			return 200, map[string]any{"results": []any{}, "total_hits": 10000, "total_hits_relation": "gte", "consistency_fallback": "publication in progress"}
 		case strings.HasSuffix(path, "/delete"):
 			return 200, map[string]any{"deleted": 2}
 		case strings.HasSuffix(path, "/branches"):

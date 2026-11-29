@@ -391,7 +391,7 @@ type SearchHit struct {
 
 // SearchDiagnostics are the correctness and degradation signals of one request.
 type SearchDiagnostics struct {
-	ConsistencyFallback   *bool          `json:"consistency_fallback,omitempty"`
+	ConsistencyFallback   *string        `json:"consistency_fallback,omitempty"`
 	ExhaustiveSearchCount *int64         `json:"exhaustive_search_count,omitempty"`
 	KnnDegradedSegments   *int64         `json:"knn_degraded_segments,omitempty"`
 	KnnFilteredCandidates *int64         `json:"knn_filtered_candidates,omitempty"`
