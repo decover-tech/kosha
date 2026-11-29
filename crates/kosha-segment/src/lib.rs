@@ -9767,24 +9767,6 @@ fn rabitq_bound_shortlist_len(scored: &[(u32, f64)], errors: &[f32], k: usize) -
         .count()
 }
 
-/// [`exact_shortlist_len`], at least `rabitq_min` on a RaBitQ column (past
-/// its x8 cap: the floor is the point). See [`rabitq_rescore_min`].
-fn floored_shortlist_len(
-    scored: &[(u32, f64)],
-    errors: &[f32],
-    k: usize,
-    factor_len: usize,
-    rabitq: bool,
-    rabitq_min: usize,
-) -> usize {
-    let rule = exact_shortlist_len(scored, errors, k, factor_len, rabitq);
-    if rabitq {
-        rule.max(rabitq_min)
-    } else {
-        rule
-    }
-}
-
 fn exact_shortlist_len(
     scored: &[(u32, f64)],
     errors: &[f32],
@@ -9891,9 +9873,6 @@ pub struct SegmentReader {
     /// candidates at full precision (#210); `0` disables. See
     /// [`vector_rescore_factor`].
     vector_rescore_factor: usize,
-    /// Least candidates a RaBitQ column's probe rescores; see
-    /// [`SegmentReader::with_rabitq_rescore_min`].
-    rabitq_rescore_min: usize,
     /// Late-interaction fields (#205) opened so far, by footer index. Only
     /// success is cached, as for `doc_vectors`.
     multi_vectors: Mutex<HashMap<usize, Arc<multivec::MultiVectorIndex>>>,
@@ -9902,43 +9881,6 @@ pub struct SegmentReader {
     /// `vector_cache`, budgeted by
     /// `KOSHA_LATE_INTERACTION_POSTINGS_CACHE_MAX_BYTES`.
     multi_vector_cache: multivec::IvfPostingCache,
-}
-
-/// Default of [`SegmentReader::with_rabitq_rescore_min`]:
-/// `KOSHA_KNN_RABITQ_RESCORE_MIN` (experimental), the least candidates a
-/// RaBitQ column's probe rescores exactly, on top of its bound rule. Unset
-/// or `0` (the default): the rule alone. A block of identical vectors
-/// shares one 1-bit code and so one estimate error, which the epsilon0
-/// bound covers per estimate, not per block; a floor deeper than the block
-/// (`400` passed every set in exp-codes-rerank) rescores past it. Costs up
-/// to that many `doc_vectors.bin` reads per probed segment.
-pub fn rabitq_rescore_min() -> usize {
-    static MIN: OnceLock<usize> = OnceLock::new();
-    *MIN.get_or_init(|| {
-        match std::env::var("KOSHA_KNN_RABITQ_RESCORE_MIN")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            None | Some("") => 0,
-            Some(raw) => match raw.parse() {
-                Ok(min) => {
-                    eprintln!(
-                        "INFO: KOSHA_KNN_RABITQ_RESCORE_MIN={min}: RaBitQ probes rescore at \
-                         least {min} candidates per segment (experimental)"
-                    );
-                    min
-                }
-                Err(_) => {
-                    eprintln!(
-                        "WARN: KOSHA_KNN_RABITQ_RESCORE_MIN={raw} not a non-negative integer — \
-                         using 0 (the bound rule alone)"
-                    );
-                    0
-                }
-            },
-        }
-    })
 }
 
 /// Default of [`SegmentReader::with_vector_rescore_factor`]:
@@ -10082,7 +10024,6 @@ impl SegmentReader {
             doc_vectors: Mutex::new(None),
             field_lengths: Mutex::new(HashMap::new()),
             vector_rescore_factor: vector_rescore_factor(),
-            rabitq_rescore_min: rabitq_rescore_min(),
             multi_vectors: Mutex::new(HashMap::new()),
             multi_vector_cache: PostingsCache::new(
                 late_interaction_postings_cache_max_bytes(),
@@ -10183,33 +10124,6 @@ impl SegmentReader {
     pub fn with_vector_rescore_factor(mut self, factor: usize) -> Self {
         self.vector_rescore_factor = factor;
         self
-    }
-
-    /// Override the least candidates a RaBitQ column's probe rescores
-    /// (`0`: the bound rule alone). Readers default to
-    /// `KOSHA_KNN_RABITQ_RESCORE_MIN` (see [`rabitq_rescore_min`]).
-    pub fn with_rabitq_rescore_min(mut self, min: usize) -> Self {
-        self.rabitq_rescore_min = min;
-        self
-    }
-
-    /// [`floored_shortlist_len`] at this reader's floor.
-    fn rescore_shortlist_len(
-        &self,
-        scored: &[(u32, f64)],
-        errors: &[f32],
-        k: usize,
-        factor_len: usize,
-        rabitq: bool,
-    ) -> usize {
-        floored_shortlist_len(
-            scored,
-            errors,
-            k,
-            factor_len,
-            rabitq,
-            self.rabitq_rescore_min,
-        )
     }
 
     /// Bytes the decoded vector-posting cache holds right now (#210
@@ -11867,8 +11781,7 @@ impl SegmentReader {
         hydration_limit: ShortlistHydrationLimit,
     ) -> Result<(Vec<(u32, f64)>, usize), KoshaError> {
         let factor_len = k.saturating_mul(self.vector_rescore_factor.max(1));
-        let limit =
-            self.rescore_shortlist_len(&probed.scored, &probed.errors, k, factor_len, rabitq);
+        let limit = exact_shortlist_len(&probed.scored, &probed.errors, k, factor_len, rabitq);
         let mut seqs: Vec<_> = top_k_by_score(probed.scored, limit)
             .into_iter()
             .map(|(seq, _)| seq)
@@ -12619,7 +12532,7 @@ impl SegmentReader {
             return scored;
         }
         let factor_len = k.saturating_mul(self.vector_rescore_factor);
-        let shortlist_len = self.rescore_shortlist_len(&scored, errors, k, factor_len, vi.rabitq);
+        let shortlist_len = exact_shortlist_len(&scored, errors, k, factor_len, vi.rabitq);
         let mut shortlist = top_k_by_score(scored, shortlist_len);
         if let Some(field) = vi.field.as_deref() {
             let rescored = self.rescore_exact(field, query, &mut shortlist);
@@ -19913,8 +19826,7 @@ mod rabitq_duplicate_cluster_tests {
     /// estimates as `VectorPosting::for_each_similarity` emits them, the
     /// shortlist of `rescore_probed_shortlist` (floor `k * 4`, bound
     /// shortlist at the code's epsilon0, cap x8), exact rescore, top `k`.
-    /// `floor`: `KOSHA_KNN_RABITQ_RESCORE_MIN` (0: the rule alone).
-    fn probe(q: &[f32], docs: &[Vec<f32>], estimator: RaBitQEstimator, floor: usize) -> Vec<u32> {
+    fn probe(q: &[f32], docs: &[Vec<f32>], estimator: RaBitQEstimator) -> Vec<u32> {
         let rotation = RaBitQRotation::new(DIM);
         let mut centroid = vec![0f32; DIM];
         docs.iter()
@@ -19930,7 +19842,7 @@ mod rabitq_duplicate_cluster_tests {
             scored.push((id as u32, sim.clamp(-1.0, 1.0) as f64));
             errors.push(err);
         }
-        let limit = floored_shortlist_len(&scored, &errors, K, K * 4, true, floor);
+        let limit = exact_shortlist_len(&scored, &errors, K, K * 4, true);
         let exact: Vec<(u32, f64)> = top_k_by_score(scored, limit)
             .into_iter()
             .map(|(id, _)| {
@@ -19954,8 +19866,8 @@ mod rabitq_duplicate_cluster_tests {
         for h in 1000..1100u64 {
             for l in 5000..5060u64 {
                 let (q, docs) = posting(h, l, 20, 48);
-                let lm = !tenth_is_high(&probe(&q, &docs, RaBitQEstimator::Lut, 0), 20);
-                let pm = !tenth_is_high(&probe(&q, &docs, RaBitQEstimator::Popcount4, 0), 20);
+                let lm = !tenth_is_high(&probe(&q, &docs, RaBitQEstimator::Lut), 20);
+                let pm = !tenth_is_high(&probe(&q, &docs, RaBitQEstimator::Popcount4), 20);
                 n += 1;
                 match (lm, pm) {
                     (true, true) => {
@@ -19978,7 +19890,9 @@ mod rabitq_duplicate_cluster_tests {
         ids.len() == K && (9..9 + high).contains(&(ids[9] as usize))
     }
 
-    /// What guards the tie is rescore depth, not the estimator.
+    /// A duplicate block past the rescore floor defeats the rule, and the
+    /// estimator does not guard it (the duplicate-aware shortlist, #647,
+    /// is the fix).
     ///
     /// The miss needs the low block's estimate to sit more than both
     /// bounds above the high block's. The error comes from the 1-bit data
@@ -19991,41 +19905,24 @@ mod rabitq_duplicate_cluster_tests {
     /// both miss. That Popcount4 passed `knn-085` in the
     /// replay is one draw of this, not a property to rely on.
     #[test]
-    fn duplicate_block_past_the_rescore_floor_needs_depth_not_an_estimator() {
+    fn duplicate_block_past_the_rescore_floor_is_missed_by_either_estimator() {
         let estimators = [RaBitQEstimator::Lut, RaBitQEstimator::Popcount4];
         // Within the floor (9 + 20 + 20 <= k * 4 = 40): rescued either way.
         let (q, docs) = posting(1021, 5041, 20, 20);
         for e in estimators {
-            assert!(tenth_is_high(&probe(&q, &docs, e, 0), 20), "{e:?}");
+            assert!(tenth_is_high(&probe(&q, &docs, e), 20), "{e:?}");
         }
         // 48 copies of the over-estimated vector fill the shortlist past
         // the floor, and the high block is outside both bounds: missed
-        // under the engine rule at epsilon0 1.9 by both estimators ...
+        // under the engine rule at epsilon0 1.9 by both estimators.
         let (q, docs) = posting(1021, 5041, 20, 48);
         for e in estimators {
-            let ids = probe(&q, &docs, e, 0);
+            let ids = probe(&q, &docs, e);
             assert!(!tenth_is_high(&ids, 20), "{e:?}: {ids:?}");
             assert!(
                 (9 + 20..9 + 20 + 48).contains(&(ids[9] as usize)),
                 "{e:?}: {ids:?}"
             );
         }
-        // ... and found under a rescore floor deeper than the block
-        // (`KOSHA_KNN_RABITQ_RESCORE_MIN=400`, past the rule's x8 cap).
-        for e in estimators {
-            assert!(tenth_is_high(&probe(&q, &docs, e, 400), 20), "{e:?}");
-        }
-        // The floor never shortens the rule's list, and leaves f32 alone.
-        let scored: Vec<(u32, f64)> = (0..1000).map(|i| (i, 1.0 - i as f64 * 1e-6)).collect();
-        let loose = vec![0.5f32; 1000];
-        assert_eq!(
-            floored_shortlist_len(&scored, &loose, K, 40, true, 100),
-            320
-        );
-        assert_eq!(
-            floored_shortlist_len(&scored, &loose, K, 40, true, 400),
-            400
-        );
-        assert_eq!(floored_shortlist_len(&scored, &[], K, 40, false, 400), 40);
     }
 }
