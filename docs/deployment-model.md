@@ -9,13 +9,27 @@ Kosha *cells*, and every customer is an organization with tenants inside a cell.
 A cell is one Kosha stack (ingest, query, indexer, Postgres control plane, one S3
 bucket/prefix) deployed with the [`k8s/saas`](../k8s/saas) overlay.
 
-Customers are onboarded through the control-plane APIs (console sign-up or
-`POST /v1/admin/orgs`, then projects, tenants and scoped API keys; see
-[organizations](organizations.md)), never by installing a stack for them. A
-cell's first admin access is the admin bootstrap credential (`admin-bootstrap-key`
-in `kosha-secret`, set as `KOSHA_ADMIN_API_KEY`), which operators replace with
-per-operator credentials.
+Customers are onboarded through the control-plane APIs — in SaaS cells via the
+`kosha-web` account service calling `POST /v1/admin/users`,
+`POST /v1/admin/orgs`, `POST /v1/admin/orgs/{org}/tenants` and tenant API key
+creation (see [organizations](organizations.md)), never by installing a stack
+for them. A cell's first admin access is the admin bootstrap credential
+(`admin-bootstrap-key` in `kosha-secret`, set as `KOSHA_ADMIN_API_KEY`), which
+operators replace with per-operator credentials.
 BYOC and dedicated clusters are **deferred**, not rejected.
+
+### Built-in `/console` vs. `kosha-web` (#623)
+
+The SaaS overlay (`k8s/saas/configmap-patch.yaml`) sets `KOSHA_CONSOLE=off` and
+`KOSHA_SIGNUP=off` so SaaS cells serve no `/console` or `/v1/console/*` routes.
+Customers have one sign-in, through the `kosha-web` account service, which
+provisions accounts in the cell through `/v1/admin/*` using a named operator
+credential.
+
+The built-in `/console` stays in the binary for self-hosted and dedicated
+deployments that want a single-binary UI without running `kosha-web`: set
+`KOSHA_CONSOLE=on` (and `KOSHA_CONSOLE_PUBLIC_URL`, plus `KOSHA_SIGNUP=on` if
+open sign-up is desired).
 
 ## Why now
 
@@ -78,7 +92,9 @@ against the data in the TODOs below.
    against the draft SLOs in [operations/managed-service.md](operations/managed-service.md).
 4. Fill in the billing catalog (`k8s/saas/billing-plans.json`, done in #619) and tune
    the default tenant limits (`k8s/saas/tenant-limits.json`) from real usage.
-5. Open self-service sign-up (`KOSHA_SIGNUP=on`) once a mailer and paid plans exist.
+5. Open self-service sign-up through the `kosha-web` account service (the
+   built-in `/console` stays off in `k8s/saas`; self-hosted stacks can still
+   turn `KOSHA_CONSOLE=on` and `KOSHA_SIGNUP=on`).
 6. BYOC / dedicated only if a design partner requires it (see above).
 
 ## Open items
