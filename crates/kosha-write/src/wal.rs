@@ -393,6 +393,91 @@ impl WalReader {
         }
         Ok(records)
     }
+
+    /// Scan the durable WAL stream for namespaces that have records past their
+    /// committed `checkpoints` (and past any namespace discard entry). Returns
+    /// each pending namespace paired with its highest LSN in the stream, sorted
+    /// by namespace id.
+    ///
+    /// Only include namespaces in `checkpoints` whose committed manifest
+    /// `wal_origin` matches [`Self::origin`].
+    pub fn discover_pending(
+        &self,
+        checkpoints: &HashMap<NamespaceId, u64>,
+    ) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
+        let files = self.store.list()?;
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let discarded = read_discarded(self.store.as_ref())?;
+        let mut highest: BTreeMap<String, u64> = BTreeMap::new();
+        for (i, &key) in files.iter().enumerate() {
+            let file = decode_frames(&self.store.read(key)?, key)?;
+            if file.torn {
+                return Err(torn());
+            }
+            if let (Some((last, _)), Some(next_key)) = (file.records.last(), files.get(i + 1)) {
+                if last >= next_key {
+                    return Err(invalid("overlapping WAL groups"));
+                }
+            }
+            for (lsn, record) in file.records {
+                let entry = highest.entry(record.namespace.0).or_insert(0);
+                *entry = (*entry).max(lsn);
+            }
+        }
+        let pending = highest
+            .into_iter()
+            .filter_map(|(name, max_lsn)| {
+                let ns = NamespaceId(name);
+                let floor = checkpoints
+                    .get(&ns)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(discarded.get(&ns.0).copied().unwrap_or(0));
+                (max_lsn > floor).then_some((ns, max_lsn))
+            })
+            .collect();
+        Ok(pending)
+    }
+
+    /// Read all records for `namespace` strictly after `after` up to the
+    /// current head of the WAL stream, returning `(max_lsn, records)`.
+    pub fn read_namespace_tail(
+        &self,
+        namespace: &NamespaceId,
+        after: u64,
+    ) -> Result<(u64, RecoveredRecords), KoshaError> {
+        let files = self.store.list()?;
+        if files.is_empty() {
+            return Ok((after, Vec::new()));
+        }
+        let discarded = read_discarded(self.store.as_ref())?;
+        let effective_after = after.max(discarded.get(&namespace.0).copied().unwrap_or(0));
+        let start = files
+            .partition_point(|key| *key <= effective_after)
+            .saturating_sub(1);
+        let mut records = Vec::new();
+        let mut max_lsn = effective_after;
+        for (i, &key) in files.iter().enumerate().skip(start) {
+            let file = decode_frames(&self.store.read(key)?, key)?;
+            if file.torn {
+                return Err(torn());
+            }
+            if let (Some((last, _)), Some(next_key)) = (file.records.last(), files.get(i + 1)) {
+                if last >= next_key {
+                    return Err(invalid("overlapping WAL groups"));
+                }
+            }
+            for (lsn, record) in file.records {
+                if lsn > effective_after && &record.namespace == namespace {
+                    max_lsn = max_lsn.max(lsn);
+                    records.push((lsn, record));
+                }
+            }
+        }
+        Ok((max_lsn, records))
+    }
 }
 
 fn read_origin(store: &dyn WalStore) -> Result<Option<String>, KoshaError> {

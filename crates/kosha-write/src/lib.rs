@@ -1582,6 +1582,78 @@ impl Indexer {
         }
     }
 
+    /// Turn a batch of durable WAL records read via [`WalReader`](crate::wal::WalReader)
+    /// into flushed segment(s) and/or tombstones for `namespace`, stamping the
+    /// resulting manifest with `(wal_origin, max_lsn)` (#254).
+    ///
+    /// Designed for `indexer` pods that consume an ingest writer's durable S3
+    /// WAL without opening a `WalWriter` on that stream. Records whose LSN is
+    /// already at or below `manifest.wal_checkpoint` (when `manifest.wal_origin`
+    /// matches `wal_origin`) are skipped so re-running after a partial failure
+    /// or lease takeover is idempotent. Returns `Ok(true)` when at least one
+    /// record was applied and flushed, or `Ok(false)` when nothing was pending.
+    pub fn index_wal_records(
+        &self,
+        namespace: &NamespaceId,
+        wal_origin: &str,
+        records: &[(u64, kosha_core::WalRecord)],
+    ) -> Result<bool, KoshaError> {
+        let handle = self.ns_handle(namespace);
+        let _writes = handle.writes.lock().unwrap();
+        Self::refuse_sharded_root(&handle, namespace)?;
+        let applied = {
+            let mut state = handle.state.lock().unwrap();
+            let checkpoint = if state.manifest.wal_origin.as_deref() == Some(wal_origin) {
+                state.manifest.wal_checkpoint
+            } else {
+                0
+            };
+            let mut count = 0usize;
+            for (seq, record) in records {
+                if *seq <= checkpoint || &record.namespace != namespace {
+                    continue;
+                }
+                self.apply_recovered_record(&mut state, record);
+                state.wal_sequence = state.wal_sequence.max(*seq);
+                count += 1;
+            }
+            if count == 0 {
+                return Ok(false);
+            }
+            let has_docs = state
+                .buffer
+                .as_ref()
+                .is_some_and(|b| !b.documents.is_empty());
+            state.replay_required = has_docs && !state.manifest.segments.is_empty();
+            state.known = true;
+            true
+        };
+        if applied {
+            self.run_one_flush_pass_with_origin(namespace, &handle, Some(wal_origin))?;
+        }
+        Ok(applied)
+    }
+
+    /// Reclaim durable WAL files covered by a remote manifest commit published
+    /// by an `indexer` pod (#254). Only applies when `wal_origin` matches this
+    /// writer's own WAL stream.
+    pub fn reclaim_wal_through(
+        &self,
+        namespace: &NamespaceId,
+        wal_origin: &str,
+        checkpoint: u64,
+    ) -> Result<(), KoshaError> {
+        if self.wal_enabled && wal_origin == self.wal.origin() && checkpoint > 0 {
+            self.wal.clear_through(namespace, checkpoint)?;
+        }
+        Ok(())
+    }
+
+    /// The origin UUID of this indexer's local/configured WAL writer.
+    pub fn wal_origin(&self) -> &str {
+        self.wal.origin()
+    }
+
     /// One leader's snapshot -> segment-write I/O -> manifest-commit cycle
     /// -- the unit of work `flush_namespace`'s singleflight loop repeats as
     /// needed. Only ever called by the current `flush_coord` leader; not
@@ -1604,6 +1676,15 @@ impl Indexer {
         namespace: &NamespaceId,
         handle: &NamespaceHandle,
     ) -> Result<(), KoshaError> {
+        self.run_one_flush_pass_with_origin(namespace, handle, None)
+    }
+
+    fn run_one_flush_pass_with_origin(
+        &self,
+        namespace: &NamespaceId,
+        handle: &NamespaceHandle,
+        wal_origin_override: Option<&str>,
+    ) -> Result<(), KoshaError> {
         let _recovery_compact = if self.needs_recovery_hydration(namespace) {
             Some(handle.compact.lock().unwrap())
         } else {
@@ -1611,7 +1692,9 @@ impl Indexer {
         };
         let _mutation = handle.mutation.lock().unwrap();
         let recovery = self.prepare_recovery(namespace, handle)?;
-        let origin = self.wal.origin().to_owned();
+        let origin = wal_origin_override
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.wal.origin().to_owned());
         // Phase 1 (state locked, cheap): snapshot whatever's buffered and
         // split it into chunks, each with its own reserved SegmentId.
         // Released immediately after — concurrent index_documents calls for

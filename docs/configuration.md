@@ -922,13 +922,19 @@ with status 1 at startup.
 An unset `KOSHA_ROLE` keeps the pre-#254 rule and logs a warning: `KOSHA_INGEST_HOST` set means
 `query`, unset means `standalone`. The legacy value `compaction` is refused (it used to start a
 second, uncoordinated writer); use `indexer`. An indexer publishes compaction results with manifest
-CAS and rebase, without a WAL (`KOSHA_WAL_MODE=s3` is ignored there) and without a writer lease.
+CAS and rebase while holding a per-namespace compaction lease in `kosha.writer_leases` so multiple
+indexer replicas shard namespaces without duplicating merges. When `KOSHA_WAL_INDEXING=indexer`
+(with `KOSHA_WAL_MODE=s3`), indexer pods also consume durable WAL ranges into segments under
+per-namespace writer leases and fenced manifest CAS, while ingest pods only append to the S3 WAL
+and reclaim WAL files once committed manifests advance.
 
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_ROLE` | `query`, `ingest`, `indexer` or `standalone` (see above). `query` and `ingest` also name the persisted warm set | inferred from `KOSHA_INGEST_HOST` | enum |
 | `KOSHA_INGEST_HOST` | Query pods: the base URL every mutating route is forwarded to. Must be set exactly when the role is `query` | unset | URL |
 | `KOSHA_INGEST_PROXY_TIMEOUT_SECS` | Timeout for a forwarded write | `300` | seconds |
+| `KOSHA_WAL_INDEXING` | Which role turns WAL records into segments (#254): `ingest` (default, ingest flushes segments) or `indexer` (ingest appends to the S3 WAL; autoscaled `indexer` pods build segments under writer leases). `indexer` requires `KOSHA_WAL_MODE=s3` on `ingest` and `indexer` pods | `ingest` | enum |
+| `KOSHA_INDEXER_WAL_POLL_MS` | How often an `indexer` pod polls the durable S3 WAL stream when `KOSHA_WAL_INDEXING=indexer` (minimum 50) | `1000` | milliseconds |
 
 ## Writer lease and fencing
 

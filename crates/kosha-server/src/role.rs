@@ -173,6 +173,64 @@ pub(crate) fn compaction_on_ingest(raw: Option<&str>) -> bool {
     }
 }
 
+/// `KOSHA_WAL_INDEXING` (#254): which role turns WAL records into segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum WalIndexingMode {
+    /// Default: the ingest (or standalone) pod flushes segments and publishes
+    /// manifests. Indexer pods run compaction only.
+    #[default]
+    Ingest,
+    /// Scale-out: ingest pods append to the durable S3 WAL without building
+    /// segments locally; autoscaled `indexer` pods consume WAL ranges under
+    /// per-namespace writer leases and publish segments and compactions.
+    Indexer,
+}
+
+impl WalIndexingMode {
+    pub(crate) fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(|v| v.trim().to_ascii_lowercase()) {
+            None => Ok(Self::Ingest),
+            Some(v) if v.is_empty() || v == "ingest" => Ok(Self::Ingest),
+            Some(v) if v == "indexer" => Ok(Self::Indexer),
+            Some(other) => Err(format!(
+                "unknown KOSHA_WAL_INDEXING {other:?}: use ingest or indexer"
+            )),
+        }
+    }
+
+    pub(crate) fn from_env() -> Result<Self, String> {
+        Self::parse(std::env::var("KOSHA_WAL_INDEXING").ok().as_deref())
+    }
+
+    /// Validate that `KOSHA_WAL_INDEXING` is compatible with `role` and
+    /// `KOSHA_WAL_MODE`.
+    pub(crate) fn validate(self, role: Role, wal_mode: &str) -> Result<(), String> {
+        if self == Self::Indexer
+            && matches!(role, Role::Ingest | Role::Indexer)
+            && !wal_mode.trim().eq_ignore_ascii_case("s3")
+        {
+            return Err(format!(
+                "KOSHA_WAL_INDEXING=indexer on KOSHA_ROLE={role} requires KOSHA_WAL_MODE=s3 \
+                 so indexer pods can read the durable object-store WAL"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Default `KOSHA_INDEXER_WAL_POLL_MS`: how often an `indexer` pod polls the
+/// S3 WAL stream when `KOSHA_WAL_INDEXING=indexer`.
+pub(crate) const DEFAULT_INDEXER_WAL_POLL_MS: u64 = 1_000;
+
+pub(crate) fn indexer_wal_poll_from(raw: Option<&str>) -> std::time::Duration {
+    let ms = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(DEFAULT_INDEXER_WAL_POLL_MS)
+        .max(50);
+    std::time::Duration::from_millis(ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,5 +358,56 @@ mod tests {
         ] {
             assert!(!Role::indexer_serves(line), "{line}");
         }
+    }
+
+    #[test]
+    fn wal_indexing_mode_parsing_and_validation() {
+        assert_eq!(
+            WalIndexingMode::parse(None).unwrap(),
+            WalIndexingMode::Ingest
+        );
+        assert_eq!(
+            WalIndexingMode::parse(Some("")).unwrap(),
+            WalIndexingMode::Ingest
+        );
+        assert_eq!(
+            WalIndexingMode::parse(Some("ingest")).unwrap(),
+            WalIndexingMode::Ingest
+        );
+        assert_eq!(
+            WalIndexingMode::parse(Some(" INDEXER ")).unwrap(),
+            WalIndexingMode::Indexer
+        );
+        assert!(WalIndexingMode::parse(Some("bogus")).is_err());
+
+        // `indexer` mode requires `KOSHA_WAL_MODE=s3` on ingest and indexer.
+        assert!(WalIndexingMode::Indexer
+            .validate(Role::Ingest, "s3")
+            .is_ok());
+        assert!(WalIndexingMode::Indexer
+            .validate(Role::Indexer, "s3")
+            .is_ok());
+        assert!(WalIndexingMode::Indexer
+            .validate(Role::Ingest, "local")
+            .is_err());
+        assert!(WalIndexingMode::Indexer
+            .validate(Role::Indexer, "")
+            .is_err());
+        // Query/standalone are unaffected.
+        assert!(WalIndexingMode::Indexer
+            .validate(Role::Query, "local")
+            .is_ok());
+        assert_eq!(
+            indexer_wal_poll_from(None),
+            std::time::Duration::from_millis(DEFAULT_INDEXER_WAL_POLL_MS)
+        );
+        assert_eq!(
+            indexer_wal_poll_from(Some("10")),
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(
+            indexer_wal_poll_from(Some("250")),
+            std::time::Duration::from_millis(250)
+        );
     }
 }

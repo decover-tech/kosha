@@ -197,6 +197,13 @@ impl WriterLeases {
         self.held.lock().unwrap().contains_key(ns)
     }
 
+    /// The token this process last held for `ns`, if any (even if locally
+    /// expired). Used during publication to detect a silent takeover + release
+    /// by another holder while this process was paused (#254).
+    pub(crate) fn held_token(&self, ns: &NamespaceId) -> Option<u64> {
+        self.held.lock().unwrap().get(ns).map(|h| h.token)
+    }
+
     /// Expire the lease row this process has on `ns` under `token`.
     fn release_row(
         &self,
@@ -295,6 +302,51 @@ impl WriterLeases {
             }
         }
         lost
+    }
+}
+
+/// Prefix for per-namespace compaction leases stored in `kosha.writer_leases`
+/// (#254). Keeps multi-replica `indexer` pods from racing each other's merges
+/// on the same namespace without colliding with the namespace's writer lease.
+const COMPACTION_LEASE_PREFIX: &str = "__compact__/";
+
+pub(crate) fn compaction_lease_id(ns: &NamespaceId) -> NamespaceId {
+    NamespaceId(format!("{COMPACTION_LEASE_PREFIX}{}", ns.0))
+}
+
+impl WriterLeases {
+    /// Claim the compaction lease for `ns` so another `indexer` replica skips
+    /// it while this pass runs. Returns `true` when leases are off or the
+    /// lease was acquired; `false` when another indexer holds it or the
+    /// control store could not be reached.
+    pub(crate) fn try_acquire_compaction_lease(
+        &self,
+        ns: &NamespaceId,
+        controller: &Controller,
+    ) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        let lease_id = compaction_lease_id(ns);
+        match self.token(&lease_id, controller) {
+            Ok(_) => true,
+            Err(KoshaError::Fenced { .. }) => false,
+            Err(error) => {
+                eprintln!(
+                    "WARN: compaction lease acquire for {} failed: {error}; skipping this tick",
+                    ns.0
+                );
+                false
+            }
+        }
+    }
+
+    /// Release the compaction lease for `ns` when a pass finishes.
+    pub(crate) fn release_compaction_lease(&self, ns: &NamespaceId, controller: &Controller) {
+        if !self.enabled {
+            return;
+        }
+        self.release(&compaction_lease_id(ns), controller);
     }
 }
 
