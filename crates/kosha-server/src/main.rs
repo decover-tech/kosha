@@ -7408,28 +7408,109 @@ fn dispatch_request(state: &AppState, request: http::Request) -> http::Response 
 
     // ── API key authentication ──────────────────────────────────────────
     // Per proto/kosha/v1/kosha.proto: Authorization: Bearer <key> or X-Api-Key.
+    let RequestCaller {
+        authentication,
+        tenant_key,
+        acting_for,
+    } = request_caller(state, &headers, &mut request_line, &body);
+    // The key's grant, for the handlers that narrow their answer to it
+    // (namespace listing, `/v1/api-keys`): `authz::current_principal`.
+    let response = authz::with_principal(tenant_key, || {
+        dispatch_authenticated(
+            state,
+            &request_line,
+            &headers,
+            &body,
+            authentication,
+            started,
+        )
+    });
+    if let Some((actor, tenant)) = &acting_for {
+        let (method, path) = parse_method_and_path(&request_line).unwrap_or(("", ""));
+        if method != "GET" {
+            admin_audit::acted_for_tenant(
+                &state.orgs,
+                actor,
+                tenant,
+                method,
+                path,
+                response.status(),
+            );
+        }
+    }
+    response
+}
+
+/// Who a request is from, as [`dispatch_request`] works it out from the
+/// credential (and, for an admin credential, `x-kosha-tenant`).
+struct RequestCaller {
+    /// The tenant the request runs as, or the ready-made 401/403/400.
+    authentication: Result<String, String>,
+    /// The tenant key's grant, for the handlers that narrow their answer.
+    tenant_key: Option<auth::Principal>,
+    /// An admin credential acting for one tenant, for the audit row.
+    acting_for: Option<(kosha_control::orgs::Actor, String)>,
+}
+
+/// The credential half of [`dispatch_request`]. A tenant key may rewrite
+/// `request_line` (a pre-UTF-8 namespace alias) before it is authorized.
+fn request_caller(
+    state: &AppState,
+    headers: &HashMap<String, String>,
+    request_line: &mut String,
+    body: &[u8],
+) -> RequestCaller {
+    // ── API key authentication ──────────────────────────────────────────
+    // Per proto/kosha/v1/kosha.proto: Authorization: Bearer <key> or X-Api-Key.
     let mut tenant_key = None;
-    let authentication = if admin_actor(&headers, state).is_some()
-        || service_authorized(&headers, state.internal_service_key.as_deref())
-    {
-        Ok("service".to_string())
+    let mut acting_for = None;
+    let authentication = if let Some(actor) = admin_actor(headers, state) {
+        match acting_tenant(headers, request_line) {
+            Ok(None) => Ok(SERVICE_TENANT.to_string()),
+            Ok(Some(tenant)) => {
+                acting_for = Some((actor, tenant.clone()));
+                Ok(tenant)
+            }
+            Err(response) => Err(response),
+        }
+    } else if service_authorized(headers, state.internal_service_key.as_deref()) {
+        if headers.contains_key(ACTING_TENANT_HEADER) {
+            Err(api_error(
+                ErrorCode::PermissionDenied,
+                "only an admin credential may act for a tenant (x-kosha-tenant)",
+            ))
+        } else {
+            Ok(SERVICE_TENANT.to_string())
+        }
     } else {
         // A tenant key: who it is, then whether its scopes and namespace
         // allow-list cover this request (#346). Checked here, ahead of
         // the role routing below, so a query pod refuses a request itself
         // instead of forwarding it to the ingest pod.
-        match authenticate(&headers, state.auth()) {
+        match authenticate(headers, state.auth()) {
             Err(e) => Err(e),
+            // A tenant key acts only for its own tenant: naming another one
+            // in `x-kosha-tenant` is refused, never honored or ignored.
+            Ok(principal)
+                if headers
+                    .get(ACTING_TENANT_HEADER)
+                    .is_some_and(|named| named.trim() != principal.tenant) =>
+            {
+                Err(api_error(
+                    ErrorCode::PermissionDenied,
+                    "x-kosha-tenant names another tenant; a tenant key acts only for its own",
+                ))
+            }
             Ok(principal) => {
                 // Before authorization, so the key's allow-list is checked
                 // against the namespace the request will actually reach.
                 if let Some(aliased) =
-                    pre_utf8_namespace_alias(&request_line, &principal.tenant, state)
+                    pre_utf8_namespace_alias(request_line, &principal.tenant, state)
                 {
-                    request_line = aliased;
+                    *request_line = aliased;
                 }
-                let (method, path) = parse_method_and_path(&request_line).unwrap_or(("", ""));
-                match authz::authorize(&principal, method, path, &body) {
+                let (method, path) = parse_method_and_path(request_line).unwrap_or(("", ""));
+                match authz::authorize(&principal, method, path, body) {
                     Ok(()) => {
                         let tenant = principal.tenant.clone();
                         tenant_key = Some(principal);
@@ -7440,18 +7521,11 @@ fn dispatch_request(state: &AppState, request: http::Request) -> http::Response 
             }
         }
     };
-    // The key's grant, for the handlers that narrow their answer to it
-    // (namespace listing, `/v1/api-keys`): `authz::current_principal`.
-    authz::with_principal(tenant_key, || {
-        dispatch_authenticated(
-            state,
-            &request_line,
-            &headers,
-            &body,
-            authentication,
-            started,
-        )
-    })
+    RequestCaller {
+        authentication,
+        tenant_key,
+        acting_for,
+    }
 }
 
 /// The rest of [`dispatch`] once the caller is known: `authentication` is
@@ -8411,6 +8485,61 @@ fn admin_actor(
     state: &AppState,
 ) -> Option<kosha_control::orgs::Actor> {
     admin_actor_in(headers, state.admin_auth_key.as_deref(), state.auth())
+}
+
+/// The header an admin credential sends to act for one tenant.
+const ACTING_TENANT_HEADER: &str = "x-kosha-tenant";
+
+/// The tenant-scoped routes an admin credential (an operator credential or
+/// the bootstrap key) may call for a tenant, by naming it in
+/// [`ACTING_TENANT_HEADER`]: a tenant's billing state, its usage, and
+/// starting a checkout or the billing portal for it. A hosted console that
+/// signs its users in itself (kosha-web) calls these with one operator
+/// credential, instead of holding a key per tenant. Everything else a
+/// tenant does still takes that tenant's own key.
+fn admin_may_act_for_tenant(method: &str, path: &str) -> bool {
+    let bare = path.split('?').next().unwrap_or(path);
+    matches!(
+        (method, bare),
+        ("GET", "/v1/billing")
+            | ("POST", "/v1/billing/checkout")
+            | ("POST", "/v1/billing/portal")
+            | ("GET", "/v1/usage")
+    )
+}
+
+/// For a request made with an admin credential: `Ok(None)` without
+/// [`ACTING_TENANT_HEADER`] (it runs as the service tenant, as before),
+/// `Ok(Some(tenant))` when it names a valid tenant on a route of
+/// [`admin_may_act_for_tenant`], and a ready-made `400` otherwise. The
+/// header is never ignored: on any other route it is an error, so a caller
+/// cannot believe it acted for a tenant when it did not.
+fn acting_tenant(
+    headers: &HashMap<String, String>,
+    request_line: &str,
+) -> Result<Option<String>, String> {
+    let Some(named) = headers.get(ACTING_TENANT_HEADER) else {
+        return Ok(None);
+    };
+    let (method, path) = parse_method_and_path(request_line).unwrap_or(("", ""));
+    if !admin_may_act_for_tenant(method, path) {
+        return Err(api_error(
+            ErrorCode::InvalidArgument,
+            "x-kosha-tenant is accepted only on GET /v1/billing, POST /v1/billing/checkout, \
+             POST /v1/billing/portal and GET /v1/usage",
+        ));
+    }
+    let tenant = named.trim();
+    if !valid_new_key_tenant_id(tenant)
+        || tenant == SERVICE_TENANT
+        || kosha_control::api_keys::is_operator_tenant_id(tenant)
+    {
+        return Err(api_error(
+            ErrorCode::InvalidArgument,
+            "x-kosha-tenant is not a valid tenant id",
+        ));
+    }
+    Ok(Some(tenant.to_string()))
 }
 
 /// A tenant id as presented on a request: non-empty, not `.` or `..`, and
@@ -17545,6 +17674,181 @@ mod tests {
 
     /// #346: an admin request is the bootstrap key's (the unnamed operator)
     /// or a named operator credential's, and nothing else's.
+    /// A state with the bootstrap key, the peer key, an operator credential
+    /// (`sk-alice`) and a tenant key for `acme` (`sk-acme`).
+    fn state_with_operator_and_tenant_keys() -> AppState {
+        let registry_row = |key: &str, tenant_id: String| kosha_control::ApiKeyRecord {
+            key_hash: kosha_control::hash_api_key(key),
+            tenant_id,
+            description: String::new(),
+            scopes: kosha_control::Scopes::ALL,
+            namespaces: None,
+            expires_at: None,
+            last_used_at: None,
+            created_at: 0,
+        };
+        let keys = auth::KeyStore::with_keys(auth::parse_env_keys(None, None));
+        keys.replace_db_keys(vec![
+            registry_row(
+                "sk-alice",
+                kosha_control::api_keys::operator_tenant_id("alice"),
+            ),
+            registry_row("sk-acme", "acme".into()),
+        ]);
+        let mut state = test_state();
+        state.admin_auth_key = Some("admin-secret".into());
+        state.internal_service_key = Some("peer-secret".into());
+        state.auth_override = Some(auth::Auth::Keys(keys));
+        state
+    }
+
+    /// The caller [`request_caller`] works out for `key`, with `tenant` in
+    /// `x-kosha-tenant` when given.
+    fn caller_for(state: &AppState, key: &str, tenant: Option<&str>, line: &str) -> RequestCaller {
+        let mut headers = HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
+        if let Some(tenant) = tenant {
+            headers.insert(ACTING_TENANT_HEADER.into(), tenant.into());
+        }
+        let mut line = format!("{line} HTTP/1.1");
+        request_caller(state, &headers, &mut line, b"{}")
+    }
+
+    /// An admin credential acts for one tenant through `x-kosha-tenant`, on
+    /// the billing and usage routes only; a tenant key or the peer key
+    /// cannot act for anyone else, and the header is never ignored.
+    #[test]
+    fn an_admin_credential_acts_for_a_tenant_only_on_billing_and_usage() {
+        use kosha_control::orgs::Actor;
+        let state = state_with_operator_and_tenant_keys();
+        let alice = Actor::NamedOperator("alice".into());
+
+        for line in [
+            "GET /v1/billing",
+            "POST /v1/billing/checkout",
+            "POST /v1/billing/portal",
+            "GET /v1/usage?from=2026-11-01",
+        ] {
+            let caller = caller_for(&state, "sk-alice", Some("acme"), line);
+            assert_eq!(caller.authentication, Ok("acme".into()), "{line}");
+            assert_eq!(
+                caller.acting_for,
+                Some((alice.clone(), "acme".into())),
+                "{line}"
+            );
+            assert!(caller.tenant_key.is_none(), "{line}");
+        }
+        // The bootstrap key may too, recorded as the unnamed operator, and
+        // surrounding whitespace in the header is not part of the id.
+        let caller = caller_for(&state, "admin-secret", Some(" acme "), "GET /v1/billing");
+        assert_eq!(caller.authentication, Ok("acme".into()));
+        assert_eq!(caller.acting_for, Some((Actor::Operator, "acme".into())));
+
+        // Without the header an admin credential is the service tenant, as before.
+        let caller = caller_for(&state, "sk-alice", None, "POST /v1/billing/checkout");
+        assert_eq!(caller.authentication, Ok(SERVICE_TENANT.into()));
+        assert_eq!(caller.acting_for, None);
+
+        let refused = |caller: RequestCaller, status: &str, what: &str| {
+            let response = caller.authentication.expect_err(what);
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{what}: {response}"
+            );
+            assert_eq!(caller.acting_for, None, "{what}");
+        };
+        // Any other route: an error, never a request run as the service tenant.
+        for line in [
+            "DELETE /v1/namespaces/docs",
+            "POST /v1/namespaces/docs/search",
+            "POST /v1/api-keys",
+            "POST /v1/admin/api-keys",
+            "GET /v1/billing/checkout",
+        ] {
+            refused(
+                caller_for(&state, "sk-alice", Some("acme"), line),
+                "400",
+                line,
+            );
+        }
+        // Not a tenant id an admin may act for.
+        let long = "t".repeat(MAX_TENANT_ID_BYTES + 1);
+        let bob = kosha_control::api_keys::operator_tenant_id("bob");
+        for tenant in [
+            "",
+            "  ",
+            "_legacy",
+            ".hidden",
+            "a/b",
+            "..",
+            SERVICE_TENANT,
+            &bob,
+            &long,
+        ] {
+            refused(
+                caller_for(&state, "sk-alice", Some(tenant), "GET /v1/billing"),
+                "400",
+                tenant,
+            );
+        }
+        // A tenant key may name only its own tenant.
+        refused(
+            caller_for(&state, "sk-acme", Some("globex"), "GET /v1/billing"),
+            "403",
+            "tenant key naming another tenant",
+        );
+        let caller = caller_for(&state, "sk-acme", Some("acme"), "GET /v1/billing");
+        assert_eq!(caller.authentication, Ok("acme".into()));
+        assert_eq!(caller.acting_for, None);
+        assert!(caller.tenant_key.is_some());
+        // The peer key is not an admin credential.
+        refused(
+            caller_for(&state, "peer-secret", Some("acme"), "GET /v1/billing"),
+            "403",
+            "peer key",
+        );
+        let caller = caller_for(&state, "peer-secret", None, "GET /v1/billing");
+        assert_eq!(caller.authentication, Ok(SERVICE_TENANT.into()));
+    }
+
+    /// A state-changing request an admin credential makes for a tenant is
+    /// audited under that tenant, after it is answered; reads and refused
+    /// requests are not.
+    #[test]
+    fn acting_for_a_tenant_is_audited_with_the_operator_and_the_status() {
+        let state = state_with_operator_and_tenant_keys();
+        let send = |key: &str, tenant: Option<&str>, method: &str, target: &str| {
+            let mut headers =
+                HashMap::from([("authorization".to_string(), format!("Bearer {key}"))]);
+            if let Some(tenant) = tenant {
+                headers.insert(ACTING_TENANT_HEADER.into(), tenant.into());
+            }
+            dispatch(
+                &state,
+                http::Request {
+                    method: method.into(),
+                    target: target.into(),
+                    headers,
+                    body: b"{}".to_vec(),
+                },
+            )
+        };
+        // Billing is off in the test state, so the checkout itself is a 404;
+        // the row records whatever the answer was.
+        let checkout = send("sk-alice", Some("acme"), "POST", "/v1/billing/checkout");
+        send("sk-alice", Some("acme"), "GET", "/v1/billing");
+        send("sk-alice", Some("acme"), "DELETE", "/v1/namespaces/docs");
+        send("sk-acme", Some("acme"), "POST", "/v1/billing/portal");
+        let rows = state.orgs.audit_rows();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].actor, "operator:alice");
+        assert_eq!(rows[0].action, "admin.acted_for_tenant");
+        assert_eq!(rows[0].target_type, "tenant");
+        assert_eq!(rows[0].target_id, "acme");
+        assert_eq!(rows[0].detail["method"], "POST");
+        assert_eq!(rows[0].detail["path"], "/v1/billing/checkout");
+        assert_eq!(rows[0].detail["status"], checkout.status());
+    }
+
     #[test]
     fn admin_credential_is_the_bootstrap_key_or_a_named_operator_credential() {
         use kosha_control::orgs::Actor;

@@ -54,9 +54,7 @@ jobs:
       - uses: ./.github/actions/deploy-eks
         with:
           environment: ${{ inputs.environment }}
-          # '' is falsy in expressions, so `cond && '' || x` always yields x and
-          # 'default' reached the action as an unknown overlay. Pick it here.
-          overlay: ${{ inputs.overlay != 'default' && inputs.overlay || (inputs.environment == 'production' && 'prod' || 'stage') }}
+          overlay: ${{ inputs.overlay }}
           image_tag: ${{ inputs.image_tag }}
           aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
           database_url: ${{ secrets.KOSHA_DATABASE_URL }}
