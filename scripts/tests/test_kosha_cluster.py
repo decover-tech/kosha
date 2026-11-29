@@ -142,6 +142,7 @@ def test_requires_empty_storage_confirmation(kubectl):
 SAAS_INSTALL = [
     *INSTALL[:-1], "--overlay", "saas",
     "--console-public-url", "https://console.example.com/",
+    "--billing-return-url", "https://example.com/dashboard/billing",
     "--kms-key-id", "alias/kosha-default", "--confirm-empty-storage",
 ]
 KEY_NAMES = '{{range $k, $v := .data}}{{$k}}{{"\\n"}}{{end}}'
@@ -152,6 +153,7 @@ TLS_SECRET = ["get", "secret/kosha-internal-tls", "-o", f"go-template={KEY_NAMES
 def saas_secrets(responses):
     responses[tuple(SAAS_SECRET)] = (
         "admin-bootstrap-key\nbootstrap-api-key\ndatabase-url\ninternal-api-key\nstripe-api-key\n"
+        "stripe-webhook-secret\n"
     )
     responses[tuple(TLS_SECRET)] = "ca.crt\ntls.crt\ntls.key\n"
 
@@ -168,6 +170,7 @@ def test_saas_install_uses_saas_overlay_and_checks_secret_keys(kubectl):
     config = patches[0]["data"]
     assert config["KOSHA_CONSOLE_PUBLIC_URL"] == "https://console.example.com"
     assert config["KOSHA_S3_SSE_KMS_KEY_ID"] == "alias/kosha-default"
+    assert config["KOSHA_BILLING_RETURN_URL"] == "https://example.com/dashboard/billing"
     query = patches[3]["spec"]["template"]["spec"]["containers"][0]["env"][0]
     assert query["value"] == "https://kosha-ingest-service.kosha.svc:8080"
 
@@ -179,7 +182,7 @@ def test_saas_install_refuses_missing_secret_keys(kubectl, capsys):
     assert invoke(*SAAS_INSTALL) == 1
     assert calls == [LOOKUP, ACCOUNT, SAAS_SECRET]
     err = capsys.readouterr().err
-    assert "admin-bootstrap-key, internal-api-key, stripe-api-key" in err
+    assert "admin-bootstrap-key, internal-api-key, stripe-api-key, stripe-webhook-secret" in err
 
 
 def test_saas_install_requires_console_url(kubectl):
@@ -188,6 +191,25 @@ def test_saas_install_requires_console_url(kubectl):
         invoke(*INSTALL[:-1], "--overlay", "saas", "--confirm-empty-storage")
     assert exc.value.code == 2
     assert not calls
+
+
+def test_saas_install_requires_billing_return_url(kubectl):
+    invoke, calls, _, _ = kubectl
+    with pytest.raises(SystemExit) as exc:
+        invoke(
+            *INSTALL[:-1], "--overlay", "saas",
+            "--console-public-url", "https://console.example.com",
+            "--confirm-empty-storage",
+        )
+    assert exc.value.code == 2
+    assert not calls
+    for bad in ("http://example.com/billing", "example.com"):
+        with pytest.raises(SystemExit):
+            invoke(
+                *INSTALL[:-1], "--overlay", "saas",
+                "--console-public-url", "https://console.example.com",
+                "--billing-return-url", bad, "--confirm-empty-storage",
+            )
 
 
 def test_saas_overlay_renders_with_kustomize(tmp_path):
@@ -201,6 +223,7 @@ def test_saas_overlay_renders_with_kustomize(tmp_path):
     args = kosha_cluster.argparse.Namespace(
         overlay="saas", s3_bucket="b", s3_prefix="p/", aws_region="us-east-1",
         irsa_role_arn=None, console_public_url="https://console.example.com",
+        billing_return_url="https://example.com/billing",
         kms_key_id=None, image=kosha_cluster.image_override("kosha:1.2.3"),
     )
     overlay = kosha_cluster.render_overlay(tmp_path, args)
@@ -210,6 +233,7 @@ def test_saas_overlay_renders_with_kustomize(tmp_path):
     assert "KOSHA_INTERNAL_TLS: required" in out
     assert 'KOSHA_LEGACY_ROUTES: "off"' in out
     assert "KOSHA_CONSOLE_PUBLIC_URL: https://console.example.com" in out
+    assert "KOSHA_BILLING_RETURN_URL: https://example.com/billing" in out
     assert "https://kosha-ingest-service.kosha.svc:8080" in out
     assert "image: kosha:1.2.3" in out
     assert out.count("key: admin-bootstrap-key") == 3  # Deployments

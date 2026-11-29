@@ -397,8 +397,10 @@ prerequisites](#fresh-install-on-an-existing-cluster):
   see "Encryption in transit" above; put its CA in ConfigMap `kosha-pg-ca`,
   key `ca.crt`, which the overlay mounts at `/etc/kosha/pg` in the
   Deployments and the reconcile CronJob), `bootstrap-api-key`,
-  `admin-bootstrap-key`, `internal-api-key` and `stripe-api-key`. Optional:
-  `stripe-webhook-secret`, `console-secret-key` (organization OIDC secrets).
+  `admin-bootstrap-key`, `internal-api-key`, `stripe-api-key` and
+  `stripe-webhook-secret` (a new tenant moves off the `unpaid` plan only when
+  Stripe's `checkout.session.completed` webhook arrives). Optional:
+  `console-secret-key` (organization OIDC secrets).
 - `admin-bootstrap-key` is the **admin bootstrap credential**: the overlay
   sets it as `KOSHA_ADMIN_API_KEY` on every Deployment, and it is the only
   way into `/v1/admin/*` on a fresh cell. The segment-GC CronJob reads
@@ -422,9 +424,39 @@ python3 scripts/kosha_cluster.py --context saas-cell-1 install --overlay saas \
   --s3-bucket example-kosha-cell-1 --s3-prefix segments/ --aws-region us-east-1 \
   --irsa-role-arn arn:aws:iam::123456789012:role/kosha \
   --console-public-url https://console.example.com \
+  --billing-return-url https://example.com/dashboard/billing \
   --kms-key-id alias/kosha-cell-1 \
   --confirm-empty-storage
 ```
+
+`--billing-return-url` sets `KOSHA_BILLING_RETURN_URL`, where Stripe sends a
+user back after checkout or the portal. Without it self-service checkout is
+off, and with the launch catalog no new tenant could ever start.
+
+**Bringing up a cell, end to end** (stage first, then prod):
+
+1. Postgres: give the cell its own database and role on the shared instance,
+   never the instance's default database or superuser. As an admin:
+   `CREATE ROLE kosha LOGIN PASSWORD '...'; CREATE DATABASE kosha OWNER kosha;`.
+   `database-url` is then `postgres://kosha:...@<host>:5432/kosha?sslmode=verify-full`
+   with the RDS CA bundle in ConfigMap `kosha-pg-ca`. The server runs its
+   migrations into the `kosha` schema of that database.
+2. Stripe: create the webhook endpoint `https://<cell API host>/v1/billing/webhooks/stripe`
+   with the events listed under "Webhooks" in
+   [configuration](../docs/configuration.md#billing), and put its signing
+   secret in `stripe-webhook-secret` next to `stripe-api-key` (test-mode keys
+   on stage, live keys on prod).
+3. `kosha-secret`, `kosha-internal-tls`, then `install --overlay saas` as above.
+4. Check the gate with a throwaway tenant:
+
+   ```sh
+   KOSHA_HOST=https://<cell API host> KOSHA_ADMIN_KEY=<admin credential> \
+     python3 scripts/saas_checkout_gate.py
+   ```
+
+   It shows a new tenant refused with 402, opens a Stripe Checkout URL for a
+   test card, waits for the webhook to move the tenant to `launch`, and checks
+   that a write and a search then succeed.
 
 **Onboarding a tenant** goes through the cell's control plane, never a new
 cluster: self-service through the console once sign-up is open, or an

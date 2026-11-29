@@ -29,9 +29,13 @@ DEPLOYMENTS = ("deployment/kosha", "deployment/kosha-query", "deployment/kosha-i
 # The indexer also writes manifests, so it is stopped for the whole upgrade.
 ROLLOUT_ORDER = ("kosha-query", "kosha", "kosha-indexer")
 ROLE = {"kosha": "ingest", "kosha-query": "query", "kosha-indexer": "indexer"}
+# stripe-webhook-secret is required on a SaaS cell: a self-service checkout
+# moves the tenant to the catalog's upgrade_plan only when Stripe's
+# checkout.session.completed webhook arrives (k8s/saas/billing-plans.json puts
+# every new tenant on `unpaid` until then).
 SAAS_SECRET_KEYS = (
     "database-url", "bootstrap-api-key", "admin-bootstrap-key", "internal-api-key",
-    "stripe-api-key",
+    "stripe-api-key", "stripe-webhook-secret",
 )
 # Admin bootstrap credential (KOSHA_ADMIN_API_KEY) for /v1/admin/*. Required
 # by k8s/saas; a base install wires it when kosha-secret has the key. It is a
@@ -85,6 +89,12 @@ def release_version(image: str) -> tuple[int, int, int] | None:
     return tuple(int(part) for part in match.groups()) if match else None
 
 
+def https_url(value: str) -> str:
+    if not re.fullmatch(r"https://[^/\s]+(/\S*)?", value):
+        raise argparse.ArgumentTypeError("use an https:// URL, for example https://example.com/billing")
+    return value
+
+
 def https_origin(value: str) -> str:
     if not re.fullmatch(r"https://[^/\s]+", value.rstrip("/")):
         raise argparse.ArgumentTypeError("use an https:// origin, for example https://console.example.com")
@@ -106,6 +116,7 @@ def render_overlay(root: Path, args: argparse.Namespace) -> Path:
     }
     if saas:
         data["KOSHA_CONSOLE_PUBLIC_URL"] = args.console_public_url
+        data["KOSHA_BILLING_RETURN_URL"] = args.billing_return_url
         if args.kms_key_id:
             data["KOSHA_S3_SSE_KMS_KEY_ID"] = args.kms_key_id
     config = {
@@ -522,6 +533,11 @@ def main() -> int:
         help="saas: the console's public https origin (KOSHA_CONSOLE_PUBLIC_URL)",
     )
     fresh.add_argument(
+        "--billing-return-url", type=https_url,
+        help="saas: where Stripe sends users back after checkout or the portal "
+        "(KOSHA_BILLING_RETURN_URL); without it self-service checkout is off",
+    )
+    fresh.add_argument(
         "--kms-key-id",
         help="saas: default SSE-KMS key for tenants without their own key",
     )
@@ -556,6 +572,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.command == "install" and args.overlay == "saas" and not args.console_public_url:
         parser.error("install --overlay saas requires --console-public-url")
+    if args.command == "install" and args.overlay == "saas" and not args.billing_return_url:
+        parser.error("install --overlay saas requires --billing-return-url")
     if args.command != "status" and len(args.context) != 1:
         parser.error(f"{args.command} takes exactly one --context")
     kubectl = ["kubectl", "--context", args.context[0], "--namespace", "kosha"]

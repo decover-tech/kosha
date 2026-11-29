@@ -688,6 +688,11 @@ An invoice is due `payment_terms_days` after it is issued. The state follows the
 invoice and is computed, not stored: once the invoice is paid or voided the account is `active`
 again. Admin and pod-to-pod credentials are never restricted.
 
+A tenant the snapshot does not list yet (no account, no unpaid invoice, no usage this month) is
+held to the default plan with nothing used: when that is a free plan with a meter included at 0,
+its first search or write is already refused. That is how a catalog requires a card before any
+use (`k8s/saas/billing-plans.json`'s `unpaid` plan).
+
 Each pod enforces from a snapshot it rebuilds every `KOSHA_BILLING_REFRESH_SECS`, so a tenant can
 run past a free allowance, and a change made through another pod takes effect, up to one interval
 late (plus `KOSHA_USAGE_FLUSH_MS` for usage). The refresh reads every tenant's usage for the month
