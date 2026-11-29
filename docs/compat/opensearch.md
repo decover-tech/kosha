@@ -151,9 +151,9 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | indices.exists | supported | True when every named namespace exists. | live | `api.indices.exists` |
 | indices.get_mapping, indices.get | supported | The schema's fields with ES types; a namespace without a schema has empty properties. Fields are never guessed. | live | `api.indices.get_mapping` |
 | indices.get_settings | partial | Returns the index name. **Divergence:** Nothing else is reported; Kosha has no shard, replica or refresh settings. | live | `api.indices.get_settings` |
-| indices.put_mapping, indices.put_settings | partial | Acknowledged. **Divergence:** A no-op; the schema is unchanged. Set the schema when creating the namespace. | live | `api.indices.put_mapping` |
+| indices.put_mapping, indices.put_settings | partial | Not applied; warns (`KoshaCompatibilityWarning`) and returns `acknowledged: false`, or raises under `KOSHA_COMPAT_STRICT=1`. **Divergence:** The schema is unchanged. Set the schema when creating the namespace. | live | `api.indices.put_mapping` |
 | indices.refresh | supported | Makes every write searchable now (a flush). | live | `api.indices.refresh` |
-| indices.flush, indices.close | partial | Acknowledged. **Divergence:** Both are no-ops; use `indices.refresh` to make writes searchable. | live | `api.indices.flush` |
+| indices.flush, indices.close | partial | `flush` persists buffered writes (one `/flush`); `close` is not applied: it warns and returns `acknowledged: false`. **Divergence:** Kosha has no closed indices; use `indices.refresh` to make writes searchable. | live | `api.indices.flush` |
 | indices.delete | supported | Deletes the namespace and its data. `ignore_unavailable` and `ignore=404` are honoured. | live | `api.indices.delete` |
 | index (one document) | supported | Upserts by id. `refresh=true` / `wait_for` makes it searchable on return. | live | `api.index` |
 | bulk / helpers.bulk | partial | index, create and update (partial `doc` merge) actions. **Divergence:** `delete` actions are not applied: each comes back as an item error with status 501. | live | `api.bulk` |

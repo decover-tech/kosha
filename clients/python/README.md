@@ -38,6 +38,38 @@ npx @openapitools/openapi-generator-cli generate \
   -o clients/python/kosha_client/stubs
 ```
 
+## Native SDK: `Kosha` and ordinary documents
+
+```python
+from kosha_client import F, Kosha
+
+kosha = Kosha()  # KOSHA_HOST and KOSHA_API_KEY
+docs = kosha.namespace("docs", types={"status": "keyword"})  # sends nothing
+docs.create()  # repeatable
+
+docs.upsert([
+    {"id": "1", "title": "breach of contract", "status": "open", "year": 2024},
+    {"id": "2", "title": "merger antitrust review", "status": "closed", "year": 2023},
+])
+docs.update({"id": "1", "year": 2025})  # merge; other fields kept
+
+result = docs.search("breach", filter=F.all_of(F.eq("status", "open"), F.range_("year", gte=2020)))
+for hit in result["hits"]:
+    print(hit["id"], hit["score"], hit["document"]["title"])
+result["total_exact"], result["diagnostics"]  # lower-bound totals, degradation signals
+
+docs.get("2")                        # the document, or None
+docs.count(F.eq("status", "open"))   # {"count": ..., "exact": ...}
+docs.delete(["2"])
+```
+
+`AsyncKosha` is the same API with `await` (`async with AsyncKosha() as kosha:`).
+Also: `semantic_search`, `hybrid_search`, `aggregate`, `iterate`, `search_many`,
+`bulk_upsert`, `create_branch` / `list_branches` / `delete_branch`, and
+`docs.native` for wire-level calls. The contract, shared with the TypeScript and
+Go SDKs, is [SDK.md](../SDK.md). `KoshaClient` below is the OpenSearch
+compatibility adapter for existing OpenSearch code.
+
 ## Current state
 
 Phase 1 ships with a lightweight hand-written client (`client.py`) that directly calls the
@@ -80,6 +112,42 @@ pass `max_bytes_per_batch`, so the cap can be set to a tenant's
 `max_body_bytes`. They take Kosha's
 own bodies, not OpenSearch DSL, and behave like `searchAll` / `bulkIndex`
 in the TypeScript and Go SDKs.
+
+**Async client and namespace handles (`AsyncKoshaClient`).** `AsyncKoshaClient`
+(`kosha_client/async_client.py`) provides native `/v1` client and immutable
+`namespace(name)` APIs (`upsert`, `merge`, `search`, `search_all`, `bulk_index`,
+`exists`, `delete_by_query`, `read`, `flush`, `stats`, `put_schema`, `get_schema`,
+`branch`, `list_branches`) over nonblocking `asyncio` HTTP/1.1 with no extra
+runtime dependencies. The same native `namespace(name)` handle is available on
+synchronous `KoshaClient` so identical documents and query options work in both
+variants. Serialization, `KoshaRequestError` / `KoshaConfigError` / `BulkError`,
+idempotency rules, and `RETRY.md` retry defaults are shared with `Transport`.
+
+```python
+import asyncio
+from kosha_client import AsyncKoshaClient
+
+async def main() -> None:
+    async with AsyncKoshaClient("http://localhost:8080", api_key="sk-...") as client:
+        ns = client.namespace("docs")
+        await ns.upsert([{"id": "d1", "fields": [{"name": "body", "field_type": "Text", "value": "hello"}]}])
+        page = await ns.search({"query_text": "hello", "max_results": 5})
+        async for hit in ns.search_all({"query_text": ""}, page_size=100):
+            print(hit["doc_id"])
+
+asyncio.run(main())
+```
+
+- **Lifecycle:** prefer `async with AsyncKoshaClient(...) as client:`, which
+  always calls `await client.aclose()` on normal or exceptional exit to close
+  pooled and active connections. Calling `aclose()` directly is idempotent;
+  requests on a closed client raise `RuntimeError` without network I/O.
+- **Cancellation:** cancelling an `asyncio.Task` awaiting a request, backoff
+  sleep, `search_all()` iterator, or `bulk_index()` immediately aborts in-flight
+  sockets, stops any retry or dispatch loop, cleans up child tasks, and
+  propagates `asyncio.CancelledError`.
+- **Bounded concurrency example:** see `examples/async_agent_retrieval.py` for
+  parallel agent retrieval bounded with `asyncio.Semaphore`.
 
 ## Supported APIs
 
@@ -341,6 +409,24 @@ replaces its old document. A file with an unchanged `content_sha256` is skipped;
 re-indexes it anyway. With `--per-page`, pages beyond a shortened file's new length are deleted.
 
 ## Changelog
+
+### 0.5.0
+
+- `Kosha` / `AsyncKosha` and immutable `Namespace` / `AsyncNamespace` handles: ordinary
+  documents in and out, the contract shared with the TypeScript and Go SDKs
+  (`clients/SDK.md`, #591-#593). `upsert`, `update` (merge), `bulk_upsert`, `get`, `delete`,
+  `delete_where`, `search`, `semantic_search`, `hybrid_search`, `count` (exact or lower
+  bound), `aggregate`, `iterate`, `search_many` (bounded, ordered, per-query errors), branch
+  helpers, and `ns.native` for wire-level calls. Filter and aggregation builders in
+  `kosha_client.F`.
+- Search results keep every server diagnostic (`consistency_fallback`, kNN degradation,
+  rerank degradation, rank details, timings) (#594).
+- `KoshaClient` (OpenSearch compatibility) no longer fails silently: unstorable `_source`
+  values, `put_mapping`, `put_settings` and `close` emit `KoshaCompatibilityWarning` (an error
+  with `KOSHA_COMPAT_STRICT=1`); `indices.flush` reaches the server; search responses carry
+  `kosha` diagnostics and `_rank_details` (#594).
+- Breaking: `kosha_client.Namespace` is now the ordinary-document handle; the wire-level
+  class is `NativeNamespace` (and `AsyncNativeNamespace`).
 
 ### 0.4.0
 

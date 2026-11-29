@@ -256,9 +256,9 @@ func beforeWrite(err error) bool {
 	return errors.As(err, &op) && op.Op == "dial"
 }
 
-// Namespace returns a handle on one namespace of the key's tenant. It sends nothing.
-func (c *Client) Namespace(name string) *Namespace {
-	return &Namespace{c: c, name: name}
+// NativeNamespace returns the wire-level handle on one namespace. It sends nothing.
+func (c *Client) NativeNamespace(name string) *NativeNamespace {
+	return &NativeNamespace{c: c, name: name}
 }
 
 // CreateNamespace creates a namespace, with an optional schema.

@@ -281,6 +281,120 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_pools_after_fork)
 
 
+def resolve_connection_config(
+    hosts: Any = None,
+    *,
+    base_url: str | None = None,
+    http_auth: Any = None,
+    api_key: str | None = None,
+    kosha_url: str | None = None,
+) -> tuple[str, str | None]:
+    """Resolve Kosha base URL and API key identically for sync and async clients.
+
+    Endpoint resolution order:
+      1. explicit ``base_url`` / ``hosts`` argument
+      2. ``KOSHA_HOST`` environment variable
+      3. legacy ``kosha_url`` argument
+      4. ``http://localhost:8080``
+
+    API key resolution order:
+      1. explicit ``api_key`` argument
+      2. ``http_auth`` tuple ``(user, key)`` or string
+      3. ``KOSHA_API_KEY`` environment variable
+    """
+    if hosts is not None and base_url is not None:
+        raise ValueError("pass either hosts or base_url, not both")
+
+    endpoint = base_url if base_url is not None else hosts
+    if endpoint is None:
+        endpoint = os.environ.get("KOSHA_HOST") or kosha_url
+
+    if isinstance(endpoint, str):
+        resolved_url = endpoint.rstrip("/")
+    elif isinstance(endpoint, (list, tuple)) and len(endpoint) > 0:
+        h = endpoint[0]
+        if isinstance(h, str):
+            resolved_url = h.rstrip("/")
+        elif isinstance(h, dict):
+            scheme = h.get("scheme", "http")
+            host = h.get("host", "localhost")
+            port = h.get("port", 8080)
+            resolved_url = f"{scheme}://{host}:{port}"
+        else:
+            resolved_url = "http://localhost:8080"
+    else:
+        resolved_url = (kosha_url or "http://localhost:8080").rstrip("/")
+
+    resolved_api_key = api_key
+    if resolved_api_key is None and http_auth is not None:
+        if isinstance(http_auth, tuple) and len(http_auth) == 2:
+            resolved_api_key = http_auth[1]
+        elif isinstance(http_auth, str):
+            resolved_api_key = http_auth
+    if resolved_api_key is None:
+        resolved_api_key = os.environ.get("KOSHA_API_KEY")
+
+    return resolved_url, resolved_api_key
+
+
+def build_request_url(base_url: str, path: str) -> str:
+    """Join ``base_url`` and a relative or leading-slash API ``path``."""
+    return f"{base_url}/{path.lstrip('/')}"
+
+
+def build_request_headers(
+    api_key: str | None,
+    default_headers: dict[str, str],
+    headers: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build normalized HTTP request headers shared by sync and async transports."""
+    # Header names are capitalized as urllib's Request.add_header does,
+    # so a caller's header replaces ours instead of duplicating it.
+    req_headers = {"Content-type": "application/json"}
+    if api_key:
+        req_headers["Authorization"] = f"Bearer {api_key}"
+    for name, value in {**default_headers, **(headers or {})}.items():
+        req_headers[name.capitalize()] = value
+    return req_headers
+
+
+def decode_response_or_error(
+    status: int,
+    reason: str,
+    resp_headers: Any,
+    body_bytes: bytes,
+    *,
+    idempotent: bool,
+    retry_non_idempotent: bool,
+) -> tuple[Any, KoshaRequestError | None, bool, float | None]:
+    """Decode an HTTP response or map an error status under ``RETRY.md``.
+
+    Returns ``(parsed_body, error, should_retry, server_delay_ms)``.
+    """
+    if 200 <= status < 300:
+        parsed = json.loads(body_bytes.decode()) if body_bytes.strip() else {}
+        return parsed, None, False, None
+    try:
+        err = json.loads(body_bytes.decode())
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        err = None
+    if not isinstance(err, dict):
+        # A non-JSON or non-object body (a proxy's HTML page).
+        err = {"error": body_bytes.decode(errors="replace")}
+    delay = server_delay_ms(err, resp_headers)
+    request_id = resp_headers.get("X-Request-Id") if resp_headers is not None else None
+    if request_id and not err.get("request_id"):
+        err = {**err, "request_id": request_id}
+    error = KoshaRequestError(
+        status,
+        err.get("error", f"HTTP Error {status}: {reason}"),
+        err,
+        retry_after_ms=delay,
+    )
+    retry = retryable_status(status, err, idempotent, idempotent or retry_non_idempotent)
+    return None, error, retry, delay
+
+
 def _uses_proxy(url: str) -> bool:
     """Whether urllib would send this URL through a proxy (``*_proxy`` env)."""
     parts = urlsplit(url)
@@ -289,7 +403,81 @@ def _uses_proxy(url: str) -> bool:
     )
 
 
-class Transport:
+class _BaseTransport:
+    """Shared configuration and ``RETRY.md`` policy for sync and async transports."""
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str | None = None,
+        timeout: float = 60,
+        max_retries: int = 3,
+        retry_on_timeout: bool = True,
+        retry_non_idempotent: bool = False,
+        base_delay_ms: float = DEFAULT_BASE_DELAY_MS,
+        max_delay_ms: float = DEFAULT_MAX_DELAY_MS,
+        max_retry_after_ms: float = DEFAULT_MAX_RETRY_AFTER_MS,
+        total_budget_ms: float = DEFAULT_TOTAL_BUDGET_MS,
+        headers: dict | None = None,
+        retry_budget: float | None = None,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.retry_on_timeout = retry_on_timeout
+        self.retry_non_idempotent = retry_non_idempotent
+        self.base_delay_ms = base_delay_ms
+        self.max_delay_ms = max_delay_ms
+        self.max_retry_after_ms = max_retry_after_ms
+        self.total_budget_ms = (
+            total_budget_ms if retry_budget is None else retry_budget * 1000.0
+        )
+        self.headers = dict(headers or {})
+
+    def _backoff_ms(self, retry: int) -> float:
+        return random.uniform(0, min(self.max_delay_ms, self.base_delay_ms * (2**retry)))
+
+    def _should_retry_transport_error(
+        self,
+        reason: Any,
+        *,
+        idempotent: bool,
+        before_write: bool = False,
+        retry_non_idempotent: bool | None = None,
+    ) -> bool:
+        # retry_on_timeout=False is 0.2.x's fail-fast on every transport error,
+        # before or after the write.
+        rni = self.retry_non_idempotent if retry_non_idempotent is None else retry_non_idempotent
+        return self.retry_on_timeout and (
+            before_write or _before_write(reason) or idempotent or rni
+        )
+
+    def _next_retry_delay_ms(
+        self,
+        *,
+        retry: bool,
+        attempt: int,
+        attempts: int,
+        delay: float | None,
+        started: float,
+    ) -> float | None:
+        """Compute milliseconds to sleep before the next attempt, or ``None`` to give up."""
+        if not retry or attempt >= attempts:
+            return None
+        if delay is not None:
+            if delay > self.max_retry_after_ms:
+                return None
+            sleep_ms = delay + random.uniform(0, 100)
+        else:
+            sleep_ms = self._backoff_ms(attempt - 1)
+        elapsed_ms = (time.monotonic() - started) * 1000
+        if elapsed_ms + sleep_ms > self.total_budget_ms:
+            return None
+        return sleep_ms
+
+
+class Transport(_BaseTransport):
     """Low-level HTTP transport for Kosha API requests.
 
     Handles URL construction, API key auth, request/response serialization,
@@ -336,23 +524,21 @@ class Transport:
         headers: dict | None = None,
         retry_budget: float | None = None,
     ):
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
-        self.timeout = timeout
-        self.max_retries = max_retries
-        self.retry_on_timeout = retry_on_timeout
-        self.retry_non_idempotent = retry_non_idempotent
-        self.base_delay_ms = base_delay_ms
-        self.max_delay_ms = max_delay_ms
-        self.max_retry_after_ms = max_retry_after_ms
-        self.total_budget_ms = (
-            total_budget_ms if retry_budget is None else retry_budget * 1000.0
+        super().__init__(
+            base_url=base_url,
+            api_key=api_key,
+            timeout=timeout,
+            max_retries=max_retries,
+            retry_on_timeout=retry_on_timeout,
+            retry_non_idempotent=retry_non_idempotent,
+            base_delay_ms=base_delay_ms,
+            max_delay_ms=max_delay_ms,
+            max_retry_after_ms=max_retry_after_ms,
+            total_budget_ms=total_budget_ms,
+            headers=headers,
+            retry_budget=retry_budget,
         )
-        self.headers = dict(headers or {})
         self._proxied = _uses_proxy(self.base_url)
-
-    def _backoff_ms(self, retry: int) -> float:
-        return random.uniform(0, min(self.max_delay_ms, self.base_delay_ms * (2 ** retry)))
 
     def request(
         self, method: str, path: str, body: Any = None, headers: dict | None = None
@@ -362,20 +548,13 @@ class Transport:
         Uses the v1 proto-defined paths (eg. ``/v1/namespaces/{ns}/search``).
         The caller is responsible for constructing the full path.
         """
-        url = f"{self.base_url}/{path.lstrip('/')}"
+        url = build_request_url(self.base_url, path)
         # Serialized once, so every attempt replays the same bytes.
         data = encode_json(body) if body is not None else None
         idempotent = is_idempotent(method, "/" + path.lstrip("/"))
         attempts = max(1, int(self.max_retries))
         started = time.monotonic()
-
-        # Header names are capitalized as urllib's Request.add_header does,
-        # so a caller's header replaces ours instead of duplicating it.
-        req_headers = {"Content-type": "application/json"}
-        if self.api_key:
-            req_headers["Authorization"] = f"Bearer {self.api_key}"
-        for name, value in {**self.headers, **(headers or {})}.items():
-            req_headers[name.capitalize()] = value
+        req_headers = build_request_headers(self.api_key, self.headers, headers)
 
         attempt = 0
         while True:
@@ -388,46 +567,30 @@ class Transport:
                 )
             except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
                 reason = e.reason if isinstance(e, urllib.error.URLError) else e
-                # retry_on_timeout=False is 0.2.x's fail-fast on every
-                # transport error, before or after the write.
-                retry = self.retry_on_timeout and (
-                    _before_write(reason) or idempotent or self.retry_non_idempotent
-                )
+                retry = self._should_retry_transport_error(reason, idempotent=idempotent)
                 error = KoshaRequestError(0, f"{method} {path} failed: {reason}")
                 cause = e
             else:
-                if 200 <= status < 300:
-                    return json.loads(body_bytes.decode()) if body_bytes.strip() else {}
-                try:
-                    err = json.loads(body_bytes.decode())
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    err = None
-                if not isinstance(err, dict):
-                    # A non-JSON or non-object body (a proxy's HTML page).
-                    err = {"error": body_bytes.decode(errors="replace")}
-                delay = server_delay_ms(err, resp_headers)
-                request_id = resp_headers.get("X-Request-Id") if resp_headers is not None else None
-                if request_id and not err.get("request_id"):
-                    err = {**err, "request_id": request_id}
-                error = KoshaRequestError(
-                    status, err.get("error", f"HTTP Error {status}: {reason}"), err,
-                    retry_after_ms=delay,
+                parsed, error, retry, delay = decode_response_or_error(
+                    status,
+                    reason,
+                    resp_headers,
+                    body_bytes,
+                    idempotent=idempotent,
+                    retry_non_idempotent=self.retry_non_idempotent,
                 )
-                retry = retryable_status(
-                    status, err, idempotent, idempotent or self.retry_non_idempotent
-                )
+                if error is None:
+                    return parsed
 
             error.attempts = attempt
-            give_up = not retry or attempt >= attempts
-            if not give_up:
-                if delay is not None:
-                    give_up = delay > self.max_retry_after_ms
-                    sleep_ms = delay + random.uniform(0, 100)
-                else:
-                    sleep_ms = self._backoff_ms(attempt - 1)
-                elapsed_ms = (time.monotonic() - started) * 1000
-                give_up = give_up or elapsed_ms + sleep_ms > self.total_budget_ms
-            if give_up:
+            sleep_ms = self._next_retry_delay_ms(
+                retry=retry,
+                attempt=attempt,
+                attempts=attempts,
+                delay=delay,
+                started=started,
+            )
+            if sleep_ms is None:
                 logger.warning(
                     "Kosha request failed: %s %s → %s %s (attempts=%d)",
                     method, path, error.status_code, error.info or error.error, attempt,

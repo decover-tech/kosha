@@ -1,0 +1,30 @@
+{
+  "description": "Offline fixtures: a native /v1 search response and the normalized result every SDK returns (clients/SDK.md 'Search result'). Language SDKs may rename keys to their casing (totalExact, TotalExact); values are identical.",
+  "cases": [
+    {"name": "hits, lower-bound total, diagnostics, aggregations",
+     "wire": {
+       "results": [
+         {"doc_id": "a1", "score": 2.5, "fields": [{"name": "title", "field_type": "Text", "value": "Indemnity"}, {"name": "year", "field_type": "Float", "value": "2024"}, {"name": "id", "field_type": "Keyword", "value": "a1"}],
+          "highlight": {"title": ["<b>Indemnity</b>"]}, "fused_score": 0.03, "rank_details": {"lexical_rank": 1}},
+         {"doc_id": "b2", "score": 1.0, "fields": [{"name": "title", "field_type": "Text", "value": "Other"}]}
+       ],
+       "total_hits": 10000, "total_hits_relation": "gte",
+       "aggregations": {"by_year": {"buckets": [{"key": "2024", "doc_count": 2}]}},
+       "consistency_fallback": "publication in progress", "knn_degraded_segments": 1, "rerank_degraded": true, "rerank_degraded_reason": "timeout",
+       "timings": {"total_ms": 3}, "some_future_field": 1
+     },
+     "result": {
+       "hits": [
+         {"id": "a1", "score": 2.5, "document": {"id": "a1", "title": "Indemnity", "year": 2024},
+          "highlight": {"title": ["<b>Indemnity</b>"]}, "fused_score": 0.03, "rank_details": {"lexical_rank": 1}},
+         {"id": "b2", "score": 1.0, "document": {"id": "b2", "title": "Other"}}
+       ],
+       "total": 10000, "total_exact": false,
+       "aggregations": {"by_year": {"buckets": [{"key": "2024", "doc_count": 2}]}},
+       "diagnostics": {"consistency_fallback": "publication in progress", "knn_degraded_segments": 1, "rerank_degraded": true, "rerank_degraded_reason": "timeout", "timings": {"total_ms": 3}}
+     }},
+    {"name": "empty exact",
+     "wire": {"results": [], "total_hits": 0, "total_hits_relation": "eq"},
+     "result": {"hits": [], "total": 0, "total_exact": true, "diagnostics": {}}}
+  ]
+}

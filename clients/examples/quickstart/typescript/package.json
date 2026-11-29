@@ -1,0 +1,7 @@
+{
+  "name": "kosha-quickstart",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "node quickstart.mjs" },
+  "dependencies": { "@decover/kosha": "^0.2.0" }
+}

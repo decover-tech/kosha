@@ -1,0 +1,260 @@
+package kosha
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"reflect"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func loadFixture(t *testing.T, name string, v any) {
+	t.Helper()
+	raw, err := os.ReadFile("../conformance/sdk/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	if err := dec.Decode(v); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type docFixtures struct {
+	Encode []struct {
+		Name     string
+		Document map[string]any
+		Types    map[string]string
+		Partial  bool
+		Fields   [][3]string
+	}
+	EncodeErrors []struct {
+		Name     string
+		Document map[string]any
+		Types    map[string]string
+		Partial  bool
+	} `json:"encode_errors"`
+	Decode []struct {
+		Name     string
+		DocID    string `json:"doc_id"`
+		Fields   [][3]string
+		Document map[string]any
+	}
+}
+
+func sortedFields(fs [][3]string) [][3]string {
+	out := slices.Clone(fs)
+	sort.Slice(out, func(i, j int) bool { return strings.Join(out[i][:], "\x00") < strings.Join(out[j][:], "\x00") })
+	return out
+}
+
+func TestSharedDocumentFixtures(t *testing.T) {
+	var f docFixtures
+	loadFixture(t, "documents.json", &f)
+	for _, c := range f.Encode {
+		types, err := NormalizeTypes(c.Types)
+		if err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		doc, err := EncodeDocument(c.Document, types, c.Partial)
+		if err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		got := make([][3]string, len(doc.Fields))
+		for i, fl := range doc.Fields {
+			got[i] = [3]string{fl.Name, string(fl.FieldType), fl.Value}
+		}
+		if !reflect.DeepEqual(sortedFields(got), sortedFields(c.Fields)) {
+			t.Errorf("encode %s:\n got %v\nwant %v", c.Name, sortedFields(got), sortedFields(c.Fields))
+		}
+	}
+	for _, c := range f.EncodeErrors {
+		types, err := NormalizeTypes(c.Types)
+		if err == nil {
+			_, err = EncodeDocument(c.Document, types, c.Partial)
+		}
+		if !errors.Is(err, ErrConfig) {
+			t.Errorf("encode error %s: got %v", c.Name, err)
+		}
+	}
+	for _, c := range f.Decode {
+		fields := make([]Field, len(c.Fields))
+		for i, fl := range c.Fields {
+			fields[i] = Field{Name: fl[0], FieldType: FieldType(fl[1]), Value: fl[2]}
+		}
+		if got := DecodeFields(c.DocID, fields); !reflect.DeepEqual(roundTrip(t, got), roundTrip(t, c.Document)) {
+			t.Errorf("decode %s:\n got %v\nwant %v", c.Name, got, c.Document)
+		}
+	}
+}
+
+func roundTrip(t *testing.T, v any) any {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out any
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
+
+func TestSharedResultFixtures(t *testing.T) {
+	var f struct {
+		Cases []struct {
+			Name   string
+			Wire   json.RawMessage
+			Result any
+		}
+	}
+	loadFixture(t, "results.json", &f)
+	for _, c := range f.Cases {
+		r, err := DecodeSearch(c.Wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := roundTrip(t, r), roundTrip(t, c.Result); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s:\n got %v\nwant %v", c.Name, got, want)
+		}
+	}
+}
+
+type sdkCall struct {
+	Method, Path string
+	Body         map[string]any
+}
+
+func sdkServer(t *testing.T, handle func(path string, body map[string]any) (int, any)) (*Client, *[]sdkCall) {
+	var mu sync.Mutex
+	calls := &[]sdkCall{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		*calls = append(*calls, sdkCall{r.Method, r.URL.Path, body})
+		mu.Unlock()
+		status, out := handle(r.URL.Path, body)
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	t.Cleanup(srv.Close)
+	c, err := NewClient(WithBaseURL(srv.URL), WithAPIKey("k"), WithRetryPolicy(RetryPolicy{MaxAttempts: 1}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, calls
+}
+
+func TestNamespaceFacade(t *testing.T) {
+	ctx := context.Background()
+	c, calls := sdkServer(t, func(path string, body map[string]any) (int, any) {
+		switch {
+		case strings.HasSuffix(path, "/search") && body["search_after"] != nil:
+			return 200, map[string]any{"results": []any{map[string]any{"doc_id": "a", "fields": []any{map[string]any{"name": "t", "field_type": "Text", "value": "x"}}}}}
+		case strings.HasSuffix(path, "/search") && body["query_text"] == "boom":
+			return 400, map[string]any{"error": "bad", "code": "invalid_argument"}
+		case strings.HasSuffix(path, "/search"):
+			return 200, map[string]any{"results": []any{}, "total_hits": 10000, "total_hits_relation": "gte", "consistency_fallback": "publication in progress"}
+		case strings.HasSuffix(path, "/delete"):
+			return 200, map[string]any{"deleted": 2}
+		case strings.HasSuffix(path, "/branches"):
+			return 200, map[string]any{"branches": []any{map[string]any{"name": "b"}}}
+		case path == "/v1/namespaces":
+			return 409, map[string]any{"error": "exists", "code": "already_exists"}
+		}
+		return 200, map[string]any{"indexed_count": 1}
+	})
+	ns := c.Namespace("docs", WithTypes(map[string]string{"status": "keyword"}), WithConsistency(ConsistencyEventual))
+	if n, err := ns.Upsert(ctx, []Doc{{"id": "1", "status": "open", "year": 2024}}); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	fields := (*calls)[0].Body["documents"].([]any)[0].(map[string]any)["fields"].([]any)
+	if fields[0].(map[string]any)["field_type"] != "Keyword" {
+		t.Errorf("declared type ignored: %v", fields)
+	}
+	if _, err := ns.Update(ctx, []Doc{{"id": "1", "status": nil}}); !errors.Is(err, ErrConfig) {
+		t.Errorf("update with nil: %v", err)
+	}
+	r, err := ns.Search(ctx, "q", SearchOptions{Filter: AllOf(Eq("status", "open"), Range("year", Bounds{Gte: 2020})), Sort: []string{"-year"}, Limit: 5})
+	if err != nil || r.TotalExact || r.Total != 10000 || r.Diagnostics.ConsistencyFallback == nil {
+		t.Fatalf("%+v %v", r, err)
+	}
+	want := map[string]any{"query_text": "q", "max_results": float64(5), "consistency": "eventual",
+		"filter": map[string]any{"bool": map[string]any{"must": []any{map[string]any{"term": map[string]any{"status": "open"}}, map[string]any{"range": map[string]any{"year": map[string]any{"gte": "2020"}}}}}},
+		"sort":   []any{map[string]any{"year": map[string]any{"order": "desc"}}}}
+	if got := (*calls)[len(*calls)-1].Body; !reflect.DeepEqual(got, want) {
+		t.Errorf("search body\n got %v\nwant %v", got, want)
+	}
+	if doc, found, err := ns.Get(ctx, "a"); err != nil || !found || doc["t"] != "x" {
+		t.Errorf("get: %v %v %v", doc, found, err)
+	}
+	if _, found, _ := ns.Get(ctx, "zz"); found {
+		t.Error("get of a missing id found something")
+	}
+	if n, err := ns.Delete(ctx, []string{"1", "2"}); err != nil || n != 2 {
+		t.Error(n, err)
+	}
+	if cnt, err := ns.Count(ctx, nil, false); err != nil || cnt.Exact || cnt.Count != 10000 {
+		t.Error(cnt, err)
+	}
+	if _, err := ns.SemanticSearch(ctx, "emb", SemanticOptions{}); !errors.Is(err, ErrConfig) {
+		t.Error("semantic search without text or vector", err)
+	}
+	out, err := ns.SearchMany(ctx, []SearchQuery{{Text: "a"}, {Text: "boom"}, {Text: "c"}}, 2)
+	if err != nil || out[0].Err != nil || out[1].Err == nil || out[2].Err != nil || out[2].Index != 2 {
+		t.Errorf("search many: %+v %v", out, err)
+	}
+	if _, err := ns.SearchMany(ctx, nil, 1000); !errors.Is(err, ErrConfig) {
+		t.Error("unbounded concurrency accepted")
+	}
+	b, err := ns.CreateBranch(ctx, "b")
+	if err != nil || b.Name() != "b" {
+		t.Fatal(b, err)
+	}
+	if br, err := ns.ListBranches(ctx); err != nil || len(br) != 1 {
+		t.Error(br, err)
+	}
+	if err := b.DeleteBranch(ctx); err != nil || (*calls)[len(*calls)-1].Method != http.MethodDelete {
+		t.Error(err)
+	}
+	if created, err := ns.Create(ctx, nil, true); err != nil || created {
+		t.Error(created, err)
+	}
+	if _, err := c.Namespace("x", WithTypes(map[string]string{"n": "money"})).Upsert(ctx, []Doc{{"id": "1"}}); !errors.Is(err, ErrConfig) {
+		t.Error("unknown type accepted", err)
+	}
+	for _, err := range ns.Iterate(ctx, "", SearchOptions{Offset: 3}, 10) {
+		if !errors.Is(err, ErrConfig) {
+			t.Error("iterate with offset", err)
+		}
+	}
+}
+
+func TestDeclaredIntegerKeepsInt64Precision(t *testing.T) {
+	types, err := NormalizeTypes(map[string]string{"n": "integer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := EncodeDocument(Doc{"id": "1", "n": int64(9007199254740993)}, types, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range doc.Fields {
+		if f.Name == "n" && f.Value != "9007199254740993" {
+			t.Fatalf("encoded %v", f.Value)
+		}
+	}
+	if got := DecodeValue("9007199254740993", FieldTypeInteger); got != int64(9007199254740993) {
+		t.Fatalf("decoded %v", got)
+	}
+	if got := Eq("n", int64(9007199254740993))["term"].(map[string]any)["n"]; got != "9007199254740993" {
+		t.Fatalf("filter %v", got)
+	}
+}

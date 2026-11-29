@@ -24,7 +24,7 @@ func Example() {
 	if errors.Is(err, kosha.ErrConflict) {
 		fmt.Println("already there")
 	}
-	docs := c.Namespace("docs")
+	docs := c.NativeNamespace("docs")
 	_, _ = docs.Upsert(ctx, []kosha.Document{{Id: "1", Fields: []kosha.Field{
 		{Name: "title", FieldType: kosha.FieldTypeText, Value: "hello world"},
 		{Name: "tag", FieldType: kosha.FieldTypeKeyword, Value: "a"},

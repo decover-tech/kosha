@@ -1,0 +1,95 @@
+name: sdk-onboarding
+
+# What a new developer does (#597, #598): bootstrap the durable self-hosted
+# stack (deploy/selfhost), take KOSHA_HOST and KOSHA_API_KEY from the
+# kosha.env it writes, install an SDK in a clean project and run the
+# quickstart (clients/examples/quickstart).
+#
+# - Pull requests touching the SDKs or the stack: the checkout's SDKs, plus
+#   the restart/disk-loss durability check (scripts/smoke/selfhost_restart.sh).
+# - After a clients/<sdk>/vX.Y.Z tag (release-clients): that SDK as the
+#   registry serves it, once the registry has the version.
+# - Daily and on demand: all three published SDKs, at the versions in
+#   clients/SDK.md's compatibility matrix.
+
+on:
+  pull_request:
+    paths:
+      - "clients/**"
+      - "deploy/selfhost/**"
+      - "scripts/smoke/selfhost_restart.*"
+      - ".github/workflows/sdk-onboarding.yml"
+  workflow_run:
+    workflows: [release-clients]
+    types: [completed]
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  onboarding:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.head_branch, 'clients/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: clients/go/go.mod
+          cache: false
+
+      - name: Which SDKs, from where
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          case "$EVENT" in
+            pull_request) echo "MODE=checkout" >> "$GITHUB_ENV"; echo "SDKS=python typescript go" >> "$GITHUB_ENV" ;;
+            workflow_run) sdk="${TAG#clients/}"; echo "MODE=published" >> "$GITHUB_ENV"; echo "SDKS=${sdk%%/*}" >> "$GITHUB_ENV" ;;
+            *) echo "MODE=published" >> "$GITHUB_ENV"; echo "SDKS=python typescript go" >> "$GITHUB_ENV" ;;
+          esac
+
+      - name: Durability across restart and disk loss
+        if: env.MODE == 'checkout'
+        run: scripts/smoke/selfhost_restart.sh clients/python
+
+      - name: Wait for the registry to serve the tagged version
+        if: github.event_name == 'workflow_run'
+        env:
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          v="${TAG##*/v}"
+          case "$SDKS" in
+            python) url="https://pypi.org/pypi/kosha-client/$v/json" ;;
+            typescript) url="https://registry.npmjs.org/@decover/kosha/$v" ;;
+            go) url="https://proxy.golang.org/github.com/decover-tech/kosha/clients/go/@v/v$v.info" ;;
+          esac
+          for _ in $(seq 1 30); do curl -fsS -o /dev/null "$url" && exit 0; sleep 10; done
+          echo "::error::$url never resolved"; exit 1
+
+      - name: Bootstrap the self-hosted stack
+        run: deploy/selfhost/bootstrap.sh
+
+      - name: Quickstarts in clean projects
+        run: |
+          set -a; . deploy/selfhost/kosha.env; set +a
+          clients/examples/quickstart/run.sh "$MODE" $SDKS
+
+      - name: Server logs
+        if: failure()
+        working-directory: deploy/selfhost
+        run: docker compose logs --no-color --tail 200 kosha

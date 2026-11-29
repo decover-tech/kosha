@@ -14,6 +14,7 @@ import uuid
 from typing import Any, Iterable, Iterator, Sequence
 
 from . import native
+from .documents import DIAGNOSTIC_KEYS
 from .compat import Transport as CompatTransport
 from .transport import (
     DEFAULT_BASE_DELAY_MS,
@@ -23,6 +24,7 @@ from .transport import (
     KoshaRequestError,
     Transport,
     json_default,
+    resolve_connection_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -112,35 +114,12 @@ class KoshaClient:
         #   1. ``hosts`` arg (opensearchpy-compatible)
         #   2. ``KOSHA_HOST`` env var (customer-friendly)
         #   3. Fallback to localhost:8080 (dev)
-        import os as _os
-
-        if hosts is None:
-            hosts = _os.environ.get("KOSHA_HOST") or kwargs.get("kosha_url")
-        if isinstance(hosts, str):
-            kosha_url = hosts.rstrip("/")
-        elif isinstance(hosts, (list, tuple)) and len(hosts) > 0:
-            h = hosts[0]
-            if isinstance(h, str):
-                kosha_url = h.rstrip("/")
-            elif isinstance(h, dict):
-                scheme = h.get("scheme", "http")
-                host = h.get("host", "localhost")
-                port = h.get("port", 8080)
-                kosha_url = f"{scheme}://{host}:{port}"
-            else:
-                kosha_url = "http://localhost:8080"
-        else:
-            kosha_url = kwargs.get("kosha_url", "http://localhost:8080")
-
-        # Resolve API key: explicit arg > http_auth tuple > env var.
-        resolved_api_key = api_key
-        if resolved_api_key is None and http_auth is not None:
-            if isinstance(http_auth, tuple) and len(http_auth) == 2:
-                resolved_api_key = http_auth[1]  # (user, key) backward compat
-            elif isinstance(http_auth, str):
-                resolved_api_key = http_auth
-        if resolved_api_key is None:
-            resolved_api_key = _os.environ.get("KOSHA_API_KEY")
+        kosha_url, resolved_api_key = resolve_connection_config(
+            hosts,
+            http_auth=http_auth,
+            api_key=api_key,
+            kosha_url=kwargs.get("kosha_url"),
+        )
 
         # Use the v1 proto-defined path template for all requests.
         self._transport = Transport(
@@ -1152,6 +1131,8 @@ class KoshaClient:
                 hit["_fused_score"] = k_hit["fused_score"]
             if "rerank_score" in k_hit:
                 hit["_rerank_score"] = k_hit["rerank_score"]
+            if k_hit.get("rank_details") is not None:
+                hit["_rank_details"] = k_hit["rank_details"]
             if k_hit.get("highlight"):
                 # Per-field fragments, already ES-shaped.
                 hit["highlight"] = dict(k_hit["highlight"])
@@ -1198,6 +1179,10 @@ class KoshaClient:
             response["rerank"] = {"degraded": bool(result["rerank_degraded"])}
             if result.get("rerank_degraded_reason"):
                 response["rerank"]["reason"] = result["rerank_degraded_reason"]
+        # Native correctness signals OpenSearch has no slot for (#594).
+        diagnostics = {k: result[k] for k in DIAGNOSTIC_KEYS if result.get(k) is not None}
+        if diagnostics:
+            response["kosha"] = diagnostics
         return response
 
     # ── Older helper names, kept for callers and tests that use them ──────
@@ -1366,7 +1351,11 @@ class KoshaClient:
                 fields.append(
                     cls._field_to_kosha(k, json.dumps(v, default=json_default), "Keyword")
                 )
-            # else: unsupported type — skip silently (matches prior behavior)
+            elif v is not None:
+                native.compat_unsupported(
+                    f"field {k!r}: values of type {type(v).__name__} are not supported "
+                    "and were not indexed"
+                )
         return fields
 
     def index(
@@ -2039,7 +2028,58 @@ class KoshaClient:
     def close(self) -> None:
         pass
 
+    def __enter__(self) -> KoshaClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
     # ── Native /v1 helpers (#351; same behaviour as the TS and Go SDKs) ────
+
+    def namespace(self, name: str) -> native.Namespace:
+        """Return an immutable native ``/v1`` handle on namespace ``name``."""
+        return native.Namespace(self._transport, name, consistency=self._consistency)
+
+    def create_namespace(
+        self,
+        name: str,
+        schema: dict | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict:
+        native.validate_namespace_name(name)
+        body: dict[str, Any] = {"namespace": name}
+        if schema is not None:
+            body["schema"] = schema
+        if headers is not None:
+            return self._transport.request("POST", "v1/namespaces", body, headers=headers)
+        return self._transport.request("POST", "v1/namespaces", body)
+
+    def list_namespaces(self, *, headers: dict[str, str] | None = None) -> dict:
+        if headers is not None:
+            return self._transport.request("GET", "v1/namespaces", headers=headers)
+        return self._transport.request("GET", "v1/namespaces")
+
+    def delete_namespace(
+        self, name: str, *, headers: dict[str, str] | None = None
+    ) -> dict:
+        native.validate_namespace_name(name)
+        path = native.ns_path(name)
+        if headers is not None:
+            return self._transport.request("DELETE", path, headers=headers)
+        return self._transport.request("DELETE", path)
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        """Send a low-level request through the shared retry and error pipeline."""
+        if headers is not None:
+            return self._transport.request(method, path, body, headers=headers)
+        return self._transport.request(method, path, body)
 
     def search_all(
         self, namespace: str, body: dict, page_size: int | None = None
@@ -2060,7 +2100,12 @@ class KoshaClient:
         ``from``, ``search_after``, ``rerank`` and kNN or hybrid bodies are
         rejected with ``KoshaConfigError`` (a ``ValueError``).
         """
-        return native.search_all(self._transport, namespace, body, page_size)
+        return native.search_all(
+            self._transport,
+            namespace,
+            native._apply_consistency(body, self._consistency),
+            page_size,
+        )
 
     def bulk_index(
         self,
@@ -2264,12 +2309,15 @@ class IndexOps:
         return {"acknowledged": True}
 
     def put_mapping(self, index: str, body: dict, **params: Any) -> dict:
-        logger.info("IndexOps.put_mapping — no-op (Kosha is schema-less)")
-        return {"acknowledged": True}
+        native.compat_unsupported(
+            "indices.put_mapping is not applied: Kosha infers field types from documents; "
+            "declare types with Namespace.put_schema or the native facade's types="
+        )
+        return {"acknowledged": False}
 
     def put_settings(self, index: str, body: dict, **params: Any) -> dict:
-        logger.info("IndexOps.put_settings — no-op")
-        return {"acknowledged": True}
+        native.compat_unsupported("indices.put_settings is not applied: Kosha has no index settings")
+        return {"acknowledged": False}
 
     def refresh(self, index: str | None = None, **params: Any) -> dict:
         """Make every write to ``index`` searchable now (one ``/flush``)."""
@@ -2404,14 +2452,14 @@ class IndexOps:
         }
 
     def flush(self, index: str | None = None, **params: Any) -> dict:
+        """Persist buffered writes of ``index`` (one ``/flush``)."""
+        self._client._flush(self._client._resolve_ns(index))
         return {"_shards": {"total": 1, "successful": 1, "failed": 0}}
 
     def close(self, index: str, **params: Any) -> dict:
-        logger.info(
-            "IndexOps.close(%s) — no-op (Kosha has no close-index concept)", index
-        )
+        native.compat_unsupported(f"indices.close({index!r}) is not applied: Kosha has no closed indices")
         return {
-            "acknowledged": True,
-            "shards_acknowledged": True,
-            "indices": {index: {"closed": True}},
+            "acknowledged": False,
+            "shards_acknowledged": False,
+            "indices": {index: {"closed": False}},
         }

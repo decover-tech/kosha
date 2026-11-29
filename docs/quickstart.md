@@ -1,7 +1,7 @@
-# CLI and Python quickstart
+# CLI and SDK quickstart
 
 The shortest path, with Docker and curl, is the [README](../README.md#60-second-quickstart).
-This page is the CLI and Python-client walkthrough that used to sit at the bottom of the README.
+This page is the CLI and SDK walkthrough. For a durable self-hosted server, see [deploy/selfhost](../deploy/selfhost/README.md).
 
 ## Quickstart (test as a customer would)
 
@@ -32,22 +32,35 @@ See [crates/kosha-cli/README.md](../crates/kosha-cli/README.md) for profiles
 (`~/.kosha/config.toml`), `--json` output, hybrid search / sort / cursor
 flags, admin commands, shell completions, and the `kosha curl` escape hatch.
 
-The Python client ([`kosha-client` on PyPI](https://pypi.org/project/kosha-client/))
-still works the same way for application code:
+## From an application
+
+The SDKs read the same `KOSHA_HOST` and `KOSHA_API_KEY`. Basic lexical search needs no
+embedding model:
 
 ```bash
 pip install kosha-client
 ```
 
 ```python
-from kosha_client import KoshaClient
+from kosha_client import Kosha
 
-client = KoshaClient(
-    hosts="https://api.getkosha.dev",
-    api_key="sk-acme-corp-xxx",
-)
-client.ping()  # True
+docs = Kosha().namespace("quickstart-demo")
+docs.upsert([{"id": "1", "title": "breach of contract"}])
+print(docs.search("breach")["hits"])
 ```
 
-Both the CLI and the Python client respect `KOSHA_HOST` and `KOSHA_API_KEY`.
+Runnable Python, TypeScript and Go versions: [clients/examples/quickstart](../clients/examples/quickstart)
+(`run.sh published` installs the released packages in clean projects). The contract is
+[clients/SDK.md](../clients/SDK.md).
+
+### Optional: semantic search
+
+Query by text needs an embedding model configured on the namespace's vector field (see
+`put_schema` and [configuration](configuration.md)); query by vector does not:
+
+```python
+docs.upsert([{"id": "1", "title": "breach of contract", "emb": [0.1] * 8}])
+docs.semantic_search("emb", vector=[0.1] * 8, k=5)
+```
+
 `scripts/quickstart.py` remains as a scripted alternative to the CLI flow.

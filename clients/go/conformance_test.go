@@ -223,11 +223,11 @@ var confOps = map[string]confOp{
 		return confResult{}, err
 	},
 	"put_schema": func(ctx context.Context, c *Client, ns string, a map[string]any, o []CallOption) (confResult, error) {
-		_, err := c.Namespace(ns).PutSchema(ctx, convert[NamespaceSchema](a["schema"]), o...)
+		_, err := c.NativeNamespace(ns).PutSchema(ctx, convert[NamespaceSchema](a["schema"]), o...)
 		return confResult{}, err
 	},
 	"get_schema": func(ctx context.Context, c *Client, ns string, _ map[string]any, o []CallOption) (confResult, error) {
-		r, err := c.Namespace(ns).GetSchema(ctx, o...)
+		r, err := c.NativeNamespace(ns).GetSchema(ctx, o...)
 		if err != nil {
 			return confResult{}, err
 		}
@@ -241,21 +241,21 @@ var confOps = map[string]confOp{
 		return withIDs(ids), nil
 	},
 	"upsert": func(ctx context.Context, c *Client, ns string, a map[string]any, o []CallOption) (confResult, error) {
-		r, err := c.Namespace(ns).Upsert(ctx, documents(a["documents"]), o...)
+		r, err := c.NativeNamespace(ns).Upsert(ctx, documents(a["documents"]), o...)
 		if err != nil {
 			return confResult{}, err
 		}
 		return confResult{Indexed: r.IndexedCount}, nil
 	},
 	"merge": func(ctx context.Context, c *Client, ns string, a map[string]any, o []CallOption) (confResult, error) {
-		r, err := c.Namespace(ns).Merge(ctx, documents(a["documents"]), o...)
+		r, err := c.NativeNamespace(ns).Merge(ctx, documents(a["documents"]), o...)
 		if err != nil {
 			return confResult{}, err
 		}
 		return confResult{Indexed: r.IndexedCount}, nil
 	},
 	"exists": func(ctx context.Context, c *Client, ns string, a map[string]any, o []CallOption) (confResult, error) {
-		r, err := c.Namespace(ns).Exists(ctx, convert[[]string](a["ids"]), o...)
+		r, err := c.NativeNamespace(ns).Exists(ctx, convert[[]string](a["ids"]), o...)
 		if err != nil {
 			return confResult{}, err
 		}
@@ -266,7 +266,7 @@ var confOps = map[string]confOp{
 		return withIDs(ids), nil
 	},
 	"search": func(ctx context.Context, c *Client, ns string, a map[string]any, o []CallOption) (confResult, error) {
-		r, err := c.Namespace(ns).Search(ctx, convert[SearchRequest](a["body"]), o...)
+		r, err := c.NativeNamespace(ns).Search(ctx, convert[SearchRequest](a["body"]), o...)
 		if err != nil {
 			return confResult{}, err
 		}
@@ -282,7 +282,7 @@ var confOps = map[string]confOp{
 	},
 	"search_all": func(ctx context.Context, c *Client, ns string, a map[string]any, o []CallOption) (confResult, error) {
 		var ids []string
-		for h, err := range c.Namespace(ns).SearchAll(ctx, convert[SearchRequest](a["body"]), intArg(a, "page_size"), o...) {
+		for h, err := range c.NativeNamespace(ns).SearchAll(ctx, convert[SearchRequest](a["body"]), intArg(a, "page_size"), o...) {
 			if err != nil {
 				return confResult{}, err
 			}
@@ -297,25 +297,25 @@ var confOps = map[string]confOp{
 			Concurrency:      intArg(a, "concurrency"),
 			ContinueOnError:  a["on_error"] == "continue",
 		}
-		r, err := c.Namespace(ns).BulkIndex(ctx, documents(a["documents"]), opts, o...)
+		r, err := c.NativeNamespace(ns).BulkIndex(ctx, documents(a["documents"]), opts, o...)
 		if r == nil {
 			return confResult{}, err
 		}
 		return bulkResult(r), err
 	},
 	"delete_by_query": func(ctx context.Context, c *Client, ns string, a map[string]any, o []CallOption) (confResult, error) {
-		r, err := c.Namespace(ns).DeleteByQuery(ctx, convert[DeleteByQueryRequest](a["body"]), o...)
+		r, err := c.NativeNamespace(ns).DeleteByQuery(ctx, convert[DeleteByQueryRequest](a["body"]), o...)
 		if err != nil {
 			return confResult{}, err
 		}
 		return confResult{Count: r.Deleted}, nil
 	},
 	"flush": func(ctx context.Context, c *Client, ns string, _ map[string]any, o []CallOption) (confResult, error) {
-		_, err := c.Namespace(ns).Flush(ctx, o...)
+		_, err := c.NativeNamespace(ns).Flush(ctx, o...)
 		return confResult{}, err
 	},
 	"stats": func(ctx context.Context, c *Client, ns string, _ map[string]any, o []CallOption) (confResult, error) {
-		r, err := c.Namespace(ns).Stats(ctx, o...)
+		r, err := c.NativeNamespace(ns).Stats(ctx, o...)
 		if err != nil {
 			return confResult{}, err
 		}

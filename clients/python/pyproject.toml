@@ -1,6 +1,6 @@
 [project]
 name = "kosha-client"
-version = "0.4.0"
+version = "0.5.0"
 description = "OpenSearch-compatible Python client for the Kosha search engine"
 # The PyPI page. release-clients.yml runs `twine check --strict`, which fails
 # without it.

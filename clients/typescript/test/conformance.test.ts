@@ -103,23 +103,23 @@ const OPS: Record<string, Op> = {
   create_namespace: async (k, ns, a, o) => (await k.createNamespace(ns, a.schema, o), {}),
   list_namespaces: async (k, _ns, _a, o) => withCount({ ids: ((await k.listNamespaces(o)).namespaces ?? []).map((n) => n.name ?? "") }),
   delete_namespace: async (k, ns, _a, o) => (await k.deleteNamespace(ns, o), {}),
-  put_schema: async (k, ns, a, o) => (await k.namespace(ns).putSchema(a.schema, o), {}),
-  get_schema: async (k, ns, _a, o) => withCount({ ids: Object.keys((await k.namespace(ns).getSchema(o)).schema?.fields ?? {}).sort() }),
-  upsert: async (k, ns, a, o) => ({ indexed: Number((await k.namespace(ns).upsert(documents(a.documents), o)).indexed_count) }),
-  merge: async (k, ns, a, o) => ({ indexed: Number((await k.namespace(ns).merge(documents(a.documents), o)).indexed_count) }),
-  exists: async (k, ns, a, o) => withCount({ ids: (await k.namespace(ns).exists(a.ids, o)).existing ?? [] }),
+  put_schema: async (k, ns, a, o) => (await k.namespace(ns).native.putSchema(a.schema, o), {}),
+  get_schema: async (k, ns, _a, o) => withCount({ ids: Object.keys((await k.namespace(ns).native.getSchema(o)).schema?.fields ?? {}).sort() }),
+  upsert: async (k, ns, a, o) => ({ indexed: Number((await k.namespace(ns).native.upsert(documents(a.documents), o)).indexed_count) }),
+  merge: async (k, ns, a, o) => ({ indexed: Number((await k.namespace(ns).native.merge(documents(a.documents), o)).indexed_count) }),
+  exists: async (k, ns, a, o) => withCount({ ids: (await k.namespace(ns).native.exists(a.ids, o)).existing ?? [] }),
   search: async (k, ns, a, o) => {
-    const r = await k.namespace(ns).search(a.body, o);
+    const r = await k.namespace(ns).native.search(a.body, o);
     return withCount({ ids: (r.results ?? []).map((h) => h.doc_id ?? ""), ...(r.total_hits !== undefined ? { total_hits: Number(r.total_hits) } : {}) });
   },
   search_all: async (k, ns, a, o) => {
     const ids: string[] = [];
-    for await (const h of k.namespace(ns).searchAll(a.body, { ...o, ...(a.page_size ? { pageSize: a.page_size } : {}) })) ids.push(h.doc_id ?? "");
+    for await (const h of k.namespace(ns).native.searchAll(a.body, { ...o, ...(a.page_size ? { pageSize: a.page_size } : {}) })) ids.push(h.doc_id ?? "");
     return withCount({ ids });
   },
   bulk_index: async (k, ns, a, o) =>
     bulkResult(
-      await k.namespace(ns).bulkIndex(documents(a.documents), {
+      await k.namespace(ns).native.bulkIndex(documents(a.documents), {
         ...o,
         ...(a.max_docs_per_batch ? { maxDocsPerBatch: a.max_docs_per_batch } : {}),
         ...(a.max_bytes_per_batch ? { maxBytesPerBatch: a.max_bytes_per_batch } : {}),
@@ -127,9 +127,9 @@ const OPS: Record<string, Op> = {
         ...(a.on_error ? { onError: a.on_error } : {}),
       }),
     ),
-  delete_by_query: async (k, ns, a, o) => ({ count: Number((await k.namespace(ns).deleteByQuery(a.body, o)).deleted) }),
-  flush: async (k, ns, _a, o) => (await k.namespace(ns).flush(o), {}),
-  stats: async (k, ns, _a, o) => ({ count: Number((await k.namespace(ns).stats(o)).documents) }),
+  delete_by_query: async (k, ns, a, o) => ({ count: Number((await k.namespace(ns).native.deleteByQuery(a.body, o)).deleted) }),
+  flush: async (k, ns, _a, o) => (await k.namespace(ns).native.flush(o), {}),
+  stats: async (k, ns, _a, o) => ({ count: Number((await k.namespace(ns).native.stats(o)).documents) }),
   raw_request: async (k, _ns, a, o) => (await k.request(a.method, a.path, a.body, o), {}),
 };
 

@@ -115,7 +115,7 @@ func TestRetryAfterHonoured(t *testing.T) {
 		writeJSON(w, 200, map[string]any{"results": []any{}, "total_hits": 0})
 	})
 	start := time.Now()
-	out, err := testClient(t, f.URL).Namespace("ns").Search(context.Background(), SearchRequest{QueryText: "x"})
+	out, err := testClient(t, f.URL).NativeNamespace("ns").Search(context.Background(), SearchRequest{QueryText: "x"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestQuotaNotRetried(t *testing.T) {
 	f := newFake(t, func(_ int, _ recorded, w http.ResponseWriter) {
 		writeJSON(w, 429, errBody("namespace_quota_exceeded", false))
 	})
-	_, err := testClient(t, f.URL).Namespace("ns").Search(context.Background(), SearchRequest{})
+	_, err := testClient(t, f.URL).NativeNamespace("ns").Search(context.Background(), SearchRequest{})
 	e := asError(t, err)
 	if len(f.requests()) != 1 || e.Attempts != 1 || e.Retryable || e.Code != "namespace_quota_exceeded" {
 		t.Fatalf("got %d requests, %+v", len(f.requests()), e)
@@ -152,7 +152,7 @@ func TestBare503Backoff(t *testing.T) {
 		}
 		writeJSON(w, 200, map[string]any{"status": "flushed"})
 	})
-	out, err := testClient(t, f.URL).Namespace("ns").Flush(context.Background())
+	out, err := testClient(t, f.URL).NativeNamespace("ns").Flush(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestTimeoutRetriedOnlyWhenIdempotent(t *testing.T) {
 	if !errors.As(err, &te) || !te.Timeout || te.Attempts != 1 || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("create: %v", err)
 	}
-	_, err = c.Namespace("a").Search(ctx, SearchRequest{}, WithMaxAttempts(2))
+	_, err = c.NativeNamespace("a").Search(ctx, SearchRequest{}, WithMaxAttempts(2))
 	if !errors.As(err, &te) || te.Attempts != 2 {
 		t.Fatalf("search: %v", err)
 	}
@@ -306,7 +306,7 @@ func TestRequestShape(t *testing.T) {
 		writeJSON(w, 200, map[string]any{"results": []any{}, "surprise": true})
 	})
 	c := testClient(t, f.URL, WithHeader("X-Extra", "1"))
-	_, err := c.Namespace("my ns").Search(context.Background(), SearchRequest{QueryText: "q", MaxResults: Ptr[int64](5)})
+	_, err := c.NativeNamespace("my ns").Search(context.Background(), SearchRequest{QueryText: "q", MaxResults: Ptr[int64](5)})
 	if err != nil {
 		t.Fatal(err)
 	}

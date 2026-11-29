@@ -1,4 +1,28 @@
-export { Kosha, Namespace, type KoshaOptions } from "./client.js";
+export { Kosha, NativeNamespace, type KoshaOptions } from "./client.js";
+export {
+  MAX_SEARCH_MANY_CONCURRENCY,
+  Namespace,
+  searchBody,
+  type Consistency,
+  type HybridOptions,
+  type NamespaceOptions,
+  type RerankOptions,
+  type SearchOptions,
+  type SearchOutcome,
+  type SearchQuery,
+  type SemanticOptions,
+  type SortSpec,
+} from "./sdk.js";
+export {
+  decodeSearch,
+  encodeDocument,
+  type FieldTypeName,
+  type KoshaDocument,
+  type SearchDiagnostics,
+  type SearchHit,
+  type SearchResult,
+} from "./documents.js";
+export { F, normalizeFilter, type Filter } from "./filters.js";
 export { BulkError, type BulkFailure, type BulkOptions, type BulkResult } from "./bulk.js";
 export {
   KoshaConfigError,
