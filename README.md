@@ -9,6 +9,8 @@ DecoverAI built Kosha to replace Elasticsearch. It is not a faster Lucene cluste
 
 Architecture: [DESIGN.md](DESIGN.md). What the server actually promises, and what it does not: [docs/guarantees.md](docs/guarantees.md).
 
+**Using Claude Code or Codex?** Connect to managed Kosha Cloud in one command: [Kosha Cloud quickstart](docs/cloud-quickstart.md).
+
 ## Why it exists
 
 Elasticsearch and OpenSearch fuse compute and storage. Every data node holds its shards, scaling queries means moving those shards, and an idle tenant still occupies heap and disk. Recovery is a cluster operation.
@@ -104,6 +106,7 @@ Which image name is the one CI publishes, and why an older `ravidecoverai/kosha`
 
 | Topic | |
 | --- | --- |
+| Kosha Cloud quickstart (Claude Code & Codex) | [docs/cloud-quickstart.md](docs/cloud-quickstart.md) |
 | Feature reference (query, indexing, analyzers, vectors) | [docs/reference/features.md](docs/reference/features.md) |
 | HTTP API, including delete | [docs/reference/http-api.md](docs/reference/http-api.md) |
 | Elasticsearch / OpenSearch compatibility | [docs/compat/opensearch.md](docs/compat/opensearch.md) |

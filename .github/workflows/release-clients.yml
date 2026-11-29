@@ -302,3 +302,57 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ env.TAGS }}
+
+  # The sandboxed ingest worker image (#629), from the same tagged source as
+  # the PyPI release. A rehearsal builds it and runs `--help` without pushing.
+  ingest-worker-image:
+    name: Docker Hub decoverai/kosha-ingest-worker
+    needs: pypi
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/python/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.sdk == 'python')
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: decoverai/kosha-ingest-worker
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version and tags
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("clients/python/pyproject.toml", "rb"))["project"]["version"])')
+          tags="$IMAGE:$version"
+          case "$version" in *[a-z]*) ;; *) tags="$tags,$IMAGE:latest" ;; esac
+          echo "TAGS=$tags" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and smoke-test
+        uses: docker/build-push-action@v6
+        with:
+          context: clients/python
+          file: clients/python/Dockerfile.ingest-worker
+          load: true
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+
+      - name: The image starts
+        run: docker run --rm --entrypoint kosha-ingest-worker "$IMAGE:$VERSION" --help
+
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: clients/python
+          file: clients/python/Dockerfile.ingest-worker
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.TAGS }}

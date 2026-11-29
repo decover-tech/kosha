@@ -23,6 +23,10 @@ recovery drill, see [Backups and namespace point-in-time recovery](../docs/opera
                 fair admission, /v1 only, SSE-KMS, S3 WAL, metering,
                 billing, console, usage reconcile (see "Multi-tenant SaaS
                 cells" and ../docs/deployment-model.md)
+      ingest-worker/
+                sandboxed ingest worker pod (#629): parses untrusted uploads
+                from S3 with no catalog credentials, CPU/memory limits and
+                per-file timeouts; writes to Kosha with the tenant's key
 
 ## Query/ingest split and request routing
 
@@ -457,6 +461,41 @@ off, and with the launch catalog no new tenant could ever start.
    It shows a new tenant refused with 402, opens a Stripe Checkout URL for a
    test card, waits for the webhook to move the tenant to `launch`, and checks
    that a write and a search then succeed.
+
+**Production SaaS cell (`us-east-1`, #631).** Follow the exact same steps as
+stage on the prod EKS cluster (`us-east-1`), with production credentials and
+observability wired before opening public sign-up:
+
+1. **Stripe live keys:** configure the prod webhook endpoint
+   `https://api.getkosha.dev/v1/billing/webhooks/stripe` in Stripe live mode and
+   store the live `stripe-api-key` (`sk_live_...`) and `stripe-webhook-secret`
+   (`whsec_...`) in `kosha-secret` alongside the prod RDS `database-url`
+   (`sslmode=verify-full` + `kosha-pg-ca`), `bootstrap-api-key`,
+   `admin-bootstrap-key`, and `internal-api-key`.
+2. **Install the cell:** run `scripts/kosha_cluster.py --context <prod-eks> install --overlay saas`
+   with the prod S3 segment bucket (`us-east-1`), prod IRSA role, prod KMS key,
+   `--console-public-url https://app.getkosha.dev`, and
+   `--billing-return-url https://app.getkosha.dev/dashboard/billing`.
+3. **Sandboxed ingest worker (`k8s/ingest-worker`):** deploy the dedicated
+   `kosha-ingest-worker` pod (`kustomize build k8s/ingest-worker`) with its own
+   `ServiceAccount` (`kosha-ingest-worker`) whose IRSA role grants access ONLY
+   to the upload bucket (never the segment bucket), and `kosha-ingest-worker-secret`
+   holding `mcp-internal-token` (no Postgres `DATABASE_URL`, no admin key).
+4. **Dashboards, alerts and runbooks:** load
+   [docs/operations/alerts.yml](../docs/operations/alerts.yml) into Prometheus
+   (validated with `promtool check rules` / `promtool test rules`), provision
+   the Grafana panels and on-call/status-page setup from
+   [docs/operations/managed-service.md](../docs/operations/managed-service.md).
+5. **Release gates:** run both end-to-end gate scripts against prod with a
+   throwaway tenant before opening sign-up:
+
+   ```sh
+   KOSHA_HOST=https://api.getkosha.dev KOSHA_ADMIN_KEY=<admin credential> \
+     python3 scripts/saas_checkout_gate.py
+
+   KOSHA_MCP_URL=https://mcp.getkosha.dev KOSHA_MCP_TOKEN=<access token> \
+     python3 scripts/saas_mcp_gate.py
+   ```
 
 **Onboarding a tenant** goes through the cell's control plane, never a new
 cluster: self-service through the console once sign-up is open, or an

@@ -340,6 +340,8 @@ returns `permission_denied`. `GET /healthz` answers
 | `create_index` | `POST /v1/namespaces` | Only with `--allow-writes`; optional `schema`. |
 | `delete_index` | `DELETE /v1/namespaces/{index}` | Only with `--allow-writes`; annotated `destructiveHint`. |
 | `create_api_key` | `POST /v1/api-keys` | Only with `--allow-writes`; needs an `admin` key. The secret is in this result only. |
+| `upload_files` | Presigned S3 PUT + job enqueue | Enabled with `--upload-bucket` (`KOSHA_UPLOAD_BUCKET`); needs `kosha:write`. Returns 15-minute size-capped PUT URLs and `curl` lines. |
+| `ingest_status` | Job status in upload bucket | Enabled with `--upload-bucket`; needs `kosha:read`. Reports per-file progress and errors. |
 
 Every hit is `{"id", "score", "path"?, "fields", "truncated_fields"?, "highlight"?}`. `id` is the
 stable document id. `path` is lifted out of the `path` field (`AgentTools(path_field=...)`) so an
