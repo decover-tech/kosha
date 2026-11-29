@@ -229,6 +229,7 @@ not apply it, so it is safe to retry.
 | Requests in flight | 256 | 503 `unavailable`, retryable, with `Retry-After` (below) | `crates/kosha-server/src/http.rs` (`Config::new`), override `KOSHA_HTTP_MAX_INFLIGHT` |
 | Concurrent searches | 8 | queued up to the search queue depth (below), then 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission), override `KOSHA_MAX_CONCURRENT_SEARCHES` |
 | Search queue wait | 10,000 ms | 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission), override `KOSHA_SEARCH_QUEUE_TIMEOUT_MS` |
+| Search run time | 30,000 ms | 429 `overloaded`, retryable, at the next stage boundary | `crates/kosha-server/src/main.rs` (`Searcher::with_search_deadline`), override `KOSHA_SEARCH_DEADLINE_MS` (`0` disables) |
 | Request body read timeout | 300 s | 408 `request_timeout`, retryable | `crates/kosha-server/src/main.rs` (`io_timeout_secs`), override `KOSHA_HTTP_IO_TIMEOUT_SECS` |
 | Search queue depth | 4 × permits | 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission, `permits * 4`), override `KOSHA_SEARCH_QUEUE_DEPTH` |
 | Unindexed backlog per namespace | 2 GiB | index and replace get 429 `overloaded`, retryable, with `Retry-After` (below) until flushes catch up | `crates/kosha-server/src/unindexed.rs` (`DEFAULT_MAX_UNINDEXED_BYTES`), override `KOSHA_MAX_UNINDEXED_BYTES` (`0` disables) |
