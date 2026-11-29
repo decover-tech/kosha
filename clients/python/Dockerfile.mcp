@@ -1,0 +1,21 @@
+# Hosted kosha-mcp (#624): `kosha-mcp --transport http --auth oauth`, the
+# multi-tenant MCP server behind https://mcp.getkosha.dev/mcp. Stateless;
+# run as many replicas as needed. Build from clients/python:
+#
+#   docker build -f Dockerfile.mcp -t decoverai/kosha-mcp .
+#
+# Runtime env: KOSHA_HOST (the Kosha API), KOSHA_MCP_INTERNAL_TOKEN (the
+# account service's grant exchange) and optionally KOSHA_MCP_ISSUER,
+# KOSHA_MCP_RESOURCE_URL, KOSHA_MCP_AUDIENCE, KOSHA_MCP_JWKS_URL,
+# KOSHA_MCP_GRANT_EXCHANGE_URL, KOSHA_BILLING_URL. Health check: GET /healthz.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+
+COPY pyproject.toml README.md /src/
+COPY kosha_client /src/kosha_client
+RUN pip install "/src[hosted]" && rm -rf /src
+
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["kosha-mcp", "--transport", "http", "--auth", "oauth", "--host", "0.0.0.0", "--port", "8080"]

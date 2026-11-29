@@ -3,7 +3,9 @@
 ``AgentTools`` is the thin SDK behind the ``kosha-mcp`` server: one method
 per tool an agent calls (``search``, ``semantic_search``, ``filter``,
 ``glob``, ``read``, ``count``, ``aggregate``, ``branch``, ``list_branches``,
-``index_documents``),
+``index_documents``, and the account calls ``account``, ``list_indexes``,
+``create_index``, ``delete_index``, ``usage``, ``billing_link``,
+``create_api_key``),
 each taking plain JSON-able arguments and returning plain dicts sized for a
 model's context window. Every hit carries its stable ``id`` and its ``path``
 (when the document has one), so the agent can filter or read it next.
@@ -16,6 +18,7 @@ import os
 from typing import Any
 
 from .native import KoshaConfigError, _is_descending, ns_path, sort_value_of
+from .transport import KoshaRequestError
 
 DEFAULT_MAX_RESULTS = 10
 MAX_RESULTS_CAP = 100
@@ -285,12 +288,98 @@ class AgentTools:
             self._post(ns, "flush", {})
         return {"indexed": res.get("indexed_count", len(docs)), "flushed": flush}
 
+    # ── Account and indexes ───────────────────────────────────────────────
+
+    def account(self) -> dict:
+        """The caller's tenant, plan and account standing (``GET
+        /v1/billing``). ``{"billing": "off"}`` when the server bills nothing."""
+        try:
+            res = self._transport.request("GET", "v1/billing")
+        except KoshaRequestError as e:
+            if e.status_code == 404:
+                return {"billing": "off"}
+            raise
+        keys = ("tenant", "plan", "state", "kind", "period", "free_tier_exceeded", "accrued")
+        return {k: res[k] for k in keys if k in res}
+
+    def list_indexes(self) -> dict:
+        """The caller's indexes (namespaces) with document counts."""
+        res = self._transport.request("GET", "v1/namespaces")
+        return {
+            "indexes": [
+                {"name": n.get("name"), "documents": n.get("documents")}
+                for n in res.get("namespaces", [])
+            ]
+        }
+
+    def create_index(self, name: str, schema: dict | None = None) -> dict:
+        """Create the index ``name``, with an optional Kosha schema
+        (``{"fields": {"title": {"type": "Text"}, ...}}``). Writing documents
+        to a missing index also creates it."""
+        if not name:
+            raise KoshaConfigError("create_index: `name` must be non-empty")
+        body: dict[str, Any] = {"namespace": name}
+        if schema:
+            body["schema"] = schema
+        res = self._transport.request("POST", "v1/namespaces", body)
+        return {"index": res.get("id", name), "created_at": res.get("created_at")}
+
+    def delete_index(self, name: str) -> dict:
+        """Delete the index ``name`` and every document in it. Permanent."""
+        if not name:
+            raise KoshaConfigError("delete_index: `name` must be non-empty")
+        res = self._transport.request("DELETE", ns_path(name))
+        return {"index": name, "deleted": bool(res.get("acknowledged", True))}
+
+    def usage(self) -> dict:
+        """Metered usage this period, total and per index (``GET /v1/usage``)."""
+        res = self._transport.request("GET", "v1/usage")
+        return {k: res[k] for k in ("tenant", "from", "to", "total", "namespaces") if k in res}
+
+    def billing_link(self, kind: str = "auto", return_url: str | None = None) -> dict:
+        """A hosted billing page: ``checkout`` (add a payment method or
+        upgrade), ``portal`` (invoices, cards, cancel), or ``auto`` (the
+        portal once the account has a billing customer, else checkout)."""
+        if kind not in ("auto", "checkout", "portal"):
+            raise KoshaConfigError("billing_link: `kind` is auto, checkout or portal")
+        if kind in ("auto", "portal"):
+            body = {"return_url": return_url} if return_url else {}
+            try:
+                res = self._transport.request("POST", "v1/billing/portal", body)
+                return {"kind": "portal", "url": res.get("url")}
+            except KoshaRequestError as e:
+                if kind == "portal" or e.status_code >= 500 or e.status_code == 0:
+                    raise
+        body = {"success_url": return_url, "cancel_url": return_url} if return_url else {}
+        res = self._transport.request("POST", "v1/billing/checkout", body)
+        return {"kind": "checkout", "url": res.get("url")}
+
+    def create_api_key(
+        self,
+        description: str = "",
+        scopes: list[str] | None = None,
+        indexes: list[str] | None = None,
+        expires_at: int | None = None,
+    ) -> dict:
+        """Mint an API key for the caller's tenant. ``scopes`` from
+        ``read``, ``write``, ``admin`` (default ``read``); ``indexes`` limits
+        it to those namespaces; ``expires_at`` is Unix seconds. The secret is
+        in the result once and cannot be read again."""
+        body: dict[str, Any] = {"description": description, "scopes": list(scopes or ["read"])}
+        if indexes:
+            body["namespaces"] = list(indexes)
+        if expires_at is not None:
+            body["expires_at"] = int(expires_at)
+        return self._transport.request("POST", "v1/api-keys", body)
+
     # ── Internals ─────────────────────────────────────────────────────────
 
     def _ns(self, namespace: str | None) -> str:
         ns = namespace or self.namespace
         if not ns:
-            raise KoshaConfigError("no namespace: pass `namespace` or set KOSHA_NAMESPACE")
+            raise KoshaConfigError(
+                "no namespace: pass one (`index` in kosha-mcp) or set KOSHA_NAMESPACE"
+            )
         return ns
 
     def _post(self, namespace: str | None, action: str, body: dict) -> dict:
