@@ -1364,7 +1364,15 @@ impl Bm25Scorer {
         let df = doc_frequency as f64;
         let tf = term_frequency as f64;
         let doc_len = doc_field_length as f64;
-        let avgdl = self.avg_field_length;
+        // `avgdl = 0` only when every document in scope has no text, so
+        // `doc_len` is 0 too: guarded as `tf_norm` is, so a filter-only
+        // match on a text-less corpus scores finitely instead of `0 / 0`.
+        // Any `avgdl > 0` scores exactly as before.
+        let avgdl = if self.avg_field_length > 0.0 {
+            self.avg_field_length
+        } else {
+            1.0
+        };
         let k1 = self.params.k1;
         let b = self.params.b;
         if tf == 0.0 || df == 0.0 || n == 0.0 {
@@ -6620,8 +6628,7 @@ impl Searcher {
         // `knn` with no lexical query, the filter only scopes the vector
         // list (see `SearchQuery::is_pure_knn`): every passing document
         // listed with a constant score would pad the neighbours with
-        // non-neighbours, and on a segment with no text field that score is
-        // BM25's `0 / avgdl = 0 / 0`, a NaN that poisons the kNN blend below.
+        // non-neighbours.
         let has_only_filter =
             !has_query && query.filter.is_some() && rrf.is_none() && query.knn.is_none();
         // A filter-only request for no hits (`size: 0`), with no kNN leg
@@ -30643,6 +30650,31 @@ mod filtered_knn_tests {
             }
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// A filter-only request on segments with no text field (`avgdl = 0`)
+    /// used to score every hit `0 / 0 = NaN` in BM25's length norm, which
+    /// serializes as a `null` score. Every hit now has the same finite
+    /// constant score, and the count is unchanged.
+    #[test]
+    fn filter_only_on_a_text_less_corpus_scores_finitely() {
+        let dir = temp_dir("filter-only-no-text");
+        let corpus = corpus(&dir, 2, 1_000, VectorStoreMode::Sidecar);
+        let mut q = knn_query(vec![0.0; DIM], 10, None);
+        q.knn = None;
+        q.filter = Some(term("s5"));
+        for scope in ["namespace", "segment"] {
+            q.bm25_params.stats = Some(serde_json::from_value(serde_json::json!(scope)).unwrap());
+            let r = Searcher::new(dir.clone())
+                .search(&corpus.ns, &corpus.manifest, &q, None)
+                .unwrap();
+            assert_eq!(r.total_hits, 100, "{scope}");
+            assert_eq!(r.results.len(), 10, "{scope}");
+            let first = r.results[0].score;
+            assert!(first.is_finite(), "{scope}: score {first}");
+            assert!(r.results.iter().all(|d| d.score == first), "{scope}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Deleted documents are not candidates, and do not count as passing.
