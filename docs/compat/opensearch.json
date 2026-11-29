@@ -1964,8 +1964,8 @@
       "category": "index_api",
       "construct": "indices.put_mapping, indices.put_settings",
       "outcome": "partial",
-      "note": "Acknowledged.",
-      "divergence": "A no-op; the schema is unchanged. Set the schema when creating the namespace.",
+      "note": "Not applied; warns (`KoshaCompatibilityWarning`) and returns `acknowledged: false`, or raises under `KOSHA_COMPAT_STRICT=1`.",
+      "divergence": "The schema is unchanged. Set the schema when creating the namespace.",
       "verified": "live",
       "api": "indices.put_mapping"
     },
@@ -1983,8 +1983,8 @@
       "category": "index_api",
       "construct": "indices.flush, indices.close",
       "outcome": "partial",
-      "note": "Acknowledged.",
-      "divergence": "Both are no-ops; use `indices.refresh` to make writes searchable.",
+      "note": "`flush` persists buffered writes (one `/flush`); `close` is not applied: it warns and returns `acknowledged: false`.",
+      "divergence": "Kosha has no closed indices; use `indices.refresh` to make writes searchable.",
       "verified": "live",
       "api": "indices.flush"
     },

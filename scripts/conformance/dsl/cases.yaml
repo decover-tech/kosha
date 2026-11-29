@@ -826,8 +826,8 @@
   kinds: [indices.put_mapping, indices.put_settings]
   api: indices.put_mapping
   outcome: partial
-  note: Acknowledged.
-  divergence: A no-op; the schema is unchanged. Set the schema when creating the namespace.
+  note: "Not applied; warns (`KoshaCompatibilityWarning`) and returns `acknowledged: false`, or raises under `KOSHA_COMPAT_STRICT=1`."
+  divergence: The schema is unchanged. Set the schema when creating the namespace.
 
 - id: api.indices.refresh
   category: index_api
@@ -843,8 +843,8 @@
   kinds: [indices.flush, indices.close]
   api: indices.flush
   outcome: partial
-  note: Acknowledged.
-  divergence: Both are no-ops; use `indices.refresh` to make writes searchable.
+  note: "`flush` persists buffered writes (one `/flush`); `close` is not applied: it warns and returns `acknowledged: false`."
+  divergence: Kosha has no closed indices; use `indices.refresh` to make writes searchable.
 
 - id: api.indices.delete
   category: index_api

@@ -191,7 +191,7 @@ work on top of it. A few behaviours to know:
   searches only flushed data, like Elasticsearch between refreshes.
 - **Index settings** (shards, replicas, refresh interval) have no Kosha
   equivalent; `indices.put_settings` and `indices.put_mapping` are
-  acknowledged no-ops. Set the schema when the namespace is created.
+  not applied: they warn and return `acknowledged: false` (raise under `KOSHA_COMPAT_STRICT=1`). Set the schema when the namespace is created.
 - **Fetch by id** (`get`, `mget`) is a search, and a missing document returns
   `found: false` instead of raising.
 - **`scroll`** is not supported; page with `search_after` or `from`/`size`.

@@ -58,6 +58,7 @@ import os
 import random
 import sys
 import time
+import warnings
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -73,7 +74,7 @@ sys.path.insert(0, os.path.join(ROOT, "clients", "python"))
 import corpus  # noqa: E402
 from oracle import Oracle, cursor_for  # noqa: E402
 
-from kosha_client import KoshaClient, KoshaRequestError  # noqa: E402
+from kosha_client import KoshaClient, KoshaCompatibilityWarning, KoshaRequestError  # noqa: E402
 
 
 def _load_conformance_run():
@@ -450,11 +451,15 @@ def api_indices_get_settings(ctx: ApiContext) -> str:
 def api_indices_put_mapping(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "put-mapping", MAPPINGS)
     before = ctx.client.indices.get_mapping(ns)
-    ack = ctx.client.indices.put_mapping(ns, body={"properties": {"extra": {"type": "keyword"}}})
-    _require(ack == {"acknowledged": True}, "put_mapping returned %s" % ack)
-    _require(ctx.client.indices.put_settings(ns, body={"index": {"refresh_interval": "1s"}}) == {"acknowledged": True}, "put_settings not acknowledged")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ack = ctx.client.indices.put_mapping(ns, body={"properties": {"extra": {"type": "keyword"}}})
+        settings_ack = ctx.client.indices.put_settings(ns, body={"index": {"refresh_interval": "1s"}})
+    _require(ack == {"acknowledged": False}, "put_mapping returned %s" % ack)
+    _require(settings_ack == {"acknowledged": False}, "put_settings returned %s" % settings_ack)
+    _require(sum(issubclass(w.category, KoshaCompatibilityWarning) for w in caught) == 2, "put_mapping/put_settings did not warn")
     _require(ctx.client.indices.get_mapping(ns) == before, "put_mapping changed the mapping")
-    return "acknowledged, mapping unchanged"
+    return "not applied: warns, acknowledged false (raises under KOSHA_COMPAT_STRICT)"
 
 
 def _count(client: KoshaClient, ns: str, query: Optional[Dict] = None) -> int:
@@ -475,10 +480,13 @@ def api_indices_flush(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "flush")
     out = ctx.client.indices.flush(ns)
     _require(out["_shards"]["failed"] == 0, "flush returned %s" % out)
-    closed = ctx.client.indices.close(ns)
-    _require(closed.get("acknowledged") is True, "close returned %s" % closed)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        closed = ctx.client.indices.close(ns)
+    _require(closed.get("acknowledged") is False, "close returned %s" % closed)
+    _require(any(issubclass(w.category, KoshaCompatibilityWarning) for w in caught), "close did not warn")
     _require(ctx.client.indices.exists(ns), "close removed the index")
-    return "acknowledged no-ops"
+    return "flush persists buffered writes; close warns, acknowledged false"
 
 
 def api_indices_delete(ctx: ApiContext) -> str:
