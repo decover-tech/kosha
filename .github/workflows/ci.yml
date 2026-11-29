@@ -217,3 +217,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t kosha:ci .
+      # The README's 60-second quickstart, commands read from README.md,
+      # against the image just built and this checkout's Python client. The
+      # published-artifact version (registry image + PyPI) is first-run.yml.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: README quickstart against the built image
+        run: scripts/smoke/quickstart.sh kosha:ci clients/python
