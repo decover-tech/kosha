@@ -49,7 +49,7 @@ describe("searchAll", () => {
   it("returns every id exactly once, in order, over 2.5 pages", async () => {
     const docs = Array.from({ length: 250 }, (_, i) => doc(i, `t${i % 7}`));
     server = await fakeServer((req, res) => json(res, 200, search(docs, req.body)));
-    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n");
+    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n").native;
 
     const byId = await collect(ns.searchAll({ query_text: "" }, { pageSize: 100 }));
     expect(byId).toEqual(docs.map((d) => d.id));
@@ -73,13 +73,13 @@ describe("searchAll", () => {
 
   it("stops on an empty first page", async () => {
     server = await fakeServer((_req, res) => json(res, 200, { results: [] }));
-    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n");
+    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n").native;
     expect(await collect(ns.searchAll({ query_text: "" }))).toEqual([]);
     expect(server.requests[0]!.body.max_results).toBe(500);
   });
 
   it("rejects bodies it cannot page", async () => {
-    const ns = new Kosha({ baseUrl: "http://127.0.0.1:1", apiKey: "k" }).namespace("n");
+    const ns = new Kosha({ baseUrl: "http://127.0.0.1:1", apiKey: "k" }).namespace("n").native;
     for (const bad of [
       { query_text: "", from: 10 },
       { query_text: "", search_after: ["x"] },
@@ -94,7 +94,7 @@ describe("searchAll", () => {
   it("fails instead of looping when the cursor cannot advance", async () => {
     const page = { results: [{ doc_id: "same", fields: [] }] };
     server = await fakeServer((_req, res) => json(res, 200, page));
-    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n");
+    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n").native;
     await expect(collect(ns.searchAll({ query_text: "" }, { pageSize: 1 }))).rejects.toBeInstanceOf(KoshaConfigError);
   });
 });
@@ -102,7 +102,7 @@ describe("searchAll", () => {
 describe("bulkIndex", () => {
   it("batches by doc count", async () => {
     server = await fakeServer((req, res) => json(res, 200, { indexed_count: req.body.documents.length }));
-    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n");
+    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n").native;
     const out = await ns.bulkIndex(Array.from({ length: 250 }, (_, i) => doc(i)), { maxDocsPerBatch: 40 });
     expect(out).toEqual({ indexed: 250, batches: 7, failures: [] });
     expect(server.requests.map((r) => r.body.documents.length).sort((a, b) => a - b)).toEqual([10, 40, 40, 40, 40, 40, 40]);
@@ -110,7 +110,7 @@ describe("bulkIndex", () => {
 
   it("splits a batch that would pass the byte cap and sends an oversized doc alone", async () => {
     server = await fakeServer((req, res) => json(res, 200, { indexed_count: req.body.documents.length }));
-    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n");
+    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n").native;
     const big: Document = { id: "big", fields: [{ name: "title", field_type: "Text", value: "x".repeat(5000) }] };
     const docs = [doc(1), doc(2), big, doc(3)];
     const one = new TextEncoder().encode(JSON.stringify(doc(1))).length + 1;
@@ -125,7 +125,7 @@ describe("bulkIndex", () => {
 
   it("never grows a batch past the byte cap when a repeated id gets larger", async () => {
     server = await fakeServer((req, res) => json(res, 200, { indexed_count: req.body.documents.length }));
-    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n");
+    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n").native;
     const one = new TextEncoder().encode(JSON.stringify(doc(1))).length + 1;
     const cap = one * 2 + 15;
     const out = await ns.bulkIndex([doc(1), doc(2), doc(1, "grown")], { maxBytesPerBatch: cap, concurrency: 1 });
@@ -140,7 +140,7 @@ describe("bulkIndex", () => {
       if (req.body.documents.some((d: Document) => d.id === "d0005")) return json(res, 400, errorBody("invalid_argument", false));
       json(res, 200, { indexed_count: req.body.documents.length });
     });
-    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n");
+    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n").native;
     const docs = Array.from({ length: 20 }, (_, i) => doc(i));
     let err: unknown;
     try {
@@ -170,7 +170,7 @@ describe("bulkIndex", () => {
       for (const d of req.body.documents) order.push(`${d.id}:${d.fields[0].value}`);
       json(res, 200, { indexed_count: req.body.documents.length });
     });
-    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n");
+    const ns = new Kosha({ baseUrl: server.url, apiKey: "k" }).namespace("n").native;
     const v = (i: number, value: string): Document => ({ id: `d${String(i).padStart(4, "0")}`, fields: [{ name: "title", field_type: "Text", value }] });
     const out = await ns.bulkIndex([v(0, "a"), v(1, "a"), v(2, "a"), v(0, "b"), v(3, "a"), v(3, "c")], {
       maxDocsPerBatch: 2,

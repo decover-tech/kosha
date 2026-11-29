@@ -31,6 +31,7 @@ export type SearchRequest = Schemas["KoshaServiceSearchBody"];
 export type SearchResponse = Schemas["v1SearchResponse"];
 /** One search result. */
 export type Hit = Schemas["v1ScoredDocument"];
+export type NamespaceBranch = Schemas["v1NamespaceBranch"];
 
 export type ErrorResponse = Schemas["v1ErrorResponse"];
 /** The documented error codes (docs/api/errors.md). */

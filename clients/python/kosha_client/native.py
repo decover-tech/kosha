@@ -12,8 +12,10 @@ from __future__ import annotations
 import asyncio
 import collections
 import json
+import os
 import threading
 import urllib.parse
+import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
@@ -22,6 +24,21 @@ from .transport import KoshaRequestError, encode_json
 
 DEFAULT_PAGE_SIZE = 500
 _ID_ASC = {"_id": {"order": "asc"}}
+
+
+class KoshaCompatibilityWarning(UserWarning):
+    """A compatibility (OpenSearch) call asked for something Kosha does not do.
+
+    Raised as ``KoshaConfigError`` instead when ``KOSHA_COMPAT_STRICT=1``;
+    strict will become the default in a future major release (SDK.md).
+    """
+
+
+def compat_unsupported(message: str) -> None:
+    """Report an unsupported compatibility request: warn, or raise in strict mode."""
+    if os.environ.get("KOSHA_COMPAT_STRICT", "").lower() in ("1", "true", "yes"):
+        raise KoshaConfigError(message + " (KOSHA_COMPAT_STRICT is set)")
+    warnings.warn(message, KoshaCompatibilityWarning, stacklevel=3)
 
 
 class KoshaConfigError(ValueError):

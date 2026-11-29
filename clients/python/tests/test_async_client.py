@@ -24,13 +24,13 @@ from typing import Any
 import pytest
 from kosha_client import (
     AsyncKoshaClient,
-    AsyncNamespace,
+    AsyncNativeNamespace as AsyncNamespace,
     AsyncTransport,
     BulkError,
     KoshaClient,
     KoshaConfigError,
     KoshaRequestError,
-    Namespace,
+    NativeNamespace as Namespace,
 )
 from kosha_client.transport import Transport
 

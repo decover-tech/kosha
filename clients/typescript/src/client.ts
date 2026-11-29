@@ -1,6 +1,7 @@
 import { bulkIndex, type BulkOptions, type BulkResult } from "./bulk.js";
 import { KoshaConfigError } from "./errors.js";
 import { searchAll, type SearchAllOptions } from "./paginate.js";
+import { Namespace, type NamespaceOptions } from "./sdk.js";
 import type { RetryOptions } from "./retry.js";
 import { Transport, type CallOptions } from "./transport.js";
 import type {
@@ -22,6 +23,8 @@ import type {
   SearchResponse,
   StatsResponse,
 } from "./types.js";
+
+const KOSHA_OPTIONS = new Set(["apiKey", "baseUrl", "retry", "timeoutMs", "fetch", "headers"]);
 
 export interface KoshaOptions {
   /** Tenant API key; defaults to the KOSHA_API_KEY environment variable. */
@@ -50,17 +53,21 @@ function env(name: string): string | undefined {
  * ```ts
  * const kosha = new Kosha({ baseUrl: "https://kosha.example.com", apiKey });
  * const docs = kosha.namespace("docs");
- * const page = await docs.search({ query_text: "hello", max_results: 10 });
+ * await docs.upsert([{ id: "1", title: "Hello world" }]);
+ * const { hits } = await docs.search("hello", { limit: 10 });
  * ```
  */
 export class Kosha {
   private readonly transport: Transport;
 
   constructor(opts: KoshaOptions = {}) {
+    const unknown = Object.keys(opts).filter((k) => !KOSHA_OPTIONS.has(k));
+    if (unknown.length > 0) throw new KoshaConfigError(`unknown option(s) ${unknown.join(", ")}`);
     const apiKey = opts.apiKey ?? env("KOSHA_API_KEY");
     const baseUrl = opts.baseUrl ?? env("KOSHA_HOST");
     if (!apiKey) throw new KoshaConfigError("no API key: pass apiKey or set KOSHA_API_KEY");
     if (!baseUrl) throw new KoshaConfigError("no server URL: pass baseUrl or set KOSHA_HOST");
+    if (!/^https?:\/\//.test(baseUrl)) throw new KoshaConfigError(`server URL must start with http:// or https://, got ${baseUrl}`);
     this.transport = new Transport({
       baseUrl,
       apiKey,
@@ -71,10 +78,15 @@ export class Kosha {
     });
   }
 
-  /** A handle on one namespace of the key's tenant. Sends nothing. */
-  namespace(name: string): Namespace {
+  /** An immutable handle on one namespace that reads and writes ordinary documents. Sends nothing. */
+  namespace<T extends Record<string, unknown> = Record<string, unknown>>(name: string, opts?: NamespaceOptions): Namespace<T> {
     if (!name) throw new KoshaConfigError("namespace name is empty");
-    return new Namespace(this.transport, name);
+    return new Namespace<T>(this.transport, new NativeNamespace(this.transport, name), opts);
+  }
+
+  /** Lists namespace names. */
+  async namespaceNames(opts?: CallOptions): Promise<string[]> {
+    return ((await this.listNamespaces(opts)).namespaces ?? []).map((n) => n.name ?? "");
   }
 
   createNamespace(name: string, schema?: NamespaceSchema, opts?: CallOptions): Promise<CreateNamespaceResponse> {
@@ -100,8 +112,8 @@ export class Kosha {
   }
 }
 
-/** Operations on one namespace. */
-export class Namespace {
+/** Wire-level operations on one namespace (field arrays); `Namespace.native`. */
+export class NativeNamespace {
   constructor(
     private readonly transport: Transport,
     readonly name: string,

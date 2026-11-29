@@ -14,6 +14,7 @@ import uuid
 from typing import Any, Iterable, Iterator, Sequence
 
 from . import native
+from .documents import DIAGNOSTIC_KEYS
 from .compat import Transport as CompatTransport
 from .transport import (
     DEFAULT_BASE_DELAY_MS,
@@ -1130,6 +1131,8 @@ class KoshaClient:
                 hit["_fused_score"] = k_hit["fused_score"]
             if "rerank_score" in k_hit:
                 hit["_rerank_score"] = k_hit["rerank_score"]
+            if k_hit.get("rank_details") is not None:
+                hit["_rank_details"] = k_hit["rank_details"]
             if k_hit.get("highlight"):
                 # Per-field fragments, already ES-shaped.
                 hit["highlight"] = dict(k_hit["highlight"])
@@ -1176,6 +1179,10 @@ class KoshaClient:
             response["rerank"] = {"degraded": bool(result["rerank_degraded"])}
             if result.get("rerank_degraded_reason"):
                 response["rerank"]["reason"] = result["rerank_degraded_reason"]
+        # Native correctness signals OpenSearch has no slot for (#594).
+        diagnostics = {k: result[k] for k in DIAGNOSTIC_KEYS if result.get(k) is not None}
+        if diagnostics:
+            response["kosha"] = diagnostics
         return response
 
     # ── Older helper names, kept for callers and tests that use them ──────
@@ -1344,7 +1351,11 @@ class KoshaClient:
                 fields.append(
                     cls._field_to_kosha(k, json.dumps(v, default=json_default), "Keyword")
                 )
-            # else: unsupported type — skip silently (matches prior behavior)
+            elif v is not None:
+                native.compat_unsupported(
+                    f"field {k!r}: values of type {type(v).__name__} are not supported "
+                    "and were not indexed"
+                )
         return fields
 
     def index(
@@ -2298,11 +2309,14 @@ class IndexOps:
         return {"acknowledged": True}
 
     def put_mapping(self, index: str, body: dict, **params: Any) -> dict:
-        logger.info("IndexOps.put_mapping — no-op (Kosha is schema-less)")
+        native.compat_unsupported(
+            "indices.put_mapping is not applied: Kosha infers field types from documents; "
+            "declare types with Namespace.put_schema or the native facade's types="
+        )
         return {"acknowledged": True}
 
     def put_settings(self, index: str, body: dict, **params: Any) -> dict:
-        logger.info("IndexOps.put_settings — no-op")
+        native.compat_unsupported("indices.put_settings is not applied: Kosha has no index settings")
         return {"acknowledged": True}
 
     def refresh(self, index: str | None = None, **params: Any) -> dict:
@@ -2438,12 +2452,12 @@ class IndexOps:
         }
 
     def flush(self, index: str | None = None, **params: Any) -> dict:
+        """Persist buffered writes of ``index`` (one ``/flush``)."""
+        self._client._flush(self._client._resolve_ns(index))
         return {"_shards": {"total": 1, "successful": 1, "failed": 0}}
 
     def close(self, index: str, **params: Any) -> dict:
-        logger.info(
-            "IndexOps.close(%s) — no-op (Kosha has no close-index concept)", index
-        )
+        native.compat_unsupported(f"indices.close({index!r}) is not applied: Kosha has no closed indices")
         return {
             "acknowledged": True,
             "shards_acknowledged": True,

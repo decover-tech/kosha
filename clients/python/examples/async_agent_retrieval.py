@@ -15,7 +15,7 @@ import os
 from collections.abc import Sequence
 from typing import Any
 
-from kosha_client import AsyncKoshaClient, AsyncNamespace, KoshaConfigError
+from kosha_client import AsyncKoshaClient, AsyncNativeNamespace as AsyncNamespace, KoshaConfigError
 
 
 async def retrieve_parallel(

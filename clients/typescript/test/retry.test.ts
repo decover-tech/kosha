@@ -39,7 +39,7 @@ describe("retry policy", () => {
       json(res, 200, { results: [], total_hits: 0 });
     });
     const started = Date.now();
-    const out = await client(server.url).namespace("ns").search({ query_text: "x" });
+    const out = await client(server.url).namespace("ns").native.search({ query_text: "x" });
     expect(out.total_hits).toBe(0);
     expect(server.requests).toHaveLength(2);
     expect(Date.now() - started).toBeGreaterThanOrEqual(950);
@@ -47,7 +47,7 @@ describe("retry policy", () => {
 
   it("does not retry a retryable:false 429 (a quota)", async () => {
     server = await fakeServer((_req, res) => json(res, 429, errorBody("namespace_quota_exceeded", false)));
-    const err = await caught(client(server.url).namespace("ns").search({ query_text: "x" }));
+    const err = await caught(client(server.url).namespace("ns").native.search({ query_text: "x" }));
     expect(server.requests).toHaveLength(1);
     expect(err.status).toBe(429);
     expect(err.code).toBe("namespace_quota_exceeded");
@@ -61,7 +61,7 @@ describe("retry policy", () => {
       if (n++ < 2) return json(res, 503, { error: "unavailable" });
       json(res, 200, { status: "flushed" });
     });
-    const out = await client(server.url).namespace("ns").flush();
+    const out = await client(server.url).namespace("ns").native.flush();
     expect(out.status).toBe("flushed");
     expect(server.requests).toHaveLength(3);
   });
@@ -114,7 +114,7 @@ describe("retry policy", () => {
 
   it("never retries a 4xx without retryable", async () => {
     server = await fakeServer((_req, res) => json(res, 400, errorBody("invalid_argument", false)));
-    const err = await caught(client(server.url).namespace("n").search({ query_text: "" }));
+    const err = await caught(client(server.url).namespace("n").native.search({ query_text: "" }));
     expect(err.status).toBe(400);
     expect(server.requests).toHaveLength(1);
   });
@@ -128,7 +128,7 @@ describe("retry policy", () => {
     const create = await caught(c.createNamespace("a"));
     expect(create).toBeInstanceOf(KoshaTimeoutError);
     expect(create.attempts).toBe(1);
-    const search = await caught(c.namespace("a").search({ query_text: "" }, { maxAttempts: 2 }));
+    const search = await caught(c.namespace("a").native.search({ query_text: "" }, { maxAttempts: 2 }));
     expect(search).toBeInstanceOf(KoshaTimeoutError);
     expect(search.attempts).toBe(2);
     const opted = await caught(c.createNamespace("a", undefined, { maxAttempts: 2, retryNonIdempotent: true }));
@@ -191,7 +191,7 @@ describe("client", () => {
   it("sends the key, a User-Agent and snake_case bodies", async () => {
     server = await fakeServer((_req, res) => json(res, 200, { results: [] }));
     await client(server.url, { headers: { "X-Extra": "1" } })
-      .namespace("my ns")
+      .namespace("my ns").native
       .search({ query_text: "q", max_results: 5 });
     const req = server.requests[0]!;
     expect(req.path).toBe("/v1/namespaces/my%20ns/search");

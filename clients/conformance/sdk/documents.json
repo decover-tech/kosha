@@ -1,0 +1,47 @@
+{
+  "description": "Offline fixtures for the ordinary-document mapping (clients/SDK.md). Every SDK's unit tests run them. Field order is not significant: compare fields sorted by name. 'partial' means an update (merge) rather than a full upsert.",
+  "encode": [
+    {"name": "scalars", "document": {"id": "a1", "title": "Indemnity clause", "year": 2024, "price": 9.5, "active": true},
+     "fields": [["title", "Text", "Indemnity clause"], ["year", "Float", "2024"], ["price", "Float", "9.5"], ["active", "Boolean", "true"], ["id", "Keyword", "a1"]]},
+    {"name": "integer id", "document": {"id": 7, "n": 1}, "fields": [["n", "Float", "1"], ["id", "Keyword", "7"]]},
+    {"name": "keyword override", "types": {"status": "keyword"}, "document": {"id": "x", "status": "open"},
+     "fields": [["status", "Keyword", "open"], ["id", "Keyword", "x"]]},
+    {"name": "integer override", "types": {"count": "integer"}, "document": {"id": "x", "count": 3},
+     "fields": [["count", "Integer", "3"], ["id", "Keyword", "x"]]},
+    {"name": "date override", "types": {"at": "date"}, "document": {"id": "x", "at": "2024-01-02T03:04:05Z"},
+     "fields": [["at", "Date", "2024-01-02T03:04:05Z"], ["id", "Keyword", "x"]]},
+    {"name": "inferred vector", "document": {"id": "x", "emb": [0.5, 1, 0.25, 0, 0, 0, 0, 1]},
+     "fields": [["emb", "Vector", "[0.5,1,0.25,0,0,0,0,1]"], ["id", "Keyword", "x"]]},
+    {"name": "declared short vector", "types": {"v": "vector"}, "document": {"id": "x", "v": [1, 2]},
+     "fields": [["v", "Vector", "[1,2]"], ["id", "Keyword", "x"]]},
+    {"name": "short numeric list is a keyword list", "document": {"id": "x", "codes": [1, 2, 3]},
+     "fields": [["codes", "Keyword", "[1,2,3]"], ["id", "Keyword", "x"]]},
+    {"name": "string list", "document": {"id": "x", "tags": ["a", "b"]},
+     "fields": [["tags", "Keyword", "[\"a\",\"b\"]"], ["id", "Keyword", "x"]]},
+    {"name": "nested object", "document": {"id": "x", "address": {"city": "Paris", "zip": "75001"}},
+     "fields": [["address", "Keyword", "{\"city\":\"Paris\",\"zip\":\"75001\"}"], ["id", "Keyword", "x"]]},
+    {"name": "null is left out of a full write", "document": {"id": "x", "gone": null, "kept": "y"},
+     "fields": [["kept", "Text", "y"], ["id", "Keyword", "x"]]},
+    {"name": "partial write keeps types", "partial": true, "types": {"status": "keyword"}, "document": {"id": "x", "status": "closed"},
+     "fields": [["status", "Keyword", "closed"], ["id", "Keyword", "x"]]}
+  ],
+  "encode_errors": [
+    {"name": "missing id", "document": {"title": "t"}},
+    {"name": "empty id", "document": {"id": "", "title": "t"}},
+    {"name": "boolean id", "document": {"id": true}},
+    {"name": "empty field name", "document": {"id": "x", "": "v"}},
+    {"name": "declared integer with text", "types": {"n": "integer"}, "document": {"id": "x", "n": "abc"}},
+    {"name": "declared boolean with number", "types": {"b": "boolean"}, "document": {"id": "x", "b": 1}},
+    {"name": "unknown declared type", "types": {"n": "money"}, "document": {"id": "x", "n": 1}},
+    {"name": "null in a partial write", "partial": true, "document": {"id": "x", "gone": null}}
+  ],
+  "decode": [
+    {"name": "every type", "doc_id": "a1",
+     "fields": [["title", "Text", "Indemnity"], ["year", "Float", "2024"], ["price", "Float", "9.5"], ["count", "Integer", "3"],
+                ["active", "Boolean", "true"], ["off", "Boolean", "false"], ["status", "Keyword", "open"], ["tags", "Keyword", "[\"a\",\"b\"]"],
+                ["address", "Keyword", "{\"city\":\"Paris\"}"], ["emb", "Vector", "[0.5,1]"], ["at", "Date", "2024-01-02"],
+                ["brackets", "Text", "[not decoded]"], ["broken", "Keyword", "[not json"], ["id", "Keyword", "a1"]],
+     "document": {"id": "a1", "title": "Indemnity", "year": 2024, "price": 9.5, "count": 3, "active": true, "off": false, "status": "open",
+                  "tags": ["a", "b"], "address": {"city": "Paris"}, "emb": [0.5, 1], "at": "2024-01-02", "brackets": "[not decoded]", "broken": "[not json"}}
+  ]
+}
