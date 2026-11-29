@@ -48,13 +48,18 @@ ConfigMap). The role is validated at startup (#254): `query` requires
   relying on it). A restarted pod that did not release its lease waits up to
   `KOSHA_WRITER_LEASE_TTL_MS` (30 s) before it accepts writes for a
   namespace the old pod held. It sets `KOSHA_COMPACTION_ON_INGEST=false`.
-- **`kosha-indexer`** (`role: indexer`) — compaction only
-  (`deployment-indexer.yaml`, #254). One replica, `Recreate`. Runs the
-  compaction scheduler, follows the Postgres manifests, merges segments it
-  hydrates from S3 and publishes by manifest CAS + rebase. Serves only
-  probes, `POST /v1/admin/compact*` and `GET /v1/admin/compaction-*`
-  (everything else is 404); no Service routes to it. Stage/prod overlays for
-  its resources are left to ops.
+- **`kosha-indexer`** (`role: indexer`) — horizontally-scaled compaction
+  and WAL-to-segment indexing (`deployment-indexer.yaml`, `hpa-indexer.yaml`,
+  #254). Uses `RollingUpdate` and scales independently via HPA. Runs the
+  compaction scheduler with per-namespace compaction leases in
+  `kosha.writer_leases` so peer indexers shard namespaces without racing
+  each other's merges, publishing by manifest CAS + rebase. With
+  `KOSHA_WAL_INDEXING=indexer` (and `KOSHA_WAL_MODE=s3`), indexer pods also
+  consume durable WAL ranges under per-namespace writer leases and fenced
+  manifest CAS; killing an indexer mid-build loses no acknowledged writes.
+  Serves only probes, `POST /v1/admin/compact*` and
+  `GET /v1/admin/compaction-*` (everything else is 404); no Service routes
+  to it. Stage/prod overlays for its resources are left to ops.
 - **`kosha-query`** (`role: query`) — stateless, horizontally-scaled reads.
   No hostPath, no NVMe pinning, an `emptyDir` cache that cold-starts from
   the Postgres manifest + S3 segments (bounded, ~15-20s for a full

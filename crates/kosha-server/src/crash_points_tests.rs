@@ -263,13 +263,8 @@ impl Node {
         AppState::with_options(
             self.dir.clone(),
             StateOptions {
-                wal_store: None,
                 control_store: Some(Box::new(self.control.clone())),
-                role: None,
-                writer_lease: None,
-                writer_lease_ttl: None,
-                usage: None,
-                billing: None,
+                ..Default::default()
             },
         )
     }

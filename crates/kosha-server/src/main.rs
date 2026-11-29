@@ -114,6 +114,7 @@ mod usage_reconcile;
 mod usage_reconcile_tests;
 #[cfg(test)]
 mod usage_tests;
+mod wal_indexer;
 mod warm;
 mod warm_run;
 mod writeback;
@@ -166,6 +167,15 @@ struct AppState {
     /// `KOSHA_COMPACTION_ON_INGEST` (#254): whether a writer pod also runs
     /// the compaction scheduler.
     compaction_on_ingest: bool,
+    /// `KOSHA_WAL_INDEXING` (#254): whether `ingest` (default) or `indexer`
+    /// pods turn durable WAL records into segments.
+    wal_indexing: role::WalIndexingMode,
+    /// Read-only handle to the durable WAL stream for `Role::Indexer` when
+    /// `wal_indexing == WalIndexingMode::Indexer` (#254). Never opened as a
+    /// `WalWriter`.
+    wal_reader_store: Option<Arc<dyn kosha_write::wal::WalStore>>,
+    /// Poll interval for the `indexer` WAL consumer (`KOSHA_INDEXER_WAL_POLL_MS`).
+    indexer_wal_poll: Duration,
     namespace_centroids_enabled: bool,
     admin_auth_key: Option<String>,
     /// Organizations, users, projects and the audit log (#345), served
@@ -1557,6 +1567,10 @@ struct StateOptions {
     /// Writer leases on or off instead of `KOSHA_WRITER_LEASE` (still off
     /// on a role that accepts no writes).
     writer_lease: Option<bool>,
+    /// WAL indexing mode instead of `KOSHA_WAL_INDEXING`.
+    wal_indexing: Option<role::WalIndexingMode>,
+    /// Read-only WAL store for `Role::Indexer` in tests instead of S3 WAL.
+    wal_reader_store: Option<Arc<dyn kosha_write::wal::WalStore>>,
     /// Usage meter instead of `KOSHA_USAGE_METERING` and its settings.
     usage: Option<usage::UsageMeter>,
     /// Billing instead of `KOSHA_BILLING` and its settings.
@@ -1761,6 +1775,61 @@ impl AppState {
             }
         };
 
+        let wal_indexing = options
+            .wal_indexing
+            .unwrap_or_else(|| role::WalIndexingMode::from_env().unwrap_or_else(|e| fatal(&e)));
+        if options.wal_store.is_none() && options.wal_reader_store.is_none() {
+            let wal_mode = std::env::var("KOSHA_WAL_MODE").unwrap_or_default();
+            if let Err(e) = wal_indexing.validate(role, &wal_mode) {
+                fatal(&e);
+            }
+        }
+        let wal_reader_store = options.wal_reader_store.or_else(|| {
+            if role == role::Role::Indexer && wal_indexing == role::WalIndexingMode::Indexer {
+                #[cfg(feature = "s3")]
+                {
+                    let Some(ref s3) = s3_storage else {
+                        fatal("KOSHA_WAL_INDEXING=indexer needs S3 storage (set KOSHA_S3_BUCKET)");
+                    };
+                    let writer = std::env::var("KOSHA_WAL_WRITER_ID")
+                        .ok()
+                        .map(|w| w.trim().to_owned())
+                        .filter(|w| !w.is_empty())
+                        .unwrap_or_else(|| "default".into());
+                    let timeout = s3_wal::timeout_from_env();
+                    let backend = s3_wal::S3WalBackend::new(s3, timeout).unwrap_or_else(|e| {
+                        fatal(&format!("cannot start the S3 WAL reader client: {e}"))
+                    });
+                    let store =
+                        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), &writer)
+                            .unwrap_or_else(|e| fatal(&e.to_string()));
+                    println!(
+                        "WAL reader: s3 (bucket={} key={}/{}, timeout {timeout:?})",
+                        s3.bucket(),
+                        s3.prefix(),
+                        store.root()
+                    );
+                    Some(Arc::new(store) as Arc<dyn kosha_write::wal::WalStore>)
+                }
+                #[cfg(not(feature = "s3"))]
+                fatal("KOSHA_WAL_INDEXING=indexer needs a build with the `s3` feature")
+            } else {
+                None
+            }
+        });
+        let indexer_wal_poll =
+            role::indexer_wal_poll_from(std::env::var("KOSHA_INDEXER_WAL_POLL_MS").ok().as_deref());
+        let effective_flush_threshold =
+            if role == role::Role::Ingest && wal_indexing == role::WalIndexingMode::Indexer {
+                println!(
+                    "WAL indexing: delegated to indexer pods (KOSHA_WAL_INDEXING=indexer); \
+                 ingest appends to the WAL without local auto-flushes"
+                );
+                usize::MAX
+            } else {
+                flush_threshold
+            };
+
         let wal_store = options.wal_store.or_else(|| {
             wal_store_from_env(
                 role,
@@ -1774,7 +1843,7 @@ impl AppState {
             None => Indexer::new(data_dir.clone()),
         };
         let indexer = indexer
-            .with_flush_threshold(flush_threshold)
+            .with_flush_threshold(effective_flush_threshold)
             .with_max_concurrent_flush_writers(max_concurrent_flush_writers)
             .with_min_docs_per_flush_writer(min_docs_per_flush_writer);
 
@@ -2037,10 +2106,18 @@ impl AppState {
         let lease_ttl = options.writer_lease_ttl.unwrap_or_else(|| {
             writer_lease::ttl_from(std::env::var("KOSHA_WRITER_LEASE_TTL_MS").ok().as_deref())
         });
-        let lease_enabled = role.accepts_writes()
-            && options.writer_lease.unwrap_or_else(|| {
-                writer_lease::enabled_from(std::env::var("KOSHA_WRITER_LEASE").ok().as_deref())
-            });
+        let lease_opt = options.writer_lease.unwrap_or_else(|| {
+            writer_lease::enabled_from(std::env::var("KOSHA_WRITER_LEASE").ok().as_deref())
+        });
+        // In classic mode, ingest/standalone hold writer leases; indexer pods
+        // hold per-namespace compaction leases (`__compact__/{ns}`). In
+        // `KOSHA_WAL_INDEXING=indexer` mode, indexer pods also hold the
+        // per-namespace writer leases while ingest only appends to the WAL.
+        let lease_enabled = match role {
+            role::Role::Query => false,
+            role::Role::Ingest if wal_indexing == role::WalIndexingMode::Indexer => false,
+            role::Role::Ingest | role::Role::Standalone | role::Role::Indexer => lease_opt,
+        };
         #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
         let mut lease_backend = writer_lease::LeaseBackend::ControlStore;
         #[cfg(feature = "postgres")]
@@ -2272,6 +2349,9 @@ impl AppState {
             role,
             writer_leases,
             compaction_on_ingest,
+            wal_indexing,
+            wal_reader_store,
+            indexer_wal_poll,
             namespace_centroids_enabled: kosha_segment::namespace_centroids::enabled(),
             // `None` when `KOSHA_ADMIN_BOOTSTRAP_KEY` switches it off (#346).
             admin_auth_key: auth::bootstrap_admin_key(),
@@ -2613,7 +2693,10 @@ impl AppState {
     /// buffers, so they never start it. An explicit `/flush` stays an
     /// immediate visibility barrier.
     fn spawn_idle_flush_timer(self: &Arc<Self>) {
-        if !self.role.accepts_writes() {
+        if !self.role.accepts_writes()
+            || (self.role == role::Role::Ingest
+                && self.wal_indexing == role::WalIndexingMode::Indexer)
+        {
             return;
         }
         let Some(max_age) = flush_max_age_from_env() else {
@@ -3281,7 +3364,25 @@ impl AppState {
                 manifest.version,
                 manifest.segments.len()
             );
+            let wal_reclaim = if self.role == role::Role::Ingest
+                && self.wal_indexing == role::WalIndexingMode::Indexer
+            {
+                manifest
+                    .wal_origin
+                    .clone()
+                    .map(|origin| (origin, manifest.wal_checkpoint))
+            } else {
+                None
+            };
             self.indexer.restore_manifest(ns.clone(), manifest);
+            if let Some((origin, checkpoint)) = wal_reclaim {
+                if let Err(error) = self.indexer.reclaim_wal_through(ns, &origin, checkpoint) {
+                    eprintln!(
+                        "WARN: WAL reclamation through {checkpoint} for {} failed: {error}",
+                        ns.0
+                    );
+                }
+            }
         }
         self.manifest_follow.confirm(ns, version, observed_at);
         Ok(())
@@ -3340,7 +3441,9 @@ impl AppState {
     /// advanced (`follow_stored_version`). The ingest pod never starts it.
     /// The thread holds only a `Weak` and exits when the state is dropped.
     fn spawn_manifest_refresher(self: &Arc<Self>) {
-        if self.ingest_host.is_none() {
+        let wal_offloaded_ingest =
+            self.role == role::Role::Ingest && self.wal_indexing == role::WalIndexingMode::Indexer;
+        if self.ingest_host.is_none() && !wal_offloaded_ingest {
             return;
         }
         let Some(interval) = self.manifest_follow.interval else {
@@ -3670,18 +3773,55 @@ impl AppState {
     }
 
     fn publish_namespace(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
-        self.publish_namespace_with(ns, |manifest| {
-            #[cfg(feature = "s3")]
-            if self.s3_storage.is_some() {
-                self.sync_manifest_to_s3(ns, manifest)?;
-            }
-            // The crash-point harness's in-memory bucket, when one is
-            // installed on this thread; never compiled into a server.
-            #[cfg(all(test, feature = "failpoints"))]
-            crash_points_tests::upload_hook(&self.data_dir, ns, manifest)?;
-            let _ = manifest;
-            Ok(())
+        self.publish_namespace_with_fencing(ns, true, |manifest| {
+            self.upload_manifest_segments(ns, manifest)
         })
+    }
+
+    /// Publish a compaction commit from `Role::Indexer` without taking or
+    /// checking the namespace's writer lease (plain CAS + rebase, #254), so
+    /// background compaction never contends with an ingest pod's writer lease.
+    fn publish_namespace_unfenced(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
+        self.publish_namespace_with_fencing(ns, false, |manifest| {
+            self.upload_manifest_segments(ns, manifest)
+        })
+    }
+
+    fn upload_manifest_segments(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+    ) -> Result<(), KoshaError> {
+        #[cfg(feature = "s3")]
+        if self.s3_storage.is_some() {
+            self.sync_manifest_to_s3(ns, manifest)?;
+        }
+        // The crash-point harness's in-memory bucket, when one is
+        // installed on this thread; never compiled into a server.
+        #[cfg(all(test, feature = "failpoints"))]
+        crash_points_tests::upload_hook(&self.data_dir, ns, manifest)?;
+        let _ = (ns, manifest);
+        Ok(())
+    }
+
+    /// Hydrate existing segments of `ns` locally before WAL replay so
+    /// upsert/delete tombstoning can read existing document IDs (#254).
+    fn hydrate_existing_segments_for_wal_index(&self, ns: &NamespaceId) {
+        #[cfg(feature = "s3")]
+        if self.s3_storage.is_some() {
+            if let Some(manifest) = self.indexer.manifest_cloned(ns) {
+                if !manifest.segments.is_empty() {
+                    let paths: Vec<PathBuf> = manifest
+                        .segments
+                        .iter()
+                        .map(|e| manifest.segment_dir(&self.data_dir, ns, &e.segment_id))
+                        .collect();
+                    self.hydrate(&paths);
+                }
+            }
+        }
+        #[cfg(not(feature = "s3"))]
+        let _ = ns;
     }
 
     /// Merged manifest over the shards of sharded root `ns` (#207), whose
@@ -3751,9 +3891,19 @@ impl AppState {
     /// A writer pod presents its writer-lease token on the CAS (#254). A
     /// `Fenced` rejection is never rebased: the namespace is fenced
     /// ([`Self::fence_namespace`]) and the error returned (HTTP 503).
+    #[cfg(test)]
     fn publish_namespace_with(
         &self,
         ns: &NamespaceId,
+        upload: impl Fn(&kosha_core::Manifest) -> Result<(), KoshaError>,
+    ) -> Result<(), KoshaError> {
+        self.publish_namespace_with_fencing(ns, true, upload)
+    }
+
+    fn publish_namespace_with_fencing(
+        &self,
+        ns: &NamespaceId,
+        fenced: bool,
         upload: impl Fn(&kosha_core::Manifest) -> Result<(), KoshaError>,
     ) -> Result<(), KoshaError> {
         let lock = self.publication_lock(ns);
@@ -3766,16 +3916,36 @@ impl AppState {
             let started = Instant::now();
             // Before the upload: a writer that cannot own the namespace
             // uploads nothing.
-            let held_before = self.writer_leases.held_before(ns);
-            let token = match self.writer_leases.token(ns, &self.controller) {
-                Ok(token) => token,
-                Err(fenced @ KoshaError::Fenced { .. }) => {
-                    if held_before {
-                        self.fence_namespace(ns, "another writer took its lease over");
+            let token = if fenced {
+                let prev_token = self.writer_leases.held_token(ns);
+                match self.writer_leases.token(ns, &self.controller) {
+                    Ok(Some(new_token)) if prev_token.is_some_and(|old| old != new_token) => {
+                        let old = prev_token.unwrap();
+                        // Another writer took the lease (and may have already
+                        // released it) while this process was paused: never
+                        // publish stale work under the new token.
+                        self.writer_leases.release(ns, &self.controller);
+                        self.fence_namespace(
+                            ns,
+                            "another writer held the lease while this writer was paused",
+                        );
+                        return Err(KoshaError::Fenced {
+                            namespace: ns.clone(),
+                            token: old,
+                            current: new_token,
+                        });
                     }
-                    return Err(fenced);
+                    Ok(token) => token,
+                    Err(fenced_err @ KoshaError::Fenced { .. }) => {
+                        if prev_token.is_some() {
+                            self.fence_namespace(ns, "another writer took its lease over");
+                        }
+                        return Err(fenced_err);
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
+            } else {
+                None
             };
             // Crash-point seams (#257): segment files are local only; then
             // uploaded, but no manifest references them.
@@ -7074,6 +7244,7 @@ fn main() {
     state.spawn_posting_promoter();
     state.spawn_idle_flush_timer();
     state.spawn_compaction_scheduler();
+    wal_indexer::spawn_wal_indexer(&state);
     if state.namespace_centroids_enabled
         && matches!(state.role, role::Role::Indexer | role::Role::Standalone)
     {
@@ -12145,11 +12316,17 @@ fn compaction_pass_with(
         }
 
         // Persist the merged manifest and upload the new segment to S3,
-        // the same path a normal flush uses.
+        // the same path a normal flush uses. An `indexer` pod publishes
+        // compaction via plain CAS + rebase (unfenced against the ingest
+        // writer lease), while coordinating with peer indexers via its
+        // per-namespace compaction lease (#254).
         fail::fail_point!("compaction.before_publish");
-        state
-            .publish_namespace(ns)
-            .map_err(|e| format!("publication failed: {e}"))?;
+        let publish = if state.role == role::Role::Indexer {
+            state.publish_namespace_unfenced(ns)
+        } else {
+            state.publish_namespace(ns)
+        };
+        publish.map_err(|e| format!("publication failed: {e}"))?;
 
         let output_bytes = result
             .output
@@ -12258,6 +12435,17 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
         .collect();
     let mut started = Vec::new();
     for ns in state.compaction.select_due(&candidates, now) {
+        let holds_compaction_lease = if state.role == role::Role::Indexer {
+            if !state
+                .writer_leases
+                .try_acquire_compaction_lease(&ns, &state.controller)
+            {
+                continue; // another indexer replica is compacting this namespace
+            }
+            true
+        } else {
+            false
+        };
         let job_id = match state.compaction.try_start(
             &ns,
             "tiered",
@@ -12265,7 +12453,14 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
             now,
         ) {
             Ok(id) => id,
-            Err(_) => continue, // an API job got there first
+            Err(_) => {
+                if holds_compaction_lease {
+                    state
+                        .writer_leases
+                        .release_compaction_lease(&ns, &state.controller);
+                }
+                continue; // an API job got there first
+            }
         };
         let opts = compact_options(state, kosha_write::CompactMode::Tiered, None);
         let job_state = Arc::clone(state);
@@ -12274,8 +12469,18 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
             .name("kosha-compaction-job".into())
             .spawn(move || {
                 let _ = run_compaction_job(&job_state, &job_ns, opts, &job_id);
+                if holds_compaction_lease {
+                    job_state
+                        .writer_leases
+                        .release_compaction_lease(&job_ns, &job_state.controller);
+                }
             });
         if let Err(e) = spawned {
+            if holds_compaction_lease {
+                state
+                    .writer_leases
+                    .release_compaction_lease(&ns, &state.controller);
+            }
             eprintln!(
                 "compaction scheduler: failed to spawn pass for {}: {e}",
                 ns.0

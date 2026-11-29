@@ -468,8 +468,8 @@ fn indexer_compaction_racing_ingest_flushes_loses_nothing_and_keeps_the_wal_chec
 
     let (indexer, _) = state(&shared, role::Role::Indexer, true);
     assert!(
-        !indexer.writer_leases.enabled(),
-        "an indexer takes no lease"
+        indexer.writer_leases.held_token(&ns()).is_none(),
+        "an indexer takes no writer lease on the namespace for compaction"
     );
     // The indexer serves only the compaction admin API.
     assert!(!role::Role::indexer_serves(
@@ -608,4 +608,221 @@ fn indexer_serves_only_probes_and_compaction_admin() {
     assert_eq!(get("POST", "/v1/namespaces/docs/search"), 404);
     assert_eq!(get("POST", "/index"), 404);
     assert_eq!(get("GET", "/stats"), 404);
+}
+
+fn wal_state(
+    shared: &Arc<Mutex<kosha_control::Controller>>,
+    role: role::Role,
+    wal_store: Option<Arc<dyn kosha_write::wal::WalStore>>,
+    wal_reader_store: Option<Arc<dyn kosha_write::wal::WalStore>>,
+    ttl: Duration,
+) -> (AppState, LeasedStore) {
+    static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("kosha-wal-idx-{}-{seq}", std::process::id()));
+    let store = LeasedStore::new(Arc::clone(shared));
+    let app = AppState::with_options(
+        dir,
+        StateOptions {
+            wal_store,
+            wal_reader_store,
+            control_store: Some(Box::new(store.clone())),
+            role: Some(role),
+            writer_lease_ttl: Some(ttl),
+            writer_lease: Some(true),
+            wal_indexing: Some(role::WalIndexingMode::Indexer),
+            ..Default::default()
+        },
+    );
+    (app, store)
+}
+
+/// Acceptance (#254): ingest in `KOSHA_WAL_INDEXING=indexer` appends only to
+/// the durable WAL; an indexer pod turns the WAL tail into segments under a
+/// writer lease, publishes the manifest, and ingest reclaims the covered WAL
+/// files once it observes the committed manifest.
+#[test]
+fn wal_indexer_turns_durable_wal_into_segments_and_ingest_reclaims_wal() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0")
+            .unwrap(),
+    );
+
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        Duration::from_secs(30),
+    );
+    let (indexer, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        Duration::from_secs(30),
+    );
+
+    // Ingest appends to the durable WAL without flushing segments locally.
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    assert_eq!(
+        committed_docs(&shared),
+        0,
+        "WAL-only ingest does not flush segments locally"
+    );
+    assert!(
+        backend.keys().iter().any(|k| k.ends_with(".bin")),
+        "write is durable in the object WAL"
+    );
+
+    // Indexer consumes the WAL tail under a writer lease and commits.
+    let report = wal_indexer::run_wal_indexer_tick(&indexer);
+    assert_eq!(report.indexed_namespaces, 1);
+    assert_eq!(report.indexed_records, 1);
+    assert_eq!(report.errors, 0);
+    assert_eq!(committed_docs(&shared), 2);
+    let manifest = committed(&shared);
+    assert_eq!(
+        manifest.wal_origin.as_deref(),
+        Some(ingest.indexer.wal_origin())
+    );
+    assert!(manifest.wal_checkpoint > 0);
+
+    // A second tick sees nothing new to index.
+    let second = wal_indexer::run_wal_indexer_tick(&indexer);
+    assert_eq!(second.indexed_namespaces, 0);
+
+    // Once ingest refreshes manifests from the control store, it reclaims
+    // the WAL object covered by the indexer's published checkpoint.
+    ingest.run_manifest_refresh_tick();
+    assert!(
+        !backend.keys().iter().any(|k| k.ends_with(".bin")),
+        "covered WAL objects reclaimed after indexer commit: {:?}",
+        backend.keys()
+    );
+}
+
+/// Acceptance (#254): two indexer pods on one namespace; killing the first
+/// mid-build (after taking the lease and writing local segments, before CAS)
+/// loses zero acknowledged writes. Once its lease lapses, the second indexer
+/// takes over with a higher fencing token, replays the durable WAL, and
+/// commits; the stalled first indexer is fenced if it later tries to CAS.
+#[test]
+fn wal_indexer_killed_mid_build_loses_no_acknowledged_writes_and_replacement_fences_it() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0")
+            .unwrap(),
+    );
+    let ttl = Duration::from_millis(300);
+
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let (indexer_a, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+    let (indexer_b, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+
+    assert_eq!(status(&write(&ingest, &["a", "b", "c"])), 200);
+
+    // Indexer A acquires the writer lease, reads the WAL, and builds the
+    // segment locally — then stalls/dies before publishing the manifest.
+    let token_a = indexer_a
+        .writer_leases
+        .token(&ns(), &indexer_a.controller)
+        .unwrap();
+    assert_eq!(token_a, Some(1));
+    let reader = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap();
+    let (_max_lsn, records) = reader.read_namespace_tail(&ns(), 0).unwrap();
+    assert!(indexer_a
+        .indexer
+        .index_wal_records(&ns(), reader.origin(), &records)
+        .unwrap());
+
+    // While A's lease is live, B skips the namespace instead of racing.
+    let blocked = wal_indexer::run_wal_indexer_tick(&indexer_b);
+    assert_eq!(blocked.skipped_leased, 1);
+    assert_eq!(blocked.indexed_namespaces, 0);
+
+    // A's lease lapses (simulating pod kill without graceful release).
+    std::thread::sleep(ttl + Duration::from_millis(60));
+
+    // B takes over with token 2, replays the durable WAL, and commits all 3 docs.
+    let recovered = wal_indexer::run_wal_indexer_tick(&indexer_b);
+    assert_eq!(recovered.indexed_namespaces, 1);
+    assert_eq!(recovered.errors, 0);
+    assert_eq!(committed_docs(&shared), 3);
+    assert_eq!(shared.lock().unwrap().writer_lease_token(&ns()), Some(2));
+
+    // If A was merely paused and wakes up to publish with stale token 1,
+    // Postgres/ControlStore fences it and A drops its unpublished state.
+    let err = indexer_a.publish_namespace(&ns()).unwrap_err();
+    assert!(
+        matches!(err, KoshaError::Fenced { .. }),
+        "expected Fenced, got {err:?}"
+    );
+    assert_eq!(committed_docs(&shared), 3);
+}
+
+/// Acceptance (#254): multiple indexer pods coordinate compaction via
+/// per-namespace compaction leases (`__compact__/{ns}`), sharding namespaces
+/// across replicas without colliding with the ingest pod's writer lease.
+#[test]
+fn two_indexers_coordinate_compaction_with_per_namespace_compaction_leases() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    let (indexer_a, _) = state(&shared, role::Role::Indexer, true);
+    let (indexer_b, _) = state(&shared, role::Role::Indexer, true);
+
+    // Ingest holds the real writer lease on `ns()`.
+    assert_eq!(
+        ingest
+            .writer_leases
+            .token(&ns(), &ingest.controller)
+            .unwrap(),
+        Some(1)
+    );
+
+    // Indexer A can still acquire the compaction lease for `ns()` without
+    // colliding with ingest's writer lease.
+    assert!(indexer_a
+        .writer_leases
+        .try_acquire_compaction_lease(&ns(), &indexer_a.controller));
+    // Indexer B sees A's compaction lease and skips `ns()`, but can compact
+    // another namespace concurrently.
+    assert!(!indexer_b
+        .writer_leases
+        .try_acquire_compaction_lease(&ns(), &indexer_b.controller));
+    let other = NamespaceId("other".into());
+    assert!(indexer_b
+        .writer_leases
+        .try_acquire_compaction_lease(&other, &indexer_b.controller));
+
+    // Once A releases its compaction lease, B can take it.
+    indexer_a
+        .writer_leases
+        .release_compaction_lease(&ns(), &indexer_a.controller);
+    assert!(indexer_b
+        .writer_leases
+        .try_acquire_compaction_lease(&ns(), &indexer_b.controller));
 }

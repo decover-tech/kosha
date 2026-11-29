@@ -1,18 +1,21 @@
-# Compaction-only pod (#254): KOSHA_ROLE=indexer.
+# Indexer pod (#254): KOSHA_ROLE=indexer.
 #
-# Runs the background compaction scheduler off the ingest pod, which sets
-# KOSHA_COMPACTION_ON_INGEST=false (deployment.yaml). It accepts no writes
-# and serves only /healthz, /readyz, POST /v1/admin/compact* and
-# GET /v1/admin/compaction-*; every other route answers 404. It follows the
-# Postgres manifests, hydrates the segments it merges from S3, uploads the
-# merged segment and publishes it by manifest CAS, rebasing onto whatever
-# the ingest pod committed meanwhile. It holds no writer lease and no WAL.
+# Runs the background compaction scheduler off the ingest pod (which sets
+# KOSHA_COMPACTION_ON_INGEST=false in deployment.yaml), and when
+# KOSHA_WAL_INDEXING=indexer (with KOSHA_WAL_MODE=s3) also consumes durable
+# WAL ranges into segments under per-namespace writer leases.
 #
-# No Service selects it: nothing routes client traffic here. Admin
-# compaction calls through kosha-service still reach the ingest pod, which
-# keeps serving them.
+# Multiple replicas scale horizontally (see hpa-indexer.yaml):
+# - Compaction passes acquire a per-namespace compaction lease in
+#   `kosha.writer_leases` so peer indexers shard namespaces without racing
+#   each other's merges, and publish by manifest CAS + rebase.
+# - WAL-to-segment indexing acquires the per-namespace writer lease and
+#   publishes by fenced manifest CAS (`compare_and_swap_manifest_fenced`);
+#   killing an indexer mid-build loses no acknowledged writes because the
+#   durable WAL remains in S3 until the manifest checkpoint advances.
 #
-# Stage and prod overlays (resources, node placement) are left to ops.
+# Serves only /healthz, /readyz, POST /v1/admin/compact* and
+# GET /v1/admin/compaction-*; every other route answers 404.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -22,16 +25,18 @@ metadata:
     app: kosha
     role: indexer
 spec:
-  # One indexer: two would race each other's merges (the CAS + rebase keeps
-  # that safe, but it wastes the losing merge).
+  # Base starts at 1 replica; hpa-indexer.yaml scales horizontally as load
+  # grows. Per-namespace leases in Postgres coordinate multi-replica work.
   replicas: 1
   selector:
     matchLabels:
       app: kosha
       role: indexer
-  # Never two indexers at once, even during a rollout.
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   template:
     metadata:
       labels:

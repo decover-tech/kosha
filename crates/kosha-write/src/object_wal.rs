@@ -549,6 +549,40 @@ mod tests {
     }
 
     #[test]
+    fn wal_reader_discovers_pending_namespaces_and_tails_for_indexer() {
+        let backend = MemoryObjectBackend::new();
+        let stream = store(&backend, "ingest-0");
+        let (writer, _) = open(&backend);
+        let ns_a = NamespaceId("t/a".into());
+        let ns_b = NamespaceId("t/b".into());
+        let lsn_a1 = writer.append(&ns_a, &[doc("a1")]).unwrap();
+        let lsn_b1 = writer.append(&ns_b, &[doc("b1")]).unwrap();
+        let lsn_a2 = writer
+            .append_delete(&ns_a, vec![DocumentId("a1".into())])
+            .unwrap();
+
+        let reader = WalReader::open(stream).unwrap().unwrap();
+        let mut checkpoints = std::collections::HashMap::new();
+        let pending = reader.discover_pending(&checkpoints).unwrap();
+        assert_eq!(
+            pending,
+            vec![(ns_a.clone(), lsn_a2), (ns_b.clone(), lsn_b1)]
+        );
+
+        // Once ns_a is checkpointed through lsn_a2, only ns_b remains pending.
+        checkpoints.insert(ns_a.clone(), lsn_a2);
+        let pending = reader.discover_pending(&checkpoints).unwrap();
+        assert_eq!(pending, vec![(ns_b.clone(), lsn_b1)]);
+
+        // Tail replay after lsn_a1 returns only the delete at lsn_a2.
+        let (max_lsn, tail) = reader.read_namespace_tail(&ns_a, lsn_a1).unwrap();
+        assert_eq!(max_lsn, lsn_a2);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].0, lsn_a2);
+        assert_eq!(tail[0].1.deleted_ids, vec![DocumentId("a1".into())]);
+    }
+
+    #[test]
     fn acked_records_survive_losing_the_writer() {
         let backend = MemoryObjectBackend::new();
         let (writer, recovered) = open(&backend);
