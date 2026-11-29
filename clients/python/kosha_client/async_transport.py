@@ -207,7 +207,12 @@ async def _read_response(
     te = (resp_headers.get("Transfer-Encoding") or "").lower()
     cl = resp_headers.get("Content-Length")
 
-    if method.upper() == "HEAD" or status in (204, 304) or (100 <= status < 200):
+    if (
+        method.upper() == "HEAD"
+        or status in (204, 304)
+        or (100 <= status < 200)
+        or (method.upper() == "CONNECT" and 200 <= status < 300)
+    ):
         body = b""
     elif "chunked" in te:
         body = await _read_chunked_body(reader)
