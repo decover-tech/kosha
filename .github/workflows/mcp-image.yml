@@ -1,0 +1,64 @@
+name: Publish hosted MCP image
+
+# Publishes `docker.io/decoverai/kosha-mcp:main` on pushes to `main` that touch
+# the Python client (where `kosha-mcp` and `Dockerfile.mcp` live), plus manual
+# dispatch. Tagged releases (`:X.Y.Z`, `:latest`, multi-arch) remain in
+# `release-clients.yml` alongside the PyPI release.
+#
+# Staging (`decoverai-nonprod`, deployed by `decover-tech/kosha-web`) tracks
+# `decoverai/kosha-mcp:main`.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "clients/python/**"
+      - ".github/workflows/mcp-image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: decoverai/kosha-mcp
+
+jobs:
+  build-and-push:
+    name: Docker Hub decoverai/kosha-mcp:main
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and smoke-test
+        uses: docker/build-push-action@v6
+        with:
+          context: clients/python
+          file: clients/python/Dockerfile.mcp
+          load: true
+          tags: ${{ env.IMAGE }}:main
+
+      - name: Smoke-test entrypoint
+        run: docker run --rm --entrypoint kosha-mcp "$IMAGE:main" --help
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push linux/amd64 :main
+        uses: docker/build-push-action@v6
+        with:
+          context: clients/python
+          file: clients/python/Dockerfile.mcp
+          platforms: linux/amd64
+          provenance: false
+          push: true
+          tags: ${{ env.IMAGE }}:main
+          cache-from: type=registry,ref=${{ env.IMAGE }}:main
+          cache-to: type=inline
