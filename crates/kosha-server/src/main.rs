@@ -1817,12 +1817,27 @@ impl AppState {
             .and_then(|v| v.parse().ok())
             .map(Duration::from_millis)
             .unwrap_or(kosha_query::DEFAULT_ADMISSION_TIMEOUT);
+        // `KOSHA_SEARCH_DEADLINE_MS`: how long an admitted search may run
+        // before it is shed with HTTP 429 at its next stage boundary (see
+        // `Searcher::with_search_deadline`). The queue and admission
+        // timeouts bound only the waits before a search runs; this bounds
+        // how long it then holds its scoring slot. 30 s: at most 10 s
+        // queued plus 30 s running stays inside kosha-client's default 60 s
+        // timeout, and is the same limit a search waits on the hydration
+        // budget (`hydration_budget::DEFAULT_BUDGET_WAIT`). `0`: no limit.
+        let search_deadline_ms: u64 = std::env::var("KOSHA_SEARCH_DEADLINE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30_000);
         let searcher = Searcher::with_memory_limits(
             data_dir.clone(),
             segment_cache_capacity,
             segment_cache_max_bytes,
             segment_live_max_bytes,
             admission_timeout,
+        )
+        .with_search_deadline(
+            (search_deadline_ms > 0).then(|| Duration::from_millis(search_deadline_ms)),
         );
         #[cfg(feature = "s3")]
         let searcher = if let Some(s3) = &s3_storage {

@@ -387,6 +387,7 @@ impl MemoryLedger {
                     ledger: Arc::clone(self),
                     tenant: tenant.to_string(),
                     remaining: Mutex::new(estimate),
+                    deadline: None,
                 });
             }
             if !fits && !tried_evict {
@@ -589,9 +590,33 @@ pub struct AdmissionPermit {
     /// The tenant the reservation is charged to (#342).
     tenant: String,
     remaining: Mutex<u64>,
+    /// `(started, limit)`: the search is shed once `limit` has passed since
+    /// `started` (see [`Searcher::with_search_deadline`]). `None`: no limit.
+    deadline: Option<(Instant, Duration)>,
 }
 
 impl AdmissionPermit {
+    /// `Err(Overloaded)` once the search has run past its deadline, checked
+    /// before `stage` starts: the search is shed with a retryable 429
+    /// rather than keep its scoring slot and memory reservation for
+    /// however long a starved pod takes to finish it. Rare path: the error
+    /// text is the log line (the server logs it with the request id).
+    fn check_deadline(&self, stage: &str) -> Result<(), KoshaError> {
+        let Some((started, limit)) = self.deadline else {
+            return Ok(());
+        };
+        let elapsed = started.elapsed();
+        if elapsed < limit {
+            return Ok(());
+        }
+        Err(KoshaError::Overloaded(format!(
+            "search deadline exceeded: {:.0} ms since admission, over the {} ms limit, \
+             before {stage} — retry with backoff",
+            elapsed.as_secs_f64() * 1e3,
+            limit.as_millis(),
+        )))
+    }
+
     fn consume(&self, bytes: u64) {
         let mut remaining = self.remaining.lock().unwrap();
         let take = (*remaining).min(bytes);
@@ -4403,6 +4428,9 @@ pub struct Searcher {
     /// Two-stage kNN planning over i8 centroid codes; see
     /// [`Searcher::with_knn_plan_i8`]. Default from `KOSHA_KNN_PLAN_I8`.
     knn_plan_i8: bool,
+    /// How long an admitted search may run; see
+    /// [`Searcher::with_search_deadline`]. Default `None`.
+    search_deadline: Option<Duration>,
     knn_segment_nprobe: usize,
     knn_namespace_centroids: bool,
     namespace_centroids: Mutex<NamespaceCentroidCache>,
@@ -4617,6 +4645,7 @@ impl Searcher {
             knn_global_rescore_max: knn_global_rescore_max_from_env(),
             rrf_shortlist_hydration_limit: ShortlistHydrationLimit::UNLIMITED,
             knn_plan_i8: kosha_segment::knn_plan_i8_from_env(),
+            search_deadline: None,
             knn_segment_nprobe: std::env::var("KOSHA_KNN_SEGMENT_NPROBE")
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -4820,6 +4849,19 @@ impl Searcher {
     /// scored exactly whatever this says.
     pub fn with_knn_plan_i8(mut self, on: bool) -> Self {
         self.knn_plan_i8 = on;
+        self
+    }
+
+    /// Shed a search with [`KoshaError::Overloaded`] (HTTP 429 at the
+    /// server) once `deadline` has passed since it asked for memory
+    /// admission. Checked between stages (after the kNN plan, before each
+    /// segment is scored), so a search overruns it by at most the stage
+    /// in progress. Bounds how long one search holds its admission (and
+    /// the server's scoring slot) on a pod too starved to finish it in
+    /// time; the queue and admission timeouts bound only the waits before
+    /// that. `None` (the default): no limit.
+    pub fn with_search_deadline(mut self, deadline: Option<Duration>) -> Self {
+        self.search_deadline = deadline;
         self
     }
 
@@ -5488,6 +5530,8 @@ impl Searcher {
         permit: &AdmissionPermit,
         open_stats: &OpenStatsCollector,
     ) -> Result<KnnPlan, KoshaError> {
+        #[cfg(test)]
+        std::thread::sleep(KNN_PLAN_DELAY.with(|delay| delay.get()));
         let budgeted = knn_global_budget_enabled();
         let requested = knn.num_candidates.max(1);
         let prunable = query.has_prunable_filter();
@@ -8797,7 +8841,9 @@ impl Searcher {
                 },
                 None => &[query_reads_vector_columns(query)],
             };
-            Some(self.admit_search(namespace, manifest, load_modes, pruned)?)
+            let mut permit = self.admit_search(namespace, manifest, load_modes, pruned)?;
+            permit.deadline = self.search_deadline.map(|limit| (t_admit, limit));
+            Some(permit)
         };
         let admit_wall_ms = permit
             .as_ref()
@@ -9140,6 +9186,7 @@ impl Searcher {
                     &open_stats,
                 )?;
                 phase_stats.knn_plan_ms = t_knn_plan.elapsed().as_secs_f64() * 1e3;
+                permit.check_deadline("scoring (after the kNN plan)")?;
                 plan
             }
             _ => KnnPlan::default(),
@@ -9230,6 +9277,7 @@ impl Searcher {
             if !pruned.is_empty() && pruned.contains(&entry.segment_id) {
                 return Ok(None);
             }
+            permit.check_deadline("scoring a segment")?;
             self.score_segment(
                 namespace,
                 entry,
@@ -10587,6 +10635,9 @@ thread_local! {
     /// Thread-local because `search_inner` checks it on the calling
     /// thread, so concurrently running tests are unaffected.
     static FORCE_WAND_POISON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook: a kNN plan this slow, as on a pod whose plan waited
+    /// tens of seconds for CPU and I/O. Read on the calling thread.
+    static KNN_PLAN_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
 
 /// One segment's view of the shared floor: the floor itself, and the
@@ -16634,6 +16685,101 @@ mod tests {
         let r = searcher.search(&ns, &manifest, &q, None).unwrap();
         assert_eq!(r.total_hits, 1);
         assert_eq!(r.results[0].doc_id.0, "d1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A search that runs past its deadline is shed with a retryable
+    /// `Overloaded` at the next stage boundary instead of holding its
+    /// admission until it finishes (run13: a 1.8M kNN planned for 45 s on a
+    /// starved pod, scored for another 16 s, and was never shed). Here the
+    /// plan is made slow artificially; without a deadline, or with one it
+    /// stays inside, the same search answers as before.
+    #[test]
+    fn search_past_its_deadline_is_shed_after_a_slow_knn_plan() {
+        let dir = std::env::temp_dir().join("kosha-test-knn-plan-deadline");
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let mut w = SegmentWriter::new(SegmentId("s1".into()), dir.join(&ns.0).join("s1"));
+        w.add_document(
+            DocumentId("d1".into()),
+            vec![
+                Field::text("body", "alpha"),
+                Field::vector("contentEmbedding", vec![1.0, 0.0, 0.0]),
+            ],
+        );
+        w.add_document(
+            DocumentId("d2".into()),
+            vec![
+                Field::text("body", "alpha"),
+                Field::vector("contentEmbedding", vec![0.0, 1.0, 0.0]),
+            ],
+        );
+        w.finalize(Bm25Params::default()).unwrap();
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: SegmentId("s1".into()),
+                doc_count: 2,
+            }],
+            segment_footers: Default::default(),
+            footer_crc32: Default::default(),
+            wal_checkpoint: 0,
+            wal_origin: None,
+            tombstones: Default::default(),
+            deletion_vectors: Default::default(),
+            branch: None,
+            schema: None,
+            retired: Default::default(),
+            shards: None,
+        };
+        let mut q = mk_query("", 10);
+        q.knn = Some(kosha_core::KnnQuery {
+            query_text: None,
+            embedding_model: None,
+            field: "contentEmbedding".into(),
+            vector: vec![1.0, 0.0, 0.0],
+            k: 1,
+            num_candidates: 10,
+            filter: None,
+            vectors: None,
+            scoring: None,
+        });
+        let searcher = |deadline| Searcher::new(dir.clone()).with_search_deadline(deadline);
+
+        KNN_PLAN_DELAY.with(|delay| delay.set(Duration::from_millis(200)));
+        let unlimited = searcher(None).search(&ns, &manifest, &q, None);
+        let within = searcher(Some(Duration::from_secs(60))).search(&ns, &manifest, &q, None);
+        let limited = searcher(Some(Duration::from_millis(50)));
+        let shed = limited.search(&ns, &manifest, &q, None);
+        KNN_PLAN_DELAY.with(|delay| delay.set(Duration::ZERO));
+
+        for (label, answered) in [("no deadline", unlimited), ("inside it", within)] {
+            let answered = answered.unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(answered.results[0].doc_id.0, "d1", "{label}");
+        }
+        match shed {
+            Err(KoshaError::Overloaded(message)) => {
+                assert!(
+                    message.contains("search deadline exceeded")
+                        && message.contains("after the kNN plan"),
+                    "{message}"
+                );
+            }
+            other => panic!("a search past its deadline must be shed, got {other:?}"),
+        }
+        // The shed search gave its admission back.
+        assert_eq!(limited.ledger.state.lock().unwrap().active, 0);
+        assert_eq!(limited.ledger.state.lock().unwrap().reserved, 0);
+
+        // A lexical search has no plan: it is shed before scoring a segment.
+        let lexical =
+            searcher(Some(Duration::ZERO)).search(&ns, &manifest, &mk_query("alpha", 10), None);
+        match lexical {
+            Err(KoshaError::Overloaded(message)) => {
+                assert!(message.contains("before scoring a segment"), "{message}");
+            }
+            other => panic!("a search past its deadline must be shed, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -172,6 +172,8 @@ CHECKS: list[Check] = [
           _env_default("KOSHA_MAX_CONCURRENT_SEARCHES"), "count", "KOSHA_MAX_CONCURRENT_SEARCHES"),
     Check("Search queue wait", "crates/kosha-server/src/main.rs",
           _env_default("KOSHA_SEARCH_QUEUE_TIMEOUT_MS"), "ms", "KOSHA_SEARCH_QUEUE_TIMEOUT_MS"),
+    Check("Search run time", "crates/kosha-server/src/main.rs",
+          _env_default("KOSHA_SEARCH_DEADLINE_MS"), "ms", "KOSHA_SEARCH_DEADLINE_MS"),
     Check("Request body read timeout", "crates/kosha-server/src/main.rs",
           _env_default("KOSHA_HTTP_IO_TIMEOUT_SECS"), "s", "KOSHA_HTTP_IO_TIMEOUT_SECS"),
     # The page states the multiplier: "4 × permits".
