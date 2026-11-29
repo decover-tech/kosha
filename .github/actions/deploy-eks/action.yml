@@ -239,19 +239,16 @@ runs:
         sed -i 's/^[[:space:]]\{8\}//' env-wire-patch.yaml
         kustomize edit add patch --path env-wire-patch.yaml
 
-        if [[ "$OVERLAY" == "saas" && ( -n "$API_ACM_CERT_ARN" || -n "$API_HOST" ) ]]; then
-          host="${API_HOST:-api.getkosha.dev}"
+        if [[ "$OVERLAY" == "saas" && -n "$API_HOST" ]]; then
           cat > api-ingress-patch.yaml <<EOF
         apiVersion: networking.k8s.io/v1
         kind: Ingress
         metadata:
           name: kosha-api-ingress
           namespace: kosha
-          annotations:
-            alb.ingress.kubernetes.io/certificate-arn: "${API_ACM_CERT_ARN}"
         spec:
           rules:
-            - host: "${host}"
+            - host: "${API_HOST}"
               http:
                 paths:
                   - path: /
