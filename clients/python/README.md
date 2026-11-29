@@ -277,8 +277,13 @@ re-indexes it anyway. With `--per-page`, pages beyond a shortened file's new len
 
 ## Changelog
 
-### Unreleased
+### 0.4.0
 
+- Packaging: the distribution now carries this README as its PyPI description, and the wheel
+  no longer installs a top-level `tests` package. 0.3.1 was tagged but never reached PyPI
+  (the release check failed on the missing description), so this is the first 0.3+ release
+  on PyPI; 0.2.x clients cannot index or search against a server with the legacy routes off,
+  which is the default.
 - `AgentTools` and the `kosha-mcp` MCP server (stdio and streamable HTTP), behind the new
   `mcp` extra (issue #584), with `glob` (#585) and `read` (#586) tools. See "Agent tools and
   the MCP server".
