@@ -107,3 +107,17 @@ fn launch_prices() {
         6_750
     );
 }
+
+/// Staging (`k8s/stage`) runs billing in Stripe test mode with the same
+/// catalog as the SaaS cell, so what is verified there is what prod charges.
+#[test]
+fn stage_catalog_matches_saas() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |p: &str| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(root.join(p)).expect(p)).expect(p)
+    };
+    assert_eq!(
+        read("k8s/stage/billing-plans.json"),
+        read("k8s/saas/billing-plans.json")
+    );
+}

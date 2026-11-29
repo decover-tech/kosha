@@ -16,6 +16,20 @@ resources:
   - ../base
   - cronjob-compaction.yaml
 
+# Billing plans (Stripe test mode). Not hashed: pods re-read the file
+# (KOSHA_BILLING_PLANS_WATCH), so an edit applies without a rollout.
+# A copy of ../saas/billing-plans.json (kustomize can't load files outside
+# the overlay): every tenant is on a plan, `unpaid` by default, exactly as in
+# prod. Move internal tenants to a paid plan with
+# POST /v1/admin/billing/accounts {"tenant", "plan"}.
+generatorOptions:
+  disableNameSuffixHash: true
+
+configMapGenerator:
+  - name: kosha-stage-plans
+    files:
+      - billing-plans.json
+
 patches:
   - path: configmap-patch.yaml
   - path: serviceaccount-patch.yaml
@@ -23,6 +37,12 @@ patches:
   - path: deployment-query-resources-patch.yaml
   - path: deployment-indexer-resources-patch.yaml
   - path: hpa-query-patch.yaml
+  - path: deployment-billing-patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: kosha(-query|-indexer)?
 
 images:
   - name: kosha
