@@ -336,6 +336,18 @@ def build_server(
         )
 
     @tool(SCOPE_READ, READ_ONLY)
+    def ls(
+        prefix: str = "/",
+        index: str | None = None,
+        filter: dict | None = None,
+        limit: int = DEFAULT_MAX_RESULTS,
+    ) -> dict:
+        """List immediate subdirectories (with document counts) and direct files
+        under `prefix` (default "/"), sorted directories first. Composes with an
+        optional `filter` clause."""
+        return _tools().ls(prefix, index, filter, limit)
+
+    @tool(SCOPE_READ, READ_ONLY)
     def read(
         id: str | None = None,
         path: str | None = None,

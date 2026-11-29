@@ -173,6 +173,88 @@ class AgentTools:
             include_fields=include_fields or [self.path_field],
         )
 
+    def ls(
+        self,
+        prefix: str = "/",
+        namespace: str | None = None,
+        filter: dict | None = None,
+        limit: int = DEFAULT_MAX_RESULTS,
+        max_scan: int = 10_000,
+    ) -> dict:
+        """Directory-style listing under ``prefix``: immediate subdirectories
+        (with document counts) and direct files, sorted directories-first.
+        Composes with an optional ``filter`` clause."""
+        if not isinstance(prefix, str):
+            raise KoshaConfigError("ls: `prefix` must be a string")
+        clean = prefix.strip().strip("/")
+        dir_prefix = f"/{clean}/" if clean else "/"
+        cap = self._cap(limit)
+        scan_budget = max(1, int(max_scan))
+
+        prefix_clause: dict[str, Any] = {"prefix": {self.path_field: dir_prefix}}
+        if filter:
+            effective_filter: dict[str, Any] = {
+                "bool": {"must": [prefix_clause, filter]}
+            }
+        else:
+            effective_filter = prefix_clause
+
+        dirs: dict[str, int] = {}
+        files: list[dict[str, Any]] = []
+        cursor: list | None = None
+        scanned = 0
+        truncated_scan = False
+
+        while scanned < scan_budget:
+            page_size = min(self.max_results_cap, scan_budget - scanned)
+            page = self.filter(
+                effective_filter,
+                namespace,
+                sort=[{self.path_field: {"order": "asc"}}],
+                max_results=page_size,
+                search_after=cursor,
+                include_fields=[self.path_field],
+            )
+            hits = page.get("hits") or []
+            if not hits:
+                break
+            for hit in hits:
+                scanned += 1
+                p = hit.get("path")
+                if not isinstance(p, str) or not p.startswith(dir_prefix):
+                    continue
+                rest = p[len(dir_prefix) :]
+                if not rest:
+                    continue
+                if "/" in rest:
+                    child = rest.split("/", 1)[0]
+                    dirs[child] = dirs.get(child, 0) + 1
+                else:
+                    files.append(
+                        {"kind": "file", "name": rest, "path": p, "id": hit.get("id", "")}
+                    )
+            next_cursor = page.get("next_search_after")
+            if not next_cursor or len(hits) < page_size:
+                break
+            if scanned >= scan_budget:
+                truncated_scan = True
+                break
+            cursor = next_cursor
+
+        dir_entries = [
+            {"kind": "dir", "name": name, "path": f"{dir_prefix}{name}/", "count": count}
+            for name, count in sorted(dirs.items())
+        ]
+        file_entries = sorted(files, key=lambda f: (f["name"], f["id"]))
+        entries = dir_entries + file_entries
+        return {
+            "prefix": dir_prefix,
+            "entries": entries[:cap],
+            "total_entries": len(entries),
+            "scanned": scanned,
+            "truncated": truncated_scan or len(entries) > cap,
+        }
+
     def read(
         self,
         id: str | None = None,

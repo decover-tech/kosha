@@ -300,3 +300,37 @@ def test_cursor_for_a_list_value_is_the_element_it_sorts_by():
     assert t.glob("/**/*.pdf", max_results=1)["next_search_after"] == ["/a/x.pdf", "d1"]
     out = t.filter({"exists": {"field": "path"}}, sort=[{"path": {"order": "desc"}}], max_results=1)
     assert out["next_search_after"] == ["/c/z.pdf", "d1"]
+
+
+def test_ls_groups_immediate_subdirectories_and_files():
+    hits = [
+        {"doc_id": "d1", "score": 0.0, "fields": [{"name": "path", "field_type": "Keyword", "value": "/contracts/2024/msa.pdf"}]},
+        {"doc_id": "d2", "score": 0.0, "fields": [{"name": "path", "field_type": "Keyword", "value": "/contracts/2024/nda.pdf"}]},
+        {"doc_id": "d3", "score": 0.0, "fields": [{"name": "path", "field_type": "Keyword", "value": "/contracts/2025/sow.pdf"}]},
+        {"doc_id": "d4", "score": 0.0, "fields": [{"name": "path", "field_type": "Keyword", "value": "/contracts/readme.md"}]},
+    ]
+    t, tr = tools({"results": hits, "total_hits": 4, "total_hits_relation": "eq"})
+    out = t.ls("contracts")
+    assert tr.calls[-1][2]["filter"] == {"prefix": {"path": "/contracts/"}}
+    assert out["prefix"] == "/contracts/"
+    assert out["truncated"] is False
+    assert out["entries"] == [
+        {"kind": "dir", "name": "2024", "path": "/contracts/2024/", "count": 2},
+        {"kind": "dir", "name": "2025", "path": "/contracts/2025/", "count": 1},
+        {"kind": "file", "name": "readme.md", "path": "/contracts/readme.md", "id": "d4"},
+    ]
+
+
+def test_ls_composes_extra_filter_and_respects_limit():
+    hits = [
+        {"doc_id": "d1", "score": 0.0, "fields": [{"name": "path", "field_type": "Keyword", "value": "/a/1.txt"}]},
+        {"doc_id": "d2", "score": 0.0, "fields": [{"name": "path", "field_type": "Keyword", "value": "/b/2.txt"}]},
+    ]
+    t, tr = tools({"results": hits, "total_hits": 2, "total_hits_relation": "eq"})
+    out = t.ls("/", filter={"term": {"status": "final"}}, limit=1)
+    assert tr.calls[-1][2]["filter"] == {
+        "bool": {"must": [{"prefix": {"path": "/"}}, {"term": {"status": "final"}}]}
+    }
+    assert out["total_entries"] == 2
+    assert len(out["entries"]) == 1
+    assert out["truncated"] is True
