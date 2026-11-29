@@ -381,7 +381,6 @@ Without Postgres the console works in one process only (development).
 - Deleting namespaces, organizations, projects or users from the console;
   renaming them; changing your email address or password while signed in
   (use a reset link); listing or revoking your own sessions.
-- Online payment (Stripe Checkout and portal, #349): see the hook above.
 
 ## Storage
 

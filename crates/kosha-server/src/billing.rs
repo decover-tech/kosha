@@ -66,9 +66,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use kosha_control::billing::{
-    rate, total_cents, AccountState, Biller, BillingPeriod, BillingProvider, BillingStore, Block,
-    Catalog, CheckoutRequest, Invoice, InvoiceStatus, MemoryBillingStore, Operation, PlanQuotas,
-    ProviderInvoiceStatus, ProviderSession, TenantStanding,
+    free_tier_excess, rate, total_cents, AccountState, Biller, BillingPeriod, BillingProvider,
+    BillingStore, Block, Catalog, CheckoutRequest, Invoice, InvoiceStatus, MemoryBillingStore,
+    Operation, PlanKind, PlanQuotas, ProviderInvoiceStatus, ProviderSession, TenantStanding,
+    UsageTotals,
 };
 use kosha_control::billing_ledger::{
     change_plan, handle_webhook_event, BillingContext, BillingLedger, MemoryBillingLedger,
@@ -598,6 +599,33 @@ impl Billing {
         self.snapshot().get(tenant).cloned()
     }
 
+    /// The standing of a tenant the snapshot does not list: one with no
+    /// account, no unpaid invoice and no usage this month as of the last
+    /// refresh, so on the catalog's default plan with nothing used. Only a
+    /// free default plan with a meter included at 0 restricts it (the SaaS
+    /// overlay's `unpaid` plan: no use before a card is on file); any other
+    /// meter is under its allowance at zero usage. `None` before the first
+    /// successful refresh, like the plan quotas.
+    fn unlisted_standing(&self) -> Option<TenantStanding> {
+        if !self.refreshed.load(Ordering::Acquire) {
+            return None;
+        }
+        let catalog = self.catalog();
+        let name = catalog.default_plan.as_deref()?;
+        let plan = catalog.plan(name)?;
+        if plan.kind != PlanKind::Free {
+            return None;
+        }
+        let exceeded = free_tier_excess(plan, &UsageTotals::default());
+        (!exceeded.is_empty()).then(|| TenantStanding {
+            plan: name.to_string(),
+            kind: PlanKind::Free,
+            state: AccountState::Active,
+            free_tier_exceeded: exceeded,
+            oldest_unpaid_due_ms: None,
+        })
+    }
+
     /// The name of the plan `tenant` is on: its standing's, else the
     /// catalog default.
     fn plan_name(&self, tenant: &str) -> Option<String> {
@@ -753,7 +781,14 @@ pub(crate) fn gate(state: &AppState, tenant: &str, request_line: &str) -> Option
         return None;
     }
     let standings = billing.snapshot();
-    let standing = standings.get(tenant)?;
+    let unlisted;
+    let standing = match standings.get(tenant) {
+        Some(standing) => standing,
+        None => {
+            unlisted = billing.unlisted_standing()?;
+            &unlisted
+        }
+    };
     let block = standing.block(operation(request_line))?;
     Some(payment_required(standing, &block))
 }

@@ -671,6 +671,62 @@ fn a_tenant_without_a_plan_is_left_alone() {
     );
 }
 
+/// A free default plan with a meter included at 0 (the SaaS overlay's
+/// `unpaid`) refuses a brand-new tenant's first request, before the tenant
+/// has an account or any usage for a refresh to find. A paid plan lets it
+/// through once a refresh sees the account.
+#[test]
+fn a_new_tenant_on_a_zero_allowance_default_plan_is_refused_from_the_start() {
+    let catalog = r#"{"default_plan": "unpaid", "upgrade_plan": "launch", "plans": {
+        "unpaid": {"kind": "free", "meters": {"queries": {}, "billable_bytes_written": {}}},
+        "launch": {"kind": "usage", "minimum_cents": 800}}}"#;
+    let f = fixture(catalog, true, oct().start_ms() + DAY_MS);
+    // Before the first refresh nobody is restricted (no plan quotas either).
+    assert_eq!(
+        status_of(&f.call("early", "POST /v1/namespaces/a/documents", docs("d"))),
+        200
+    );
+    f.refresh();
+    assert_eq!(f.billing().standing("fresh"), None, "unknown to billing");
+    let refused = f.call("fresh", "POST /v1/namespaces/a/documents", docs("d"));
+    assert_eq!(status_of(&refused), 402, "{refused}");
+    assert_eq!(body_of(&refused)["reason"], "free_tier_exceeded");
+    let refused = f.call(
+        "fresh",
+        "POST /v1/namespaces/a/search",
+        serde_json::json!({"query_text": "fox"}),
+    );
+    assert_eq!(status_of(&refused), 402, "{refused}");
+    // Account routes stay open: it can see its plan and pay.
+    let bill = f.call("fresh", "GET /v1/billing", serde_json::Value::Null);
+    assert_eq!(status_of(&bill), 200, "{bill}");
+    assert_eq!(body_of(&bill)["plan"], "unpaid");
+
+    f.admin_ok(
+        "POST /v1/admin/billing/accounts",
+        serde_json::json!({"tenant": "fresh", "plan": "launch"}),
+    );
+    f.refresh();
+    assert_eq!(
+        status_of(&f.call("fresh", "POST /v1/namespaces/a/documents", docs("d"))),
+        200
+    );
+}
+
+/// A free default plan whose meters all have an allowance leaves an
+/// unknown tenant alone until its usage reaches one.
+#[test]
+fn a_new_tenant_under_its_default_allowance_is_not_refused() {
+    let f = fixture(CATALOG, true, oct().start_ms() + DAY_MS);
+    f.refresh();
+    let ok = f.call(
+        "fresh",
+        "POST /v1/namespaces/a/search",
+        serde_json::json!({"query_text": "fox"}),
+    );
+    assert_ne!(status_of(&ok), 402, "{ok}");
+}
+
 /// The operator's limits file wins over a plan's quota defaults field by
 /// field; the plan fills in what the file leaves unset.
 #[test]
