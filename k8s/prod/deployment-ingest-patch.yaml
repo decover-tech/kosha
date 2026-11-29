@@ -1,0 +1,41 @@
+# Production ingest (the single writer).
+#
+# Stays one replica with Recreate (see base/deployment.yaml and
+# docs/high-availability.md): while it restarts, searches keep working on the
+# query tier and writes get 503 + Retry-After until it is back.
+#
+# KOSHA_WAL_MODE=s3: every acknowledged write is in S3 before the 200, so
+# losing the NVMe node loses no acknowledged writes; the replacement replays
+# the stream named by KOSHA_WAL_WRITER_ID. Set from the first deploy, so no
+# local -> s3 migration is needed. Do not change either value on a running
+# cell without the drained procedure in k8s/README.md ("Switching the WAL
+# mode").
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kosha
+  namespace: kosha
+spec:
+  template:
+    spec:
+      # Above KOSHA_HTTP_SHUTDOWN_GRACE_SECS so the drain and writer-lease
+      # release finish before SIGKILL.
+      terminationGracePeriodSeconds: 75
+      containers:
+        - name: kosha
+          env:
+            - name: KOSHA_WAL_MODE
+              value: s3
+            - name: KOSHA_WAL_WRITER_ID
+              value: prod-ingest
+            - name: KOSHA_HTTP_SHUTDOWN_GRACE_SECS
+              value: "60"
+          resources:
+            requests:
+              cpu: "1"
+              memory: "16Gi"
+              ephemeral-storage: "5Gi"
+            limits:
+              cpu: "4"
+              memory: "28Gi"
+              ephemeral-storage: "50Gi"

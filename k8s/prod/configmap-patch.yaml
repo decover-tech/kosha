@@ -2,34 +2,25 @@
 # writes them at apply time from GitHub Environment secrets (see
 # .github/actions/deploy-eks).
 #
-# Legacy routes (#350, ADR-350 §c): prod still serves the unversioned Phase 1
-# routes, with Deprecation/Sunset headers and kosha_legacy_requests_total.
-# The prod flip follows the stage flip (see k8s/stage/configmap-patch.yaml):
-# once prod shows 7 days of zero legacy
-# requests, or the stragglers are known, change the opt-in below to
-#   KOSHA_LEGACY_ROUTES: "off"
-#   KOSHA_LEGACY_ROUTES_TENANTS: "<tenants still migrating>"
-# here (docs/api/versioning.md, "Legacy routes").
+# Prod is a fresh install on v0.2.0, so:
 #
-# kNN probe ranking (DEC-3203): rank postings by raw centroid distance. On a
-# real 988k-vector matter, tie-tolerant recall@10 went 0.82 -> 0.99 and server
-# p50 18 -> 7 ms (612 instead of ~2,540 postings probed); legal corpora are
-# near-duplicate heavy, so outlier members inflate posting radii and the
-# radius-weighted default (1.0) ranks most postings as ties. See
-# docs/configuration.md. The engine default is also 0 since #578; set "1"
-# to roll back.
+# Legacy routes (#350): off. No client has ever called the unversioned
+# Phase 1 routes on this cell; everything uses /v1.
 #
-# Postings format (#386): the engine now writes v6 by default, but the last
-# release before v0.2.0 (v0.1.0) cannot read v6. Keep writing v5 until v0.2.0
-# or later runs on every prod pod, then delete this key.
-# Rollback past that release needs it back at "5" and v6 segments compacted
-# away first.
+# Postings format (#386): no KOSHA_POSTINGS_WRITE_VERSION override, so the
+# engine writes its default (v6). The old "5" pin existed only so a cell
+# could roll back to v0.1.0; this cell has never run v0.1.0. Rolling back
+# below v0.2.0 is therefore not supported here.
+#
+# kNN probe ranking (DEC-3203): raw centroid distance. On a real 988k-vector
+# matter, tie-tolerant recall@10 went 0.82 -> 0.99 and server p50 18 -> 7 ms.
+# The engine default is also 0 since #578; kept explicit so a rollback to an
+# older image keeps the same ranking.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: kosha-config
   namespace: kosha
 data:
-  KOSHA_LEGACY_ROUTES: "on"
+  KOSHA_LEGACY_ROUTES: "off"
   KOSHA_KNN_PROBE_RADIUS_ALPHA: "0"
-  KOSHA_POSTINGS_WRITE_VERSION: "5"

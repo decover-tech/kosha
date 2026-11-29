@@ -1,0 +1,34 @@
+# Production compaction pod. A merge group peaks at about
+# 2 x KOSHA_COMPACT_MAX_SEGMENT_BYTES of local disk, so its scratch space is a
+# per-pod EBS volume rather than the node's root disk.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kosha-indexer
+  namespace: kosha
+spec:
+  template:
+    spec:
+      securityContext:
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+      containers:
+        - name: kosha
+          resources:
+            requests:
+              cpu: "1"
+              memory: "4Gi"
+            limits:
+              cpu: "4"
+              memory: "16Gi"
+      volumes:
+        - name: cache
+          emptyDir: null
+          ephemeral:
+            volumeClaimTemplate:
+              spec:
+                accessModes: ["ReadWriteOnce"]
+                storageClassName: decoverai-sc-ebs
+                resources:
+                  requests:
+                    storage: 100Gi

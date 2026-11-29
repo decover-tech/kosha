@@ -1,7 +1,7 @@
-# Conservative placeholder, matching this overlay's existing pattern of
-# leaving prod unsized until real usage data exists (see base/deployment.yaml
-# — prod has no resources patch either, for the same reason). Requires the
-# cluster's metrics-server to be healthy to do anything real.
+# Floor of 3 (one per AZ) keeps two warm pods serving while one restarts.
+# Scale-down is slow on purpose: every removed pod throws away a warm cache,
+# and every added pod costs a cold warmup.
+# Requires a healthy metrics-server (`kubectl top pods -n kosha`).
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
@@ -9,4 +9,11 @@ metadata:
   namespace: kosha
 spec:
   minReplicas: 3
-  maxReplicas: 3
+  maxReplicas: 6
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 600
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 120
