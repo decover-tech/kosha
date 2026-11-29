@@ -860,13 +860,16 @@ impl Cache {
         let mut result = Ok(());
         if path.is_file() {
             removed = path.metadata().map(|m| m.len()).unwrap_or(0);
-            ignore_not_found(std::fs::remove_file(&path))?;
+            let unlinked = ignore_not_found(std::fs::remove_file(&path));
+            kosha_core::note_local_removal(&path);
+            unlinked?;
             tenant = Some(tenant_of_file_key(key));
         } else if path.is_dir() {
             removed = dir_size(&path);
             // A walk that fails part-way has still unlinked files: those
             // are forgotten below and the survivors stay counted.
             result = ignore_not_found(std::fs::remove_dir_all(&path));
+            kosha_core::note_local_removal(&path);
             tenant = Some(tenant_of_dir_key(key));
         }
         // Only bytes the cache counted leave the totals: a directory can
@@ -1008,8 +1011,13 @@ impl Cache {
         let mut result = Ok(());
         let mut removed_bytes = 0u64;
         let mut gone = HashSet::new();
+        // Reported after the cache's locks are released: the observer takes
+        // its own lock, which must never hold up every cache lookup.
+        let mut unlinked_paths = Vec::with_capacity(doomed.len());
         for (path, rel, len) in doomed {
-            match ignore_not_found(std::fs::remove_file(&path)) {
+            let unlinked = ignore_not_found(std::fs::remove_file(&path));
+            unlinked_paths.push(path);
+            match unlinked {
                 Ok(()) => {
                     removed_bytes += len;
                     gone.insert(rel);
@@ -1029,6 +1037,9 @@ impl Cache {
         drop(tracked);
         drop(pinned);
         drop(recency);
+        for path in &unlinked_paths {
+            kosha_core::note_local_removal(path);
+        }
         self.policy_forget(|k| gone.contains(k));
         self.sub_total(freed);
         if !gone.is_empty() {
@@ -1084,6 +1095,9 @@ impl Cache {
         drop(tracked);
         drop(pinned);
         drop(recency);
+        // After the cache's locks are released (see
+        // `evict_files_unless_pinned`).
+        kosha_core::note_local_removal(&path);
         self.policy_forget(|k| (k == key || k.starts_with(&prefix)) && !left.contains(k));
         self.sub_total(freed);
         if is_eviction {
@@ -1112,7 +1126,9 @@ impl Cache {
         // aborts early), and forgetting those would leave them on disk
         // and untracked until a restart rescans the cache.
         let result = if dir.is_dir() {
-            std::fs::remove_dir_all(&dir)
+            let removed = std::fs::remove_dir_all(&dir);
+            kosha_core::note_local_removal(&dir);
+            removed
         } else {
             Ok(())
         };
@@ -1149,7 +1165,9 @@ impl Cache {
     /// Clear the entire cache.
     pub fn clear(&self) -> Result<(), KoshaError> {
         if self.cache_dir.exists() {
-            std::fs::remove_dir_all(&self.cache_dir)?;
+            let removed = std::fs::remove_dir_all(&self.cache_dir);
+            kosha_core::note_local_removal(&self.cache_dir);
+            removed?;
             std::fs::create_dir_all(&self.cache_dir)?;
         }
         let mut recency = self.recency.lock().unwrap();
@@ -1590,6 +1608,75 @@ mod tests {
             Some(0)
         );
         assert_eq!(cache.eviction_generation(), gen);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every removal is reported (to kosha-segment's span listing cache,
+    /// through `kosha_core::note_local_removal`) only once the cache's own
+    /// locks are released: the observer takes its own lock, and holding the
+    /// cache's global locks across it would stall every lookup behind it.
+    #[test]
+    fn removals_are_reported_after_the_cache_locks_are_released() {
+        use std::sync::{Mutex as StdMutex, OnceLock as StdOnceLock};
+        static CACHE: StdOnceLock<Cache> = StdOnceLock::new();
+        static SEEN: StdMutex<Vec<(PathBuf, bool)>> = StdMutex::new(Vec::new());
+        fn observe(path: &Path) {
+            let free = CACHE.get().is_some_and(|c| {
+                c.recency.try_lock().is_ok()
+                    && c.pinned.try_lock().is_ok()
+                    && c.tracked.try_lock().is_ok()
+            });
+            SEEN.lock().unwrap().push((path.to_path_buf(), free));
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-cache-removal-report-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = CACHE.get_or_init(|| Cache::new(dir.clone()));
+        assert!(kosha_core::observe_local_removals(observe));
+        for key in [
+            "t/ns/seg/doc_store.bin.spans/0-10",
+            "t/ns/seg/doc_store.bin.spans/10-20",
+            "t/ns/seg/vector.idx",
+            "t/ns/seg2/postings-00.bin.spans/0-10",
+            "t/ns/seg3/a.bin",
+        ] {
+            cache.put_bytes(key, &[0u8; 10]).unwrap();
+        }
+        cache.evict("t/ns/seg/doc_store.bin.spans/0-10").unwrap();
+        cache
+            .evict_files_unless_pinned("t/ns/seg", |name| name == "vector.idx")
+            .unwrap();
+        cache
+            .drop_superseded_dir_unless_pinned("t/ns/seg2/postings-00.bin.spans")
+            .unwrap();
+        cache.evict_dir_unless_pinned("t/ns/seg3").unwrap();
+        // Only this test's removals: other tests' caches report through
+        // the same process-wide observer, at any moment of this one.
+        let seen: Vec<(PathBuf, bool)> = SEEN
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p.starts_with(&dir))
+            .cloned()
+            .collect();
+        let reported: Vec<PathBuf> = seen.iter().map(|(p, _)| p.clone()).collect();
+        for key in [
+            "t/ns/seg/doc_store.bin.spans/0-10",
+            "t/ns/seg/vector.idx",
+            "t/ns/seg2/postings-00.bin.spans",
+            "t/ns/seg3",
+        ] {
+            assert!(
+                reported.contains(&dir.join(key)),
+                "{key} not reported: {seen:?}"
+            );
+        }
+        assert!(
+            seen.iter().all(|(_, free)| *free),
+            "reported under a lock: {seen:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
