@@ -1,0 +1,71 @@
+name: first-run
+
+# What a new user gets today: the README's 60-second quickstart against the
+# image Docker Hub serves (`decoverai/kosha:latest`) and the client PyPI
+# serves (`pip install kosha-client`), on amd64 and arm64.
+#
+# CI's docker job runs the same script against the image it builds from the
+# PR. This workflow covers what CI cannot: the server image and the PyPI
+# client are released separately, so either can break the pair without any
+# PR changing (a stale :latest that failed flush with EACCES, and a PyPI
+# client that 410'd on every write once legacy routes went off by default,
+# both went unnoticed this way).
+#
+# Runs after a server release tag (Release) or a Python SDK tag
+# (release-clients), daily, and on demand. Commands come from README.md; see
+# scripts/smoke/quickstart.sh.
+
+on:
+  workflow_run:
+    workflows: [Release, release-clients]
+    types: [completed]
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: first-run
+  cancel-in-progress: false
+
+jobs:
+  quickstart:
+    # After a release workflow, only for a successful tag run: Release also
+    # runs on every push to main, which does not move :latest.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch != 'main')
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Right after an SDK tag, PyPI's index can lag the upload by a minute
+      # or two; testing the previous version then would be a false alarm.
+      - name: Wait for PyPI to serve the tagged client
+        if: >-
+          github.event_name == 'workflow_run' &&
+          startsWith(github.event.workflow_run.head_branch, 'clients/python/v')
+        env:
+          TAG: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          want="${TAG#clients/python/v}"
+          for _ in $(seq 1 30); do
+            have=$(curl -fsS https://pypi.org/pypi/kosha-client/json \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["info"]["version"])' || true)
+            [ "$have" = "$want" ] && exit 0
+            echo "PyPI serves ${have:-?}, waiting for $want"; sleep 10
+          done
+          echo "::error::PyPI never served kosha-client $want"; exit 1
+
+      - name: README quickstart (Docker Hub :latest + PyPI kosha-client)
+        run: scripts/smoke/quickstart.sh
