@@ -158,6 +158,19 @@ the audit log too, as `admin.*` with the method, path and response status and
 the credential that made it; see
 [docs/organizations.md](../organizations.md#audit-log).
 
+**Acting for a tenant.** An admin credential (an operator credential or the
+bootstrap key) may call a tenant's billing and usage routes for it by naming
+the tenant in `X-Kosha-Tenant`: `GET /v1/billing`, `POST /v1/billing/checkout`,
+`POST /v1/billing/portal` and `GET /v1/usage`. This is for a hosted console
+that signs its users in itself and holds one operator credential instead of a
+key per tenant. Every other tenant route still takes the tenant's own key. The
+header is never ignored: on any other route, or naming an id that is not a
+tenant's (empty, reserved, the service tenant, an operator's), it is a `400`;
+a tenant key naming a tenant other than its own, or the peer key sending it at
+all, is a `403`. A checkout or portal request made this way is written to the
+audit log as `admin.acted_for_tenant`, under that tenant, with the method, path
+and response status. Without the header an admin credential acts as before.
+
 Operator credentials are stored in the key registry like tenant keys (hashed,
 same expiry, rotation and refresh), but the two never mix: an operator
 credential is not a key for any tenant, a tenant key (whatever its scopes) is
