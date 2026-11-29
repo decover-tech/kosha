@@ -4649,14 +4649,15 @@ impl SearchQuery {
     }
 
     /// True when the vector leg is the only thing that can produce a hit:
-    /// no query text, wildcard, phrase or top-level filter.
+    /// `knn` with no lexical query (query text, wildcard, phrase, fuzzy).
+    ///
+    /// A top-level filter does not change that. It is a restriction, not a
+    /// retriever ([`Self::has_lexical_query`]): it scopes the vector list
+    /// exactly as `knn.filter` does, so `knn` plus a top-level filter and no
+    /// lexical query returns the same neighbours, scores, `total_hits` and
+    /// aggregations as the same filter in `knn.filter`.
     pub fn is_pure_knn(&self) -> bool {
-        self.knn.is_some()
-            && self.query_text.trim().is_empty()
-            && self.wildcard.is_none()
-            && self.match_phrase.is_none()
-            && self.fuzzy.is_none()
-            && self.filter.is_none()
+        self.knn.is_some() && !self.has_lexical_query()
     }
 
     /// Whether a segment with these filter blooms could contribute a hit.

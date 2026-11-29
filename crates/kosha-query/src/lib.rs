@@ -4855,7 +4855,9 @@ impl Searcher {
         let Some(knn) = &query.knn else {
             return HashSet::new();
         };
-        if knn.is_late_interaction() || knn.filter.is_some() {
+        // Centroid routing picks segments by distance alone; a filter can put
+        // its only passing documents anywhere.
+        if knn.is_late_interaction() || knn.filter.is_some() || query.filter.is_some() {
             return HashSet::new();
         }
         let footers: Vec<_> = manifest.segments.iter().map(&mut footer).collect();
@@ -6614,8 +6616,14 @@ impl Searcher {
             || query.match_phrase.is_some()
             || query.fuzzy.is_some();
         // A hybrid request whose text tokenizes to nothing has an empty
-        // lexical list, not a "match every filtered document" one.
-        let has_only_filter = !has_query && query.filter.is_some() && rrf.is_none();
+        // lexical list, not a "match every filtered document" one. Next to
+        // `knn` with no lexical query, the filter only scopes the vector
+        // list (see `SearchQuery::is_pure_knn`): every passing document
+        // listed with a constant score would pad the neighbours with
+        // non-neighbours, and on a segment with no text field that score is
+        // BM25's `0 / avgdl = 0 / 0`, a NaN that poisons the kNN blend below.
+        let has_only_filter =
+            !has_query && query.filter.is_some() && rrf.is_none() && query.knn.is_none();
         // A filter-only request for no hits (`size: 0`), with no kNN leg
         // and nothing to aggregate, needs only the number of passing
         // documents, not each of them materialized as a candidate.
@@ -8324,15 +8332,12 @@ impl Searcher {
                 // dropped from segments that had lexical matches.
                 knn_hits.extend(knn_results);
             } else {
-                // kNN alone, or kNN next to a filter with no query text.
-                // Either way every vector hit passed the filter and so is
-                // already in `seg_hits` (filter-only) or `seg_hits` is
-                // empty (pure kNN): one formula applies per request.
+                // kNN with no lexical query, so no other arm filled
+                // `seg_hits`: a top-level filter was applied inside the
+                // probe, as `knn.filter` is.
+                debug_assert!(seg_hits.is_empty());
                 for (doc_seq, score) in knn_results {
-                    seg_hits
-                        .entry(doc_seq)
-                        .and_modify(|lexical| *lexical = *lexical * 0.5 + score * 0.5 * 100.0)
-                        .or_insert((score + 1.0) * 10.0);
+                    seg_hits.insert(doc_seq, (score + 1.0) * 10.0);
                 }
             }
         }
@@ -30187,6 +30192,17 @@ mod filtered_knn_tests {
     /// (global) has `s* = "y"` per [`SELECTIVITIES`], and `skew = "y"` for
     /// every document of segment 0 plus the first 10 of segment 1.
     fn corpus(dir: &Path, segments: usize, per_segment: usize, mode: VectorStoreMode) -> Corpus {
+        corpus_encoded(dir, segments, per_segment, mode, Default::default())
+    }
+
+    /// [`corpus`] with the vector column stored as `quantization`.
+    fn corpus_encoded(
+        dir: &Path,
+        segments: usize,
+        per_segment: usize,
+        mode: VectorStoreMode,
+        quantization: kosha_segment::VectorQuantizationConfig,
+    ) -> Corpus {
         let ns = NamespaceId("ns".into());
         let mut rng = Lcg(0x05ee_d252);
         let mut docs = Vec::new();
@@ -30194,7 +30210,8 @@ mod filtered_knn_tests {
         for seg in 0..segments {
             let id = format!("seg{seg}");
             let mut w = SegmentWriter::new(SegmentId(id.clone()), dir.join(&ns.0).join(&id))
-                .with_vector_store_mode(mode);
+                .with_vector_store_mode(mode)
+                .with_vector_quantization(quantization.clone());
             for local in 0..per_segment {
                 let i = seg * per_segment + local;
                 let vector = rng.vector();
@@ -30558,6 +30575,74 @@ mod filtered_knn_tests {
             );
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Finding 39: `knn` plus a top-level filter and no lexical query used
+    /// to list every passing document with BM25's match-all score — NaN on
+    /// a segment with no text field (`0 / avgdl` with `avgdl = 0`) — and
+    /// blend the neighbours into that list, so the page came back as
+    /// passing documents in doc-id order with NaN scores. The top-level
+    /// filter scopes the vector list exactly as `knn.filter` does: same
+    /// neighbours, scores, `total_hits` and aggregations, on the exact and
+    /// probed paths, for f32 and RaBitQ columns.
+    #[test]
+    fn top_level_filter_scopes_knn_like_knn_filter() {
+        use kosha_core::VectorQuantization;
+        use kosha_segment::VectorQuantizationConfig;
+        for (encoding, quantization) in [
+            ("f32", VectorQuantizationConfig::default()),
+            (
+                "rabitq",
+                VectorQuantizationConfig::all(VectorQuantization::RaBitQ),
+            ),
+        ] {
+            let dir = temp_dir(&format!("top-level-{encoding}"));
+            let corpus = corpus_encoded(&dir, 2, 1_000, VectorStoreMode::Sidecar, quantization);
+            let query = Lcg(17).vector();
+            let truth = brute_force(&corpus, &query, 10, |i| i.is_multiple_of(20));
+            for (path, searcher) in [
+                ("exact", Searcher::new(dir.clone())),
+                (
+                    "probed",
+                    Searcher::new(dir.clone()).with_knn_exact_policy(0, 0.0),
+                ),
+            ] {
+                let label = format!("{encoding} {path}");
+                let mut top = knn_query(query.clone(), 10, None);
+                top.filter = Some(term("s5"));
+                top.max_results = 20;
+                top.aggs = serde_json::from_value(serde_json::json!({
+                    "skew": {"terms": {"field": "skew"}}
+                }))
+                .unwrap();
+                let mut scoped = knn_query(query.clone(), 10, Some(term("s5")));
+                scoped.max_results = top.max_results;
+                scoped.aggs = top.aggs.clone();
+                let a = searcher
+                    .search(&corpus.ns, &corpus.manifest, &top, None)
+                    .unwrap();
+                let b = searcher
+                    .search(&corpus.ns, &corpus.manifest, &scoped, None)
+                    .unwrap();
+                assert_eq!(ids(&a), ids(&b), "{label}: same neighbours");
+                if path == "exact" {
+                    assert_eq!(ids(&a), truth, "{label}: exact is exact");
+                }
+                for (x, y) in a.results.iter().zip(&b.results) {
+                    assert!(x.score.is_finite(), "{label}: score {}", x.score);
+                    assert_eq!(x.score, y.score, "{label}: {}", x.doc_id.0);
+                }
+                assert_eq!(a.total_hits, 10, "{label}: the neighbour set");
+                assert_eq!(a.total_hits, b.total_hits, "{label}");
+                assert_eq!(a.knn_mode, b.knn_mode, "{label}");
+                assert_eq!(
+                    serde_json::to_value(&a.aggregations).unwrap(),
+                    serde_json::to_value(&b.aggregations).unwrap(),
+                    "{label}: aggregations over the neighbours"
+                );
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     /// Deleted documents are not candidates, and do not count as passing.
