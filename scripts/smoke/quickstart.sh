@@ -66,7 +66,7 @@ grep -q '"doc_id":"1"' "$WORK/curl.out" \
 # The Python client the README points at, against the same server.
 echo "--- python client: pip install $PIP_SPEC"
 python3 -m venv "$WORK/venv"
-"$WORK/venv/bin/pip" install --quiet --disable-pip-version-check "$PIP_SPEC"
+"$WORK/venv/bin/pip" install --quiet --disable-pip-version-check --no-cache-dir "$PIP_SPEC"
 "$WORK/venv/bin/pip" show kosha-client | grep '^Version'
 "$WORK/venv/bin/python" - <<'EOF'
 from kosha_client import KoshaClient
