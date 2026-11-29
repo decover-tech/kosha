@@ -20,8 +20,8 @@
 # to roll back.
 #
 # Postings format (#386): the engine now writes v6 by default, but the last
-# release (v0.1.0) cannot read v6. Keep writing v5 until a release that
-# reads v6 (d7a6ec7 or later) runs on every prod pod, then delete this key.
+# release before v0.2.0 (v0.1.0) cannot read v6. Keep writing v5 until v0.2.0
+# or later runs on every prod pod, then delete this key.
 # Rollback past that release needs it back at "5" and v6 segments compacted
 # away first.
 apiVersion: v1
