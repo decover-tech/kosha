@@ -626,6 +626,12 @@ impl SpanIndex {
             Some((at, _, _)) => Some(*at),
             None => None,
         };
+        // Read before listing, checked under the lock before storing: a
+        // reported change landing after the mtime check below (an eviction
+        // whose report found nothing to drop yet, then a writer whose report
+        // would add to this listing as if it were current) must keep it out.
+        let gen = listing_gen(&dir);
+        let seen = gen.load(Ordering::Relaxed);
         let listed = Self::list(dir);
         // Cache only a listing of a directory that did not change while
         // it was listed and had been quiet for a while before that.
@@ -633,12 +639,14 @@ impl SpanIndex {
             .duration_since(before)
             .is_ok_and(|age| age >= LISTING_QUIET)
             && dir_mtime(&listed.dir) == Some(before);
+        #[cfg(test)]
+        tests::before_reader_store();
         // Taken and released here; what it drops is freed after.
         let garbage = {
             let mut cache = listing_cache()
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
-            if cacheable {
+            if cacheable && gen.load(Ordering::Relaxed) == seen {
                 cache.store(
                     listed.dir.clone(),
                     before,
@@ -1054,6 +1062,62 @@ mod tests {
 
     fn scans() -> usize {
         SCANS.with(|n| n.get())
+    }
+
+    thread_local! {
+        /// Run (once) by this thread's next `load_on_disk` between its
+        /// post-listing checks and its store, with no lock held.
+        static BEFORE_READER_STORE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_reader_store() {
+        if let Some(hook) = BEFORE_READER_STORE.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// Review of #651: a reader caching a quiet directory's listing must
+    /// not store it when a reported change landed after its mtime check.
+    /// Here an eviction of X is reported (finding nothing to drop) between
+    /// the reader's check and its store, and a writer that read the
+    /// directory's mtime before that eviction then reports its span with
+    /// `before` equal to the reader's listing time. Stored, the reader's
+    /// listing (with X) would be extended by the writer and served for good.
+    #[test]
+    fn a_reader_listing_never_survives_an_eviction_reported_after_its_check() {
+        let _one = REPORTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let seg = tmp("reader-store-race");
+        let file = "doc_vectors.bin";
+        put(&seg, file, 0, &[1; 8]);
+        put(&seg, file, 100, &[2; 8]);
+        let quiet = SystemTime::now() - Duration::from_secs(60);
+        set_dir_mtime(&seg, file, quiet);
+        let dir = spans_dir(&seg, file);
+        let before_w = std::rc::Rc::new(std::cell::Cell::new(None));
+        {
+            let (seg, before_w) = (seg.clone(), before_w.clone());
+            BEFORE_READER_STORE.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    // The writer stats the directory (still quiet) ...
+                    before_w.set(dir_mtime(&spans_dir(&seg, file)));
+                    // ... then the disk cache evicts X and reports it.
+                    evict_reported(&seg, file, 100, 108);
+                }))
+            });
+        }
+        // The reader lists (0 and X), passes its checks, then the hook runs.
+        assert_eq!(SpanIndex::load(&seg, file).spans(), &[(0, 8), (100, 108)]);
+        assert_eq!(before_w.get(), Some(quiet));
+        // The writer renames its span in and reports it with that `before`.
+        fs::write(dir.join(span_file_name(200, 208)), [3; 8]).unwrap();
+        note_span_written(&dir, 200, 208, before_w.get());
+        for _ in 0..3 {
+            let index = SpanIndex::load(&seg, file);
+            assert_eq!(index.spans(), &[(0, 8), (200, 208)]);
+            assert!(!index.covers(100, 108), "evicted span listed");
+        }
+        let _ = fs::remove_dir_all(&seg);
     }
 
     /// Tests that report changes: one at a time, so one test's generation
