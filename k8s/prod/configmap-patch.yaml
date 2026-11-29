@@ -16,6 +16,15 @@
 # matter, tie-tolerant recall@10 went 0.82 -> 0.99 and server p50 18 -> 7 ms.
 # The engine default is also 0 since #578; kept explicit so a rollback to an
 # older image keeps the same ranking.
+# Namespace deletion (docs/reference/http-api.md, "Deleting a namespace"):
+# - RESUME: the ingest pod retries the S3 reclaim of pending deletion records
+#   (first at boot, then backing off to 1 h). Off by default, so a deletion
+#   whose S3 erasure failed once stayed pending until someone called
+#   POST /v1/admin/deletions/resume (first prod deletion, 2026-11-29).
+#   Ignored on query/indexer pods.
+# - PURGE: every pod drops its cached copies (memory + local disk) of deleted
+#   namespaces. Off by default, so a deleted namespace's data could linger on
+#   query pods until eviction.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -24,3 +33,5 @@ metadata:
 data:
   KOSHA_LEGACY_ROUTES: "off"
   KOSHA_KNN_PROBE_RADIUS_ALPHA: "0"
+  KOSHA_DELETION_RESUME_INTERVAL_MS: "60000"
+  KOSHA_DELETION_PURGE_INTERVAL_MS: "60000"
