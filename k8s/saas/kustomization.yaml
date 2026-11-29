@@ -13,7 +13,8 @@
 # are not committed here (S3 bucket/prefix, region, IRSA role, the console's
 # public URL, the default KMS key) and enforces the upgrade order.
 #
-# Prerequisites in namespace `kosha` (never committed):
+# Prerequisites in namespace `kosha-saas` (never committed; CI access via
+# saas/rbac.yaml, applied once by an admin):
 #   - Secret kosha-secret: database-url (sslmode=verify-full),
 #     bootstrap-api-key, admin-bootstrap-key (KOSHA_ADMIN_API_KEY),
 #     internal-api-key, stripe-api-key; optional stripe-webhook-secret,
@@ -23,7 +24,7 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-namespace: kosha
+namespace: kosha-saas
 
 resources:
   - ../base
@@ -46,6 +47,7 @@ configMapGenerator:
 patches:
   - path: configmap-patch.yaml
   - path: hpa-query-patch.yaml
+  - path: deployment-ingest-cache-patch.yaml
   - path: cronjob-usage-reconcile-patch.yaml
   # Plans volume and the SaaS secrets, for all three Deployments.
   - path: deployment-saas-patch.yaml
