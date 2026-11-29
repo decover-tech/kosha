@@ -154,11 +154,13 @@ def _checkout_url(tools: AgentTools | None) -> str | None:
         return None
 
 
-Resolver = Callable[[str], AgentTools]
+# Takes the scopes a tool needs; returns its AgentTools and whether the
+# caller may be handed billing links (`kosha:billing`).
+Resolver = Callable[[tuple], "tuple[AgentTools, bool]"]
 
 
 def _fixed(tools: AgentTools) -> Resolver:
-    return lambda _scope: tools
+    return lambda _scopes: (tools, True)
 
 
 def oauth_resolver(tools_for_key: Callable[[str], AgentTools]) -> Resolver:
@@ -166,17 +168,19 @@ def oauth_resolver(tools_for_key: Callable[[str], AgentTools]) -> Resolver:
     calls go out with the tenant key its grant was swapped for."""
     from mcp.server.auth.middleware.auth_context import get_access_token
 
-    def resolve(scope: str) -> AgentTools:
+    def resolve(scopes: tuple) -> tuple[AgentTools, bool]:
         token = get_access_token()
         api_key = getattr(token, "api_key", None)
         if token is None or not api_key:
             raise ToolDenied("unauthenticated", "no valid access token")
-        if scope not in token.scopes:
+        missing = [s for s in scopes if s not in token.scopes]
+        if missing:
+            names = ", ".join(f"`{s}`" for s in missing)
             raise ToolDenied(
                 "permission_denied",
-                f"this connection was not granted `{scope}`; reconnect and approve it",
+                f"this connection was not granted {names}; reconnect and approve it",
             )
-        return tools_for_key(api_key)
+        return tools_for_key(api_key), SCOPE_BILLING in token.scopes
 
     return resolve
 
@@ -200,25 +204,30 @@ def build_server(
         resolver = _fixed(tools)
     server = FastMCP("kosha", instructions=INSTRUCTIONS, **settings)
 
-    def run(fn: Callable, tools: AgentTools, kwargs: dict) -> Any:
+    def run(fn: Callable, tools: AgentTools, may_bill: bool, kwargs: dict) -> Any:
         _CURRENT.set(tools)
         try:
             return fn(**kwargs)
         except (KoshaRequestError, KoshaConfigError) as e:
-            return tool_error(e, tools, billing_url)
+            # A live Checkout session only for callers granted billing.
+            return tool_error(e, tools if may_bill else None, billing_url)
 
-    def tool(scope: str, annotations: dict) -> Callable:
+    def tool(scope: str | tuple, annotations: dict) -> Callable:
+        scopes = scope if isinstance(scope, tuple) else (scope,)
+
         def register(fn: Callable) -> Callable:
             @functools.wraps(fn)
             async def call(**kwargs: Any) -> Any:
                 try:
-                    tools = resolver(scope)
+                    tools, may_bill = resolver(scopes)
                 except ToolDenied as e:
                     return tool_error(e, None)
                 # Off the event loop (the client is blocking) and with this
                 # call's tools in its own context.
                 ctx = contextvars.copy_context()
-                return await anyio.to_thread.run_sync(ctx.run, run, fn, tools, kwargs)
+                return await anyio.to_thread.run_sync(
+                    ctx.run, run, fn, tools, may_bill, kwargs
+                )
 
             server.tool(annotations=annotations)(call)
             return call
@@ -391,7 +400,9 @@ def build_server(
             with the user first; this cannot be undone."""
             return _tools().delete_index(index)
 
-        @tool(SCOPE_WRITE, WRITES)
+        # A new key outlives the OAuth grant and may carry billing access, so
+        # minting one needs both scopes.
+        @tool((SCOPE_WRITE, SCOPE_BILLING), WRITES)
         def create_api_key(
             description: str = "",
             scopes: list[str] | None = None,
