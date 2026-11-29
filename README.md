@@ -17,7 +17,7 @@ Kosha splits those roles. Segment files in S3 are the only copy that has to surv
 
 ## 60-second quickstart
 
-The published image is [`decoverai/kosha`](https://hub.docker.com/r/decoverai/kosha) (`:latest` and the version, e.g. `:0.2.0`, for releases, `:main` on every merge to `main`). The server refuses to start until it has an API key. This container keeps segments on its own disk and the catalog in memory: stop the container and the data is gone. For local S3, Postgres, and a restart-safe stack, use [the development compose file](docs/development.md#local-s3-minio).
+The published image is [`decoverai/kosha`](https://hub.docker.com/r/decoverai/kosha) (`:latest` and the version, e.g. `:0.2.0`, for releases, `:main` on every merge to `main`). The server refuses to start until it has an API key. This container keeps segments on its own disk and the catalog in memory: stop the container and the data is gone. For a durable self-hosted stack with generated credentials, use [deploy/selfhost](deploy/selfhost/README.md); for engine development, [the development compose file](docs/development.md#local-s3-minio).
 
 ```bash
 docker run --rm -p 8080:8080 \
@@ -50,7 +50,27 @@ curl -s -X POST localhost:8080/v1/namespaces/demo/search \
   -d '{"query_text":"breach","max_results":10}'
 ```
 
-The search body returns a `results` array. Each hit has `doc_id` and `score`. The same flow with the CLI or the Python client is [docs/quickstart.md](docs/quickstart.md).
+The search body returns a `results` array. Each hit has `doc_id` and `score`.
+
+## From an application
+
+Install an SDK, set `KOSHA_HOST` and `KOSHA_API_KEY`, and write ordinary documents. The same code runs against managed Kosha and a self-hosted server.
+
+```bash
+pip install kosha-client          # or: npm install @decover/kosha
+                                  # or: go get github.com/decover-tech/kosha/clients/go
+export KOSHA_HOST=http://localhost:8080 KOSHA_API_KEY=sk-kosha-dev
+```
+
+```python
+from kosha_client import F, Kosha
+
+docs = Kosha().namespace("demo")
+docs.upsert([{"id": "1", "title": "breach of contract", "status": "open"}])
+print(docs.search("breach", filter=F.eq("status", "open"))["hits"])
+```
+
+No flush is needed before reading. TypeScript and Go are the same calls ([clients/examples/quickstart](clients/examples/quickstart)); the contract is [clients/SDK.md](clients/SDK.md). For a durable self-hosted server that generates its credentials and writes them out for the SDKs, run [deploy/selfhost/bootstrap.sh](deploy/selfhost). The CLI walkthrough is [docs/quickstart.md](docs/quickstart.md).
 
 ## Benchmarks
 

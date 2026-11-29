@@ -16,7 +16,7 @@ secrets, so do not ship them to a browser.
 
 | SDK | API | kosha-server |
 |---|---|---|
-| 0.x (preview) | `/v1` | any server with `/v1`; error codes and `retryable` need API contract 0.10.0 or later (#350) |
+| 0.2 (preview) | `/v1` | any server with `/v1`; error codes and `retryable` need API contract 0.10.0 or later (#350) |
 
 Older servers still work: errors without a `code` surface as `code:
 "unknown"` (or the tenant-limit `reason`), and retries fall back to the
@@ -31,33 +31,47 @@ npm install @decover/kosha
 ## Use
 
 ```ts
-import { Kosha, KoshaError } from "@decover/kosha";
+import { F, Kosha } from "@decover/kosha";
 
-// apiKey defaults to $KOSHA_API_KEY, baseUrl to $KOSHA_HOST.
-const kosha = new Kosha({ baseUrl: "https://kosha.example.com", apiKey: process.env.KOSHA_API_KEY });
-
-await kosha.createNamespace("docs", {
-  fields: {
-    title: { type: "text", stored: true, indexed: true },
-    tag: { type: "keyword", stored: true, indexed: true },
-  },
-});
-const docs = kosha.namespace("docs");
+// baseUrl defaults to $KOSHA_HOST, apiKey to $KOSHA_API_KEY.
+const kosha = new Kosha();
+const docs = kosha.namespace("docs", { types: { status: "keyword" } }); // sends nothing
+await docs.create(); // repeatable
 
 await docs.upsert([
-  { id: "1", fields: [{ name: "title", field_type: "Text", value: "hello world" }, { name: "tag", field_type: "Keyword", value: "a" }] },
+  { id: "1", title: "breach of contract", status: "open", year: 2024 },
+  { id: "2", title: "merger antitrust review", status: "closed", year: 2023 },
 ]);
+await docs.update({ id: "1", year: 2025 }); // merge; other fields kept
 
-const page = await docs.search({ query_text: "hello", max_results: 10 });
-console.log(page.total_hits, page.results?.map((h) => h.doc_id));
+const { hits, total, totalExact, diagnostics } = await docs.search("breach", {
+  filter: F.allOf(F.eq("status", "open"), F.range("year", { gte: 2020 })),
+  limit: 10,
+});
+for (const h of hits) console.log(h.id, h.score, h.document.title);
+
+await docs.get("2");               // the document, or undefined
+await docs.count(F.eq("status", "open")); // { count, exact }
+await docs.delete(["2"]);
 ```
 
-Bodies use the wire's snake_case names, exactly as in the OpenAPI document.
+Documents are plain objects with an `id`; the value decides the stored type
+(string: text, number, boolean, `Date`, numeric array of 8+: vector, other
+arrays and objects: keyword JSON) unless `types` declares it. The whole
+contract, shared with Python and Go, is [SDK.md](../SDK.md). Also:
+`semanticSearch`, `hybridSearch`, `aggregate`, `iterate`, `searchMany`,
+`bulkUpsert`, `createBranch` / `listBranches` / `deleteBranch`.
+
+### The wire-level handle: `ns.native`
+
+`docs.native` takes the wire's field arrays and snake_case bodies exactly as in
+the OpenAPI document (`upsert`, `merge`, `search`, `searchAll`, `bulkIndex`,
+...), and `kosha.request()` reaches any route. The examples below use it.
 
 ### Every hit: `searchAll`
 
 ```ts
-for await (const hit of docs.searchAll({ query_text: "", filter: { term: { tag: "a" } }, sort: [{ tag: { order: "asc" } }] }, { pageSize: 500 })) {
+for await (const hit of docs.native.searchAll({ query_text: "", filter: { term: { tag: "a" } }, sort: [{ tag: { order: "asc" } }] }, { pageSize: 500 })) {
   console.log(hit.doc_id);
 }
 ```
@@ -76,7 +90,7 @@ or hybrid bodies are rejected with `KoshaConfigError`.
 ### Many documents: `bulkIndex`
 
 ```ts
-const result = await docs.bulkIndex(generateDocs(), { maxDocsPerBatch: 500, maxBytesPerBatch: 8 << 20, concurrency: 2 });
+const result = await docs.native.bulkIndex(generateDocs(), { maxDocsPerBatch: 500, maxBytesPerBatch: 8 << 20, concurrency: 2 });
 // { indexed, batches, failures: [{ batchIndex, ids, error }] }
 ```
 
@@ -145,7 +159,7 @@ publisher be configured only on a package that already exists
 2. Create a granular access token that can publish `@decover/kosha` only,
    with a short expiry, and store it as the `NPM_TOKEN` secret of the
    `npm` environment in the GitHub repository.
-3. Push the `clients/typescript/v0.1.0` tag. The job falls back to the token.
+3. Push the `clients/typescript/v0.2.0` tag. The job falls back to the token.
 4. On npmjs.com, add the trusted publisher: repository `decover-tech/kosha`,
    workflow `release-clients.yml`, environment `npm`.
 5. Revoke the token and delete the `NPM_TOKEN` secret. Later tags publish on

@@ -38,6 +38,38 @@ npx @openapitools/openapi-generator-cli generate \
   -o clients/python/kosha_client/stubs
 ```
 
+## Native SDK: `Kosha` and ordinary documents
+
+```python
+from kosha_client import F, Kosha
+
+kosha = Kosha()  # KOSHA_HOST and KOSHA_API_KEY
+docs = kosha.namespace("docs", types={"status": "keyword"})  # sends nothing
+docs.create()  # repeatable
+
+docs.upsert([
+    {"id": "1", "title": "breach of contract", "status": "open", "year": 2024},
+    {"id": "2", "title": "merger antitrust review", "status": "closed", "year": 2023},
+])
+docs.update({"id": "1", "year": 2025})  # merge; other fields kept
+
+result = docs.search("breach", filter=F.all_of(F.eq("status", "open"), F.range_("year", gte=2020)))
+for hit in result["hits"]:
+    print(hit["id"], hit["score"], hit["document"]["title"])
+result["total_exact"], result["diagnostics"]  # lower-bound totals, degradation signals
+
+docs.get("2")                        # the document, or None
+docs.count(F.eq("status", "open"))   # {"count": ..., "exact": ...}
+docs.delete(["2"])
+```
+
+`AsyncKosha` is the same API with `await` (`async with AsyncKosha() as kosha:`).
+Also: `semantic_search`, `hybrid_search`, `aggregate`, `iterate`, `search_many`,
+`bulk_upsert`, `create_branch` / `list_branches` / `delete_branch`, and
+`docs.native` for wire-level calls. The contract, shared with the TypeScript and
+Go SDKs, is [SDK.md](../SDK.md). `KoshaClient` below is the OpenSearch
+compatibility adapter for existing OpenSearch code.
+
 ## Current state
 
 Phase 1 ships with a lightweight hand-written client (`client.py`) that directly calls the
@@ -375,6 +407,24 @@ replaces its old document. A file with an unchanged `content_sha256` is skipped;
 re-indexes it anyway. With `--per-page`, pages beyond a shortened file's new length are deleted.
 
 ## Changelog
+
+### 0.5.0
+
+- `Kosha` / `AsyncKosha` and immutable `Namespace` / `AsyncNamespace` handles: ordinary
+  documents in and out, the contract shared with the TypeScript and Go SDKs
+  (`clients/SDK.md`, #591-#593). `upsert`, `update` (merge), `bulk_upsert`, `get`, `delete`,
+  `delete_where`, `search`, `semantic_search`, `hybrid_search`, `count` (exact or lower
+  bound), `aggregate`, `iterate`, `search_many` (bounded, ordered, per-query errors), branch
+  helpers, and `ns.native` for wire-level calls. Filter and aggregation builders in
+  `kosha_client.F`.
+- Search results keep every server diagnostic (`consistency_fallback`, kNN degradation,
+  rerank degradation, rank details, timings) (#594).
+- `KoshaClient` (OpenSearch compatibility) no longer fails silently: unstorable `_source`
+  values, `put_mapping`, `put_settings` and `close` emit `KoshaCompatibilityWarning` (an error
+  with `KOSHA_COMPAT_STRICT=1`); `indices.flush` reaches the server; search responses carry
+  `kosha` diagnostics and `_rank_details` (#594).
+- Breaking: `kosha_client.Namespace` is now the ordinary-document handle; the wire-level
+  class is `NativeNamespace` (and `AsyncNativeNamespace`).
 
 ### 0.4.0
 

@@ -39,7 +39,7 @@ from .async_client import AsyncKoshaClient
 from .async_client import AsyncNamespace as AsyncNativeNamespace
 from .async_transport import AsyncTransport
 from .client import KoshaClient
-from .native import AsyncSearchIterator, BulkError, KoshaConfigError
+from .native import AsyncSearchIterator, BulkError, KoshaCompatibilityWarning, KoshaConfigError
 from .native import Namespace as NativeNamespace
 from .sdk import AsyncKosha, AsyncNamespace, Kosha, Namespace
 from .transport import KoshaRequestError
@@ -58,6 +58,7 @@ __all__ = [
     "F",
     "Kosha",
     "KoshaClient",
+    "KoshaCompatibilityWarning",
     "KoshaConfigError",
     "KoshaRequestError",
     "Namespace",

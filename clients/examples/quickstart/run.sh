@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Runs the three quickstarts in clean projects against $KOSHA_HOST with
+# $KOSHA_API_KEY.
+#
+#   run.sh published [SDK...]  install what PyPI, npm and the Go proxy serve
+#                              (the versions in this checkout's package metadata,
+#                              i.e. SDK.md's compatibility matrix)
+#   run.sh checkout [SDK...]   install this checkout's SDKs instead
+#
+# SDK is python, typescript or go (default: all three).
+#
+# Nothing else is used: no source tree on the import path, no Rust, no flush.
+set -euo pipefail
+MODE="${1:-published}"
+shift || true
+SDKS="${*:-python typescript go}"
+want() { case " $SDKS " in *" $1 "*) return 0 ;; esac; return 1; }
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CLIENTS="$(cd "$HERE/../.." && pwd)"
+: "${KOSHA_HOST:?set KOSHA_HOST}" "${KOSHA_API_KEY:?set KOSHA_API_KEY}"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+PY_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$CLIENTS/python/pyproject.toml")"
+TS_VERSION="$(node -p "require('$CLIENTS/typescript/package.json').version")"
+GO_VERSION="$(sed -n 's/^const Version = "\(.*\)"$/\1/p' "$CLIENTS/go/version.go")"
+
+if want python; then
+echo "--- python ($MODE)"
+python3 -m venv "$WORK/py"
+if [ "$MODE" = published ]; then "$WORK/py/bin/pip" install -q "kosha-client==$PY_VERSION"
+else "$WORK/py/bin/pip" install -q "$CLIENTS/python"; fi
+(cd "$WORK" && "$WORK/py/bin/python" "$HERE/python/quickstart.py")
+fi
+
+if want typescript; then
+echo "--- typescript ($MODE)"
+mkdir "$WORK/ts" && cp "$HERE/typescript/"* "$WORK/ts/"
+if [ "$MODE" = published ]; then (cd "$WORK/ts" && npm install --no-audit --no-fund -q "@decover/kosha@$TS_VERSION")
+else
+  (cd "$CLIENTS/typescript" && npm ci --no-audit --no-fund -q && npm run -s build && npm pack -q --pack-destination "$WORK" >/dev/null)
+  (cd "$WORK/ts" && npm install --no-audit --no-fund -q "$WORK"/decover-kosha-*.tgz)
+fi
+(cd "$WORK/ts" && node quickstart.mjs)
+fi
+
+if want go; then
+echo "--- go ($MODE)"
+mkdir "$WORK/go" && cp "$HERE/go/"* "$WORK/go/"
+(
+cd "$WORK/go"
+if [ "$MODE" = published ]; then go mod edit -require="github.com/decover-tech/kosha/clients/go@v$GO_VERSION"
+else go mod edit -replace="github.com/decover-tech/kosha/clients/go=$CLIENTS/go"; fi
+GOFLAGS=-mod=mod go run .
+)
+fi
+echo "quickstarts passed: $SDKS ($MODE)"

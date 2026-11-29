@@ -1,6 +1,6 @@
 {
   "name": "@decover/kosha",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "TypeScript client for the Kosha search engine's /v1 HTTP API",
   "license": "Apache-2.0",
   "author": "DecoverAI <engineering@decoverai.com>",

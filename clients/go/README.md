@@ -18,37 +18,55 @@ the checked-in OpenAPI document (`api/openapi/v1/kosha.openapi.json`).
 
 | SDK | API | kosha-server | Go |
 |---|---|---|---|
-| 0.x (preview) | `/v1` | any server with `/v1`; error codes and `retryable` need API contract 0.10.0 or later (#350) | 1.25+ |
+| 0.2 (preview) | `/v1` | any server with `/v1`; error codes and `retryable` need API contract 0.10.0 or later (#350) | 1.25+ |
 
 ## Use
 
 ```go
 ctx := context.Background()
-// The key and URL default to $KOSHA_API_KEY and $KOSHA_HOST.
-c, err := kosha.NewClient(kosha.WithBaseURL("https://kosha.example.com"), kosha.WithAPIKey(key))
+// The URL and key default to $KOSHA_HOST and $KOSHA_API_KEY.
+c, err := kosha.NewClient()
 if err != nil { ... }
+docs := c.Namespace("docs", kosha.WithTypes(map[string]string{"status": "keyword"})) // sends nothing
+_, err = docs.Create(ctx, nil, true) // repeatable
 
-_, err = c.CreateNamespace(ctx, "docs", &kosha.NamespaceSchema{
-	Fields: &map[string]kosha.FieldSchema{
-		"title": {Type: kosha.Ptr("text"), Stored: kosha.Ptr(true), Indexed: kosha.Ptr(true)},
-		"tag":   {Type: kosha.Ptr("keyword"), Stored: kosha.Ptr(true), Indexed: kosha.Ptr(true)},
-	},
+_, err = docs.Upsert(ctx, []kosha.Doc{
+	{"id": "1", "title": "breach of contract", "status": "open", "year": 2024},
+	{"id": "2", "title": "merger antitrust review", "status": "closed", "year": 2023},
 })
-docs := c.Namespace("docs")
+_, err = docs.Update(ctx, []kosha.Doc{{"id": "1", "year": 2025}}) // merge
 
-_, err = docs.Upsert(ctx, []kosha.Document{{Id: "1", Fields: []kosha.Field{
-	{Name: "title", FieldType: kosha.FieldTypeText, Value: "hello world"},
-	{Name: "tag", FieldType: kosha.FieldTypeKeyword, Value: "a"},
-}}})
+res, err := docs.Search(ctx, "breach", kosha.SearchOptions{
+	Filter: kosha.AllOf(kosha.Eq("status", "open"), kosha.Range("year", kosha.Bounds{Gte: 2020})),
+	Limit:  10,
+})
+for _, h := range res.Hits {
+	fmt.Println(h.ID, *h.Score, h.Document["title"])
+}
+doc, found, err := docs.Get(ctx, "2")
+n, err := docs.Count(ctx, kosha.Eq("status", "open"), true) // n.Count, n.Exact
+```
 
-page, err := docs.Search(ctx, kosha.SearchRequest{QueryText: "hello", MaxResults: kosha.Ptr[int64](10)})
+The whole contract, shared with Python and TypeScript, is [SDK.md](../SDK.md).
+Also: `SemanticSearch`, `HybridSearch`, `Aggregate`, `Iterate`, `SearchMany`,
+`BulkUpsert`, `CreateBranch` / `ListBranches` / `DeleteBranch`.
+
+### The wire-level handle: `NativeNamespace`
+
+`docs.Native()` (or `c.NativeNamespace("docs")`) takes generated wire types
+(`[]kosha.Document`, `kosha.SearchRequest`), and `c.Do` reaches any route. The
+examples below use it.
+
+```go
+wire := docs.Native()
+page, err := wire.Search(ctx, kosha.SearchRequest{QueryText: "hello", MaxResults: kosha.Ptr[int64](10)})
 ```
 
 ### Every hit: `SearchAll`
 
 ```go
 req := kosha.SearchRequest{Sort: &[]map[string]any{{"tag": map[string]any{"order": "asc"}}}}
-for hit, err := range docs.SearchAll(ctx, req, 500) {
+for hit, err := range wire.SearchAll(ctx, req, 500) {
 	if err != nil { return err }
 	fmt.Println(*hit.DocId)
 }
@@ -66,7 +84,7 @@ iteration is yielded exactly once, in sort order; this is not a snapshot.
 ### Many documents: `BulkIndex`
 
 ```go
-res, err := docs.BulkIndex(ctx, documents, kosha.BulkOptions{MaxDocsPerBatch: 500, Concurrency: 2})
+res, err := wire.BulkIndex(ctx, documents, kosha.BulkOptions{MaxDocsPerBatch: 500, Concurrency: 2})
 var be *kosha.BulkError
 if errors.As(err, &be) { /* be.Result.Failures[i].IDs, .Err */ }
 ```

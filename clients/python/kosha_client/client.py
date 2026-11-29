@@ -2313,11 +2313,11 @@ class IndexOps:
             "indices.put_mapping is not applied: Kosha infers field types from documents; "
             "declare types with Namespace.put_schema or the native facade's types="
         )
-        return {"acknowledged": True}
+        return {"acknowledged": False}
 
     def put_settings(self, index: str, body: dict, **params: Any) -> dict:
         native.compat_unsupported("indices.put_settings is not applied: Kosha has no index settings")
-        return {"acknowledged": True}
+        return {"acknowledged": False}
 
     def refresh(self, index: str | None = None, **params: Any) -> dict:
         """Make every write to ``index`` searchable now (one ``/flush``)."""
@@ -2459,7 +2459,7 @@ class IndexOps:
     def close(self, index: str, **params: Any) -> dict:
         native.compat_unsupported(f"indices.close({index!r}) is not applied: Kosha has no closed indices")
         return {
-            "acknowledged": True,
-            "shards_acknowledged": True,
-            "indices": {index: {"closed": True}},
+            "acknowledged": False,
+            "shards_acknowledged": False,
+            "indices": {index: {"closed": False}},
         }
