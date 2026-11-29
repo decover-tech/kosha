@@ -1,0 +1,36 @@
+# Public HTTPS ALB Ingress for the multi-tenant SaaS API (api.getkosha.dev).
+#
+# k8s/saas includes components/internal-tls (KOSHA_INTERNAL_TLS=required), so
+# kosha-service:8080 terminates HTTPS; the ALB connects to pods over HTTPS and
+# health-checks /healthz over HTTPS.
+#
+# The ACM certificate ARN (and any non-default hostname) is patched at deploy
+# time by .github/actions/deploy-eks from GitHub Environment secrets — never
+# committed to git.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kosha-api-ingress
+  namespace: kosha
+  annotations:
+    kubernetes.io/ingress.class: alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80},{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    alb.ingress.kubernetes.io/backend-protocol: HTTPS
+    alb.ingress.kubernetes.io/healthcheck-protocol: HTTPS
+    alb.ingress.kubernetes.io/healthcheck-path: /healthz
+    alb.ingress.kubernetes.io/load-balancer-attributes: idle_timeout.timeout_seconds=120
+spec:
+  rules:
+    - host: api.getkosha.dev
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: kosha-service
+                port:
+                  number: 8080

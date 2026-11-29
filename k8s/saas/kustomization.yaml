@@ -27,6 +27,7 @@ namespace: kosha
 
 resources:
   - ../base
+  - ingress.yaml
 
 components:
   - ../components/internal-tls

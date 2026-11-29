@@ -335,11 +335,7 @@ jobs:
   deploy-production:
     name: Deploy to EKS (production)
     needs: merge
-    # Temporarily disabled — staging deploy is still being validated end to
-    # end, and production doesn't have its own AWS role/EKS access (or its
-    # own ARC runner — prod-runner-kosha doesn't exist yet) set up yet.
-    # Restore `startsWith(github.ref, 'refs/tags/v')` once that's done.
-    if: false
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: prod-runner-kosha
     environment: production
     permissions:
@@ -350,6 +346,7 @@ jobs:
       - uses: ./.github/actions/deploy-eks
         with:
           environment: production
+          overlay: saas
           image_tag: ${{ github.ref_name }}
           aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
           database_url: ${{ secrets.KOSHA_DATABASE_URL }}
@@ -361,6 +358,12 @@ jobs:
           s3_prefix: ${{ secrets.KOSHA_S3_PREFIX }}
           irsa_role_arn: ${{ secrets.KOSHA_IRSA_ROLE_ARN }}
           aws_region: ${{ secrets.KOSHA_AWS_REGION }}
+          stripe_api_key: ${{ secrets.KOSHA_STRIPE_API_KEY }}
+          stripe_webhook_secret: ${{ secrets.KOSHA_STRIPE_WEBHOOK_SECRET }}
+          console_secret_key: ${{ secrets.KOSHA_CONSOLE_SECRET_KEY }}
+          kms_key_id: ${{ secrets.KOSHA_S3_SSE_KMS_KEY_ID }}
+          api_acm_cert_arn: ${{ secrets.KOSHA_API_ACM_CERT_ARN }}
+          api_host: ${{ secrets.KOSHA_API_HOST }}
 
   # The API contract as release assets (#350, ADR-350 §d "Publishing"): on a
   # `v*` tag, create the GitHub Release if none exists yet and attach both
