@@ -1,6 +1,6 @@
 # Benchmarks
 
-How the numbers in the README were produced, which comparisons do not exist yet, and how to rerun both harnesses. Every figure on this page is copied from [scripts/bench/bm25_scale/RESULTS.md](../scripts/bench/bm25_scale/RESULTS.md) or from [DESIGN.md](../DESIGN.md). Nothing here was filled in by guesswork.
+How the numbers in the README were produced, which comparisons do not exist yet, and how to rerun both harnesses. The Kosha rows and the August OpenSearch rows are copied from [scripts/bench/bm25_scale/RESULTS.md](../scripts/bench/bm25_scale/RESULTS.md) or from [DESIGN.md](../DESIGN.md). The 2026-11-29 same-corpus rows are copied from the benchmark workflow logs named in that table. Nothing here was filled in by guesswork.
 
 ## What to quote
 
@@ -48,9 +48,22 @@ The "cold" phase only calls `POST /_cache/clear`. There was no node-shell access
 
 Do not subtract these from the MS MARCO rows.
 
-### Same-corpus OpenSearch and Elasticsearch — not measured yet
+### Same-corpus OpenSearch and Elasticsearch
 
-The scale workflow can now load the same 10M MS MARCO corpus the Kosha rows used (`s3://decoverai-bench-corpus-cache/msmarco-10m`, the `segment` text and `queries.txt`) onto one `m7i.8xlarge` and measure OpenSearch 3.10.1 and Elasticsearch 9.5.7 with the same open-loop client as `query_bench.py`. No latency from that path is in this file. The commands below are what to dispatch.
+Recorded 2026-11-29 on one `m7i.8xlarge`, the same 10M MS MARCO corpus (`s3://decoverai-bench-corpus-cache/msmarco-10m`), the same `queries.txt` (1,677 queries), open-loop 8 QPS, top 10, 1,800 seconds per phase, ids only (`_source: false`). Client latency is `query_bench.py`'s percentile. 14,401 requests, 0 errors, 0 zero-hit responses in every phase. Request-cache hit deltas were 0 in every phase, including the defaults phases, so those two phases are not a result-cache comparison. Kosha's cache-on row above is a result-cache hit path.
+
+| Engine | Phase | p50 | p90 | p99 | Run |
+| --- | --- | ---: | ---: | ---: | --- |
+| OpenSearch 3.10.1 | warm, request cache off | 6.6 ms | 8.6 ms | 10.7 ms | [46225911925](https://github.com/decover-tech/kosha/actions/runs/46225911925) |
+| OpenSearch 3.10.1 | warm, request cache at default | 6.4 ms | 8.4 ms | 10.6 ms | 46225911925 |
+| Elasticsearch 9.5.7 | warm, request cache off | 6.4 ms | 9.8 ms | 13.3 ms | [46230873683](https://github.com/decover-tech/kosha/actions/runs/46230873683) |
+| Elasticsearch 9.5.7 | warm, request cache at default | 6.4 ms | 9.7 ms | 13.2 ms | 46230873683 |
+
+One node, heap `-Xms31g -Xmx31g`, 8 primary shards, 0 replicas, `refresh_interval: -1`, one refresh, then `_forcemerge?max_num_segments=1`. BM25 `k1=1.2` / `b=0.75`. Analyzer `kosha_standard` (whitespace, lowercase, ASCII edge punctuation), not Lucene's `standard` analyzer. Security off. The query cache stayed at the engine default. Translog durability and the codec stayed at the engine default.
+
+OpenSearch store size 19.93 GB, bulk 174.1 s, refresh 3.5 s, force-merge 103.2 s. Both force-merge calls reported 8/8 shards successful, and `_stats` still said 175 segments. Elasticsearch store size 9.88 GB, bulk 160.2 s, refresh 3.2 s, force-merge 73.0 s, 8 segments. Elasticsearch refused `search.concurrent_segment_search.enabled` (not a recognized persistent setting). OpenSearch accepted `search.concurrent_segment_search.mode=all`. Lucene versions reported by the nodes: OpenSearch 10.6.0, Elasticsearch 10.5.2.
+
+These rows are not the same boot as Kosha run 44892212058. No `suite=bm25` re-run was in this campaign. Kosha's published index is about 200 segments and a 48 GiB in-process segment cache. These engines use a 31 GiB heap and the page cache, and OpenSearch was still on 175 segments. Ranking was not compared. The August table above is a different corpus and a different cluster.
 
 Both engines, one node, heap `-Xms31g -Xmx31g` (the compressed-oops ceiling; the rest of the 128 GiB is the page cache). Index: 8 primary shards, 0 replicas, `refresh_interval: -1` for the load and for the measured window, one `_refresh`, then `_forcemerge?max_num_segments=1` (one segment per shard). BM25 `k1=1.2` / `b=0.75`. Analyzer `kosha_standard`: whitespace, lowercase, ASCII punctuation stripped from token edges, empty tokens dropped — Kosha's `standard` chain, not Lucene's `standard` analyzer. Translog durability and the codec stay at each engine's default. Security is off. `search.concurrent_segment_search` is set to OpenSearch `mode=all` and Elasticsearch `enabled=true`; with one segment per shard that setting does not add threads inside a shard, and the 8 shards are the per-query parallelism. A refusal from either engine is stored on `load.json` and the run continues.
 
@@ -60,31 +73,29 @@ Client latency is `query_bench.py`'s open loop and its percentile, including the
 
 List-price assumptions recorded on `load.json`, not a bill: `m7i.8xlarge` Linux on-demand in us-east-1 at $1.6128/hour (public price on 2026-11-28); the harness's 1,000 GB root volume; gp3 at $0.08/GB-month (the rate cited in [docs/research/389-cost-tiering.md](research/389-cost-tiering.md)), which is $80/month for that volume. Index bytes are filled in by the run. Multiplying them by $0.08 is still a list price.
 
-Dispatch from a checkout that contains this workflow (GitHub runs `workflow_dispatch` from the workflow file on the selected ref; the new `suite` values are not on `main` until this change is merged). Same machine, one campaign, `keep_vm` until the last run. `duration=1800` is the 30-minute phase behind the Kosha rows above. `suite=lucene` runs both engines in one job and can fill the 350-minute limit at that duration, so dispatch them separately.
+Same machine, one campaign, `keep_vm` until the last run. `duration=1800` is the 30-minute phase behind the Kosha rows and behind the 2026-11-29 rows. `suite=lucene` runs both engines in one job and can fill the 350-minute limit at that duration, so the runs above were dispatched separately.
 
 ```bash
-gh workflow run benchmark.yml --ref <ref-with-this-change> \
+gh workflow run benchmark.yml --ref main \
   -f suite=bm25 -f mode=restore -f bm25_docs=10m \
   -f qps=8 -f duration=1800 -f warm_gate=queries -f return_fields=ids \
   -f keep_vm=true
 
-gh workflow run benchmark.yml --ref <ref-with-this-change> \
+gh workflow run benchmark.yml --ref main \
   -f suite=opensearch -f qps=8 -f duration=1800 \
   -f return_fields=ids -f keep_vm=true
 
-gh workflow run benchmark.yml --ref <ref-with-this-change> \
+gh workflow run benchmark.yml --ref main \
   -f suite=elasticsearch -f qps=8 -f duration=1800 \
   -f return_fields=ids -f keep_vm=false
 ```
 
 `suite=none` with `keep_vm` left false tears a kept VM down. Shard count defaults to 8 (`LUCENE_SHARDS` on `run_lucene.sh`); it is not a workflow input.
 
-When those runs exist, copy p50/p90/p99, errors, the `load.json` settings, and the Actions run ids into the table at the top of this page. Until then the Kosha rows stay the November measurements (run 44892212058) and the OpenSearch rows above stay the August synthetic corpus.
-
-Fairness, written down so a later table does not skip it:
+Fairness, for anyone quoting the 2026-11-29 table next to the November Kosha rows:
 
 - Kosha's cited warm row is a different boot (Actions run 44892212058). Re-run `suite=bm25` in the same campaign for a same-day pair. That November run waited for `/readyz` after a preload and may have returned stored fields; the commands above use `warm_gate=queries` and `return_fields=ids`, which is what the Lucene phases copy.
-- Kosha scores its ~200 segments in parallel. Eight force-merged shards give OpenSearch and Elasticsearch eight search threads per query. One shard would be single-threaded after this force-merge. Thirty-two shards would be one per vCPU on about 10 GB of text. Eight is the harness default, not a tuned result.
+- Kosha scores its ~200 segments in parallel. The harness asks for 8 shards force-merged to 1 segment each. Elasticsearch got there (8 segments). OpenSearch's two force-merge calls both reported 8/8 shards successful and `_stats` still said 175 segments, so that run could also search inside a shard (`mode=all` was accepted). Eight shards is the harness default, not a tuned result.
 - Kosha's bench pins a 48 GiB segment cache inside the process. The Lucene heap is 31 GiB, with the page cache holding the index. Same machine, different split.
 - Replicas are 0 because the node is alone. The August row's replica and its 2× `r8g.large.search` domain do not apply.
 - Ranking is not compared. The analyzer is aligned with Kosha `standard` so the token stream is the same kind of work, not so the top-10 ids match.
@@ -96,7 +107,7 @@ turbopuffer's full-text figures (warm 13/18/29 ms, cold 316/381/559 ms) are for 
 
 ### Elasticsearch
 
-Not measured. No Elasticsearch latency number is checked in. The scale workflow's `suite=elasticsearch` runs Elasticsearch 9.5.7 on the same corpus; that run has not been dispatched.
+Measured 2026-11-29. The same-corpus table above is run [46230873683](https://github.com/decover-tech/kosha/actions/runs/46230873683), Elasticsearch 9.5.7, single node. The image is Elastic License 2.0 and is pulled at runtime, not vendored.
 
 ### Cost
 
