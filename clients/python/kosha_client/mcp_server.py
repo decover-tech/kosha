@@ -3,42 +3,232 @@
 Exposes ``AgentTools`` as MCP tools over stdio (the default, for Claude
 Desktop, Claude Code, Cursor) or streamable HTTP. Needs the ``mcp`` extra:
 ``pip install 'kosha-client[mcp]'``. Configure with ``KOSHA_HOST``,
-``KOSHA_API_KEY`` and optionally ``KOSHA_NAMESPACE``; a ``read``-scoped key
-is enough unless ``--allow-writes`` is given.
+``KOSHA_API_KEY`` and optionally ``KOSHA_NAMESPACE`` (the default `index`);
+a ``read``-scoped key is enough unless ``--allow-writes`` is given.
+
+``--transport http --auth oauth`` is the hosted, multi-tenant mode (#624):
+an OAuth protected resource where each caller's access token is swapped for
+its own tenant key. See ``kosha_client/mcp_hosted.py``.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextvars
+import functools
 import ipaddress
 import os
-from typing import Any
+from typing import Any, Callable
 
 from .agent import DEFAULT_MAX_RESULTS, AgentTools
+from .native import KoshaConfigError
+from .transport import KoshaRequestError
 
 INSTRUCTIONS = """\
-Kosha is a search engine over the user's documents. Start with `search`
+Kosha is a search engine over the user's documents, kept in named indexes
+(`list_indexes`; every search tool takes an `index`). Start with `search`
 (keywords, BM25) or `semantic_search` (meaning, vectors); narrow with
 `filter` (exact field conditions, e.g. {"prefix": {"path": "/contracts/2024/"}})
 or `glob` (paths, e.g. "/contracts/**/*.pdf"), and size result sets with
 `count` / `aggregate` before paging through them. Every hit has an `id` and,
 when indexed with one, a `path`. Long field values are cut to a snippet
 (`truncated_fields` names them); `read` returns the full text, or a line,
-page or byte range of it."""
+page or byte range of it. A failed call starts with a stable code:
+`payment_required` and `quota_exceeded` carry a billing link to give the
+user; `not_found`, `invalid_query` and `invalid_argument` mean fix the call."""
 
 READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
+WRITES = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
+DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}
+
+# OAuth scopes (hosted mode): what a token must carry to call each tool.
+SCOPE_READ = "kosha:read"
+SCOPE_WRITE = "kosha:write"
+SCOPE_BILLING = "kosha:billing"
+SCOPES = [SCOPE_READ, SCOPE_WRITE, SCOPE_BILLING]
+
+# Server error codes (docs/api/errors.md) folded into `quota_exceeded`.
+_QUOTA_CODES = {
+    "namespace_quota_exceeded",
+    "doc_quota_exceeded",
+    "storage_quota_exceeded",
+    "vector_dims_exceeded",
+}
+
+_CURRENT: contextvars.ContextVar[AgentTools] = contextvars.ContextVar("kosha_agent_tools")
 
 
-def build_server(tools: AgentTools, allow_writes: bool = False, **settings: Any):
-    """An ``mcp`` ``FastMCP`` server whose tools call ``tools``."""
+def _tools() -> AgentTools:
+    return _CURRENT.get()
+
+
+class ToolDenied(Exception):
+    """A call refused before reaching Kosha: ``code`` is the stable code."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def error_code(error: Exception) -> str:
+    """The stable tool error code for a failed call."""
+    if isinstance(error, KoshaConfigError):
+        return "invalid_argument"
+    if not isinstance(error, KoshaRequestError):
+        return "internal"
+    code = error.code or ""
+    details = error.info.get("details") or {}
+    reason = error.info.get("reason") or details.get("reason") or ""
+    status = error.status_code
+    if code == "payment_required" or status == 402:
+        return "payment_required"
+    if code in _QUOTA_CODES or reason in _QUOTA_CODES:
+        return "quota_exceeded"
+    if code == "payload_too_large" and details.get("scope") == "tenant":
+        return "quota_exceeded"
+    if code in ("not_found", "namespace_not_found") or status == 404:
+        return "not_found"
+    if code == "invalid_query":
+        return "invalid_query"
+    if code == "already_exists":
+        return "already_exists"
+    if status in (400, 413, 422):
+        return "invalid_argument"
+    if status == 401:
+        return "unauthenticated"
+    if status == 403:
+        return "permission_denied"
+    if status == 429:
+        return "rate_limited"
+    if status in (0, 502, 503, 504) or error.retryable:
+        return "unavailable"
+    return "internal"
+
+
+def tool_error(error: Exception, tools: AgentTools | None, billing_url: str | None = None):
+    """``error`` as an MCP tool result: ``isError``, text starting with the
+    stable code, and the same facts as ``structuredContent["error"]``. A
+    billing or quota refusal carries a Checkout link to pay or upgrade."""
+    from mcp.types import CallToolResult, TextContent
+
+    code = getattr(error, "code", None) if isinstance(error, ToolDenied) else error_code(error)
+    message = getattr(error, "message", None) or getattr(error, "error", None) or str(error)
+    out: dict[str, Any] = {"code": code, "message": message}
+    if isinstance(error, KoshaRequestError):
+        details = error.info.get("details") or {}
+        for key in ("reason", "plan", "state", "limit", "meter", "used", "included"):
+            value = details.get(key, error.info.get(key))
+            if value is not None:
+                out[key] = value
+        if error.retry_after_ms is not None and code in ("rate_limited", "unavailable"):
+            out["retry_after_ms"] = error.retry_after_ms
+        if error.request_id:
+            out["request_id"] = error.request_id
+    lines = [f"{code}: {message}"]
+    if code in ("payment_required", "quota_exceeded"):
+        url = _checkout_url(tools) or billing_url
+        if url:
+            out["checkout_url"] = url
+            what = "Add a payment method" if code == "payment_required" else "Upgrade the plan"
+            lines.append(f"{what} at {url}")
+        if "limit" in out:
+            lines.append(f"Limit: {out['limit']}")
+    elif code == "rate_limited" and "retry_after_ms" in out:
+        lines.append(f"Retry after {out['retry_after_ms']} ms.")
+    return CallToolResult(
+        content=[TextContent(type="text", text="\n".join(lines))],
+        structuredContent={"error": out},
+        isError=True,
+    )
+
+
+def _checkout_url(tools: AgentTools | None) -> str | None:
+    # Checkout is open to every tenant whatever it owes (billing never
+    # gates it), so it works for the very refusal being reported.
+    if tools is None:
+        return None
+    try:
+        return tools.billing_link("checkout").get("url")
+    except Exception:  # noqa: BLE001 - the original error is what matters
+        return None
+
+
+Resolver = Callable[[str], AgentTools]
+
+
+def _fixed(tools: AgentTools) -> Resolver:
+    return lambda _scope: tools
+
+
+def oauth_resolver(tools_for_key: Callable[[str], AgentTools]) -> Resolver:
+    """Hosted mode: the caller's token must carry the tool's scope, and
+    calls go out with the tenant key its grant was swapped for."""
+    from mcp.server.auth.middleware.auth_context import get_access_token
+
+    def resolve(scope: str) -> AgentTools:
+        token = get_access_token()
+        api_key = getattr(token, "api_key", None)
+        if token is None or not api_key:
+            raise ToolDenied("unauthenticated", "no valid access token")
+        if scope not in token.scopes:
+            raise ToolDenied(
+                "permission_denied",
+                f"this connection was not granted `{scope}`; reconnect and approve it",
+            )
+        return tools_for_key(api_key)
+
+    return resolve
+
+
+def build_server(
+    tools: AgentTools | None,
+    allow_writes: bool = False,
+    *,
+    resolver: Resolver | None = None,
+    billing_url: str | None = None,
+    **settings: Any,
+):
+    """An ``mcp`` ``FastMCP`` server whose tools call ``tools`` (or, in
+    hosted mode, the ``AgentTools`` ``resolver`` returns for each call)."""
+    import anyio
     from mcp.server.fastmcp import FastMCP
 
+    if resolver is None:
+        if tools is None:
+            raise ValueError("build_server needs `tools` or a `resolver`")
+        resolver = _fixed(tools)
     server = FastMCP("kosha", instructions=INSTRUCTIONS, **settings)
 
-    @server.tool(annotations=READ_ONLY)
+    def run(fn: Callable, tools: AgentTools, kwargs: dict) -> Any:
+        _CURRENT.set(tools)
+        try:
+            return fn(**kwargs)
+        except (KoshaRequestError, KoshaConfigError) as e:
+            return tool_error(e, tools, billing_url)
+
+    def tool(scope: str, annotations: dict) -> Callable:
+        def register(fn: Callable) -> Callable:
+            @functools.wraps(fn)
+            async def call(**kwargs: Any) -> Any:
+                try:
+                    tools = resolver(scope)
+                except ToolDenied as e:
+                    return tool_error(e, None)
+                # Off the event loop (the client is blocking) and with this
+                # call's tools in its own context.
+                ctx = contextvars.copy_context()
+                return await anyio.to_thread.run_sync(ctx.run, run, fn, tools, kwargs)
+
+            server.tool(annotations=annotations)(call)
+            return call
+
+        return register
+
+    @tool(SCOPE_READ, READ_ONLY)
     def search(
         query: str,
-        namespace: str | None = None,
+        index: str | None = None,
         filter: dict | None = None,
         fields: list[str] | None = None,
         max_results: int = DEFAULT_MAX_RESULTS,
@@ -48,14 +238,14 @@ def build_server(tools: AgentTools, allow_writes: bool = False, **settings: Any)
         {"term": {"status": "final"}} or {"bool": {"must": [...]}}; `fields`
         restricts matching to those text fields; `include_fields` limits the
         stored fields returned."""
-        return tools.search(query, namespace, filter, fields, max_results, include_fields)
+        return _tools().search(query, index, filter, fields, max_results, include_fields)
 
-    @server.tool(annotations=READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY)
     def semantic_search(
         field: str,
         query: str | None = None,
         vector: list[float] | None = None,
-        namespace: str | None = None,
+        index: str | None = None,
         filter: dict | None = None,
         k: int = DEFAULT_MAX_RESULTS,
         hybrid: bool = False,
@@ -64,14 +254,14 @@ def build_server(tools: AgentTools, allow_writes: bool = False, **settings: Any)
         """Vector (kNN) search on the vector `field`, for `query` (embedded
         by the server) or a raw `vector`. `hybrid` also runs `query` as
         keyword search and fuses the two rankings (RRF)."""
-        return tools.semantic_search(
-            field, query, vector, namespace, filter, k, hybrid, include_fields
+        return _tools().semantic_search(
+            field, query, vector, index, filter, k, hybrid, include_fields
         )
 
-    @server.tool(annotations=READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY)
     def filter(
         filter: dict,
-        namespace: str | None = None,
+        index: str | None = None,
         sort: list | None = None,
         max_results: int = DEFAULT_MAX_RESULTS,
         search_after: list | None = None,
@@ -81,12 +271,12 @@ def build_server(tools: AgentTools, allow_writes: bool = False, **settings: Any)
         prefix, exists, bool, ... `sort` (e.g. [{"date": {"order": "desc"}}])
         pages: pass the previous page's `next_search_after` as
         `search_after`."""
-        return tools.filter(filter, namespace, sort, max_results, search_after, include_fields)
+        return _tools().filter(filter, index, sort, max_results, search_after, include_fields)
 
-    @server.tool(annotations=READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY)
     def glob(
         pattern: str,
-        namespace: str | None = None,
+        index: str | None = None,
         case_insensitive: bool = False,
         max_results: int = DEFAULT_MAX_RESULTS,
         search_after: list | None = None,
@@ -96,15 +286,15 @@ def build_server(tools: AgentTools, allow_writes: bool = False, **settings: Any)
         order: `*`, `?` and [classes] stay within one directory, `**` spans
         any number, {pdf,docx} is alternation. Returns ids and paths; page
         with the previous page's `next_search_after` as `search_after`."""
-        return tools.glob(
-            pattern, namespace, case_insensitive, max_results, search_after, include_fields
+        return _tools().glob(
+            pattern, index, case_insensitive, max_results, search_after, include_fields
         )
 
-    @server.tool(annotations=READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY)
     def read(
         id: str | None = None,
         path: str | None = None,
-        namespace: str | None = None,
+        index: str | None = None,
         field: str | None = None,
         start_line: int | None = None,
         end_line: int | None = None,
@@ -118,50 +308,107 @@ def build_server(tools: AgentTools, allow_writes: bool = False, **settings: Any)
         `byte_start`..`byte_end`. `field` defaults to the text field. A cut
         over `max_bytes` (default 64 KiB) is marked `truncated`; continue
         with `byte_start` = the returned `byte_end`."""
-        return tools.read(
-            id, path, namespace, field, start_line, end_line, page, byte_start, byte_end, max_bytes
+        return _tools().read(
+            id, path, index, field, start_line, end_line, page, byte_start, byte_end, max_bytes
         )
 
-    @server.tool(annotations=READ_ONLY)
-    def count(filter: dict | None = None, query: str = "", namespace: str | None = None) -> dict:
+    @tool(SCOPE_READ, READ_ONLY)
+    def count(filter: dict | None = None, query: str = "", index: str | None = None) -> dict:
         """The exact number of documents matching `query` and `filter`."""
-        return tools.count(filter, query, namespace)
+        return _tools().count(filter, query, index)
 
-    @server.tool(annotations=READ_ONLY)
+    @tool(SCOPE_READ, READ_ONLY)
     def aggregate(
-        aggs: dict, filter: dict | None = None, query: str = "", namespace: str | None = None
+        aggs: dict, filter: dict | None = None, query: str = "", index: str | None = None
     ) -> dict:
         """Aggregations over the matching documents, Elasticsearch-style:
         {"by_type": {"terms": {"field": "type"}}}, range, date_histogram,
         stats, cardinality, ..."""
-        return tools.aggregate(aggs, filter, query, namespace)
+        return _tools().aggregate(aggs, filter, query, index)
 
-    @server.tool(annotations=READ_ONLY)
-    def list_branches(namespace: str | None = None) -> dict:
-        """The namespace's copy-on-write branches."""
-        return tools.list_branches(namespace)
+    @tool(SCOPE_READ, READ_ONLY)
+    def list_branches(index: str | None = None) -> dict:
+        """The index's copy-on-write branches."""
+        return _tools().list_branches(index)
+
+    @tool(SCOPE_READ, READ_ONLY)
+    def account() -> dict:
+        """The caller's tenant, plan and account standing (`state`: active,
+        past_due, read_only, suspended, ...)."""
+        return _tools().account()
+
+    @tool(SCOPE_READ, READ_ONLY)
+    def list_indexes() -> dict:
+        """The caller's indexes and their document counts."""
+        return _tools().list_indexes()
+
+    @tool(SCOPE_BILLING, READ_ONLY)
+    def usage() -> dict:
+        """Metered usage this billing period, in total and per index."""
+        return _tools().usage()
+
+    @tool(SCOPE_BILLING, {**READ_ONLY, "openWorldHint": True})
+    def billing_link(kind: str = "auto", return_url: str | None = None) -> dict:
+        """A link for the user to open, never to follow yourself: `checkout`
+        (add a payment method or upgrade), `portal` (invoices, cards,
+        cancel), or `auto` (the portal once there is a billing customer,
+        else checkout)."""
+        return _tools().billing_link(kind, return_url)
 
     if allow_writes:
 
-        @server.tool(annotations={"readOnlyHint": False, "destructiveHint": False})
-        def branch(name: str, namespace: str | None = None) -> dict:
-            """Create a copy-on-write branch `name` of the namespace: instant,
+        @tool(SCOPE_WRITE, WRITES)
+        def branch(name: str, index: str | None = None) -> dict:
+            """Create a copy-on-write branch `name` of the index: instant,
             copies nothing, and later writes to it leave the parent
             unchanged. Needs an admin key."""
-            return tools.branch(name, namespace)
+            return _tools().branch(name, index)
 
-        @server.tool(annotations={"readOnlyHint": False, "destructiveHint": True})
+        @tool(SCOPE_WRITE, DESTRUCTIVE)
         def index_documents(
             documents: list[dict],
-            namespace: str | None = None,
+            index: str | None = None,
             keyword_fields: list[str] | None = None,
             flush: bool = True,
         ) -> dict:
             """Upsert documents, each {"id": "...", "fields": {"title": "...",
             "path": "/a/b.txt", "year": 2024}}. Strings are full text unless
             listed in `keyword_fields` (exact-match; `path` always is).
-            Replaces any document with the same id."""
-            return tools.index_documents(documents, namespace, keyword_fields, flush)
+            Replaces any document with the same id. Creates the index if it
+            does not exist."""
+            return _tools().index_documents(documents, index, keyword_fields, flush)
+
+        @tool(SCOPE_WRITE, WRITES)
+        def create_index(index: str, schema: dict | None = None) -> dict:
+            """Create an empty index. `schema` is optional: field types are
+            inferred from the first documents written, e.g.
+            {"fields": {"title": {"type": "Text"}, "tag": {"type": "Keyword"}}}."""
+            return _tools().create_index(index, schema)
+
+        @tool(SCOPE_WRITE, DESTRUCTIVE)
+        def delete_index(index: str) -> dict:
+            """Permanently delete the index and every document in it. Confirm
+            with the user first; this cannot be undone."""
+            return _tools().delete_index(index)
+
+        @tool(SCOPE_WRITE, WRITES)
+        def create_api_key(
+            description: str = "",
+            scopes: list[str] | None = None,
+            indexes: list[str] | None = None,
+            expires_at: int | None = None,
+        ) -> dict:
+            """Mint an API key for this account, e.g. for an app or CI.
+            `scopes` from read, write, admin (default read); `indexes` limits
+            it to those; `expires_at` is Unix seconds. The secret (`api_key`)
+            is shown once: hand it to the user and do not repeat it later."""
+            return _tools().create_api_key(description, scopes, indexes, expires_at)
+
+    @server.custom_route("/healthz", methods=["GET"])
+    async def healthz(_request: Any) -> Any:
+        from starlette.responses import PlainTextResponse
+
+        return PlainTextResponse("ok")
 
     return server
 
@@ -175,29 +422,122 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+def _env_list(name: str) -> list[str]:
+    return [v.strip() for v in os.environ.get(name, "").split(",") if v.strip()]
+
+
 def main(argv: list[str] | None = None) -> None:
+    from .mcp_hosted import (
+        DEFAULT_ISSUER,
+        DEFAULT_RESOURCE_URL,
+        INTERNAL_TOKEN_ENV,
+    )
+
     parser = argparse.ArgumentParser(prog="kosha-mcp", description=__doc__.splitlines()[0])
     parser.add_argument("--transport", choices=["stdio", "http"], default="stdio")
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind address")
     parser.add_argument("--port", type=int, default=8765, help="HTTP port")
-    parser.add_argument("--namespace", default=os.environ.get("KOSHA_NAMESPACE"))
+    parser.add_argument(
+        "--namespace",
+        "--index",
+        dest="namespace",
+        default=os.environ.get("KOSHA_NAMESPACE"),
+        help="the index a tool call uses when it names none (KOSHA_NAMESPACE)",
+    )
     parser.add_argument(
         "--allow-writes",
         action="store_true",
-        help="also expose branch and index_documents (needs a write/admin key)",
+        help="also expose branch, index_documents, create_index, delete_index and "
+        "create_api_key (needs a write/admin key); always on with --auth oauth, "
+        "where the token's scopes decide",
     )
     parser.add_argument(
         "--allow-remote",
         action="store_true",
-        help="allow an HTTP bind beyond loopback. The MCP endpoint has no "
-        "authentication of its own and every caller acts with this server's "
-        "KOSHA_API_KEY: put an authenticating proxy in front",
+        help="allow an HTTP bind beyond loopback with --auth none. The MCP endpoint "
+        "then has no authentication of its own and every caller acts with this "
+        "server's KOSHA_API_KEY: put an authenticating proxy in front",
+    )
+    parser.add_argument(
+        "--auth",
+        choices=["none", "oauth"],
+        default="none",
+        help="oauth: hosted multi-tenant mode (HTTP only). Each request needs an "
+        "access token from --issuer; its grant is swapped for that tenant's key",
+    )
+    parser.add_argument(
+        "--issuer",
+        default=os.environ.get("KOSHA_MCP_ISSUER", DEFAULT_ISSUER),
+        help="OAuth authorization server (KOSHA_MCP_ISSUER)",
+    )
+    parser.add_argument(
+        "--resource-url",
+        default=os.environ.get("KOSHA_MCP_RESOURCE_URL", DEFAULT_RESOURCE_URL),
+        help="this server's public URL, the OAuth resource (KOSHA_MCP_RESOURCE_URL)",
+    )
+    parser.add_argument(
+        "--audience",
+        action="append",
+        default=_env_list("KOSHA_MCP_AUDIENCE") or None,
+        help="accepted token audience, repeatable (KOSHA_MCP_AUDIENCE, comma-separated; "
+        "default: the resource URL and its host)",
+    )
+    parser.add_argument(
+        "--jwks-url",
+        default=os.environ.get("KOSHA_MCP_JWKS_URL"),
+        help="the issuer's JWKS (KOSHA_MCP_JWKS_URL; default <issuer>/.well-known/jwks.json)",
+    )
+    parser.add_argument(
+        "--grant-exchange-url",
+        default=os.environ.get("KOSHA_MCP_GRANT_EXCHANGE_URL"),
+        help="the account service endpoint that swaps a grant for its tenant key "
+        "(KOSHA_MCP_GRANT_EXCHANGE_URL; default <issuer>/internal/mcp/grant-key). "
+        f"Authenticated with {INTERNAL_TOKEN_ENV}",
+    )
+    parser.add_argument(
+        "--billing-url",
+        default=os.environ.get("KOSHA_BILLING_URL"),
+        help="billing page for payment_required/quota_exceeded errors when Kosha "
+        "cannot start a Checkout (KOSHA_BILLING_URL)",
     )
     args = parser.parse_args(argv)
-    if args.transport == "http" and not args.allow_remote and not _is_loopback(args.host):
-        parser.error(f"--host {args.host} is not loopback; pass --allow-remote to bind it")
-    tools = AgentTools(namespace=args.namespace)
-    server = build_server(tools, args.allow_writes, host=args.host, port=args.port)
+
+    settings: dict[str, Any] = {"host": args.host, "port": args.port}
+    if args.auth == "oauth":
+        if args.transport != "http":
+            parser.error("--auth oauth needs --transport http")
+        from .client import KoshaClient
+        from .mcp_hosted import hosted_settings
+
+        try:
+            settings.update(
+                hosted_settings(
+                    issuer=args.issuer,
+                    resource_url=args.resource_url,
+                    audiences=args.audience,
+                    jwks_url=args.jwks_url,
+                    grant_exchange_url=args.grant_exchange_url,
+                )
+            )
+        except ValueError as e:
+            parser.error(str(e))
+        namespace = args.namespace
+
+        def tools_for_key(api_key: str) -> AgentTools:
+            return AgentTools(KoshaClient(api_key=api_key), namespace=namespace)
+
+        server = build_server(
+            None,
+            allow_writes=True,
+            resolver=oauth_resolver(tools_for_key),
+            billing_url=args.billing_url,
+            **settings,
+        )
+    else:
+        if args.transport == "http" and not args.allow_remote and not _is_loopback(args.host):
+            parser.error(f"--host {args.host} is not loopback; pass --allow-remote to bind it")
+        tools = AgentTools(namespace=args.namespace)
+        server = build_server(tools, args.allow_writes, billing_url=args.billing_url, **settings)
     server.run("streamable-http" if args.transport == "http" else "stdio")
 
 

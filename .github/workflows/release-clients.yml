@@ -8,7 +8,12 @@ name: release-clients
 #   tag clients/go/vX.Y.Z         -> the Go module proxy picks up
 #                                    github.com/decover-tech/kosha/clients/go@vX.Y.Z
 #   tag clients/python/vX.Y.Z     -> PyPI kosha-client==X.Y.Z (replaces the
-#                                    manual `make client-python-publish`)
+#                                    manual `make client-python-publish`),
+#                                    with the `mcp`, `ingest` and `hosted`
+#                                    extras (`uvx --from 'kosha-client[mcp]'
+#                                    kosha-mcp`), and the hosted MCP image
+#                                    docker.io/decoverai/kosha-mcp:X.Y.Z
+#                                    (+ :latest for a final release, #627)
 #
 # Kept out of release.yml on purpose: that workflow's `v*` tag trigger,
 # AWS OIDC role and EKS deploys must stay one edit away from nothing an SDK
@@ -26,7 +31,8 @@ name: release-clients
 # clients/typescript/README.md "Releasing". PyPI uses trusted publishing too
 # (configure the publisher for decover-tech/kosha + release-clients.yml +
 # environment `pypi` on pypi.org first), and the Go module needs no
-# credentials at all. The GitHub release uses the job's own GITHUB_TOKEN.
+# credentials at all. The kosha-mcp image pushes with the DOCKERHUB_USERNAME
+# and DOCKERHUB_TOKEN secrets release.yml already uses. The GitHub release uses the job's own GITHUB_TOKEN.
 # Nothing here echoes a secret; refs reach shell scripts only through env.
 #
 # workflow_dispatch rehearses a release without publishing: the same checks,
@@ -216,7 +222,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           # pyyaml: tests/test_dsl_registry.py reads scripts/conformance/dsl/cases.yaml
-          python -m pip install -e . pytest pyyaml build twine
+          python -m pip install -e ".[hosted,ingest]" pytest pyyaml build twine
           python -m pytest tests/ -q
 
       - name: Build and check the distributions
@@ -242,3 +248,57 @@ jobs:
           awk -v v="$VERSION" '$0 == "### " v {on=1; next} /^##/ {on=0} on' README.md > "$RUNNER_TEMP/notes.md"
           flag=""; case "$VERSION" in *[a-z]*) flag="--prerelease" ;; esac
           gh release create "$TAG" --title "Python client $VERSION" --notes-file "$RUNNER_TEMP/notes.md" $flag
+
+  # The hosted MCP server image (#624, #627), from the same tagged source as
+  # the PyPI release. A rehearsal builds it and runs `--help` without pushing.
+  mcp-image:
+    name: Docker Hub decoverai/kosha-mcp
+    needs: pypi
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/python/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.sdk == 'python')
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: decoverai/kosha-mcp
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version and tags
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("clients/python/pyproject.toml", "rb"))["project"]["version"])')
+          tags="$IMAGE:$version"
+          case "$version" in *[a-z]*) ;; *) tags="$tags,$IMAGE:latest" ;; esac
+          echo "TAGS=$tags" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and smoke-test
+        uses: docker/build-push-action@v6
+        with:
+          context: clients/python
+          file: clients/python/Dockerfile.mcp
+          load: true
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}
+
+      - name: The image starts
+        run: docker run --rm --entrypoint kosha-mcp "$IMAGE:$VERSION" --help
+
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: clients/python
+          file: clients/python/Dockerfile.mcp
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.TAGS }}

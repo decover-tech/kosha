@@ -201,15 +201,55 @@ method per tool, plain JSON-able arguments, and results sized for a model's cont
 (issue #584).
 
 ```bash
-pip install 'kosha-client[mcp]'
+uvx --from 'kosha-client[mcp]' kosha-mcp --help   # or: pip install 'kosha-client[mcp]'
 export KOSHA_HOST=https://kosha.example.com KOSHA_API_KEY=sk-... KOSHA_NAMESPACE=docs
 kosha-mcp                                  # stdio, for Claude Desktop / Claude Code / Cursor
 kosha-mcp --transport http --port 8765     # streamable HTTP at http://127.0.0.1:8765/mcp
 ```
 
-The HTTP endpoint has no authentication of its own: every caller acts with the server's
-`KOSHA_API_KEY`. It binds loopback by default and refuses another `--host` unless you also
-pass `--allow-remote`, which you should only do behind an authenticating proxy.
+Every index tool takes an `index` argument; `--namespace` / `KOSHA_NAMESPACE` is only the
+default when a call names none. Without `--auth oauth` the HTTP endpoint has no
+authentication of its own: every caller acts with the server's `KOSHA_API_KEY`. It binds
+loopback by default and refuses another `--host` unless you also pass `--allow-remote`, which
+you should only do behind an authenticating proxy.
+
+### Hosted mode (`--auth oauth`)
+
+`kosha-mcp --transport http --auth oauth` is the multi-tenant server behind
+`https://mcp.getkosha.dev/mcp` (issue #624), built as the `decoverai/kosha-mcp` image from
+`clients/python/Dockerfile.mcp`:
+
+```bash
+claude mcp add --transport http kosha https://mcp.getkosha.dev/mcp   # Claude Code
+codex mcp add kosha --url https://mcp.getkosha.dev/mcp                 # Codex
+```
+
+It is an OAuth 2.1 protected resource. `/.well-known/oauth-protected-resource` names the
+authorization server (`--issuer`, default `https://app.getkosha.dev`), and a request without a
+valid bearer token gets `401` with a `WWW-Authenticate` header pointing there, which is how
+MCP clients start the login. A token is a JWT checked against the issuer's JWKS
+(`--jwks-url`, default `<issuer>/.well-known/jwks.json`; RS256, ES256 or EdDSA) for `iss`,
+`aud` (`--audience`, default the resource URL `--resource-url` and its host), `exp` and a
+`grant` claim. The server swaps the grant for that grant's tenant API key at the account
+service:
+
+```http
+POST <--grant-exchange-url, default <issuer>/internal/mcp/grant-key>
+Authorization: Bearer $KOSHA_MCP_INTERNAL_TOKEN
+{"grant": "<grant id>"}
+
+200 {"api_key": "sk-...", "tenant": "acme"}   404/410: unknown or revoked grant -> 401
+```
+
+The answer is cached in memory for five minutes, so a revoked grant stops working within that
+time; nothing is stored on disk and any replica can serve any request (stateless streamable
+HTTP, JSON responses). Each tool call builds its own client with the caller's key, so the
+server needs no `KOSHA_API_KEY`. All tools are registered, and the token's scopes decide what
+a call may do: `kosha:read` (search, read and account tools), `kosha:write` (`index_documents`,
+`branch`, `create_index`, `delete_index`, `create_api_key`) and `kosha:billing` (`usage`,
+`billing_link`). A call outside them returns `permission_denied`. `GET /healthz` answers
+`ok`. Install with the `hosted` extra (`pip install 'kosha-client[hosted]'`), which adds
+`pyjwt[crypto]`.
 
 | Tool | API call | Notes |
 |------|----------|-------|
@@ -222,7 +262,14 @@ pass `--allow-remote`, which you should only do behind an authenticating proxy.
 | `aggregate` | `POST /search` with `aggs` | No hits returned. |
 | `list_branches` | `GET /branches` | |
 | `branch` | `POST /branch` | Only with `--allow-writes`; needs an `admin` key. |
-| `index_documents` | `POST /documents` then `POST /flush` | Only with `--allow-writes`; needs a `write` key. |
+| `index_documents` | `POST /documents` then `POST /flush` | Only with `--allow-writes`; needs a `write` key. Creates a missing index. |
+| `account` | `GET /v1/billing` | Tenant, plan and `state`; `{"billing": "off"}` when the server bills nothing. |
+| `list_indexes` | `GET /v1/namespaces` | Names and document counts. |
+| `usage` | `GET /v1/usage` | This period's metered usage, total and per index. |
+| `billing_link` | `POST /v1/billing/checkout` or `/portal` | `kind`: `checkout`, `portal`, or `auto` (portal once there is a billing customer, else checkout). |
+| `create_index` | `POST /v1/namespaces` | Only with `--allow-writes`; optional `schema`. |
+| `delete_index` | `DELETE /v1/namespaces/{index}` | Only with `--allow-writes`; annotated `destructiveHint`. |
+| `create_api_key` | `POST /v1/api-keys` | Only with `--allow-writes`; needs an `admin` key. The secret is in this result only. |
 
 Every hit is `{"id", "score", "path"?, "fields", "truncated_fields"?, "highlight"?}`. `id` is the
 stable document id. `path` is lifted out of the `path` field (`AgentTools(path_field=...)`) so an
@@ -230,8 +277,24 @@ agent can narrow with `{"prefix": {"path": "/contracts/2024/"}}` or `glob`, then
 full text. Hits per call are capped at 100
 (`max_results_cap`), each stored string is cut to 500 characters (`snippet_chars`) and named in
 `truncated_fields`, and vectors are never returned. Without `--allow-writes` every tool is
-annotated read-only, so a `read`-scoped key is enough. API errors reach the agent as tool errors
-carrying the server's message.
+annotated read-only, so a `read`-scoped key is enough (`usage` and `billing_link` need billing
+access to the account).
+
+A failed call is a tool result with `isError` whose text starts with a stable code (issue
+#626), followed by the server's message; `structuredContent.error` has the same facts as JSON:
+
+| Code | When | Extra |
+|------|------|-------|
+| `payment_required` | The account is suspended, read-only or past its free tier (HTTP 402) | `checkout_url`, a Checkout session to add a payment method; `reason`, `plan`, `state` |
+| `quota_exceeded` | An index, document, storage or vector-dimension quota (`*_quota_exceeded`) | `limit` and `checkout_url` to upgrade |
+| `not_found` | No such index, document or branch | |
+| `invalid_query` | The server rejected the query or filter | |
+| `invalid_argument` | A bad or missing argument | |
+| `permission_denied`, `unauthenticated` | The key or token may not do this | |
+| `rate_limited`, `unavailable` | Throttled or the server is down: retry | `retry_after_ms` |
+
+The Checkout link comes from `POST /v1/billing/checkout`, which billing never gates; when
+Kosha cannot start one (billing off), `--billing-url` / `KOSHA_BILLING_URL` is used instead.
 
 Claude Desktop config (`claude_desktop_config.json`): see `examples/claude_desktop_config.json`.
 From Python, without MCP: see `examples/agent_tools.py`.
@@ -277,8 +340,18 @@ re-indexes it anyway. With `--per-page`, pages beyond a shortened file's new len
 
 ## Changelog
 
-### Unreleased
+### 0.4.0
 
+- Hosted `kosha-mcp`: `--transport http --auth oauth` serves the MCP endpoint as an OAuth
+  protected resource, verifying JWT access tokens against the issuer's JWKS and swapping each
+  token's grant for its tenant key, behind the new `hosted` extra (issue #624). Container
+  image `decoverai/kosha-mcp` (`clients/python/Dockerfile.mcp`), published with each Python
+  release (#627). See "Hosted mode".
+- `kosha-mcp` tools take an `index` argument (`--namespace` is the default), and new
+  `account`, `list_indexes`, `usage`, `billing_link`, `create_index`, `delete_index` and
+  `create_api_key` tools, with matching `AgentTools` methods (#625).
+- `kosha-mcp` tool errors start with a stable code (`payment_required` with a Checkout link,
+  `quota_exceeded`, `not_found`, `invalid_query`, ...) and set `isError` (#626).
 - `AgentTools` and the `kosha-mcp` MCP server (stdio and streamable HTTP), behind the new
   `mcp` extra (issue #584), with `glob` (#585) and `read` (#586) tools. See "Agent tools and
   the MCP server".
