@@ -11,6 +11,31 @@ Architecture: [DESIGN.md](DESIGN.md). What the server actually promises, and wha
 
 **Using Claude Code or Codex?** Connect to managed Kosha Cloud in one command: [Kosha Cloud quickstart](docs/cloud-quickstart.md).
 
+## Benchmarks: BM25 at 10M documents
+
+Same 10M MS MARCO passages, same single `m7i.8xlarge`, same open-loop client at 8 QPS, top 10, ids only, 30 minutes per phase. Every phase: 14,401 requests, 0 errors, 0 zero-hit queries. Client-side latency in ms. Kosha and Lance read from S3; OpenSearch and Elasticsearch hold the whole index on local disk.
+
+| Engine | Data | Phase | p50 | p90 | p99 |
+| --- | --- | --- | ---: | ---: | ---: |
+| **Kosha** | 10M · S3 | result cache off | **13.8** | **23.7** | **36.3** |
+| **Kosha** | 10M · S3 | result cache on | **2.1** | **9.8** | **24.5** |
+| OpenSearch 3.10.1 \* | 10M · local disk | caches off | 6.6 | 8.6 | 10.7 |
+| OpenSearch 3.10.1 \* | 10M · local disk | defaults | 6.4 | 8.4 | 10.6 |
+| Elasticsearch 9.5.7 | 10M · local disk | caches off | 6.4 | 9.8 | 13.3 |
+| Elasticsearch 9.5.7 | 10M · local disk | defaults | 6.4 | 9.7 | 13.2 |
+| Lance 14.0.3 + Iceberg | 10M · S3 | warm | 41.2 | 68.9 | 116.9 |
+| Lance 14.0.3 + Iceberg | 10M · S3 | cold first pass | 109.2 | 173.1 | 362.8 |
+| _Turbopuffer †_ | _1M · published_ | _warm_ | _13_ | _18_ | _29_ |
+| _Turbopuffer †_ | _1M · published_ | _cold_ | _316_ | _381_ | _559_ |
+
+With its result cache off, Kosha's median is about 2× behind the Lucene engines. That's the gap we're closing. OpenSearch and Elasticsearch don't cache top-10 hit lists, so their "defaults" rows match "caches off".
+
+\* Measured on an index that wasn't fully merged (175 segments instead of 8); a rerun is pending.
+
+† Turbopuffer's own [published figures](https://turbopuffer.com/docs/performance): 1M docs, conditions not stated. Not like-for-like.
+
+Runs: Kosha [46119479389](https://github.com/decover-tech/kosha/actions/runs/46119479389), OpenSearch [46225911925](https://github.com/decover-tech/kosha/actions/runs/46225911925), Elasticsearch [46230873683](https://github.com/decover-tech/kosha/actions/runs/46230873683), Lance [46238888714](https://github.com/decover-tech/kosha/actions/runs/46238888714). How each engine was run, the caveats, and the commands to reproduce: [docs/benchmarks.md](docs/benchmarks.md). Vector (kNN) search has no cross-engine comparison yet.
+
 ## Why it exists
 
 Elasticsearch and OpenSearch fuse compute and storage. Every data node holds its shards, scaling queries means moving those shards, and an idle tenant still occupies heap and disk. Recovery is a cluster operation.
@@ -74,21 +99,9 @@ print(docs.search("breach", filter=F.eq("status", "open"))["hits"])
 
 No flush is needed before reading. TypeScript and Go are the same calls ([clients/examples/quickstart](clients/examples/quickstart)); the contract is [clients/SDK.md](clients/SDK.md). For a durable self-hosted server that generates its credentials and writes them out for the SDKs, run [deploy/selfhost/bootstrap.sh](deploy/selfhost). The CLI walkthrough is [docs/quickstart.md](docs/quickstart.md).
 
-## Benchmarks
+## Vector search numbers
 
-Numbers below are copied from [scripts/bench/bm25_scale/RESULTS.md](scripts/bench/bm25_scale/RESULTS.md). They are not a head-to-head against Elasticsearch. Methodology, hardware, dataset, and the commands to rerun them: [docs/benchmarks.md](docs/benchmarks.md).
-
-Kosha, warm, 8 QPS, top 10, 30 minutes. BM25 is 10M MS MARCO passages. kNN is 10M documents × 1024-d f32. The bench workflow's VM is an m7i.8xlarge (32 vCPU, 128 GB); the November rows do not restate the instance type themselves.
-
-| Workload | p50 | p90 | p99 | Source |
-| --- | ---: | ---: | ---: | --- |
-| BM25, result cache off | 29.0 ms | 63.5 ms | 170 ms | GitHub Actions run [44892212058](https://github.com/decover-tech/Kosha/actions/runs/44892212058), 2026-11-20/21 |
-| BM25, result cache on | 1.7 ms | 12.1 ms | 66 ms | same run |
-| kNN, result cache on | 88.0 ms | 111 ms | 222 ms | run [44876437446](https://github.com/decover-tech/Kosha/actions/runs/44876437446). Recall@10 vs exact search on 100 queries: mean 0.90, median 1.0 |
-
-OpenSearch has one recorded BM25 run in that file, on a **different** corpus (synthetic 10M docs, ~9 GB, not MS MARCO) on 2× `r8g.large.search`: warm **12.3 / 24.8 / 62.1 ms**. Kosha did not finish that run. Do not read the two tables as a comparison.
-
-A matched Kosha vs OpenSearch (or Elasticsearch) run on one corpus is **not measured**. The local harness is [scripts/bench/compare](scripts/bench/compare/README.md). Its result cells are placeholders until you run it.
+Kosha only; there is no matched cross-engine kNN run yet. 10M documents × 1024-d f32, `k=10`, `num_candidates=100`, warm, result cache on, 8 QPS, run [44876437446](https://github.com/decover-tech/Kosha/actions/runs/44876437446): p50 88.0 ms, p90 111 ms, p99 222 ms. Recall@10 against exact search on 100 queries: mean 0.90, median 1.0. Details and older runs: [docs/benchmarks.md](docs/benchmarks.md).
 
 There is no measured "Nx cheaper than OpenSearch" result in this repo. [DESIGN.md](DESIGN.md) §16 prints per-GB planning figures and labels them as targets, not measurements.
 
