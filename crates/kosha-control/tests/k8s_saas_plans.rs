@@ -31,17 +31,35 @@ fn saas_overlay_billing_catalog_parses() {
 }
 
 #[test]
-fn a_new_tenant_cannot_write_or_search_until_it_adds_a_card() {
+fn unpaid_plan_provides_a_bounded_sandbox_before_card() {
     let catalog = catalog();
     let unpaid = catalog.plan("unpaid").unwrap();
     assert_eq!(unpaid.kind, PlanKind::Free);
-    let blocked: Vec<String> = free_tier_excess(unpaid, &UsageTotals::default())
+    // Fresh tenant with zero usage can index and search immediately (#660).
+    assert!(
+        free_tier_excess(unpaid, &UsageTotals::default()).is_empty(),
+        "new tenant should start under the sandbox allowance"
+    );
+    // Reaching the sandbox meter allowances triggers free_tier_exceeded.
+    const MIB_10: u64 = 10 * 1024 * 1024;
+    let over = UsageTotals {
+        queries: 1_000,
+        billable_bytes_written: MIB_10,
+        stored_bytes_latest: MIB_10,
+        ..Default::default()
+    };
+    let blocked: Vec<String> = free_tier_excess(unpaid, &over)
         .into_iter()
         .map(|e| e.meter)
         .collect();
     for meter in ["queries", "billable_bytes_written", "stored_bytes"] {
-        assert!(blocked.iter().any(|m| m == meter), "{meter} not blocked");
+        assert!(blocked.iter().any(|m| m == meter), "{meter} not capped");
     }
+    // Tight per-tenant sandbox quotas bound namespaces, docs, bytes, and QPS.
+    assert_eq!(unpaid.limits.namespaces, Some(2));
+    assert_eq!(unpaid.limits.docs_per_namespace, Some(1_000));
+    assert_eq!(unpaid.limits.bytes_per_namespace, Some(MIB_10));
+    assert_eq!(unpaid.limits.qps, Some(5.0));
 }
 
 #[test]

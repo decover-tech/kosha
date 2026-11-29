@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Phase N gate for a Kosha Cloud cell (#620): a new tenant cannot write until
-it adds a card, and a completed Stripe Checkout moves it to the paid plan.
+"""Phase N gate for a Kosha Cloud cell (#620, #660): verify sandbox limits
+(or zero-card gating) on the default `unpaid` plan, and prove that a completed
+Stripe Checkout moves the tenant to `launch` and lifts the cap without a
+restart.
 
     KOSHA_HOST=https://api.getkosha.dev KOSHA_ADMIN_KEY=... \\
         python3 scripts/saas_checkout_gate.py [--tenant gate-test]
@@ -10,14 +12,19 @@ Steps, each printed as it passes:
 1. Create a tenant key with an admin credential (`POST /v1/admin/api-keys`,
    expires in a day). The tenant has no billing account, so it is on the
    catalog's default plan (`unpaid` in k8s/saas/billing-plans.json).
-2. A write is refused with 402 and reason `free_tier_exceeded`.
+2. Verify the default plan gate:
+   - On a zero-card sandbox plan (#660): a first write and search succeed, and
+     creating namespaces past the sandbox cap (`namespaces: 2`) is refused with
+     403 `namespace_quota_exceeded`.
+   - On a zero-allowance plan: the first write is refused with 402
+     `free_tier_exceeded`.
 3. `POST /v1/billing/checkout` answers a Stripe Checkout URL. Open it and pay
    with a Stripe test card (4242 4242 4242 4242, any future date, any CVC).
 4. Wait until `GET /v1/billing` shows the catalog's `upgrade_plan` and a
    payment method on file: Stripe's `checkout.session.completed` webhook
    reached the cell.
-5. The same write now succeeds (within one KOSHA_BILLING_REFRESH_SECS), and
-   a search of it answers.
+5. The previously refused write now succeeds (within one
+   `KOSHA_BILLING_REFRESH_SECS`), and a search of it answers.
 
 Nothing here is specific to stage; run it against prod with a throwaway
 tenant id before opening sign-up. Uses only the standard library.
@@ -106,11 +113,35 @@ def main() -> int:
     if not upgrade:
         return fail(f"the catalog has no upgrade_plan: {body}")
 
-    status, body = write(host, key, args.namespace)
+    target_ns = args.namespace
+    status, body = write(host, key, target_ns)
     reason = body.get("reason") if isinstance(body, dict) else None
-    if status != 402 or reason != "free_tier_exceeded":
-        return fail(f"expected 402 free_tier_exceeded on plan {unpaid!r}, got {status} {body}")
-    step(2, f"write refused on plan {unpaid!r}: 402 {reason}")
+    code = body.get("code") if isinstance(body, dict) else None
+    if status == 402 and reason == "free_tier_exceeded":
+        step(2, f"write refused on plan {unpaid!r}: 402 {reason}")
+    elif status == 200:
+        # Zero-card sandbox tier (#660): first write + search succeed, then
+        # exceeding the sandbox namespace cap must be refused.
+        s_status, s_body = call(host, key, "POST", f"/v1/namespaces/{target_ns}/search",
+                                {"query_text": "checkout", "max_results": 1})
+        if s_status != 200 or not (isinstance(s_body, dict) and s_body.get("results")):
+            return fail(f"sandbox search failed on plan {unpaid!r}: {s_status} {s_body}")
+        refused = False
+        for i in range(2, 6):
+            ns_i = f"{args.namespace}-{i}"
+            w_status, w_body = write(host, key, ns_i)
+            w_code = w_body.get("code") if isinstance(w_body, dict) else None
+            if w_status == 403 and w_code == "namespace_quota_exceeded":
+                target_ns = ns_i
+                refused = True
+                step(2, f"sandbox write+search ok on {unpaid!r}; namespace #{i} refused: 403 {w_code}")
+                break
+            if w_status != 200:
+                return fail(f"unexpected refusal creating {ns_i} on {unpaid!r}: {w_status} {w_body}")
+        if not refused:
+            return fail(f"expected sandbox namespace cap on plan {unpaid!r}, but 5 namespaces succeeded")
+    else:
+        return fail(f"expected 200 (sandbox) or 402 free_tier_exceeded on plan {unpaid!r}, got {status} {code} {body}")
 
     status, body = call(host, key, "POST", "/v1/billing/checkout", {})
     url = isinstance(body, dict) and body.get("url")
@@ -138,19 +169,19 @@ def main() -> int:
 
     deadline = time.monotonic() + args.refresh_secs
     while True:
-        status, body = write(host, key, args.namespace)
+        status, body = write(host, key, target_ns)
         if status == 200:
             break
         if time.monotonic() > deadline:
             return fail(f"write still refused after {args.refresh_secs}s: {status} {body}")
         time.sleep(5)
-    call(host, key, "POST", f"/v1/namespaces/{args.namespace}/flush", {})
-    status, body = call(host, key, "POST", f"/v1/namespaces/{args.namespace}/search",
+    call(host, key, "POST", f"/v1/namespaces/{target_ns}/flush", {})
+    status, body = call(host, key, "POST", f"/v1/namespaces/{target_ns}/search",
                         {"query_text": "checkout", "max_results": 1})
     hits = body.get("results") if isinstance(body, dict) else None
     if status != 200 or not hits:
         return fail(f"search after the write: {status} {body}")
-    step(5, "write accepted and searchable")
+    step(5, f"post-upgrade write and search succeeded in {target_ns!r}")
     print(f"PASS: the Phase N gate holds on {host}")
     return 0
 

@@ -192,6 +192,27 @@ impl LimitsConfig {
         Ok(config)
     }
 
+    /// The cell-wide default plan limits from this file, if any.
+    pub(crate) fn default_limits(&self) -> Option<TenantLimits> {
+        self.default_plan
+            .as_ref()
+            .and_then(|p| self.plans.get(p))
+            .copied()
+    }
+
+    /// Explicit per-tenant limits from this file (`tenants.<id>`), or `None`
+    /// when `tenant` has no dedicated entry.
+    pub(crate) fn resolve_tenant_entry(&self, tenant: &str) -> Option<TenantLimits> {
+        let entry = self.tenants.get(tenant)?;
+        let base = entry
+            .plan
+            .as_ref()
+            .and_then(|p| self.plans.get(p))
+            .copied()
+            .unwrap_or_default();
+        Some(base.overlay(&entry.overrides()))
+    }
+
     /// The resolved limits of `tenant`, or `None` when nothing applies.
     pub(crate) fn resolve(&self, tenant: &str) -> Option<TenantLimits> {
         let entry = self.tenants.get(tenant);
@@ -216,6 +237,16 @@ impl LimitsConfig {
 pub(crate) trait LimitsProvider: Send + Sync {
     /// `tenant`'s limits right now, or `None` if it is not limited.
     fn limits(&self, tenant: &str) -> Option<TenantLimits>;
+
+    /// Cell-wide fallback limits that apply below billing-plan quotas.
+    fn default_limits(&self) -> Option<TenantLimits> {
+        None
+    }
+
+    /// Per-tenant overrides that apply above billing-plan quotas.
+    fn tenant_overrides(&self, tenant: &str) -> Option<TenantLimits> {
+        self.limits(tenant)
+    }
 }
 
 /// Limits from a JSON file (`KOSHA_TENANT_LIMITS_FILE`), reloaded every
@@ -296,10 +327,24 @@ impl LimitsProvider for ConfigLimitsProvider {
     fn limits(&self, tenant: &str) -> Option<TenantLimits> {
         self.snapshot().resolve(tenant)
     }
+
+    fn default_limits(&self) -> Option<TenantLimits> {
+        self.snapshot().default_limits()
+    }
+
+    fn tenant_overrides(&self, tenant: &str) -> Option<TenantLimits> {
+        self.snapshot().resolve_tenant_entry(tenant)
+    }
 }
 
-/// Plan quota defaults with the operator's limits laid over them. See
-/// [`TenantLimiter::with_plan_defaults`].
+/// Precedence from lowest to highest:
+/// 1. `overrides.default_limits()` — cell-wide fallback (`tenant-limits.json`
+///    `default_plan`, e.g. `saas-default`), so every tenant is bounded even
+///    before billing refreshes or on paid plans without custom quotas.
+/// 2. `defaults.limits(tenant)` — the tenant's billing plan quotas
+///    (`billing-plans.json`, e.g. tight sandbox caps on `unpaid`).
+/// 3. `overrides.tenant_overrides(tenant)` — explicit per-tenant operator
+///    override in `tenant-limits.json` (`tenants.<id>`).
 struct LayeredLimits {
     defaults: Arc<dyn LimitsProvider>,
     overrides: Option<Arc<dyn LimitsProvider>>,
@@ -307,11 +352,20 @@ struct LayeredLimits {
 
 impl LimitsProvider for LayeredLimits {
     fn limits(&self, tenant: &str) -> Option<TenantLimits> {
-        let over = self.overrides.as_ref().and_then(|p| p.limits(tenant));
-        match (self.defaults.limits(tenant), over) {
-            (Some(defaults), Some(over)) => Some(defaults.overlay(&over)),
-            (defaults, over) => over.or(defaults),
+        let mut out: Option<TenantLimits> = None;
+        for layer in [
+            self.overrides.as_ref().and_then(|p| p.default_limits()),
+            self.defaults.limits(tenant),
+            self.overrides
+                .as_ref()
+                .and_then(|p| p.tenant_overrides(tenant)),
+        ] {
+            out = match (out, layer) {
+                (Some(base), Some(next)) => Some(base.overlay(&next)),
+                (base, next) => next.or(base),
+            };
         }
+        out
     }
 }
 
