@@ -24,7 +24,7 @@ on:
           - production
         default: staging
       overlay:
-        description: "Kustomize overlay (default: stage for staging, prod for production; saas only once it has its own namespace)"
+        description: "Kustomize overlay (default: stage for staging, prod for production; saas = public SaaS cell in namespace kosha-saas, secrets from the <environment>-saas GitHub environment)"
         required: false
         type: choice
         options:
@@ -42,7 +42,10 @@ jobs:
   deploy:
     name: Deploy to EKS (${{ inputs.environment }})
     runs-on: ${{ inputs.environment == 'production' && 'prod-runner-kosha' || 'nonprod-runner-kosha' }}
-    environment: ${{ inputs.environment }}
+    # The SaaS cell has its own database, keys, bucket and IRSA role, so its
+    # secrets live in a separate GitHub environment (production-saas) and can
+    # never be mixed with the Decover backend cell's.
+    environment: ${{ inputs.overlay == 'saas' && format('{0}-saas', inputs.environment) || inputs.environment }}
     permissions:
       contents: read
       id-token: write # AWS OIDC

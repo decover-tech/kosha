@@ -1,0 +1,72 @@
+# CI deploy grant for the SaaS cell (namespace kosha-saas), the same as
+# base/rbac.yaml grants in namespace kosha. Applied once by a cluster admin
+# (kubectl apply -f k8s/saas/rbac.yaml), never by the deploy itself. Keep the
+# Role's rules in step with base/rbac.yaml.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kosha-saas-namespace-reconciler
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["kosha-saas"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kosha-ci-saas-namespace-reconciler
+subjects:
+  - kind: Group
+    name: kosha-ci
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: kosha-saas-namespace-reconciler
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kosha-deployer
+  namespace: kosha-saas
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services", "configmaps", "secrets", "serviceaccounts", "pods"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Added for kosha-query's HPA (base/hpa-query.yaml) — the query/ingest
+  # split was this repo's first use of a HorizontalPodAutoscaler, so this
+  # grant never existed before. `kubectl apply -k` needs `get` (to diff the
+  # existing object) in addition to create/update/patch.
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Added for the staging compaction CronJob (k8s/stage/cronjob-compaction.yaml).
+  # It landed after this Role was last applied, so every deploy since then
+  # failed at `kubectl apply` with "cannot get resource cronjobs".
+  - apiGroups: ["batch"]
+    resources: ["cronjobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kosha-ci-deployer
+  namespace: kosha-saas
+subjects:
+  - kind: Group
+    name: kosha-ci
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: kosha-deployer
+  apiGroup: rbac.authorization.k8s.io
