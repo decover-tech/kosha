@@ -40,6 +40,9 @@ PIP_REQUIREMENTS = [
     f"lance-namespace-impls=={LANCE_NAMESPACE_IMPLS_VERSION}",
     "pyarrow",
     "numpy",
+    # query_bench_lance.py imports percentile/query_order from query_bench.py,
+    # which imports requests at module load (run 46237223174).
+    "requests",
 ]
 
 CATALOG_IMAGE = "apache/iceberg-rest-fixture:1.10.1"
