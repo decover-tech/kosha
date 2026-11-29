@@ -81,6 +81,13 @@ and hands back its location, and every reader opens it through the catalog.
 Iceberg's spec only allows Parquet/ORC/Avro data files, so this is a Lance
 table cataloged in Iceberg, not Lance files inside an Iceberg table.
 
+lance-namespace's `iceberg` implementation always calls
+`/v1/<warehouse>/...` (the spec's optional prefix, which Polaris and
+Lakekeeper serve); the reference fixture only routes `/v1/...`.
+`iceberg_prefix_proxy.py` sits in front of it and strips that segment. It is
+on the catalog path only (namespace create, table declare, the describe at
+open), never on the query path.
+
 - Index: one Lance INVERTED (BM25, k1=1.2 b=0.75) index on a pre-trimmed
   copy of the passage. Lance's `whitespace` tokenizer keeps edge
   punctuation, so the loader and the query client both apply Kosha's

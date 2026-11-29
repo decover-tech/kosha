@@ -45,7 +45,12 @@ PIP_REQUIREMENTS = [
 CATALOG_IMAGE = "apache/iceberg-rest-fixture:1.10.1"
 CATALOG_CONTAINER = "iceberg-rest"
 CATALOG_PORT = 8181
-CATALOG_ENDPOINT = f"http://127.0.0.1:{CATALOG_PORT}"
+# lance-namespace's iceberg impl always calls /v1/<warehouse>/...; the
+# fixture only routes /v1/... . iceberg_prefix_proxy.py on PROXY_PORT strips
+# the warehouse segment and forwards, so Lance talks to the proxy.
+PROXY_PORT = 8180
+CATALOG_UPSTREAM = f"http://127.0.0.1:{CATALOG_PORT}"
+CATALOG_ENDPOINT = f"http://127.0.0.1:{PROXY_PORT}"
 
 # Table id for lance-namespace's Iceberg impl: [warehouse, namespace..., table].
 WAREHOUSE = "bench"

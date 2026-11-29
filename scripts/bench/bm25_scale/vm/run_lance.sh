@@ -85,6 +85,22 @@ for i in $(seq 60); do
 done
 echo "CATALOG-UP"
 
+# The fixture has no /v1/<warehouse>/ routes; the proxy strips that segment
+# (see ../iceberg_prefix_proxy.py). Catalog path only, not the query path.
+read -r PROXY_PORT UPSTREAM WAREHOUSE < <(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import lance_compare as c; print(c.PROXY_PORT, c.CATALOG_UPSTREAM, c.WAREHOUSE)' "$BENCH")
+python3 "$BENCH/iceberg_prefix_proxy.py" "$PROXY_PORT" "$UPSTREAM" "$WAREHOUSE" 2> "$OUT/server/catalog-proxy.log" &
+PROXY_PID=$!
+trap 'kill "$PROXY_PID" 2>/dev/null || true' EXIT
+for i in $(seq 20); do
+  curl -sf "http://127.0.0.1:$PROXY_PORT/v1/config?warehouse=$WAREHOUSE" >/dev/null && break
+  sleep 1
+  [ "$i" -eq 20 ] && { echo "catalog proxy never answered on :$PROXY_PORT"; cat "$OUT/server/catalog-proxy.log"; exit 1; }
+done
+# Fail in seconds, not after a 10M load, if the prefixed routes still miss.
+curl -sf "http://127.0.0.1:$PROXY_PORT/v1/$WAREHOUSE/namespaces" >/dev/null || {
+  echo "catalog proxy: GET /v1/$WAREHOUSE/namespaces failed"; cat "$OUT/server/catalog-proxy.log"; exit 1; }
+echo "CATALOG-PROXY-UP :$PROXY_PORT -> $UPSTREAM"
+
 cd "$BENCH"
 "$PY" load_corpus_lance.py \
   --corpus-dir "$CORPUS" \

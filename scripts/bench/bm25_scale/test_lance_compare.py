@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import iceberg_prefix_proxy  # noqa: E402
 import lance_compare  # noqa: E402
 import lucene_compare  # noqa: E402
 
@@ -99,6 +100,24 @@ class Wiring(unittest.TestCase):
         self.assertNotIn("lance/load.json", lucene_md)
         self.assertIn("opensearch/load.json", lucene_md)
 
+
+
+class PrefixProxy(unittest.TestCase):
+    def test_strips_only_the_warehouse_segment(self):
+        r = iceberg_prefix_proxy.rewrite
+        self.assertEqual(r("/v1/bench/namespaces", "bench"), "/v1/namespaces")
+        self.assertEqual(
+            r("/v1/bench/namespaces/kosha_bench/tables/msmarco_10m", "bench"),
+            "/v1/namespaces/kosha_bench/tables/msmarco_10m",
+        )
+        self.assertEqual(r("/v1/config?warehouse=bench", "bench"), "/v1/config?warehouse=bench")
+        self.assertEqual(r("/v1/benchmark/namespaces", "bench"), "/v1/benchmark/namespaces")
+        self.assertEqual(r("/v1/namespaces", "bench"), "/v1/namespaces")
+
+    def test_lance_talks_to_the_proxy(self):
+        self.assertIn(str(lance_compare.PROXY_PORT), lance_compare.CATALOG_ENDPOINT)
+        self.assertIn(str(lance_compare.CATALOG_PORT), lance_compare.CATALOG_UPSTREAM)
+        self.assertNotEqual(lance_compare.CATALOG_ENDPOINT, lance_compare.CATALOG_UPSTREAM)
 
 if __name__ == "__main__":
     unittest.main()
