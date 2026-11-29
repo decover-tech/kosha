@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "roaring",
  "serde",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-segment"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "instant-distance",
@@ -301,11 +301,11 @@ dependencies = [
 
 [[package]]
 name = "kosha-vector-spfresh"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "kosha-write"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32c",
  "fail",

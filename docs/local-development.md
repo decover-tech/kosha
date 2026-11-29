@@ -104,7 +104,7 @@ Even after Epic 11, Phase 1 Kosha is BM25 lexical only — semantic retrieval
 
 This repo is self-contained for engine development:
 
-    docker compose up --build   # Postgres + MinIO + kosha-server
+    docker compose up --build   # Postgres + S3 (RustFS) + kosha-server
 
 Phase 1 persistence knobs (also used by stage/prod Deployments):
 
