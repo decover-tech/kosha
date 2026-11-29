@@ -32,9 +32,20 @@ CASES = os.path.join(
 )
 
 # KoshaClient methods that are not Elasticsearch APIs: Kosha helpers (the
-# native /v1 search_all and bulk_index are pinned by clients/conformance,
-# not by the DSL matrix) and the connection lifecycle.
-NOT_APIS = {"rerank_spec", "close", "search_all", "bulk_index"}
+# native /v1 namespace, search_all and bulk_index APIs are pinned by
+# clients/conformance and native tests, not by the DSL matrix) and the
+# connection lifecycle.
+NOT_APIS = {
+    "rerank_spec",
+    "close",
+    "search_all",
+    "bulk_index",
+    "namespace",
+    "create_namespace",
+    "list_namespaces",
+    "delete_namespace",
+    "request",
+}
 
 
 @pytest.fixture(scope="module")
