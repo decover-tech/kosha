@@ -162,6 +162,16 @@ jobs:
           python -m pip install -e ".[mcp,ingest]" pytest pyyaml
       - name: Run unit tests
         run: python -m pytest tests/ -q
+      # The same packaging check release-clients.yml runs before it publishes,
+      # so a metadata problem fails here rather than on the release tag.
+      - name: Build and check the distributions
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+          if python -m zipfile -l dist/*.whl | grep -qE ' tests/'; then
+            echo "::error::the wheel ships a top-level tests/ package"; exit 1
+          fi
       # Every overlay must render; scripts/tests also renders the SaaS install.
       - name: Install kustomize and build k8s overlays
         working-directory: .
