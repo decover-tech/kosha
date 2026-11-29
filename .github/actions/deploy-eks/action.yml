@@ -262,7 +262,6 @@ runs:
                         port:
                           number: 8080
         EOF
-          sed -i 's/^[[:space:]]\{8\}//' api-ingress-patch.yaml
           kustomize edit add patch --path api-ingress-patch.yaml
         fi
 
