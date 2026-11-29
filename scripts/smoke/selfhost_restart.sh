@@ -11,6 +11,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 PIP_SPEC="${1:-clients/python}"
 STACK=deploy/selfhost
+[ ! -f "$STACK/.env" ] || { echo "$STACK/.env exists: this test deletes the stack's volumes; run it on a checkout without a deployment" >&2; exit 1; }
 VENV="$(mktemp -d)"
 cleanup() {
   [ "${KEEP:-0}" = 1 ] || (cd "$STACK" && docker compose down -v >/dev/null 2>&1 && rm -f .env kosha.env) || true
@@ -18,6 +19,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [ "$PIP_SPEC" = clients/python ]; then
+  # Install from a clean copy: the tracked clients/python/build/ can be stale.
+  mkdir -p "$VENV/src" && (cd clients/python && tar --exclude=./build --exclude='*.egg-info' -cf - .) | tar -C "$VENV/src" -xf -
+  PIP_SPEC="$VENV/src"
+fi
 python3 -m venv "$VENV" && "$VENV/bin/pip" install -q "$PIP_SPEC"
 "$STACK/bootstrap.sh"
 set -a; . "$STACK/kosha.env"; set +a
