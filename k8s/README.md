@@ -709,6 +709,29 @@ another namespace reads (#208); move or delete those by hand.
 Do this for each environment before it takes a build past #262, or right
 after (the data is invisible, not lost, until it is moved).
 
+#### Via GitHub Actions (recommended for EKS)
+
+Use the **Migrate Pre-#262 Namespaces** workflow
+(`.github/workflows/migrate-namespaces.yml`) from the Actions tab or via
+`gh workflow run migrate-namespaces.yml`:
+
+1. `mode=list-unreachable` — read-only; prints unreachable bare namespaces
+   in the step summary.
+2. `mode=dry-run` with either `tenant=<tenant>` (maps every bare id `b` to
+   `<tenant>/<b>`) or `namespace_map=bare1=tenant/name1,bare2=tenant/name2`
+   (or JSON). With `manage_writer=true` (default), the workflow stops
+   `deploy/kosha`, runs the Job, and always restores `deploy/kosha`
+   afterward. Set `skip_wal_check=true` if the cluster uses a local WAL.
+3. `mode=run` with the same `tenant` / `namespace_map` (defaults to
+   `keep_source=true`). On success it restores `deploy/kosha` and restarts
+   `deploy/kosha-query`.
+4. `mode=verify` (pass the same `namespace_map` for per-namespace checks,
+   or leave both blank to verify no unreachable bare namespaces remain).
+5. Once verified, rerun `mode=run` with `keep_source=false` to delete the
+   old S3 source objects.
+
+#### Manual `kubectl` procedure
+
 1. List what needs moving and pick the tenant for each namespace (the
    tenant of the API key its clients use; `default` for `KOSHA_API_KEY`).
    Write one `bare=tenant/name` line per namespace into the
