@@ -374,6 +374,44 @@ jobs:
           api_acm_cert_arn: ${{ secrets.KOSHA_API_ACM_CERT_ARN }}
           api_host: ${{ secrets.KOSHA_API_HOST }}
 
+  # The public SaaS cell (getkosha.dev, namespace kosha-saas) tracks releases
+  # too: every v* tag deploys both prod cells, from their own GitHub
+  # environments (production / production-saas), so neither ever runs a
+  # build that was not released.
+  deploy-production-saas:
+    name: Deploy to EKS (production, SaaS cell)
+    needs: merge
+    # always(): see deploy-staging.
+    if: always() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: prod-runner-kosha
+    environment: production-saas
+    permissions:
+      contents: read
+      id-token: write # AWS OIDC
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/deploy-eks
+        with:
+          environment: production
+          overlay: saas
+          image_tag: ${{ github.ref_name }}
+          aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
+          database_url: ${{ secrets.KOSHA_DATABASE_URL }}
+          kosha_api_key: ${{ secrets.KOSHA_API_KEY }}
+          kosha_internal_api_key: ${{ secrets.KOSHA_INTERNAL_API_KEY }}
+          kosha_admin_api_key: ${{ secrets.KOSHA_ADMIN_API_KEY }}
+          eks_cluster_name: ${{ secrets.EKS_CLUSTER_NAME }}
+          s3_bucket: ${{ secrets.KOSHA_S3_BUCKET }}
+          s3_prefix: ${{ secrets.KOSHA_S3_PREFIX }}
+          irsa_role_arn: ${{ secrets.KOSHA_IRSA_ROLE_ARN }}
+          aws_region: ${{ secrets.KOSHA_AWS_REGION }}
+          stripe_api_key: ${{ secrets.KOSHA_STRIPE_API_KEY }}
+          stripe_webhook_secret: ${{ secrets.KOSHA_STRIPE_WEBHOOK_SECRET }}
+          console_secret_key: ${{ secrets.KOSHA_CONSOLE_SECRET_KEY }}
+          kms_key_id: ${{ secrets.KOSHA_S3_SSE_KMS_KEY_ID }}
+          api_acm_cert_arn: ${{ secrets.KOSHA_API_ACM_CERT_ARN }}
+          api_host: ${{ secrets.KOSHA_API_HOST }}
+
   # The API contract as release assets (#350, ADR-350 §d "Publishing"): on a
   # `v*` tag, create the GitHub Release if none exists yet and attach both
   # checked-in OpenAPI documents, the changelog and a Redoc HTML build.

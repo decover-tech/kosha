@@ -34,7 +34,7 @@ on:
           - stage
         default: default
       image_tag:
-        description: "Image tag to deploy (blank = main for staging, latest for production). Use this to redeploy a specific version."
+        description: "Image tag to deploy. Required for production: a release (v0.3.0) or main@sha256:<digest>. Blank = main for staging. Always deployed by digest."
         required: false
         type: string
 
