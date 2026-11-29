@@ -29,7 +29,7 @@ S3_SECRET_KEY=$(secret)
 KOSHA_ADMIN_API_KEY=sk-admin-$(secret)
 KOSHA_APP_KEY=$app
 KOSHA_TENANT=${KOSHA_TENANT:-default}
-KOSHA_API_KEYS=$app=${KOSHA_TENANT:-default};scopes=read+write
+KOSHA_API_KEYS='$app=${KOSHA_TENANT:-default};scopes=read+write+admin'
 KOSHA_PORT=${KOSHA_PORT:-8080}
 KOSHA_BIND=${KOSHA_BIND:-127.0.0.1}
 KOSHA_IMAGE=${KOSHA_IMAGE:-decoverai/kosha:0.2.0}
@@ -55,6 +55,7 @@ check() {
   [ "$code" = 401 ] || die "the server answered $code without a key; authentication must be on"
   code=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $KOSHA_APP_KEY" "$host/v1/namespaces")
   [ "$code" = 200 ] || die "the application key was refused ($code); is .env the one this stack started with?"
+  case "$KOSHA_API_KEYS" in *";scopes="*) ;; *) die "KOSHA_API_KEYS lost its scopes; quote the value in .env" ;; esac
   echo "bootstrap: ready at $host (authentication on, application key accepted)"
 }
 

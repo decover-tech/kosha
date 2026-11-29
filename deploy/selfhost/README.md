@@ -17,12 +17,15 @@ the application key works, then writes `kosha.env`. Rerunning it reuses
 
 | Credential | Where | Use |
 | --- | --- | --- |
-| Application key (`KOSHA_APP_KEY`) | `.env`, `kosha.env` | SDKs; read and write, tenant `default` |
+| Application key (`KOSHA_APP_KEY`) | `.env`, `kosha.env` | SDKs; all scopes (read, write, namespace admin) of tenant `default` only |
 | Admin key (`KOSHA_ADMIN_API_KEY`) | `.env` only | `/v1/admin/*` and the CLI's admin commands; never in applications |
 | Postgres password, object store secret | `.env` only | the stack itself |
 
-There is no unauthenticated mode. More application keys (for example a
-read-only key, `sk-...=default;scopes=read`) go in `KOSHA_API_KEYS`, comma
+There is no unauthenticated mode. The application key can create and drop
+the tenant's namespaces (applications usually manage their own); it cannot
+reach `/v1/admin/*` or other tenants. Narrower keys (for example a
+read/write key, `sk-...=default;scopes=read+write`, which cannot create
+namespaces) go in `KOSHA_API_KEYS` (single-quoted in `.env`), comma
 separated, followed by `docker compose up -d` (see
 [configuration](../../docs/configuration.md)). The port binds to
 `127.0.0.1:8080`; set `KOSHA_BIND` and `KOSHA_PORT` in `.env` to change that,
