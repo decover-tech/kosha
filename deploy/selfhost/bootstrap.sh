@@ -36,6 +36,8 @@ KOSHA_IMAGE=${KOSHA_IMAGE:-decoverai/kosha:0.2.0}
 ENV
   echo "bootstrap: generated credentials in $(pwd)/.env"
 fi
+! grep -Eq "^KOSHA_API_KEYS=[^'\"]*;" .env \
+  || die "KOSHA_API_KEYS in .env has an unquoted ';': sourcing drops everything after it (the scopes); single-quote the value"
 set -a; . ./.env; set +a
 host="http://localhost:${KOSHA_PORT}"
 
@@ -55,7 +57,6 @@ check() {
   [ "$code" = 401 ] || die "the server answered $code without a key; authentication must be on"
   code=$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $KOSHA_APP_KEY" "$host/v1/namespaces")
   [ "$code" = 200 ] || die "the application key was refused ($code); is .env the one this stack started with?"
-  case "$KOSHA_API_KEYS" in *";scopes="*) ;; *) die "KOSHA_API_KEYS lost its scopes; quote the value in .env" ;; esac
   echo "bootstrap: ready at $host (authentication on, application key accepted)"
 }
 
