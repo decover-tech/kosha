@@ -18,10 +18,10 @@ resources:
 
 # Billing plans (Stripe test mode). Not hashed: pods re-read the file
 # (KOSHA_BILLING_PLANS_WATCH), so an edit applies without a rollout.
-# Same prices as ../saas/billing-plans.json but without `default_plan`: the
-# internal tenants on this cell have no billing account and so stay
-# unbilled and unrestricted. kosha-web signups are put on `unpaid`
-# explicitly, which is what exercises the card gate.
+# A copy of ../saas/billing-plans.json (kustomize can't load files outside
+# the overlay): every tenant is on a plan, `unpaid` by default, exactly as in
+# prod. Move internal tenants to a paid plan with
+# POST /v1/admin/billing/accounts {"tenant", "plan"}.
 generatorOptions:
   disableNameSuffixHash: true
 
