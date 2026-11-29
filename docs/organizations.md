@@ -110,6 +110,18 @@ Slugs are 1-63 characters of `a-z`, `0-9` and `-`. Organization slugs and user
 emails are unique; project slugs are unique within their organization. Lists
 return at most 1000 rows.
 
+### Idempotent provisioning
+
+The four provisioning creation routes — `POST /v1/admin/users`,
+`POST /v1/admin/orgs`, `POST /v1/admin/orgs/{org}/tenants` and
+`POST /v1/admin/orgs/{org}/tenants/{tenant}/api-keys` — accept an optional
+`Idempotency-Key` header (1–255 characters, no control characters). Retrying a
+request with the same key and parameters within 24 hours returns the original
+resource (`200 OK`) without creating a duplicate or a second audit row. Reusing
+a key with different request parameters returns `409 Conflict`. Keys are scoped
+per route (and per organization/tenant for nested routes), so the same key can
+safely be reused across distinct steps.
+
 From nothing to an indexed document:
 
 ```sh

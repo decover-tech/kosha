@@ -60,3 +60,5 @@ ALTER TABLE IF EXISTS kosha.billing_notices OWNER TO kosha;
 ALTER TABLE IF EXISTS kosha.billing_payment_methods OWNER TO kosha;
 ALTER TABLE IF EXISTS kosha.billing_jobs OWNER TO kosha;
 ALTER TABLE IF EXISTS kosha.billing_leases OWNER TO kosha;
+-- 012_admin_idempotency.sql (#622). IF EXISTS for the same reason.
+ALTER TABLE IF EXISTS kosha.admin_idempotency OWNER TO kosha;
