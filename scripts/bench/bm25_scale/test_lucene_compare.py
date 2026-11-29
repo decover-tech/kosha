@@ -176,6 +176,13 @@ class Report(unittest.TestCase):
         self.assertIn("force-merge", text)
         self.assertNotIn("p50", text)
 
+    def test_geoip_setting_is_elasticsearch_only(self):
+        # OpenSearch 3.10.1 refuses to boot on this unknown setting.
+        os_argv = lucene_compare.docker_argv("opensearch", "/d")
+        es_argv = lucene_compare.docker_argv("elasticsearch", "/d")
+        self.assertNotIn("ingest.geoip.downloader.enabled=false", os_argv)
+        self.assertIn("ingest.geoip.downloader.enabled=false", es_argv)
+
     def test_cost_assumptions_are_list_prices(self):
         cost = lucene_compare.COST_ASSUMPTIONS
         self.assertEqual(cost["instance_type"], "m7i.8xlarge")
