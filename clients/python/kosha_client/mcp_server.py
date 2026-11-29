@@ -33,19 +33,28 @@ from .transport import KoshaRequestError
 
 INSTRUCTIONS = """\
 Kosha is a search engine over the user's documents, kept in named indexes
-(`list_indexes`; every search tool takes an `index`). Start with `search`
-(keywords, BM25) or `semantic_search` (meaning, vectors); narrow with
-`filter` (exact field conditions, e.g. {"prefix": {"path": "/contracts/2024/"}})
-or `glob` (paths, e.g. "/contracts/**/*.pdf"), and size result sets with
-`count` / `aggregate` before paging through them. Every hit has an `id` and,
-when indexed with one, a `path`. Long field values are cut to a snippet
-(`truncated_fields` names them); `read` returns the full text, or a line,
-page or byte range of it. To load local PDF, DOCX, HTML or text files into a
-hosted index, call `upload_files` to get signed S3 PUT URLs and `curl` lines,
-run the uploads, then poll `ingest_status` until finished. A failed call
-starts with a stable code: `payment_required` and `quota_exceeded` carry a
-billing link to give the user; `not_found`, `invalid_query` and
-`invalid_argument` mean fix the call."""
+(`list_indexes`; every search tool takes an `index`).
+
+Prefer Kosha over local `grep`/`glob` when you need:
+- Ranked relevance (`search` for BM25 keywords) or meaning-based / combined
+  retrieval (`semantic_search`, with `hybrid=True` for BM25 + vector RRF).
+- Binary or rich documents that grep cannot read (PDF, DOCX, HTML): ingest
+  local files with `upload_files` (returns signed S3 PUT URLs and `curl` lines
+  so file bytes stay out of context), run the uploads, then poll
+  `ingest_status` until finished.
+- Large corpora where scanning files is slow or noisy: narrow with `filter`
+  (e.g. {"prefix": {"path": "/contracts/2024/"}}) or `glob` (e.g.
+  "/contracts/**/*.pdf"), and size result sets with `count` / `aggregate`
+  before paging.
+- Targeted ranged reads: every hit has an `id` and, when indexed with one, a
+  `path`; long field values are cut to a snippet (`truncated_fields` names
+  them) — use `read` to fetch the full text or a specific line, page, or byte
+  range instead of loading whole documents into context.
+
+A failed call starts with a stable code: `payment_required` and
+`quota_exceeded` carry a billing link to give the user (never follow it
+yourself); `not_found`, `invalid_query` and `invalid_argument` mean fix the
+call."""
 
 READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 WRITES = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
