@@ -112,7 +112,7 @@ func TestSearchAllEveryIDOnceInOrder(t *testing.T) {
 		docs = append(docs, mkDoc(i, fmt.Sprintf("t%d", i%7)))
 	}
 	f := newFake(t, func(_ int, r recorded, w http.ResponseWriter) { writeJSON(w, 200, fakeSearch(docs, r.Body)) })
-	ns := testClient(t, f.URL).Namespace("n")
+	ns := testClient(t, f.URL).NativeNamespace("n")
 	ctx := context.Background()
 
 	ids, err := collect(t, ns.SearchAll(ctx, SearchRequest{}, 100))
@@ -154,7 +154,7 @@ func TestSearchAllEveryIDOnceInOrder(t *testing.T) {
 }
 
 func TestSearchAllRejects(t *testing.T) {
-	ns := testClient(t, "http://127.0.0.1:1").Namespace("n")
+	ns := testClient(t, "http://127.0.0.1:1").NativeNamespace("n")
 	hybrid := KoshaServiceSearchBodyModeHybrid
 	for _, req := range []SearchRequest{
 		{From: Ptr[int64](10)},
@@ -173,7 +173,7 @@ func TestSearchAllStuckCursor(t *testing.T) {
 	f := newFake(t, func(_ int, _ recorded, w http.ResponseWriter) {
 		writeJSON(w, 200, map[string]any{"results": []any{map[string]any{"doc_id": "same"}}})
 	})
-	_, err := collect(t, testClient(t, f.URL).Namespace("n").SearchAll(context.Background(), SearchRequest{}, 1))
+	_, err := collect(t, testClient(t, f.URL).NativeNamespace("n").SearchAll(context.Background(), SearchRequest{}, 1))
 	if !errors.Is(err, ErrConfig) {
 		t.Fatalf("got %v", err)
 	}
@@ -205,7 +205,7 @@ func TestBulkByCount(t *testing.T) {
 	for i := range 250 {
 		docs = append(docs, mkDoc(i, ""))
 	}
-	res, err := testClient(t, f.URL).Namespace("n").BulkIndex(context.Background(), docs, BulkOptions{MaxDocsPerBatch: 40})
+	res, err := testClient(t, f.URL).NativeNamespace("n").BulkIndex(context.Background(), docs, BulkOptions{MaxDocsPerBatch: 40})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func TestBulkByteCap(t *testing.T) {
 	big := Document{Id: "big", Fields: []Field{{Name: "title", FieldType: FieldTypeText, Value: strings.Repeat("x", 5000)}}}
 	one := len(mustJSON(mkDoc(1, ""))) + 1
 	docs := []Document{mkDoc(1, ""), mkDoc(2, ""), big, mkDoc(3, "")}
-	res, err := testClient(t, f.URL).Namespace("n").BulkIndex(context.Background(), docs, BulkOptions{MaxBytesPerBatch: 2*one + 15, Concurrency: 1})
+	res, err := testClient(t, f.URL).NativeNamespace("n").BulkIndex(context.Background(), docs, BulkOptions{MaxBytesPerBatch: 2*one + 15, Concurrency: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestBulkByteCapWithGrowingDuplicate(t *testing.T) {
 	f := newFake(t, indexedHandler)
 	one := len(mustJSON(mkDoc(1, ""))) + 1
 	docs := []Document{mkDoc(1, ""), mkDoc(2, ""), mkDoc(1, "grown")}
-	res, err := testClient(t, f.URL).Namespace("n").BulkIndex(context.Background(), docs, BulkOptions{MaxBytesPerBatch: 2*one + 15, Concurrency: 1})
+	res, err := testClient(t, f.URL).NativeNamespace("n").BulkIndex(context.Background(), docs, BulkOptions{MaxBytesPerBatch: 2*one + 15, Concurrency: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestBulkFailureStopsAndReports(t *testing.T) {
 	for i := range 20 {
 		docs = append(docs, mkDoc(i, ""))
 	}
-	ns := testClient(t, f.URL).Namespace("n")
+	ns := testClient(t, f.URL).NativeNamespace("n")
 	res, err := ns.BulkIndex(context.Background(), docs, BulkOptions{MaxDocsPerBatch: 4, Concurrency: 1})
 	var be *BulkError
 	if !errors.As(err, &be) || !errors.Is(err, ErrInvalidArgument) {
@@ -304,7 +304,7 @@ func TestBulkLastOccurrenceWins(t *testing.T) {
 		return Document{Id: fmt.Sprintf("d%04d", i), Fields: []Field{{Name: "title", FieldType: FieldTypeText, Value: val}}}
 	}
 	docs := []Document{v(0, "a"), v(1, "a"), v(2, "a"), v(0, "b"), v(3, "a"), v(3, "c")}
-	if _, err := testClient(t, f.URL).Namespace("n").BulkIndex(context.Background(), docs, BulkOptions{MaxDocsPerBatch: 2, Concurrency: 4}); err != nil {
+	if _, err := testClient(t, f.URL).NativeNamespace("n").BulkIndex(context.Background(), docs, BulkOptions{MaxDocsPerBatch: 2, Concurrency: 4}); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()

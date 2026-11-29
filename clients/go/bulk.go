@@ -52,7 +52,7 @@ func (e *BulkError) Error() string {
 func (e *BulkError) Unwrap() error { return e.Result.Failures[0].Err }
 
 // BulkIndex upserts docs in batches; see BulkIndexSeq.
-func (n *Namespace) BulkIndex(ctx context.Context, docs []Document, opts BulkOptions, callOpts ...CallOption) (*BulkResult, error) {
+func (n *NativeNamespace) BulkIndex(ctx context.Context, docs []Document, opts BulkOptions, callOpts ...CallOption) (*BulkResult, error) {
 	return n.BulkIndexSeq(ctx, slices.Values(docs), opts, callOpts...)
 }
 
@@ -83,7 +83,7 @@ func newPending() *pending {
 // MaxDocsPerBatch or MaxBytesPerBatch. A document whose id is in a batch
 // still in flight waits for it, and within a batch the last occurrence of
 // an id wins, so later occurrences always win. It never flushes.
-func (n *Namespace) BulkIndexSeq(ctx context.Context, docs iter.Seq[Document], opts BulkOptions, callOpts ...CallOption) (*BulkResult, error) {
+func (n *NativeNamespace) BulkIndexSeq(ctx context.Context, docs iter.Seq[Document], opts BulkOptions, callOpts ...CallOption) (*BulkResult, error) {
 	maxDocs, maxBytes, conc := opts.MaxDocsPerBatch, opts.MaxBytesPerBatch, opts.Concurrency
 	if maxDocs <= 0 {
 		maxDocs = 500

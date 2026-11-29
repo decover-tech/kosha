@@ -25,7 +25,7 @@ const DefaultPageSize = 500
 // The request may not set From, SearchAfter, Rerank, Knn, Rank or a
 // semantic/hybrid Mode; those yield a *ConfigError. After an error the
 // iterator stops.
-func (n *Namespace) SearchAll(ctx context.Context, req SearchRequest, pageSize int, opts ...CallOption) iter.Seq2[Hit, error] {
+func (n *NativeNamespace) SearchAll(ctx context.Context, req SearchRequest, pageSize int, opts ...CallOption) iter.Seq2[Hit, error] {
 	return func(yield func(Hit, error) bool) {
 		if pageSize == 0 && req.MaxResults != nil {
 			pageSize = int(*req.MaxResults)
