@@ -236,3 +236,25 @@ func TestNamespaceFacade(t *testing.T) {
 		}
 	}
 }
+
+func TestDeclaredIntegerKeepsInt64Precision(t *testing.T) {
+	types, err := NormalizeTypes(map[string]string{"n": "integer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := EncodeDocument(Doc{"id": "1", "n": int64(9007199254740993)}, types, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range doc.Fields {
+		if f.Name == "n" && f.Value != "9007199254740993" {
+			t.Fatalf("encoded %v", f.Value)
+		}
+	}
+	if got := DecodeValue("9007199254740993", FieldTypeInteger); got != int64(9007199254740993) {
+		t.Fatalf("decoded %v", got)
+	}
+	if got := Eq("n", int64(9007199254740993))["term"].(map[string]any)["n"]; got != "9007199254740993" {
+		t.Fatalf("filter %v", got)
+	}
+}

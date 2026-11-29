@@ -19,6 +19,9 @@ func filterValue(v any) string {
 	case time.Time:
 		return x.Format(time.RFC3339Nano)
 	}
+	if t, ok := integerText(v); ok {
+		return t
+	}
 	if f, ok := asNumber(v); ok {
 		if t, err := numberText("filter", f); err == nil {
 			return t

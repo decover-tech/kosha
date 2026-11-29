@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -75,6 +76,24 @@ func asNumber(v any) (float64, bool) {
 		return f, err == nil
 	}
 	return 0, false
+}
+
+// integerText formats Go integers exactly (float64 rounds above 2^53).
+func integerText(v any) (string, bool) {
+	if n, ok := v.(json.Number); ok {
+		if i, err := n.Int64(); err == nil {
+			return strconv.FormatInt(i, 10), true
+		}
+		return "", false
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(rv.Int(), 10), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return strconv.FormatUint(rv.Uint(), 10), true
+	}
+	return "", false
 }
 
 func numberText(name string, f float64) (string, error) {
@@ -221,6 +240,9 @@ func encodeDeclared(name string, v any, kind FieldType) (string, error) {
 			}
 		}
 	case FieldTypeInteger:
+		if t, ok := integerText(v); ok {
+			return t, nil
+		}
 		if f, ok := asNumber(v); ok && f == math.Trunc(f) {
 			return strconv.FormatFloat(f, 'f', -1, 64), nil
 		}
@@ -321,6 +343,9 @@ func EncodeDocument(doc map[string]any, types map[string]FieldType, partial bool
 func DecodeValue(value string, kind FieldType) any {
 	switch kind {
 	case FieldTypeInteger, FieldTypeFloat:
+		if i, err := strconv.ParseInt(value, 10, 64); err == nil && kind == FieldTypeInteger && (i > 1<<53 || i < -(1<<53)) {
+			return i
+		}
 		if strings.TrimSpace(value) != "" {
 			if f, err := strconv.ParseFloat(value, 64); err == nil {
 				return f
