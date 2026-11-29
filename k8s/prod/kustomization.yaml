@@ -20,6 +20,27 @@ patches:
   - path: configmap-patch.yaml
   - path: serviceaccount-patch.yaml
   - path: hpa-query-patch.yaml
+  # Zero-downtime query restarts: surge rollout, warm-before-ready,
+  # preStop drain, per-pod EBS cache. See the file header.
+  - path: deployment-query-patch.yaml
+  # Single writer with the WAL in S3.
+  - path: deployment-ingest-patch.yaml
+  - path: deployment-indexer-patch.yaml
+  # Admin credential for /v1/admin/* (create API keys, compaction), same
+  # wiring scripts/kosha_cluster.py applies. Optional: pods start without it.
+  - target:
+      kind: Deployment
+      name: kosha(-query|-indexer)?
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KOSHA_ADMIN_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: kosha-secret
+              key: admin-bootstrap-key
+              optional: true
 
 images:
   - name: kosha
