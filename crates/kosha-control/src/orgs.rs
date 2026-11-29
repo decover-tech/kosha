@@ -179,7 +179,7 @@ impl std::fmt::Display for OrgError {
 
 impl std::error::Error for OrgError {}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
     pub id: String,
     pub email: String,
@@ -187,7 +187,7 @@ pub struct User {
     pub created_at_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Organization {
     pub id: String,
     pub slug: String,
@@ -216,7 +216,7 @@ pub struct Project {
 
 /// The link from a tenant id (the namespace prefix API keys map to) to the
 /// organization, and optionally the project, that owns it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TenantLink {
     pub tenant_id: String,
     pub org_id: String,
@@ -225,11 +225,21 @@ pub struct TenantLink {
 }
 
 /// A newly created API key. The only time the key itself is returned.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKey {
     pub api_key: String,
     pub tenant_id: String,
     pub description: String,
+}
+
+/// A stored idempotent response for an admin provisioning call (#622).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyRecord {
+    pub scope: String,
+    pub key: String,
+    pub request_hash: String,
+    pub response_json: String,
+    pub expires_at_ms: i64,
 }
 
 /// An audit row to append. `org_id` is `None` for actions outside any
@@ -299,6 +309,20 @@ pub trait OrgTx {
         limit: u32,
         before: Option<i64>,
     ) -> Result<Vec<AuditEvent>, OrgError>;
+    /// A non-expired idempotency record for `(scope, key)` at `now_ms`, if any.
+    fn idempotency(
+        &mut self,
+        scope: &str,
+        key: &str,
+        now_ms: i64,
+    ) -> Result<Option<IdempotencyRecord>, OrgError>;
+    /// Store an idempotency record, failing with [`OrgError::Conflict`] if an
+    /// active record for `(scope, key)` already exists.
+    fn insert_idempotency(
+        &mut self,
+        record: &IdempotencyRecord,
+        now_ms: i64,
+    ) -> Result<(), OrgError>;
 }
 
 /// A store that can run a closure in one all-or-nothing transaction.
@@ -340,9 +364,101 @@ const MAX_SLUG_LEN: usize = 63;
 pub(crate) const MAX_NAME_LEN: usize = 200;
 const MAX_EMAIL_LEN: usize = 254;
 pub(crate) const MAX_DESCRIPTION_LEN: usize = 500;
+const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
+/// How long an admin provisioning idempotency record is retained (24 hours).
+pub const IDEMPOTENCY_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// The most rows a list call returns (and the audit log's largest page).
 pub const MAX_LIST: u32 = 1000;
 pub const DEFAULT_AUDIT_PAGE: u32 = 100;
+
+fn check_idempotency_key(key: &str) -> Result<&str, OrgError> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(OrgError::Invalid("empty 'idempotency-key' header".into()));
+    }
+    if key.chars().count() > MAX_IDEMPOTENCY_KEY_LEN || key.chars().any(char::is_control) {
+        return Err(OrgError::Invalid(format!(
+            "invalid 'idempotency-key': at most {MAX_IDEMPOTENCY_KEY_LEN} characters, no control characters"
+        )));
+    }
+    Ok(key)
+}
+
+fn request_hash(fingerprint: &serde_json::Value) -> String {
+    crate::api_keys::hash_api_key(&fingerprint.to_string())
+}
+
+fn replay_record<R: for<'de> Deserialize<'de>>(
+    existing: &IdempotencyRecord,
+    expected_hash: &str,
+) -> Result<R, OrgError> {
+    if existing.request_hash != expected_hash {
+        return Err(OrgError::Conflict(IDEMPOTENCY_MISMATCH.into()));
+    }
+    serde_json::from_str(&existing.response_json)
+        .map_err(|e| OrgError::Store(format!("corrupt idempotency record: {e}")))
+}
+
+/// Run a creation operation once per `(scope, idempotency_key)`.
+///
+/// Authorization and precondition checks run before any stored response is
+/// returned so an unauthorized caller can never replay another caller's key.
+/// If a concurrent identical retry races and hits a unique violation, we
+/// re-read the committed idempotency record once before surfacing the conflict.
+fn run_idempotent<C, R>(
+    store: &dyn OrgStore,
+    scope: &str,
+    idempotency_key: Option<&str>,
+    fingerprint: serde_json::Value,
+    mut authorize_and_check: impl FnMut(&mut dyn OrgTx) -> Result<C, OrgError>,
+    mut create: impl FnMut(&mut dyn OrgTx, C) -> Result<R, OrgError>,
+) -> Result<R, OrgError>
+where
+    R: Serialize + for<'de> Deserialize<'de>,
+{
+    let Some(raw_key) = idempotency_key else {
+        return run(store, |tx| {
+            let ctx = authorize_and_check(tx)?;
+            create(tx, ctx)
+        });
+    };
+    let key = check_idempotency_key(raw_key)?;
+    let hash = request_hash(&fingerprint);
+    let outcome = run(store, |tx| {
+        let ctx = authorize_and_check(tx)?;
+        let now = now_ms();
+        if let Some(existing) = tx.idempotency(scope, key, now)? {
+            return replay_record(&existing, &hash);
+        }
+        let value = create(tx, ctx)?;
+        let response_json = serde_json::to_string(&value).map_err(|e| {
+            OrgError::Store(format!("failed to serialize idempotent response: {e}"))
+        })?;
+        tx.insert_idempotency(
+            &IdempotencyRecord {
+                scope: scope.to_string(),
+                key: key.to_string(),
+                request_hash: hash.clone(),
+                response_json,
+                expires_at_ms: now.saturating_add(IDEMPOTENCY_TTL_MS),
+            },
+            now,
+        )?;
+        Ok(value)
+    });
+    match outcome {
+        Err(OrgError::Conflict(msg)) => {
+            if let Ok(Some(existing)) = run(store, |tx| {
+                authorize_and_check(tx)?;
+                tx.idempotency(scope, key, now_ms())
+            }) {
+                return replay_record(&existing, &hash);
+            }
+            Err(OrgError::Conflict(msg))
+        }
+        other => other,
+    }
+}
 
 /// Lowercase letters, digits and inner hyphens; starts with a letter or
 /// digit. Organization slugs prefix generated tenant ids, so this is also
@@ -528,28 +644,48 @@ pub fn create_user(
     email: &str,
     display_name: &str,
 ) -> Result<User, OrgError> {
+    create_user_idempotent(store, actor, email, display_name, None)
+}
+
+/// Register a user, returning the original user when retried with the same
+/// idempotency key and parameters (#622).
+pub fn create_user_idempotent(
+    store: &dyn OrgStore,
+    actor: &Actor,
+    email: &str,
+    display_name: &str,
+    idempotency_key: Option<&str>,
+) -> Result<User, OrgError> {
     require_operator(actor, "create users")?;
     let email = normalize_email(email)?;
     check_text("display_name", display_name, MAX_NAME_LEN, false)?;
-    run(store, |tx| {
-        let user = User {
-            id: new_id("usr"),
-            email: email.clone(),
-            display_name: display_name.trim().to_string(),
-            created_at_ms: now_ms(),
-        };
-        tx.insert_user(&user)?;
-        audit(
-            tx,
-            actor,
-            None,
-            "user.created",
-            "user",
-            &user.id,
-            serde_json::json!({ "email": user.email }),
-        )?;
-        Ok(user)
-    })
+    let display_name = display_name.trim().to_string();
+    run_idempotent(
+        store,
+        "POST /v1/admin/users",
+        idempotency_key,
+        serde_json::json!({ "email": email, "display_name": display_name }),
+        |_| Ok(()),
+        |tx, ()| {
+            let user = User {
+                id: new_id("usr"),
+                email: email.clone(),
+                display_name: display_name.clone(),
+                created_at_ms: now_ms(),
+            };
+            tx.insert_user(&user)?;
+            audit(
+                tx,
+                actor,
+                None,
+                "user.created",
+                "user",
+                &user.id,
+                serde_json::json!({ "email": user.email }),
+            )?;
+            Ok(user)
+        },
+    )
 }
 
 /// A user's record: the operator may read any, a user only their own.
@@ -574,6 +710,19 @@ pub fn create_org(
     name: &str,
     owner_user_id: Option<&str>,
 ) -> Result<Organization, OrgError> {
+    create_org_idempotent(store, actor, slug, name, owner_user_id, None)
+}
+
+/// Create an organization, returning the original organization when retried
+/// with the same idempotency key and parameters (#622).
+pub fn create_org_idempotent(
+    store: &dyn OrgStore,
+    actor: &Actor,
+    slug: &str,
+    name: &str,
+    owner_user_id: Option<&str>,
+    idempotency_key: Option<&str>,
+) -> Result<Organization, OrgError> {
     check_slug("organization", slug)?;
     check_text("name", name, MAX_NAME_LEN, true)?;
     let owner = match (actor.user_id(), owner_user_id) {
@@ -588,32 +737,42 @@ pub fn create_org(
             return Err(OrgError::Invalid("missing 'owner_user_id'".into()));
         }
     };
-    run(store, |tx| {
-        if tx.user(&owner)?.is_none() {
-            return Err(match actor.user_id() {
-                Some(_) => OrgError::Forbidden("unknown acting user".into()),
-                None => OrgError::NotFound(format!("user '{owner}' not found")),
-            });
-        }
-        let org = Organization {
-            id: new_id("org"),
-            slug: slug.to_string(),
-            name: name.trim().to_string(),
-            created_at_ms: now_ms(),
-        };
-        tx.insert_org(&org)?;
-        tx.put_member(&org.id, &owner, Role::Owner, org.created_at_ms)?;
-        audit(
-            tx,
-            actor,
-            Some(&org.id),
-            "org.created",
-            "organization",
-            &org.id,
-            serde_json::json!({ "slug": org.slug, "owner_user_id": owner }),
-        )?;
-        Ok(org)
-    })
+    let name = name.trim().to_string();
+    run_idempotent(
+        store,
+        "POST /v1/admin/orgs",
+        idempotency_key,
+        serde_json::json!({ "slug": slug, "name": name, "owner_user_id": owner }),
+        |tx| {
+            if tx.user(&owner)?.is_none() {
+                return Err(match actor.user_id() {
+                    Some(_) => OrgError::Forbidden("unknown acting user".into()),
+                    None => OrgError::NotFound(format!("user '{owner}' not found")),
+                });
+            }
+            Ok(())
+        },
+        |tx, ()| {
+            let org = Organization {
+                id: new_id("org"),
+                slug: slug.to_string(),
+                name: name.clone(),
+                created_at_ms: now_ms(),
+            };
+            tx.insert_org(&org)?;
+            tx.put_member(&org.id, &owner, Role::Owner, org.created_at_ms)?;
+            audit(
+                tx,
+                actor,
+                Some(&org.id),
+                "org.created",
+                "organization",
+                &org.id,
+                serde_json::json!({ "slug": org.slug, "owner_user_id": owner }),
+            )?;
+            Ok(org)
+        },
+    )
 }
 
 pub fn get_org(
@@ -800,6 +959,19 @@ pub fn link_tenant(
     tenant_id: Option<&str>,
     project_id: Option<&str>,
 ) -> Result<TenantLink, OrgError> {
+    link_tenant_idempotent(store, actor, org_id, tenant_id, project_id, None)
+}
+
+/// Give the organization a tenant, returning the original link when retried
+/// with the same idempotency key and parameters (#622).
+pub fn link_tenant_idempotent(
+    store: &dyn OrgStore,
+    actor: &Actor,
+    org_id: &str,
+    tenant_id: Option<&str>,
+    project_id: Option<&str>,
+    idempotency_key: Option<&str>,
+) -> Result<TenantLink, OrgError> {
     if let Some(tenant_id) = tenant_id {
         require_operator(
             actor,
@@ -807,42 +979,56 @@ pub fn link_tenant(
         )?;
         check_tenant_id(tenant_id)?;
     }
-    run(store, |tx| {
-        let org = require_org(tx, org_id, false)?;
-        authorize(tx, actor, org_id, Permission::ManageTenants)?;
-        if let Some(project_id) = project_id {
-            let in_org = tx.project(project_id)?.is_some_and(|p| p.org_id == org_id);
-            if !in_org {
-                return Err(OrgError::NotFound(format!(
-                    "project '{project_id}' not found in this organization"
-                )));
+    let scope = format!("POST /v1/admin/orgs/{org_id}/tenants");
+    run_idempotent(
+        store,
+        &scope,
+        idempotency_key,
+        serde_json::json!({
+            "org_id": org_id,
+            "tenant_id": tenant_id,
+            "project_id": project_id,
+        }),
+        |tx| {
+            let org = require_org(tx, org_id, false)?;
+            authorize(tx, actor, org_id, Permission::ManageTenants)?;
+            if let Some(project_id) = project_id {
+                let in_org = tx.project(project_id)?.is_some_and(|p| p.org_id == org_id);
+                if !in_org {
+                    return Err(OrgError::NotFound(format!(
+                        "project '{project_id}' not found in this organization"
+                    )));
+                }
             }
-        }
-        let generated = || {
-            let hex = uuid::Uuid::new_v4().simple().to_string();
-            format!("{}-{}", org.slug, &hex[..12])
-        };
-        let link = TenantLink {
-            tenant_id: tenant_id.map(str::to_string).unwrap_or_else(generated),
-            org_id: org_id.to_string(),
-            project_id: project_id.map(str::to_string),
-            created_at_ms: now_ms(),
-        };
-        tx.insert_tenant(&link)?;
-        audit(
-            tx,
-            actor,
-            Some(org_id),
-            "tenant.linked",
-            "tenant",
-            &link.tenant_id,
-            serde_json::json!({
-                "project_id": link.project_id,
-                "existing_tenant": tenant_id.is_some(),
-            }),
-        )?;
-        Ok(link)
-    })
+            Ok(org.slug)
+        },
+        |tx, org_slug| {
+            let generated = || {
+                let hex = uuid::Uuid::new_v4().simple().to_string();
+                format!("{org_slug}-{}", &hex[..12])
+            };
+            let link = TenantLink {
+                tenant_id: tenant_id.map(str::to_string).unwrap_or_else(generated),
+                org_id: org_id.to_string(),
+                project_id: project_id.map(str::to_string),
+                created_at_ms: now_ms(),
+            };
+            tx.insert_tenant(&link)?;
+            audit(
+                tx,
+                actor,
+                Some(org_id),
+                "tenant.linked",
+                "tenant",
+                &link.tenant_id,
+                serde_json::json!({
+                    "project_id": link.project_id,
+                    "existing_tenant": tenant_id.is_some(),
+                }),
+            )?;
+            Ok(link)
+        },
+    )
 }
 
 /// Check that `actor` holds `permission` in `org_id` (which must exist and
@@ -899,29 +1085,57 @@ pub fn create_api_key(
     tenant_id: &str,
     description: &str,
 ) -> Result<ApiKey, OrgError> {
+    create_api_key_idempotent(store, actor, org_id, tenant_id, description, None)
+}
+
+/// Create an API key for one of the organization's tenants, returning the
+/// original key when retried with the same idempotency key and parameters
+/// (#622).
+pub fn create_api_key_idempotent(
+    store: &dyn OrgStore,
+    actor: &Actor,
+    org_id: &str,
+    tenant_id: &str,
+    description: &str,
+    idempotency_key: Option<&str>,
+) -> Result<ApiKey, OrgError> {
     check_text("description", description, MAX_DESCRIPTION_LEN, false)?;
-    run(store, |tx| {
-        require_org(tx, org_id, false)?;
-        authorize(tx, actor, org_id, Permission::CreateApiKey)?;
-        let linked = tx.tenant(tenant_id)?.is_some_and(|t| t.org_id == org_id);
-        if !linked {
-            return Err(OrgError::NotFound(format!(
-                "tenant '{tenant_id}' not found in this organization"
-            )));
-        }
-        let key = new_api_key(tenant_id, description);
-        tx.insert_api_key(&key)?;
-        audit(
-            tx,
-            actor,
-            Some(org_id),
-            "api_key.created",
-            "tenant",
-            tenant_id,
-            key_detail(&key),
-        )?;
-        Ok(key)
-    })
+    let scope = format!("POST /v1/admin/orgs/{org_id}/tenants/{tenant_id}/api-keys");
+    run_idempotent(
+        store,
+        &scope,
+        idempotency_key,
+        serde_json::json!({
+            "org_id": org_id,
+            "tenant_id": tenant_id,
+            "description": description,
+        }),
+        |tx| {
+            require_org(tx, org_id, false)?;
+            authorize(tx, actor, org_id, Permission::CreateApiKey)?;
+            let linked = tx.tenant(tenant_id)?.is_some_and(|t| t.org_id == org_id);
+            if !linked {
+                return Err(OrgError::NotFound(format!(
+                    "tenant '{tenant_id}' not found in this organization"
+                )));
+            }
+            Ok(())
+        },
+        |tx, ()| {
+            let key = new_api_key(tenant_id, description);
+            tx.insert_api_key(&key)?;
+            audit(
+                tx,
+                actor,
+                Some(org_id),
+                "api_key.created",
+                "tenant",
+                tenant_id,
+                key_detail(&key),
+            )?;
+            Ok(key)
+        },
+    )
 }
 
 // The operator's `POST /v1/admin/api-keys` (a key for any tenant id, with
@@ -964,6 +1178,7 @@ pub(crate) struct MemoryState {
     pub(crate) tenants: Vec<TenantLink>,
     api_keys: Vec<ApiKey>,
     pub(crate) audit: Vec<AuditEvent>,
+    idempotency: Vec<IdempotencyRecord>,
     /// Sign-up, sessions, identities, SSO (#345 part 2): see `identity`.
     pub(crate) identity: crate::identity::MemoryIdentity,
 }
@@ -1022,6 +1237,9 @@ pub(crate) const ORG_EXISTS: &str = "an organization with this slug already exis
 pub(crate) const PROJECT_EXISTS: &str =
     "a project with this slug already exists in this organization";
 pub(crate) const TENANT_LINKED: &str = "this tenant id already belongs to an organization";
+pub(crate) const IDEMPOTENCY_EXISTS: &str = "idempotency key already exists";
+pub(crate) const IDEMPOTENCY_MISMATCH: &str =
+    "idempotency key was already used with different request parameters";
 
 impl MemoryState {
     /// Every organization `user_id` belongs to, with their role, by slug.
@@ -1224,6 +1442,36 @@ impl OrgTx for MemoryState {
             .cloned()
             .collect())
     }
+
+    fn idempotency(
+        &mut self,
+        scope: &str,
+        key: &str,
+        now_ms: i64,
+    ) -> Result<Option<IdempotencyRecord>, OrgError> {
+        Ok(self
+            .idempotency
+            .iter()
+            .find(|r| r.scope == scope && r.key == key && r.expires_at_ms > now_ms)
+            .cloned())
+    }
+
+    fn insert_idempotency(
+        &mut self,
+        record: &IdempotencyRecord,
+        now_ms: i64,
+    ) -> Result<(), OrgError> {
+        self.idempotency.retain(|r| r.expires_at_ms > now_ms);
+        if self
+            .idempotency
+            .iter()
+            .any(|r| r.scope == record.scope && r.key == record.key)
+        {
+            return Err(conflict(IDEMPOTENCY_EXISTS));
+        }
+        self.idempotency.push(record.clone());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1349,5 +1597,41 @@ mod tests {
             get_user(&store, &Actor::Operator, "usr_1"),
             Err(OrgError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn expired_idempotency_record_is_ignored_and_replaced() {
+        let store = MemoryOrgStore::new();
+        store
+            .transact(&mut |tx| {
+                tx.insert_idempotency(
+                    &IdempotencyRecord {
+                        scope: "POST /v1/admin/users".into(),
+                        key: "k1".into(),
+                        request_hash: "stale".into(),
+                        response_json: "{}".into(),
+                        expires_at_ms: 1,
+                    },
+                    0,
+                )
+            })
+            .unwrap();
+        let user = create_user_idempotent(
+            &store,
+            &Actor::Operator,
+            "ada@example.com",
+            "Ada",
+            Some("k1"),
+        )
+        .unwrap();
+        let replay = create_user_idempotent(
+            &store,
+            &Actor::Operator,
+            "ada@example.com",
+            "Ada",
+            Some("k1"),
+        )
+        .unwrap();
+        assert_eq!(user, replay);
     }
 }

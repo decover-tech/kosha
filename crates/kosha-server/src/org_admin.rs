@@ -40,6 +40,9 @@ use crate::{api_error, api_error_status, json_ok, url_decode, ErrorCode};
 /// The header naming the user a request acts for.
 const ACTOR_HEADER: &str = "x-kosha-actor";
 
+/// The header carrying an idempotency key for retry-safe provisioning (#622).
+const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+
 /// Where the organization model is stored: Postgres when the server has it
 /// (`DATABASE_URL` and the `postgres` feature), otherwise in this process,
 /// like the in-memory control plane.
@@ -160,6 +163,20 @@ fn actor_header(headers: &HashMap<String, String>) -> Option<&str> {
         .map(|(_, v)| v.trim())
 }
 
+fn idempotency_key_header(headers: &HashMap<String, String>) -> Result<Option<&str>, OrgError> {
+    match headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(IDEMPOTENCY_KEY_HEADER))
+        .map(|(_, v)| v.trim())
+    {
+        None => Ok(None),
+        Some("") => Err(OrgError::Invalid(format!(
+            "empty '{IDEMPOTENCY_KEY_HEADER}' header"
+        ))),
+        Some(key) => Ok(Some(key)),
+    }
+}
+
 /// Whether the request names a user to act for, even an empty one. `route`
 /// refuses such a request on every admin route outside this module: those
 /// are operator-only and do not check roles.
@@ -256,16 +273,28 @@ pub(crate) fn handle(
     }
     let result = backend.store().map_err(OrgError::Store).and_then(|store| {
         let actor = actor(headers, operator)?;
-        dispatch(method, &segments, query, &actor, body, &*store, keys)
+        let idempotency_key = idempotency_key_header(headers)?;
+        dispatch(
+            method,
+            &segments,
+            query,
+            &actor,
+            idempotency_key,
+            body,
+            &*store,
+            keys,
+        )
     });
     Some(result.unwrap_or_else(|e| error_response(&e)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     method: &str,
     segments: &[&str],
     query: &str,
     actor: &Actor,
+    idempotency_key: Option<&str>,
     body: &[u8],
     store: &dyn OrgStore,
     keys: Option<&KeyStore>,
@@ -276,7 +305,7 @@ fn dispatch(
             let email = required(&body, "email")?;
             let display_name = optional(&body, "display_name")?.unwrap_or("");
             respond(
-                orgs::create_user(store, actor, email, display_name),
+                orgs::create_user_idempotent(store, actor, email, display_name, idempotency_key),
                 |user| json!(user),
             )
         }
@@ -288,9 +317,10 @@ fn dispatch(
             let slug = required(&body, "slug")?;
             let name = required(&body, "name")?;
             let owner = optional(&body, "owner_user_id")?;
-            respond(orgs::create_org(store, actor, slug, name, owner), |org| {
-                json!(org)
-            })
+            respond(
+                orgs::create_org_idempotent(store, actor, slug, name, owner, idempotency_key),
+                |org| json!(org),
+            )
         }
         ("GET", ["orgs", org]) => respond(orgs::get_org(store, actor, org), |org| json!(org)),
         ("GET", ["orgs", org, "members"]) => respond(
@@ -339,7 +369,14 @@ fn dispatch(
             let tenant_id = optional(&body, "tenant_id")?;
             let project_id = optional(&body, "project_id")?;
             respond(
-                orgs::link_tenant(store, actor, org, tenant_id, project_id),
+                orgs::link_tenant_idempotent(
+                    store,
+                    actor,
+                    org,
+                    tenant_id,
+                    project_id,
+                    idempotency_key,
+                ),
                 |tenant| json!(tenant),
             )
         }
@@ -352,7 +389,14 @@ fn dispatch(
                 ));
             };
             respond(
-                orgs::create_api_key(store, actor, org, tenant_id, description),
+                orgs::create_api_key_idempotent(
+                    store,
+                    actor,
+                    org,
+                    tenant_id,
+                    description,
+                    idempotency_key,
+                ),
                 |key| {
                     // A full-access key that never expires, as an operator-made
                     // key is by default (#346).
@@ -1021,5 +1065,274 @@ mod tests {
         // The rest of the detail is untouched.
         let removed = &log["events"][0]["detail"];
         assert_eq!(removed["role"], json!("admin"));
+    }
+
+    /// Running all four provisioning calls twice with the same idempotency keys
+    /// creates each resource once and returns the original resource (#622),
+    /// using a named operator credential + `X-Kosha-Actor` as the account
+    /// service does.
+    #[test]
+    fn idempotent_admin_provisioning_with_operator_credential_and_actor() {
+        let backend = OrgBackend::in_memory();
+        let keys = KeyStore::with_keys(HashMap::new());
+        let service = Actor::NamedOperator("account-service".into());
+
+        let call = |operator: &Actor,
+                    user: Option<&str>,
+                    idem: Option<&str>,
+                    method: &str,
+                    path: &str,
+                    body: Value| {
+            let mut headers = HashMap::new();
+            if let Some(id) = user {
+                headers.insert(ACTOR_HEADER.to_string(), id.to_string());
+            }
+            if let Some(key) = idem {
+                headers.insert("Idempotency-Key".to_string(), key.to_string());
+            }
+            let body = if body.is_null() {
+                Vec::new()
+            } else {
+                body.to_string().into_bytes()
+            };
+            parse(
+                &handle(
+                    method,
+                    path,
+                    &headers,
+                    &body,
+                    &backend,
+                    Some(&keys),
+                    operator,
+                )
+                .unwrap(),
+            )
+        };
+
+        // Use the same key across all four steps (e.g. derived from a provider
+        // subject) to confirm per-route scoping prevents cross-route collisions.
+        let key = "google:sub-12345";
+
+        // 1. POST /v1/admin/users (operator credential, no X-Kosha-Actor)
+        let user_body = json!({ "email": "Ada@Example.com", "display_name": "Ada" });
+        let (s1, u1) = call(
+            &service,
+            None,
+            Some(key),
+            "POST",
+            "/v1/admin/users",
+            user_body.clone(),
+        );
+        let (s2, u2) = call(
+            &service,
+            None,
+            Some(key),
+            "POST",
+            "/v1/admin/users",
+            user_body,
+        );
+        assert_eq!((s1, s2), (200, 200));
+        assert_eq!(u1, u2);
+        let ada = u1["id"].as_str().unwrap();
+
+        // 2. POST /v1/admin/orgs (operator credential + X-Kosha-Actor)
+        let org_body = json!({ "slug": "ada-personal", "name": "Ada's Org" });
+        let (s1, o1) = call(
+            &service,
+            Some(ada),
+            Some(key),
+            "POST",
+            "/v1/admin/orgs",
+            org_body.clone(),
+        );
+        let (s2, o2) = call(
+            &service,
+            Some(ada),
+            Some(key),
+            "POST",
+            "/v1/admin/orgs",
+            org_body,
+        );
+        assert_eq!((s1, s2), (200, 200));
+        assert_eq!(o1, o2);
+        let org_id = o1["id"].as_str().unwrap();
+
+        // 3. POST /v1/admin/orgs/{org}/tenants (operator credential + X-Kosha-Actor)
+        let tenants_path = format!("/v1/admin/orgs/{org_id}/tenants");
+        let (s1, t1) = call(
+            &service,
+            Some(ada),
+            Some(key),
+            "POST",
+            &tenants_path,
+            json!({}),
+        );
+        let (s2, t2) = call(
+            &service,
+            Some(ada),
+            Some(key),
+            "POST",
+            &tenants_path,
+            json!({}),
+        );
+        assert_eq!((s1, s2), (200, 200));
+        assert_eq!(t1, t2);
+        let tenant_id = t1["tenant_id"].as_str().unwrap();
+
+        // Only one tenant exists in the org.
+        let (sl, listed) = call(&service, Some(ada), None, "GET", &tenants_path, Value::Null);
+        assert_eq!(sl, 200);
+        assert_eq!(listed["tenants"].as_array().unwrap().len(), 1);
+
+        // 4. POST /v1/admin/orgs/{org}/tenants/{tenant}/api-keys (operator credential + X-Kosha-Actor)
+        let keys_path = format!("/v1/admin/orgs/{org_id}/tenants/{tenant_id}/api-keys");
+        let key_body = json!({ "description": "mcp grant" });
+        let (s1, k1) = call(
+            &service,
+            Some(ada),
+            Some(key),
+            "POST",
+            &keys_path,
+            key_body.clone(),
+        );
+        let (s2, k2) = call(&service, Some(ada), Some(key), "POST", &keys_path, key_body);
+        assert_eq!((s1, s2), (200, 200));
+        assert_eq!(k1, k2);
+        let api_key = k1["api_key"].as_str().unwrap();
+        assert_eq!(keys.lookup(api_key).unwrap().tenant, tenant_id);
+
+        // Exactly one audit row per creation, with the operator credential recorded.
+        let rows = backend.audit_rows();
+        let actions: Vec<(&str, &str, Option<&str>)> = rows
+            .iter()
+            .map(|e| {
+                (
+                    e.actor.as_str(),
+                    e.action.as_str(),
+                    e.detail["via"].as_str(),
+                )
+            })
+            .collect();
+        let by_ada = format!("user:{ada}");
+        assert_eq!(
+            actions,
+            vec![
+                ("operator:account-service", "user.created", None),
+                (
+                    by_ada.as_str(),
+                    "org.created",
+                    Some("operator:account-service")
+                ),
+                (
+                    by_ada.as_str(),
+                    "tenant.linked",
+                    Some("operator:account-service")
+                ),
+                (
+                    by_ada.as_str(),
+                    "api_key.created",
+                    Some("operator:account-service")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn idempotency_key_rejects_mismatched_params_empty_header_and_unauthorized_replay() {
+        let backend = OrgBackend::in_memory();
+        let keys = KeyStore::with_keys(HashMap::new());
+        let op = Actor::NamedOperator("svc".into());
+
+        let call = |user: Option<&str>, idem: Option<&str>, path: &str, body: Value| {
+            let mut headers = HashMap::new();
+            if let Some(id) = user {
+                headers.insert(ACTOR_HEADER.to_string(), id.to_string());
+            }
+            if let Some(key) = idem {
+                headers.insert("Idempotency-Key".to_string(), key.to_string());
+            }
+            let body = body.to_string().into_bytes();
+            parse(&handle("POST", path, &headers, &body, &backend, Some(&keys), &op).unwrap())
+        };
+
+        // Empty header is 400.
+        let (status, _) = call(
+            None,
+            Some("   "),
+            "/v1/admin/users",
+            json!({ "email": "a@example.com" }),
+        );
+        assert_eq!(status, 400);
+
+        // Create two users and an org owned by Ada.
+        let (s, ada_val) = call(
+            None,
+            Some("k-ada"),
+            "/v1/admin/users",
+            json!({ "email": "ada@example.com" }),
+        );
+        assert_eq!(s, 200);
+        let ada = ada_val["id"].as_str().unwrap();
+
+        // Same key with different email is 409, not a replay of Ada.
+        let (s, _) = call(
+            None,
+            Some("k-ada"),
+            "/v1/admin/users",
+            json!({ "email": "bob@example.com" }),
+        );
+        assert_eq!(s, 409);
+
+        let (s, bob_val) = call(
+            None,
+            Some("k-bob"),
+            "/v1/admin/users",
+            json!({ "email": "bob@example.com" }),
+        );
+        assert_eq!(s, 200);
+        let bob = bob_val["id"].as_str().unwrap();
+
+        let (s, org_val) = call(
+            Some(ada),
+            Some("k-org"),
+            "/v1/admin/orgs",
+            json!({ "slug": "ada-org", "name": "Ada" }),
+        );
+        assert_eq!(s, 200);
+        let org_id = org_val["id"].as_str().unwrap();
+
+        let tenants_path = format!("/v1/admin/orgs/{org_id}/tenants");
+        let (s, tenant_val) = call(Some(ada), Some("k-tenant"), &tenants_path, json!({}));
+        assert_eq!(s, 200);
+        let tenant_id = tenant_val["tenant_id"].as_str().unwrap();
+
+        let keys_path = format!("/v1/admin/orgs/{org_id}/tenants/{tenant_id}/api-keys");
+        let (s, _) = call(
+            Some(ada),
+            Some("k-key"),
+            &keys_path,
+            json!({ "description": "one" }),
+        );
+        assert_eq!(s, 200);
+
+        // Reusing k-key with a different description is 409.
+        let (s, _) = call(
+            Some(ada),
+            Some("k-key"),
+            &keys_path,
+            json!({ "description": "two" }),
+        );
+        assert_eq!(s, 409);
+
+        // Bob (not a member) cannot replay Ada's idempotency key to read her tenant or API key.
+        let (s, _) = call(Some(bob), Some("k-tenant"), &tenants_path, json!({}));
+        assert_eq!(s, 403);
+        let (s, _) = call(
+            Some(bob),
+            Some("k-key"),
+            &keys_path,
+            json!({ "description": "one" }),
+        );
+        assert_eq!(s, 403);
     }
 }

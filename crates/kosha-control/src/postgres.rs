@@ -277,6 +277,12 @@ async fn migrate_once(pool: &sqlx::PgPool) -> Result<(), (sqlx::Error, &'static 
         .execute(&mut *tx)
         .await
         .map_err(|e| (e, "migration 011 failed"))?;
+    // Idempotency keys for admin provisioning (#622); additive.
+    let migration = include_str!("../migrations/012_admin_idempotency.sql");
+    sqlx::raw_sql(migration)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| (e, "migration 012 failed"))?;
     tx.commit().await.map_err(|e| (e, FAILED))
 }
 

@@ -3,8 +3,9 @@
 //! [`PgStore`]. The rules are in `orgs`; nothing here decides anything.
 
 use crate::orgs::{
-    ApiKey, AuditEvent, Member, NewAuditEvent, OrgError, OrgStore, OrgTx, Organization, Project,
-    Role, TenantLink, User, MAX_LIST, ORG_EXISTS, PROJECT_EXISTS, TENANT_LINKED, USER_EXISTS,
+    ApiKey, AuditEvent, IdempotencyRecord, Member, NewAuditEvent, OrgError, OrgStore, OrgTx,
+    Organization, Project, Role, TenantLink, User, IDEMPOTENCY_EXISTS, MAX_LIST, ORG_EXISTS,
+    PROJECT_EXISTS, TENANT_LINKED, USER_EXISTS,
 };
 use crate::PgStore;
 
@@ -468,5 +469,69 @@ impl OrgTx for PgTx<'_> {
                 },
             )
             .collect())
+    }
+
+    fn idempotency(
+        &mut self,
+        scope: &str,
+        key: &str,
+        now_ms: i64,
+    ) -> Result<Option<IdempotencyRecord>, OrgError> {
+        let row: Option<(String, String, String, String, i64)> = self
+            .rt
+            .block_on(
+                sqlx::query_as(
+                    "SELECT scope, idempotency_key, request_hash, response_json, \
+                            ROUND(EXTRACT(EPOCH FROM expires_at) * 1000)::BIGINT \
+                     FROM kosha.admin_idempotency \
+                     WHERE scope = $1 AND idempotency_key = $2 AND expires_at > to_timestamp($3)",
+                )
+                .bind(scope)
+                .bind(key)
+                .bind(seconds(now_ms))
+                .fetch_optional(&mut *self.tx),
+            )
+            .map_err(store_error)?;
+        Ok(row.map(
+            |(scope, key, request_hash, response_json, expires_at_ms)| IdempotencyRecord {
+                scope,
+                key,
+                request_hash,
+                response_json,
+                expires_at_ms,
+            },
+        ))
+    }
+
+    fn insert_idempotency(
+        &mut self,
+        record: &IdempotencyRecord,
+        now_ms: i64,
+    ) -> Result<(), OrgError> {
+        self.rt
+            .block_on(
+                sqlx::query(
+                    "DELETE FROM kosha.admin_idempotency WHERE expires_at <= to_timestamp($1)",
+                )
+                .bind(seconds(now_ms))
+                .execute(&mut *self.tx),
+            )
+            .map_err(store_error)?;
+        self.rt
+            .block_on(
+                sqlx::query(
+                    "INSERT INTO kosha.admin_idempotency \
+                         (scope, idempotency_key, request_hash, response_json, expires_at) \
+                     VALUES ($1, $2, $3, $4, to_timestamp($5))",
+                )
+                .bind(&record.scope)
+                .bind(&record.key)
+                .bind(&record.request_hash)
+                .bind(&record.response_json)
+                .bind(seconds(record.expires_at_ms))
+                .execute(&mut *self.tx),
+            )
+            .map(|_| ())
+            .map_err(|e| insert_error(e, IDEMPOTENCY_EXISTS))
     }
 }
