@@ -195,7 +195,7 @@ func bulkResult(r *BulkResult) confResult {
 
 var confOps = map[string]confOp{
 	"create_namespace": func(ctx context.Context, c *Client, ns string, a map[string]any, o []CallOption) (confResult, error) {
-		var schema *NativeNamespaceSchema
+		var schema *NamespaceSchema
 		if s, ok := a["schema"]; ok {
 			v := convert[NamespaceSchema](s)
 			schema = &v
