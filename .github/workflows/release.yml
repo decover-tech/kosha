@@ -346,7 +346,9 @@ jobs:
       - uses: ./.github/actions/deploy-eks
         with:
           environment: production
-          overlay: saas
+          # The Decover backend cell (namespace kosha). k8s/saas would replace
+          # its Deployments in the same namespace; see deploy-eks.
+          overlay: prod
           image_tag: ${{ github.ref_name }}
           aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
           database_url: ${{ secrets.KOSHA_DATABASE_URL }}

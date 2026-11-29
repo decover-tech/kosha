@@ -49,7 +49,7 @@ inputs:
     required: false
     default: ""
   overlay:
-    description: "Kustomize overlay to apply (stage | prod | saas). Blank = stage for staging, saas for production."
+    description: "Kustomize overlay to apply (stage | prod | saas). Blank = stage for staging, prod for production. saas targets the public cell and must not share the kosha namespace with prod (the Decover backend cell)."
     required: false
     default: ""
   stripe_api_key:
@@ -139,7 +139,10 @@ runs:
           overlay="${overlay:-stage}"
           default_tag="main"
         else
-          overlay="${overlay:-saas}"
+          # prod: the Decover backend cell in namespace kosha. The public SaaS
+          # cell (k8s/saas) is opt-in and needs its own namespace before it can
+          # run in the same cluster; both overlays own the same Deployments.
+          overlay="${overlay:-prod}"
           default_tag="latest"
         fi
         case "$overlay" in

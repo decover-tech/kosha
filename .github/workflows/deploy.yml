@@ -24,7 +24,7 @@ on:
           - production
         default: staging
       overlay:
-        description: "Kustomize overlay (default: stage for staging, saas for production)"
+        description: "Kustomize overlay (default: stage for staging, prod for production; saas only once it has its own namespace)"
         required: false
         type: choice
         options:
