@@ -58,16 +58,18 @@ def cache_counter(session: requests.Session, host: str, index: str) -> dict:
     }
 
 
+def _raise_with_body(resp: requests.Response) -> None:
+    if resp.status_code >= 300:
+        raise RuntimeError(f"{resp.status_code} {resp.request.method} {resp.url}: {resp.text[:800]}")
+
+
 def apply_cache_mode(session: requests.Session, host: str, index: str, mode: str) -> None:
-    resp = session.put(
-        f"{host}/{index}/_settings",
-        json=lucene_compare.cache_index_settings(mode),
-        timeout=60,
-    )
-    resp.raise_for_status()
+    settings = lucene_compare.cache_index_settings(mode)
+    resp = session.put(f"{host}/{index}/_settings", json=settings, timeout=60)
+    _raise_with_body(resp)
     cleared = session.post(f"{host}/{index}/_cache/clear", timeout=60)
-    cleared.raise_for_status()
-    print(f"cache mode {mode}: {lucene_compare.cache_index_settings(mode)}")
+    _raise_with_body(cleared)
+    print(f"cache mode {mode}: {settings}")
 
 
 def one_search(session, host, index, text, topk, timeout, mode, return_fields):
