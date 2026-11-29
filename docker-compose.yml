@@ -1,6 +1,7 @@
 name: kosha
 
-# Standalone local stack for engine development: MinIO as the S3 stand-in
+# Standalone local stack for engine development: an S3-compatible server
+# (RustFS, service name `minio`) as the S3 stand-in
 # (implementation plan step 9), Postgres for the control plane, plus the
 # kosha-server image itself.
 #
@@ -24,32 +25,42 @@ services:
       timeout: 2s
       retries: 10
 
+  # S3-compatible object store. The minio/minio and minio/mc images are no
+  # longer published on Docker Hub or Quay, so this runs RustFS, a drop-in
+  # S3 server on the same ports with the same credentials and bucket. The
+  # service keeps the name `minio` because the CI overlays, toxiproxy and the
+  # fault/bench scripts all reach it as `minio:9000`.
   minio:
-    image: minio/minio:latest
-    command: server /data --console-address ":9001"
+    image: rustfs/rustfs:1.0.7
     ports:
       - "9000:9000" # S3 API
       - "9001:9001" # web console
     environment:
-      MINIO_ROOT_USER: kosha
-      MINIO_ROOT_PASSWORD: kosha-dev-secret
+      RUSTFS_ACCESS_KEY: kosha
+      RUSTFS_SECRET_KEY: kosha-dev-secret
+      RUSTFS_CONSOLE_ENABLE: "true"
     volumes:
       - minio-data:/data
 
-  # One-shot bucket bootstrap. Retries the alias until MinIO accepts
+  # One-shot bucket bootstrap. Retries until the S3 server accepts
   # connections, so no healthcheck ordering is required.
   createbuckets:
-    image: minio/mc:latest
+    image: amazon/aws-cli:2.42.5
     depends_on:
       - minio
-    entrypoint: >
-      /bin/sh -c "
-      until mc alias set local http://minio:9000 kosha kosha-dev-secret; do
-        echo 'waiting for minio...'; sleep 2;
-      done;
-      mc mb --ignore-existing local/dsearch-dev;
-      echo 'bucket dsearch-dev ready';
-      "
+    environment:
+      AWS_ACCESS_KEY_ID: kosha
+      AWS_SECRET_ACCESS_KEY: kosha-dev-secret
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        until aws --endpoint-url http://minio:9000 s3api head-bucket --bucket dsearch-dev 2>/dev/null \
+          || aws --endpoint-url http://minio:9000 s3 mb s3://dsearch-dev; do
+          echo 'waiting for s3...'; sleep 2;
+        done
+        echo 'bucket dsearch-dev ready'
 
   kosha-server:
     build: .

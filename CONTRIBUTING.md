@@ -127,10 +127,12 @@ needs a real Postgres is `#[ignore]`d (see the table below). You need the stack 
 server end to end:
 
     docker compose up -d minio createbuckets   # S3 only
-    docker compose up --build                  # MinIO + Postgres + kosha-server on :8080
+    docker compose up --build                  # S3 + Postgres + kosha-server on :8080
 
-MinIO serves S3 on `localhost:9000` (console on `:9001`, credentials `kosha` /
-`kosha-dev-secret`) with the `dsearch-dev` bucket created. Postgres listens on
+The `minio` service serves S3 on `localhost:9000` (console on `:9001`, credentials `kosha` /
+`kosha-dev-secret`) with the `dsearch-dev` bucket created. It runs RustFS, an S3-compatible
+server, under the old service name, since the `minio/minio` and `minio/mc` images are no
+longer published. Postgres listens on
 `localhost:5432` (`kosha` / `kosha-dev`, database `kosha`). To run a server from source
 against them:
 
