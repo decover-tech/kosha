@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.decover-tech/kosha",
+  "title": "Kosha Search",
+  "description": "BM25, vector, and hybrid search over documents and PDFs/DOCX on Kosha Cloud.",
+  "websiteUrl": "https://getkosha.dev",
+  "repository": {
+    "url": "https://github.com/decover-tech/kosha",
+    "source": "github"
+  },
+  "version": "0.5.0",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.getkosha.dev/mcp"
+    }
+  ]
+}
