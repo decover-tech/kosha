@@ -48,6 +48,34 @@ inputs:
     description: "Full image repository without tag (e.g. 123.dkr.ecr.us-east-1.amazonaws.com/decover/kosha). If empty, staging uses ECR login output + /decover/kosha; production uses decoverai/kosha."
     required: false
     default: ""
+  overlay:
+    description: "Kustomize overlay to apply (stage | prod | saas). Blank = stage for staging, saas for production."
+    required: false
+    default: ""
+  stripe_api_key:
+    description: "KOSHA_STRIPE_API_KEY (required for saas overlay)"
+    required: false
+    default: ""
+  stripe_webhook_secret:
+    description: "KOSHA_STRIPE_WEBHOOK_SECRET (optional)"
+    required: false
+    default: ""
+  console_secret_key:
+    description: "KOSHA_CONSOLE_SECRET_KEY (optional)"
+    required: false
+    default: ""
+  kms_key_id:
+    description: "KOSHA_S3_SSE_KMS_KEY_ID default KMS key ARN/ID (optional)"
+    required: false
+    default: ""
+  api_acm_cert_arn:
+    description: "ACM certificate ARN for kosha-api-ingress (saas overlay)"
+    required: false
+    default: ""
+  api_host:
+    description: "Public hostname for kosha-api-ingress (default: api.getkosha.dev)"
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -106,13 +134,24 @@ runs:
       id: cfg
       shell: bash
       run: |
+        overlay="${{ inputs.overlay }}"
         if [[ "${{ inputs.environment }}" == "staging" ]]; then
-          echo "k8s_dir=k8s/stage" >> "$GITHUB_OUTPUT"
+          overlay="${overlay:-stage}"
           default_tag="main"
         else
-          echo "k8s_dir=k8s/prod" >> "$GITHUB_OUTPUT"
+          overlay="${overlay:-saas}"
           default_tag="latest"
         fi
+        case "$overlay" in
+          stage|prod|saas)
+            echo "overlay=${overlay}" >> "$GITHUB_OUTPUT"
+            echo "k8s_dir=k8s/${overlay}" >> "$GITHUB_OUTPUT"
+            ;;
+          *)
+            echo "::error::unknown overlay '${overlay}' — expected stage, prod, or saas."
+            exit 1
+            ;;
+        esac
         raw_tag="${{ inputs.image_tag }}"
         if [[ -z "$raw_tag" ]]; then
           echo "image_tag=${default_tag}" >> "$GITHUB_OUTPUT"
@@ -129,10 +168,17 @@ runs:
       shell: bash
       working-directory: ${{ steps.cfg.outputs.k8s_dir }}
       env:
+        OVERLAY: ${{ steps.cfg.outputs.overlay }}
         DATABASE_URL: ${{ inputs.database_url }}
         KOSHA_API_KEY: ${{ inputs.kosha_api_key }}
         KOSHA_INTERNAL_API_KEY: ${{ inputs.kosha_internal_api_key }}
         KOSHA_ADMIN_API_KEY: ${{ inputs.kosha_admin_api_key }}
+        KOSHA_STRIPE_API_KEY: ${{ inputs.stripe_api_key }}
+        KOSHA_STRIPE_WEBHOOK_SECRET: ${{ inputs.stripe_webhook_secret }}
+        KOSHA_CONSOLE_SECRET_KEY: ${{ inputs.console_secret_key }}
+        KOSHA_S3_SSE_KMS_KEY_ID: ${{ inputs.kms_key_id }}
+        API_ACM_CERT_ARN: ${{ inputs.api_acm_cert_arn }}
+        API_HOST: ${{ inputs.api_host }}
         IMAGE_TAG: ${{ steps.cfg.outputs.image_tag }}
         KOSHA_S3_BUCKET: ${{ inputs.s3_bucket }}
         KOSHA_S3_PREFIX: ${{ inputs.s3_prefix }}
@@ -154,15 +200,14 @@ runs:
           --from-literal=database-url="$DATABASE_URL"
           --from-literal=bootstrap-api-key="$KOSHA_API_KEY"
         )
-        if [[ -n "$KOSHA_INTERNAL_API_KEY" ]]; then
-          secret_args+=(--from-literal=internal-api-key="$KOSHA_INTERNAL_API_KEY")
-        fi
-        if [[ -n "$KOSHA_ADMIN_API_KEY" ]]; then
-          secret_args+=(--from-literal=admin-bootstrap-key="$KOSHA_ADMIN_API_KEY")
-        fi
+        [[ -n "$KOSHA_INTERNAL_API_KEY" ]]      && secret_args+=(--from-literal=internal-api-key="$KOSHA_INTERNAL_API_KEY")
+        [[ -n "$KOSHA_ADMIN_API_KEY" ]]         && secret_args+=(--from-literal=admin-bootstrap-key="$KOSHA_ADMIN_API_KEY")
+        [[ -n "$KOSHA_STRIPE_API_KEY" ]]        && secret_args+=(--from-literal=stripe-api-key="$KOSHA_STRIPE_API_KEY")
+        [[ -n "$KOSHA_STRIPE_WEBHOOK_SECRET" ]] && secret_args+=(--from-literal=stripe-webhook-secret="$KOSHA_STRIPE_WEBHOOK_SECRET")
+        [[ -n "$KOSHA_CONSOLE_SECRET_KEY" ]]    && secret_args+=(--from-literal=console-secret-key="$KOSHA_CONSOLE_SECRET_KEY")
         kustomize edit add secret kosha-secret "${secret_args[@]}"
 
-        # Wire account-specific S3 + IRSA without committing them to git.
+        # Wire account-specific S3 + IRSA (+ optional KMS) without committing them to git.
         cat > env-wire-patch.yaml <<EOF
         apiVersion: v1
         kind: ConfigMap
@@ -173,6 +218,12 @@ runs:
           KOSHA_S3_BUCKET: "${KOSHA_S3_BUCKET}"
           KOSHA_S3_PREFIX: "${KOSHA_S3_PREFIX}"
           AWS_DEFAULT_REGION: "${region}"
+        EOF
+        sed -i 's/^[[:space:]]\{8\}//' env-wire-patch.yaml
+        if [[ -n "$KOSHA_S3_SSE_KMS_KEY_ID" ]]; then
+          printf '  KOSHA_S3_SSE_KMS_KEY_ID: "%s"\n' "$KOSHA_S3_SSE_KMS_KEY_ID" >> env-wire-patch.yaml
+        fi
+        cat >> env-wire-patch.yaml <<EOF
         ---
         apiVersion: v1
         kind: ServiceAccount
@@ -185,17 +236,40 @@ runs:
         sed -i 's/^[[:space:]]\{8\}//' env-wire-patch.yaml
         kustomize edit add patch --path env-wire-patch.yaml
 
+        if [[ "$OVERLAY" == "saas" && ( -n "$API_ACM_CERT_ARN" || -n "$API_HOST" ) ]]; then
+          host="${API_HOST:-api.getkosha.dev}"
+          cat > api-ingress-patch.yaml <<EOF
+        apiVersion: networking.k8s.io/v1
+        kind: Ingress
+        metadata:
+          name: kosha-api-ingress
+          namespace: kosha
+          annotations:
+            alb.ingress.kubernetes.io/certificate-arn: "${API_ACM_CERT_ARN}"
+        spec:
+          rules:
+            - host: "${host}"
+              http:
+                paths:
+                  - path: /
+                    pathType: Prefix
+                    backend:
+                      service:
+                        name: kosha-service
+                        port:
+                          number: 8080
+        EOF
+          sed -i 's/^[[:space:]]\{8\}//' api-ingress-patch.yaml
+          kustomize edit add patch --path api-ingress-patch.yaml
+        fi
+
         kubectl apply -k .
 
-        # Two Deployments now: the single pinned ingest pod and the
-        # horizontally-scaled query tier. Restart both, then wait on both —
-        # `shell: bash` steps in this action already run with `set -e`
-        # (GitHub Actions' documented default), so a failed rollout on
-        # either one fails this step.
-        for d in kosha kosha-query; do
+        # Restart ingest, query, and indexer tiers and wait for each rollout.
+        for d in kosha kosha-query kosha-indexer; do
           kubectl -n kosha rollout restart "deployment/$d"
         done
-        for d in kosha kosha-query; do
+        for d in kosha kosha-query kosha-indexer; do
           # A query pod is ready only after warming its namespaces (minutes for
           # a few GB), and pods roll one at a time.
           kubectl -n kosha rollout status "deployment/$d" --timeout=20m

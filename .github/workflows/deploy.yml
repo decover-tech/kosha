@@ -16,15 +16,23 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        # production is deliberately not offered yet — no AWS role/EKS
-        # access set up for that account. Add it back to `options` once
-        # deploy-production in release.yml is re-enabled.
         description: "Environment to deploy to"
         required: true
         type: choice
         options:
           - staging
+          - production
         default: staging
+      overlay:
+        description: "Kustomize overlay (default: stage for staging, saas for production)"
+        required: false
+        type: choice
+        options:
+          - default
+          - saas
+          - prod
+          - stage
+        default: default
       image_tag:
         description: "Image tag to deploy (blank = main for staging, latest for production). Use this to redeploy a specific version."
         required: false
@@ -33,7 +41,7 @@ on:
 jobs:
   deploy:
     name: Deploy to EKS (${{ inputs.environment }})
-    runs-on: nonprod-runner-kosha
+    runs-on: ${{ inputs.environment == 'production' && 'prod-runner-kosha' || 'nonprod-runner-kosha' }}
     environment: ${{ inputs.environment }}
     permissions:
       contents: read
@@ -43,6 +51,7 @@ jobs:
       - uses: ./.github/actions/deploy-eks
         with:
           environment: ${{ inputs.environment }}
+          overlay: ${{ inputs.overlay == 'default' && '' || inputs.overlay }}
           image_tag: ${{ inputs.image_tag }}
           aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
           database_url: ${{ secrets.KOSHA_DATABASE_URL }}
@@ -54,3 +63,9 @@ jobs:
           s3_prefix: ${{ secrets.KOSHA_S3_PREFIX }}
           irsa_role_arn: ${{ secrets.KOSHA_IRSA_ROLE_ARN }}
           aws_region: ${{ secrets.KOSHA_AWS_REGION }}
+          stripe_api_key: ${{ secrets.KOSHA_STRIPE_API_KEY }}
+          stripe_webhook_secret: ${{ secrets.KOSHA_STRIPE_WEBHOOK_SECRET }}
+          console_secret_key: ${{ secrets.KOSHA_CONSOLE_SECRET_KEY }}
+          kms_key_id: ${{ secrets.KOSHA_S3_SSE_KMS_KEY_ID }}
+          api_acm_cert_arn: ${{ secrets.KOSHA_API_ACM_CERT_ARN }}
+          api_host: ${{ secrets.KOSHA_API_HOST }}
