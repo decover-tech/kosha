@@ -70,7 +70,8 @@
 
 use super::*;
 use kosha_control::usage::{
-    meter, usage_summary, MemoryUsageStore, NamespaceUsage, UsageEvent, UsageStore, HOUR_MS,
+    billable_write_bytes, meter, usage_summary, MemoryUsageStore, NamespaceUsage, UsageEvent,
+    UsageStore, HOUR_MS,
 };
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -497,6 +498,10 @@ impl UsageMeter {
         let (tenant, namespace) = usage_identity(ns);
         let mut meters = BTreeMap::from([
             (meter::BYTES_WRITTEN.to_string(), bytes_written),
+            (
+                meter::BILLABLE_BYTES_WRITTEN.to_string(),
+                billable_write_bytes(bytes_written),
+            ),
             (meter::DOCUMENTS_WRITTEN.to_string(), documents),
         ]);
         if vector_dimensions > 0 {

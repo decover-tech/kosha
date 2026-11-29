@@ -76,8 +76,8 @@ against the data in the TODOs below.
 2. Phase K: this decision, the `k8s/saas` overlay and the cell tooling (#359, #360).
 3. Stand up the first SaaS cell and onboard design partners as organizations,
    against the draft SLOs in [operations/managed-service.md](operations/managed-service.md).
-4. Fill in the billing catalog (`k8s/saas/billing-plans.json`) and tune the
-   default tenant limits (`k8s/saas/tenant-limits.json`) from the pricing hypothesis.
+4. Fill in the billing catalog (`k8s/saas/billing-plans.json`, done in #619) and tune
+   the default tenant limits (`k8s/saas/tenant-limits.json`) from real usage.
 5. Open self-service sign-up (`KOSHA_SIGNUP=on`) once a mailer and paid plans exist.
 6. BYOC / dedicated only if a design partner requires it (see above).
 
@@ -86,7 +86,11 @@ against the data in the TODOs below.
 - **TODO(design-partners):** list the design partners for the first cell, their
   expected data volume and query load, region, and whether any requires BYOK,
   a dedicated cell or BYOC. Not recorded here until confirmed.
-- **TODO(pricing):** record the pricing hypothesis (plan names, included usage, unit
-  prices, free tier) and translate it into `k8s/saas/billing-plans.json` and the
-  plan limits in `k8s/saas/tenant-limits.json`. The overlay ships an empty billing
-  catalog so no tenant is billed or restricted by a guessed price.
+- **Pricing (decided, #615-#619):** turbopuffer's model at half its rates. Plans
+  `launch` ($8 monthly minimum), `scale` ($128) and `enterprise` (from $2,048, usage
+  +35%); storage $0.165 per GB-month, writes $1.00 per billable GB, queries $0.50 per
+  billable PB, with a 1.28 GB per-search floor, discounts above 32 GB and 128 GB, and a
+  10 KB per-request write floor with a batch discount. No free tier: new tenants are on
+  `unpaid` and add a card through checkout (`upgrade_plan` = `launch`). The prices live
+  in `k8s/saas/billing-plans.json`; `crates/kosha-control/tests/k8s_saas_plans.rs` pins
+  them. Still open: a price for `bytes_returned`.

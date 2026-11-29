@@ -282,11 +282,12 @@ fn a_batch_resent_after_a_lost_reply_counts_once() {
     let meter = state.usage.as_ref().unwrap();
     store.lose_next_reply.store(true, Ordering::SeqCst);
     assert!(meter.flush().is_err());
-    assert_eq!(store.inner.row_count(), 2, "the store did commit the batch");
+    // bytes_written, billable_bytes_written, documents_written
+    assert_eq!(store.inner.row_count(), 3, "the store did commit the batch");
     // The file is still spooled, so the next flush sends it again.
     let report = meter.flush().unwrap();
     assert_eq!((report.files, report.events, report.stored_rows), (1, 1, 0));
-    assert_eq!(store.inner.row_count(), 2);
+    assert_eq!(store.inner.row_count(), 3);
     assert_eq!(stored_usage(&store, "acme")[0].documents_written, 1);
     // And nothing is left to send.
     assert_eq!(meter.flush().unwrap(), FlushReport::default());
@@ -319,6 +320,8 @@ fn events_spooled_by_a_dead_process_are_delivered_by_the_next() {
         (usage.queries, usage.bytes_returned, usage.bytes_written),
         (2, 30, 300)
     );
+    // Each write request is billed with the 10 KB floor.
+    assert_eq!(usage.billable_bytes_written, 10_000);
     // Delivered files are gone: a third process finds nothing to resend.
     let calls = store.record_calls.load(Ordering::SeqCst);
     assert_eq!(
