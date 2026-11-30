@@ -1,0 +1,30 @@
+# Staging HTTPS Ingress for the Kosha API (kosha-api.services-nonprod.cloud.decover.ai).
+#
+# This was applied to decoverai-nonprod by hand. It is copied here exactly as it runs
+# live, so a stage deploy leaves it unchanged. decoverai-nonprod-alb ends TLS
+# (ACM) and sends the request through its default rule to ingress-nginx
+# (NodePort 30300), which routes by host to kosha-service:8080. The stage overlay
+# does not turn on internal-tls, so there is no backend-protocol annotation,
+# unlike k8s/saas/ingress.yaml.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kosha-api-ingress
+  namespace: kosha
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "120"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: kosha-api.services-nonprod.cloud.decover.ai
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: kosha-service
+                port:
+                  number: 8080
