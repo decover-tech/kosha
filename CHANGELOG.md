@@ -6,6 +6,79 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.3.0] - 2026-11-30
+
+42 PRs since 0.2.0: the hosted SaaS cell (getkosha.dev) with self-service
+billing, the scale-out indexer, and release-only, by-digest production deploys.
+The HTTP API contract is unchanged (still 1.2.0).
+
+### Hosted SaaS cell and billing
+
+- The public multi-tenant cell runs in its own namespace, `kosha-saas`, with
+  its own database, bucket, IRSA role, KMS key and keys; in-cluster URLs
+  follow the pod's namespace (`POD_NAMESPACE`), so a SaaS pod can never reach
+  the backend cell (#661, #665, #655, #656, #643).
+- Billing: monthly minimums, curve-priced query and write meters and the
+  launch catalog (#637); card-before-use for new tenants with checkout on by
+  default, a cell runbook and gate script (#641); a zero-card sandbox tier on
+  the default `unpaid` plan (#664).
+- An admin credential may act for one tenant on `GET /v1/billing`,
+  `POST /v1/billing/checkout`, `POST /v1/billing/portal` and `GET /v1/usage`
+  by naming it in `X-Kosha-Tenant`; tenant keys cannot, and every checkout or
+  portal call made this way is audited (`admin.acted_for_tenant`). This is how
+  the getkosha.dev console adds a card (#670).
+- Idempotent admin provisioning with `Idempotency-Key` (#642).
+- Signed S3 file uploads, a sandboxed ingest worker and a cloud quickstart
+  (#645).
+
+### Scale-out
+
+- WAL-to-segment indexing can move to the indexer tier
+  (`KOSHA_WAL_INDEXING=indexer`, with `KOSHA_WAL_MODE=s3`): fenced per-namespace
+  writer leases, multi-indexer compaction leases, and an indexer HPA with
+  rolling updates (#667). The default is unchanged (`ingest`).
+- Zero-downtime query restarts for the prod cell (#646).
+
+### Search
+
+- `KOSHA_SEARCH_DEADLINE_MS` (default 30 s) bounds how long an admitted search
+  keeps its scoring slot; past it the search gets 429 at the next stage
+  boundary (#648).
+- A top-level filter with kNN and no lexical query now scopes the vector list
+  (it returned NaN scores) (#649).
+- RaBitQ: duplicate-aware rescore shortlist and per-encoding fallback cutoffs
+  (#647); the `KOSHA_KNN_RABITQ_RESCORE_MIN` experiment knob is gone (#652).
+- Span listings follow in-process writes and evictions with no quiet window
+  (#651); kNN 503s and corrupt-index self-heals are counted (#650).
+
+### Agents, SDKs and MCP
+
+- Ordinary-document SDKs with async clients, quickstarts and a self-hosted
+  bootstrap (#638); `ls()` and `kosha-cli agent` subcommands (#653).
+- Hosted `kosha-mcp`: OAuth resource server, account, index and billing tools
+  (#634, #636); an agent skill, a Claude Code plugin and an MCP Registry
+  manifest (#662).
+
+### Deploys and operations
+
+- Production deploys need an explicit image tag (no implicit `:latest`), and
+  every deploy pins the tag's digest, so nodes never run a stale cached image.
+  A `v*` tag deploys both production cells (#672).
+- Pending namespace deletions are retried and cached copies purged (#657); a
+  workflow for the pre-#262 namespace migration (#644); staging deploys on
+  every push to `main` again (#668, #669).
+
+### Upgrading from 0.2.0
+
+- Migration `012_admin_idempotency` is applied automatically at startup
+  (additive, like the others).
+- New default: searches past `KOSHA_SEARCH_DEADLINE_MS=30000` get 429. Set
+  `0` to keep the old behavior.
+- `KOSHA_KNN_RABITQ_RESCORE_MIN` is no longer read.
+- The indexer Deployment now rolls (`RollingUpdate`) and has an HPA
+  (1 to 4 replicas); WAL indexing stays on the ingest pod unless
+  `KOSHA_WAL_INDEXING=indexer`.
+
 ## [0.2.0] - 2026-11-28
 
 About 345 PRs since 0.1.0. The headline changes:
