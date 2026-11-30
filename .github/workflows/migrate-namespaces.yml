@@ -45,7 +45,7 @@ on:
         type: string
         default: ""
       image_tag:
-        description: "Image tag to run (blank = main for staging, latest for production)."
+        description: "Image tag to run. Required for production (a release like v0.3.0, or main@sha256:<digest>); blank = main for staging."
         required: false
         type: string
         default: ""
@@ -150,13 +150,25 @@ jobs:
             default_tag="main"
             repo="${ECR_REGISTRY}/decover/kosha"
           else
-            default_tag="latest"
+            # No default for production: see deploy-eks (a blank tag used to
+            # mean :latest, which can be older than what is running).
+            default_tag=""
             repo="decoverai/kosha"
           fi
           tag="${RAW_TAG#v}"
           tag="${tag:-$default_tag}"
-          echo "ref=${repo}:${tag}" >> "$GITHUB_OUTPUT"
-          echo "Using image: ${repo}:${tag}"
+          if [[ -z "$tag" ]]; then
+            echo "::error::production needs an explicit image_tag: a release (v0.3.0) or main@sha256:<digest>."
+            exit 1
+          fi
+          ref="${repo}:${tag}"
+          # By digest, like deploy-eks, so the job runs the build the tag
+          # names now and not a node's cached copy of a mutable tag.
+          if [[ "$ref" != *@sha256:* ]]; then
+            ref="${ref}@$(./.github/actions/deploy-eks/resolve-digest.sh "$ref")"
+          fi
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
+          echo "Using image: ${ref}"
 
       - name: Stop ingest writer
         id: stop-writer
