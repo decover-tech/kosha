@@ -357,20 +357,28 @@ fn filtered_probe_and_exact_path_work_on_rabitq_columns() {
 }
 
 #[test]
-fn inline_vector_segments_score_with_rabitq_estimates() {
-    // No `doc_vectors.bin` to rescore from: the estimates stand.
+fn inline_vector_store_keeps_a_requested_rabitq_column_f32() {
+    // F42: inline vectors (no `doc_vectors.bin`) leave nothing to rescore
+    // RaBitQ estimates from, so the writer refuses the combination and
+    // writes the column f32: exact scores, no estimates.
     let n = 400;
     let dir = temp_dir("inline");
-    write(&dir, VectorStoreMode::Inline, rabitq_emb(), docs(n));
+    let footer = write(&dir, VectorStoreMode::Inline, rabitq_emb(), docs(n));
     assert!(!dir.join("doc_vectors.bin").exists());
+    let emb = footer
+        .vector_fields
+        .iter()
+        .flatten()
+        .find(|m| m.name == "emb")
+        .unwrap();
+    assert_eq!(emb.quantization, VectorQuantization::F32);
     let reader = SegmentReader::open(dir.clone()).unwrap();
     let query = vector(31_337, DIM);
     let got = knn(&reader, &query, 10);
-    assert_eq!(got.len(), 10);
-    assert!(got.windows(2).all(|w| w[0].1 >= w[1].1));
+    assert_eq!(recall(&got, &brute_force(n, &query, 10)), 1.0);
     for (id, score) in &got {
         let exact = cosine(&query, &vector(*id as u64, DIM));
-        assert!((score - exact).abs() < 0.35, "{score} vs {exact}");
+        assert!((score - exact).abs() < 1e-5, "{score} vs {exact}");
     }
 }
 
@@ -430,7 +438,8 @@ fn rabitq_env_values_parse() {
 /// never from the codes. A RaBitQ segment therefore compacts losslessly.
 #[test]
 fn compacting_a_rabitq_segment_rebuilds_from_full_precision_vectors() {
-    for mode in [VectorStoreMode::Sidecar, VectorStoreMode::Inline] {
+    // Sidecar only: an inline store keeps a RaBitQ column f32 (F42).
+    for mode in [VectorStoreMode::Sidecar] {
         let n = 300;
         let in_dir = temp_dir("compact-in");
         write(&in_dir, mode, rabitq_emb(), docs(n));
@@ -544,4 +553,31 @@ fn rewrite_vector_column_rabitq_matches_a_rabitq_write() {
     let inline = files(&inline_dir);
     assert!(SegmentReader::rewrite_vector_column_rabitq(&inline_dir, "emb").is_err());
     assert_eq!(files(&inline_dir), inline);
+}
+
+/// `KOSHA_VECTOR_RESCORE_FACTOR=0` (here the reader override) is the one
+/// way a quantized probe returns estimates as final, and it says so in the
+/// scan stats (`unrescored`); otherwise every probe rescores exactly.
+#[test]
+fn rescore_factor_zero_returns_counted_estimates() {
+    let n = 600;
+    let dir = temp_dir("factor-zero");
+    write(&dir, VectorStoreMode::Sidecar, rabitq_emb(), docs(n));
+    let query = vector(4_242, DIM);
+    let exact = SegmentReader::open(dir.clone()).unwrap();
+    let (got, scan) = kosha_segment::with_knn_scan_stats(|| knn(&exact, &query, 10));
+    assert!(scan.rescored > 0);
+    assert_eq!(scan.unrescored, 0);
+    for (id, score) in &got {
+        assert!((score - cosine(&query, &vector(*id as u64, DIM))).abs() < 1e-5);
+    }
+    let estimates = SegmentReader::open(dir.clone())
+        .unwrap()
+        .with_vector_rescore_factor(0);
+    let (got, scan) = kosha_segment::with_knn_scan_stats(|| knn(&estimates, &query, 10));
+    assert_eq!(scan.rescored, 0);
+    assert_eq!(scan.unrescored, 1);
+    assert!(got
+        .iter()
+        .any(|(id, score)| (score - cosine(&query, &vector(*id as u64, DIM))).abs() > 1e-5));
 }

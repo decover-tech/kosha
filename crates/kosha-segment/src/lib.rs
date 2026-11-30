@@ -1506,13 +1506,21 @@ impl SegmentWriter {
             // to an older `KOSHA_VECTOR_WRITE_VERSION` for a rolling deploy
             // keeps writing f32, which every reader of that version reads.
             let requested = self.vector_quantization.for_field(&column.name);
-            let quantization = if write_version >= 4 {
+            // A quantized column is only searchable with its exact vectors
+            // in `doc_vectors.bin` to rescore from: inline vectors (JSON in
+            // the doc store) leave nothing to rescore, so the writer keeps
+            // such a column f32 instead (F42).
+            let inline = self.effective_vector_store_mode() == VectorStoreMode::Inline;
+            let quantization = if requested.is_f32() {
                 requested
-            } else {
-                if !requested.is_f32() {
-                    warn_quantization_needs_v4();
-                }
+            } else if write_version < 4 {
+                warn_quantization_needs_v4();
                 VectorQuantization::F32
+            } else if inline {
+                warn_quantization_needs_sidecar();
+                VectorQuantization::F32
+            } else {
+                requested
             };
             let seeds = self.vector_seeds.get(&column.name);
             let (idx_bytes, offsets_bytes, build) = Self::encode_vector_column(
@@ -2842,16 +2850,15 @@ pub fn knn_needs_doc_vectors(footer: Option<&Footer>) -> bool {
 /// Whether a query node should hold this segment's `doc_vectors.bin`
 /// WHOLE, i.e. whether background promotion and warm-up fetch it.
 ///
-/// Only a quantized (i8 / RaBitQ) column needs the whole file: the
-/// default per-segment kNN path rescores its shortlist from it, and
-/// without it returns quantized estimates as final scores
-/// ([`SegmentReader::rescores_quantized_locally`]). An f32 column never
+/// Only a quantized (i8 / RaBitQ) column keeps it whole: every kNN on it
+/// rescores its shortlist from it, and the whole file makes that read
+/// local. Without it the rescore reads the shortlisted vectors by range
+/// ([`SegmentReader::knn_exact_scores_fetching`]). An f32 column never
 /// rescores, and every other reader works from ranges — page documents'
 /// vectors ([`SegmentReader::doc_is_local`]), exact filtered kNN
-/// (`knn_exact_filtered_fetching`) and global rescoring
-/// (`knn_exact_scores_fetching`) — so for f32 columns the whole file (as
-/// large as the f32 vector index) is never worth its download or its
-/// disk. A legacy footer that lists no columns cannot say, so it keeps
+/// (`knn_exact_filtered_fetching`) and global rescoring — so for f32
+/// columns the whole file (as large as the f32 vector index) is never
+/// worth its download or its disk. A legacy footer that lists no columns cannot say, so it keeps
 /// the whole file as before. `false` when the segment has no sidecar.
 pub fn doc_vectors_kept_whole(footer: &Footer) -> bool {
     footer.doc_vectors
@@ -5454,6 +5461,19 @@ fn warn_quantization_needs_v4() {
     });
 }
 
+/// Logged once: i8 or RaBitQ was asked for with `KOSHA_VECTOR_STORE=inline`,
+/// so the writer keeps writing f32 (a quantized column must be rescored
+/// from `doc_vectors.bin`, which inline vectors do not write).
+fn warn_quantization_needs_sidecar() {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    WARNED.get_or_init(|| {
+        eprintln!(
+            "WARN: i8/rabitq vector quantization needs KOSHA_VECTOR_STORE=sidecar (the default): \
+             inline vectors leave nothing to rescore from — writing f32 vectors"
+        );
+    });
+}
+
 /// Parsed `doc_vectors.bin` header: field names, entries and where each
 /// entry's vector starts in the file. Vectors themselves are read on
 /// demand, from the local file when it is whole, otherwise from the sparse
@@ -5621,32 +5641,6 @@ impl DocVectors {
             out.push((self.fields[field_idx as usize].as_str(), vector));
         }
         Ok(out)
-    }
-
-    /// `field`'s vector of `doc_seq` out of `buf`, the bytes of the
-    /// document's whole [`Self::doc_span`] (#381). `None` when the document
-    /// has no `field` vector or `buf` is not that span's length.
-    fn field_vector_in_span(&self, doc_seq: u32, field: &str, buf: &[u8]) -> Option<Vec<f32>> {
-        let (start, end) = self.entry_range(doc_seq);
-        let (span_start, span_end) = self.doc_span(doc_seq)?;
-        if buf.len() as u64 != span_end - span_start {
-            return None;
-        }
-        (start..end).find_map(|i| {
-            let (_, field_idx, dim) = self.entries[i];
-            if self.fields[field_idx as usize] != field {
-                return None;
-            }
-            let at = (self.offsets[i] - span_start) as usize;
-            Some(
-                buf[at..at + dim as usize * 4]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect(),
-            )
-        })
     }
 
     /// Whether the sidecar holds any vector of `field`.
@@ -9395,8 +9389,11 @@ pub struct KnnScanStats {
     pub postings_scanned: usize,
     /// Budgeted postings `KOSHA_KNN_BOUND_STOP_ALPHA` skipped (#384).
     pub bound_skips: usize,
-    /// Quantized candidates successfully rescored from the local sidecar.
+    /// Quantized candidates rescored exactly from `doc_vectors.bin`.
     pub rescored: usize,
+    /// Quantized probes whose estimates were returned as final scores:
+    /// only with `KOSHA_VECTOR_RESCORE_FACTOR=0`, which disables rescoring.
+    pub unrescored: usize,
 }
 
 impl KnnScanStats {
@@ -9778,18 +9775,26 @@ fn rabitq_bound_shortlist_len(scored: &[(u32, f64)], errors: &[f32], k: usize) -
 /// block. A block over-estimated past its bound used to fill the shortlist
 /// and push out the true neighbours below it (`knn-085`, exp-codes-rerank
 /// §4); counted once, it takes one slot. Without duplicates this is the
-/// old shortlist. Rescored candidates are at most `k` x the slots, and
-/// every one is read exactly: no copy is assumed to score like another.
-fn rescore_shortlist(
+/// old shortlist.
+///
+/// Returned as the slots, best first: each a group of candidates with one
+/// estimate, its representative first. [`SegmentReader::rescore_probed_shortlist`]
+/// reads every representative, and the other copies only of groups whose
+/// representative lands in the top `k`: at most `slots + k * (k - 1)`
+/// exact vectors per segment, whatever the duplication.
+fn rescore_shortlist_groups(
     scored: Vec<(u32, f64)>,
     errors: &[f32],
     k: usize,
     factor_len: usize,
     rabitq: bool,
-) -> Vec<(u32, f64)> {
+) -> Vec<Vec<(u32, f64)>> {
     let slots = exact_shortlist_len(&scored, errors, k, factor_len, rabitq);
     if !rabitq || errors.len() != scored.len() || slots == 0 || scored.len() <= slots {
-        return top_k_by_score(scored, slots);
+        return top_k_by_score(scored, slots)
+            .into_iter()
+            .map(|c| vec![c])
+            .collect();
     }
     let by_estimate = |a: &(u32, f64, f32), b: &(u32, f64, f32)| {
         b.1.total_cmp(&a.1)
@@ -9811,25 +9816,24 @@ fn rescore_shortlist(
         }
         let mut best = all[..pool_len].to_vec();
         best.sort_unstable_by(by_estimate);
-        let (mut out, mut groups, mut copies) = (Vec::new(), 0usize, 0usize);
+        let mut out: Vec<Vec<(u32, f64)>> = Vec::new();
         let mut last: Option<(u64, u32)> = None;
         let mut complete = pool_len == all.len();
         for &(id, s, e) in &best {
             let key = (s.to_bits(), e.to_bits());
             if last != Some(key) {
-                if groups == slots {
+                if out.len() == slots {
                     // A new estimate past the last slot: every slot's run
                     // ended inside the pool.
                     complete = true;
                     break;
                 }
-                groups += 1;
-                copies = 0;
+                out.push(Vec::new());
                 last = Some(key);
             }
-            if copies < k {
-                out.push((id, s));
-                copies += 1;
+            let group = out.last_mut().expect("pushed above");
+            if group.len() < k {
+                group.push((id, s));
             }
         }
         if complete {
@@ -9837,6 +9841,21 @@ fn rescore_shortlist(
         }
         pool = pool.saturating_mul(4);
     }
+}
+
+/// [`rescore_shortlist_groups`] flattened, for tests of the slot rule.
+#[cfg(test)]
+fn rescore_shortlist(
+    scored: Vec<(u32, f64)>,
+    errors: &[f32],
+    k: usize,
+    factor_len: usize,
+    rabitq: bool,
+) -> Vec<(u32, f64)> {
+    rescore_shortlist_groups(scored, errors, k, factor_len, rabitq)
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 fn exact_shortlist_len(
@@ -9962,7 +9981,11 @@ pub struct SegmentReader {
 pub fn vector_rescore_factor() -> usize {
     static FACTOR: OnceLock<usize> = OnceLock::new();
     *FACTOR.get_or_init(|| {
-        match std::env::var("KOSHA_VECTOR_RESCORE_FACTOR").ok().as_deref().map(str::trim) {
+        let factor = match std::env::var("KOSHA_VECTOR_RESCORE_FACTOR")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
             None | Some("") => DEFAULT_VECTOR_RESCORE_FACTOR,
             Some(raw) => raw.parse().unwrap_or_else(|_| {
                 eprintln!(
@@ -9970,7 +9993,14 @@ pub fn vector_rescore_factor() -> usize {
                 );
                 DEFAULT_VECTOR_RESCORE_FACTOR
             }),
+        };
+        if factor == 0 {
+            eprintln!(
+                "WARN: KOSHA_VECTOR_RESCORE_FACTOR=0: kNN over i8/RaBitQ columns returns \
+                 quantized ESTIMATES as final scores (no exact rescore)"
+            );
         }
+        factor
     })
 }
 
@@ -11675,10 +11705,11 @@ impl SegmentReader {
             Ok(probed) => probed,
             Err(e) => return Some(Err(e)),
         };
-        Some(Ok((
-            self.finish_probe(vi, query, probed.scored, &probed.errors, k),
-            probed.postings,
-        )))
+        let postings = probed.postings;
+        Some(
+            self.finish_probe(vi, query, probed, k, fetch)
+                .map(|hits| (hits, postings)),
+        )
     }
 
     /// The candidates half of a kNN probe over `field`'s column, for
@@ -11841,6 +11872,28 @@ impl SegmentReader {
         })())
     }
 
+    /// The exact scores of a quantized probe's shortlist, the one
+    /// rescoring path of every kNN over an i8 or RaBitQ column (the default
+    /// per-segment probe through [`Self::finish_probe`], and an RRF leg).
+    ///
+    /// Vectors come from `doc_vectors.bin` through
+    /// [`Self::knn_exact_scores_fetching`]: the local file when it is
+    /// whole, otherwise its header plus ranged reads of just the
+    /// shortlisted vectors via `fetch`. That is how a query node reads them
+    /// (it never holds the file whole, #454). Every representative of the
+    /// shortlist ([`rescore_shortlist_groups`]) is read, then the other
+    /// copies of groups whose representative is in the top `k`: at most
+    /// `slots + k * (k - 1)` vectors.
+    ///
+    /// A shortlisted vector that cannot be read fails the probe
+    /// ("exact kNN shortlist unavailable"): the caller reports the segment
+    /// as failed (503, or 429 when the request was shed) instead of
+    /// returning estimates as if exact (F42). Only
+    /// `KOSHA_VECTOR_RESCORE_FACTOR=0` returns estimates, by design.
+    ///
+    /// `hydration_limit` is this segment's share of the request's byte
+    /// ceiling: a shortlist past the factor-sized list is cut back to it
+    /// when its upper-bound bytes would not fit.
     #[allow(clippy::too_many_arguments)]
     fn rescore_probed_shortlist(
         &self,
@@ -11852,17 +11905,25 @@ impl SegmentReader {
         fetch: Option<VectorSpanFetch<'_>>,
         hydration_limit: ShortlistHydrationLimit,
     ) -> Result<(Vec<(u32, f64)>, usize), KoshaError> {
-        let factor_len = k.saturating_mul(self.vector_rescore_factor.max(1));
-        let mut seqs: Vec<_> =
-            rescore_shortlist(probed.scored, &probed.errors, k, factor_len, rabitq)
-                .into_iter()
-                .map(|(seq, _)| seq)
-                .collect();
-        if seqs.is_empty() {
+        if self.vector_rescore_factor == 0 {
+            if !probed.scored.is_empty() {
+                KNN_SCAN_STATS.with(|stats| {
+                    if let Some(mut total) = stats.get() {
+                        total.unrescored += 1;
+                        stats.set(Some(total));
+                    }
+                });
+            }
+            return Ok((top_k_by_score(probed.scored, k), probed.postings));
+        }
+        let factor_len = k.saturating_mul(self.vector_rescore_factor);
+        let mut groups =
+            rescore_shortlist_groups(probed.scored, &probed.errors, k, factor_len, rabitq);
+        if groups.is_empty() {
             return Ok((Vec::new(), probed.postings));
         }
-        if seqs.len() > factor_len && hydration_limit.max_bytes != u64::MAX {
-            let mut sorted = seqs.clone();
+        if groups.len() > factor_len && hydration_limit.max_bytes != u64::MAX {
+            let mut sorted: Vec<u32> = groups.iter().map(|group| group[0].0).collect();
             sorted.sort_unstable();
             let fits = self.local_doc_vectors().is_some_and(|dv| {
                 let ranges = dv.field_vector_ranges(field, &sorted);
@@ -11876,20 +11937,96 @@ impl SegmentReader {
                     <= hydration_limit.max_bytes
             });
             if !fits {
-                seqs.truncate(factor_len);
+                groups.truncate(factor_len);
             }
         }
-        seqs.sort_unstable();
-        let exact = self
-            .knn_exact_from_sidecar(field, query, k, &seqs, fetch)
-            .filter(|result| result.vectors_scored == seqs.len())
-            .ok_or_else(|| {
-                KoshaError::NotFound(format!(
-                    "{}: exact kNN shortlist unavailable",
-                    self.segment_dir.display()
-                ))
-            })?;
-        Ok((exact.hits, probed.postings))
+        let representatives: Vec<u32> = groups.iter().map(|group| group[0].0).collect();
+        let mut exact = self.exact_scores_or_fail(field, query, &representatives, fetch)?;
+        // The representatives' order by exact score; copies of the top `k`.
+        let mut ranked: Vec<(usize, f64)> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, group)| (i, exact[&group[0].0]))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let copies: Vec<u32> = ranked
+            .iter()
+            .take(k)
+            .flat_map(|&(i, _)| groups[i][1..].iter().map(|&(id, _)| id))
+            .collect();
+        if !copies.is_empty() {
+            exact.extend(self.exact_scores_or_fail(field, query, &copies, fetch)?);
+        }
+        let rescored = exact.len();
+        KNN_SCAN_STATS.with(|stats| {
+            if let Some(mut total) = stats.get() {
+                total.rescored += rescored;
+                stats.set(Some(total));
+            }
+        });
+        Ok((
+            top_k_by_score(exact.into_iter().collect(), k),
+            probed.postings,
+        ))
+    }
+
+    /// [`Self::knn_exact_scores_fetching`] for `doc_seqs`, all or nothing:
+    /// any vector it could not read fails with "exact kNN shortlist
+    /// unavailable" and its reason (a fetch that failed or was shed, a span
+    /// evicted, a header not hydrated, or a sidecar without the field).
+    fn exact_scores_or_fail(
+        &self,
+        field: &str,
+        query: &[f32],
+        doc_seqs: &[u32],
+        fetch: Option<VectorSpanFetch<'_>>,
+    ) -> Result<HashMap<u32, f64>, KoshaError> {
+        let read = self.knn_exact_scores_fetching(field, query, doc_seqs, fetch);
+        if read.unavailable > 0 {
+            return Err(KoshaError::NotFound(format!(
+                "{}: exact kNN shortlist unavailable: {} of {} vectors not read ({})",
+                self.segment_dir.display(),
+                read.unavailable,
+                doc_seqs.len(),
+                read.reason.as_deref().unwrap_or("unknown"),
+            )));
+        }
+        Ok(read.scores.into_iter().collect())
+    }
+
+    /// Why this segment can never rescore `field`'s quantized column
+    /// exactly, whatever is fetched: it stores vectors inline (no
+    /// `doc_vectors.bin`), or its sidecar holds no `field` vectors (known
+    /// once the header is local). `None` when rescoring is possible or
+    /// disabled (`KOSHA_VECTOR_RESCORE_FACTOR=0`), and for an f32 column.
+    /// A structural fault, not a transient one: a retry cannot fix it.
+    pub fn quantized_rescore_unsupported(&self, field: &str) -> Option<String> {
+        if self.vector_rescore_factor == 0 {
+            return None;
+        }
+        let quantized = self
+            .vector_field(field)
+            .ok()
+            .flatten()
+            .is_some_and(|index| index.is_quantized());
+        if !quantized {
+            return None;
+        }
+        if !self.footer.doc_vectors {
+            return Some(format!(
+                "{}: '{field}' is quantized but its exact vectors are stored inline \
+                 (no {DOC_VECTORS_FILE}): kNN cannot rescore its estimates",
+                self.segment_dir.display()
+            ));
+        }
+        match self.local_doc_vectors() {
+            Some(dv) if !dv.has_field(field) => Some(format!(
+                "{}: {DOC_VECTORS_FILE} holds no '{field}' vectors: kNN cannot rescore \
+                 its quantized estimates",
+                self.segment_dir.display()
+            )),
+            _ => None,
+        }
     }
 
     /// Exact cosine similarity of `query` with `field`'s full-precision
@@ -11956,26 +12093,33 @@ impl SegmentReader {
             }
         } else {
             out.ranged = true;
+            // Only `field`'s bytes of each document, fetched as the merged
+            // runs of adjacent ones (as exact filtered kNN and the RRF
+            // shortlist always fetched them), read back per document.
             let spans: Vec<(u32, (u64, u64))> = wanted
                 .iter()
-                .filter_map(|&doc_seq| dv.doc_span(doc_seq).map(|span| (doc_seq, span)))
+                .filter_map(|&doc_seq| {
+                    let range = dv.field_vector_ranges(field, &[doc_seq]).first().copied()?;
+                    Some((doc_seq, range))
+                })
                 .collect();
             // The span cache is listed once before the fetch and once after
             // it, never per candidate: a listing is a `read_dir` plus a stat
             // of every cached span, and the directory grows as rescoring
             // caches spans.
             let mut local = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
+            // The reloaded index holds whatever the fetch left only in
+            // memory, for as long as the reads below need it.
+            let mut _held = None;
             if let Some(fetch) = fetch {
-                let missing: Vec<(u64, u64)> = spans
-                    .iter()
-                    .map(|&(_, span)| span)
+                let missing: Vec<(u64, u64)> = dv
+                    .field_vector_ranges(field, &wanted)
+                    .into_iter()
                     .filter(|&(start, end)| !local.covers(start, end))
                     .collect();
                 if !missing.is_empty() {
                     out.ranged_spans = missing.len();
-                    // The reloaded index holds whatever the fetch left only
-                    // in memory, for as long as the reads below need it.
-                    let _held = fetch(&self.segment_dir, DOC_VECTORS_FILE, &missing);
+                    _held = Some(fetch(&self.segment_dir, DOC_VECTORS_FILE, &missing));
                     local = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
                 }
             }
@@ -11998,10 +12142,15 @@ impl SegmentReader {
                         end - start,
                     )
                 });
-                let Some(v) = buf.and_then(|buf| dv.field_vector_in_span(doc_seq, field, &buf))
-                else {
+                let Some(buf) = buf else {
                     continue;
                 };
+                let v: Vec<f32> = buf
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect();
                 if v.len() == query.len() {
                     exact.insert(
                         doc_seq,
@@ -12259,10 +12408,8 @@ impl SegmentReader {
             fetch,
             None,
         )?;
-        Ok((
-            self.finish_probe(vi, query, probed.scored, &probed.errors, k),
-            probed.postings,
-        ))
+        let postings = probed.postings;
+        Ok((self.finish_probe(vi, query, probed, k, fetch)?, postings))
     }
 
     /// The probe half of [`Self::knn_search_within_lazy`]: every candidate
@@ -12318,10 +12465,11 @@ impl SegmentReader {
 
         // Only where the posting ceiling and `theta` are sound: stored radii
         // (older sidecars read them as 0), and a quantized column only when
-        // it has error bounds and its shortlist is rescored exactly.
+        // it has error bounds and its shortlist is rescored exactly (every
+        // probe rescores it, or fails, unless the factor is `0`).
         let stop_alpha = knn_bound_stop_alpha().filter(|_| {
             vi.version >= RADIUS_AWARE_VECTOR_INDEX_VERSION
-                && (!vi.quantized || (vi.rabitq && self.rescores_quantized_locally()))
+                && (!vi.quantized || (vi.rabitq && self.vector_rescore_factor > 0))
         });
         let mut sink = CandidateSink::new(vi, k);
         if stop_alpha.is_some() {
@@ -12447,7 +12595,7 @@ impl SegmentReader {
             query
         };
         let probed = self.probe_nprobe_lazy(vi, query, k, nprobe, accept, fetch)?;
-        Ok(self.finish_probe(vi, query, probed.scored, &probed.errors, k))
+        self.finish_probe(vi, query, probed, k, fetch)
     }
 
     /// The probe half of [`Self::knn_search_lazy`]. `postings` counts the
@@ -12573,14 +12721,12 @@ impl SegmentReader {
 
     /// The probe's top `k` of `scored`, best first.
     ///
-    /// An f32 column's scores are exact: sort and cut, as always. An i8
-    /// column's are approximate, so its best `k * rescore_factor` are
-    /// rescored with their full-precision vectors from `doc_vectors.bin`
-    /// (#210) before the cut — the quantization error then only decides
-    /// which candidates make that shortlist, not their final order.
-    /// Rescoring needs the sidecar locally and holding this field; without
-    /// it (inline-vector segments, a factor of `0`, a sidecar not yet
-    /// hydrated) the quantized scores stand.
+    /// An f32 column's scores are exact: sort and cut, as always. An i8 or
+    /// RaBitQ column's are approximate, so its shortlist is rescored with
+    /// full-precision vectors from `doc_vectors.bin` before the cut, by
+    /// [`Self::rescore_probed_shortlist`] (whole local file, or ranged
+    /// reads via `fetch`), and fails if any of them cannot be read. Only
+    /// a factor of `0` keeps the quantized scores.
     ///
     /// A RaBitQ column's shortlist grows to as many candidates as its error
     /// bounds (`errors[i]`, parallel to `scored`) cannot rule out of the
@@ -12591,97 +12737,26 @@ impl SegmentReader {
         &self,
         vi: &LazyVectorIndex,
         query: &[f32],
-        mut scored: Vec<(u32, f64)>,
-        errors: &[f32],
+        probed: ProbedCandidates,
         k: usize,
-    ) -> Vec<(u32, f64)> {
-        let by_score_desc = |a: &(u32, f64), b: &(u32, f64)| {
-            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-        };
-        if !vi.quantized || self.vector_rescore_factor == 0 {
-            scored.sort_by(by_score_desc);
+        fetch: Option<VectorSpanFetch<'_>>,
+    ) -> Result<Vec<(u32, f64)>, KoshaError> {
+        let (Some(field), true) = (vi.field.as_deref(), vi.quantized) else {
+            let mut scored = probed.scored;
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             scored.truncate(k);
-            return scored;
-        }
-        let factor_len = k.saturating_mul(self.vector_rescore_factor);
-        let mut shortlist = rescore_shortlist(scored, errors, k, factor_len, vi.rabitq);
-        if let Some(field) = vi.field.as_deref() {
-            let rescored = self.rescore_exact(field, query, &mut shortlist);
-            if rescored > 0 {
-                KNN_SCAN_STATS.with(|stats| {
-                    if let Some(mut total) = stats.get() {
-                        total.rescored += rescored;
-                        stats.set(Some(total));
-                    }
-                });
-            }
-        }
-        shortlist.sort_by(by_score_desc);
-        shortlist.truncate(k);
-        shortlist
-    }
-
-    /// Whether the default per-segment kNN path (`finish_probe`) would
-    /// rescore a quantized column's shortlist here (#381 observability):
-    /// the same gate as [`Self::rescore_exact`], i.e. rescoring is on and
-    /// the WHOLE `doc_vectors.bin` is local. When this is `false` the
-    /// per-segment path returns its quantized estimates as final scores.
-    pub fn rescores_quantized_locally(&self) -> bool {
-        self.vector_rescore_factor > 0
-            && self.footer.doc_vectors
-            && self.segment_dir.join(DOC_VECTORS_FILE).exists()
-    }
-
-    /// Replaces each candidate's score with the cosine similarity of
-    /// `query` and its full-precision vector in `doc_vectors.bin`, where
-    /// the sidecar has one. Returns how many were rescored; `0` (scores
-    /// untouched) when the sidecar is absent, lacks `field`, or fails to
-    /// read.
-    fn rescore_exact(&self, field: &str, query: &[f32], candidates: &mut [(u32, f64)]) -> usize {
-        if candidates.is_empty()
-            || !self.footer.doc_vectors
-            || !self.segment_dir.join(DOC_VECTORS_FILE).exists()
-        {
-            return 0;
-        }
-        let dv = match self.doc_vectors() {
-            Ok(dv) if dv.has_field(field) => dv,
-            Ok(_) => return 0,
-            Err(e) => {
-                eprintln!(
-                    "WARN: cannot rescore quantized kNN candidates of {}: {e} — keeping quantized scores",
-                    self.segment_dir.display()
-                );
-                return 0;
-            }
+            return Ok(scored);
         };
-        let mut doc_seqs: Vec<u32> = candidates.iter().map(|(id, _)| *id).collect();
-        doc_seqs.sort_unstable();
-        doc_seqs.dedup();
-        let mut exact: HashMap<u32, f64> = HashMap::with_capacity(doc_seqs.len());
-        let visited = dv.visit_field_vectors(field, &doc_seqs, |doc_seq, v| {
-            if v.len() == query.len() {
-                exact.insert(
-                    doc_seq,
-                    kosha_vector_spfresh::cosine_similarity(query, v) as f64,
-                );
-            }
-        });
-        if let Err(e) = visited {
-            eprintln!(
-                "WARN: cannot rescore quantized kNN candidates of {}: {e} — keeping quantized scores",
-                self.segment_dir.display()
-            );
-            return 0;
-        }
-        let mut rescored = 0;
-        for (id, score) in candidates.iter_mut() {
-            if let Some(&s) = exact.get(id) {
-                *score = s;
-                rescored += 1;
-            }
-        }
-        rescored
+        self.rescore_probed_shortlist(
+            field,
+            query,
+            k,
+            vi.rabitq,
+            probed,
+            fetch,
+            ShortlistHydrationLimit::UNLIMITED,
+        )
+        .map(|(hits, _)| hits)
     }
 
     /// The segment's filter columns, parsed on first use (see
@@ -19279,11 +19354,19 @@ mod global_rescore_tests {
         let fetched = reader.knn_exact_scores_fetching("emb", &query, &seqs, Some(&fetch));
         assert!(fetched.ranged);
         assert_eq!(fetched.unavailable, 0, "{:?}", fetched.reason);
-        assert_eq!(fetched.ranged_spans, seqs.len());
+        // Only the field's bytes, as the merged runs of nearby documents
+        // (the same ranges exact filtered kNN fetches), in one call.
+        let runs = reader
+            .local_doc_vectors()
+            .unwrap()
+            .field_vector_ranges("emb", &seqs)
+            .len();
+        assert!(runs >= 1 && runs <= seqs.len());
+        assert_eq!(fetched.ranged_spans, runs);
         assert_eq!(
             *calls.lock().unwrap(),
-            vec![(DOC_VECTORS_FILE.to_string(), seqs.len())],
-            "one fetch call for every missing span"
+            vec![(DOC_VECTORS_FILE.to_string(), runs)],
+            "one fetch call for every missing run"
         );
         for (doc_seq, score) in &fetched.scores {
             let want = cosine(&query, &vectors[*doc_seq as usize]);
@@ -20129,10 +20212,18 @@ mod rabitq_duplicate_cluster_tests {
                 continue;
             }
             let reader = SegmentReader::open(dir.clone()).unwrap();
-            let (hits, _) = reader
-                .knn_search_within_filtered("emb", &q, K, f32::MAX, usize::MAX, None)
-                .expect("lazy index")
-                .unwrap();
+            let (probe, scan) = with_knn_scan_stats(|| {
+                reader.knn_search_within_filtered("emb", &q, K, f32::MAX, usize::MAX, None)
+            });
+            let (hits, _) = probe.expect("lazy index").unwrap();
+            // Exact reads bounded by cause, whatever the duplication: one
+            // per slot (<= the x8 cap, 320) plus the other copies of the
+            // top-`k` groups (<= k * (k - 1)).
+            assert!(
+                scan.rescored > 0 && scan.rescored <= 320 + K * (K - 1),
+                "{}",
+                scan.rescored
+            );
             let ids: Vec<usize> = hits.iter().map(|(id, _)| *id as usize).collect();
             assert_eq!(ids[..9], (0..9).collect::<Vec<_>>()[..], "{ids:?}");
             assert!(

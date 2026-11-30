@@ -990,43 +990,25 @@ fn doc_store_promotion_landed(seg: &Path) -> bool {
             || file_present_nonempty(&seg.join(kosha_segment::DOC_VECTORS_FILE)))
 }
 
-/// `KOSHA_KNN_GLOBAL_RESCORE` (#381), read once for the hydration
-/// predicates (the searcher reads the same variable).
-#[cfg(feature = "s3")]
-fn knn_global_rescore_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(kosha_query::knn_global_rescore_from_env)
-}
-
 /// Whether a kNN on `field` needs `doc_vectors.bin`'s header local in a
 /// segment with this footer: a legacy segment's always (its field table
-/// binds the unnamed index), and, with global rescoring on (#381), a
-/// quantized column's, because the pass reads exact vectors by range and
-/// a range needs the header to locate it. Fetching it here, with the
-/// scoring files, makes it part of a fully cached query, rather than
-/// depending on whether an earlier query happened to put this segment on
-/// a page. Off by default: the predicate is then exactly the legacy one.
+/// binds the unnamed index), and a quantized column's, because every kNN
+/// rescores its shortlist from exact vectors read by range, and a range
+/// needs the header to locate it (F42). Fetching it here, with the
+/// scoring files, makes it part of every kNN's scoring set (planned,
+/// within, nprobe; filtered or not), rather than depending on whether an
+/// earlier query happened to put this segment on a page. Never an f32
+/// column's.
 #[cfg(feature = "s3")]
 fn knn_wants_doc_vectors_header(footer: Option<&kosha_core::Footer>, field: &str) -> bool {
-    knn_wants_doc_vectors_header_with(footer, field, knn_global_rescore_on())
-}
-
-/// [`knn_wants_doc_vectors_header`] with the flag passed in, for tests.
-#[cfg(feature = "s3")]
-fn knn_wants_doc_vectors_header_with(
-    footer: Option<&kosha_core::Footer>,
-    field: &str,
-    global_rescore: bool,
-) -> bool {
     kosha_segment::knn_needs_doc_vectors(footer)
-        || (global_rescore
-            && footer.is_some_and(|f| {
-                f.doc_vectors
-                    && f.vector_fields.as_ref().is_some_and(|cols| {
-                        cols.iter()
-                            .any(|c| c.name == field && !c.quantization.is_f32())
-                    })
-            }))
+        || footer.is_some_and(|f| {
+            f.doc_vectors
+                && f.vector_fields.as_ref().is_some_and(|cols| {
+                    cols.iter()
+                        .any(|c| c.name == field && !c.quantization.is_f32())
+                })
+        })
 }
 
 /// Whether a filtered kNN on `field` would like `doc_vectors.bin`'s header
@@ -5552,7 +5534,7 @@ impl AppState {
                 }
             };
             let needs_header = if quantized_only {
-                knn_wants_doc_vectors_header_with(footer, field, true)
+                knn_wants_doc_vectors_header(footer, field)
             } else {
                 exact_knn_wants_doc_vectors_header(footer, field)
             };
@@ -7222,6 +7204,9 @@ fn main() {
     if let Some(summary) = kosha_segment::experimental_vector_kernels_summary() {
         println!("kosha-server {summary}");
     }
+    // Resolved at startup so `KOSHA_VECTOR_RESCORE_FACTOR=0` (quantized kNN
+    // answers with estimates) is logged before the first query, not then.
+    kosha_segment::vector_rescore_factor();
 
     // Refuse to start on a mistyped interval rather than run with the
     // purge silently off (#347).
@@ -19210,9 +19195,8 @@ mod tests {
 
     /// #204: a kNN's scoring set holds only the queried column's files, as
     /// the segment's footer lists them.
-    /// Readers that take sidecar vectors by range need its header: global
-    /// rescoring (#381) requires a quantized column's in the kNN scoring
-    /// set; exact filtered kNN asks best-effort for any column whose
+    /// Readers that take sidecar vectors by range need its header: every
+    /// kNN requires a quantized column's in its scoring set (F42); exact filtered kNN asks best-effort for any column whose
     /// vectors are in the sidecar (f32 sidecars are never fetched whole).
     #[cfg(feature = "s3")]
     #[test]
@@ -19242,13 +19226,13 @@ mod tests {
         };
         let i8 = footer(kosha_core::VectorQuantization::I8);
         let f32 = footer(kosha_core::VectorQuantization::F32);
-        // Required: a legacy segment's, and with global rescoring a
-        // quantized column's — never an f32 column's.
-        assert!(!knn_wants_doc_vectors_header_with(Some(&i8), "emb", false));
-        assert!(knn_wants_doc_vectors_header_with(Some(&i8), "emb", true));
-        assert!(!knn_wants_doc_vectors_header_with(Some(&i8), "other", true));
-        assert!(!knn_wants_doc_vectors_header_with(Some(&f32), "emb", true));
-        assert!(!knn_wants_doc_vectors_header_with(None, "emb", false));
+        // Required: a legacy segment's, and a quantized column's on every
+        // kNN (its shortlist is rescored by range, F42) — never an f32
+        // column's.
+        assert!(knn_wants_doc_vectors_header(Some(&i8), "emb"));
+        assert!(!knn_wants_doc_vectors_header(Some(&i8), "other"));
+        assert!(!knn_wants_doc_vectors_header(Some(&f32), "emb"));
+        assert!(!knn_wants_doc_vectors_header(None, "emb"));
         // Best-effort for a filtered kNN: any column whose vectors are in
         // the sidecar (exact filtered kNN reads its candidates by range).
         assert!(exact_knn_wants_doc_vectors_header(Some(&f32), "emb"));
@@ -19300,6 +19284,66 @@ mod tests {
             assert_eq!(doc_store_promotion_landed(&dir), !kept, "{quantization:?}");
             fs::remove_file(dir.join(kosha_segment::DOC_STORE_FILE)).unwrap();
             assert!(!doc_store_promotion_landed(&dir));
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// F42: on a cold query pod (no `doc_vectors.bin`, whole or header),
+    /// a kNN on a quantized column is not scoring-complete until the
+    /// sidecar's header is local, whatever kNN path it takes (filtered or
+    /// not, planned, within or nprobe): its shortlist is rescored from
+    /// vectors read by range, which the header locates. An f32 column
+    /// never asks for it.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_cold_pod_hydrates_the_doc_vectors_header_for_quantized_knn() {
+        for (quantization, needs_header) in [
+            (kosha_core::VectorQuantization::RaBitQ, true),
+            (kosha_core::VectorQuantization::I8, true),
+            (kosha_core::VectorQuantization::F32, false),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "kosha-test-cold-header-{quantization:?}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mut w =
+                kosha_segment::SegmentWriter::new(kosha_core::SegmentId("s".into()), dir.clone())
+                    .with_vector_store_mode(kosha_segment::VectorStoreMode::Sidecar)
+                    .with_vector_quantization(kosha_segment::VectorQuantizationConfig::all(
+                        quantization,
+                    ));
+            for i in 0..64 {
+                w.add_document(
+                    DocumentId(format!("d{i}")),
+                    vec![Field::vector("emb", vec![1.0, i as f32, 0.5, 0.25])],
+                );
+            }
+            let footer = w.finalize(Default::default()).unwrap();
+            let sidecar = fs::read(dir.join(kosha_segment::DOC_VECTORS_FILE)).unwrap();
+            // Cold: neither the whole file nor its header span.
+            fs::remove_file(dir.join(kosha_segment::DOC_VECTORS_FILE)).unwrap();
+            assert_eq!(
+                knn_wants_doc_vectors_header(Some(&footer), "emb"),
+                needs_header
+            );
+            let complete = AppState::segment_is_scoring_complete(&dir, Some("emb"), false, None);
+            assert_eq!(complete, !needs_header, "{quantization:?}: cold");
+            // The header alone (as the scoring hydration caches it) is enough.
+            let header_len = kosha_segment::doc_vectors_header_len(&sidecar)
+                .unwrap()
+                .unwrap();
+            let spans = kosha_segment::span_cache::spans_dir(&dir, kosha_segment::DOC_VECTORS_FILE);
+            fs::create_dir_all(&spans).unwrap();
+            fs::write(
+                spans.join(kosha_segment::span_cache::span_file_name(0, header_len)),
+                &sidecar[..header_len as usize],
+            )
+            .unwrap();
+            assert!(
+                AppState::segment_is_scoring_complete(&dir, Some("emb"), false, None),
+                "{quantization:?}: header local"
+            );
             let _ = fs::remove_dir_all(&dir);
         }
     }
