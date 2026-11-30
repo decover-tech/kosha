@@ -5,9 +5,10 @@
 # docker/metadata-action pushes).
 #
 # kosha-secret (database-url, bootstrap-api-key) is intentionally not
-# committed here — the deploy job creates/refreshes it via
-# `kustomize edit add secret` from GitHub Environment secrets just before
-# `kustomize build | kubectl apply`.
+# committed here — the deploy job creates/refreshes it directly via
+# `kubectl apply --server-side` from GitHub Environment secrets (avoiding
+# client-side `kubectl apply`, which embeds secret values in the
+# `kubectl.kubernetes.io/last-applied-configuration` annotation).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 

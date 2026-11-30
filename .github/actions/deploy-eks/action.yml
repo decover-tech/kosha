@@ -233,7 +233,17 @@ runs:
         [[ -n "$KOSHA_STRIPE_API_KEY" ]]        && secret_args+=(--from-literal=stripe-api-key="$KOSHA_STRIPE_API_KEY")
         [[ -n "$KOSHA_STRIPE_WEBHOOK_SECRET" ]] && secret_args+=(--from-literal=stripe-webhook-secret="$KOSHA_STRIPE_WEBHOOK_SECRET")
         [[ -n "$KOSHA_CONSOLE_SECRET_KEY" ]]    && secret_args+=(--from-literal=console-secret-key="$KOSHA_CONSOLE_SECRET_KEY")
-        kustomize edit add secret kosha-secret "${secret_args[@]}"
+
+        # Apply kosha-secret via Server-Side Apply instead of kustomize + client-side
+        # `kubectl apply -k`, which writes every secret value into the
+        # `kubectl.kubernetes.io/last-applied-configuration` annotation (and writes
+        # literal secrets into kustomization.yaml on disk).
+        kubectl -n "$NAMESPACE" create secret generic kosha-secret \
+          "${secret_args[@]}" \
+          --dry-run=client -o yaml \
+          | kubectl apply --server-side --force-conflicts --field-manager=kosha-deploy -f -
+        # Scrub any legacy client-side apply annotation left by earlier deploys.
+        kubectl -n "$NAMESPACE" annotate secret kosha-secret kubectl.kubernetes.io/last-applied-configuration-
 
         # Wire account-specific S3 + IRSA (+ optional KMS) without committing them to git.
         cat > env-wire-patch.yaml <<EOF

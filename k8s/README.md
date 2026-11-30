@@ -581,7 +581,7 @@ cloud accounts. See the decision record for how they stay possible.
 `.github/actions/deploy-eks`, which:
 
 1. Reads Environment secrets (DB URL, API key, S3, IRSA, cluster)
-2. `kustomize edit set image` + generates `kosha-secret`
+2. `kustomize edit set image` + applies `kosha-secret` via `kubectl apply --server-side` (never client-side `apply`, so `last-applied-configuration` never carries secret values)
 3. Patches ConfigMap / ServiceAccount with the env-specific S3 + IRSA values
 4. `kubectl apply -k` and rolls out **both** `deployment/kosha` (ingest) and
    `deployment/kosha-query` (query) in namespace `kosha`, waiting on each in
