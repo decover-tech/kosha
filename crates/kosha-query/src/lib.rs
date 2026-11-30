@@ -4273,8 +4273,11 @@ pub struct SearchPhaseStats {
     /// Segments whose quantized column the default per-segment kNN path
     /// probed (not the global pass).
     pub knn_seg_quantized: usize,
-    /// Of those, segments without a whole local `doc_vectors.bin`: their
-    /// quantized estimates were returned unrescored as final scores.
+    /// Of those, segments whose quantized estimates were returned
+    /// unrescored as final scores: only with rescoring disabled
+    /// (`KOSHA_VECTOR_RESCORE_FACTOR=0`). An exact vector that cannot be
+    /// read fails the segment instead (F42), counted in
+    /// `knn_failed_segments`.
     pub knn_seg_unrescored: usize,
     /// See `SearchResult::knn_mode`; `None` for a non-kNN query.
     pub knn_mode: Option<KnnMode>,
@@ -4834,6 +4837,19 @@ impl Searcher {
             coalesce_gap,
         };
         self
+    }
+
+    /// One segment's share of the request's byte ceiling for growing its
+    /// quantized rescore shortlist past the factor-sized list: the ceiling
+    /// split evenly over the manifest's `segments`, so the shares sum to at
+    /// most the ceiling and each is fixed by the manifest, not by which
+    /// segment fetches first. Unlimited without a ceiling (no S3).
+    fn segment_shortlist_limit(&self, segments: usize) -> ShortlistHydrationLimit {
+        let mut limit = self.rrf_shortlist_hydration_limit;
+        if limit.max_bytes != u64::MAX {
+            limit.max_bytes /= segments.max(1) as u64;
+        }
+        limit
     }
 
     /// Caps how many quantized candidates global rescoring
@@ -8192,12 +8208,20 @@ impl Searcher {
                     });
                     open_stats.add_knn_scan(&scan);
                     match exact {
+                        // A quantized column scored from its postings (the
+                        // sidecar header was not local) holds estimates, not
+                        // exact scores: a lost segment (503), never a 200.
                         Some(Ok(exact))
-                            if fused_shortlist.is_some()
-                                && index.is_quantized()
+                            if index.is_quantized()
                                 && reader.footer().doc_vectors
                                 && exact.source == kosha_segment::ExactKnnSource::Postings =>
                         {
+                            eprintln!(
+                                "WARN: exact knn on a quantized column of {} could not read its \
+                                 exact vectors (doc_vectors.bin header not local) — treating as \
+                                 a lost segment",
+                                reader.segment_dir().display()
+                            );
                             knn_segment_degraded = true;
                             knn_segment_failed = true;
                             Vec::new()
@@ -8230,19 +8254,30 @@ impl Searcher {
                     }
                 }
                 Ok(Some(index)) if index.has_lazy_index() => {
-                    // Observability only (#381, off by default): would this
-                    // segment's quantized shortlist be rescored, or its
-                    // estimates returned as final?
+                    // Observability only (#381, off by default).
                     if self.knn_rescore_stats_on() && index.is_quantized() {
                         open_stats.knn_seg_quantized.fetch_add(1, Ordering::Relaxed);
-                        if !reader.rescores_quantized_locally() {
-                            open_stats
-                                .knn_seg_unrescored
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
                     }
-                    let fused = fused_shortlist
-                        .filter(|_| index.is_quantized() && reader.footer().doc_vectors);
+                    // A quantized column that can never be rescored (inline
+                    // vectors, a sidecar without the field) is a structural
+                    // fault a retry cannot fix: the search fails as an
+                    // internal error, not a retryable 503 (F42).
+                    if let Some(why) = reader.quantized_rescore_unsupported(&knn.field) {
+                        eprintln!("ERROR: {why}");
+                        return Err(KoshaError::CorruptSegment(why));
+                    }
+                    // Every quantized column rescores its shortlist through
+                    // one path (the segment's `rescore_probed_shortlist`),
+                    // with exact vectors read by range where the sidecar is
+                    // not whole. An RRF leg brings its share of the request's
+                    // byte ceiling; any other kNN takes an even share over
+                    // the manifest's segments, so the segments together stay
+                    // within the ceiling, whatever order they score in.
+                    let fused = index.is_quantized().then(|| {
+                        fused_shortlist.unwrap_or_else(|| {
+                            self.segment_shortlist_limit(manifest.segments.len())
+                        })
+                    });
                     let probe_mode = (fused, knn_cutoff);
                     let (probe, scan) = kosha_segment::with_knn_scan_stats(|| match probe_mode {
                         (Some(limit), _) => {
@@ -8343,6 +8378,14 @@ impl Searcher {
                         open_stats
                             .knn_segment_rescored
                             .fetch_add(scan.rescored, Ordering::Relaxed);
+                    }
+                    // Estimates returned as final: only with rescoring off
+                    // (`KOSHA_VECTOR_RESCORE_FACTOR=0`); an unreadable exact
+                    // vector fails the segment instead.
+                    if self.knn_rescore_stats_on() && scan.unrescored > 0 {
+                        open_stats
+                            .knn_seg_unrescored
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                     match probe {
                         Some(Ok(results)) => results,
@@ -17364,11 +17407,14 @@ mod tests {
 
     #[test]
     fn knn_global_rescore_reports_missing_exact_vectors_as_degraded() {
-        // #381: the default path returns a quantized segment's estimates as
-        // final when `doc_vectors.bin` is not local, with no signal. Global
-        // rescoring keeps the estimates too (there is nothing better), but
-        // counts the segment in `knn_degraded_segments` and the candidates
-        // in `knn_rescore_unavailable`.
+        // #381 / F42: with `doc_vectors.bin` neither whole nor readable by
+        // range (no header, no fetcher), the default per-segment path
+        // fails the quantized segments (the server answers 503) instead of
+        // returning their estimates as final with no signal, as it did
+        // before F42. Global rescoring keeps the estimates (there is
+        // nothing better) and counts the segment in
+        // `knn_degraded_segments` and the candidates in
+        // `knn_rescore_unavailable`.
         use kosha_core::VectorQuantization::{F32, I8};
         let (dir, ns, manifest, _) = global_rescore_corpus("degraded", &[F32, I8, I8]);
         let sidecars: Vec<(PathBuf, Vec<u8>)> = manifest
@@ -17398,20 +17444,28 @@ mod tests {
         let q = global_rescore_query(global_rescore_vector(4242), 10);
 
         evict();
-        let (silent, silent_stats) = Searcher::new(dir.clone())
+        let (lost, lost_stats) = Searcher::new(dir.clone())
             .with_knn_global_rescore(false)
             .with_knn_rescore_stats(true)
             .search_with_hydrators(&ns, &manifest, &q, None, Some(&restore), None)
             .unwrap();
         assert_eq!(
-            silent.knn_degraded_segments,
-            Some(0),
-            "today's per-segment path: estimates returned silently"
+            lost.knn_degraded_segments,
+            Some(2),
+            "both i8 segments are lost, not answered with estimates"
         );
-        assert!(!silent_stats.knn_global_rescore);
-        assert!(silent_stats.knn_rescore_stats);
-        assert_eq!(silent_stats.knn_seg_unrescored, 2);
-        assert_eq!(silent_stats.knn_rescored, 0);
+        assert_eq!(
+            lost_stats.knn_failed_segments.len(),
+            2,
+            "a 503 at the server"
+        );
+        assert!(!lost_stats.knn_global_rescore);
+        assert!(lost_stats.knn_rescore_stats);
+        assert_eq!(
+            lost_stats.knn_seg_unrescored, 0,
+            "no estimate returned as final"
+        );
+        assert_eq!(lost_stats.knn_rescored, 0);
 
         evict();
         let (r, stats) = Searcher::new(dir.clone())
@@ -17494,6 +17548,179 @@ mod tests {
             .collect();
         let got: Vec<String> = r.results.iter().map(|h| h.doc_id.0.clone()).collect();
         assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A query node's state for `formats` (F42): every segment's
+    /// `doc_vectors.bin` removed, only its header in the span cache, as
+    /// the server's scoring hydration leaves it. Returns the sidecars'
+    /// bytes, for a fetch stub to serve ranges from.
+    #[allow(clippy::type_complexity)]
+    fn query_node_corpus(
+        name: &str,
+        formats: &[kosha_core::VectorQuantization],
+    ) -> (
+        std::path::PathBuf,
+        NamespaceId,
+        Manifest,
+        Vec<(String, Vec<f32>)>,
+        HashMap<PathBuf, Vec<u8>>,
+    ) {
+        let (dir, ns, manifest, corpus) = global_rescore_corpus(name, formats);
+        let mut sidecars = HashMap::new();
+        for entry in &manifest.segments {
+            let seg_dir = manifest.segment_dir(&dir, &ns, &entry.segment_id);
+            let path = seg_dir.join(kosha_segment::DOC_VECTORS_FILE);
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let header_len = kosha_segment::doc_vectors_header_len(&bytes)
+                .unwrap()
+                .unwrap();
+            let spans =
+                kosha_segment::span_cache::spans_dir(&seg_dir, kosha_segment::DOC_VECTORS_FILE);
+            std::fs::create_dir_all(&spans).unwrap();
+            std::fs::write(
+                spans.join(kosha_segment::span_cache::span_file_name(0, header_len)),
+                &bytes[..header_len as usize],
+            )
+            .unwrap();
+            sidecars.insert(seg_dir, bytes);
+        }
+        (dir, ns, manifest, corpus, sidecars)
+    }
+
+    #[test]
+    fn quantized_knn_rescores_by_range_on_a_query_node() {
+        // F42: a query node never holds `doc_vectors.bin` whole (#454). The
+        // default per-segment path (global rescoring off: every backend
+        // query) used to return the quantized estimates as final there.
+        // It now reads the shortlisted vectors by range through the
+        // search's fetcher and answers exactly, for i8 and RaBitQ columns.
+        use kosha_core::VectorQuantization::{RaBitQ, I8};
+        for formats in [[I8, I8], [RaBitQ, RaBitQ]] {
+            let (dir, ns, manifest, corpus, sidecars) =
+                query_node_corpus(&format!("pod-{}", formats[0].as_str()), &formats);
+            let calls = Mutex::new(0usize);
+            let fetch = |seg: &Path, file: &str, ranges: &[(u64, u64)]| {
+                if file == kosha_segment::DOC_VECTORS_FILE {
+                    *calls.lock().unwrap() += 1;
+                    let spans = kosha_segment::span_cache::spans_dir(seg, file);
+                    for &(s, e) in ranges {
+                        std::fs::write(
+                            spans.join(kosha_segment::span_cache::span_file_name(s, e)),
+                            &sidecars[seg][s as usize..e as usize],
+                        )
+                        .unwrap();
+                    }
+                }
+                kosha_segment::span_cache::SpanHolds::new()
+            };
+            // The page's documents get their vectors back afterwards, as
+            // the server's page hydrator fetches them; scoring must not.
+            let restore = |_: &[PageSegment<'_>]| {
+                for (seg, bytes) in &sidecars {
+                    std::fs::write(seg.join(kosha_segment::DOC_VECTORS_FILE), bytes).unwrap();
+                }
+            };
+            let evict = || {
+                for seg in sidecars.keys() {
+                    let _ = std::fs::remove_file(seg.join(kosha_segment::DOC_VECTORS_FILE));
+                }
+            };
+            let searcher = Searcher::new(dir.clone())
+                .with_knn_global_rescore(false)
+                .with_knn_rescore_stats(true);
+            for seed in [5150u64, 77, 913] {
+                let query = global_rescore_vector(seed);
+                let q = global_rescore_query(query.clone(), 10);
+                evict();
+                let (r, stats) = searcher
+                    .search_with_hydrators(&ns, &manifest, &q, None, Some(&restore), Some(&fetch))
+                    .unwrap();
+                assert_eq!(r.knn_degraded_segments, Some(0), "{formats:?}");
+                assert!(stats.knn_failed_segments.is_empty());
+                assert_eq!(stats.knn_seg_quantized, 2);
+                assert_eq!(stats.knn_seg_unrescored, 0);
+                assert!(stats.knn_rescored > 0, "{formats:?}: rescored by range");
+                let want: Vec<(String, f64)> = global_rescore_brute_force(&corpus, &query, 10);
+                let got: Vec<(String, f64)> = r
+                    .results
+                    .iter()
+                    .map(|h| {
+                        let v = &corpus.iter().find(|(id, _)| *id == h.doc_id.0).unwrap().1;
+                        (h.doc_id.0.clone(), cosine_similarity(&query, v))
+                    })
+                    .collect();
+                // Tie-aware: every hit scores at least the true 10th.
+                let kth = want.last().unwrap().1;
+                assert!(
+                    got.iter().all(|(_, c)| *c >= kth - 1e-6),
+                    "{formats:?}: {got:?} vs {want:?}"
+                );
+            }
+            assert!(*calls.lock().unwrap() >= 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn quantized_knn_fails_the_segment_when_a_ranged_read_fails() {
+        // F42: a fetch that brings nothing back (failed, or its spans
+        // evicted before the read) loses the segment: a retryable 503 at
+        // the server, never estimates passed off as exact.
+        use kosha_core::VectorQuantization::RaBitQ;
+        let (dir, ns, manifest, _, sidecars) = query_node_corpus("pod-fail", &[RaBitQ, RaBitQ]);
+        let fetch =
+            |_: &Path, _: &str, _: &[(u64, u64)]| kosha_segment::span_cache::SpanHolds::new();
+        let restore = |_: &[PageSegment<'_>]| {
+            for (seg, bytes) in &sidecars {
+                std::fs::write(seg.join(kosha_segment::DOC_VECTORS_FILE), bytes).unwrap();
+            }
+        };
+        let (r, stats) = Searcher::new(dir.clone())
+            .with_knn_rescore_stats(true)
+            .search_with_hydrators(
+                &ns,
+                &manifest,
+                &global_rescore_query(global_rescore_vector(4242), 10),
+                None,
+                Some(&restore),
+                Some(&fetch),
+            )
+            .unwrap();
+        assert_eq!(stats.knn_failed_segments.len(), 2);
+        assert_eq!(r.knn_degraded_segments, Some(2));
+        assert_eq!(stats.knn_seg_unrescored, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quantized_column_without_exact_vectors_is_a_non_retryable_error() {
+        // F42: a quantized column whose segment stores vectors inline (no
+        // `doc_vectors.bin`: written before writers refused that) can
+        // never be rescored. A structural fault, not a lost segment: the
+        // search fails as an internal error (no 503 `Retry-After`).
+        use kosha_core::VectorQuantization::RaBitQ;
+        let (dir, ns, manifest, _) = global_rescore_corpus("inline-rq", &[RaBitQ]);
+        let seg_dir = manifest.segment_dir(&dir, &ns, &manifest.segments[0].segment_id);
+        let footer_path = seg_dir.join("footer.json");
+        let mut footer: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&footer_path).unwrap()).unwrap();
+        footer["doc_vectors"] = serde_json::Value::Bool(false);
+        std::fs::write(&footer_path, serde_json::to_vec(&footer).unwrap()).unwrap();
+        std::fs::remove_file(seg_dir.join(kosha_segment::DOC_VECTORS_FILE)).unwrap();
+        let err = Searcher::new(dir.clone())
+            .search(
+                &ns,
+                &manifest,
+                &global_rescore_query(global_rescore_vector(1), 10),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, KoshaError::CorruptSegment(why) if why.contains("stored inline")),
+            "{err:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

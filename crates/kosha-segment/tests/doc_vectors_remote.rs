@@ -266,7 +266,7 @@ fn exact_filtered_knn_without_the_header_scores_postings() {
 }
 
 /// Only a quantized column's segment keeps `doc_vectors.bin` whole: its
-/// per-segment rescoring reads it, and without it returns estimates.
+/// per-segment rescoring reads it (by range when it is not whole).
 #[test]
 fn only_quantized_columns_keep_the_sidecar_whole() {
     let f32_seg = temp_dir("f32");
@@ -284,8 +284,6 @@ fn only_quantized_columns_keep_the_sidecar_whole() {
     );
     assert!(doc_vectors_kept_whole(&i8_footer));
     assert!(kosha_segment::segment_keeps_doc_vectors_whole(&i8_seg));
-    let reader = SegmentReader::open(i8_seg.clone()).unwrap();
-    assert!(reader.rescores_quantized_locally(), "whole file rescores");
 
     // A legacy footer listing no columns cannot say: kept whole, as before.
     let legacy = kosha_core::Footer {

@@ -397,20 +397,28 @@ fn budgeted_probe_of_an_f32_column_returns_cosine_scores_for_any_query_magnitude
 }
 
 #[test]
-fn inline_vector_segments_score_with_i8_estimates() {
-    // No `doc_vectors.bin` to rescore from: the i8 scores stand.
+fn inline_vector_store_keeps_a_requested_i8_column_f32() {
+    // F42: inline vectors (no `doc_vectors.bin`) leave nothing to rescore
+    // i8 estimates from, so the writer refuses the combination and writes
+    // the column f32: exact scores, no estimates.
     let n = 400;
     let dir = temp_dir("inline");
-    write(&dir, VectorStoreMode::Inline, i8_emb(), docs(n));
+    let footer = write(&dir, VectorStoreMode::Inline, i8_emb(), docs(n));
     assert!(!dir.join("doc_vectors.bin").exists());
+    let emb = footer
+        .vector_fields
+        .iter()
+        .flatten()
+        .find(|m| m.name == "emb")
+        .unwrap();
+    assert_eq!(emb.quantization, VectorQuantization::F32);
     let reader = SegmentReader::open(dir.clone()).unwrap();
     let query = vector(31_337, DIM);
     let got = knn(&reader, &query, 10);
-    assert_eq!(got.len(), 10);
-    assert!(recall(&got, &brute_force(n, &query, 10)) >= 0.7);
+    assert_eq!(recall(&got, &brute_force(n, &query, 10)), 1.0);
     for (id, score) in &got {
         let exact = cosine(&query, &vector(*id as u64, DIM));
-        assert!((score - exact).abs() < 0.02);
+        assert!((score - exact).abs() < 1e-5);
     }
 }
 
