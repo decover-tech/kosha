@@ -77,36 +77,14 @@ jobs:
     uses: ./.github/workflows/tachyon-bench-jobs.yml
     with: { provider: blacksmith, runner: blacksmith-2vcpu-ubuntu-2404 }
 
-  # Tachyon's jobs one at a time, each created only once the host is free:
-  # GitHub announces every queued job at once, and a job the control plane
-  # cannot place is dropped (tachyon finding F16). The gap covers the 30 s
-  # the previous VM spends quiescing after its job (finding F13).
-  tachyon-test:
+  # All of Tachyon's jobs at once, as one matrix, like GitHub-hosted and
+  # Blacksmith: GitHub announces every job as queued together, more than the
+  # one-slot staging host can run. Tachyon must keep the others waiting and
+  # run each once room frees (finding F16, PR on the test branch).
+  tachyon-matrix:
     needs: up
     uses: ./.github/workflows/tachyon-bench-jobs.yml
-    with: { provider: tachyon, runner: tachyon-ubuntu-24.04-2x, workloads: '["test"]' }
-  gap-1:
-    needs: tachyon-test
-    if: always() && needs.tachyon-test.result != 'skipped'
-    runs-on: ubuntu-24.04
-    steps:
-      - run: sleep 45
-  tachyon-clippy:
-    needs: [up, gap-1]
-    if: always() && needs.up.result == 'success'
-    uses: ./.github/workflows/tachyon-bench-jobs.yml
-    with: { provider: tachyon, runner: tachyon-ubuntu-24.04-2x, workloads: '["clippy"]' }
-  gap-2:
-    needs: tachyon-clippy
-    if: always() && needs.tachyon-clippy.result != 'skipped'
-    runs-on: ubuntu-24.04
-    steps:
-      - run: sleep 45
-  tachyon-docker:
-    needs: [up, gap-2]
-    if: always() && needs.up.result == 'success'
-    uses: ./.github/workflows/tachyon-bench-jobs.yml
-    with: { provider: tachyon, runner: tachyon-ubuntu-24.04-2x, workloads: '["docker"]' }
+    with: { provider: tachyon, runner: tachyon-ubuntu-24.04-2x }
 
   report:
     needs: up
