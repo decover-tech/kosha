@@ -34,13 +34,31 @@ pub(crate) struct HttpNotifier {
     secret: Option<String>,
 }
 
+/// `https://` anywhere, or plain `http://` only to localhost or a Kubernetes
+/// cluster-internal Service (`*.svc.cluster.local`).
+fn notify_url_allowed(url: &str) -> bool {
+    if stripe_base_allowed(url) {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or(authority);
+    host.ends_with(".svc.cluster.local") && host.len() > ".svc.cluster.local".len()
+}
+
 impl HttpNotifier {
-    /// `url` must be `https://` (plain `http://` to this machine only).
+    /// `url` must be `https://` (plain `http://` is accepted for localhost
+    /// and `*.svc.cluster.local` cluster-internal services only).
     pub(crate) fn new(url: &str, secret: Option<String>) -> Result<Self, String> {
-        if !stripe_base_allowed(url) {
+        if !notify_url_allowed(url) {
             return Err(
                 "KOSHA_BILLING_NOTIFY_URL must be an https:// URL (plain http:// is accepted \
-                 for localhost only): notices name tenants and amounts"
+                 for localhost and *.svc.cluster.local only): notices name tenants and amounts"
                     .into(),
             );
         }
@@ -281,6 +299,12 @@ mod tests {
         let failing = HttpNotifier::new(&url, None).unwrap();
         assert!(failing.notify(&notice()).is_err());
         assert!(HttpNotifier::new("http://notify.example.com/x", None).is_err());
+        assert!(HttpNotifier::new("http://user@svc.svc.cluster.local/x", None).is_err());
+        assert!(HttpNotifier::new(
+            "http://kosha-dashboard.kosha.svc.cluster.local:8080/internal/billing/notices",
+            None
+        )
+        .is_ok());
         assert!(HttpNotifier::new("https://notify.example.com/x", None).is_ok());
     }
 }
