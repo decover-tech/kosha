@@ -34,7 +34,7 @@ and behave like the TypeScript and Go SDKs' ``searchAll`` / ``bulkIndex``.
 """
 
 from . import filters
-from .agent import AgentTools
+from .agent import AgentTools, AsyncAgentTools
 from .async_client import AsyncKoshaClient
 from .async_client import AsyncNamespace as AsyncNativeNamespace
 from .async_transport import AsyncTransport
@@ -48,6 +48,7 @@ F = filters
 
 __all__ = [
     "AgentTools",
+    "AsyncAgentTools",
     "AsyncKosha",
     "AsyncKoshaClient",
     "AsyncNamespace",
