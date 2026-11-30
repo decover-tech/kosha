@@ -9,14 +9,24 @@ per tool an agent calls (``search``, ``semantic_search``, ``filter``,
 each taking plain JSON-able arguments and returning plain dicts sized for a
 model's context window. Every hit carries its stable ``id`` and its ``path``
 (when the document has one), so the agent can filter or read it next.
+
+``AsyncAgentTools`` is the same tools over ``AsyncKoshaClient``: every method
+is a coroutine and never blocks the event loop. Both share one
+implementation: each tool is a generator that yields the requests it needs
+(a ``_Call``) and returns its result, run by ``_drive`` (blocking) or
+``_adrive`` (async). A tool's logic therefore exists once, whichever client
+runs it.
 """
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import os
+from collections.abc import Generator
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable, NamedTuple
 
 from .native import KoshaConfigError, _is_descending, ns_path, sort_value_of
 from .transport import KoshaRequestError
@@ -27,6 +37,82 @@ DEFAULT_SNIPPET_CHARS = 500
 DEFAULT_PATH_FIELD = "path"
 # The field ``kosha-ingest`` stores extracted text in.
 DEFAULT_TEXT_FIELD = "body"
+
+
+class _Call(NamedTuple):
+    """One request a tool needs: sent as ``request(method, path)`` or, with a
+    body, ``request(method, path, body)``."""
+
+    method: str
+    path: str
+    body: Any = None
+
+
+# A tool's implementation: yields ``_Call``s, is sent each answer (or thrown
+# its error), and returns the tool's result.
+Steps = Generator[_Call, Any, Any]
+
+
+def _send(request: Callable, call: _Call) -> Any:
+    if call.body is None:
+        return request(call.method, call.path)
+    return request(call.method, call.path, call.body)
+
+
+def _drive(steps: Steps, request: Callable) -> Any:
+    """Run ``steps`` against a blocking ``request``."""
+    try:
+        call = next(steps)
+        while True:
+            try:
+                answer = _send(request, call)
+            except Exception as e:  # noqa: BLE001 - handed to the tool, which may recover
+                call = steps.throw(e)
+            else:
+                call = steps.send(answer)
+    except StopIteration as done:
+        return done.value
+
+
+async def _adrive(steps: Steps, request: Callable) -> Any:
+    """Run ``steps`` against an async ``request``; cancellation propagates."""
+    try:
+        call = next(steps)
+        while True:
+            try:
+                answer = await _send(request, call)
+            except Exception as e:  # noqa: BLE001 - handed to the tool, which may recover
+                call = steps.throw(e)
+            else:
+                call = steps.send(answer)
+    except StopIteration as done:
+        return done.value
+
+
+# The public tool methods, in definition order; ``AsyncAgentTools`` gets a
+# coroutine version of each.
+_TOOLS: list[str] = []
+
+
+def _tool(steps_fn: Callable[..., Steps]) -> Callable[..., Any]:
+    """The blocking tool method for the generator ``steps_fn`` (``_search``
+    becomes ``search``), with its signature and docstring."""
+    name = steps_fn.__name__.lstrip("_")
+
+    @functools.wraps(steps_fn)
+    def method(self: AgentTools, *args: Any, **kwargs: Any) -> Any:
+        return _drive(steps_fn(self, *args, **kwargs), self._transport.request)
+
+    method.__name__ = method.__qualname__ = name
+    method.__signature__ = _result_signature(steps_fn)  # type: ignore[attr-defined]
+    method._steps = steps_fn  # type: ignore[attr-defined]
+    _TOOLS.append(name)
+    return method
+
+
+def _result_signature(steps_fn: Callable[..., Steps]) -> inspect.Signature:
+    # The method returns what the generator returns (a dict), not a generator.
+    return inspect.signature(steps_fn).replace(return_annotation="dict")
 
 
 class AgentTools:
@@ -61,7 +147,7 @@ class AgentTools:
 
     # ── Retrieval ─────────────────────────────────────────────────────────
 
-    def search(
+    def _search(
         self,
         query: str,
         namespace: str | None = None,
@@ -69,7 +155,7 @@ class AgentTools:
         fields: list[str] | None = None,
         max_results: int = DEFAULT_MAX_RESULTS,
         include_fields: list[str] | None = None,
-    ) -> dict:
+    ) -> Steps:
         """BM25 search for ``query``, optionally restricted by ``filter`` and
         to the Text ``fields`` named."""
         if not query:
@@ -77,9 +163,11 @@ class AgentTools:
         body: dict[str, Any] = {"query_text": query}
         if fields:
             body["fields"] = list(fields)
-        return self._hits(namespace, body, filter, max_results, include_fields)
+        return (yield from self._hits(namespace, body, filter, max_results, include_fields))
 
-    def semantic_search(
+    search = _tool(_search)
+
+    def _semantic_search(
         self,
         field: str,
         query: str | None = None,
@@ -89,7 +177,7 @@ class AgentTools:
         k: int = DEFAULT_MAX_RESULTS,
         hybrid: bool = False,
         include_fields: list[str] | None = None,
-    ) -> dict:
+    ) -> Steps:
         """Nearest neighbours on the Vector ``field``, for ``vector`` or for
         ``query`` embedded by the field's server-side embedder. ``hybrid``
         also runs ``query`` as BM25 and fuses both lists with RRF."""
@@ -112,9 +200,11 @@ class AgentTools:
             "knn": knn,
             "mode": "hybrid" if hybrid else "semantic",
         }
-        return self._hits(namespace, body, filter if hybrid else None, k, include_fields)
+        return (yield from self._hits(namespace, body, filter if hybrid else None, k, include_fields))
 
-    def filter(
+    semantic_search = _tool(_semantic_search)
+
+    def _filter(
         self,
         filter: dict,
         namespace: str | None = None,
@@ -122,7 +212,7 @@ class AgentTools:
         max_results: int = DEFAULT_MAX_RESULTS,
         search_after: list | None = None,
         include_fields: list[str] | None = None,
-    ) -> dict:
+    ) -> Steps:
         """Documents matching ``filter`` (term/terms/range/prefix/glob/bool/
         exists/...), with no scoring. ``sort`` and ``search_after`` page."""
         if not isinstance(filter, dict) or not filter:
@@ -145,9 +235,13 @@ class AgentTools:
                 include_fields = list(include_fields) + [k for k in keys if not k.startswith("_")]
         if search_after:
             body["search_after"] = [str(v) for v in search_after]
-        return self._hits(namespace, body, filter, max_results, include_fields, keys, descending)
+        return (
+            yield from self._hits(namespace, body, filter, max_results, include_fields, keys, descending)
+        )
 
-    def glob(
+    filter = _tool(_filter)
+
+    def _glob(
         self,
         pattern: str,
         namespace: str | None = None,
@@ -155,7 +249,7 @@ class AgentTools:
         max_results: int = DEFAULT_MAX_RESULTS,
         search_after: list | None = None,
         include_fields: list[str] | None = None,
-    ) -> dict:
+    ) -> Steps:
         """Documents whose path matches the gitignore-style ``pattern``
         (``/contracts/**/*.pdf``), in path order. Hits carry only ``id`` and
         ``path`` unless ``include_fields`` names more; ``search_after`` pages."""
@@ -164,23 +258,27 @@ class AgentTools:
         clause: dict[str, Any] = {"value": pattern}
         if case_insensitive:
             clause["case_insensitive"] = True
-        return self.filter(
-            {"glob": {self.path_field: clause}},
-            namespace,
-            sort=[{self.path_field: {"order": "asc"}}],
-            max_results=max_results,
-            search_after=search_after,
-            include_fields=include_fields or [self.path_field],
+        return (
+            yield from self._filter(
+                {"glob": {self.path_field: clause}},
+                namespace,
+                sort=[{self.path_field: {"order": "asc"}}],
+                max_results=max_results,
+                search_after=search_after,
+                include_fields=include_fields or [self.path_field],
+            )
         )
 
-    def ls(
+    glob = _tool(_glob)
+
+    def _ls(
         self,
         prefix: str = "/",
         namespace: str | None = None,
         filter: dict | None = None,
         limit: int = DEFAULT_MAX_RESULTS,
         max_scan: int = 10_000,
-    ) -> dict:
+    ) -> Steps:
         """Directory-style listing under ``prefix``: immediate subdirectories
         (with document counts) and direct files, sorted directories-first.
         Composes with an optional ``filter`` clause."""
@@ -207,7 +305,7 @@ class AgentTools:
 
         while scanned < scan_budget:
             page_size = min(self.max_results_cap, scan_budget - scanned)
-            page = self.filter(
+            page = yield from self._filter(
                 effective_filter,
                 namespace,
                 sort=[{self.path_field: {"order": "asc"}}],
@@ -255,7 +353,9 @@ class AgentTools:
             "truncated": truncated_scan or len(entries) > cap,
         }
 
-    def read(
+    ls = _tool(_ls)
+
+    def _read(
         self,
         id: str | None = None,
         path: str | None = None,
@@ -267,7 +367,7 @@ class AgentTools:
         byte_start: int | None = None,
         byte_end: int | None = None,
         max_bytes: int | None = None,
-    ) -> dict:
+    ) -> Steps:
         """One stored field of one document (by ``id`` or ``path``), whole or
         as lines ``start_line``..``end_line`` (1-based, inclusive), one
         ``page``, or bytes ``byte_start``..``byte_end``. A cut longer than
@@ -292,60 +392,70 @@ class AgentTools:
             body["bytes"] = _range(byte_start or 0, byte_end)
         if max_bytes is not None:
             body["max_bytes"] = int(max_bytes)
-        return self._post(namespace, "read", body)
+        return (yield self._post(namespace, "read", body))
 
-    def count(
+    read = _tool(_read)
+
+    def _count(
         self,
         filter: dict | None = None,
         query: str = "",
         namespace: str | None = None,
-    ) -> dict:
+    ) -> Steps:
         """The exact number of documents matching ``query`` and ``filter``
         (every live document when both are empty)."""
         body = self._body(query, filter or _match_all(query), 0)
         body["exact_total_hits"] = True
-        res = self._post(namespace, "search", body)
+        res = yield self._post(namespace, "search", body)
         return {"count": res.get("total_hits", 0), "relation": res.get("total_hits_relation", "eq")}
 
-    def aggregate(
+    count = _tool(_count)
+
+    def _aggregate(
         self,
         aggs: dict,
         filter: dict | None = None,
         query: str = "",
         namespace: str | None = None,
-    ) -> dict:
+    ) -> Steps:
         """Aggregations (``terms``, ``range``, ``date_histogram``, ``stats``,
         ...) over the documents matching ``query`` and ``filter``."""
         if not isinstance(aggs, dict) or not aggs:
             raise KoshaConfigError("aggregate: `aggs` must be a non-empty object")
         body = self._body(query, filter or _match_all(query), 0)
         body["aggs"] = aggs
-        res = self._post(namespace, "search", body)
+        res = yield self._post(namespace, "search", body)
         return {
             "aggregations": res.get("aggregations") or {},
             "total_hits": res.get("total_hits", 0),
             "total_hits_relation": res.get("total_hits_relation", "eq"),
         }
 
+    aggregate = _tool(_aggregate)
+
     # ── Branches and writes ───────────────────────────────────────────────
 
-    def branch(self, name: str, namespace: str | None = None) -> dict:
+    def _branch(self, name: str, namespace: str | None = None) -> Steps:
         """A copy-on-write branch of the namespace, named ``name``: a new
         namespace to write to without changing the parent (needs an
         ``admin`` key)."""
-        return self._post(namespace, "branch", {"name": name})
+        return (yield self._post(namespace, "branch", {"name": name}))
 
-    def list_branches(self, namespace: str | None = None) -> dict:
+    branch = _tool(_branch)
+
+    def _list_branches(self, namespace: str | None = None) -> Steps:
         """The namespace's branches."""
-        return self._transport.request("GET", ns_path(self._ns(namespace), "branches"))
+        return (yield _Call("GET", ns_path(self._ns(namespace), "branches")))
 
-    def index_documents(
+    list_branches = _tool(_list_branches)
+
+    def _index_documents(
         self,
         documents: list[dict],
         namespace: str | None = None,
         keyword_fields: list[str] | None = None,
         flush: bool = True,
-    ) -> dict:
+    ) -> Steps:
         """Upsert ``documents``, each ``{"id": ..., "fields": {name: value}}``.
         Strings are Text unless named in ``keyword_fields`` (the path field
         always is); numbers, booleans and numeric lists (vectors) are typed
@@ -366,18 +476,20 @@ class AgentTools:
                 }
             )
         ns = self._ns(namespace)
-        res = self._post(ns, "documents", {"documents": docs})
+        res = yield self._post(ns, "documents", {"documents": docs})
         if flush:
-            self._post(ns, "flush", {})
+            yield self._post(ns, "flush", {})
         return {"indexed": res.get("indexed_count", len(docs)), "flushed": flush}
+
+    index_documents = _tool(_index_documents)
 
     # ── Account and indexes ───────────────────────────────────────────────
 
-    def account(self) -> dict:
+    def _account(self) -> Steps:
         """The caller's tenant, plan and account standing (``GET
         /v1/billing``). ``{"billing": "off"}`` when the server bills nothing."""
         try:
-            res = self._transport.request("GET", "v1/billing")
+            res = yield _Call("GET", "v1/billing")
         except KoshaRequestError as e:
             if e.status_code == 404:
                 return {"billing": "off"}
@@ -385,9 +497,11 @@ class AgentTools:
         keys = ("tenant", "plan", "state", "kind", "period", "free_tier_exceeded", "accrued")
         return {k: res[k] for k in keys if k in res}
 
-    def list_indexes(self) -> dict:
+    account = _tool(_account)
+
+    def _list_indexes(self) -> Steps:
         """The caller's indexes (namespaces) with document counts."""
-        res = self._transport.request("GET", "v1/namespaces")
+        res = yield _Call("GET", "v1/namespaces")
         return {
             "indexes": [
                 {"name": n.get("name"), "documents": n.get("documents")}
@@ -395,7 +509,9 @@ class AgentTools:
             ]
         }
 
-    def create_index(self, name: str, schema: dict | None = None) -> dict:
+    list_indexes = _tool(_list_indexes)
+
+    def _create_index(self, name: str, schema: dict | None = None) -> Steps:
         """Create the index ``name``, with an optional Kosha schema
         (``{"fields": {"title": {"type": "Text"}, ...}}``). Writing documents
         to a missing index also creates it."""
@@ -404,25 +520,31 @@ class AgentTools:
         body: dict[str, Any] = {"namespace": name}
         if schema:
             body["schema"] = schema
-        res = self._transport.request("POST", "v1/namespaces", body)
+        res = yield _Call("POST", "v1/namespaces", body)
         return {"index": res.get("id", name), "created_at": res.get("created_at")}
 
-    def delete_index(self, name: str) -> dict:
+    create_index = _tool(_create_index)
+
+    def _delete_index(self, name: str) -> Steps:
         """Delete the index ``name`` and every document in it. Permanent."""
         if not name:
             raise KoshaConfigError("delete_index: `name` must be non-empty")
-        res = self._transport.request("DELETE", ns_path(name))
+        res = yield _Call("DELETE", ns_path(name))
         return {"index": name, "deleted": bool(res.get("acknowledged", True))}
 
-    def usage(self) -> dict:
+    delete_index = _tool(_delete_index)
+
+    def _usage(self) -> Steps:
         """Metered usage this billing period (the UTC calendar month to
         date), total and per index (``GET /v1/usage``)."""
         now = datetime.now(timezone.utc)
         start = int(now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
-        res = self._transport.request("GET", f"v1/usage?from={start}")
+        res = yield _Call("GET", f"v1/usage?from={start}")
         return {k: res[k] for k in ("tenant", "from", "to", "total", "namespaces") if k in res}
 
-    def billing_link(self, kind: str = "auto", return_url: str | None = None) -> dict:
+    usage = _tool(_usage)
+
+    def _billing_link(self, kind: str = "auto", return_url: str | None = None) -> Steps:
         """A hosted billing page: ``checkout`` (add a payment method or
         upgrade), ``portal`` (invoices, cards, cancel), or ``auto`` (the
         portal once the account has a billing customer, else checkout)."""
@@ -431,22 +553,24 @@ class AgentTools:
         if kind in ("auto", "portal"):
             body = {"return_url": return_url} if return_url else {}
             try:
-                res = self._transport.request("POST", "v1/billing/portal", body)
+                res = yield _Call("POST", "v1/billing/portal", body)
                 return {"kind": "portal", "url": res.get("url")}
             except KoshaRequestError as e:
                 if kind == "portal" or e.status_code >= 500 or e.status_code == 0:
                     raise
         body = {"success_url": return_url, "cancel_url": return_url} if return_url else {}
-        res = self._transport.request("POST", "v1/billing/checkout", body)
+        res = yield _Call("POST", "v1/billing/checkout", body)
         return {"kind": "checkout", "url": res.get("url")}
 
-    def create_api_key(
+    billing_link = _tool(_billing_link)
+
+    def _create_api_key(
         self,
         description: str = "",
         scopes: list[str] | None = None,
         indexes: list[str] | None = None,
         expires_at: int | None = None,
-    ) -> dict:
+    ) -> Steps:
         """Mint an API key for the caller's tenant. ``scopes`` from
         ``read``, ``write``, ``admin`` (default ``read``); ``indexes`` limits
         it to those namespaces; ``expires_at`` is Unix seconds. The secret is
@@ -456,7 +580,9 @@ class AgentTools:
             body["namespaces"] = list(indexes)
         if expires_at is not None:
             body["expires_at"] = int(expires_at)
-        return self._transport.request("POST", "v1/api-keys", body)
+        return (yield _Call("POST", "v1/api-keys", body))
+
+    create_api_key = _tool(_create_api_key)
 
     # ── Internals ─────────────────────────────────────────────────────────
 
@@ -468,8 +594,8 @@ class AgentTools:
             )
         return ns
 
-    def _post(self, namespace: str | None, action: str, body: dict) -> dict:
-        return self._transport.request("POST", ns_path(self._ns(namespace), action), body)
+    def _post(self, namespace: str | None, action: str, body: dict) -> _Call:
+        return _Call("POST", ns_path(self._ns(namespace), action), body)
 
     def _cap(self, n: int) -> int:
         return max(1, min(int(n), self.max_results_cap))
@@ -489,11 +615,11 @@ class AgentTools:
         include_fields: list[str] | None,
         sort_keys: list[str] | None = None,
         sort_descending: list[bool] | None = None,
-    ) -> dict:
+    ) -> Steps:
         body = {**self._body(body.get("query_text", ""), filter, self._cap(max_results)), **body}
         if include_fields:
             body["source_includes"] = sorted(set(include_fields) | {self.path_field})
-        res = self._post(namespace, "search", body)
+        res = yield self._post(namespace, "search", body)
         results = res.get("results", [])
         out = {
             "total_hits": res.get("total_hits", 0),
@@ -525,6 +651,68 @@ class AgentTools:
         if raw.get("highlight"):
             hit["highlight"] = raw["highlight"]
         return hit
+
+
+class AsyncAgentTools(AgentTools):
+    """``AgentTools`` over ``AsyncKoshaClient``: every tool method is a
+    coroutine with the same arguments and result, and never blocks the event
+    loop. ``client`` is an ``AsyncKoshaClient`` (built from ``KOSHA_HOST`` /
+    ``KOSHA_API_KEY`` when omitted, and then closed by ``aclose``).
+
+    Use ``async with AsyncAgentTools(...) as tools`` or ``await
+    tools.aclose()`` to release the client's connections.
+    """
+
+    def __init__(
+        self,
+        client: Any = None,
+        namespace: str | None = None,
+        max_results_cap: int = MAX_RESULTS_CAP,
+        snippet_chars: int = DEFAULT_SNIPPET_CHARS,
+        path_field: str = DEFAULT_PATH_FIELD,
+        text_field: str = DEFAULT_TEXT_FIELD,
+        *,
+        owns_client: bool | None = None,
+    ) -> None:
+        if client is None:
+            from .async_client import AsyncKoshaClient
+
+            client = AsyncKoshaClient(api_key=os.environ.get("KOSHA_API_KEY"))
+            owns_client = True if owns_client is None else owns_client
+        super().__init__(
+            client, namespace, max_results_cap, snippet_chars, path_field, text_field
+        )
+        self._client = client
+        self._owns_client = bool(owns_client)
+
+    async def aclose(self) -> None:
+        """Close the client if these tools own it (built it, or were given
+        ``owns_client=True``); a shared client is left open."""
+        if self._owns_client and hasattr(self._client, "aclose"):
+            await self._client.aclose()
+
+    async def __aenter__(self) -> AsyncAgentTools:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.aclose()
+
+
+def _async_tool(name: str) -> Callable[..., Any]:
+    steps_fn = getattr(AgentTools, name)._steps
+
+    @functools.wraps(steps_fn)
+    async def method(self: AsyncAgentTools, *args: Any, **kwargs: Any) -> Any:
+        return await _adrive(steps_fn(self, *args, **kwargs), self._transport.request)
+
+    method.__name__ = method.__qualname__ = name
+    method.__signature__ = _result_signature(steps_fn)  # type: ignore[attr-defined]
+    return method
+
+
+for _name in _TOOLS:
+    setattr(AsyncAgentTools, _name, _async_tool(_name))
+del _name
 
 
 def _sort_values(raw: dict, keys: list[str], descending: list[bool]) -> list[str]:

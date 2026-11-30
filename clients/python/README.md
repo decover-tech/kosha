@@ -268,6 +268,14 @@ method per tool, plain JSON-able arguments, and results sized for a model's cont
 `kosha-mcp` serves the same tools over the [Model Context Protocol](https://modelcontextprotocol.io)
 (issue #584).
 
+`AsyncAgentTools` is the same tools over `AsyncKoshaClient`: every method is a coroutine with the
+same arguments and result (`await tools.search("indemnity")`), and `async with
+AsyncAgentTools(...) as tools` closes the client it built. Both classes share one implementation,
+so their results never drift apart. `kosha-mcp` runs on `AsyncAgentTools`: a tool call never holds
+a worker thread while it waits on Kosha, so concurrent calls are not capped by a thread pool (only
+the blocking S3/SQS calls of `upload_files` and `ingest_status` use one). In hosted mode, token
+verification, the JWKS fetch and the grant exchange are async too.
+
 ```bash
 uvx --from 'kosha-client[mcp]' kosha-mcp --help   # or: pip install 'kosha-client[mcp]'
 export KOSHA_HOST=https://kosha.example.com KOSHA_API_KEY=sk-... KOSHA_NAMESPACE=docs

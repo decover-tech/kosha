@@ -3,12 +3,13 @@
 import asyncio
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("mcp")
 
-from kosha_client import AgentTools, KoshaClient, KoshaRequestError  # noqa: E402
+from kosha_client import AsyncAgentTools, KoshaRequestError  # noqa: E402
 from kosha_client.mcp_server import build_server, error_code  # noqa: E402
 
 READ_TOOLS = [
@@ -30,13 +31,15 @@ WRITE_TOOLS = ["branch", "create_api_key", "create_index", "delete_index", "inde
 
 
 class FakeTransport:
-    """Answers by (method, path); a KoshaRequestError value is raised."""
+    """Async, like AsyncTransport: answers by (method, path); a
+    KoshaRequestError value is raised."""
 
     def __init__(self, routes=None):
         self.calls = []
         self.routes = routes or {}
+        self.closed = False
 
-    def request(self, method, path, body=None, headers=None):  # noqa: ANN001
+    async def request(self, method, path, body=None, headers=None):  # noqa: ANN001
         self.calls.append((method, path, body))
         answer = self.routes.get((method, path.split("?")[0]))
         if isinstance(answer, Exception):
@@ -45,11 +48,14 @@ class FakeTransport:
             return answer
         return {"results": [], "total_hits": 3, "total_hits_relation": "eq"}
 
+    async def aclose(self):
+        self.closed = True
 
-def make_tools(routes=None, namespace="docs"):
-    c = KoshaClient("http://kosha.test", api_key="k")
-    c._transport = FakeTransport(routes)
-    return AgentTools(c, namespace=namespace), c._transport
+
+def make_tools(routes=None, namespace="docs", owns_client=False):
+    tr = FakeTransport(routes)
+    client = SimpleNamespace(_transport=tr, aclose=tr.aclose)
+    return AsyncAgentTools(client, namespace=namespace, owns_client=owns_client), tr
 
 
 def server(allow_writes=False, routes=None, **kw):
@@ -298,16 +304,20 @@ def hosted(keypair):
         ISSUER, default_audiences(RESOURCE), exchange, key_resolver=lambda _t: public
     )
     keys_seen = []
+    transports = []
 
     def tools_for_key(api_key):
         keys_seen.append(api_key)
-        return make_tools(
+        tools, tr = make_tools(
             {
                 ("GET", "v1/namespaces"): {"namespaces": [{"name": api_key}]},
                 ("POST", "v1/namespaces/docs/documents"): api_error(402, "payment_required"),
                 ("POST", "v1/billing/checkout"): {"id": "cs", "url": "https://checkout.test/cs"},
-            }
-        )[0]
+            },
+            owns_client=True,
+        )
+        transports.append(tr)
+        return tools
 
     s = build_server(
         None,
@@ -317,6 +327,7 @@ def hosted(keypair):
         **hosted_settings(issuer=ISSUER, resource_url=RESOURCE, verifier=verifier),
     )
     with TestClient(s.streamable_http_app(), base_url="http://mcp.test") as client:
+        client.transports = transports
         yield client, keys_seen, exchange
 
 
@@ -411,45 +422,64 @@ def test_grant_exchange_caches_for_five_minutes(monkeypatch):
     now = [0.0]
     ex = mcp_hosted.GrantExchange("http://acct.test/x", "internal", clock=lambda: now[0])
     fetched = []
-    monkeypatch.setattr(ex, "_fetch", lambda g: fetched.append(g) or {"api_key": "sk", "tenant": None})
-    ex.key_for("g")
+
+    async def fetch(g):
+        fetched.append(g)
+        return {"api_key": "sk", "tenant": None}
+
+    monkeypatch.setattr(ex, "_fetch", fetch)
+    asyncio.run(ex.key_for("g"))
     now[0] = 299
-    ex.key_for("g")
+    asyncio.run(ex.key_for("g"))
     assert fetched == ["g"]
     now[0] = 301
-    ex.key_for("g")
+    asyncio.run(ex.key_for("g"))
     assert fetched == ["g", "g"]
 
 
+def mock_http(monkeypatch, handler):
+    """Route mcp_hosted's httpx clients to ``handler`` (httpx.MockTransport)."""
+    import httpx
+
+    from kosha_client import mcp_hosted
+
+    monkeypatch.setattr(
+        mcp_hosted,
+        "_http_client",
+        lambda timeout: httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=timeout),
+    )
+
+
 def test_grant_exchange_wire_format(monkeypatch):
-    import io
-    import urllib.error
+    import httpx
 
     from kosha_client import mcp_hosted
 
     sent = []
 
-    class Resp(io.BytesIO):
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    def urlopen(req, timeout):  # noqa: ANN001
-        sent.append(req)
-        grant = json.loads(req.data)["grant"]
+    def handler(request):
+        sent.append(request)
+        grant = json.loads(request.content)["grant"]
         if grant == "gone":
-            raise urllib.error.HTTPError(req.full_url, 410, "Gone", {}, None)
-        return Resp(json.dumps({"api_key": "sk-" + grant, "tenant": "acme"}).encode())
+            return httpx.Response(410)
+        if grant == "boom":
+            return httpx.Response(500)
+        return httpx.Response(200, json={"api_key": "sk-" + grant, "tenant": "acme"})
 
-    monkeypatch.setattr(mcp_hosted.urllib.request, "urlopen", urlopen)
+    mock_http(monkeypatch, handler)
     ex = mcp_hosted.GrantExchange("http://acct.test/internal/mcp/grant-key", "internal-secret")
-    assert ex.key_for("g1") == {"api_key": "sk-g1", "tenant": "acme"}
-    assert sent[0].get_header("Authorization") == "Bearer internal-secret"
-    assert sent[0].get_method() == "POST"
-    with pytest.raises(mcp_hosted.GrantRevoked):
-        ex.key_for("gone")
+
+    async def scenario():
+        assert await ex.key_for("g1") == {"api_key": "sk-g1", "tenant": "acme"}
+        with pytest.raises(mcp_hosted.GrantRevoked):
+            await ex.key_for("gone")
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            await ex.key_for("boom")
+
+    asyncio.run(scenario())
+    assert sent[0].headers["authorization"] == "Bearer internal-secret"
+    assert sent[0].method == "POST"
+    assert str(sent[0].url) == "http://acct.test/internal/mcp/grant-key"
 
 
 def test_create_api_key_needs_write_and_billing(hosted, keypair):
@@ -480,3 +510,79 @@ def test_issuer_with_trailing_slash_is_accepted(hosted, keypair):
     client, _, _ = hosted
     private, _ = keypair
     assert list_indexes(client, token(private, iss=ISSUER + "/")).status_code == 200
+
+
+def test_each_hosted_call_closes_its_client(hosted, keypair):
+    client, keys_seen, _ = hosted
+    private, _ = keypair
+    for grant in ("g1", "g2", "g1"):
+        assert list_indexes(client, token(private, grant=grant)).status_code == 200
+    assert len(client.transports) == 3
+    assert all(tr.closed for tr in client.transports)
+
+
+def jwks_of(public, kid):
+    from jwt.algorithms import RSAAlgorithm
+
+    jwk = json.loads(RSAAlgorithm.to_jwk(public))
+    return {**jwk, "kid": kid, "use": "sig", "alg": "RS256"}
+
+
+def signed(private, kid, **claims):
+    body = {
+        "iss": ISSUER,
+        "aud": RESOURCE,
+        "grant": "g1",
+        "scope": "kosha:read",
+        "exp": int(time.time()) + 600,
+        **claims,
+    }
+    return jwt.encode(body, private, algorithm="RS256", headers={"kid": kid})
+
+
+def test_async_jwks_caches_refetches_new_keys_and_refuses_on_failure(monkeypatch, keypair):
+    import httpx
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from kosha_client.mcp_hosted import JwtGrantVerifier, default_audiences
+
+    private, public = keypair
+    rotated = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    served = {"keys": [jwks_of(public, "k1")]}
+    fetches = []
+
+    def handler(request):
+        fetches.append(str(request.url))
+        if served is None:
+            return httpx.Response(503)
+        return httpx.Response(200, json=served)
+
+    mock_http(monkeypatch, handler)
+    verifier = JwtGrantVerifier(
+        ISSUER,
+        default_audiences(RESOURCE),
+        FakeExchange({"g1": "sk-tenant-1"}),
+        jwks_url="https://app.test/.well-known/jwks.json",
+    )
+
+    async def scenario():
+        nonlocal served
+        ok = await verifier.verify_token(signed(private, "k1"))
+        assert ok is not None and ok.api_key == "sk-tenant-1" and ok.tenant == "t-g1"
+        assert await verifier.verify_token(signed(private, "k1")) is not None
+        assert len(fetches) == 1  # cached
+        # A key rotated in since the last fetch: refetched once, then trusted.
+        served = {"keys": [jwks_of(public, "k1"), jwks_of(rotated.public_key(), "k2")]}
+        assert await verifier.verify_token(signed(rotated, "k2")) is not None
+        assert len(fetches) == 2
+        # An unknown kid (refetched once, still unknown) and a token with
+        # none are refused, never an exception.
+        assert await verifier.verify_token(signed(private, "nope")) is None
+        assert len(fetches) == 3
+        assert await verifier.verify_token(token(private)) is None
+        # The JWKS unreachable: refused (401), not an error.
+        served = None
+        assert await verifier.verify_token(signed(private, "gone")) is None
+
+    asyncio.run(scenario())
+    assert fetches[0] == "https://app.test/.well-known/jwks.json"

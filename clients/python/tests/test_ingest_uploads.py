@@ -13,7 +13,9 @@ import pytest
 
 pytest.importorskip("mcp")
 
-from kosha_client import AgentTools, KoshaClient  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+from kosha_client import AsyncAgentTools, KoshaClient  # noqa: E402
 from kosha_client.ingest import Extracted, MAX_REQUEST_BYTES  # noqa: E402
 from kosha_client.ingest_jobs import (  # noqa: E402
     UPLOAD_EXPIRY_SECS,
@@ -111,15 +113,25 @@ async def _call_tool(server, name: str, args: dict):
     return r.isError, text, structured
 
 
+class AsyncView:
+    """The in-memory transport as AsyncAgentTools calls it (awaited)."""
+
+    def __init__(self, transport: MemoryKoshaTransport) -> None:
+        self.transport = transport
+
+    async def request(self, method: str, path: str, body=None, headers=None):  # noqa: ANN001
+        return self.transport.request(method, path, body, headers)
+
+
 def call_tool(server, name: str, args: dict):
     return asyncio.run(_call_tool(server, name, args))
 
 
 def make_mcp_with_uploads(store: LocalUploadStore, tenant: str = "acme", max_file_bytes: int = 50 << 20):
     transport = MemoryKoshaTransport()
-    client = KoshaClient("http://kosha.test", api_key="sk-acme")
-    client._transport = transport
-    tools = AgentTools(client, namespace="contracts")
+    tools = AsyncAgentTools(
+        SimpleNamespace(_transport=AsyncView(transport)), namespace="contracts"
+    )
     manager = IngestJobManager(store, max_file_bytes=max_file_bytes)
     server = build_server(tools, allow_writes=True, ingest_manager=manager, default_tenant=tenant)
     return server, manager, transport
