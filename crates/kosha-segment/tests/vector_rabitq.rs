@@ -485,6 +485,69 @@ fn compacting_a_rabitq_segment_rebuilds_from_full_precision_vectors() {
     }
 }
 
+/// An inline-vector RaBitQ segment written before writers refused that
+/// combination (F42) compacts to an f32 column: its exact vectors are in
+/// the doc store, and an inline-store writer keeps the column f32 even
+/// when RaBitQ is configured, so the output can be scored exactly.
+#[test]
+fn compacting_an_inline_rabitq_segment_yields_an_f32_column() {
+    let n = 300;
+    // Build the old shape: an inline f32 segment whose vector column is
+    // replaced by the RaBitQ column of the same documents (the clustering
+    // does not depend on the encoding, so postings line up).
+    let in_dir = temp_dir("inline-rq-in");
+    write(
+        &in_dir,
+        VectorStoreMode::Inline,
+        VectorQuantizationConfig::default(),
+        docs(n),
+    );
+    let rq_dir = temp_dir("inline-rq-codes");
+    write(&rq_dir, VectorStoreMode::Sidecar, rabitq_emb(), docs(n));
+    for name in ["vector.idx", "vector.offsets"] {
+        std::fs::copy(rq_dir.join(name), in_dir.join(name)).unwrap();
+    }
+    let footer_path = in_dir.join("footer.json");
+    let mut footer: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&footer_path).unwrap()).unwrap();
+    for col in footer["vector_fields"].as_array_mut().unwrap() {
+        if col["name"] == "emb" {
+            col["quantization"] = serde_json::json!("rabitq");
+        }
+    }
+    std::fs::write(&footer_path, serde_json::to_vec(&footer).unwrap()).unwrap();
+    let reader = SegmentReader::open(in_dir.clone()).unwrap();
+    assert!(!reader.footer().doc_vectors);
+    let layout = reader.vector_posting_layout("emb").unwrap().unwrap();
+    assert_eq!(layout.version, RABITQ_VECTOR_INDEX_VERSION);
+
+    // Compaction re-adds every document from `iter_doc_records`, here with
+    // the same (inline, RaBitQ) configuration the old segment had.
+    let out_dir = temp_dir("inline-rq-out");
+    let mut w = SegmentWriter::new(SegmentId("quant".into()), out_dir.clone())
+        .with_vector_store_mode(VectorStoreMode::Inline)
+        .with_vector_quantization(rabitq_emb());
+    for record in reader.iter_doc_records() {
+        let record = record.unwrap();
+        w.add_document(record.doc_id, record.fields);
+    }
+    let out = w.finalize(Bm25Params::default()).unwrap();
+    let emb = out
+        .vector_fields
+        .iter()
+        .flatten()
+        .find(|m| m.name == "emb")
+        .unwrap();
+    assert_eq!(emb.quantization, VectorQuantization::F32);
+    let compacted = SegmentReader::open(out_dir.clone()).unwrap();
+    let query = vector(8_181, DIM);
+    let got = knn(&compacted, &query, 10);
+    assert_eq!(recall(&got, &brute_force(n, &query, 10)), 1.0);
+    for (id, score) in &got {
+        assert!((score - cosine(&query, &vector(*id as u64, DIM))).abs() < 1e-5);
+    }
+}
+
 /// `rewrite_vector_column_rabitq` turns an f32 column into exactly the
 /// column the writer produces with RaBitQ from the same documents: same
 /// postings, centroids, radii and codes, byte for byte, and only the

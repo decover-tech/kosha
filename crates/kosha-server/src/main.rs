@@ -7210,6 +7210,11 @@ fn main() {
 
     // Refuse to start on a mistyped interval rather than run with the
     // purge silently off (#347).
+    // Refuse to start with vectors stored inline and quantization asked
+    // for: a quantized column could never be rescored (F42).
+    if let Some(conflict) = kosha_segment::vector_store_quantization_conflict() {
+        fatal(&conflict);
+    }
     let deletion_purge_settings =
         deletion_purge::PurgeSettings::from_env().unwrap_or_else(|e| fatal(&e));
     let export_settings = exports::ExportSettings::from_env().unwrap_or_else(|e| fatal(&e));

@@ -4831,6 +4831,14 @@ impl Searcher {
 
     /// Set the cold hydration ceiling used to size optional RRF rescoring.
     /// The same limit applies when the exact vectors are already cached.
+    pub fn with_rrf_shortlist_hydration_limit(mut self, max_bytes: u64, coalesce_gap: u64) -> Self {
+        self.rrf_shortlist_hydration_limit = ShortlistHydrationLimit {
+            max_bytes,
+            coalesce_gap,
+        };
+        self
+    }
+
     /// One segment's share of the request's byte ceiling for growing its
     /// quantized rescore shortlist past the factor-sized list: the ceiling
     /// split evenly over the manifest's `segments`, so the shares sum to at
@@ -4842,14 +4850,6 @@ impl Searcher {
             limit.max_bytes /= segments.max(1) as u64;
         }
         limit
-    }
-
-    pub fn with_rrf_shortlist_hydration_limit(mut self, max_bytes: u64, coalesce_gap: u64) -> Self {
-        self.rrf_shortlist_hydration_limit = ShortlistHydrationLimit {
-            max_bytes,
-            coalesce_gap,
-        };
-        self
     }
 
     /// Caps how many quantized candidates global rescoring

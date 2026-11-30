@@ -5461,6 +5461,47 @@ fn warn_quantization_needs_v4() {
     });
 }
 
+/// The contradiction a server must refuse to start with (F42):
+/// `KOSHA_VECTOR_STORE=inline` together with an i8 or RaBitQ setting in
+/// `KOSHA_VECTOR_QUANTIZATION` / `KOSHA_VECTOR_QUANTIZATION_FIELDS`. A
+/// quantized column must be rescored from `doc_vectors.bin`, which inline
+/// vectors do not write. `None` when the settings agree. (A library writer
+/// configured this way keeps the column f32 instead, see
+/// [`warn_quantization_needs_sidecar`].)
+pub fn vector_store_quantization_conflict() -> Option<String> {
+    vector_store_quantization_conflict_of(
+        VectorStoreMode::from_env(),
+        VectorQuantizationConfig::from_env(),
+    )
+}
+
+fn vector_store_quantization_conflict_of(
+    mode: VectorStoreMode,
+    config: &VectorQuantizationConfig,
+) -> Option<String> {
+    if mode != VectorStoreMode::Inline {
+        return None;
+    }
+    let mut quantized: Vec<String> = config
+        .fields
+        .iter()
+        .filter(|(_, q)| !q.is_f32())
+        .map(|(field, q)| format!("{field}:{}", q.as_str()))
+        .collect();
+    if !config.default.is_f32() {
+        quantized.push(format!("default {}", config.default.as_str()));
+    }
+    quantized.sort();
+    (!quantized.is_empty()).then(|| {
+        format!(
+            "KOSHA_VECTOR_STORE=inline cannot be combined with vector quantization ({}): \
+             a quantized column is rescored from doc_vectors.bin, which inline vectors do \
+             not write; use KOSHA_VECTOR_STORE=sidecar or KOSHA_VECTOR_QUANTIZATION=f32",
+            quantized.join(", ")
+        )
+    })
+}
+
 /// Logged once: i8 or RaBitQ was asked for with `KOSHA_VECTOR_STORE=inline`,
 /// so the writer keeps writing f32 (a quantized column must be rescored
 /// from `doc_vectors.bin`, which inline vectors do not write).
@@ -9791,7 +9832,7 @@ fn rescore_shortlist_groups(
 ) -> Vec<Vec<(u32, f64)>> {
     let slots = exact_shortlist_len(&scored, errors, k, factor_len, rabitq);
     if !rabitq || errors.len() != scored.len() || slots == 0 || scored.len() <= slots {
-        return top_k_by_score(scored, slots)
+        return top_k_by_score_then_id(scored, slots)
             .into_iter()
             .map(|c| vec![c])
             .collect();
@@ -9894,6 +9935,25 @@ fn top_k_by_score(mut scored: Vec<(u32, f64)>, k: usize) -> Vec<(u32, f64)> {
         scored.truncate(k);
     }
     scored.sort_by(by_score_desc);
+    scored
+}
+
+/// The `k` highest-scoring of `scored`, best first, equal scores in
+/// ascending id: a total order, so which of several candidates tied at the
+/// `k`-th score are kept does not depend on `scored`'s order. Used where
+/// that order is not deterministic (exact scores collected from a hash
+/// map, candidates gathered by parallel scans), and where exact ties are
+/// common: a block of identical vectors has one exact score.
+fn top_k_by_score_then_id(mut scored: Vec<(u32, f64)>, k: usize) -> Vec<(u32, f64)> {
+    let order = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    if k == 0 {
+        return Vec::new();
+    }
+    if scored.len() > k {
+        scored.select_nth_unstable_by(k - 1, order);
+        scored.truncate(k);
+    }
+    scored.sort_unstable_by(order);
     scored
 }
 
@@ -11914,7 +11974,7 @@ impl SegmentReader {
                     }
                 });
             }
-            return Ok((top_k_by_score(probed.scored, k), probed.postings));
+            return Ok((top_k_by_score_then_id(probed.scored, k), probed.postings));
         }
         let factor_len = k.saturating_mul(self.vector_rescore_factor);
         let mut groups =
@@ -11964,8 +12024,10 @@ impl SegmentReader {
                 stats.set(Some(total));
             }
         });
+        // `exact` is a hash map: its iteration order varies by process, so
+        // ties at the `k`-th exact score (duplicate blocks) are broken by id.
         Ok((
-            top_k_by_score(exact.into_iter().collect(), k),
+            top_k_by_score_then_id(exact.into_iter().collect(), k),
             probed.postings,
         ))
     }
@@ -20234,5 +20296,79 @@ mod rabitq_duplicate_cluster_tests {
             return;
         }
         panic!("no seed put the block above the true one past the cap");
+    }
+
+    /// A block of identical vectors straddling the `k`-th hit (exact ties)
+    /// returns the same ids on every search: the lowest ids of the block.
+    /// The exact scores pass through a hash map, whose iteration order
+    /// differs per map (`RandomState`); without an id tie-break the copies
+    /// kept at the cut followed it (#676 review).
+    #[test]
+    fn exact_ties_at_the_cut_return_the_same_ids_every_time() {
+        let q = unit(vector(42));
+        // 6 nearer documents, then 12 copies of the next neighbour: 4 of
+        // them make the top 10.
+        let mut docs: Vec<Vec<f32>> = (0..6)
+            .map(|i| at(&q, 0.95 - 0.01 * i as f32, 100 + i))
+            .collect();
+        docs.extend(std::iter::repeat_n(at(&q, 0.83, 500), 12));
+        for i in 0..200u64 {
+            docs.push(unit(vector(10_000 + i)));
+        }
+        let dir = std::env::temp_dir().join(format!("kosha-rabitq-ties-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut w = SegmentWriter::new(SegmentId("ties".into()), dir.clone())
+            .with_vector_store_mode(VectorStoreMode::Sidecar)
+            .with_vector_quantization(
+                VectorQuantizationConfig::default().with_field("emb", VectorQuantization::RaBitQ),
+            );
+        for (i, d) in docs.iter().enumerate() {
+            w.add_document(
+                DocumentId(format!("d{i:05}")),
+                vec![Field::vector("emb", d.clone())],
+            );
+        }
+        w.finalize(Bm25Params::default()).unwrap();
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        let search = || -> Vec<u32> {
+            reader
+                .knn_search_within_filtered("emb", &q, K, f32::MAX, usize::MAX, None)
+                .expect("lazy index")
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let first = search();
+        assert_eq!(
+            first,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            "lowest ids of the block"
+        );
+        for _ in 0..32 {
+            assert_eq!(search(), first);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_store_with_quantization_is_a_config_conflict() {
+        let sidecar = VectorStoreMode::Sidecar;
+        let inline = VectorStoreMode::Inline;
+        let rabitq =
+            VectorQuantizationConfig::default().with_field("emb", VectorQuantization::RaBitQ);
+        let i8_default = VectorQuantizationConfig::all(VectorQuantization::I8);
+        let f32 = VectorQuantizationConfig::default();
+        assert!(vector_store_quantization_conflict_of(sidecar, &rabitq).is_none());
+        assert!(vector_store_quantization_conflict_of(inline, &f32).is_none());
+        let why = vector_store_quantization_conflict_of(inline, &rabitq).unwrap();
+        assert!(
+            why.contains("emb:rabitq") && why.contains("KOSHA_VECTOR_STORE=inline"),
+            "{why}"
+        );
+        assert!(vector_store_quantization_conflict_of(inline, &i8_default)
+            .unwrap()
+            .contains("default i8"));
     }
 }
