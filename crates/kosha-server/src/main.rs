@@ -7358,6 +7358,10 @@ fn dispatch_request(state: &AppState, request: http::Request) -> http::Response 
         return http::Response::json(503, body);
     }
 
+    if let Some(response) = es_handshake(&request_line, state) {
+        return http::Response::from_raw(response);
+    }
+
     // `/metrics` (#223): Prometheus scrapes, unauthenticated by default like
     // the probes above. Never forwarded to the ingest pod (see
     // `is_write_path`) and answered ahead of the indexer's route gate
@@ -7642,6 +7646,52 @@ fn cache_tenant_samples(state: &AppState) -> Vec<metrics::CacheTenantSample> {
             .map(move |stats| metrics::CacheTenantSample { cache, stats })
     })
     .collect()
+}
+
+/// The Elasticsearch version this server answers as on `GET /`. Log
+/// shippers and dashboards (Fluent Bit, Vector, Logstash, Grafana) read it on
+/// startup to pick a wire dialect; 7.10.2 is the release OpenSearch also
+/// reports, which every such client accepts (#705, #706).
+const ES_COMPAT_VERSION: &str = "7.10.2";
+
+/// The startup handshake Elasticsearch clients send before any `_bulk` or
+/// `_search` (#705, #706): `GET /` (cluster and version info) and
+/// `GET /_cluster/health`. Unauthenticated, like `/healthz`: neither names a
+/// tenant or reveals data.
+fn es_handshake(request_line: &str, state: &AppState) -> Option<String> {
+    let (method, path) = parse_method_and_path(request_line)?;
+    if method != "GET" {
+        return None;
+    }
+    let body = match path.split('?').next()? {
+        "/" => serde_json::json!({
+            "name": "kosha",
+            "cluster_name": "kosha",
+            "version": {
+                "number": ES_COMPAT_VERSION,
+                "distribution": "kosha",
+                "build_flavor": "default",
+                "kosha_version": env!("CARGO_PKG_VERSION"),
+                "api_version": api_error::API_VERSION,
+            },
+            "tagline": "You Know, for Search",
+        }),
+        "/_cluster/health" => serde_json::json!({
+            "cluster_name": "kosha",
+            // Yellow while hot namespaces are still warming (see `/readyz`).
+            "status": if state.is_ready() { "green" } else { "yellow" },
+            "timed_out": false,
+            "number_of_nodes": 1,
+            "number_of_data_nodes": 1,
+            "active_primary_shards": 0,
+            "active_shards": 0,
+            "relocating_shards": 0,
+            "initializing_shards": 0,
+            "unassigned_shards": 0,
+        }),
+        _ => return None,
+    };
+    Some(json_ok(&body))
 }
 
 /// `GET /metrics`: the Prometheus text exposition of [`metrics::Metrics`],
@@ -10560,6 +10610,8 @@ fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String
                 fully_cached: search_fully_cached(&hydration, &phases, knn_degraded),
                 knn_postings: phases.knn_mode.map(|_| phases.knn_postings_probed),
                 knn_cutoff_rule: phases.knn_cutoff_rule.map(|rule| rule.as_str()),
+                segments_pruned_by_range: (phases.segments_pruned_by_range > 0)
+                    .then_some(phases.segments_pruned_by_range),
             };
             state.dashboard.record(
                 &ns.0,
@@ -13428,6 +13480,12 @@ fn log_search_timing(
         knn_rescore.push_str(&format!(
             " knn_segments_pruned={}",
             phases.knn_segments_pruned
+        ));
+    }
+    if phases.segments_pruned_by_range > 0 {
+        knn_rescore.push_str(&format!(
+            " segments_pruned_by_range={}",
+            phases.segments_pruned_by_range
         ));
     }
     println!(
@@ -22167,6 +22225,26 @@ mod tests {
         );
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(response.contains("\"status\":\"ok\""));
+    }
+
+    #[test]
+    fn es_handshake_answers_root_and_cluster_health() {
+        let state = test_state();
+        let root = es_handshake("GET / HTTP/1.1\r\n", &state).unwrap();
+        assert!(root.starts_with("HTTP/1.1 200 OK"));
+        let body: serde_json::Value =
+            serde_json::from_str(root.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["version"]["number"], ES_COMPAT_VERSION);
+        assert_eq!(body["version"]["api_version"], api_error::API_VERSION);
+
+        let health = es_handshake("GET /_cluster/health?local=true HTTP/1.1\r\n", &state).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(health.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert!(matches!(body["status"].as_str(), Some("green" | "yellow")));
+
+        assert!(es_handshake("POST / HTTP/1.1\r\n", &state).is_none());
+        assert!(es_handshake("GET /_cluster/stats HTTP/1.1\r\n", &state).is_none());
+        assert!(es_handshake("GET /healthz HTTP/1.1\r\n", &state).is_none());
     }
 
     #[test]

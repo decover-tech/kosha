@@ -3445,6 +3445,19 @@ pub fn footer_may_match(filter: &FilterClause, footer: &Footer) -> bool {
     segment_filter_may_match(filter, footer.filter_blooms.as_ref(), columns)
 }
 
+/// [`footer_may_match`] on column stats alone, for delete-by-query (#702).
+/// Blooms are not consulted: a segment written before blooms held list
+/// elements, or a row-format one whose `filters.bin` would reject a
+/// numeric `prefix`/`glob`, must still be opened so a delete neither
+/// misses documents nor commits past a 400. Row-format segments (no
+/// `filter_columns`) are never pruned.
+pub fn footer_stats_may_match(filter: &FilterClause, footer: &Footer) -> bool {
+    let Some(columns) = footer.filter_columns.as_deref() else {
+        return true;
+    };
+    has_numeric_pattern(filter, columns) || segment_filter_may_match(filter, None, Some(columns))
+}
+
 /// Whether `filter` holds a `prefix`/`glob` on a field with a numeric but
 /// no string column, which `kosha_segment::filter_eval::check_filter_columns`
 /// rejects.
@@ -4872,14 +4885,28 @@ impl SearchQuery {
     /// what to fetch from S3 and once when scoring. Both ask this, so they
     /// cannot disagree about which segments are in play.
     pub fn segment_may_match_filters(&self, footer: &Footer) -> bool {
+        self.filters_may_match(|filter| footer_may_match(filter, footer))
+    }
+
+    /// Whether [`Self::segment_may_match_filters`] rules this footer's
+    /// segment out only through its column stats on a `range` (#702): its
+    /// filter blooms alone would have kept it.
+    pub fn segment_pruned_by_range(&self, footer: &Footer) -> bool {
+        !self.segment_may_match_filters(footer)
+            && self.filters_may_match(|filter| {
+                segment_may_match(filter, footer.filter_blooms.as_ref())
+            })
+    }
+
+    fn filters_may_match(&self, may_match: impl Fn(&FilterClause) -> bool) -> bool {
         if let Some(ref filter) = self.filter {
-            if !footer_may_match(filter, footer) {
+            if !may_match(filter) {
                 return false;
             }
         }
         if self.is_pure_knn() {
             if let Some(filter) = self.knn.as_ref().and_then(|knn| knn.filter.as_ref()) {
-                if !footer_may_match(filter, footer) {
+                if !may_match(filter) {
                     return false;
                 }
             }
@@ -6048,6 +6075,37 @@ mod tests {
 
     fn range(json: serde_json::Value) -> FilterClause {
         serde_json::from_value(serde_json::json!({ "range": json })).unwrap()
+    }
+
+    /// Delete-by-query prunes on column stats only, never on blooms.
+    #[test]
+    fn footer_stats_may_match_ignores_blooms() {
+        let term: FilterClause =
+            serde_json::from_value(serde_json::json!({"term": {"status": "missing"}})).unwrap();
+        let bloomy = bloomy_footer("s1", 10);
+        assert!(!footer_may_match(&term, &bloomy));
+        assert!(footer_stats_may_match(&term, &bloomy));
+        assert!(footer_stats_may_match(
+            &range(serde_json::json!({"n": {"gte": "100"}})),
+            &bloomy
+        ));
+
+        let footer = range_footer(vec![(
+            "n",
+            FilterColumnKind::Integer,
+            bounds(FilterStatValue::Integer(1), FilterStatValue::Integer(9)),
+        )]);
+        assert!(!footer_stats_may_match(
+            &range(serde_json::json!({"n": {"gte": "100"}})),
+            &footer
+        ));
+        assert!(footer_stats_may_match(
+            &range(serde_json::json!({"n": {"gte": "5"}})),
+            &footer
+        ));
+        let prefix: FilterClause =
+            serde_json::from_value(serde_json::json!({"prefix": {"n": "1"}})).unwrap();
+        assert!(footer_stats_may_match(&prefix, &footer));
     }
 
     /// #702: `range` prunes a segment on its column stats, for every

@@ -38,6 +38,14 @@ name = "sustained_concurrent_flush"
 harness = false
 
 [[bench]]
+name = "log_firehose"
+harness = false
+
+[[bench]]
+name = "wide_schema"
+harness = false
+
+[[bench]]
 name = "upsert_write_amplification"
 harness = false
 
