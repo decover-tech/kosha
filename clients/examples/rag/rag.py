@@ -14,7 +14,7 @@ from kosha_client.rag import index_chunks
 folder, question = sys.argv[1], sys.argv[2]
 docs = Kosha().namespace("rag-demo")
 docs.create(schema=NATURAL_LANGUAGE_SCHEMA)
-for path in sorted(Path(folder).rglob("*")):  # source = the path as given: re-run safe
+for path in sorted(Path(folder).resolve().rglob("*")):  # source = absolute path: re-run safe
     if path.suffix.lower() in {".pdf", ".docx", ".html", ".md", ".txt"} and not path.is_symlink():
         print(index_chunks(docs, str(path), path=path))
 
