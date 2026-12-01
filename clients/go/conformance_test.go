@@ -218,6 +218,32 @@ var confOps = map[string]confOp{
 		}
 		return withIDs(ids), nil
 	},
+	"whoami": func(ctx context.Context, c *Client, _ string, _ map[string]any, o []CallOption) (confResult, error) {
+		r, err := c.WhoAmI(ctx, o...)
+		if err != nil {
+			return confResult{}, err
+		}
+		var ids []string
+		if r.Key != nil && r.Key.Scopes != nil {
+			ids = *r.Key.Scopes
+		}
+		return withIDs(ids), nil
+	},
+	"list_embedding_models": func(ctx context.Context, c *Client, _ string, _ map[string]any, o []CallOption) (confResult, error) {
+		r, err := c.ListEmbeddingModels(ctx, o...)
+		if err != nil {
+			return confResult{}, err
+		}
+		var ids []string
+		if r.Models != nil {
+			for _, m := range *r.Models {
+				if m.Model != nil {
+					ids = append(ids, *m.Model)
+				}
+			}
+		}
+		return withIDs(ids), nil
+	},
 	"delete_namespace": func(ctx context.Context, c *Client, ns string, _ map[string]any, o []CallOption) (confResult, error) {
 		_, err := c.DeleteNamespace(ctx, ns, o...)
 		return confResult{}, err
