@@ -28,7 +28,11 @@ Phase U turbopuffer query primitives.
 
 - A schema field with `indexed: false` (#727) is stored only: new segments
   build no postings, columns or vectors for it, and a query, filter, sort
-  or aggregation naming it is a 400.
+  or aggregation naming it is a 400. A field that leaves `indexed` out is
+  indexed (the canonical schema now spells it `true`, not `false`), and
+  schemas set from 1.4.0 carry `"honours_indexed": true`. Schemas stored
+  earlier have `indexed: false` as the old proto default, so it is ignored
+  there; a schema PUT that repeats such a stored `false` drops it.
 
 ## [1.3.0]
 

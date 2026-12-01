@@ -8857,7 +8857,7 @@ fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value
         .ok_or("schema must be an object with a 'fields' map")?;
     if let Some(key) = obj
         .keys()
-        .find(|k| *k != "fields" && !EXTENSIONS.contains(&k.as_str()))
+        .find(|k| *k != "fields" && *k != "honours_indexed" && !EXTENSIONS.contains(&k.as_str()))
     {
         return Err(format!("unknown schema key '{key}'"));
     }
@@ -8927,7 +8927,7 @@ fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value
         canonical.insert("type".into(), serde_json::json!(field_type));
         canonical
             .entry("indexed")
-            .or_insert(serde_json::json!(false));
+            .or_insert(serde_json::json!(true));
         canonical
             .entry("stored")
             .or_insert(serde_json::json!(false));
@@ -8942,12 +8942,39 @@ fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value
             schema[key] = v.clone();
         }
     }
+    schema["honours_indexed"] = serde_json::json!(true);
     // The analyzers must resolve, as `POST /v1/namespaces/{ns}/schema`
     // requires.
     let typed: kosha_core::NamespaceSchema =
         serde_json::from_value(schema.clone()).map_err(|e| e.to_string())?;
     typed.resolve().map_err(|e| e.to_string())?;
     Ok(schema)
+}
+
+/// Marks a schema being set as honouring `indexed: false` (#727). Replacing
+/// a schema stored before that marker existed: its `indexed: false` flags
+/// were proto defaults on fields that were indexed anyway, so a flag the
+/// new schema repeats from the stored one (a GET sent back) is dropped
+/// rather than turning those fields store-only. Set it again once the
+/// schema carries the marker to make such a field store-only.
+fn upgrade_indexed_flags(
+    schema: &mut kosha_core::NamespaceSchema,
+    previous: Option<&kosha_core::Manifest>,
+) {
+    if let Some(old) = previous.and_then(|m| m.schema.as_ref()) {
+        if !old.honours_indexed {
+            for (name, field) in schema.fields.iter_mut() {
+                let legacy_default = old
+                    .fields
+                    .get(name)
+                    .is_some_and(|f| f.indexed == Some(false));
+                if field.indexed == Some(false) && legacy_default {
+                    field.indexed = None;
+                }
+            }
+        }
+    }
+    schema.honours_indexed = true;
 }
 
 /// `POST /v1/namespaces` — `CreateNamespaceRequest` → `CreateNamespaceResponse`.
@@ -11473,10 +11500,11 @@ fn handle_put_schema_with_ns(
     if let Err(e) = validate_embedding_schema_field_types(&value) {
         return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}"));
     }
-    let schema: kosha_core::NamespaceSchema = match serde_json::from_value(value) {
+    let mut schema: kosha_core::NamespaceSchema = match serde_json::from_value(value) {
         Ok(schema) => schema,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}")),
     };
+    upgrade_indexed_flags(&mut schema, state.indexer.manifest_shared(&ns).as_deref());
     if let Err(e) = schema.validate_embeddings() {
         return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}"));
     }
@@ -14757,9 +14785,9 @@ mod tests {
             body_of(&with_schema)["schema"],
             serde_json::json!({"fields": {
                 "body": {"type": "FIELD_TYPE_TEXT", "indexed": true, "stored": false, "analyzer": ["standard"]},
-                "sku": {"type": "FIELD_TYPE_KEYWORD", "indexed": false, "stored": true, "analyzer": []},
-                "qty": {"type": "FIELD_TYPE_INTEGER", "indexed": false, "stored": false, "analyzer": []},
-            }})
+                "sku": {"type": "FIELD_TYPE_KEYWORD", "indexed": true, "stored": true, "analyzer": []},
+                "qty": {"type": "FIELD_TYPE_INTEGER", "indexed": true, "stored": false, "analyzer": []},
+            }, "honours_indexed": true})
         );
         for bad_schema in [
             serde_json::json!({"fields": {"x": {"type": "geo_point"}}}),

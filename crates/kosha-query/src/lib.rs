@@ -25203,6 +25203,7 @@ mod analyzer_tests {
 
     fn schema(default: &[&str], fields: &[(&str, &[&str])]) -> NamespaceSchema {
         NamespaceSchema {
+            honours_indexed: false,
             fields: fields
                 .iter()
                 .map(|(name, analyzer)| {
@@ -26053,6 +26054,7 @@ mod field_tests {
     fn each_field_reads_the_query_with_its_own_analyzer() {
         let root = temp_root("analyzers");
         let schema = NamespaceSchema {
+            honours_indexed: false,
             fields: [(
                 "title".to_string(),
                 FieldSchema {
@@ -26107,6 +26109,7 @@ mod field_tests {
     fn field_query_keeps_restrictions_for_punctuation_only_keywords() {
         let root = temp_root("keyword-punctuation");
         let config = NamespaceSchema {
+            honours_indexed: false,
             default_analyzer: vec!["keyword".into()],
             ..Default::default()
         }
@@ -26144,6 +26147,7 @@ mod field_tests {
     fn boosted_all_keeps_combined_keyword_matches() {
         let root = temp_root("boosted-all-keyword");
         let config = NamespaceSchema {
+            honours_indexed: false,
             fields: [(
                 "title".into(),
                 FieldSchema {
@@ -27983,6 +27987,7 @@ mod fuzzy_tests {
         let root = temp_root("analyzers");
         let mut manifest = empty_manifest();
         let stem: AnalysisConfig = NamespaceSchema {
+            honours_indexed: false,
             fields: Default::default(),
             default_analyzer: vec!["standard@2".into(), "stem".into()],
             default_stopwords: None,

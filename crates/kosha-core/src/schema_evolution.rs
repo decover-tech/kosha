@@ -233,7 +233,7 @@ pub fn check(
                 let same = before.embedding == after.embedding
                     && analysis_of(Some(before)) == analysis_of(Some(after))
                     && declarative_of(before) == declarative_of(after)
-                    && before.indexed.unwrap_or(true) == after.indexed.unwrap_or(true);
+                    && old.store_only(name) == new.store_only(name);
                 if before == after || same {
                     continue;
                 }
@@ -267,7 +267,7 @@ pub fn check(
                                  them (POST /v1/admin/compact-namespace) or a reindex",
                     });
                 }
-                if before.indexed.unwrap_or(true) != after.indexed.unwrap_or(true) {
+                if old.store_only(name) != new.store_only(name) {
                     changes.push(SchemaChange {
                         field: name.clone(),
                         change: "indexing_changed",
@@ -411,7 +411,10 @@ mod tests {
         }
         let changes = check(
             Some(&old),
-            &schema(serde_json::json!({"fields": {"price": {"type": "float", "indexed": false}}})),
+            &schema(serde_json::json!({
+                "fields": {"price": {"type": "float", "indexed": false}},
+                "honours_indexed": true,
+            })),
             &with_docs(),
         )
         .unwrap();
