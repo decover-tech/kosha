@@ -8619,7 +8619,103 @@ fn is_create_namespace_route(request_line: &str) -> bool {
     })
 }
 
-/// `GET /v1/namespaces` (optionally with a query string).
+/// The caller's key, masked to its first 6 and last 4 characters.
+fn masked_api_key(headers: &HashMap<String, String>) -> Option<String> {
+    let key = headers
+        .get("authorization")
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .or_else(|| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-api-key"))
+                .map(|(_, v)| v.as_str())
+        })?
+        .trim();
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 12 {
+        return Some("…".to_string());
+    }
+    let head: String = chars[..6].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    Some(format!("{head}…{tail}"))
+}
+
+#[cfg(feature = "postgres")]
+fn api_key_description(tenant: &str, key_id: &str) -> Option<String> {
+    let auth::Auth::Keys(keys) = auth::global() else {
+        return None;
+    };
+    std::env::var("DATABASE_URL").ok()?;
+    keys.pg()?
+        .list_api_keys(Some(tenant))
+        .ok()?
+        .into_iter()
+        .find(|record| record.key_hash == key_id)
+        .map(|record| record.description)
+}
+
+#[cfg(not(feature = "postgres"))]
+fn api_key_description(_tenant: &str, _key_id: &str) -> Option<String> {
+    None
+}
+
+/// `GET /v1/whoami` (#693): which tenant and key a request authenticated
+/// as, what the key may do, and the tenant's plan, so a new user can check
+/// their setup in one call. Never the key or its whole id.
+fn handle_whoami(headers: &HashMap<String, String>, tenant: &str, state: &AppState) -> String {
+    let principal = authz::current_principal();
+    let (plan, account_state) = match state.billing.as_deref() {
+        Some(billing) => {
+            let (plan, account_state) = billing.plan_and_state(tenant);
+            (plan, Some(account_state))
+        }
+        None => (None, None),
+    };
+    let key_id = principal.as_ref().and_then(|p| p.key_id.as_deref());
+    json_ok(&serde_json::json!({
+        "tenant": tenant,
+        "key": {
+            "id_prefix": key_id.map(|id| id.get(..12).unwrap_or(id)),
+            "description": key_id.and_then(|id| api_key_description(tenant, id)),
+            "masked": masked_api_key(headers),
+            "scopes": principal
+                .as_ref()
+                .map_or_else(|| kosha_control::Scopes::ALL.names(), |p| p.scopes.names()),
+            "namespaces": principal.as_ref().and_then(|p| p.namespaces.as_deref().map(<[String]>::to_vec)),
+            "expires_at": principal.as_ref().and_then(|p| p.expires_at),
+        },
+        "plan": plan,
+        "state": account_state,
+    }))
+}
+
+/// `GET /v1/embedding-models` (#692): the models a schema may declare here.
+fn handle_list_embedding_models(state: &AppState) -> String {
+    json_ok(&serde_json::json!({
+        "models": state.embedders.models(),
+        "providers": state.embedders.providers(),
+    }))
+}
+
+/// Every embedding declaration of `schema` that `previous` does not already
+/// carry must be servable by this deployment (#692); `Err` is the 400.
+fn check_embedding_models(
+    state: &AppState,
+    schema: &kosha_core::NamespaceSchema,
+    previous: Option<&kosha_core::NamespaceSchema>,
+) -> Result<(), String> {
+    for (name, spec) in schema.embedded_fields() {
+        if previous.and_then(|p| p.embedding_for(name)) == Some(spec) {
+            continue;
+        }
+        state
+            .embedders
+            .check(spec)
+            .map_err(|e| format!("invalid schema: field {name:?}: {e}"))?;
+    }
+    Ok(())
+}
+
 fn is_list_namespaces_route(request_line: &str) -> bool {
     parse_method_and_path(request_line).is_some_and(|(method, path)| {
         method == "GET" && path.split('?').next() == Some("/v1/namespaces")
@@ -8699,10 +8795,11 @@ fn validate_embedding_schema_field_types(schema: &serde_json::Value) -> Result<(
 /// `"Keyword"`), or the enum number, and under `type` or `field_type`.
 /// Unknown keys and unknown types are rejected rather than ignored. The
 /// analysis extensions `POST /v1/namespaces/{ns}/schema` takes
-/// (`default_analyzer`, `default_stopwords`, and a field's `stopwords`)
+/// (`default_analyzer`, `default_stopwords`, `default_operator`, and a
+/// field's `stopwords`)
 /// and embedding declarations pass through unchanged.
 fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value, String> {
-    const EXTENSIONS: [&str; 2] = ["default_analyzer", "default_stopwords"];
+    const EXTENSIONS: [&str; 3] = ["default_analyzer", "default_stopwords", "default_operator"];
     let obj = value
         .as_object()
         .ok_or("schema must be an object with a 'fields' map")?;
@@ -8835,6 +8932,9 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
     };
     let typed_schema: kosha_core::NamespaceSchema =
         serde_json::from_value(schema.clone()).unwrap_or_default();
+    if let Err(e) = check_embedding_models(state, &typed_schema, None) {
+        return api_error(ErrorCode::InvalidArgument, &e);
+    }
     let id = NamespaceId(tenant_namespace(tenant, name));
     if let Err(response) = check_namespace_quota(state, &id) {
         return response;
@@ -9133,6 +9233,23 @@ fn embed_documents(
         }
     }
     Ok(())
+}
+
+/// The namespace schema's `default_operator` (#682), applied to a search
+/// that names no `operator`. A missing namespace or a refresh error is left
+/// for the search itself to report.
+fn namespace_default_operator(
+    state: &AppState,
+    ns: &NamespaceId,
+    max_staleness: Option<Duration>,
+) -> Option<kosha_core::QueryOperator> {
+    state.ensure_query_manifest_fresh(ns, max_staleness).ok()?;
+    state
+        .indexer
+        .manifest_shared(ns)?
+        .schema
+        .as_ref()?
+        .default_operator
 }
 
 /// Native embedding at query time (#209): replace `knn.query_text` with
@@ -10005,6 +10122,19 @@ fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String
             return response;
         }
     }
+    if let Some(default) = namespace_default_operator(state, &ns, max_staleness) {
+        if query.operator.is_none() && !query.query_text.trim().is_empty() {
+            query.operator = Some(default);
+        }
+        // RRF legs carry their own text and operator (#682).
+        if let Some(kosha_core::RankBy::Fusion(fusion)) = &mut query.rank_by {
+            for leg in &mut fusion.rrf.queries {
+                if leg.operator.is_none() && !leg.query_text.trim().is_empty() {
+                    leg.operator = Some(default);
+                }
+            }
+        }
+    }
     let query = query;
     // A reranked request searches for its first stage (top `top_n` from
     // offset 0) and is reranked and paged after scoring; see
@@ -10068,6 +10198,7 @@ fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String
         && !time_dependent
         && query.multi_rrf().is_none()
         && view.is_plain()
+        && view.fallback.is_none()
     {
         canonical_query_for_cache(&query).map(|mut canonical| {
             let mut generations: Vec<_> = manifest
@@ -11191,6 +11322,17 @@ fn handle_put_schema_with_ns(
         if let Some(conflict) = state.indexer.embedding_conflict(target, &schema) {
             return api_error(ErrorCode::Conflict, &conflict);
         }
+    }
+    // Only now (#692): a refused model change is a 409 whatever the
+    // providers, and a model this deployment cannot serve is a 400 here
+    // rather than a 501 on the first write.
+    let previous = state.indexer.manifest_shared(&ns);
+    if let Err(e) = check_embedding_models(
+        state,
+        &schema,
+        previous.as_ref().and_then(|m| m.schema.as_ref()),
+    ) {
+        return api_error(ErrorCode::InvalidArgument, &e);
     }
     let changed = match state.indexer.set_schema(&ns, schema.clone()) {
         Ok(changed) => changed,
@@ -22121,6 +22263,203 @@ mod tests {
         assert!(response.contains("\"missing\":[\"absent\"]"), "{response}");
     }
 
+    /// #684: a path stored one document per page (`kosha_client.ingest`'s
+    /// `per_page=True`) reads page N with the file's real page count; a
+    /// genuinely ambiguous path is still a 400.
+    #[test]
+    fn read_by_path_resolves_per_page_documents() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let state = test_state();
+        let page = |n: i64, text: &str| Document {
+            id: DocumentId(format!("abc_p{n}")),
+            fields: vec![
+                Field::keyword("path", "/docs/report.pdf"),
+                Field::integer("page", n),
+                Field::integer("page_count", 3),
+                Field::text("body", text),
+            ],
+        };
+        let req = IndexRequest {
+            namespace: NamespaceId("pages-ns".into()),
+            documents: vec![
+                page(1, "first page\n"),
+                page(2, "second page\n"),
+                page(3, "third\n"),
+            ],
+        };
+        let send = |line: &str, body: &[u8]| route(line, &HashMap::new(), body, "test", &state);
+        let _ = send(
+            "POST /index HTTP/1.1\r\n",
+            &serde_json::to_vec(&req).unwrap(),
+        );
+        let read = |body: serde_json::Value| {
+            send(
+                "POST /v1/namespaces/pages-ns/read HTTP/1.1\r\n",
+                body.to_string().as_bytes(),
+            )
+        };
+        let r = read(serde_json::json!({"path": "/docs/report.pdf", "field": "body", "page": 2}));
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let v = response_body_json(&r);
+        assert_eq!(v["text"], "second page\n");
+        assert_eq!(
+            (v["page"].as_u64(), v["total_pages"].as_u64()),
+            (Some(2), Some(3))
+        );
+        assert_eq!(v["id"], "abc_p2");
+        let v = response_body_json(&read(
+            serde_json::json!({"path": "/docs/report.pdf", "field": "body"}),
+        ));
+        assert_eq!(
+            (v["id"].as_str(), v["page"].as_u64()),
+            (Some("abc_p1"), Some(1))
+        );
+        let v = response_body_json(&read(serde_json::json!({"id": "abc_p3", "field": "body"})));
+        assert_eq!(
+            (v["page"].as_u64(), v["total_pages"].as_u64()),
+            (Some(3), Some(3))
+        );
+        let r = read(serde_json::json!({"path": "/docs/report.pdf", "field": "body", "page": 4}));
+        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+        assert!(r.contains("has 3 pages"), "{r}");
+
+        // The same file also stored whole: the path is ambiguous again.
+        let whole = IndexRequest {
+            namespace: NamespaceId("pages-ns".into()),
+            documents: vec![Document {
+                id: DocumentId("whole".into()),
+                fields: vec![
+                    Field::keyword("path", "/docs/report.pdf"),
+                    Field::text("body", "first page\nsecond page\nthird\n"),
+                ],
+            }],
+        };
+        let _ = send(
+            "POST /index HTTP/1.1\r\n",
+            &serde_json::to_vec(&whole).unwrap(),
+        );
+        let r = read(serde_json::json!({"path": "/docs/report.pdf", "field": "body", "page": 2}));
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        assert!(r.contains("more than one document"), "{r}");
+    }
+
+    /// #693: `GET /v1/whoami` names the tenant and key and never echoes the
+    /// key itself.
+    #[test]
+    fn whoami_reports_tenant_scopes_and_masked_key() {
+        let state = test_state();
+        let mut headers = HashMap::new();
+        headers.insert(
+            "authorization".to_string(),
+            "Bearer sk-0123456789abcdefWXYZ".to_string(),
+        );
+        let principal = auth::Principal::full("acme");
+        let r = authz::with_principal(Some(principal), || {
+            route("GET /v1/whoami HTTP/1.1\r\n", &headers, b"", "acme", &state)
+        });
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let v = response_body_json(&r);
+        assert_eq!(v["tenant"], "acme");
+        assert_eq!(v["key"]["masked"], "sk-012…WXYZ");
+        assert_eq!(
+            v["key"]["scopes"],
+            serde_json::json!(["read", "write", "admin"])
+        );
+        assert!(!r.contains("0123456789abcdef"), "{r}");
+    }
+
+    /// #692: the models endpoint lists what the providers serve, and a schema
+    /// naming a provider this deployment lacks is a 400 at creation.
+    #[test]
+    fn embedding_models_are_listed_and_validated_at_schema_time() {
+        let mut state = test_state();
+        state.embedders = embedding::EmbedderRegistry::with_mock();
+        let send = |state: &AppState, line: &str, body: &[u8]| {
+            route(line, &HashMap::new(), body, "test", state)
+        };
+        let r = send(&state, "GET /v1/embedding-models HTTP/1.1\r\n", b"");
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let v = response_body_json(&r);
+        assert_eq!(v["models"][0]["provider"], "mock");
+        assert_eq!(v["models"][0]["distance_metric"], "cosine");
+        let create = |provider: &str| {
+            serde_json::json!({
+                "namespace": format!("emb-{provider}"),
+                "schema": {"fields": {"vec": {"embedding": {
+                    "model": "m", "dims": 4, "provider": provider,
+                }}}},
+            })
+            .to_string()
+        };
+        let ok = send(
+            &state,
+            "POST /v1/namespaces HTTP/1.1\r\n",
+            create("mock").as_bytes(),
+        );
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let bad = send(
+            &state,
+            "POST /v1/namespaces HTTP/1.1\r\n",
+            create("http").as_bytes(),
+        );
+        assert!(bad.starts_with("HTTP/1.1 400"), "{bad}");
+        assert!(bad.contains("available models: [mock/*]"), "{bad}");
+    }
+
+    /// #682: a namespace whose schema sets `default_operator: "or"` answers a
+    /// natural-language question match-any, best match first; an explicit
+    /// `operator` still wins.
+    #[test]
+    fn schema_default_operator_makes_questions_match_any() {
+        let state = test_state();
+        let send =
+            |line: &str, body: &str| route(line, &HashMap::new(), body.as_bytes(), "test", &state);
+        let created = send(
+            "POST /v1/namespaces HTTP/1.1\r\n",
+            r#"{"namespace":"nl","schema":{"default_analyzer":["standard","stop","stem"],"default_operator":"or"}}"#,
+        );
+        assert!(created.starts_with("HTTP/1.1 200"), "{created}");
+        let docs = serde_json::json!({"documents": [
+            {"id": "pref", "fields": [{"name": "text", "field_type": "Text", "value": "The user prefers dark mode in every editor"}]},
+            {"id": "lang", "fields": [{"name": "text", "field_type": "Text", "value": "The user writes Rust and Python"}]},
+            {"id": "pet", "fields": [{"name": "text", "field_type": "Text", "value": "The user has a cat named Miso"}]},
+        ]});
+        let r = send(
+            "POST /v1/namespaces/nl/documents HTTP/1.1\r\n",
+            &docs.to_string(),
+        );
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let search = |body: serde_json::Value| {
+            response_body_json(&send(
+                "POST /v1/namespaces/nl/search HTTP/1.1\r\n",
+                &body.to_string(),
+            ))
+        };
+        let v = search(serde_json::json!({"query_text": "what editor mode does the user prefer?"}));
+        assert_eq!(v["results"][0]["doc_id"], "pref", "{v}");
+        let v = search(serde_json::json!({"query_text": "what is the name of the user's cat?"}));
+        assert_eq!(v["results"][0]["doc_id"], "pet", "{v}");
+        assert_eq!(v["total_hits"], 3, "every memory mentions the user: {v}");
+        let strict = search(
+            serde_json::json!({"query_text": "what editor mode does the user prefer?", "operator": "and"}),
+        );
+        assert_eq!(strict["total_hits"], 0, "{strict}");
+        // RRF legs without an operator take the namespace default too.
+        let fused = search(
+            serde_json::json!({"query_text": "", "rank_by": {"rrf": {"queries": [
+                {"query_text": "what is the name of the user's cat?"}
+            ]}}}),
+        );
+        assert_eq!(fused["results"][0]["doc_id"], "pet", "{fused}");
+        let blank = search(
+            serde_json::json!({"query_text": " ", "rank_by": {"rrf": {"queries": [
+                {"query_text": " ", "match_phrase": {"field": "text", "phrase": "named Miso"}},
+                {"query_text": "cat"}
+            ]}}}),
+        );
+        assert_eq!(blank["results"][0]["doc_id"], "pet", "{blank}");
+    }
+
     #[test]
     fn read_returns_line_page_and_byte_ranges_by_id_or_path() {
         let _legacy = auth::override_legacy_policy(true, "");
@@ -24385,6 +24724,59 @@ mod tests {
         assert_eq!(flushed["exhaustive_search_count"], 0);
     }
 
+    /// #694, docs/guarantees.md: `flush()` makes a write visible to an
+    /// `eventual` read on the pod that flushed; another query pod sees it
+    /// only after its next manifest poll, or at once with
+    /// `max_staleness_seconds: 0`. A strong read never needed the flush.
+    #[test]
+    fn flush_makes_eventual_reads_current_on_the_flushing_pod_only() {
+        let store = outage_store();
+        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
+        let ns = "tenant/ryw-flush";
+        let ns_id = NamespaceId(ns.into());
+        // Publish a first segment so the query pod already follows the namespace.
+        ryw_index(&ingest, ns, vec![ryw_doc("old", "hello before", "x")]);
+        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
+        let caught_up = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "hello",
+                "consistency": "eventual", "max_staleness_seconds": 0}),
+        );
+        assert_eq!(hit_ids(&caught_up), ["old"]);
+
+        ryw_index(&ingest, ns, vec![ryw_doc("new", "hello after", "x")]);
+        let eventual = |state: &AppState, extra: serde_json::Value| {
+            let mut body = serde_json::json!({"namespace": ns, "query_text": "after", "consistency": "eventual"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            ryw_search(state, body)["total_hits"].as_u64().unwrap()
+        };
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "after"}),
+        );
+        assert_eq!(hit_ids(&strong), ["new"], "strong needs no flush");
+        assert_eq!(
+            eventual(&ingest, serde_json::json!({})),
+            0,
+            "not flushed yet"
+        );
+
+        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
+        assert_eq!(eventual(&ingest, serde_json::json!({})), 1, "flushing pod");
+        assert_eq!(
+            eventual(&query, serde_json::json!({})),
+            0,
+            "another pod waits for its manifest poll"
+        );
+        assert_eq!(
+            eventual(&query, serde_json::json!({"max_staleness_seconds": 0})),
+            1,
+            "max_staleness_seconds: 0 reads the control store"
+        );
+    }
+
     /// #255 acceptance: an upsert shows only the newest version, whether
     /// the old one is unindexed or indexed.
     #[test]
@@ -24595,6 +24987,47 @@ mod tests {
         );
         assert_eq!(published["total_hits"], 2);
         assert!(published.get("consistency_fallback").is_none());
+    }
+
+    /// #690: strong searches running while the writer keeps flushing and
+    /// publishing never fail; each sees every acknowledged write or says it
+    /// fell back.
+    #[test]
+    fn strong_search_never_fails_during_continuous_publication() {
+        let store = outage_store();
+        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
+        let ns = "tenant/ryw-continuous";
+        let ns_id = NamespaceId(ns.into());
+        ryw_index(&ingest, ns, vec![ryw_doc("d0", "steady words", "x")]);
+        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 1..=8 {
+                    ryw_index(
+                        &ingest,
+                        ns,
+                        vec![ryw_doc(&format!("d{i}"), "steady words", "x")],
+                    );
+                    flush_and_publish_namespace(&ingest, &ns_id).unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            let mut searches = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) || searches < 3 {
+                let result = ryw_search(
+                    &query,
+                    serde_json::json!({"namespace": ns, "query_text": "steady"}),
+                );
+                assert!(result["total_hits"].as_u64().unwrap() >= 1, "{result}");
+                searches += 1;
+            }
+        });
+        let last = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "steady"}),
+        );
+        assert_eq!(last["total_hits"], 9);
     }
 
     /// #255: under strong consistency a tail that cannot be read fails the

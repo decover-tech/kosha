@@ -59,6 +59,9 @@ Your agent calls `billing_link` and hands you a Checkout URL (or a billing porta
 
 ## 3. Index your files and run your first search
 
+Check the key first: `kosha whoami` (or `Kosha().whoami()` in Python) prints the tenant, the
+masked key, its scopes and the plan.
+
 ### Local PDFs, DOCX, HTML, Markdown, or text files
 
 From Claude Code or Codex, point the agent at a local folder:
@@ -93,5 +96,7 @@ Kosha Cloud uses usage-based pricing with a monthly minimum per plan (no per-sea
 ## Next steps
 
 - Full MCP tool list and error codes: [clients/python/README.md](../clients/python/README.md#agent-tools-and-the-mcp-server)
-- SDK quickstart (Python, TypeScript, Go): [docs/quickstart.md](quickstart.md)
+- SDK quickstart (Python, TypeScript, Go), including hosted semantic and hybrid search with
+  `all-minilm-l6-v2@1`: [docs/quickstart.md](quickstart.md)
+- Agent memory and RAG examples: [docs/quickstart.md](quickstart.md#agent-memory-and-rag)
 - Self-hosting Kosha: [deploy/selfhost/README.md](../deploy/selfhost/README.md)

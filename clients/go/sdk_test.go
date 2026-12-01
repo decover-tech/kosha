@@ -258,3 +258,52 @@ func TestDeclaredIntegerKeepsInt64Precision(t *testing.T) {
 		t.Fatalf("filter %v", got)
 	}
 }
+
+func TestSearchOperatorAndHighlightTags(t *testing.T) {
+	tags := [2]string{"<mark>", "</mark>"}
+	b, err := SearchBody("what does the user prefer?", SearchOptions{Operator: OperatorOr, Highlight: []string{"body"}, HighlightTags: &tags})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b["operator"] != OperatorOr {
+		t.Fatalf("operator: %v", b)
+	}
+	h := b["highlight"].(map[string]any)
+	if got := h["pre_tags"].([]string)[0] + h["post_tags"].([]string)[0]; got != "<mark></mark>" {
+		t.Fatalf("tags: %v", h)
+	}
+	if b, _ := SearchBody("x", SearchOptions{}); b["operator"] != nil {
+		t.Fatalf("no operator by default: %v", b)
+	}
+	if _, err := SearchBody("x", SearchOptions{Operator: "any"}); err == nil {
+		t.Fatal("bad operator accepted")
+	}
+	if _, err := SearchBody("x", SearchOptions{HighlightTags: &tags}); err == nil {
+		t.Fatal("HighlightTags without Highlight accepted")
+	}
+	s := NaturalLanguageSchema()
+	if (*s.DefaultAnalyzer)[2] != "stem" || *s.DefaultOperator != "or" {
+		t.Fatalf("schema: %+v", s)
+	}
+}
+
+func TestWhoAmIAndEmbeddingModels(t *testing.T) {
+	ctx := context.Background()
+	c, calls := sdkServer(t, func(path string, _ map[string]any) (int, any) {
+		if path == "/v1/whoami" {
+			return 200, map[string]any{"tenant": "acme", "key": map[string]any{"masked": "sk-abc…wxyz"}}
+		}
+		return 200, map[string]any{"models": []any{map[string]any{"model": "*", "provider": "mock"}}}
+	})
+	who, err := c.WhoAmI(ctx)
+	if err != nil || *who.Tenant != "acme" || *who.Key.Masked != "sk-abc…wxyz" {
+		t.Fatalf("whoami: %+v %v", who, err)
+	}
+	models, err := c.ListEmbeddingModels(ctx)
+	if err != nil || *(*models.Models)[0].Provider != "mock" {
+		t.Fatalf("models: %+v %v", models, err)
+	}
+	if (*calls)[0].Path != "/v1/whoami" || (*calls)[1].Path != "/v1/embedding-models" {
+		t.Fatalf("calls: %+v", *calls)
+	}
+}

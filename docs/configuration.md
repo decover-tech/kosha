@@ -316,6 +316,7 @@ Read once in `crates/kosha-query/src/lib.rs`.
 | `KOSHA_LATE_INTERACTION_NPROBE` | Token-index postings probed per query token by a late-interaction (`knn.vectors`) search, before candidates are re-scored exactly (#205) | `16` | postings |
 | `KOSHA_LATE_INTERACTION_POSTINGS_CACHE_MAX_BYTES` | Decoded late-interaction token-index (`multivec.{i}.ivf`) postings LRU, per open segment, separate from the single-vector one; resident bytes count toward the query pod's live-bytes watermark like other postings caches; `0` disables (#205) | `33554432` (32 MiB) | bytes |
 | `KOSHA_DEFAULT_CONSISTENCY` | Consistency of a search that does not ask for one: `strong` (also search acknowledged but unindexed writes) or `eventual` (indexed segments only), #255. Unset: `strong`, except on a query pod without `KOSHA_INTERNAL_API_KEY`, which defaults to `eventual` | unset | enum |
+| `KOSHA_STRONG_PUBLICATION_WAIT_MS` | How long a strong search waits for the writer's unindexed tail and the node's manifest to agree on a version (a publication in flight) before it serves the published manifest and sets `diagnostics.consistency_fallback`, #690 | `2000` | u64 |
 | `KOSHA_TAIL_FETCH_TIMEOUT_MS` | Query pods: timeout of the fetch of the ingest pod's unindexed tail for a strong search (#255) | `10000` | ms |
 | `KOSHA_MAX_UNINDEXED_BYTES` | Per-namespace cap on acknowledged but unindexed writes; past it `/index` and `/replace` return 429 with `retry-after` (#255). `0` disables | `2147483648` (2 GiB) | bytes |
 | `KOSHA_MAX_UNINDEXED_DOCS` | Per-namespace cap on unindexed documents, as above (#255) | unset | documents |
@@ -1099,6 +1100,7 @@ provider. The API key is never logged or returned.
 | --- | --- | --- | --- |
 | `KOSHA_EMBEDDING_PROVIDERS` | Enabled providers: `onnx` (local CPU inference), `http` (OpenAI-compatible server) and/or `mock` (deterministic hashed bag of words, for tests and local development only) | unset (no native embedding) | list |
 | `KOSHA_EMBEDDING_ONNX_MODELS` | Map of model IDs to local artifact paths and sequence lengths. Required for `onnx` | unset | JSON object |
+| `KOSHA_EMBEDDING_MODELS` | The models `GET /v1/embedding-models` lists and schemas may name (#692): `[{"model", "provider", "dims", "distance_metric"}]`. A schema naming any other model is a 400. Unset: every configured ONNX model, and any model (`"*"`) for an enabled `http` or `mock` provider | unset | JSON array |
 | `KOSHA_EMBEDDING_URL` | Base URL of the OpenAI-compatible server; `/embeddings` is appended. Required for `http` | unset | URL |
 | `KOSHA_EMBEDDING_API_KEY` | Sent as `Authorization: Bearer ...` | unset | string |
 | `KOSHA_EMBEDDING_TIMEOUT_MS` | Timeout of one provider request | `10000` | ms |
@@ -1114,12 +1116,23 @@ Build with `cargo build --release -p kosha-server --features onnx`. Enable
 ```
 
 Set the field's `embedding` to `{"model":"my-model@1","dims":384,"distance_metric":"cosine","provider":"onnx"}`.
-Kosha loads local files on first use; it does not download artifacts. The ONNX graph must take
+Kosha loads local files on first use; it does not download artifacts. A plain Hugging Face
+export outputs per-token vectors `[1, sequence_length, dims]`: add `"pooling": "mean"` to
+average them over the attention mask, and `"normalize": true` to scale each vector to unit
+length (what sentence-transformers does for cosine models). The ONNX graph must take
 `int64` `input_ids` and `attention_mask`, with optional `token_type_ids`, shaped
 `[1, sequence_length]`, and output one pooled `float32` tensor shaped `[1, dims]`. A
 tokenizer export must supply padding settings or contain a `[PAD]` token. Inputs are truncated
 and padded to the configured sequence length (1–512). Graphs that output per-token embeddings
 need to be exported with pooling before they can be used here.
+
+The release image is built with `onnx` and carries `all-MiniLM-L6-v2` (384 dims, cosine) at
+`/models/all-minilm-l6-v2`; Kosha Cloud serves it as `all-minilm-l6-v2@1` (`k8s/saas`). The model
+map that enables it:
+
+```json
+{"all-minilm-l6-v2@1": {"model_path": "/models/all-minilm-l6-v2/model.onnx", "tokenizer_path": "/models/all-minilm-l6-v2/tokenizer.json", "sequence_length": 256, "pooling": "mean", "normalize": true}}
+```
 
 Mount identical artifacts and use the same sequence length on every ingest and query pod.
 Treat a model ID as immutable: use a new ID for a different graph, tokenizer, or sequence length,

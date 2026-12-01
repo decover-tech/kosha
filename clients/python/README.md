@@ -63,6 +63,11 @@ docs.count(F.eq("status", "open"))   # {"count": ..., "exact": ...}
 docs.delete(["2"])
 ```
 
+Natural-language questions: `docs.search("what does the user prefer?", operator="or")`, or
+create the namespace with `NATURAL_LANGUAGE_SCHEMA` to make that the default (SDK.md).
+`kosha.whoami()` checks the host and key; `kosha.list_embedding_models()` lists the models a
+schema may name; `kosha.list_namespaces(details=True)` adds document counts.
+
 `AsyncKosha` is the same API with `await` (`async with AsyncKosha() as kosha:`).
 Also: `semantic_search`, `hybrid_search`, `aggregate`, `iterate`, `search_many`,
 `bulk_upsert`, `create_branch` / `list_branches` / `delete_branch`, and
@@ -394,6 +399,18 @@ kosha-ingest ./shared-drive --namespace docs --prefix /drive      # one document
 kosha-ingest ./shared-drive --namespace docs-pages --per-page     # one document per page
 ```
 
+From Python, pass the native client:
+
+```python
+from kosha_client import Kosha
+from kosha_client.ingest import ingest
+
+report = ingest(Kosha(), "docs", "./shared-drive", prefix="/drive")
+```
+
+`KoshaClient` is still accepted; anything else is a `KoshaConfigError`. For RAG chunks rather
+than whole files, see `kosha_client.rag` (`index_chunks`).
+
 The command prints `{"indexed", "unchanged", "unsupported", "scanned", "failed"}` and exits 1
 when a file failed to extract. Each document has these fields:
 
@@ -420,6 +437,15 @@ replaces its old document. A file with an unchanged `content_sha256` is skipped;
 re-indexes it anyway. With `--per-page`, pages beyond a shortened file's new length are deleted.
 
 ## Changelog
+
+### Unreleased
+
+- `search(operator="and" | "or")` and `NATURAL_LANGUAGE_SCHEMA` for natural-language questions
+  (#681, #682); `highlight_tags=(pre, post)` (#686).
+- `Kosha.whoami()` (#693), `list_embedding_models()` (#692), `list_namespaces(details=True)`
+  with document counts (#695).
+- `kosha_client.ingest.ingest()` takes `Kosha` (#683); `kosha_client.rag` chunking helpers (#696).
+- A 4xx the caller handles (`create(exist_ok=True)`'s 409) is logged at DEBUG, not WARNING (#685).
 
 ### 0.5.0
 

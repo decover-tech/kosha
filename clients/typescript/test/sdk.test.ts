@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
-import { F, Kosha, KoshaConfigError, decodeSearch, encodeDocument, type SearchResult } from "../src/index.js";
+import { F, Kosha, KoshaConfigError, NATURAL_LANGUAGE_SCHEMA, decodeSearch, encodeDocument, searchBody, type SearchResult } from "../src/index.js";
 import { decodeFields, normalizeTypes } from "../src/documents.js";
 import { errorBody, fakeServer, json, type FakeServer } from "./fake-server.js";
 
@@ -75,6 +75,31 @@ describe("Kosha options", () => {
     expect(Object.isFrozen(ns)).toBe(true);
     expect(ns.withOptions({ types: { at: "date" } }).types).toEqual({ status: "Keyword", at: "Date" });
     expect(() => ns.search("x", { size: 3 } as any)).toThrow(/unsupported option/);
+  });
+});
+
+describe("search options", () => {
+  it("sends operator and highlight tags; rejects bad values", () => {
+    expect(searchBody("what does the user prefer?", { operator: "or", highlight: ["body"], highlightTags: ["<mark>", "</mark>"] })).toEqual({
+      query_text: "what does the user prefer?",
+      max_results: 10,
+      operator: "or",
+      highlight: { fields: { body: {} }, pre_tags: ["<mark>"], post_tags: ["</mark>"] },
+    });
+    expect(searchBody("x", { operator: "and" }).operator).toBe("and");
+    expect(searchBody("x")).not.toHaveProperty("operator");
+    expect(() => searchBody("x", { operator: "any" as any })).toThrow(KoshaConfigError);
+    expect(() => searchBody("x", { highlightTags: ["<b>", "</b>"] })).toThrow(KoshaConfigError);
+    expect(NATURAL_LANGUAGE_SCHEMA).toEqual({ default_analyzer: ["standard", "stop", "stem"], default_operator: "or" });
+  });
+
+  it("whoami and listEmbeddingModels call their routes", async () => {
+    const { kosha, calls } = await start((path) =>
+      path === "/v1/whoami" ? { tenant: "acme", key: { masked: "sk-abc…wxyz" } } : { models: [{ model: "*", provider: "mock" }] },
+    );
+    expect((await kosha.whoami()).tenant).toBe("acme");
+    expect((await kosha.listEmbeddingModels()).models?.[0]?.provider).toBe("mock");
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(["GET /v1/whoami", "GET /v1/embedding-models"]);
   });
 });
 

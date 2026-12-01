@@ -63,6 +63,8 @@ struct Cli {
 enum Commands {
     /// Check that the server is reachable
     Health,
+    /// Show the tenant, key (masked), scopes and plan this API key authenticates as
+    Whoami,
     /// Show global or per-namespace stats
     Stats {
         #[arg(short = 'n', long)]
@@ -580,6 +582,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::Health => {
             let value = client.health()?;
             print_value(&value, cli.json, human_health)?;
+        }
+        Commands::Whoami => {
+            let value = client.whoami()?;
+            print_value(&value, cli.json, human_whoami)?;
         }
         Commands::Stats { namespace } => {
             let value = match namespace {
@@ -1424,6 +1430,40 @@ fn human_health(value: &Value) -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|s| s.as_str())
         .unwrap_or("unknown");
     println!("status: {status}");
+    Ok(())
+}
+
+fn human_whoami(value: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("-").to_string();
+    let list = |v: Option<&Value>| {
+        v.and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".into())
+    };
+    let key = value.get("key");
+    println!("tenant: {}", text(value.get("tenant")));
+    println!("key: {}", text(key.and_then(|k| k.get("masked"))));
+    if let Some(d) = key
+        .and_then(|k| k.get("description"))
+        .and_then(Value::as_str)
+    {
+        println!("description: {d}");
+    }
+    println!("scopes: {}", list(key.and_then(|k| k.get("scopes"))));
+    if let Some(ns) = key
+        .and_then(|k| k.get("namespaces"))
+        .filter(|v| !v.is_null())
+    {
+        println!("namespaces: {}", list(Some(ns)));
+    }
+    println!("plan: {}", text(value.get("plan")));
+    println!("state: {}", text(value.get("state")));
     Ok(())
 }
 

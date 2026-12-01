@@ -176,6 +176,9 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
     match (method, bare) {
         (_, "/healthz" | "/v1/healthz" | "/stats" | "/v1/stats") => Requirement::Open,
         ("GET", "/v1/namespaces") => scoped(Read, Target::Filtered),
+        // The caller's own identity (#693) and the deployment's embedding
+        // models (#692): nothing namespace-specific to narrow.
+        ("GET", "/v1/whoami" | "/v1/embedding-models") => scoped(Read, Target::Filtered),
         // The tenant's own keys (#346 self-service).
         ("GET" | "POST", "/v1/api-keys")
         | ("POST", "/v1/api-keys/rotate" | "/v1/api-keys/revoke") => {
@@ -308,6 +311,8 @@ mod tests {
         ("GET", "/v1/namespaces/docs/branches", Scope::Read),
         ("GET", "/v1/namespaces/docs/stats", Scope::Read),
         ("GET", "/v1/namespaces", Scope::Read),
+        ("GET", "/v1/whoami", Scope::Read),
+        ("GET", "/v1/embedding-models", Scope::Read),
         ("GET", "/v1/usage", Scope::Read),
         ("GET", "/v1/usage?from=1&to=2", Scope::Read),
         ("GET", "/v1/billing", Scope::Read),
@@ -358,6 +363,8 @@ mod tests {
     /// the answer to a restricted key's namespaces.
     const FILTERED: &[(&str, &str)] = &[
         ("GET", "/v1/namespaces"),
+        ("GET", "/v1/whoami"),
+        ("GET", "/v1/embedding-models"),
         ("GET", "/v1/api-keys"),
         ("POST", "/v1/api-keys"),
         ("POST", "/v1/api-keys/rotate"),

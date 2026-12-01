@@ -28,14 +28,22 @@ from .transport import (
     resolve_connection_config,
 )
 
-__all__ = ["Kosha", "AsyncKosha", "Namespace", "AsyncNamespace", "MAX_SEARCH_MANY_CONCURRENCY"]
+__all__ = ["Kosha", "AsyncKosha", "Namespace", "AsyncNamespace", "MAX_SEARCH_MANY_CONCURRENCY", "NATURAL_LANGUAGE_SCHEMA"]
+
+#: A namespace schema for agent memory and natural-language questions:
+#: standard tokenizing, English stopwords and stemming on every Text field,
+#: and match-any queries (documents matching more words rank higher). Pass
+#: it to ``create(schema=...)``, merged with ``fields`` as needed.
+NATURAL_LANGUAGE_SCHEMA: dict = {"default_analyzer": ["standard", "stop", "stem"], "default_operator": "or"}
+
+OPERATORS = ("and", "or")
 
 CONSISTENCY = ("strong", "eventual")
 RERANK_KEYS = {"provider", "model", "field", "query", "top_n", "timeout_ms"}
 MAX_SEARCH_MANY_CONCURRENCY = 32
 _SEARCH_KWARGS = {
-    "filter", "fields", "select", "limit", "offset", "sort", "highlight", "rerank",
-    "consistency", "exact_total", "timings",
+    "filter", "fields", "select", "limit", "offset", "sort", "highlight", "highlight_tags",
+    "operator", "rerank", "consistency", "exact_total", "timings",
 }
 
 
@@ -92,12 +100,20 @@ def search_body(
     offset: int = 0,
     sort: Any = None,
     highlight: Any = None,
+    highlight_tags: Sequence[str] | None = None,
+    operator: str | None = None,
     rerank: Any = None,
     consistency: str | None = None,
     exact_total: bool = False,
     timings: bool = False,
 ) -> dict:
-    """The native search body for the ordinary search options (shared by every helper)."""
+    """The native search body for the ordinary search options (shared by every helper).
+
+    ``operator`` is how the words of ``text`` combine: ``"and"`` (every word
+    must match) or ``"or"`` (any word; documents matching more words rank
+    higher). Unset: the namespace schema's ``default_operator``, else
+    ``"and"``. ``highlight_tags=(pre, post)`` replaces the default
+    ``("<b>", "</b>")``; ``("", "")`` gives plain-text snippets."""
     if not isinstance(text, str):
         raise KoshaConfigError("search text must be a string")
     body: dict = {"query_text": text, "max_results": _positive("limit", limit, zero=True)}
@@ -115,6 +131,17 @@ def search_body(
         body["sort"] = _sort(sort)
     if highlight is not None:
         body["highlight"] = {"fields": {f: {} for f in _str_list("highlight", highlight)}}
+    if highlight_tags is not None:
+        if highlight is None:
+            raise KoshaConfigError("highlight_tags needs highlight= (the fields to highlight)")
+        tags = list(highlight_tags) if not isinstance(highlight_tags, str) else []
+        if len(tags) != 2 or not all(isinstance(t, str) for t in tags):
+            raise KoshaConfigError("highlight_tags is (pre, post), e.g. ('<mark>', '</mark>')")
+        body["highlight"]["pre_tags"], body["highlight"]["post_tags"] = [tags[0]], [tags[1]]
+    if operator is not None:
+        if operator not in OPERATORS:
+            raise KoshaConfigError(f"operator is 'and' or 'or', got {operator!r}")
+        body["operator"] = operator
     if rerank is not None:
         body["rerank"] = _rerank(rerank)
     if _check_consistency(consistency) is not None:
@@ -643,9 +670,22 @@ class Kosha:
         """An immutable handle on ``name``; sends nothing."""
         return Namespace(self._t, name, types=types, consistency=_check_consistency(consistency) or self._consistency)
 
-    def list_namespaces(self) -> list[str]:
+    def list_namespaces(self, *, details: bool = False) -> list:
+        """Namespace names; with ``details=True`` one dict per namespace:
+        ``{"name", "documents", "segments", "manifest_version"}``."""
         raw = self._t.request("GET", "v1/namespaces")
-        return _namespace_names(raw)
+        return _namespace_details(raw) if details else _namespace_names(raw)
+
+    def whoami(self) -> dict:
+        """The tenant, key (masked), scopes, plan and account state this client
+        authenticates as: the quickest check that a key and host are right."""
+        return self._t.request("GET", "v1/whoami")
+
+    def list_embedding_models(self) -> list[dict]:
+        """The embedding models a schema's ``embedding`` may name here:
+        ``{"model", "provider", "dims", "distance_metric"}`` (``model: "*"``
+        means the provider takes any model id)."""
+        return list(self._t.request("GET", "v1/embedding-models").get("models") or [])
 
     def ping(self) -> bool:
         try:
@@ -682,8 +722,15 @@ class AsyncKosha:
     def namespace(self, name: str, *, types: Mapping[str, str] | None = None, consistency: str | None = None) -> AsyncNamespace:
         return AsyncNamespace(self._t, name, types=types, consistency=_check_consistency(consistency) or self._consistency)
 
-    async def list_namespaces(self) -> list[str]:
-        return _namespace_names(await self._t.request("GET", "v1/namespaces"))
+    async def list_namespaces(self, *, details: bool = False) -> list:
+        raw = await self._t.request("GET", "v1/namespaces")
+        return _namespace_details(raw) if details else _namespace_names(raw)
+
+    async def whoami(self) -> dict:
+        return await self._t.request("GET", "v1/whoami")
+
+    async def list_embedding_models(self) -> list[dict]:
+        return list((await self._t.request("GET", "v1/embedding-models")).get("models") or [])
 
     async def ping(self) -> bool:
         try:
@@ -701,4 +748,19 @@ def _namespace_names(raw: Any) -> list[str]:
     out = []
     for item in items or []:
         out.append(str(item.get("id") or item.get("namespace") or item.get("name")) if isinstance(item, Mapping) else str(item))
+    return out
+
+
+def _namespace_details(raw: Any) -> list[dict]:
+    items = raw.get("namespaces") if isinstance(raw, Mapping) else raw
+    out = []
+    for item in items or []:
+        if not isinstance(item, Mapping):
+            item = {"name": item}
+        out.append({
+            "name": str(item.get("name")),
+            "documents": item.get("documents"),
+            "segments": item.get("segments"),
+            "manifest_version": item.get("manifest_version"),
+        })
     return out

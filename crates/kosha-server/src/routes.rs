@@ -98,6 +98,13 @@ pub(crate) static ROUTES: &[Route] = &[
         Write,
     ),
     public("GET", "/v1/namespaces", "KoshaService_ListNamespaces", Read),
+    public("GET", "/v1/whoami", "KoshaService_WhoAmI", Read),
+    public(
+        "GET",
+        "/v1/embedding-models",
+        "KoshaService_ListEmbeddingModels",
+        Read,
+    ),
     public(
         "DELETE",
         "/v1/namespaces/{namespace}",
@@ -671,6 +678,8 @@ mod tests {
         ("GET /v1/namespaces/docs/branches HTTP/1.1", false, false),
         ("DELETE /v1/namespaces/docs/branch HTTP/1.1", true, false),
         ("GET /v1/usage HTTP/1.1", false, false),
+        ("GET /v1/whoami HTTP/1.1", false, false),
+        ("GET /v1/embedding-models HTTP/1.1", false, false),
         ("GET /v1/billing HTTP/1.1", false, false),
         ("GET /v1/stats HTTP/1.1", false, false),
         ("GET /v1/admin/usage HTTP/1.1", false, false),

@@ -192,6 +192,12 @@ pub struct NamespaceSchema {
     /// Stopword override for `default_analyzer`'s `stop` filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_stopwords: Option<Vec<String>>,
+    /// Kosha extension: how `query_text` terms combine when a search names
+    /// no `operator`. `None` keeps strict AND; `Some(Or)` makes the
+    /// namespace match-any for natural-language questions (BM25 still
+    /// ranks documents matching more terms higher).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_operator: Option<crate::QueryOperator>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

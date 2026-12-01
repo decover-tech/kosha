@@ -39,6 +39,15 @@ export interface SearchOptions extends CallOptions {
   /** `"field"`, `"-field"` (descending) or `{ field: { order } }`. */
   sort?: SortSpec | SortSpec[];
   highlight?: string[];
+  /** Tags around each highlighted term, `[pre, post]`; default `["<b>", "</b>"]`, `["", ""]` for plain text. */
+  highlightTags?: [string, string];
+  /**
+   * How the words of `text` combine: `"and"` (every word must match) or `"or"`
+   * (any word; documents matching more words rank higher). Unset: the
+   * namespace schema's `default_operator`, else `"and"`. Use `"or"` for
+   * natural-language questions.
+   */
+  operator?: QueryOperator;
   rerank?: RerankOptions;
   consistency?: Consistency;
   /** Count every match instead of stopping at the server's cap. */
@@ -87,7 +96,7 @@ export type SearchOutcome<T> = { index: number; ok: true; result: SearchResult<T
 export const MAX_SEARCH_MANY_CONCURRENCY = 32;
 
 const CALL_KEYS = ["signal", "timeoutMs", "maxAttempts", "retryNonIdempotent", "headers"];
-const SEARCH_KEYS = new Set([...CALL_KEYS, "filter", "fields", "select", "limit", "offset", "sort", "highlight", "rerank", "consistency", "exactTotal", "timings"]);
+const SEARCH_KEYS = new Set([...CALL_KEYS, "filter", "fields", "select", "limit", "offset", "sort", "highlight", "highlightTags", "operator", "rerank", "consistency", "exactTotal", "timings"]);
 const RERANK_KEYS = new Set(["provider", "model", "field", "query", "top_n", "timeout_ms"]);
 
 export function checkKeys(what: string, opts: object | undefined, allowed: Set<string>): void {
@@ -130,6 +139,24 @@ function rerank(v: unknown): RerankOptions {
   return v as RerankOptions;
 }
 
+export type QueryOperator = "and" | "or";
+
+function queryOperator(v: unknown): QueryOperator {
+  if (v !== "and" && v !== "or") throw new KoshaConfigError(`operator is "and" or "or", got ${JSON.stringify(v)}`);
+  return v;
+}
+
+/**
+ * A namespace schema for agent memory and natural-language questions:
+ * standard tokenizing, English stopwords and stemming on every Text field,
+ * and match-any queries (documents matching more words rank higher). Pass
+ * it to `create({ schema })`, optionally with `fields`.
+ */
+export const NATURAL_LANGUAGE_SCHEMA = Object.freeze({
+  default_analyzer: ["standard", "stop", "stem"],
+  default_operator: "or",
+} as const);
+
 /** The native search body for the ordinary search options. */
 export function searchBody(text: string, o: SearchOptions = {}): SearchRequest {
   checkKeys("search", o, SEARCH_KEYS);
@@ -142,6 +169,15 @@ export function searchBody(text: string, o: SearchOptions = {}): SearchRequest {
   if (intAtLeast("offset", o.offset ?? 0, 0) > 0) body.from = o.offset;
   if (o.sort !== undefined) body.sort = sortSpec(o.sort);
   if (o.highlight !== undefined) body.highlight = { fields: Object.fromEntries(strings("highlight", o.highlight).map((f) => [f, {}])) };
+  if (o.highlightTags !== undefined) {
+    if (o.highlight === undefined) throw new KoshaConfigError("highlightTags needs highlight (the fields to highlight)");
+    const tags = o.highlightTags;
+    if (!Array.isArray(tags) || tags.length !== 2 || !tags.every((t) => typeof t === "string")) {
+      throw new KoshaConfigError('highlightTags is [pre, post], e.g. ["<mark>", "</mark>"]');
+    }
+    Object.assign(body.highlight as object, { pre_tags: [tags[0]], post_tags: [tags[1]] });
+  }
+  if (o.operator !== undefined) body.operator = queryOperator(o.operator);
   if (o.rerank !== undefined) body.rerank = rerank(o.rerank);
   if (consistency(o.consistency) !== undefined) body.consistency = o.consistency;
   if (o.exactTotal) body.exact_total_hits = true;

@@ -47,6 +47,8 @@
         "delete_by_query",
         "flush",
         "stats",
+        "whoami",
+        "list_embedding_models",
         "raw_request"
       ]
     },

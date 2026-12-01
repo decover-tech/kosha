@@ -294,6 +294,13 @@ pub fn check(
                      (POST /v1/admin/compact-namespace) or a reindex",
         });
     }
+    if old.default_operator != new.default_operator {
+        changes.push(SchemaChange {
+            field: "*".into(),
+            change: "settings_changed",
+            effect: "applies to searches immediately",
+        });
+    }
     Ok(changes)
 }
 

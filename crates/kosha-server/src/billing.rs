@@ -628,6 +628,15 @@ impl Billing {
 
     /// The name of the plan `tenant` is on: its standing's, else the
     /// catalog default.
+    /// `tenant`'s plan and account state as this pod enforces them, for
+    /// `GET /v1/whoami` (#693).
+    pub(crate) fn plan_and_state(&self, tenant: &str) -> (Option<String>, AccountState) {
+        let state = self
+            .standing(tenant)
+            .map_or(AccountState::Active, |s| s.state);
+        (self.plan_name(tenant), state)
+    }
+
     fn plan_name(&self, tenant: &str) -> Option<String> {
         self.snapshot()
             .get(tenant)

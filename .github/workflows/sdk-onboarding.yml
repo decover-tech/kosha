@@ -11,11 +11,16 @@ name: sdk-onboarding
 #   registry serves it, once the registry has the version.
 # - Daily and on demand: all three published SDKs, at the versions in
 #   clients/SDK.md's compatibility matrix.
+#
+# Each run also executes the Python snippets docs/quickstart.md marks
+# `<!-- tested -->` (clients/examples/quickstart/doc_snippets.py), so the
+# nightly published run fails when the docs use an API PyPI does not serve.
 
 on:
   pull_request:
     paths:
       - "clients/**"
+      - "docs/quickstart.md"
       - "deploy/selfhost/**"
       - "scripts/smoke/selfhost_restart.*"
       - ".github/workflows/sdk-onboarding.yml"

@@ -1,5 +1,14 @@
 [
   {
+    "id": "namespaces.whoami",
+    "description": "whoami names the key's scopes; the deployment's embedding models list (possibly empty).",
+    "covers": ["KoshaService_WhoAmI", "KoshaService_ListEmbeddingModels"],
+    "steps": [
+      { "op": "whoami", "expect": { "ids_include": ["read"] } },
+      { "op": "list_embedding_models", "expect": { "ok": true } }
+    ]
+  },
+  {
     "id": "namespaces.lifecycle",
     "description": "Create, list, delete; a deleted namespace is gone.",
     "covers": ["KoshaService_CreateNamespace", "KoshaService_ListNamespaces", "KoshaService_DeleteNamespace", "KoshaService_GetNamespaceSchema"],

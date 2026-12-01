@@ -46,9 +46,34 @@ use crate::AppState;
 /// Prefix of transient tail segment ids (and directories). Never published.
 pub const TAIL_SEGMENT_PREFIX: &str = kosha_core::TAIL_SEGMENT_PREFIX;
 
-/// How many times a strong search asks for a tail matching its manifest
-/// version before giving up (each retry refreshes a query pod's manifest).
-const TAIL_ATTEMPTS: u32 = 6;
+/// `KOSHA_STRONG_PUBLICATION_WAIT_MS` default: how long a strong search
+/// waits for the writer's tail and this node's manifest to agree on a
+/// version (each retry refreshes a query pod's manifest) before it serves
+/// the published manifest with `diagnostics.consistency_fallback` (#690).
+/// A normal publication (an S3 upload plus one control-store CAS) settles
+/// well within it.
+const DEFAULT_PUBLICATION_WAIT: Duration = Duration::from_millis(2_000);
+
+fn publication_wait() -> Duration {
+    static WAIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        std::env::var("KOSHA_STRONG_PUBLICATION_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(if cfg!(test) {
+                Duration::from_millis(200)
+            } else {
+                DEFAULT_PUBLICATION_WAIT
+            })
+    })
+}
+
+/// The pause before strong-search attempt `attempt` (1-based retries):
+/// 5, 10, 20, 40, 80, then 100 ms.
+fn tail_retry_delay(attempt: u32) -> Duration {
+    Duration::from_millis((5u64 << (attempt - 1).min(4)).min(100))
+}
 
 /// `KOSHA_MAX_UNINDEXED_BYTES` default: turbopuffer's 2 GB unindexed cap.
 pub const DEFAULT_MAX_UNINDEXED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -399,8 +424,10 @@ impl AppState {
     /// The manifest (and, under `Strong`, the unindexed tail) a search of
     /// `namespace` runs over. `Ok(None)`: the namespace does not exist.
     /// `Err`: a ready-to-send error response — under `Strong` a tail that
-    /// cannot be read consistently fails the search (503) instead of
-    /// silently degrading to `eventual`.
+    /// cannot be fetched fails the search (503) instead of silently
+    /// degrading to `eventual`. A tail whose manifest version still
+    /// disagrees with this node's after `KOSHA_STRONG_PUBLICATION_WAIT_MS`
+    /// is served as the published manifest with a `fallback` reason.
     ///
     /// On a query replica each manifest involved is first brought within
     /// `max_staleness` of the control store. A sharded namespace (#207) is
@@ -488,12 +515,17 @@ impl AppState {
             return Ok(self.indexer.manifest_shared(namespace).map(plain));
         }
         let mut last_mismatch = None;
-        for attempt in 0..TAIL_ATTEMPTS {
+        let deadline = std::time::Instant::now() + publication_wait();
+        let mut attempt = 0u32;
+        loop {
             if attempt > 0 {
-                // 5, 10, 20, 40, 80 ms: a publish in flight is an S3 upload
-                // plus one control-store CAS.
-                std::thread::sleep(Duration::from_millis(5 << (attempt - 1).min(4)));
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep(tail_retry_delay(attempt).min(deadline - now));
             }
+            attempt += 1;
             let Some(base) = self.indexer.manifest_shared(namespace) else {
                 return Ok(None);
             };
@@ -553,37 +585,25 @@ impl AppState {
             return self.view_with_tail(namespace, base, built).map(Some);
         }
         let (writer, local) = last_mismatch.unwrap_or_default();
-        // The writer is ahead of the newest manifest in the control store:
-        // it flushed (or compacted, or deleted) and has not published yet,
-        // or publication is failing. Its tail is relative to a version no
-        // reader can have, so the strong read is impossible until the
-        // publication lands; serve the last published manifest instead,
-        // as every search did before #255, and say so. (A writer that is
-        // behind, e.g. restarting, is waited out with a 503 below.)
-        if writer > local && self.ingest_host.is_some() {
-            if let Some(base) = self.indexer.manifest_shared(namespace) {
-                if base.version < writer {
-                    let mut view = plain(base);
-                    view.fallback = Some(format!(
-                        "eventual: the writer of '{}' is at manifest version {writer}, which \
-                         is not published yet; searched published version {}",
-                        crate::tenant_relative(&namespace.0),
-                        view.base.version
-                    ));
-                    return Ok(Some(view));
-                }
-            }
-        }
-        Err(crate::api_error(
-            crate::ErrorCode::Unavailable,
-            &format!(
-                "strong consistency: the writer's unindexed tail of '{}' is relative to \
-                 manifest version {writer} but this node searches version {local} (a \
-                 publication is in progress or failing) — retry, or search with \
-                 \"consistency\": \"eventual\"",
-                crate::tenant_relative(&namespace.0)
-            ),
-        ))
+        // The writer and this node still disagree on the manifest version:
+        // the writer flushed (or compacted, or deleted) and has not
+        // published yet, it is behind (restarting), or publication is
+        // failing. Its tail is relative to a version this node cannot
+        // search, so serve the published manifest instead, as every search
+        // did before #255, and say so in `diagnostics.consistency_fallback`
+        // rather than failing a normal publication with a 503 (#690).
+        let Some(base) = self.indexer.manifest_shared(namespace) else {
+            return Ok(None);
+        };
+        let mut view = plain(base);
+        view.fallback = Some(format!(
+            "eventual: the writer of '{}' is at manifest version {writer} and this node \
+             searches version {local} (a publication is in progress or failing); \
+             searched published version {} without the unindexed tail",
+            crate::tenant_relative(&namespace.0),
+            view.base.version
+        ));
+        Ok(Some(view))
     }
 
     fn view_with_tail(
