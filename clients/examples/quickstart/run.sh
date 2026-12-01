@@ -34,8 +34,11 @@ else
   "$WORK/py/bin/pip" install -q "$WORK/pysrc"
 fi
 (cd "$WORK" && "$WORK/py/bin/python" "$HERE/python/quickstart.py")
-# The snippets docs/quickstart.md shows, against the same installed package (#687).
-(cd "$WORK" && "$WORK/py/bin/python" "$HERE/doc_snippets.py" "$CLIENTS/../docs/quickstart.md")
+# The snippets docs/quickstart.md shows, against the released package (#687). Checkout mode
+# skips them: the docs may already use API the pinned server image does not serve yet.
+if [ "$MODE" = published ]; then
+  (cd "$WORK" && "$WORK/py/bin/python" "$HERE/doc_snippets.py" "$CLIENTS/../docs/quickstart.md")
+fi
 fi
 
 if want typescript; then
