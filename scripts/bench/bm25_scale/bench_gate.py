@@ -71,6 +71,11 @@ def check_phase(path: Path, max_error_rate: float) -> Tuple[str, List[str]]:
     problems = []
     requests = d.get("requests") or 0
     errors = d.get("errors") or 0
+    if d.get("mode") == "closed_loop":
+        # A saturation phase (#698) pushes past the admission bounds on
+        # purpose: its 429 sheds are the measurement, not a failure. Any
+        # other error still fails it.
+        errors -= (d.get("errors_by_kind") or {}).get("429", 0)
     p50 = d.get("p50_ms")
     if requests <= 0:
         problems.append("no requests")
