@@ -3428,6 +3428,58 @@ pub fn segment_may_match(
     filter: &FilterClause,
     blooms: Option<&HashMap<String, BloomFilter>>,
 ) -> bool {
+    segment_filter_may_match(filter, blooms, None)
+}
+
+/// [`segment_may_match`] on a footer: its blooms prune `term`/`terms`, and
+/// its columnar filter stats (`Footer::filter_columns`) prune `range`
+/// (#702), so a time-bounded log query skips segments outside the window
+/// without hydrating them.
+pub fn footer_may_match(filter: &FilterClause, footer: &Footer) -> bool {
+    segment_filter_may_match(
+        filter,
+        footer.filter_blooms.as_ref(),
+        footer.filter_columns.as_deref(),
+    )
+}
+
+fn segment_filter_may_match(
+    filter: &FilterClause,
+    blooms: Option<&HashMap<String, BloomFilter>>,
+    columns: Option<&[FilterColumnMeta]>,
+) -> bool {
+    if let FilterClause::Range { range } = filter {
+        // Fields are OR'd by the evaluator, like `term`'s.
+        return match columns {
+            Some(columns) => {
+                range.is_empty()
+                    || range
+                        .iter()
+                        .any(|(field, bound)| range_may_match(columns, field, bound))
+            }
+            None => true, // no column stats (filters.bin segment) — cannot prune
+        };
+    }
+    if let FilterClause::Bool { bool: b } = filter {
+        for child in &b.must {
+            if !segment_filter_may_match(child, blooms, columns) {
+                return false;
+            }
+        }
+        // FilterApplier always intersects should when non-empty.
+        if !b.should.is_empty() && b.minimum_should_match > 0 {
+            let matching = b
+                .should
+                .iter()
+                .filter(|c| segment_filter_may_match(c, blooms, columns))
+                .count();
+            if matching < b.minimum_should_match {
+                return false;
+            }
+        }
+        // must_not cannot prove a segment has no matches.
+        return true;
+    }
     let Some(blooms) = blooms else {
         return true; // legacy footer — cannot prune
     };
@@ -3452,38 +3504,124 @@ pub fn segment_may_match(
                         None => values.iter().any(|v| unbloomed_field_may_match(v)),
                     })
         }
-        FilterClause::Bool { bool: b } => {
-            for child in &b.must {
-                if !segment_may_match(child, Some(blooms)) {
-                    return false;
-                }
-            }
-            // FilterApplier always intersects should when non-empty.
-            if !b.should.is_empty() && b.minimum_should_match > 0 {
-                let matching = b
-                    .should
-                    .iter()
-                    .filter(|c| segment_may_match(c, Some(blooms)))
-                    .count();
-                if matching < b.minimum_should_match {
-                    return false;
-                }
-            }
-            // must_not cannot prove a segment has no matches via bloom.
-            true
-        }
-        // A field with no bloom may still be a numeric column, so the
-        // absence of a bloom cannot prove the field is absent. A bloom
-        // answers "is this exact value present?", which says nothing about
-        // values that merely start with a prefix, so `prefix` and `glob`
-        // never prune.
-        FilterClause::Range { .. }
-        | FilterClause::MatchAll { .. }
+        // Handled above.
+        FilterClause::Range { .. } | FilterClause::Bool { .. } => true,
+        // A bloom answers "is this exact value present?", which says
+        // nothing about values that merely start with a prefix, so `prefix`
+        // and `glob` never prune.
+        FilterClause::MatchAll { .. }
         | FilterClause::Exists { .. }
         | FilterClause::GeoDistance { .. }
         | FilterClause::Prefix { .. }
         | FilterClause::Glob { .. } => true,
     }
+}
+
+/// Whether a segment with columnar filter `columns` could hold a value of
+/// `field` inside `bound`, judged from the per-segment column stats the way
+/// `kosha_segment::filter_eval` evaluates a range: the field's integer
+/// column if it has one, else its float column, else its string column,
+/// each looked up by exact name and then by [`base_field_name`]. A bound
+/// that does not parse as the column's type is ignored, as there. Unknown
+/// stats, or a field with no column, never prune.
+fn range_may_match(columns: &[FilterColumnMeta], field: &str, bound: &RangeBound) -> bool {
+    let find = |kind: FilterColumnKind| {
+        let named = |name: &str| columns.iter().find(|c| c.kind == kind && c.name == name);
+        named(field).or_else(|| {
+            let base = base_field_name(field);
+            (base.len() != field.len()).then(|| named(base)).flatten()
+        })
+    };
+    if let Some(column) = find(FilterColumnKind::Integer) {
+        integer_range_may_match(&column.stats, bound)
+    } else if let Some(column) = find(FilterColumnKind::Float) {
+        float_range_may_match(&column.stats, bound)
+    } else if let Some(column) = find(FilterColumnKind::String) {
+        string_range_may_match(&column.stats, bound)
+    } else {
+        true
+    }
+}
+
+fn integer_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool {
+    let (Some(FilterStatValue::Integer(min)), Some(FilterStatValue::Integer(max))) =
+        (&stats.min, &stats.max)
+    else {
+        return true;
+    };
+    let parse = |s: &Option<String>| s.as_ref().and_then(|s| s.trim().parse::<i64>().ok());
+    let mut lo = i64::MIN;
+    let mut hi = i64::MAX;
+    if let Some(b) = parse(&bound.gte) {
+        lo = lo.max(b);
+    }
+    if let Some(b) = parse(&bound.gt) {
+        match b.checked_add(1) {
+            Some(b) => lo = lo.max(b),
+            None => return false,
+        }
+    }
+    if let Some(b) = parse(&bound.lte) {
+        hi = hi.min(b);
+    }
+    if let Some(b) = parse(&bound.lt) {
+        match b.checked_sub(1) {
+            Some(b) => hi = hi.min(b),
+            None => return false,
+        }
+    }
+    lo <= hi && *max >= lo && *min <= hi
+}
+
+fn float_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool {
+    // `min`/`max` ignore NaN and infinities, and an infinity can pass a
+    // bound.
+    if stats.non_finite {
+        return true;
+    }
+    let as_f64 = |v: &Option<FilterStatValue>| match v {
+        Some(FilterStatValue::Float(f)) => Some(*f),
+        Some(FilterStatValue::Integer(i)) => Some(*i as f64),
+        _ => None,
+    };
+    let (Some(min), Some(max)) = (as_f64(&stats.min), as_f64(&stats.max)) else {
+        return true;
+    };
+    let parse = |s: &Option<String>| s.as_ref().and_then(|s| s.trim().parse::<f64>().ok());
+    !(parse(&bound.gte).is_some_and(|b| max < b)
+        || parse(&bound.gt).is_some_and(|b| max <= b)
+        || parse(&bound.lte).is_some_and(|b| min > b)
+        || parse(&bound.lt).is_some_and(|b| min >= b))
+}
+
+fn string_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool {
+    let (Some(FilterStatValue::String(min)), Some(FilterStatValue::String(max))) =
+        (&stats.min, &stats.max)
+    else {
+        return true;
+    };
+    // A list value is in range when one of its elements is (#206), and
+    // those elements are not bounded by the column's min/max. Only skip
+    // when the bounds prove no value is a list: every value's first byte
+    // lies between those of min and max, so when both fall on the same
+    // side of `[` and above ASCII whitespace (and below the lead bytes of
+    // Unicode whitespace) no value can start, even after trimming, with `[`.
+    let first = |s: &str| s.as_bytes().first().copied();
+    let list_free = match (first(min), first(max)) {
+        (Some(lo), Some(hi)) => {
+            ((b'!'..b'[').contains(&lo) && (b'!'..b'[').contains(&hi))
+                || ((b'\\'..0x80).contains(&lo) && (b'\\'..0x80).contains(&hi))
+        }
+        _ => false,
+    };
+    if !list_free {
+        return true;
+    }
+    let (min, max) = (min.as_str(), max.as_str());
+    !(bound.gte.as_deref().is_some_and(|b| max < b)
+        || bound.gt.as_deref().is_some_and(|b| max <= b)
+        || bound.lte.as_deref().is_some_and(|b| min > b)
+        || bound.lt.as_deref().is_some_and(|b| min >= b))
 }
 
 // ─── Manifest ──────────────────────────────────────────────────────────────
@@ -4685,7 +4823,8 @@ impl SearchQuery {
         self.knn.is_some() && !self.has_lexical_query()
     }
 
-    /// Whether a segment with these filter blooms could contribute a hit.
+    /// Whether a segment with this footer could contribute a hit, judged
+    /// from its filter blooms and column stats ([`footer_may_match`]).
     ///
     /// The top-level filter always applies. `knn.filter` only rules a
     /// segment out when the vector leg is the sole source of hits; next to
@@ -4695,15 +4834,15 @@ impl SearchQuery {
     /// Segment pruning is decided twice per request, once when choosing
     /// what to fetch from S3 and once when scoring. Both ask this, so they
     /// cannot disagree about which segments are in play.
-    pub fn segment_may_match_filters(&self, blooms: Option<&HashMap<String, BloomFilter>>) -> bool {
+    pub fn segment_may_match_filters(&self, footer: &Footer) -> bool {
         if let Some(ref filter) = self.filter {
-            if !segment_may_match(filter, blooms) {
+            if !footer_may_match(filter, footer) {
                 return false;
             }
         }
         if self.is_pure_knn() {
             if let Some(filter) = self.knn.as_ref().and_then(|knn| knn.filter.as_ref()) {
-                if !segment_may_match(filter, blooms) {
+                if !footer_may_match(filter, footer) {
                     return false;
                 }
             }
@@ -5834,6 +5973,175 @@ mod tests {
             segment_may_contain_terms(&missing, TermBloomMode::And, None),
             "legacy footer never pruned"
         );
+    }
+
+    fn range_footer(columns: Vec<(&str, FilterColumnKind, FilterColumnStats)>) -> Footer {
+        let mut footer: Footer = serde_json::from_value(serde_json::json!({
+            "segment_id": "s", "doc_count": 1, "total_field_length": 0,
+            "avg_field_length": 0.0, "bm25_params": {"k1": 1.2, "b": 0.75},
+            "created_at": ""}))
+        .unwrap();
+        footer.filter_blooms = Some(HashMap::new());
+        footer.filter_columns = Some(
+            columns
+                .into_iter()
+                .enumerate()
+                .map(|(id, (name, kind, stats))| FilterColumnMeta {
+                    name: name.into(),
+                    kind,
+                    id: id as u32,
+                    bytes: 0,
+                    stats,
+                })
+                .collect(),
+        );
+        footer
+    }
+
+    fn bounds(min: FilterStatValue, max: FilterStatValue) -> FilterColumnStats {
+        FilterColumnStats {
+            values: 2,
+            docs: 2,
+            distinct: 2,
+            min: Some(min),
+            max: Some(max),
+            non_finite: false,
+        }
+    }
+
+    fn range(json: serde_json::Value) -> FilterClause {
+        serde_json::from_value(serde_json::json!({ "range": json })).unwrap()
+    }
+
+    /// #702: `range` prunes a segment on its column stats, for every
+    /// column kind, and never when the stats cannot prove it.
+    #[test]
+    fn footer_may_match_prunes_range_on_column_stats() {
+        use FilterStatValue::{Float, Integer, String as Str};
+        let footer = range_footer(vec![
+            (
+                "@timestamp",
+                FilterColumnKind::String,
+                bounds(
+                    Str("2026-11-30T00:00:00Z".into()),
+                    Str("2026-11-30T23:59:59Z".into()),
+                ),
+            ),
+            (
+                "status",
+                FilterColumnKind::Integer,
+                bounds(Integer(200), Integer(404)),
+            ),
+            (
+                "size",
+                FilterColumnKind::Float,
+                bounds(Float(0.5), Float(10.0)),
+            ),
+            (
+                "level",
+                FilterColumnKind::String,
+                bounds(Str("debug".into()), Str("warn".into())),
+            ),
+        ]);
+        let may = |json| footer_may_match(&range(json), &footer);
+        // Dates (ISO strings).
+        assert!(may(
+            serde_json::json!({"@timestamp": {"gte": "2026-11-30T12:00:00Z"}})
+        ));
+        assert!(!may(
+            serde_json::json!({"@timestamp": {"gte": "2026-12-01T00:00:00Z"}})
+        ));
+        assert!(!may(
+            serde_json::json!({"@timestamp": {"gt": "2026-11-30T23:59:59Z"}})
+        ));
+        assert!(may(
+            serde_json::json!({"@timestamp": {"lte": "2026-11-30T00:00:00Z"}})
+        ));
+        assert!(!may(
+            serde_json::json!({"@timestamp": {"lt": "2026-11-30T00:00:00Z"}})
+        ));
+        assert!(!may(
+            serde_json::json!({"@timestamp.keyword": {"lt": "2026-11-01"}})
+        ));
+        // Integers, with `gt`/`lt` folded into inclusive bounds.
+        assert!(may(serde_json::json!({"status": {"gte": "404"}})));
+        assert!(!may(serde_json::json!({"status": {"gt": "404"}})));
+        assert!(!may(
+            serde_json::json!({"status": {"gte": "500", "lt": "600"}})
+        ));
+        assert!(!may(
+            serde_json::json!({"status": {"gte": "300", "lt": "300"}})
+        ));
+        assert!(
+            may(serde_json::json!({"status": {"gte": "not a number"}})),
+            "ignored bound"
+        );
+        // Floats.
+        assert!(may(serde_json::json!({"size": {"lte": "0.5"}})));
+        assert!(!may(serde_json::json!({"size": {"lt": "0.5"}})));
+        assert!(!may(serde_json::json!({"size": {"gt": "10"}})));
+        // Lowercase keywords.
+        assert!(!may(serde_json::json!({"level": {"gt": "x"}})));
+        assert!(may(
+            serde_json::json!({"level": {"gte": "info", "lte": "info"}})
+        ));
+        // Fields are OR'd; an absent field, or no stats, never prunes.
+        assert!(may(
+            serde_json::json!({"status": {"gt": "999"}, "size": {"lte": "1"}})
+        ));
+        assert!(may(serde_json::json!({"missing": {"gt": "1"}})));
+        let clause = range(serde_json::json!({"status": {"gt": "999"}}));
+        assert!(
+            segment_may_match(&clause, Some(&HashMap::new())),
+            "blooms alone"
+        );
+        // Inside bool: `must` prunes, `must_not` does not.
+        let must: FilterClause = serde_json::from_value(serde_json::json!({"bool": {
+            "must": [{"range": {"status": {"gte": "500"}}}]}}))
+        .unwrap();
+        assert!(!footer_may_match(&must, &footer));
+        let must_not: FilterClause = serde_json::from_value(serde_json::json!({"bool": {
+            "must_not": [{"range": {"status": {"gte": "0"}}}]}}))
+        .unwrap();
+        assert!(footer_may_match(&must_not, &footer));
+    }
+
+    /// Stats that cannot bound every value a range compares never prune:
+    /// a string column that may hold a list (its elements are compared,
+    /// not its text), a float column with non-finite values, or a bound
+    /// longer than the stats keep.
+    #[test]
+    fn footer_may_match_keeps_range_when_stats_cannot_prove_it() {
+        use FilterStatValue::{Float, String as Str};
+        for (min, max) in [
+            ("2026-01-01", "[\"zzz\"]"),
+            ("[\"a\"]", "x"),
+            (" [\"zzz\"]", "2026"),
+            ("", "2026"),
+            ("2026", "\u{a0}[\"zzz\"]"),
+        ] {
+            let footer = range_footer(vec![(
+                "tags",
+                FilterColumnKind::String,
+                bounds(Str(min.into()), Str(max.into())),
+            )]);
+            let clause = range(serde_json::json!({"tags": {"gte": "zz"}}));
+            assert!(footer_may_match(&clause, &footer), "{min:?}..{max:?}");
+        }
+        let mut stats = bounds(Float(0.0), Float(1.0));
+        stats.non_finite = true;
+        let footer = range_footer(vec![("x", FilterColumnKind::Float, stats)]);
+        assert!(footer_may_match(
+            &range(serde_json::json!({"x": {"gt": "5"}})),
+            &footer
+        ));
+        let mut stats = bounds(Str("a".into()), Str("b".into()));
+        stats.max = None;
+        let footer = range_footer(vec![("k", FilterColumnKind::String, stats)]);
+        assert!(footer_may_match(
+            &range(serde_json::json!({"k": {"gt": "c"}})),
+            &footer
+        ));
     }
 
     #[test]

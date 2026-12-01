@@ -5635,7 +5635,7 @@ impl Searcher {
                         SegmentReader::read_footer(&seg_dir).ok()
                     });
                     if let Some(footer) = footer.as_deref() {
-                        if !query.segment_may_match_filters(footer.filter_blooms.as_ref()) {
+                        if !query.segment_may_match_filters(footer) {
                             let status =
                                 kosha_segment::footer_vector_field_status(footer, &knn.field)
                                     .unwrap_or(VectorFieldStatus::Legacy { dim: None });
@@ -6148,7 +6148,7 @@ impl Searcher {
                     // cache entry. A segment the filter prunes is never
                     // opened by the scoring pass, so it is opened lexical-only.
                     let load_vectors = query_reads_vector_columns(query)
-                        && query.segment_may_match_filters(footer.filter_blooms.as_ref());
+                        && query.segment_may_match_filters(&footer);
                     let reader = self
                         .open_segment(
                             &namespace.0,
@@ -6578,7 +6578,7 @@ impl Searcher {
                     .map(std::borrow::Cow::Owned),
             };
             if let Some(footer) = footer.as_deref() {
-                if !query.segment_may_match_filters(footer.filter_blooms.as_ref()) {
+                if !query.segment_may_match_filters(footer) {
                     return Ok(None);
                 }
                 if let Some(mode) = term_prune {
@@ -21898,7 +21898,7 @@ mod columnar_eval_differential_tests {
         let s1_footer = m.segment_footer(&SegmentId("s1".into())).unwrap();
         let nowhere = (0..)
             .map(|i| q(serde_json::json!({"term": {"matterId": format!("no-such-matter-{i}")}})))
-            .find(|q| !q.segment_may_match_filters(s1_footer.filter_blooms.as_ref()))
+            .find(|q| !q.segment_may_match_filters(s1_footer))
             .unwrap();
         let want = Searcher::new(root.clone())
             .search(&ns, &m, &matter, None)
@@ -21917,6 +21917,96 @@ mod columnar_eval_differential_tests {
             searcher.search(&ns, &m, &nowhere, None).unwrap().total_hits,
             0
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #702: a time-bounded query reads only the segments whose
+    /// timestamp stats overlap its range. 100 one-day segments, a query on
+    /// one day: the other 99 are deleted locally, as on a query node that
+    /// never hydrated them, and the search still answers in full. (A text
+    /// query would still read their term stats for namespace BM25, #246.)
+    #[test]
+    fn range_filter_prunes_segments_outside_the_time_window() {
+        let root =
+            std::env::temp_dir().join(format!("kosha-q-702-range-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ns = NamespaceId("ns".into());
+        // ISO 8601 ordinal dates: `2026-043` is day 43.
+        let day = |s: u32| format!("2026-{:03}", s + 1);
+        let mut entries = Vec::new();
+        for s in 0..100u32 {
+            let id = SegmentId(format!("s{s:03}"));
+            let mut w = SegmentWriter::new(id.clone(), root.join("ns").join(&id.0))
+                .with_filters_write_version(2);
+            for d in 0..10u32 {
+                w.add_document(
+                    DocumentId(format!("s{s}-d{d}")),
+                    vec![
+                        Field::text("message", format!("request served {d}")),
+                        Field::date_val("@timestamp", format!("{}T{:02}:00:00Z", day(s), d)),
+                        Field::integer("status", if d % 2 == 0 { 200 } else { 500 }),
+                    ],
+                );
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            entries.push(ManifestEntry {
+                segment_id: id,
+                doc_count: 10,
+            });
+        }
+        let mut m = Manifest {
+            version: 1,
+            segments: entries,
+            segment_footers: Default::default(),
+            footer_crc32: Default::default(),
+            wal_checkpoint: 0,
+            wal_origin: None,
+            tombstones: Default::default(),
+            deletion_vectors: Default::default(),
+            schema: None,
+            retired: Default::default(),
+            shards: None,
+            branch: None,
+        };
+        for entry in &m.segments {
+            let footer = SegmentReader::read_footer(&root.join("ns").join(&entry.segment_id.0));
+            m.segment_footers
+                .insert(entry.segment_id.clone(), Arc::new(footer.unwrap()));
+        }
+        let target = 42;
+        let q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "", "max_results": 100, "exact_total_hits": true,
+            "sort": [{"@timestamp": {"order": "desc"}}],
+            "filter": {"bool": {"must": [
+                {"range": {"@timestamp": {"gte": format!("{}T00:00:00Z", day(target)),
+                                          "lt": format!("{}T00:00:00Z", day(target + 1))}}},
+                {"term": {"status": "500"}}]}},
+            "aggs": {"n": {"value_count": {"field": "status"}}}}))
+        .unwrap();
+        let admitted: Vec<_> = m
+            .segments
+            .iter()
+            .filter(|e| q.segment_may_match_filters(m.segment_footer(&e.segment_id).unwrap()))
+            .map(|e| e.segment_id.0.clone())
+            .collect();
+        assert_eq!(admitted, vec![format!("s{target:03}")]);
+        let want = Searcher::new(root.clone())
+            .search(&ns, &m, &q, None)
+            .unwrap();
+        assert_eq!(want.total_hits, 5, "vacuous query");
+        for entry in &m.segments {
+            if entry.segment_id.0 != admitted[0] {
+                std::fs::remove_dir_all(root.join("ns").join(&entry.segment_id.0)).unwrap();
+            }
+        }
+        let got = Searcher::new(root.clone())
+            .search(&ns, &m, &q, None)
+            .unwrap();
+        assert_eq!(summary(&got), summary(&want));
+        assert!(got
+            .results
+            .iter()
+            .all(|r| r.doc_id.0.starts_with(&format!("s{target}-"))));
         let _ = std::fs::remove_dir_all(&root);
     }
 

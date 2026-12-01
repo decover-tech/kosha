@@ -12965,7 +12965,7 @@ fn segment_search_hydration(
     let Some(footer) = footer.filter(|_| needs_bloom_check) else {
         return SegmentHydration::Scoring;
     };
-    let admitted = query.segment_may_match_filters(footer.filter_blooms.as_ref())
+    let admitted = query.segment_may_match_filters(footer)
         && term_prune.is_none_or(|(analysis, mode)| {
             kosha_query::segment_may_match_query_terms(analysis, mode, footer)
         });
