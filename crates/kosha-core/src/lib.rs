@@ -3436,11 +3436,50 @@ pub fn segment_may_match(
 /// (#702), so a time-bounded log query skips segments outside the window
 /// without hydrating them.
 pub fn footer_may_match(filter: &FilterClause, footer: &Footer) -> bool {
-    segment_filter_may_match(
-        filter,
-        footer.filter_blooms.as_ref(),
-        footer.filter_columns.as_deref(),
-    )
+    let columns = footer.filter_columns.as_deref();
+    // Hydrate a segment whose evaluation rejects the filter, so pruning
+    // never turns that HTTP 400 into zero hits.
+    if columns.is_some_and(|columns| has_numeric_pattern(filter, columns)) {
+        return true;
+    }
+    segment_filter_may_match(filter, footer.filter_blooms.as_ref(), columns)
+}
+
+/// Whether `filter` holds a `prefix`/`glob` on a field with a numeric but
+/// no string column, which `kosha_segment::filter_eval::check_filter_columns`
+/// rejects.
+fn has_numeric_pattern(filter: &FilterClause, columns: &[FilterColumnMeta]) -> bool {
+    let field = match filter {
+        FilterClause::Prefix { prefix } => &prefix.field,
+        FilterClause::Glob { glob } => &glob.field,
+        FilterClause::Bool { bool: b } => {
+            return b
+                .must
+                .iter()
+                .chain(&b.must_not)
+                .chain(&b.should)
+                .any(|child| has_numeric_pattern(child, columns));
+        }
+        _ => return false,
+    };
+    find_column(columns, field, FilterColumnKind::String).is_none()
+        && [FilterColumnKind::Integer, FilterColumnKind::Float]
+            .into_iter()
+            .any(|kind| find_column(columns, field, kind).is_some())
+}
+
+/// The `kind` column of `field`, by exact name and then by
+/// [`base_field_name`], as `kosha_segment::filter_eval::resolve_column`.
+fn find_column<'a>(
+    columns: &'a [FilterColumnMeta],
+    field: &str,
+    kind: FilterColumnKind,
+) -> Option<&'a FilterColumnMeta> {
+    let named = |name: &str| columns.iter().find(|c| c.kind == kind && c.name == name);
+    named(field).or_else(|| {
+        let base = base_field_name(field);
+        (base.len() != field.len()).then(|| named(base)).flatten()
+    })
 }
 
 fn segment_filter_may_match(
@@ -3525,13 +3564,7 @@ fn segment_filter_may_match(
 /// that does not parse as the column's type is ignored, as there. Unknown
 /// stats, or a field with no column, never prune.
 fn range_may_match(columns: &[FilterColumnMeta], field: &str, bound: &RangeBound) -> bool {
-    let find = |kind: FilterColumnKind| {
-        let named = |name: &str| columns.iter().find(|c| c.kind == kind && c.name == name);
-        named(field).or_else(|| {
-            let base = base_field_name(field);
-            (base.len() != field.len()).then(|| named(base)).flatten()
-        })
-    };
+    let find = |kind| find_column(columns, field, kind);
     if let Some(column) = find(FilterColumnKind::Integer) {
         integer_range_may_match(&column.stats, bound)
     } else if let Some(column) = find(FilterColumnKind::Float) {
@@ -3587,6 +3620,10 @@ fn float_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool 
     let (Some(min), Some(max)) = (as_f64(&stats.min), as_f64(&stats.max)) else {
         return true;
     };
+    // The footer is JSON, and serde_json's default float parsing can land
+    // an ULP off the written value; widen the bounds so a reloaded footer
+    // never prunes a segment holding its own min or max.
+    let (min, max) = (min.next_down().next_down(), max.next_up().next_up());
     let parse = |s: &Option<String>| s.as_ref().and_then(|s| s.trim().parse::<f64>().ok());
     !(parse(&bound.gte).is_some_and(|b| max < b)
         || parse(&bound.gt).is_some_and(|b| max <= b)
@@ -6078,8 +6115,8 @@ mod tests {
         );
         // Floats.
         assert!(may(serde_json::json!({"size": {"lte": "0.5"}})));
-        assert!(!may(serde_json::json!({"size": {"lt": "0.5"}})));
-        assert!(!may(serde_json::json!({"size": {"gt": "10"}})));
+        assert!(!may(serde_json::json!({"size": {"lt": "0.4999"}})));
+        assert!(!may(serde_json::json!({"size": {"gt": "10.001"}})));
         // Lowercase keywords.
         assert!(!may(serde_json::json!({"level": {"gt": "x"}})));
         assert!(may(
@@ -6135,6 +6172,38 @@ mod tests {
             &range(serde_json::json!({"x": {"gt": "5"}})),
             &footer
         ));
+        // A float bound one ULP inside the stats, as a JSON round trip of
+        // the footer can produce, still keeps the segment holding it.
+        let footer = range_footer(vec![(
+            "x",
+            FilterColumnKind::Float,
+            bounds(Float(0.1), Float(0.3_f64.next_down())),
+        )]);
+        assert!(footer_may_match(
+            &range(serde_json::json!({"x": {"gte": "0.3"}})),
+            &footer
+        ));
+        assert!(footer_may_match(
+            &range(serde_json::json!({"x": {"lte": 0.1_f64.next_down().to_string()}})),
+            &footer
+        ));
+        // A numeric `prefix`/`glob` is a 400 at evaluation, so a range in
+        // the same filter must not prune the segment that reports it.
+        let footer = range_footer(vec![(
+            "status",
+            FilterColumnKind::Integer,
+            bounds(FilterStatValue::Integer(200), FilterStatValue::Integer(299)),
+        )]);
+        for pattern in [
+            serde_json::json!({"prefix": {"status": "5"}}),
+            serde_json::json!({"glob": {"status": "5*"}}),
+        ] {
+            let clause: FilterClause = serde_json::from_value(serde_json::json!({
+                "bool": {"must": [{"range": {"status": {"gte": "500"}}}, pattern]}
+            }))
+            .unwrap();
+            assert!(footer_may_match(&clause, &footer), "{clause:?}");
+        }
         let mut stats = bounds(Str("a".into()), Str("b".into()));
         stats.max = None;
         let footer = range_footer(vec![("k", FilterColumnKind::String, stats)]);
