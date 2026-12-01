@@ -22320,6 +22320,25 @@ mod tests {
         let r = read(serde_json::json!({"path": "/docs/report.pdf", "field": "body", "page": 4}));
         assert!(r.starts_with("HTTP/1.1 404"), "{r}");
         assert!(r.contains("has 3 pages"), "{r}");
+
+        // The same file also stored whole: the path is ambiguous again.
+        let whole = IndexRequest {
+            namespace: NamespaceId("pages-ns".into()),
+            documents: vec![Document {
+                id: DocumentId("whole".into()),
+                fields: vec![
+                    Field::keyword("path", "/docs/report.pdf"),
+                    Field::text("body", "first page\nsecond page\nthird\n"),
+                ],
+            }],
+        };
+        let _ = send(
+            "POST /index HTTP/1.1\r\n",
+            &serde_json::to_vec(&whole).unwrap(),
+        );
+        let r = read(serde_json::json!({"path": "/docs/report.pdf", "field": "body", "page": 2}));
+        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+        assert!(r.contains("more than one document"), "{r}");
     }
 
     /// #693: `GET /v1/whoami` names the tenant and key and never echoes the

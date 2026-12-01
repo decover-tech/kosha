@@ -244,7 +244,7 @@ pub(crate) fn handle_read_with_ns(
             let path_field = req.path_field.as_deref().unwrap_or("path");
             let search = serde_json::json!({
                 "query_text": "",
-                "max_results": 2,
+                "max_results": 16,
                 "filter": {"term": {path_field: path}},
                 "source_includes": includes,
             });
@@ -262,7 +262,12 @@ pub(crate) fn handle_read_with_ns(
                 // A file `kosha_client.ingest` stored one document per page
                 // (`<id>_p<n>`, #684): the path names the file, and `page`
                 // picks its page document.
-                [first, ..] if page_sibling(first, 1).is_some() => {
+                [first, rest @ ..]
+                    if page_sibling(first, 1).is_some()
+                        && rest
+                            .iter()
+                            .all(|hit| page_sibling(hit, 1) == page_sibling(first, 1)) =>
+                {
                     let page = req.page.unwrap_or(1);
                     if page == 0 {
                         return invalid("`page` is 1-based and must be at least 1");
