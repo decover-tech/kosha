@@ -82,6 +82,9 @@ aws-lc-rs = { version = "=1.17.3", default-features = false, features = ["aws-lc
 # Certificate verification for the console's SMTP mailer (STARTTLS or
 # implicit TLS), the same OS-trust verifier reqwest already uses.
 rustls-platform-verifier = "=0.7.0"
+# XML tokenizer for SAML 2.0 SP metadata and assertions (#546). Pure Rust,
+# zero unsafe, already in the workspace lockfile.
+xmlparser = "0.13.6"
 
 # Cache writeback control (writeback.rs): start writing a freshly filled
 # cache range to disk without waiting, and `syncfs` before the pod reports

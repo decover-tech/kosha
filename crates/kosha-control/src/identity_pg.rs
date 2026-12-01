@@ -5,8 +5,8 @@
 
 use crate::api_keys::Scopes;
 use crate::identity::{
-    Credentials, EmailToken, IdentityStore, IdentityTx, LoginFlow, NewOrgKey, OrgApiKey, Session,
-    SsoConfig, TokenKind,
+    Credentials, EmailToken, IdentityStore, IdentityTx, LoginFlow, NewOrgKey, OrgApiKey, OrgDomain,
+    Session, SsoConfig, SsoProtocol, TokenKind,
 };
 use crate::orgs::{OrgError, Organization, Role, User, MAX_LIST};
 use crate::orgs_pg::{insert_error, parse_role, seconds, store_error, PgTx};
@@ -406,11 +406,25 @@ impl IdentityTx for PgTx<'_> {
 
     fn sso_config(&mut self, org_id: &str) -> Result<Option<SsoConfig>, OrgError> {
         let sql = format!(
-            "SELECT issuer, client_id, client_secret, allowed_domains, sso_required, {} \
+            "SELECT protocol, issuer, client_id, client_secret, sso_url, idp_certificates, \
+                    sp_encryption_key, sp_encryption_cert, allowed_domains, sso_required, {} \
              FROM kosha.org_sso WHERE org_id = $1",
             ms("updated_at")
         );
-        let row: Option<(String, String, String, String, bool, i64)> = self
+        type SsoRow = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            bool,
+            i64,
+        );
+        let row: Option<SsoRow> = self
             .rt
             .block_on(
                 sqlx::query_as(&sql)
@@ -418,36 +432,84 @@ impl IdentityTx for PgTx<'_> {
                     .fetch_optional(&mut *self.tx),
             )
             .map_err(store_error)?;
-        Ok(row.map(
-            |(issuer, client_id, secret, domains, sso_required, updated_at_ms)| SsoConfig {
-                org_id: org_id.to_string(),
+        row.map(
+            |(
+                protocol,
                 issuer,
                 client_id,
-                client_secret_sealed: secret,
-                allowed_domains: split_domains(&domains),
+                secret,
+                sso_url,
+                certs_json,
+                enc_key,
+                enc_cert,
+                domains,
                 sso_required,
                 updated_at_ms,
+            )| {
+                let protocol = SsoProtocol::parse(&protocol)
+                    .ok_or_else(|| OrgError::Store(format!("unknown SSO protocol '{protocol}'")))?;
+                let idp_certificates: Vec<String> = if certs_json.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&certs_json).map_err(|e| {
+                        OrgError::Store(format!("corrupt idp_certificates JSON: {e}"))
+                    })?
+                };
+                Ok(SsoConfig {
+                    org_id: org_id.to_string(),
+                    protocol,
+                    issuer,
+                    client_id,
+                    client_secret_sealed: secret,
+                    sso_url,
+                    idp_certificates,
+                    sp_encryption_key_sealed: (!enc_key.is_empty()).then_some(enc_key),
+                    sp_encryption_cert: (!enc_cert.is_empty()).then_some(enc_cert),
+                    allowed_domains: split_domains(&domains),
+                    sso_required,
+                    updated_at_ms,
+                })
             },
-        ))
+        )
+        .transpose()
     }
 
     fn put_sso_config(&mut self, c: &SsoConfig) -> Result<(), OrgError> {
+        let certs_json = if c.idp_certificates.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&c.idp_certificates)
+                .map_err(|e| OrgError::Store(format!("encode idp_certificates: {e}")))?
+        };
         self.rt
             .block_on(
                 sqlx::query(
-                    "INSERT INTO kosha.org_sso (org_id, issuer, client_id, client_secret, \
-                         allowed_domains, sso_required, updated_at) \
-                     VALUES ($1, $2, $3, $4, $5, $6, NOW()) \
-                     ON CONFLICT (org_id) DO UPDATE SET issuer = EXCLUDED.issuer, \
+                    "INSERT INTO kosha.org_sso (org_id, protocol, issuer, client_id, \
+                         client_secret, sso_url, idp_certificates, sp_encryption_key, \
+                         sp_encryption_cert, allowed_domains, sso_required, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW()) \
+                     ON CONFLICT (org_id) DO UPDATE SET \
+                         protocol = EXCLUDED.protocol, \
+                         issuer = EXCLUDED.issuer, \
                          client_id = EXCLUDED.client_id, \
                          client_secret = EXCLUDED.client_secret, \
+                         sso_url = EXCLUDED.sso_url, \
+                         idp_certificates = EXCLUDED.idp_certificates, \
+                         sp_encryption_key = EXCLUDED.sp_encryption_key, \
+                         sp_encryption_cert = EXCLUDED.sp_encryption_cert, \
                          allowed_domains = EXCLUDED.allowed_domains, \
-                         sso_required = EXCLUDED.sso_required, updated_at = NOW()",
+                         sso_required = EXCLUDED.sso_required, \
+                         updated_at = NOW()",
                 )
                 .bind(&c.org_id)
+                .bind(c.protocol.as_str())
                 .bind(&c.issuer)
                 .bind(&c.client_id)
                 .bind(&c.client_secret_sealed)
+                .bind(&c.sso_url)
+                .bind(&certs_json)
+                .bind(c.sp_encryption_key_sealed.as_deref().unwrap_or(""))
+                .bind(c.sp_encryption_cert.as_deref().unwrap_or(""))
                 .bind(c.allowed_domains.join(","))
                 .bind(c.sso_required)
                 .execute(&mut *self.tx),
@@ -462,6 +524,120 @@ impl IdentityTx for PgTx<'_> {
                 sqlx::query("DELETE FROM kosha.org_sso WHERE org_id = $1")
                     .bind(org_id)
                     .execute(&mut *self.tx),
+            )
+            .map(|r| r.rows_affected() > 0)
+            .map_err(store_error)
+    }
+
+    fn org_domains(&mut self, org_id: &str) -> Result<Vec<OrgDomain>, OrgError> {
+        let sql = format!(
+            "SELECT domain, verification_token, {}, {} \
+             FROM kosha.org_domains WHERE org_id = $1 ORDER BY domain",
+            ms("verified_at"),
+            ms("created_at")
+        );
+        let rows: Vec<(String, String, Option<i64>, i64)> = self
+            .rt
+            .block_on(sqlx::query_as(&sql).bind(org_id).fetch_all(&mut *self.tx))
+            .map_err(store_error)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(domain, verification_token, verified_at_ms, created_at_ms)| OrgDomain {
+                    org_id: org_id.to_string(),
+                    domain,
+                    verification_token,
+                    verified_at_ms,
+                    created_at_ms,
+                },
+            )
+            .collect())
+    }
+
+    fn org_domain(&mut self, org_id: &str, domain: &str) -> Result<Option<OrgDomain>, OrgError> {
+        let sql = format!(
+            "SELECT verification_token, {}, {} \
+             FROM kosha.org_domains WHERE org_id = $1 AND domain = $2",
+            ms("verified_at"),
+            ms("created_at")
+        );
+        let row: Option<(String, Option<i64>, i64)> = self
+            .rt
+            .block_on(
+                sqlx::query_as(&sql)
+                    .bind(org_id)
+                    .bind(domain)
+                    .fetch_optional(&mut *self.tx),
+            )
+            .map_err(store_error)?;
+        Ok(row.map(
+            |(verification_token, verified_at_ms, created_at_ms)| OrgDomain {
+                org_id: org_id.to_string(),
+                domain: domain.to_string(),
+                verification_token,
+                verified_at_ms,
+                created_at_ms,
+            },
+        ))
+    }
+
+    fn put_org_domain(&mut self, domain: &OrgDomain) -> Result<(), OrgError> {
+        self.rt
+            .block_on(
+                sqlx::query(
+                    "INSERT INTO kosha.org_domains \
+                         (org_id, domain, verification_token, verified_at, created_at) \
+                     VALUES ($1, $2, $3, to_timestamp($4), to_timestamp($5)) \
+                     ON CONFLICT (org_id, domain) DO UPDATE SET \
+                         verification_token = EXCLUDED.verification_token, \
+                         verified_at = EXCLUDED.verified_at",
+                )
+                .bind(&domain.org_id)
+                .bind(&domain.domain)
+                .bind(&domain.verification_token)
+                .bind(domain.verified_at_ms.map(seconds))
+                .bind(seconds(domain.created_at_ms))
+                .execute(&mut *self.tx),
+            )
+            .map(|_| ())
+            .map_err(store_error)
+    }
+
+    fn delete_org_domain(&mut self, org_id: &str, domain: &str) -> Result<bool, OrgError> {
+        self.rt
+            .block_on(
+                sqlx::query("DELETE FROM kosha.org_domains WHERE org_id = $1 AND domain = $2")
+                    .bind(org_id)
+                    .bind(domain)
+                    .execute(&mut *self.tx),
+            )
+            .map(|r| r.rows_affected() > 0)
+            .map_err(store_error)
+    }
+
+    fn record_saml_replay(
+        &mut self,
+        org_id: &str,
+        assertion_id: &str,
+        expires_at_ms: i64,
+    ) -> Result<bool, OrgError> {
+        self.rt
+            .block_on(
+                sqlx::query("DELETE FROM kosha.saml_replays WHERE expires_at < NOW()")
+                    .execute(&mut *self.tx),
+            )
+            .map_err(store_error)?;
+        self.rt
+            .block_on(
+                sqlx::query(
+                    "INSERT INTO kosha.saml_replays (org_id, assertion_id, expires_at) \
+                     VALUES ($1, $2, to_timestamp($3)) \
+                     ON CONFLICT (org_id, assertion_id) DO NOTHING",
+                )
+                .bind(org_id)
+                .bind(assertion_id)
+                .bind(seconds(expires_at_ms))
+                .execute(&mut *self.tx),
             )
             .map(|r| r.rows_affected() > 0)
             .map_err(store_error)

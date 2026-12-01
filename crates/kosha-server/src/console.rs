@@ -50,19 +50,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kosha_control::identity::{
-    self, ExternalIdentity, IdentityStore, LoginError, LoginFlow, Session, SignUp, SsoSettings,
+    self, ExternalIdentity, IdentityStore, LoginError, LoginFlow, Session, SignUp, SsoProtocol,
+    SsoSettings,
 };
 use kosha_control::orgs::{self, Actor, OrgError, Role};
 use kosha_control::Scopes;
 use serde_json::{json, Value};
 
 use crate::console_crypto::{constant_time_eq, pkce_challenge, random_url_token, SecretKey};
+use crate::console_dns::{DnsTxtResolver, SystemDnsResolver};
 use crate::console_oauth::{self, AuthRequest, Discovery, GitHub, Google, OidcClient};
 use crate::mailer::Mailer;
 use crate::{http, url_decode, AppState};
 
 pub(crate) const SESSION_COOKIE: &str = "kosha_session";
 const OAUTH_COOKIE: &str = "kosha_oauth";
+#[allow(dead_code)] // TODO(#546): used once SAML ACS route is wired up.
+const SAML_COOKIE: &str = "kosha_saml";
 pub(crate) const CSRF_HEADER: &str = "x-kosha-console";
 /// How long a started OAuth/SSO sign-in may take.
 const LOGIN_FLOW_TTL_MS: i64 = 10 * 60 * 1000;
@@ -218,6 +222,8 @@ pub(crate) struct Console {
     google: Option<Google>,
     github: Option<GitHub>,
     oidc: OidcClient,
+    #[allow(dead_code)] // TODO(#546): used once domain verification routes are wired up.
+    dns: Arc<dyn DnsTxtResolver>,
     limiter: RateLimiter,
     client_ip_header: Option<String>,
     /// Accept `http://` OIDC issuers (tests with a local fake provider).
@@ -248,6 +254,7 @@ impl Console {
             google: None,
             github: None,
             oidc: OidcClient::new(),
+            dns: Arc::new(SystemDnsResolver::new()),
             limiter: RateLimiter::new(),
             client_ip_header: None,
             allow_http_issuers: false,
@@ -287,6 +294,13 @@ impl Console {
     pub(crate) fn with_signup(mut self, on: bool, domains: &[&str]) -> Self {
         self.signup = on;
         self.signup_domains = domains.iter().map(|d| d.to_string()).collect();
+        self
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn with_dns(mut self, dns: Arc<dyn DnsTxtResolver>) -> Self {
+        self.dns = dns;
         self
     }
 
@@ -369,6 +383,7 @@ impl Console {
             google,
             github,
             oidc: OidcClient::new(),
+            dns: Arc::new(SystemDnsResolver::new()),
             limiter: RateLimiter::new(),
             client_ip_header: env("KOSHA_CONSOLE_CLIENT_IP_HEADER").map(|h| h.to_ascii_lowercase()),
             allow_http_issuers: false,
@@ -480,6 +495,21 @@ fn oauth_cookie(state: &str) -> String {
     format!(
         "{OAUTH_COOKIE}={state}; Path=/v1/console; HttpOnly; Secure; SameSite=Lax; Max-Age={}",
         LOGIN_FLOW_TTL_MS / 1000
+    )
+}
+
+#[allow(dead_code)] // TODO(#546): used once SAML ACS route is wired up.
+fn saml_cookie(state: &str) -> String {
+    format!(
+        "{SAML_COOKIE}={state}; Path=/v1/console/sso/saml/acs; HttpOnly; Secure; SameSite=None; Max-Age={}",
+        LOGIN_FLOW_TTL_MS / 1000
+    )
+}
+
+#[allow(dead_code)] // TODO(#546): used once SAML ACS route is wired up.
+fn clear_saml_cookie() -> String {
+    format!(
+        "{SAML_COOKIE}=; Path=/v1/console/sso/saml/acs; HttpOnly; Secure; SameSite=None; Max-Age=0"
     )
 }
 
@@ -1702,11 +1732,16 @@ impl Ctx<'_> {
             actor,
             org,
             &SsoSettings {
+                protocol: SsoProtocol::Oidc,
                 // Exactly as the provider declares it: ID tokens carry this
                 // `iss` (with or without a trailing '/').
                 issuer: discovery.issuer,
                 client_id: client_id.to_string(),
                 client_secret_sealed: secret.map(|s| key.seal(org, s)),
+                sso_url: String::new(),
+                idp_certificates: Vec::new(),
+                sp_encryption_key_sealed: None,
+                sp_encryption_cert: None,
                 allowed_domains: domains,
                 sso_required: required_sso,
             },

@@ -283,6 +283,12 @@ async fn migrate_once(pool: &sqlx::PgPool) -> Result<(), (sqlx::Error, &'static 
         .execute(&mut *tx)
         .await
         .map_err(|e| (e, "migration 012 failed"))?;
+    // SAML 2.0 SSO, replay protection, and verified domains (#546); additive.
+    let migration = include_str!("../migrations/013_saml_and_verified_domains.sql");
+    sqlx::raw_sql(migration)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| (e, "migration 013 failed"))?;
     tx.commit().await.map_err(|e| (e, FAILED))
 }
 

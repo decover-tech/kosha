@@ -200,16 +200,67 @@ pub struct Session {
     pub revoked: bool,
 }
 
-/// An organization's OIDC single sign-on.
+/// Single sign-on protocol for an organization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SsoProtocol {
+    #[default]
+    Oidc,
+    Saml,
+}
+
+impl SsoProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SsoProtocol::Oidc => "oidc",
+            SsoProtocol::Saml => "saml",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<SsoProtocol> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "oidc" | "" => Some(SsoProtocol::Oidc),
+            "saml" => Some(SsoProtocol::Saml),
+            _ => None,
+        }
+    }
+}
+
+/// Prefix of the DNS TXT record value that proves domain ownership (#546).
+pub const DOMAIN_VERIFY_PREFIX: &str = "kosha-domain-verify=";
+
+/// A domain registered to an organization for SSO verification (#546).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OrgDomain {
+    pub org_id: String,
+    pub domain: String,
+    pub verification_token: String,
+    pub verified_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+}
+
+/// An organization's OIDC or SAML 2.0 single sign-on configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SsoConfig {
     pub org_id: String,
+    pub protocol: SsoProtocol,
+    /// OIDC issuer URL or SAML IdP EntityID.
     pub issuer: String,
+    /// OIDC client id (empty for SAML).
     pub client_id: String,
-    /// The client secret sealed by the server (`KOSHA_CONSOLE_SECRET_KEY`).
-    /// This module never sees it in the clear.
+    /// OIDC client secret sealed by the server (`KOSHA_CONSOLE_SECRET_KEY`).
+    /// This module never sees it in the clear. Empty for SAML.
     pub client_secret_sealed: String,
+    /// SAML IdP SingleSignOnService URL (empty for OIDC).
+    pub sso_url: String,
+    /// SAML IdP X.509 signing certificates (PEM or base64 DER). Empty for OIDC.
+    pub idp_certificates: Vec<String>,
+    /// Optional SAML SP decryption private key (sealed PKCS#8 DER base64).
+    pub sp_encryption_key_sealed: Option<String>,
+    /// Optional SAML SP decryption X.509 certificate (base64 DER / PEM).
+    pub sp_encryption_cert: Option<String>,
     /// Lowercase; empty: no just-in-time accounts or memberships.
+    /// Effective only for domains also verified in `org_domains`.
     pub allowed_domains: Vec<String>,
     pub sso_required: bool,
     pub updated_at_ms: i64,
@@ -312,6 +363,18 @@ pub trait IdentityTx: OrgTx {
     fn sso_config(&mut self, org_id: &str) -> Result<Option<SsoConfig>, OrgError>;
     fn put_sso_config(&mut self, config: &SsoConfig) -> Result<(), OrgError>;
     fn delete_sso_config(&mut self, org_id: &str) -> Result<bool, OrgError>;
+    fn org_domains(&mut self, org_id: &str) -> Result<Vec<OrgDomain>, OrgError>;
+    fn org_domain(&mut self, org_id: &str, domain: &str) -> Result<Option<OrgDomain>, OrgError>;
+    fn put_org_domain(&mut self, domain: &OrgDomain) -> Result<(), OrgError>;
+    fn delete_org_domain(&mut self, org_id: &str, domain: &str) -> Result<bool, OrgError>;
+    /// Record a seen SAML assertion ID until `expires_at_ms`. Returns `true`
+    /// if it was newly inserted, `false` if it was already recorded (replay).
+    fn record_saml_replay(
+        &mut self,
+        org_id: &str,
+        assertion_id: &str,
+        expires_at_ms: i64,
+    ) -> Result<bool, OrgError>;
     fn insert_login_flow(&mut self, state_hash: &str, flow: &LoginFlow) -> Result<(), OrgError>;
     /// Remove the flow and return it (single use). Expiry is the caller's.
     fn take_login_flow(&mut self, state_hash: &str) -> Result<Option<LoginFlow>, OrgError>;
@@ -975,8 +1038,15 @@ pub fn sso_login(
             )?;
             return Ok(user);
         }
-        let in_domain =
-            !config.allowed_domains.is_empty() && domain_allowed(&email, &config.allowed_domains);
+        let verified_domains: Vec<String> = tx
+            .org_domains(org_id)?
+            .into_iter()
+            .filter(|d| d.verified_at_ms.is_some())
+            .map(|d| d.domain)
+            .collect();
+        let email_dom = email_domain(&email);
+        let in_domain = config.allowed_domains.iter().any(|d| d == email_dom)
+            && verified_domains.iter().any(|d| d == email_dom);
         if tx.user_by_email(&email)?.is_some() || !in_domain {
             return Err(OrgError::Forbidden(
                 "no Kosha account is connected to this single sign-on account; sign in \
@@ -1063,41 +1133,96 @@ pub fn org_by_slug(store: &dyn IdentityStore, slug: &str) -> Result<Organization
 
 // ── SSO configuration ───────────────────────────────────────────────────────
 
+/// Validate and normalize a DNS domain name for `allowed_domains` or
+/// `org_domains`.
+pub fn check_domain(raw: &str) -> Result<String, OrgError> {
+    let domain = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    let ok = !domain.is_empty()
+        && domain.len() <= 253
+        && domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if !ok {
+        return Err(OrgError::Invalid(format!("invalid domain '{domain}'")));
+    }
+    Ok(domain)
+}
+
 /// The SSO settings an owner or admin submits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SsoSettings {
+    pub protocol: SsoProtocol,
+    /// OIDC issuer URL or SAML IdP EntityID.
     pub issuer: String,
+    /// OIDC client id (ignored for SAML).
     pub client_id: String,
-    /// Sealed client secret; `None` keeps the stored one.
+    /// Sealed OIDC client secret; `None` keeps the stored one.
     pub client_secret_sealed: Option<String>,
+    /// SAML IdP SingleSignOnService URL (ignored for OIDC).
+    pub sso_url: String,
+    /// SAML IdP X.509 signing certificates (ignored for OIDC).
+    pub idp_certificates: Vec<String>,
+    /// Optional SAML SP decryption private key (sealed); `None` keeps stored.
+    pub sp_encryption_key_sealed: Option<String>,
+    /// Optional SAML SP decryption certificate; `None` keeps stored.
+    pub sp_encryption_cert: Option<String>,
     pub allowed_domains: Vec<String>,
     pub sso_required: bool,
 }
 
-fn check_sso_settings(settings: &SsoSettings) -> Result<Vec<String>, OrgError> {
-    let issuer = settings.issuer.trim();
-    let https = issuer.starts_with("https://");
-    let local = issuer.starts_with("http://127.0.0.1") || issuer.starts_with("http://localhost");
-    if !(https || local) || issuer.len() > 500 || issuer.chars().any(char::is_whitespace) {
-        return Err(OrgError::Invalid(
-            "'issuer' must be an https:// URL (the OIDC issuer identifier)".into(),
-        ));
+fn check_https_or_local(field_name: &str, raw: &str) -> Result<String, OrgError> {
+    let url = raw.trim();
+    let https = url.starts_with("https://");
+    let local = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost");
+    if !(https || local) || url.len() > 500 || url.chars().any(char::is_whitespace) {
+        return Err(OrgError::Invalid(format!(
+            "'{field_name}' must be an https:// URL"
+        )));
     }
-    check_text("client_id", &settings.client_id, 500, true)?;
+    Ok(url.to_string())
+}
+
+fn check_sso_settings(settings: &SsoSettings) -> Result<Vec<String>, OrgError> {
+    match settings.protocol {
+        SsoProtocol::Oidc => {
+            check_https_or_local("issuer", &settings.issuer)?;
+            check_text("client_id", &settings.client_id, 500, true)?;
+        }
+        SsoProtocol::Saml => {
+            let issuer = settings.issuer.trim();
+            if issuer.is_empty() || issuer.len() > 500 || issuer.chars().any(char::is_whitespace) {
+                return Err(OrgError::Invalid(
+                    "'issuer' (IdP EntityID) must be a non-empty URI without whitespace".into(),
+                ));
+            }
+            check_https_or_local("sso_url", &settings.sso_url)?;
+            if settings.idp_certificates.is_empty() {
+                return Err(OrgError::Invalid(
+                    "at least one IdP signing certificate is required for SAML".into(),
+                ));
+            }
+            if settings.idp_certificates.len() > 10 {
+                return Err(OrgError::Invalid(
+                    "at most 10 IdP signing certificates".into(),
+                ));
+            }
+            for cert in &settings.idp_certificates {
+                if cert.trim().is_empty() || cert.len() > 16_384 {
+                    return Err(OrgError::Invalid("invalid IdP signing certificate".into()));
+                }
+            }
+        }
+    }
     let mut domains = Vec::new();
     for domain in &settings.allowed_domains {
-        let domain = domain.trim().to_ascii_lowercase();
-        let ok = !domain.is_empty()
-            && domain.len() <= 253
-            && domain.contains('.')
-            && domain
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-        if !ok {
-            return Err(OrgError::Invalid(format!(
-                "invalid domain in 'allowed_domains': '{domain}'"
-            )));
-        }
+        let domain = check_domain(domain)?;
         if !domains.contains(&domain) {
             domains.push(domain);
         }
@@ -1149,22 +1274,67 @@ pub fn put_sso_config(
             ));
         }
         let issuer = settings.issuer.trim().to_string();
-        let client_id = settings.client_id.trim().to_string();
-        // A different provider or client: the identities and sessions the
-        // old one vouched for go, and the stored secret is never sent to
-        // the new one (it was entered for the old).
-        let provider_changed = current
-            .as_ref()
-            .is_some_and(|c| c.issuer != issuer || c.client_id != client_id);
-        let secret = match (&settings.client_secret_sealed, &current) {
-            (Some(sealed), _) => sealed.clone(),
-            (None, Some(_)) if provider_changed => {
-                return Err(OrgError::Invalid(
-                    "a new 'client_secret' is required when the issuer or client id changes".into(),
-                ))
-            }
-            (None, Some(current)) => current.client_secret_sealed.clone(),
-            (None, None) => return Err(OrgError::Invalid("missing 'client_secret'".into())),
+        let client_id = match settings.protocol {
+            SsoProtocol::Oidc => settings.client_id.trim().to_string(),
+            SsoProtocol::Saml => String::new(),
+        };
+        let sso_url = match settings.protocol {
+            SsoProtocol::Oidc => String::new(),
+            SsoProtocol::Saml => settings.sso_url.trim().to_string(),
+        };
+        let idp_certificates = match settings.protocol {
+            SsoProtocol::Oidc => Vec::new(),
+            SsoProtocol::Saml => settings
+                .idp_certificates
+                .iter()
+                .map(|c| c.trim().to_string())
+                .collect(),
+        };
+        // A different protocol, provider or client: the identities and
+        // sessions the old one vouched for go, and the stored OIDC secret is
+        // never sent to the new one (it was entered for the old).
+        let provider_changed = current.as_ref().is_some_and(|c| {
+            c.protocol != settings.protocol
+                || c.issuer != issuer
+                || (settings.protocol == SsoProtocol::Oidc && c.client_id != client_id)
+        });
+        let secret = match settings.protocol {
+            SsoProtocol::Oidc => match (&settings.client_secret_sealed, &current) {
+                (Some(sealed), _) => sealed.clone(),
+                (None, Some(_)) if provider_changed => {
+                    return Err(OrgError::Invalid(
+                        "a new 'client_secret' is required when the issuer or client id changes"
+                            .into(),
+                    ))
+                }
+                (None, Some(current)) => current.client_secret_sealed.clone(),
+                (None, None) => return Err(OrgError::Invalid("missing 'client_secret'".into())),
+            },
+            SsoProtocol::Saml => String::new(),
+        };
+        let (sp_encryption_key_sealed, sp_encryption_cert) = match settings.protocol {
+            SsoProtocol::Oidc => (None, None),
+            SsoProtocol::Saml => match (
+                &settings.sp_encryption_key_sealed,
+                &settings.sp_encryption_cert,
+            ) {
+                (Some(k), Some(c)) => (Some(k.clone()), Some(c.clone())),
+                (None, None) => current
+                    .as_ref()
+                    .filter(|c| c.protocol == SsoProtocol::Saml)
+                    .map(|c| {
+                        (
+                            c.sp_encryption_key_sealed.clone(),
+                            c.sp_encryption_cert.clone(),
+                        )
+                    })
+                    .unwrap_or((None, None)),
+                _ => {
+                    return Err(OrgError::Invalid(
+                        "both SP encryption key and certificate must be set together".into(),
+                    ))
+                }
+            },
         };
         let unlinked = if provider_changed {
             reset_sso(tx, org_id)?
@@ -1173,9 +1343,14 @@ pub fn put_sso_config(
         };
         let config = SsoConfig {
             org_id: org_id.to_string(),
+            protocol: settings.protocol,
             issuer: issuer.clone(),
             client_id: client_id.clone(),
             client_secret_sealed: secret,
+            sso_url,
+            idp_certificates,
+            sp_encryption_key_sealed,
+            sp_encryption_cert,
             allowed_domains: domains.clone(),
             sso_required: settings.sso_required,
             updated_at_ms: now_ms(),
@@ -1189,8 +1364,10 @@ pub fn put_sso_config(
             "organization",
             org_id,
             serde_json::json!({
+                "protocol": config.protocol.as_str(),
                 "issuer": config.issuer,
                 "client_id": config.client_id,
+                "sso_url": config.sso_url,
                 "allowed_domains": config.allowed_domains,
                 "sso_required": config.sso_required,
                 "client_secret_changed": settings.client_secret_sealed.is_some(),
@@ -1198,6 +1375,159 @@ pub fn put_sso_config(
             }),
         )?;
         Ok(config)
+    })
+}
+
+// ── Verified domains (#546) ─────────────────────────────────────────────────
+
+/// List an organization's registered domains (verified and pending).
+pub fn list_org_domains(
+    store: &dyn IdentityStore,
+    actor: &Actor,
+    org_id: &str,
+) -> Result<Vec<OrgDomain>, OrgError> {
+    run(store, |tx| {
+        require_org(tx, org_id, false)?;
+        authorize(tx, actor, org_id, Permission::ManageSso)?;
+        tx.org_domains(org_id)
+    })
+}
+
+/// Register a domain for ownership verification. Idempotent: if the domain is
+/// already registered for this organization, returns the existing record
+/// without rotating its verification token.
+pub fn add_org_domain(
+    store: &dyn IdentityStore,
+    actor: &Actor,
+    org_id: &str,
+    domain: &str,
+) -> Result<OrgDomain, OrgError> {
+    let domain = check_domain(domain)?;
+    run(store, |tx| {
+        require_org(tx, org_id, true)?;
+        authorize(tx, actor, org_id, Permission::ManageSso)?;
+        if let Some(existing) = tx.org_domain(org_id, &domain)? {
+            return Ok(existing);
+        }
+        if tx.org_domains(org_id)?.len() >= 50 {
+            return Err(OrgError::Invalid(
+                "an organization can have at most 50 domains".into(),
+            ));
+        }
+        let record = OrgDomain {
+            org_id: org_id.to_string(),
+            domain: domain.clone(),
+            verification_token: format!("{DOMAIN_VERIFY_PREFIX}{}", &new_token()[..32]),
+            verified_at_ms: None,
+            created_at_ms: now_ms(),
+        };
+        tx.put_org_domain(&record)?;
+        audit(
+            tx,
+            actor,
+            Some(org_id),
+            "domain.added",
+            "domain",
+            &domain,
+            serde_json::json!({}),
+        )?;
+        Ok(record)
+    })
+}
+
+/// Fetch one registered domain of an organization (for DNS verification).
+pub fn get_org_domain(
+    store: &dyn IdentityStore,
+    actor: &Actor,
+    org_id: &str,
+    domain: &str,
+) -> Result<OrgDomain, OrgError> {
+    let domain = check_domain(domain)?;
+    run(store, |tx| {
+        require_org(tx, org_id, false)?;
+        authorize(tx, actor, org_id, Permission::ManageSso)?;
+        tx.org_domain(org_id, &domain)?
+            .ok_or_else(|| OrgError::NotFound(format!("domain '{domain}' is not registered")))
+    })
+}
+
+/// Mark a registered domain as verified after DNS TXT ownership check passed.
+pub fn mark_domain_verified(
+    store: &dyn IdentityStore,
+    actor: &Actor,
+    org_id: &str,
+    domain: &str,
+) -> Result<OrgDomain, OrgError> {
+    let domain = check_domain(domain)?;
+    run(store, |tx| {
+        require_org(tx, org_id, true)?;
+        authorize(tx, actor, org_id, Permission::ManageSso)?;
+        let mut record = tx
+            .org_domain(org_id, &domain)?
+            .ok_or_else(|| OrgError::NotFound(format!("domain '{domain}' is not registered")))?;
+        if record.verified_at_ms.is_none() {
+            record.verified_at_ms = Some(now_ms());
+            tx.put_org_domain(&record)?;
+            audit(
+                tx,
+                actor,
+                Some(org_id),
+                "domain.verified",
+                "domain",
+                &domain,
+                serde_json::json!({}),
+            )?;
+        }
+        Ok(record)
+    })
+}
+
+/// Remove a registered domain from an organization.
+pub fn delete_org_domain(
+    store: &dyn IdentityStore,
+    actor: &Actor,
+    org_id: &str,
+    domain: &str,
+) -> Result<bool, OrgError> {
+    let domain = check_domain(domain)?;
+    run(store, |tx| {
+        require_org(tx, org_id, true)?;
+        authorize(tx, actor, org_id, Permission::ManageSso)?;
+        let removed = tx.delete_org_domain(org_id, &domain)?;
+        if removed {
+            audit(
+                tx,
+                actor,
+                Some(org_id),
+                "domain.removed",
+                "domain",
+                &domain,
+                serde_json::json!({}),
+            )?;
+        }
+        Ok(removed)
+    })
+}
+
+/// Record a SAML assertion ID for replay protection (#546). Returns an error
+/// if this assertion ID has already been processed for `org_id`.
+pub fn check_and_record_saml_replay(
+    store: &dyn IdentityStore,
+    org_id: &str,
+    assertion_id: &str,
+    expires_at_ms: i64,
+) -> Result<(), OrgError> {
+    if assertion_id.trim().is_empty() || assertion_id.len() > 512 {
+        return Err(OrgError::Invalid("invalid SAML assertion ID".into()));
+    }
+    run(store, |tx| {
+        let fresh = tx.record_saml_replay(org_id, assertion_id, expires_at_ms)?;
+        if !fresh {
+            return Err(OrgError::Invalid(
+                "this SAML assertion has already been used; start a new sign-in".into(),
+            ));
+        }
+        Ok(())
     })
 }
 
@@ -1633,6 +1963,8 @@ pub struct MemoryIdentity {
     sessions: Vec<(String, Session)>,
     identities: Vec<(String, String, String)>,
     sso: Vec<SsoConfig>,
+    domains: Vec<OrgDomain>,
+    saml_replays: Vec<(String, String, i64)>,
     flows: Vec<(String, LoginFlow)>,
     keys: Vec<MemKey>,
 }
@@ -1826,6 +2158,67 @@ impl IdentityTx for orgs::MemoryState {
         let before = self.identity.sso.len();
         self.identity.sso.retain(|c| c.org_id != org_id);
         Ok(self.identity.sso.len() != before)
+    }
+
+    fn org_domains(&mut self, org_id: &str) -> Result<Vec<OrgDomain>, OrgError> {
+        let mut out: Vec<OrgDomain> = self
+            .identity
+            .domains
+            .iter()
+            .filter(|d| d.org_id == org_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.domain.cmp(&b.domain));
+        Ok(out)
+    }
+
+    fn org_domain(&mut self, org_id: &str, domain: &str) -> Result<Option<OrgDomain>, OrgError> {
+        Ok(self
+            .identity
+            .domains
+            .iter()
+            .find(|d| d.org_id == org_id && d.domain == domain)
+            .cloned())
+    }
+
+    fn put_org_domain(&mut self, domain: &OrgDomain) -> Result<(), OrgError> {
+        self.identity
+            .domains
+            .retain(|d| !(d.org_id == domain.org_id && d.domain == domain.domain));
+        self.identity.domains.push(domain.clone());
+        Ok(())
+    }
+
+    fn delete_org_domain(&mut self, org_id: &str, domain: &str) -> Result<bool, OrgError> {
+        let before = self.identity.domains.len();
+        self.identity
+            .domains
+            .retain(|d| !(d.org_id == org_id && d.domain == domain));
+        Ok(self.identity.domains.len() != before)
+    }
+
+    fn record_saml_replay(
+        &mut self,
+        org_id: &str,
+        assertion_id: &str,
+        expires_at_ms: i64,
+    ) -> Result<bool, OrgError> {
+        let now = now_ms();
+        self.identity.saml_replays.retain(|(_, _, exp)| *exp > now);
+        if self
+            .identity
+            .saml_replays
+            .iter()
+            .any(|(o, id, _)| o == org_id && id == assertion_id)
+        {
+            return Ok(false);
+        }
+        self.identity.saml_replays.push((
+            org_id.to_string(),
+            assertion_id.to_string(),
+            expires_at_ms,
+        ));
+        Ok(true)
     }
 
     fn insert_login_flow(&mut self, state_hash: &str, flow: &LoginFlow) -> Result<(), OrgError> {
