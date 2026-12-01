@@ -399,6 +399,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/namespaces/{namespace}/msearch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Batch search (#730): up to 64 searches run concurrently over one
+         *     manifest snapshot of the namespace, answered in input order. A query
+         *     that fails is an error item; the batch is admitted as that many
+         *     queries.
+         */
+        post: operations["KoshaService_MultiSearch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/namespaces/{namespace}/read": {
         parameters: {
             query?: never;
@@ -575,7 +597,25 @@ export interface components {
         };
         KoshaServiceFlushBody: Record<string, unknown>;
         KoshaServiceIndexDocumentsBody: {
+            condition?: components["schemas"]["v1WriteCondition"];
             documents: components["schemas"]["v1Document"][];
+        };
+        KoshaServiceMultiSearchBody: {
+            /**
+             * @description As SearchRequest.consistency, for every query of the batch.
+             * @enum {string}
+             */
+            consistency?: "strong" | "eventual";
+            /**
+             * Format: double
+             * @description As SearchRequest.max_staleness_seconds, for every query of the batch.
+             */
+            max_staleness_seconds?: number;
+            /**
+             * @description 1 to 64 search bodies (SearchRequest without namespace, consistency
+             *     or max_staleness_seconds, which the batch sets for all of them).
+             */
+            queries: components["schemas"]["v1SearchRequest"][];
         };
         KoshaServicePutShardsBody: {
             /**
@@ -608,6 +648,7 @@ export interface components {
             path_field?: string;
         };
         KoshaServiceReplaceDocumentsBody: {
+            condition?: components["schemas"]["v1WriteCondition"];
             /** @description Full or partial documents, matched by `id`. */
             documents: components["schemas"]["v1Document"][];
         };
@@ -1126,6 +1167,8 @@ export interface components {
             /** Format: int64 */
             indexed_count?: number;
             namespace?: string;
+            /** @description A conditional write only (#729): each document, in request order. */
+            results?: components["schemas"]["v1WriteItemResult"][];
         };
         v1KnnQuery: {
             field: string;
@@ -1213,6 +1256,17 @@ export interface components {
             phrase: string;
             /** Format: int64 */
             slop?: number;
+        };
+        /** @description One query's answer: `result` when `status` is 200, else `error`. */
+        v1MultiSearchItem: {
+            error?: components["schemas"]["v1ErrorResponse"];
+            result?: components["schemas"]["v1SearchResponse"];
+            /** Format: int64 */
+            status?: number;
+        };
+        v1MultiSearchResponse: {
+            /** @description One per query, in request order. */
+            responses?: components["schemas"]["v1MultiSearchItem"][];
         };
         v1NamespaceBranch: {
             /** Format: int64 */
@@ -1324,6 +1378,8 @@ export interface components {
             /** Format: int64 */
             indexed_count?: number;
             namespace?: string;
+            /** @description A conditional write only (#729): each document, in request order. */
+            results?: components["schemas"]["v1WriteItemResult"][];
         };
         v1Rerank: {
             /** @description Stored field sent as each document's text. */
@@ -1407,6 +1463,113 @@ export interface components {
              *     reranked.
              */
             score?: number;
+        };
+        v1SearchRequest: {
+            /**
+             * @description Aggregations keyed by name (terms, histogram, date_histogram, range,
+             *     stats, composite, ...).
+             */
+            aggs?: {
+                [key: string]: Record<string, unknown>;
+            };
+            bm25_params?: components["schemas"]["v1Bm25Params"];
+            collapse?: components["schemas"]["v1CollapseSpec"];
+            /**
+             * @description Read-your-writes (#255): "strong" also scans the namespace's
+             *     acknowledged-but-unindexed writes; "eventual" searches indexed segments
+             *     only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself
+             *     strong).
+             * @enum {string}
+             */
+            consistency?: "strong" | "eventual";
+            /** @description Count every match instead of stopping at `total_hits_cap`. */
+            exact_total_hits?: boolean;
+            /**
+             * @description Restrict query_text to these Text fields, each optionally boosted:
+             *     ["title^2", "content"]. Empty = every Text field; "_all" names that
+             *     explicitly.
+             */
+            fields?: string[];
+            /** @description Kosha-native filter clause (term/terms/range/bool/exists/geo_distance). */
+            filter?: Record<string, unknown>;
+            /**
+             * Format: int64
+             * @description Offset of the page (default 0).
+             */
+            from?: number;
+            fuzzy?: components["schemas"]["v1FuzzyQuery"];
+            /**
+             * @description Highlighting (#195): `{"fields": {"title": {}, "body": {"pre_tags":
+             *     ["<em>"]}}, "pre_tags": [..], "post_tags": [..]}`, or the deprecated
+             *     single-field `{"field": "title"}`.
+             */
+            highlight?: Record<string, unknown>;
+            knn?: components["schemas"]["v1KnnQuery"];
+            limit_per?: components["schemas"]["v1LimitPer"];
+            match_phrase?: components["schemas"]["v1MatchPhraseQuery"];
+            /**
+             * Format: int64
+             * @description Page size (default 10).
+             */
+            max_results?: number;
+            /**
+             * Format: double
+             * @description Query replicas only (#232): accept a manifest at most this many
+             *     seconds old instead of checking the control store first.
+             */
+            max_staleness_seconds?: number;
+            /**
+             * @description "lexical", "semantic" or "hybrid". Unset infers it from the clauses
+             *     present; a set value is checked against them.
+             * @enum {string}
+             */
+            mode?: "lexical" | "semantic" | "hybrid";
+            namespace?: string;
+            /** @description Bypass the result cache. */
+            no_cache?: boolean;
+            /**
+             * @description How query_text terms combine: "and" (every term must match) or "or"
+             *     (any term matches; more matching terms rank higher). Unset uses the
+             *     namespace schema's `default_operator`, else "and".
+             * @enum {string}
+             */
+            operator?: "and" | "or";
+            /**
+             * @description The lexical query; "" for a query with no lexical part (kNN only,
+             *     filter only, fuzzy).
+             */
+            query_text: string;
+            rank?: components["schemas"]["v1Rank"];
+            /**
+             * @description Score modifiers: field-value boosts and linear / exp / gauss decays
+             *     over Integer, Float, Date and GeoPoint fields, applied to the best
+             *     `window_size` hits. See README "Score modifiers".
+             */
+            rank_by?: Record<string, unknown>;
+            rerank?: components["schemas"]["v1Rerank"];
+            /**
+             * @description Keyset pagination: the `sort` values of the last hit of the previous
+             *     page, as strings.
+             */
+            search_after?: string[];
+            /** @description Sort keys, in order: `[{"date": {"order": "desc"}}, {"_score": {...}}]`. */
+            sort?: Record<string, unknown>[];
+            /** @description Leave out these stored fields. */
+            source_excludes?: string[];
+            /** @description Return only these stored fields. */
+            source_includes?: string[];
+            /**
+             * @description With the dashboard on (#214): add the phase breakdown `timings` to the
+             *     response.
+             */
+            timings?: boolean;
+            /**
+             * Format: int64
+             * @description Count matches up to this many (default 10,000), then report
+             *     `total_hits_relation: "gte"`.
+             */
+            total_hits_cap?: number;
+            wildcard?: components["schemas"]["v1WildcardQuery"];
         };
         v1SearchResponse: {
             /** @description Aggregation results keyed by the request's aggregation names. */
@@ -1496,6 +1659,25 @@ export interface components {
             case_insensitive?: boolean;
             field: string;
             pattern: string;
+        };
+        /**
+         * @description A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
+         *     stored document's `field` with the incoming one's (`stored op new`), or
+         *     `{"not_exists": true}` requires that no live document has the id.
+         */
+        v1WriteCondition: {
+            field?: string;
+            not_exists?: boolean;
+            /** @enum {string} */
+            op?: "lt" | "lte" | "eq";
+            /** @description `"new"`: the incoming document's value of `field`. */
+            ref?: string;
+        };
+        /** @description One document of a conditional write. */
+        v1WriteItemResult: {
+            id?: string;
+            /** @enum {string} */
+            status?: "applied" | "skipped";
         };
     };
     responses: never;
@@ -5363,6 +5545,168 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["v1FlushResponse"];
+                };
+            };
+            /** @description invalid_argument, invalid_query */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description payment_required (billing refuses the operation for the account's standing) */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description permission_denied and quota codes */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description not_found, namespace_not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description method_not_allowed; the `Allow` header lists the methods the path takes */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds */
+            408: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            409: {
+                headers: {
+                    /** @description Seconds to wait before retrying; sent with write_conflict only. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description payload_too_large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description overloaded and tenant rate limits; retry after `Retry-After` seconds */
+            429: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description internal */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds */
+            502: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description unavailable; retry after `Retry-After` seconds */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+        };
+    };
+    KoshaService_MultiSearch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                namespace: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KoshaServiceMultiSearchBody"];
+            };
+        };
+        responses: {
+            /** @description A successful response. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1MultiSearchResponse"];
                 };
             };
             /** @description invalid_argument, invalid_query */

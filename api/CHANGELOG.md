@@ -7,6 +7,29 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.4.0]
+
+Phase U turbopuffer query primitives.
+
+### Added
+
+- `POST /v1/namespaces/{namespace}/msearch` (#730, beta): up to 64 searches
+  over one manifest snapshot, answered in order with per-query errors and
+  admitted as that many queries.
+- `condition` on `/documents` and `/replace` (#729): write a document only
+  when the stored version's field compares `lt` / `lte` / `eq` to the
+  incoming one, or when the id is absent; `results` reports each document
+  `applied` or `skipped`.
+- `rank_by: {"sum" | "max": [...]}` (#728): composite lexical ranking over
+  per-field BM25 clauses and constant-score filters.
+- `contains_tokens` and `contains_token_sequence` filter clauses (#726).
+
+### Changed
+
+- A schema field with `indexed: false` (#727) is stored only: new segments
+  build no postings, columns or vectors for it, and a query, filter, sort
+  or aggregation naming it is a 400.
+
 ## [1.3.0]
 
 Phase R agent developer experience (#689).

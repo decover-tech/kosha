@@ -7757,7 +7757,8 @@ fn serve_tenant_request(
             return tenant_rejection(state, tenant, &rejection);
         }
         if is_search_route(request_line) {
-            match state.tenant_limits.admit_query(tenant) {
+            let queries = admitted_query_count(request_line, body);
+            match state.tenant_limits.admit_queries(tenant, queries) {
                 Ok(slot) => _query_slot = Some(slot),
                 Err(rejection) => return tenant_rejection(state, tenant, &rejection),
             }
@@ -10209,6 +10210,17 @@ fn handle_search_post(body: &[u8], state: &AppState) -> String {
 }
 
 fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String {
+    search_post_in(body, state, obs, None)
+}
+
+/// [`search_post`], over `pinned` when a batch search (#730) already took
+/// the namespace's snapshot.
+fn search_post_in(
+    body: &[u8],
+    state: &AppState,
+    obs: &SearchObservation,
+    pinned: Option<&unindexed::SearchView>,
+) -> String {
     let t_request = Instant::now();
     // Parse the full JSON body that includes namespace alongside SearchQuery fields.
     let mut body_val: serde_json::Value = match serde_json::from_slice(body) {
@@ -10320,10 +10332,17 @@ fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String
     // namespace's (or each shard's) unindexed tail (#255); hydration and
     // every manifest-version keyed cache use the plain snapshot,
     // `view.base`.
-    let view = match state.search_view(&ns, consistency, max_staleness) {
-        Ok(Some(view)) => view,
-        Ok(None) => return namespace_not_found(&ns.0),
-        Err(response) => return response,
+    let owned_view;
+    let view: &unindexed::SearchView = match pinned {
+        Some(view) => view,
+        None => {
+            owned_view = match state.search_view(&ns, consistency, max_staleness) {
+                Ok(Some(view)) => view,
+                Ok(None) => return namespace_not_found(&ns.0),
+                Err(response) => return response,
+            };
+            &owned_view
+        }
     };
     let manifest: &kosha_core::Manifest = &view.base;
     let searched: &kosha_core::Manifest = &view.search;
@@ -11660,6 +11679,117 @@ fn handle_search_post_with_ns(
             search_post_with_ns(namespace, tenant, body, state, obs)
         })
     })
+}
+
+/// Most search bodies one batch search carries (#730).
+const MAX_MSEARCH_QUERIES: usize = 64;
+
+/// How many queries a request counts as for tenant admission: the number
+/// of bodies of a batch search (#730), else 1.
+fn admitted_query_count(request_line: &str, body: &[u8]) -> u32 {
+    if extract_namespace(request_line, "POST /v1/namespaces/", "/msearch").is_none() {
+        return 1;
+    }
+    let n = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("queries").and_then(|q| q.as_array()).map(Vec::len))
+        .unwrap_or(1);
+    n.clamp(1, MAX_MSEARCH_QUERIES) as u32
+}
+
+/// `POST /v1/namespaces/{ns}/msearch` (#730): up to [`MAX_MSEARCH_QUERIES`]
+/// search bodies run concurrently over one manifest snapshot, answered in
+/// input order. A failing query is an error item, not a failed batch.
+pub(crate) fn handle_msearch_with_ns(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    state: &AppState,
+) -> String {
+    use rayon::prelude::*;
+    let scoped_ns = tenant_namespace(tenant, namespace);
+    let body_val: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return api_error(ErrorCode::InvalidArgument, "invalid JSON"),
+    };
+    let Some(queries) = body_val.get("queries").and_then(|q| q.as_array()) else {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            "'queries' must be an array of search bodies",
+        );
+    };
+    if queries.is_empty() || queries.len() > MAX_MSEARCH_QUERIES {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            &format!(
+                "'queries' must hold 1 to {MAX_MSEARCH_QUERIES} search bodies, got {}",
+                queries.len()
+            ),
+        );
+    }
+    let max_staleness =
+        match manifest_follow::parse_max_staleness(body_val.get("max_staleness_seconds")) {
+            Ok(v) => v,
+            Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+        };
+    let consistency = match unindexed::Consistency::from_json(body_val.get("consistency")) {
+        Ok(c) => c.unwrap_or_else(|| state.default_consistency()),
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+    let ns = NamespaceId(scoped_ns.clone());
+    let view = match state.search_view(&ns, consistency, max_staleness) {
+        Ok(Some(view)) => view,
+        Ok(None) => return namespace_not_found(&ns.0),
+        Err(response) => return response,
+    };
+    let request_id = api_error::current_request_id();
+    let principal = authz::current_principal();
+    let responses: Vec<serde_json::Value> = queries
+        .par_iter()
+        .map(|query| {
+            api_error::begin_request(Some(&request_id));
+            authz::with_principal(principal.clone(), || {
+                msearch_one(query, &scoped_ns, state, &view)
+            })
+        })
+        .collect();
+    json_ok(&serde_json::json!({ "responses": responses }))
+}
+
+/// One query of a batch search: `{"status": 200, "result": <search
+/// response>}` or `{"status": <code>, "error": <error body>}`.
+fn msearch_one(
+    query: &serde_json::Value,
+    scoped_ns: &str,
+    state: &AppState,
+    view: &unindexed::SearchView,
+) -> serde_json::Value {
+    let response =
+        if query.get("consistency").is_some() || query.get("max_staleness_seconds").is_some() {
+            api_error(
+                ErrorCode::InvalidArgument,
+                "set 'consistency' and 'max_staleness_seconds' on the msearch body: \
+             every query of a batch reads one snapshot",
+            )
+        } else {
+            match scope_body_to_namespace(query.clone(), scoped_ns) {
+                Ok(body) => query_pool::run_search(|| {
+                    observe_search(state, |obs| search_post_in(&body, state, obs, Some(view)))
+                }),
+                Err(response) => response,
+            }
+        };
+    let status = response
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    let body = response_body_json(&response);
+    if status == 200 {
+        serde_json::json!({"status": status, "result": body})
+    } else {
+        serde_json::json!({"status": status, "error": body})
+    }
 }
 
 fn search_post_with_ns(
@@ -26549,6 +26679,105 @@ mod tests {
             serde_json::json!({"filter": {"term": {"rank": 7}}}),
         );
         assert_eq!(status_of(&resp), 400, "{resp}");
+    }
+
+    /// #730: a batch search answers in input order with per-query errors
+    /// and matches the single searches.
+    #[test]
+    fn msearch_answers_in_order_with_per_query_errors() {
+        let state = test_state();
+        let text = |id: &str, body: &str| {
+            serde_json::json!({"id": id, "fields": [
+                {"name": "body", "field_type": "Text", "value": body}]})
+        };
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/ms/documents",
+            serde_json::json!({"documents": [
+                text("a", "apple pie"), text("b", "banana bread"), text("c", "apple banana")
+            ]}),
+        );
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/ms/flush",
+            serde_json::json!({}),
+        );
+        let single = |q: serde_json::Value| shard_v1(&state, "POST /v1/namespaces/ms/search", q);
+        let batch = shard_v1(
+            &state,
+            "POST /v1/namespaces/ms/msearch",
+            serde_json::json!({"queries": [
+                {"query_text": "banana"},
+                "not a search",
+                {"query_text": "apple", "consistency": "eventual"},
+                {"query_text": "apple", "filter": {"term": {"id": "c"}}},
+                {"query_text": "apple", "max_results": 1},
+            ]}),
+        );
+        let items = batch["responses"].as_array().unwrap();
+        assert_eq!(items.len(), 5, "{batch}");
+        let statuses: Vec<_> = items
+            .iter()
+            .map(|i| i["status"].as_u64().unwrap())
+            .collect();
+        assert_eq!(statuses, [200, 400, 400, 200, 200], "{batch}");
+        assert_eq!(items[1]["error"]["code"], "invalid_argument");
+        for (item, query) in [
+            (0, serde_json::json!({"query_text": "banana"})),
+            (
+                3,
+                serde_json::json!({"query_text": "apple", "filter": {"term": {"id": "c"}}}),
+            ),
+            (
+                4,
+                serde_json::json!({"query_text": "apple", "max_results": 1}),
+            ),
+        ] {
+            let alone = single(query);
+            let result = &items[item]["result"];
+            assert_eq!(result["results"], alone["results"], "query {item}");
+            assert_eq!(result["total_hits"], alone["total_hits"], "query {item}");
+        }
+        let empty = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/ms/msearch",
+            serde_json::json!({"queries": []}),
+        );
+        assert_eq!(status_of(&empty), 400, "{empty}");
+        let missing = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/nope/msearch",
+            serde_json::json!({"queries": [{"query_text": "x"}]}),
+        );
+        assert_eq!(status_of(&missing), 404, "{missing}");
+    }
+
+    /// #730: a batch of N searches takes N qps tokens.
+    #[test]
+    fn msearch_is_admitted_as_n_queries() {
+        let state = limited_state(r#"{"tenants": {"dev": {"qps": 3}}}"#);
+        let create = dispatch(
+            &state,
+            test_request("POST /v1/namespaces HTTP/1.1\r\n\r\n{\"namespace\":\"docs\"}"),
+        );
+        assert_eq!(create.status(), 200);
+        let batch = |n: usize| {
+            let queries = vec![serde_json::json!({"query_text": "x"}); n];
+            let body = serde_json::json!({ "queries": queries }).to_string();
+            dispatch(
+                &state,
+                test_request(&format!(
+                    "POST /v1/namespaces/docs/msearch HTTP/1.1\r\n\r\n{body}"
+                )),
+            )
+        };
+        assert_eq!(batch(2).status(), 200);
+        let mut refused = batch(2);
+        assert_eq!(refused.status(), 429, "only one token is left");
+        let body: serde_json::Value = serde_json::from_slice(&refused.body_bytes()).unwrap();
+        assert_eq!(body["reason"], "tenant_qps_exceeded");
     }
 
     /// #729: conditional upserts and patches are checked against the latest
