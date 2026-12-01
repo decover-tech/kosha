@@ -672,6 +672,7 @@ mod tests {
         ("DELETE /v1/namespaces/docs HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/documents HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/search HTTP/1.1", false, true),
+        ("POST /v1/namespaces/docs/msearch HTTP/1.1", false, true),
         ("POST /v1/namespaces/docs/read HTTP/1.1", false, true),
         ("POST /v1/namespaces/docs/exists HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/flush HTTP/1.1", true, false),
