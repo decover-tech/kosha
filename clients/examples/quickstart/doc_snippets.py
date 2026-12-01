@@ -5,7 +5,7 @@
 Each marked ```python block runs, in order, in one shared scope against
 $KOSHA_HOST with the installed kosha-client, so a doc that calls an API the
 published package lacks fails here. Namespaces the snippets name are dropped
-afterwards.
+afterwards, unless they existed before the run.
 """
 import re
 import sys
@@ -17,18 +17,20 @@ def main(path: str) -> None:
     blocks = MARKED.findall(open(path, encoding="utf-8").read())
     if not blocks:
         sys.exit(f"{path}: no <!-- tested --> python blocks")
+    from kosha_client import Kosha
+
+    names = set(re.findall(r'namespace\("([^"]+)"', "".join(blocks)))
+    with Kosha() as kosha:
+        created = names - set(kosha.list_namespaces())
     scope: dict = {"__name__": "__doc_snippet__"}
     try:
         for n, block in enumerate(blocks, 1):
             print(f"--- {path} snippet {n}")
             exec(compile(block, f"{path}#snippet{n}", "exec"), scope)
     finally:
-        from kosha_client import Kosha
-
         with Kosha() as kosha:
-            for name in set(re.findall(r'namespace\("([^"]+)"', "".join(blocks))):
-                if name in kosha.list_namespaces():
-                    kosha.namespace(name).drop()
+            for name in created & set(kosha.list_namespaces()):
+                kosha.namespace(name).drop()
     print(f"{len(blocks)} doc snippets passed: {path}")
 
 
