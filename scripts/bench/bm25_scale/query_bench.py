@@ -517,6 +517,12 @@ def main() -> None:
         delta = blocks_after - blocks_before
         summary["scoring_blocks_decoded"] = delta
         summary["scoring_blocks_decoded_per_request"] = (delta / len(results)) if results else float("nan")
+    fetches = bench_internals.remote_fetches(stats_before, stats_after)
+    if fetches is not None:
+        # Whether the measured window read postings/doc store from S3 at
+        # all. The warm gate preloads the working set, so a warm phase is
+        # expected to report 0: quote it as warm/resident, not "on S3".
+        summary["remote_fetches"] = fetches
     if rows is not None:
         # The engine taken apart: where each request's time went, the work
         # it did, and what the server used (bench_internals.py).
@@ -538,6 +544,11 @@ def main() -> None:
             print(f"  {e}")
     if zero_hit:
         print(f"\n{zero_hit}/{n} requests returned zero hits ({summary['zero_hit_rate']:.1%})")
+    if fetches is not None:
+        print(
+            f"\nobject-store fetches in the measured window (postings + doc store): "
+            f"{fetches['total']} ({fetches['bytes']:,} bytes)"
+        )
     if knn_degraded_requests:
         print(
             f"\n{knn_degraded_requests}/{n} requests had a degraded kNN segment "

@@ -60,9 +60,9 @@ Recorded 2026-11-29 on one `m7i.8xlarge`, the same 10M MS MARCO corpus (the benc
 | OpenSearch 3.10.1 | warm, request cache at default | 6.4 ms | 8.4 ms | 10.6 ms | 46225911925 |
 | Elasticsearch 9.5.7 | warm, request cache off | 6.4 ms | 9.8 ms | 13.3 ms | [46230873683](https://github.com/decover-tech/kosha/actions/runs/46230873683) |
 | Elasticsearch 9.5.7 | warm, request cache at default | 6.4 ms | 9.7 ms | 13.2 ms | 46230873683 |
-| Kosha | warm, result cache off | 13.8 ms | 23.7 ms | 36.3 ms | [46119479389](https://github.com/decover-tech/kosha/actions/runs/46119479389) |
+| Kosha (segments on S3, warmed to RAM + local disk) | warm, result cache off | 13.8 ms | 23.7 ms | 36.3 ms | [46119479389](https://github.com/decover-tech/kosha/actions/runs/46119479389) |
 | Kosha | warm, result cache on | 2.1 ms | 9.8 ms | 24.5 ms | 46119479389 |
-| Lance 14.0.3 on S3, Iceberg REST catalog | warm, no result cache | 41.2 ms | 68.9 ms | 116.9 ms | [46238888714](https://github.com/decover-tech/kosha/actions/runs/46238888714) |
+| Lance 14.0.3 on S3, Iceberg REST catalog, top-10 ids read from S3 per query | warm, no result cache | 41.2 ms | 68.9 ms | 116.9 ms | [46238888714](https://github.com/decover-tech/kosha/actions/runs/46238888714) |
 | Lance, same | cold first pass (1,678 requests) | 109.2 ms | 173.1 ms | 362.8 ms | 46238888714 |
 
 One node, heap `-Xms31g -Xmx31g`, 8 primary shards, 0 replicas, `refresh_interval: -1`, one refresh, then `_forcemerge?max_num_segments=1`. BM25 `k1=1.2` / `b=0.75`. Analyzer `kosha_standard` (whitespace, lowercase, ASCII edge punctuation), not Lucene's `standard` analyzer. Security off. The query cache stayed at the engine default. Translog durability and the codec stayed at the engine default.
@@ -108,6 +108,14 @@ Fairness, for anyone quoting the 2026-11-29 table next to the November Kosha row
 - Elasticsearch 9.5.7 is Elastic License 2.0 and is pulled at runtime. OpenSearch 3.10.1 is Apache-2.0.
 
 ### Lance over an Iceberg REST catalog
+
+**Fairness correction (2026-11-30, [#698](https://github.com/decover-tech/kosha/issues/698)).** The Kosha and Lance warm rows above did not do the same work per query. Kosha's `warm_gate=queries` warmup loads its working set into memory and local disk before timing, so its timed queries do not read postings or stored ids from S3. The Lance warm phase projected `id` in the search, so every query read the 10 external ids from the data files on S3. An external reproduction on pylance 14.0.3 split the 41.2 ms p50 into about 10.5 ms of BM25 ranking and 30.9 ms of id reads from S3. With a resident `_rowid -> id` map, it measured Lance 15.0.0 at 6.2 ms p50 (2 partitions) and 3.8 ms (17 partitions). Don't quote the 41.2 ms row as Lance's warm latency. Two changes to the harness:
+
+- `run_lance.sh` adds a `warm_nocache_idmap` phase (`query_bench_lance.py --id-source map`). It builds the id map once, before timing, and records the map's build time and Arrow bytes. The search returns only `_rowid` and `_score`, and the summary's `split_ms` gives ranking and id-lookup percentiles separately. The original `warm_nocache` (`--id-source take`) still runs for comparison.
+- Kosha phase JSONs now include `remote_fetches`: posting and doc-store object-store fetches (ranged GETs and whole files, plus bytes) in the measured window, diffed from `/v1/stats`. A warm row should be labeled "on S3" only if that count is non-zero.
+
+This harness still does not run a sustained-throughput or peak-RSS phase. The external run measured one at a 180 s hold: Kosha 174.8 QPS at C32 (40.6% HTTP 429 at C64), Lance 1,204–1,438 QPS, and peak RSS of 11.0 GiB vs 6.6–8.6 GiB. That phase is tracked in #698.
+
 
 Recorded 2026-11-29, run [46238888714](https://github.com/decover-tech/kosha/actions/runs/46238888714), `suite=lance` (`vm/run_lance.sh`). The rows are in the same-corpus table above. pylance 14.0.3, lance-namespace 0.13.0, lance-namespace-impls 0.4.2. The table lives on S3 in the bench stack's segment bucket. It is declared in, and found through, `apache/iceberg-rest-fixture:1.10.1`. Iceberg's spec only allows Parquet, ORC and Avro data files, so this is a Lance table cataloged in Iceberg, not Lance files inside an Iceberg table. Load: 10,000,000 rows written in 738 s, one INVERTED (BM25) index built in 67 s, 14.6 GB on S3.
 
