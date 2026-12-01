@@ -1,0 +1,9 @@
+{
+  "body": "Text",
+  "category": "Keyword",
+  "price": "Integer",
+  "tier": "Keyword",
+  "title": "Text",
+  "vector": "Vector",
+  "version": "Integer"
+}
