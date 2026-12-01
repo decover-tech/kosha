@@ -10121,13 +10121,13 @@ fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String
         }
     }
     if let Some(default) = namespace_default_operator(state, &ns, max_staleness) {
-        if query.operator.is_none() && !query.query_text.is_empty() {
+        if query.operator.is_none() && !query.query_text.trim().is_empty() {
             query.operator = Some(default);
         }
         // RRF legs carry their own text and operator (#682).
         if let Some(kosha_core::RankBy::Fusion(fusion)) = &mut query.rank_by {
             for leg in &mut fusion.rrf.queries {
-                if leg.operator.is_none() && !leg.query_text.is_empty() {
+                if leg.operator.is_none() && !leg.query_text.trim().is_empty() {
                     leg.operator = Some(default);
                 }
             }
@@ -22449,6 +22449,13 @@ mod tests {
             ]}}}),
         );
         assert_eq!(fused["results"][0]["doc_id"], "pet", "{fused}");
+        let blank = search(
+            serde_json::json!({"query_text": " ", "rank_by": {"rrf": {"queries": [
+                {"query_text": " ", "match_phrase": {"field": "text", "phrase": "named Miso"}},
+                {"query_text": "cat"}
+            ]}}}),
+        );
+        assert_eq!(blank["results"][0]["doc_id"], "pet", "{blank}");
     }
 
     #[test]
