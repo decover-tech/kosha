@@ -380,7 +380,16 @@ impl AnalysisConfig {
     /// Whether values of `name` are indexed. A `x.keyword` / `x.raw` view
     /// of a store-only `x` is store-only too.
     pub fn is_indexed(&self, name: &str) -> bool {
-        !self.unindexed.contains(name) && !self.unindexed.contains(crate::base_field_name(name))
+        if self.unindexed.is_empty() {
+            return true;
+        }
+        let base = crate::base_field_name(name);
+        !self.unindexed.contains(name)
+            && !self.unindexed.contains(base)
+            // A dotted path inside a store-only nested container (#206).
+            && !base
+                .match_indices('.')
+                .any(|(at, _)| self.unindexed.contains(&base[..at]))
     }
 
     /// The chain for a `Text` field called `name`.
@@ -436,6 +445,19 @@ pub fn segment_query_chains(analysis: Option<&SegmentAnalysis>) -> Vec<AnalyzerS
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paths_inside_a_store_only_container_are_store_only() {
+        let config = AnalysisConfig {
+            unindexed: ["metadata".to_string()].into(),
+            ..AnalysisConfig::default()
+        };
+        assert!(!config.is_indexed("metadata"));
+        assert!(!config.is_indexed("metadata.key"));
+        assert!(!config.is_indexed("metadata.a.b.keyword"));
+        assert!(config.is_indexed("metadatax.key"));
+        assert!(config.is_indexed("body"));
+    }
+
     use super::*;
 
     fn names(v: &[&str]) -> Vec<String> {
