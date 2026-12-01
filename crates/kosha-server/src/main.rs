@@ -24678,6 +24678,59 @@ mod tests {
         assert_eq!(flushed["exhaustive_search_count"], 0);
     }
 
+    /// #694, docs/guarantees.md: `flush()` makes a write visible to an
+    /// `eventual` read on the pod that flushed; another query pod sees it
+    /// only after its next manifest poll, or at once with
+    /// `max_staleness_seconds: 0`. A strong read never needed the flush.
+    #[test]
+    fn flush_makes_eventual_reads_current_on_the_flushing_pod_only() {
+        let store = outage_store();
+        let (ingest, query) = read_your_writes_pods(&store, |_, _| {});
+        let ns = "tenant/ryw-flush";
+        let ns_id = NamespaceId(ns.into());
+        // Publish a first segment so the query pod already follows the namespace.
+        ryw_index(&ingest, ns, vec![ryw_doc("old", "hello before", "x")]);
+        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
+        let caught_up = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "hello",
+                "consistency": "eventual", "max_staleness_seconds": 0}),
+        );
+        assert_eq!(hit_ids(&caught_up), ["old"]);
+
+        ryw_index(&ingest, ns, vec![ryw_doc("new", "hello after", "x")]);
+        let eventual = |state: &AppState, extra: serde_json::Value| {
+            let mut body = serde_json::json!({"namespace": ns, "query_text": "after", "consistency": "eventual"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            ryw_search(state, body)["total_hits"].as_u64().unwrap()
+        };
+        let strong = ryw_search(
+            &query,
+            serde_json::json!({"namespace": ns, "query_text": "after"}),
+        );
+        assert_eq!(hit_ids(&strong), ["new"], "strong needs no flush");
+        assert_eq!(
+            eventual(&ingest, serde_json::json!({})),
+            0,
+            "not flushed yet"
+        );
+
+        flush_and_publish_namespace(&ingest, &ns_id).unwrap();
+        assert_eq!(eventual(&ingest, serde_json::json!({})), 1, "flushing pod");
+        assert_eq!(
+            eventual(&query, serde_json::json!({})),
+            0,
+            "another pod waits for its manifest poll"
+        );
+        assert_eq!(
+            eventual(&query, serde_json::json!({"max_staleness_seconds": 0})),
+            1,
+            "max_staleness_seconds: 0 reads the control store"
+        );
+    }
+
     /// #255 acceptance: an upsert shows only the newest version, whether
     /// the old one is unindexed or indexed.
     #[test]

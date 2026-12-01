@@ -107,6 +107,16 @@ its last good manifest.
 A search can ask for fresher data with `max_staleness_seconds`. That makes
 the pod check the manifest version before it answers.
 
+`flush()` writes the namespace's buffered documents to a segment and
+publishes it before it returns. It is never needed for a strong read. After
+it returns, an `eventual` read on the pod that flushed sees the write; an
+`eventual` read on another query pod sees it after that pod's next manifest
+poll (up to 500 ms), or at once with `max_staleness_seconds: 0`
+(`flush_makes_eventual_reads_current_on_the_flushing_pod_only` in
+`crates/kosha-server/src/main.rs`). On Kosha Cloud, ingest and query run on
+separate pods, so an `eventual` read right after `flush()` can miss the
+write for up to one poll interval; use `strong` to read your own writes.
+
 ### Write-to-searchable latency
 
 | Read | Visible after |

@@ -1099,6 +1099,7 @@ provider. The API key is never logged or returned.
 | --- | --- | --- | --- |
 | `KOSHA_EMBEDDING_PROVIDERS` | Enabled providers: `onnx` (local CPU inference), `http` (OpenAI-compatible server) and/or `mock` (deterministic hashed bag of words, for tests and local development only) | unset (no native embedding) | list |
 | `KOSHA_EMBEDDING_ONNX_MODELS` | Map of model IDs to local artifact paths and sequence lengths. Required for `onnx` | unset | JSON object |
+| `KOSHA_EMBEDDING_MODELS` | The models `GET /v1/embedding-models` lists and schemas may name (#692): `[{"model", "provider", "dims", "distance_metric"}]`. A schema naming any other model is a 400. Unset: every configured ONNX model, and any model (`"*"`) for an enabled `http` or `mock` provider | unset | JSON array |
 | `KOSHA_EMBEDDING_URL` | Base URL of the OpenAI-compatible server; `/embeddings` is appended. Required for `http` | unset | URL |
 | `KOSHA_EMBEDDING_API_KEY` | Sent as `Authorization: Bearer ...` | unset | string |
 | `KOSHA_EMBEDDING_TIMEOUT_MS` | Timeout of one provider request | `10000` | ms |
@@ -1114,12 +1115,23 @@ Build with `cargo build --release -p kosha-server --features onnx`. Enable
 ```
 
 Set the field's `embedding` to `{"model":"my-model@1","dims":384,"distance_metric":"cosine","provider":"onnx"}`.
-Kosha loads local files on first use; it does not download artifacts. The ONNX graph must take
+Kosha loads local files on first use; it does not download artifacts. A plain Hugging Face
+export outputs per-token vectors `[1, sequence_length, dims]`: add `"pooling": "mean"` to
+average them over the attention mask, and `"normalize": true` to scale each vector to unit
+length (what sentence-transformers does for cosine models). The ONNX graph must take
 `int64` `input_ids` and `attention_mask`, with optional `token_type_ids`, shaped
 `[1, sequence_length]`, and output one pooled `float32` tensor shaped `[1, dims]`. A
 tokenizer export must supply padding settings or contain a `[PAD]` token. Inputs are truncated
 and padded to the configured sequence length (1–512). Graphs that output per-token embeddings
 need to be exported with pooling before they can be used here.
+
+The release image is built with `onnx` and carries `all-MiniLM-L6-v2` (384 dims, cosine) at
+`/models/all-minilm-l6-v2`; Kosha Cloud serves it as `all-minilm-l6-v2@1` (`k8s/saas`). The model
+map that enables it:
+
+```json
+{"all-minilm-l6-v2@1": {"model_path": "/models/all-minilm-l6-v2/model.onnx", "tokenizer_path": "/models/all-minilm-l6-v2/tokenizer.json", "sequence_length": 256, "pooling": "mean", "normalize": true}}
+```
 
 Mount identical artifacts and use the same sequence length on every ingest and query pod.
 Treat a model ID as immutable: use a new ID for a different graph, tokenizer, or sequence length,

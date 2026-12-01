@@ -34,6 +34,8 @@ else
   "$WORK/py/bin/pip" install -q "$WORK/pysrc"
 fi
 (cd "$WORK" && "$WORK/py/bin/python" "$HERE/python/quickstart.py")
+# The snippets docs/quickstart.md shows, against the same installed package (#687).
+(cd "$WORK" && "$WORK/py/bin/python" "$HERE/doc_snippets.py" "$CLIENTS/../docs/quickstart.md")
 fi
 
 if want typescript; then

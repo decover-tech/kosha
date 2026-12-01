@@ -18,10 +18,27 @@ mapping and result normalization; each SDK's tests load them.
 | Unknown option | `TypeError` | `KoshaConfigError` | compile error |
 | Close | `close()` / `with`; `aclose()` / `async with` | nothing to close | nothing to close |
 | Raw request | `kosha.request(method, path, body)` | `kosha.request(method, path, body)` | `client.Do(ctx, method, path, body, &out)` |
+| Who am I | `kosha.whoami()` | `kosha.whoami()` | `client.WhoAmI(ctx)` |
+| Embedding models | `kosha.list_embedding_models()` | `kosha.listEmbeddingModels()` | `client.ListEmbeddingModels(ctx)` |
+| Namespaces | `list_namespaces(details=True)` | `listNamespaces()` | `client.ListNamespaces(ctx)` |
 
 An explicit argument always beats the environment. A missing key is a
 configuration error before any request (Python falls back to
 `http://localhost:8080` for the endpoint, for local development only).
+
+`whoami` (`GET /v1/whoami`, CLI `kosha whoami`) is the setup check: it
+returns `{tenant, key: {masked, description, scopes, namespaces,
+expires_at}, plan, state}` and never the key itself. A 401 there means the
+key, a connection error means the host.
+
+`list_namespaces` returns names; with `details=True` (TypeScript and Go
+always) each entry is `{name, documents, segments, manifest_version}`, where
+`documents` is the live count from the namespace's published manifest.
+
+`list_embedding_models` returns `{model, provider, dims, distance_metric}`
+per model a schema's `embedding` may name on this deployment (`model: "*"`:
+the provider takes any id). A schema naming another model is refused at
+`create` / `put_schema` with a 400 that lists them.
 
 ## Namespace handles
 
@@ -72,7 +89,7 @@ of duplicate ids within the stream; failed batches are reported per batch
 | Operation | Meaning |
 | --- | --- |
 | `get(id)` | the stored document, or `None` / `undefined` / `found=false` |
-| `search(text, filter, fields, select, limit, offset, sort, highlight, rerank, consistency, exact_total, timings)` | lexical BM25; no embeddings needed |
+| `search(text, filter, fields, select, limit, offset, sort, highlight, highlight_tags, operator, rerank, consistency, exact_total, timings)` | lexical BM25; no embeddings needed |
 | `semantic_search(field, text= or vector=, k)` | kNN; query text needs the namespace's configured embedding model |
 | `hybrid_search(text, field, ...)` | lexical + kNN fused with RRF |
 | `count(filter, exact=True)` | `{count, exact}`; `exact: false` means a lower bound |
@@ -80,10 +97,70 @@ of duplicate ids within the stream; failed batches are reported per batch
 | `iterate(text, page_size)` | every hit by stable cursor (not offset) |
 | `search_many(queries, concurrency)` | client-side fan-out, at most 32 at once |
 
+### Natural-language questions
+
+`search` ANDs the words of `text` by default: "what does the user prefer?"
+only matches a document containing every word. For questions, use
+`operator="or"` (TypeScript `operator: "or"`, Go `Operator: kosha.OperatorOr`):
+any word matches and BM25 still ranks documents matching more words first.
+Or create the namespace with the natural-language preset, which makes `or`
+the namespace's default and adds stopword removal and stemming to every Text
+field:
+
+```python
+from kosha_client import NATURAL_LANGUAGE_SCHEMA, Kosha
+
+mem = Kosha().namespace("memory")
+mem.create(schema={**NATURAL_LANGUAGE_SCHEMA, "fields": {...}})  # TS: NATURAL_LANGUAGE_SCHEMA, Go: kosha.NaturalLanguageSchema()
+mem.search("what does the user prefer?")           # match-any, stemmed
+mem.search("dark mode", operator="and")            # an explicit operator wins
+```
+
+The preset is `{"default_analyzer": ["standard", "stop", "stem"],
+"default_operator": "or"}`; analyzers apply to fields indexed after it is
+set.
+
+### Search hits
+
 Search results are `{hits, total, total_exact, aggregations, diagnostics}`
-(TypeScript: `totalExact`). Each hit is `{id, score, document, highlight,
-rank_details, fused_score, rerank_score}`. Unknown response fields stay on
-the native response.
+(TypeScript: `totalExact`). Unknown response fields stay on the native
+response. Each hit:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | string | the document id |
+| `score` | number | BM25 (or kNN similarity); comparable within one result only |
+| `document` | object | the stored fields (`select` narrows them); never scores or metadata |
+| `highlight` | `{field: [snippet, ...]}` or absent | singular `highlight`, only with `highlight=[fields]` |
+| `rank_details` | object or absent | per-retriever ranks for hybrid queries |
+| `fused_score`, `rerank_score` | number or absent | RRF and rerank scores |
+
+```json
+{"id": "pref", "score": 2.41,
+ "document": {"id": "pref", "user_id": "ravi", "text": "I prefer dark mode in every editor"},
+ "highlight": {"text": ["I <b>prefer</b> dark mode in every editor"]}}
+```
+
+Snippets wrap matched terms in `<b>`/`</b>`. `highlight_tags=("<mark>",
+"</mark>")` (TypeScript `highlightTags`, Go `HighlightTags`) changes them;
+`("", "")` gives plain text. Snippets are text, not offsets: use `read`
+(MCP) for exact spans.
+
+### Visibility: strong, eventual and flush
+
+| | `consistency="strong"` (default) | `consistency="eventual"` |
+| --- | --- | --- |
+| Sees | every acknowledged write, immediately | the last published segments; lags writes |
+| Lag | none | until the next flush (idle flush after about 1 s by default) plus, on another query pod, one manifest poll; no upper bound (measured p99 4.6 s). `max_staleness_seconds` asks for fresher data |
+| Cost | reads the ingest node's unflushed tail | cheapest; any query node |
+
+A strong search that meets a manifest publication in flight waits for it
+(up to 2 s, `KOSHA_STRONG_PUBLICATION_WAIT_MS`) and then, rather than
+failing, answers from the published manifest with
+`diagnostics.consistency_fallback` set. `flush()` persists buffered writes
+to a segment now; it is never needed for a write to be searchable, and it
+does not make an `eventual` read current on other nodes before their next
+manifest poll. Guarantees in full: [docs/guarantees.md](../docs/guarantees.md).
 
 `diagnostics` carries every correctness signal the server sent:
 `consistency_fallback` (why a strong read was served as eventual), `knn_degraded_segments`,
