@@ -130,6 +130,7 @@ impl Client {
         documents: Vec<Document>,
     ) -> Result<IndexResponse, RequestError> {
         let body = IndexRequest {
+            condition: None,
             namespace: NamespaceId(namespace.to_string()),
             documents,
         };

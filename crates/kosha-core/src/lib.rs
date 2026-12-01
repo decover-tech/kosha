@@ -5597,11 +5597,111 @@ pub struct SearchResult {
 pub struct IndexRequest {
     pub namespace: NamespaceId,
     pub documents: Vec<Document>,
+    /// Write each document only if this holds against the latest committed
+    /// version of it (#729); failing documents are skipped and reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<WriteCondition>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexResponse {
     pub indexed_count: usize,
     pub namespace: NamespaceId,
+    /// Per document, in request order, when the request had a `condition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<Vec<WriteItemResult>>,
+}
+
+/// One document's outcome under a conditional write (#729).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteItemResult {
+    pub id: String,
+    /// `applied` or `skipped` (the condition did not hold).
+    pub status: String,
+}
+
+/// A conditional write (#729): `{"field": "version", "op": "lt", "ref":
+/// "new"}` writes a document when its latest committed version's `field`
+/// is `op` the incoming document's (`lt`: strictly older), and
+/// `{"not_exists": true}` only when no live document has its id. A
+/// document with no live version is always written under a comparison;
+/// one whose stored or incoming value is missing is skipped. Values
+/// compare as numbers when both parse as numbers, else as strings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteCondition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<ConditionOp>,
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_exists: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConditionOp {
+    Lt,
+    Lte,
+    Eq,
+}
+
+impl WriteCondition {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.not_exists {
+            if self.field.is_some() || self.op.is_some() || self.reference.is_some() {
+                return Err("condition: not_exists takes no field, op or ref".into());
+            }
+            return Ok(());
+        }
+        if self.field.as_deref().is_none_or(|f| f.trim().is_empty()) || self.op.is_none() {
+            return Err(
+                "condition needs {\"field\", \"op\": lt|lte|eq, \"ref\": \"new\"} or \
+                 {\"not_exists\": true}"
+                    .into(),
+            );
+        }
+        match self.reference.as_deref() {
+            None | Some("new") => Ok(()),
+            Some(other) => Err(format!("condition: ref must be \"new\", got {other:?}")),
+        }
+    }
+
+    /// Whether `new` may be written over `existing`, the latest committed
+    /// fields of its id (`None`: no live document).
+    pub fn holds(&self, existing: Option<&[Field]>, new: &[Field]) -> bool {
+        let Some(existing) = existing else {
+            return true;
+        };
+        if self.not_exists {
+            return false;
+        }
+        let (Some(field), Some(op)) = (self.field.as_deref(), self.op) else {
+            return false;
+        };
+        let value = |fields: &[Field]| {
+            fields
+                .iter()
+                .rev()
+                .find(|f| f.name == field)
+                .map(|f| f.value.clone())
+        };
+        let (Some(old), Some(new)) = (value(existing), value(new)) else {
+            return false;
+        };
+        let order = match (old.trim().parse::<f64>(), new.trim().parse::<f64>()) {
+            (Ok(a), Ok(b)) => a.partial_cmp(&b),
+            _ => Some(old.cmp(&new)),
+        };
+        use std::cmp::Ordering::{Equal, Less};
+        matches!(
+            (op, order),
+            (ConditionOp::Lt, Some(Less))
+                | (ConditionOp::Lte, Some(Less | Equal))
+                | (ConditionOp::Eq, Some(Equal))
+        )
+    }
 }
 
 // ─── Errors ────────────────────────────────────────────────────────────────

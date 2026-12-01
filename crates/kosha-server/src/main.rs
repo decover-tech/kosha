@@ -9185,6 +9185,21 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
 
     let ns = request.namespace;
     let mut documents = request.documents;
+    let _conditional = request.condition.as_ref().map(|_| conditional_write_lock());
+    let results = match request.condition {
+        Some(ref condition) => match apply_condition(state, &ns, condition, &mut documents) {
+            Ok(results) => Some(results),
+            Err(response) => return response,
+        },
+        None => None,
+    };
+    if documents.is_empty() && results.is_some() {
+        return json_ok(&IndexResponse {
+            indexed_count: 0,
+            namespace: ns,
+            results,
+        });
+    }
     if let Err(response) = check_document_write(state, &ns, &documents) {
         return response;
     }
@@ -9209,6 +9224,7 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
             json_ok(&IndexResponse {
                 indexed_count: count,
                 namespace: ns,
+                results,
             })
         }
         Err(response) => response,
@@ -9562,6 +9578,75 @@ fn handle_exists(body: &[u8], state: &AppState) -> String {
 
 /// The subset of `ids` live in one (unsharded or shard) namespace. `Err`
 /// carries a ready-to-send error response.
+/// Serializes conditional writes (#729) in this process — the namespace
+/// writer — so each condition is checked against the version the write
+/// replaces: check-then-write is atomic between conditional writers.
+fn conditional_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static CONDITIONAL_WRITES: Mutex<()> = Mutex::new(());
+    CONDITIONAL_WRITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Drops from `documents` those `condition` fails for against their latest
+/// committed versions (#729) and reports each document's outcome in
+/// request order. Documents later in the batch see the earlier ones that
+/// applied. Call under [`conditional_write_lock`].
+fn apply_condition(
+    state: &AppState,
+    namespace: &NamespaceId,
+    condition: &kosha_core::WriteCondition,
+    documents: &mut Vec<kosha_core::Document>,
+) -> Result<Vec<kosha_core::WriteItemResult>, String> {
+    condition
+        .validate()
+        .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
+    let ids: Vec<kosha_core::DocumentId> = documents.iter().map(|d| d.id.clone()).collect();
+    let mut grouped: HashMap<NamespaceId, Vec<kosha_core::DocumentId>> = HashMap::new();
+    match state.indexer.shard_count(namespace) {
+        None => {
+            grouped.insert(namespace.clone(), ids);
+        }
+        Some(shards) => {
+            for id in ids {
+                let shard = kosha_core::sharding::shard_for_document(&id.0, shards);
+                let shard = kosha_core::sharding::shard_namespace(namespace, shard);
+                grouped.entry(shard).or_default().push(id);
+            }
+        }
+    }
+    let mut latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
+    for (target, ids) in grouped {
+        if state.indexer.manifest_version(&target).is_none()
+            && state.indexer.shard_count(namespace).is_some()
+        {
+            continue;
+        }
+        // Materializes the segments and rebases on a newer publication.
+        existing_ids_in(state, &target, &ids)?;
+        let found = state
+            .indexer
+            .latest_fields(&target, &ids)
+            .map_err(|e| api_error(ErrorCode::Internal, &format!("condition lookup: {e}")))?;
+        latest.extend(found);
+    }
+    let mut results = Vec::with_capacity(documents.len());
+    let mut kept = Vec::with_capacity(documents.len());
+    for doc in documents.drain(..) {
+        let applies = condition.holds(latest.get(&doc.id).map(Vec::as_slice), &doc.fields);
+        results.push(kosha_core::WriteItemResult {
+            id: doc.id.0.clone(),
+            status: if applies { "applied" } else { "skipped" }.into(),
+        });
+        if applies {
+            latest.insert(doc.id.clone(), doc.fields.clone());
+            kept.push(doc);
+        }
+    }
+    *documents = kept;
+    Ok(results)
+}
+
 fn existing_ids_in(
     state: &AppState,
     namespace: &NamespaceId,
@@ -9631,6 +9716,23 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     };
     let namespace = request.namespace;
     let mut documents = request.documents;
+    let _conditional = request.condition.as_ref().map(|_| conditional_write_lock());
+    let results = match request.condition {
+        Some(ref condition) => {
+            match apply_condition(state, &namespace, condition, &mut documents) {
+                Ok(results) => Some(results),
+                Err(response) => return response,
+            }
+        }
+        None => None,
+    };
+    if documents.is_empty() && results.is_some() {
+        return json_ok(&IndexResponse {
+            indexed_count: 0,
+            namespace,
+            results,
+        });
+    }
     if let Err(response) = check_document_write(state, &namespace, &documents) {
         return response;
     }
@@ -9654,6 +9756,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
             json_ok(&IndexResponse {
                 indexed_count: count,
                 namespace,
+                results,
             })
         }
         Err(response) => response,
@@ -15096,6 +15199,7 @@ mod tests {
 
     fn index_body(ns: &str, ids: &[&str]) -> Vec<u8> {
         serde_json::to_vec(&IndexRequest {
+            condition: None,
             namespace: NamespaceId(ns.into()),
             documents: ids
                 .iter()
@@ -16565,6 +16669,7 @@ mod tests {
         };
         let index = |docs: Vec<Document>| {
             let body = serde_json::to_vec(&kosha_core::IndexRequest {
+                condition: None,
                 namespace: ns.clone(),
                 documents: docs,
             })
@@ -19868,6 +19973,7 @@ mod tests {
             })
             .collect();
         let body = serde_json::to_vec(&kosha_core::IndexRequest {
+            condition: None,
             namespace: ns.clone(),
             documents: docs,
         })
@@ -22363,6 +22469,7 @@ mod tests {
         let _legacy = auth::override_legacy_policy(true, "");
         let state = test_state();
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId("test-ns".into()),
             documents: vec![Document {
                 id: DocumentId("doc1".into()),
@@ -22387,6 +22494,7 @@ mod tests {
         let state = test_state();
         let ns = NamespaceId("exists-ns".into());
         let req = IndexRequest {
+            condition: None,
             namespace: ns.clone(),
             documents: vec![Document {
                 id: DocumentId("present".into()),
@@ -22442,6 +22550,7 @@ mod tests {
             ],
         };
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId("pages-ns".into()),
             documents: vec![
                 page(1, "first page\n"),
@@ -22487,6 +22596,7 @@ mod tests {
 
         // The same file also stored whole: the path is ambiguous again.
         let whole = IndexRequest {
+            condition: None,
             namespace: NamespaceId("pages-ns".into()),
             documents: vec![Document {
                 id: DocumentId("whole".into()),
@@ -22628,6 +22738,7 @@ mod tests {
         let state = test_state();
         let body_text = "alpha\nbeta\ngamma\x0cdelta\nepsilon\n";
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId("read-ns".into()),
             documents: vec![
                 Document {
@@ -22790,6 +22901,7 @@ mod tests {
         // production (each flush call appends exactly one segment).
         for i in 0..3 {
             let req = IndexRequest {
+                condition: None,
                 namespace: ns.clone(),
                 documents: vec![Document {
                     id: DocumentId(format!("doc{i}")),
@@ -22865,6 +22977,7 @@ mod tests {
         let ns = NamespaceId(tenant_namespace("test", "gc-ns"));
         for i in 0..3 {
             let req = IndexRequest {
+                condition: None,
                 namespace: NamespaceId("gc-ns".into()),
                 documents: vec![Document {
                     id: DocumentId(format!("doc{i}")),
@@ -22984,6 +23097,7 @@ mod tests {
         // The writer rebases onto the pruned version on its next publish,
         // and every document is still searchable.
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId("gc-ns".into()),
             documents: vec![Document {
                 id: DocumentId("doc9".into()),
@@ -23027,6 +23141,7 @@ mod tests {
         let ns = NamespaceId(tenant_namespace("test", "lgc-ns"));
         for i in 0..2 {
             let req = IndexRequest {
+                condition: None,
                 namespace: NamespaceId("lgc-ns".into()),
                 documents: vec![Document {
                     id: DocumentId(format!("doc{i}")),
@@ -23115,6 +23230,7 @@ mod tests {
         let _legacy = auth::override_legacy_policy(true, "");
         for i in 0..n {
             let req = IndexRequest {
+                condition: None,
                 namespace: NamespaceId(name.into()),
                 documents: vec![Document {
                     id: DocumentId(format!("doc{i}")),
@@ -23734,6 +23850,7 @@ mod tests {
         let state = test_state();
         let namespace = NamespaceId("test-replace".into());
         let initial = IndexRequest {
+            condition: None,
             namespace: namespace.clone(),
             documents: vec![Document {
                 id: DocumentId("doc1".into()),
@@ -23750,6 +23867,7 @@ mod tests {
         state.indexer.flush_namespace(&namespace).unwrap();
 
         let replacement = IndexRequest {
+            condition: None,
             namespace,
             documents: vec![Document {
                 id: DocumentId("doc1".into()),
@@ -23791,6 +23909,7 @@ mod tests {
 
         // Index a document.
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId(ns.into()),
             documents: vec![
                 Document {
@@ -24115,6 +24234,7 @@ mod tests {
         let ns = "test-ns-persist";
 
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId(ns.into()),
             documents: vec![Document {
                 id: DocumentId("doc1".into()),
@@ -24164,6 +24284,7 @@ mod tests {
             })
             .collect();
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId(ns.into()),
             documents: docs,
         };
@@ -24780,6 +24901,7 @@ mod tests {
 
     fn ryw_index(state: &AppState, ns: &str, docs: Vec<Document>) -> String {
         let body = serde_json::to_vec(&IndexRequest {
+            condition: None,
             namespace: NamespaceId(ns.into()),
             documents: docs,
         })
@@ -25269,6 +25391,7 @@ mod tests {
             "{refused}"
         );
         let replace = serde_json::to_vec(&IndexRequest {
+            condition: None,
             namespace: NamespaceId(ns.into()),
             documents: vec![ryw_doc("a", "patched", "x")],
         })
@@ -26426,6 +26549,132 @@ mod tests {
             serde_json::json!({"filter": {"term": {"rank": 7}}}),
         );
         assert_eq!(status_of(&resp), 400, "{resp}");
+    }
+
+    /// #729: conditional upserts and patches are checked against the latest
+    /// committed version (buffered or flushed), skip and report failing
+    /// documents, and converge to the highest version under concurrent
+    /// out-of-order writers; replaying an older version is a no-op.
+    #[test]
+    fn conditional_writes_converge_to_the_highest_version() {
+        let state = test_state();
+        let doc = |id: &str, version: u64, body: &str| {
+            serde_json::json!({"id": id, "fields": [
+                {"name": "version", "field_type": "Integer", "value": version.to_string()},
+                {"name": "body", "field_type": "Text", "value": body},
+            ]})
+        };
+        let newer = serde_json::json!({"field": "version", "op": "lt", "ref": "new"});
+        let write = |path: &str, docs: Vec<serde_json::Value>, condition: &serde_json::Value| {
+            shard_v1(
+                &state,
+                path,
+                serde_json::json!({"documents": docs, "condition": condition}),
+            )
+        };
+        let statuses = |response: &serde_json::Value| -> Vec<String> {
+            response["results"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{response}"))
+                .iter()
+                .map(|r| r["status"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let docs_path = "POST /v1/namespaces/cw/documents";
+        let first = write(docs_path, vec![doc("a", 3, "three")], &newer);
+        assert_eq!(statuses(&first), ["applied"], "a missing doc is written");
+        for flush in [false, true] {
+            if flush {
+                shard_v1(
+                    &state,
+                    "POST /v1/namespaces/cw/flush",
+                    serde_json::json!({}),
+                );
+            }
+            let stale = write(docs_path, vec![doc("a", 2, "two")], &newer);
+            assert_eq!(statuses(&stale), ["skipped"], "flush={flush}");
+            assert_eq!(stale["indexed_count"], 0);
+            let same = write(docs_path, vec![doc("a", 3, "again")], &newer);
+            assert_eq!(statuses(&same), ["skipped"], "flush={flush}: replay");
+        }
+        let batch = write(
+            docs_path,
+            vec![doc("a", 5, "five"), doc("a", 4, "four"), doc("b", 1, "one")],
+            &newer,
+        );
+        assert_eq!(statuses(&batch), ["applied", "skipped", "applied"]);
+        let absent = serde_json::json!({"not_exists": true});
+        let create = write(docs_path, vec![doc("a", 9, "x"), doc("c", 1, "c")], &absent);
+        assert_eq!(statuses(&create), ["skipped", "applied"]);
+        let patch = shard_v1(
+            &state,
+            "POST /v1/namespaces/cw/replace",
+            serde_json::json!({"documents": [
+                {"id": "a", "fields": [{"name": "version", "field_type": "Integer", "value": "4"}]},
+                {"id": "b", "fields": [{"name": "version", "field_type": "Integer", "value": "2"}]},
+            ], "condition": {"field": "version", "op": "lte", "ref": "new"}}),
+        );
+        assert_eq!(statuses(&patch), ["skipped", "applied"], "{patch}");
+        let bad = v1(
+            &state,
+            "acme",
+            docs_path,
+            serde_json::json!({"documents": [doc("a", 1, "x")], "condition": {"op": "lt"}}),
+        );
+        assert_eq!(status_of(&bad), 400, "{bad}");
+
+        // Concurrent writers replaying versions out of order converge on
+        // the highest.
+        let ids = ["p", "q", "r"];
+        std::thread::scope(|scope| {
+            for writer in 0..4u64 {
+                let (state, newer) = (&state, &newer);
+                scope.spawn(move || {
+                    for step in 0..30u64 {
+                        let version = (step * 7 + writer * 13) % 40;
+                        let id = ids[((step + writer) % 3) as usize];
+                        shard_v1(
+                            state,
+                            "POST /v1/namespaces/cw/documents",
+                            serde_json::json!({"documents": [
+                                serde_json::json!({"id": id, "fields": [
+                                    {"name": "version", "field_type": "Integer",
+                                     "value": version.to_string()}]})
+                            ], "condition": newer}),
+                        );
+                        if step % 10 == 9 {
+                            shard_v1(state, "POST /v1/namespaces/cw/flush", serde_json::json!({}));
+                        }
+                    }
+                });
+            }
+        });
+        let mut highest: HashMap<&str, u64> = HashMap::new();
+        for writer in 0..4u64 {
+            for step in 0..30u64 {
+                let id = ids[((step + writer) % 3) as usize];
+                let version = (step * 7 + writer * 13) % 40;
+                let slot = highest.entry(id).or_insert(0);
+                *slot = (*slot).max(version);
+            }
+        }
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/cw/flush",
+            serde_json::json!({}),
+        );
+        let found = state
+            .indexer
+            .latest_fields(
+                &NamespaceId(tenant_namespace("acme", "cw")),
+                &ids.map(|id| kosha_core::DocumentId(id.into())),
+            )
+            .unwrap();
+        for id in ids {
+            let fields = &found[&kosha_core::DocumentId(id.into())];
+            let version = fields.iter().find(|f| f.name == "version").unwrap();
+            assert_eq!(version.value, highest[id].to_string(), "{id}");
+        }
     }
 
     /// #731: a multi-field OR and an all-BM25 composite sum prune with

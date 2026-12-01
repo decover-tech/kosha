@@ -950,6 +950,48 @@ impl Indexer {
         Ok(found)
     }
 
+    /// The latest committed fields of each of `ids` that has a live
+    /// version: the newest buffered copy, else the newest live segment copy
+    /// (conditional writes, #729).
+    pub fn latest_fields(
+        &self,
+        namespace: &NamespaceId,
+        ids: &[DocumentId],
+    ) -> Result<HashMap<DocumentId, Vec<kosha_core::Field>>, KoshaError> {
+        let mut found: HashMap<DocumentId, Vec<kosha_core::Field>> = HashMap::new();
+        if ids.is_empty() {
+            return Ok(found);
+        }
+        let wanted: HashSet<&DocumentId> = ids.iter().collect();
+        let handle = self.ns_handle(namespace);
+        let mut state = handle.state.lock().unwrap();
+        if let Some(buf) = state.buffer.as_ref() {
+            for doc in buf.documents.iter().rev() {
+                if wanted.contains(&doc.id) && !found.contains_key(&doc.id) {
+                    found.insert(doc.id.clone(), doc.fields.clone());
+                }
+            }
+        }
+        if found.len() == wanted.len() {
+            return Ok(found);
+        }
+        Self::ensure_id_index_in(&mut state, namespace, &self.data_dir)?;
+        for id in ids {
+            if found.contains_key(id) || state.recovered_deletes.contains(id) {
+                continue;
+            }
+            let Some((seg, seq)) = Self::live_upsert_locations(&state, id).next_back() else {
+                continue;
+            };
+            let path = state.manifest.segment_dir(&self.data_dir, namespace, seg);
+            let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
+            if let Some(record) = reader.doc_record_full(*seq)? {
+                found.insert(id.clone(), record.fields);
+            }
+        }
+        Ok(found)
+    }
+
     fn ensure_id_index_in(
         state: &mut NamespaceState,
         namespace: &NamespaceId,
