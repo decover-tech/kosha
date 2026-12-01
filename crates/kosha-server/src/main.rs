@@ -46,8 +46,10 @@ mod compaction_sched;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 mod console;
 mod console_crypto;
+mod console_dns;
 mod console_net;
 mod console_oauth;
+mod console_saml;
 mod dashboard;
 mod deletion_purge;
 mod doc_read;

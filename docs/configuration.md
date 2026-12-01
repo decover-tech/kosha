@@ -775,6 +775,7 @@ Postgres in production: without it accounts live in one process's memory.
 | `KOSHA_SESSION_TTL_HOURS` | Absolute lifetime of a console session | `24` | hours |
 | `KOSHA_SESSION_IDLE_MINUTES` | A session unused for this long ends | `120` | minutes |
 | `KOSHA_CONSOLE_SECRET_KEY` | 32 bytes (64 hex characters or base64) that seal organizations' OIDC client secrets in Postgres (AES-256-GCM). Unset: organization SSO is off. Keep it in a secret; changing it makes stored client secrets unreadable (owners re-enter them) | unset | key |
+| `KOSHA_DNS_SERVERS` | Comma-separated nameservers (`ip` or `ip:port`) the console asks for an organization's domain-verification TXT records. Unset or unparsable: the `nameserver` lines of `/etc/resolv.conf`, else `1.1.1.1` and `8.8.8.8` | unset | list |
 | `KOSHA_CONSOLE_CLIENT_IP_HEADER` | Header a trusted proxy puts the client address in (e.g. `x-forwarded-for`; the right-most entry is used), for the per-IP attempt limits. Unset: the TCP peer address. Set it only behind a proxy that overwrites the header | unset (peer address) | header name |
 | `KOSHA_MAILER` | `log` prints mails (with their links) to the server log, for development; `smtp` sends through `KOSHA_SMTP_*` (`mailer.rs`) | `log` | `log` \| `smtp` |
 | `KOSHA_SMTP_HOST` | SMTP relay host. Required with `KOSHA_MAILER=smtp` | unset | host |
