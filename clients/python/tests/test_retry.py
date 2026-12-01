@@ -266,3 +266,38 @@ def test_client_constructor_accepts_every_documented_retry_setting():
     )
     t = c._transport
     assert (t.max_retries, t.base_delay_ms, t.max_delay_ms, t.max_retry_after_ms, t.total_budget_ms) == (5, 1, 2, 5, 10)
+
+
+def test_a_handled_4xx_logs_at_debug_not_warning(serve, caplog):
+    # #685: create(exist_ok=True) handles the 409, so no WARNING may reach the user.
+    s = serve((409, {"error": "exists", "code": "conflict"}, {}), (503, {"error": "down"}, {}))
+    t = transport(s.url, max_retries=1)
+    with caplog.at_level("DEBUG", logger="kosha_client"):
+        with pytest.raises(KoshaRequestError):
+            t.request("POST", "v1/namespaces", {"name": "n"})
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+        assert any("409" in r.getMessage() for r in caplog.records if r.levelname == "DEBUG")
+        caplog.clear()
+        with pytest.raises(KoshaRequestError):
+            t.request("GET", "v1/namespaces")
+        assert [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_async_handled_4xx_logs_at_debug_not_warning(serve, caplog):
+    import asyncio
+
+    from kosha_client.async_transport import AsyncTransport
+
+    s = serve((409, {"error": "exists", "code": "conflict"}, {}))
+
+    async def go():
+        t = AsyncTransport(s.url, api_key="sk-test", max_retries=1)
+        try:
+            with pytest.raises(KoshaRequestError):
+                await t.request("POST", "v1/namespaces", {"name": "n"})
+        finally:
+            await t.aclose()
+
+    with caplog.at_level("DEBUG", logger="kosha_client"):
+        asyncio.run(go())
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]

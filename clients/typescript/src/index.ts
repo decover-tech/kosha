@@ -1,11 +1,13 @@
 export { Kosha, NativeNamespace, type KoshaOptions } from "./client.js";
 export {
   MAX_SEARCH_MANY_CONCURRENCY,
+  NATURAL_LANGUAGE_SCHEMA,
   Namespace,
   searchBody,
   type Consistency,
   type HybridOptions,
   type NamespaceOptions,
+  type QueryOperator,
   type RerankOptions,
   type SearchOptions,
   type SearchOutcome,

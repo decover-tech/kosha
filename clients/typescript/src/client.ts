@@ -15,6 +15,7 @@ import type {
   GetSchemaResponse,
   Hit,
   IndexDocumentsResponse,
+  ListEmbeddingModelsResponse,
   ListNamespacesResponse,
   NamespaceSchema,
   PutSchemaResponse,
@@ -22,6 +23,7 @@ import type {
   SearchRequest,
   SearchResponse,
   StatsResponse,
+  WhoAmIResponse,
 } from "./types.js";
 
 const KOSHA_OPTIONS = new Set(["apiKey", "baseUrl", "retry", "timeoutMs", "fetch", "headers"]);
@@ -97,6 +99,16 @@ export class Kosha {
 
   listNamespaces(opts?: CallOptions): Promise<ListNamespacesResponse> {
     return this.transport.request("GET", "/v1/namespaces", undefined, opts);
+  }
+
+  /** The tenant, key (masked), scopes, plan and account state this client authenticates as. */
+  whoami(opts?: CallOptions): Promise<WhoAmIResponse> {
+    return this.transport.request("GET", "/v1/whoami", undefined, opts);
+  }
+
+  /** The embedding models a schema's `embedding` may name on this deployment. */
+  listEmbeddingModels(opts?: CallOptions): Promise<ListEmbeddingModelsResponse> {
+    return this.transport.request("GET", "/v1/embedding-models", undefined, opts);
   }
 
   deleteNamespace(name: string, opts?: CallOptions): Promise<DeleteNamespaceResponse> {

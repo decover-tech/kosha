@@ -256,3 +256,33 @@ def test_async_matches_sync():
         assert t.is_closed
 
     asyncio.run(main())
+
+
+def test_operator_highlight_tags_and_natural_language_schema():
+    from kosha_client import NATURAL_LANGUAGE_SCHEMA
+
+    k, t = client({"search": {"results": []}})
+    k.namespace("mem").search("what does the user prefer?", operator="or", highlight=["text"], highlight_tags=("<mark>", "</mark>"))
+    body = t.calls[0][2]
+    assert body["operator"] == "or"
+    assert body["highlight"] == {"fields": {"text": {}}, "pre_tags": ["<mark>"], "post_tags": ["</mark>"]}
+    k.namespace("mem").search("x")
+    assert "operator" not in t.calls[1][2]
+    with pytest.raises(KoshaConfigError):
+        k.namespace("mem").search("x", operator="any")
+    with pytest.raises(KoshaConfigError):
+        k.namespace("mem").search("x", highlight_tags=("<b>", "</b>"))
+    assert NATURAL_LANGUAGE_SCHEMA == {"default_analyzer": ["standard", "stop", "stem"], "default_operator": "or"}
+
+
+def test_whoami_embedding_models_and_namespace_details():
+    k, t = client({
+        "whoami": {"tenant": "acme", "key": {"masked": "sk-abc…wxyz"}, "scopes": ["read"]},
+        "embedding-models": {"models": [{"model": "*", "provider": "mock", "distance_metric": "cosine"}]},
+        "namespaces": {"namespaces": [{"name": "a", "documents": 3, "segments": 1, "manifest_version": 7}]},
+    })
+    assert k.whoami()["tenant"] == "acme"
+    assert k.list_embedding_models() == [{"model": "*", "provider": "mock", "distance_metric": "cosine"}]
+    assert k.list_namespaces() == ["a"]
+    assert k.list_namespaces(details=True) == [{"name": "a", "documents": 3, "segments": 1, "manifest_version": 7}]
+    assert [c[1] for c in t.calls[:2]] == ["v1/whoami", "v1/embedding-models"]

@@ -108,6 +108,10 @@ impl Client {
         self.request(Method::GET, "/v1/healthz", None)
     }
 
+    pub fn whoami(&self) -> Result<Value, RequestError> {
+        self.request(Method::GET, "/v1/whoami", None)
+    }
+
     pub fn stats(&self) -> Result<Value, RequestError> {
         self.request(Method::GET, "/v1/stats", None)
     }

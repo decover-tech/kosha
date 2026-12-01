@@ -312,8 +312,11 @@ def ingest(
 ) -> IngestReport:
     """Ingest every supported file under ``root`` into ``namespace``,
     skipping files whose content is unchanged since the last run (unless
-    ``force``), and flush."""
-    transport = client._transport
+    ``force``), and flush.
+
+    ``client`` is a ``kosha_client.Kosha`` (or the compatibility
+    ``KoshaClient``)."""
+    transport = _transport_of(client)
     root = Path(root)
     report = IngestReport()
     source = source or "kosha-ingest"
@@ -389,6 +392,21 @@ def ingest(
     return report
 
 
+def _transport_of(client: Any) -> Any:
+    """The synchronous transport behind a ``Kosha`` or ``KoshaClient``."""
+    from .client import KoshaClient
+    from .sdk import Kosha
+
+    if isinstance(client, Kosha):
+        return client._t
+    if isinstance(client, KoshaClient):
+        return client._transport
+    raise KoshaConfigError(
+        f"ingest() needs a kosha_client.Kosha (or KoshaClient), got {type(client).__name__}; "
+        "AsyncKosha is not supported, use Kosha"
+    )
+
+
 def _chunks(docs: list[dict]) -> Iterator[list[dict]]:
     """``docs`` in write requests of at most ``MAX_REQUEST_BYTES`` of JSON
     each (a single larger document goes alone)."""
@@ -450,9 +468,9 @@ def main(argv: Iterable[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     if not args.namespace:
         parser.error("--namespace (or KOSHA_NAMESPACE) is required")
-    from .client import KoshaClient
+    from .sdk import Kosha
 
-    client = KoshaClient(api_key=os.environ.get("KOSHA_API_KEY"))
+    client = Kosha(api_key=os.environ.get("KOSHA_API_KEY"))
     report = ingest(client, args.namespace, args.root, args.prefix, args.per_page, args.force, args.source)
     json.dump(report.as_dict(), sys.stdout, indent=2)
     sys.stdout.write("\n")
