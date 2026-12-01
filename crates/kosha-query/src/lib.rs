@@ -24734,6 +24734,7 @@ mod analyzer_tests {
                 .collect(),
             default_analyzer: default.iter().map(|s| s.to_string()).collect(),
             default_stopwords: None,
+            default_operator: None,
         }
     }
 
@@ -25580,6 +25581,7 @@ mod field_tests {
             .collect(),
             default_analyzer: vec!["standard".into()],
             default_stopwords: None,
+            default_operator: None,
         };
         let config = schema.resolve().unwrap();
         let mut manifest = empty_manifest();
@@ -27501,6 +27503,7 @@ mod fuzzy_tests {
             fields: Default::default(),
             default_analyzer: vec!["standard@2".into(), "stem".into()],
             default_stopwords: None,
+            default_operator: None,
         }
         .resolve()
         .unwrap();

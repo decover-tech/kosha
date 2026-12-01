@@ -16,7 +16,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.2.0"
+    version: "1.3.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -1956,6 +1956,180 @@ service KoshaService {
     };
   }
 
+  // Which tenant and key the request authenticated as, the key's scopes,
+  // and the tenant's plan and account state (issue #693). Never the key
+  // itself: `key.masked` shows its first 6 and last 4 characters.
+  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse) {
+    option (google.api.http) = {get: "/v1/whoami"};
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "beta"}
+      }
+    };
+  }
+
+  // The embedding models a namespace schema may declare on this
+  // deployment (issue #692). `model: "*"` means the provider serves any
+  // model id.
+  rpc ListEmbeddingModels(ListEmbeddingModelsRequest) returns (ListEmbeddingModelsResponse) {
+    option (google.api.http) = {get: "/v1/embedding-models"};
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "beta"}
+      }
+    };
+  }
+
   // The caller's tenant API keys, without secrets (issue #346). Needs an
   // `admin`-scoped key.
   rpc ListTenantApiKeys(ListTenantApiKeysRequest) returns (ListTenantApiKeysResponse) {
@@ -3052,6 +3226,16 @@ message NamespaceSchema {
   // Stopword list for `default_analyzer`'s "stop" filter (built-in English
   // list if empty).
   repeated string default_stopwords = 3;
+  // How query_text terms combine when a search names no `operator`:
+  // "and" (the default when unset) or "or" (match-any, for
+  // natural-language questions; documents matching more terms still rank
+  // higher).
+  optional string default_operator = 4 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    enum: [
+      "and",
+      "or"
+    ]
+  }];
 }
 
 message FieldSchema {
@@ -3549,7 +3733,9 @@ message SearchRequest {
   // Count matches up to this many (default 10,000), then report
   // `total_hits_relation: "gte"`.
   optional uint32 total_hits_cap = 16;
-  // How query_text terms combine: "or" (default) or "and".
+  // How query_text terms combine: "and" (every term must match) or "or"
+  // (any term matches; more matching terms rank higher). Unset uses the
+  // namespace schema's `default_operator`, else "and".
   optional string operator = 17 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
     enum: [
       "and",
@@ -3900,6 +4086,55 @@ message GetUsageResponse {
   repeated google.protobuf.Struct namespaces = 4;
   // The counters summed over `namespaces`.
   google.protobuf.Struct total = 5;
+}
+
+message WhoAmIRequest {}
+
+message WhoAmIKey {
+  // The first 12 characters of the key's id (its hash), as the key listing
+  // shows it; unset for env keys.
+  optional string id_prefix = 1;
+  optional string description = 2;
+  // The key as sent, masked to its first 6 and last 4 characters.
+  optional string masked = 3;
+  // "read", "write", "admin".
+  repeated string scopes = 4;
+  // The namespaces the key is restricted to; unset for every namespace.
+  repeated string namespaces = 5;
+  // Unix seconds; unset never expires.
+  optional int64 expires_at = 6 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+}
+
+message WhoAmIResponse {
+  string tenant = 1;
+  WhoAmIKey key = 2;
+  // The billing plan; unset when billing is off.
+  optional string plan = 3;
+  // Account standing: "active", "past_due", "suspended", ...; unset when
+  // billing is off.
+  optional string state = 4;
+}
+
+message ListEmbeddingModelsRequest {}
+
+message EmbeddingModel {
+  // The model id a schema's `embedding.model` names; "*" for any.
+  string model = 1;
+  // "http", "onnx" or "mock": the schema's `embedding.provider`.
+  string provider = 2;
+  // Vector dimensions; unset when the schema's `dims` decides.
+  optional uint32 dims = 3;
+  // "cosine".
+  string distance_metric = 4;
+}
+
+message ListEmbeddingModelsResponse {
+  repeated EmbeddingModel models = 1;
+  // The enabled embedding providers.
+  repeated string providers = 2;
 }
 
 message GetBillingRequest {}

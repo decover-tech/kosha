@@ -168,6 +168,7 @@ fn explicit_standard_schema_is_byte_identical_to_pre_analyzer_segment() {
         ]),
         default_analyzer: vec!["standard".into()],
         default_stopwords: None,
+        default_operator: None,
     };
     let dir = temp_dir("standard");
     let footer = write(&dir, Some(&schema.resolve().unwrap()));
@@ -198,6 +199,7 @@ fn non_default_chains_are_recorded_in_the_footer() {
         )]),
         default_analyzer: vec!["standard@2".into()],
         default_stopwords: None,
+        default_operator: None,
     };
     let config = schema.resolve().unwrap();
     let dir = temp_dir("recorded");

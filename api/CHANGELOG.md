@@ -7,6 +7,30 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.3.0]
+
+Phase R agent developer experience (#689).
+
+### Added
+
+- `GET /v1/whoami` (#693, beta): the tenant and key a request authenticated
+  as (masked key, scopes, namespaces), plan and account state.
+- `GET /v1/embedding-models` (#692, beta): the embedding models a schema may
+  declare on this deployment, with provider, dimensions and metric.
+- `NamespaceSchema.default_operator` (#682): `"and"` or `"or"`, the
+  operator of a search that names none.
+
+### Changed
+
+- Namespace creation and schema updates reject an embedding declaration this
+  deployment cannot serve with 400, naming the available models (#692);
+  before, the first write failed with 501.
+- A strong search during a manifest publication waits up to
+  `KOSHA_STRONG_PUBLICATION_WAIT_MS`, then serves the published manifest with
+  `consistency_fallback` instead of returning 503 (#690).
+- `SearchRequest.operator` is documented as defaulting to `"and"`, which the
+  server has always done (#682).
+
 ## [1.2.0]
 
 Phase L agent retrieval (#589).

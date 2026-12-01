@@ -76,7 +76,10 @@ mod tests {
     use super::*;
 
     fn state() -> AppState {
-        AppState::new(crate::tests::test_dir())
+        let mut state = AppState::new(crate::tests::test_dir());
+        // Schemas name embedding models; the mock provider serves any.
+        state.embedders = crate::embedding::EmbedderRegistry::with_mock();
+        state
     }
 
     fn put(state: &AppState, body: serde_json::Value) -> String {

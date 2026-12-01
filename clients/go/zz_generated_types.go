@@ -95,6 +95,12 @@ const (
 	V1KnnQueryScoringLateInteraction V1KnnQueryScoring = "late_interaction"
 )
 
+// Defines values for V1NamespaceSchemaDefaultOperator.
+const (
+	V1NamespaceSchemaDefaultOperatorAnd V1NamespaceSchemaDefaultOperator = "and"
+	V1NamespaceSchemaDefaultOperatorOr  V1NamespaceSchemaDefaultOperator = "or"
+)
+
 // Defines values for V1SearchResponseKnnMode.
 const (
 	V1SearchResponseKnnModeAnn   V1SearchResponseKnnMode = "ann"
@@ -228,7 +234,9 @@ type KoshaServiceSearchBody struct {
 	// NoCache Bypass the result cache.
 	NoCache *bool `json:"no_cache,omitempty"`
 
-	// Operator How query_text terms combine: "or" (default) or "and".
+	// Operator How query_text terms combine: "and" (every term must match) or "or"
+	// (any term matches; more matching terms rank higher). Unset uses the
+	// namespace schema's `default_operator`, else "and".
 	Operator *KoshaServiceSearchBodyOperator `json:"operator,omitempty"`
 
 	// QueryText The lexical query; "" for a query with no lexical part (kNN only,
@@ -275,7 +283,9 @@ type KoshaServiceSearchBodyConsistency string
 // present; a set value is checked against them.
 type KoshaServiceSearchBodyMode string
 
-// KoshaServiceSearchBodyOperator How query_text terms combine: "or" (default) or "and".
+// KoshaServiceSearchBodyOperator How query_text terms combine: "and" (every term must match) or "or"
+// (any term matches; more matching terms rank higher). Unset uses the
+// namespace schema's `default_operator`, else "and".
 type KoshaServiceSearchBodyOperator string
 
 // ProtobufNullValue `NullValue` is a singleton enumeration to represent the null value for the
@@ -476,6 +486,21 @@ type V1Document struct {
 type V1DownloadExportResponse struct {
 	// Body The JSON response body.
 	Body *map[string]interface{} `json:"body,omitempty"`
+}
+
+// V1EmbeddingModel defines model for v1EmbeddingModel.
+type V1EmbeddingModel struct {
+	// Dims Vector dimensions; unset when the schema's `dims` decides.
+	Dims *int64 `json:"dims,omitempty"`
+
+	// DistanceMetric "cosine".
+	DistanceMetric *string `json:"distance_metric,omitempty"`
+
+	// Model The model id a schema's `embedding.model` names; "*" for any.
+	Model *string `json:"model,omitempty"`
+
+	// Provider "http", "onnx" or "mock": the schema's `embedding.provider`.
+	Provider *string `json:"provider,omitempty"`
 }
 
 // V1ErrorResponse The body of every non-2xx JSON response, on every route (ADR-350 §b).
@@ -746,6 +771,14 @@ type V1ListBranchesResponse struct {
 	Namespace *string              `json:"namespace,omitempty"`
 }
 
+// V1ListEmbeddingModelsResponse defines model for v1ListEmbeddingModelsResponse.
+type V1ListEmbeddingModelsResponse struct {
+	Models *[]V1EmbeddingModel `json:"models,omitempty"`
+
+	// Providers The enabled embedding providers.
+	Providers *[]string `json:"providers,omitempty"`
+}
+
 // V1ListExportsResponse defines model for v1ListExportsResponse.
 type V1ListExportsResponse struct {
 	// Body The JSON response body.
@@ -803,11 +836,23 @@ type V1NamespaceSchema struct {
 	// DefaultAnalyzer Analyzer for Text fields not listed in `fields`. Empty = "standard".
 	DefaultAnalyzer *[]string `json:"default_analyzer,omitempty"`
 
+	// DefaultOperator How query_text terms combine when a search names no `operator`:
+	// "and" (the default when unset) or "or" (match-any, for
+	// natural-language questions; documents matching more terms still rank
+	// higher).
+	DefaultOperator *V1NamespaceSchemaDefaultOperator `json:"default_operator,omitempty"`
+
 	// DefaultStopwords Stopword list for `default_analyzer`'s "stop" filter (built-in English
 	// list if empty).
 	DefaultStopwords *[]string                 `json:"default_stopwords,omitempty"`
 	Fields           *map[string]V1FieldSchema `json:"fields,omitempty"`
 }
+
+// V1NamespaceSchemaDefaultOperator How query_text terms combine when a search names no `operator`:
+// "and" (the default when unset) or "or" (match-any, for
+// natural-language questions; documents matching more terms still rank
+// higher).
+type V1NamespaceSchemaDefaultOperator string
 
 // V1PutNamespaceSchemaResponse defines model for v1PutNamespaceSchemaResponse.
 type V1PutNamespaceSchemaResponse struct {
@@ -1003,6 +1048,40 @@ type V1ShardStats struct {
 	ManifestVersion *int64 `json:"manifest_version,omitempty"`
 	Segments        *int64 `json:"segments,omitempty"`
 	Shard           *int64 `json:"shard,omitempty"`
+}
+
+// V1WhoAmIKey defines model for v1WhoAmIKey.
+type V1WhoAmIKey struct {
+	Description *string `json:"description,omitempty"`
+
+	// ExpiresAt Unix seconds; unset never expires.
+	ExpiresAt *int64 `json:"expires_at,omitempty"`
+
+	// IdPrefix The first 12 characters of the key's id (its hash), as the key listing
+	// shows it; unset for env keys.
+	IdPrefix *string `json:"id_prefix,omitempty"`
+
+	// Masked The key as sent, masked to its first 6 and last 4 characters.
+	Masked *string `json:"masked,omitempty"`
+
+	// Namespaces The namespaces the key is restricted to; unset for every namespace.
+	Namespaces *[]string `json:"namespaces,omitempty"`
+
+	// Scopes "read", "write", "admin".
+	Scopes *[]string `json:"scopes,omitempty"`
+}
+
+// V1WhoAmIResponse defines model for v1WhoAmIResponse.
+type V1WhoAmIResponse struct {
+	Key *V1WhoAmIKey `json:"key,omitempty"`
+
+	// Plan The billing plan; unset when billing is off.
+	Plan *string `json:"plan,omitempty"`
+
+	// State Account standing: "active", "past_due", "suspended", ...; unset when
+	// billing is off.
+	State  *string `json:"state,omitempty"`
+	Tenant *string `json:"tenant,omitempty"`
 }
 
 // V1WildcardQuery defines model for v1WildcardQuery.

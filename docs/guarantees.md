@@ -82,10 +82,15 @@ fsync per 16 appends. They are not production numbers.
   is `eventual`. An explicit `"consistency": "strong"` on such a pod fails
   with a message that says why. Set the internal key on every pod to get
   read-your-writes everywhere.
-- **Exception: a writer ahead of the published manifest.** If the tail and
-  the manifest disagree, the search retries and then returns 503. If the
-  writer has moved past the manifest the query pod has, the search falls
-  back to `eventual` and sets `consistency_fallback` in the response.
+- **Exception: a publication in flight.** If the tail and the manifest
+  disagree on a version (a flush, compaction or delete is publishing, or
+  the writer is restarting), the search refreshes its manifest and retries
+  for up to `KOSHA_STRONG_PUBLICATION_WAIT_MS` (default 2000 ms; a normal
+  publication settles in tens of milliseconds). If they still disagree, it
+  serves the published manifest without the tail and sets
+  `diagnostics.consistency_fallback` (`consistency_fallback` in the result)
+  instead of returning 503. Only a tail that cannot be fetched at all
+  returns 503.
 - **`eventual`** searches only what has been flushed into segments and
   published in the manifest. See write-to-searchable latency below.
 
