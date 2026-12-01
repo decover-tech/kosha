@@ -8799,8 +8799,10 @@ impl Searcher {
         // `window` hits by the query's own score, whatever the cursor or
         // group cap: the window is chosen by that score, and the cap and
         // cursor apply to the rescored order in `search_inner`.
+        // A composite `rank_by` (#728) is the query's own score, not a
+        // rescore window: it pages like a plain lexical query.
         let score_ranked = rrf.is_some()
-            || query.rank_by.is_some()
+            || (query.rank_by.is_some() && query.composite_rank().is_none())
             || (sort_is_default_ranking(&query.sort) && !has_cursor && group_cap.is_none());
         // Hybrid under `limit_per`: each retriever's list is diversified
         // before it is cut to the window, so the cut needs the group values
@@ -8949,7 +8951,10 @@ impl Searcher {
             let rank = |a: &HitCandidate, b: &HitCandidate| {
                 compare_candidates(a, b, &query.sort, sort_value_fields)
             };
-            debug_assert!(query.rank_by.is_none(), "rank_by segments are score-ranked");
+            debug_assert!(
+                query.rank_by.is_none() || query.composite_rank().is_some(),
+                "rescoring rank_by segments are score-ranked"
+            );
             // The group cap first, over everything this segment matched:
             // whether a hit survives depends on the hits of its group that
             // rank above it, including ones before a cursor. A hit in the
@@ -9501,8 +9506,10 @@ impl Searcher {
         // Under `rank_by` a group cap applies to the rescored window only:
         // capping by the unmodified score first could drop a hit the
         // modifiers would have promoted.
-        let pre_rescore_cap =
-            group_cap.filter(|_| query.limit_per.is_some() && query.rank_by.is_none());
+        let pre_rescore_cap = group_cap.filter(|_| {
+            query.limit_per.is_some()
+                && (query.rank_by.is_none() || query.composite_rank().is_some())
+        });
         // `"now"` is resolved once, here, so every hit decays from the same
         // instant.
         let rank_by = query.compiled_rank_by()?;

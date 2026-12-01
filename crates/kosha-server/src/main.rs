@@ -27098,6 +27098,36 @@ mod tests {
                 }
             }
         }
+        // Cursor pages of a composite ranking are the full ranking's pages
+        // (each segment used to cut to the page before the cursor applied).
+        let composite = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({"query_text": "", "filter": filter,
+            // One term per clause: every score is the same sum of two
+            // terms on each page, so the cursor's score matches exactly.
+            "rank_by": {"sum": [
+                {"bm25": {"field": "title", "query": "breach"}},
+                {"bm25": {"field": "body", "query": "contract"}},
+            ]}});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            hits(&shard_v1(&state, "POST /v1/namespaces/cr/search", body))
+        };
+        let by_score =
+            serde_json::json!([{"_score": {"order": "desc"}}, {"_id": {"order": "asc"}}]);
+        let full = composite(serde_json::json!({"max_results": 12, "sort": by_score}));
+        assert_eq!(full.len(), 12);
+        let mut paged: Vec<(String, f64)> = Vec::new();
+        let mut after = serde_json::json!(["Infinity", ""]);
+        for _ in 0..4 {
+            let page = composite(serde_json::json!({"max_results": 3, "search_after": after,
+                "sort": by_score}));
+            let (id, score) = page.last().cloned().expect("page");
+            after = serde_json::json!([score.to_string(), id]);
+            paged.extend(page);
+        }
+        let ids = |h: &[(String, f64)]| h.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&paged), ids(&full));
         let bad = v1(
             &state,
             "acme",
