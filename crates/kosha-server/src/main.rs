@@ -10120,8 +10120,18 @@ fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String
             return response;
         }
     }
-    if query.operator.is_none() && !query.query_text.is_empty() {
-        query.operator = namespace_default_operator(state, &ns, max_staleness);
+    if let Some(default) = namespace_default_operator(state, &ns, max_staleness) {
+        if query.operator.is_none() && !query.query_text.is_empty() {
+            query.operator = Some(default);
+        }
+        // RRF legs carry their own text and operator (#682).
+        if let Some(kosha_core::RankBy::Fusion(fusion)) = &mut query.rank_by {
+            for leg in &mut fusion.rrf.queries {
+                if leg.operator.is_none() && !leg.query_text.is_empty() {
+                    leg.operator = Some(default);
+                }
+            }
+        }
     }
     let query = query;
     // A reranked request searches for its first stage (top `top_n` from
@@ -22412,6 +22422,13 @@ mod tests {
             serde_json::json!({"query_text": "what editor mode does the user prefer?", "operator": "and"}),
         );
         assert_eq!(strict["total_hits"], 0, "{strict}");
+        // RRF legs without an operator take the namespace default too.
+        let fused = search(
+            serde_json::json!({"query_text": "", "rank_by": {"rrf": {"queries": [
+                {"query_text": "what is the name of the user's cat?"}
+            ]}}}),
+        );
+        assert_eq!(fused["results"][0]["doc_id"], "pet", "{fused}");
     }
 
     #[test]
