@@ -109,6 +109,19 @@ fn query(text: &str, fields: &[&str]) -> SearchQuery {
     .unwrap()
 }
 
+/// A multi-field OR (#731): MaxScore-pruned to the top 10.
+fn query_or(text: &str, fields: &[&str]) -> SearchQuery {
+    let mut q = query(text, fields);
+    q.operator = Some(kosha_core::QueryOperator::Or);
+    q
+}
+
+/// `q` forced onto the exhaustive scorer, for comparison.
+fn exhaustive(mut q: SearchQuery) -> SearchQuery {
+    q.search_after = kosha_query::force_legacy_search_after();
+    q
+}
+
 fn phrase(text: &str, field: &str) -> SearchQuery {
     let mut q = query("", &[]);
     q.match_phrase = Some(MatchPhraseQuery {
@@ -187,6 +200,22 @@ fn main() {
         (
             "w900 fields [title^2, content]",
             query("w900", &["title^2", "content"]),
+        ),
+        (
+            "w3 w40 OR fields [title^2, content]",
+            query_or("w3 w40", &["title^2", "content"]),
+        ),
+        (
+            "  same, exhaustive",
+            exhaustive(query_or("w3 w40", &["title^2", "content"])),
+        ),
+        (
+            "w3 w40 w900 OR fields [title^2, content]",
+            query_or("w3 w40 w900", &["title^2", "content"]),
+        ),
+        (
+            "  same, exhaustive",
+            exhaustive(query_or("w3 w40 w900", &["title^2", "content"])),
         ),
         ("phrase \"w1 w2\" (any field)", phrase("w1 w2", "_all")),
         ("phrase \"w1 w2\" in content", phrase("w1 w2", "content")),

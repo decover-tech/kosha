@@ -13136,7 +13136,11 @@ fn token_filter_terms_for_query(query: &SearchQuery) -> Option<Vec<String>> {
         .filter
         .iter()
         .chain(query.knn.as_ref().and_then(|k| k.filter.as_ref()));
-    for filter in filters {
+    let ranked = query
+        .composite_rank()
+        .into_iter()
+        .flat_map(|c| c.filter_clauses().map(|(filter, _)| filter));
+    for filter in filters.chain(ranked) {
         terms.extend(filter.token_filter_terms()?);
     }
     Some(terms)
@@ -26422,6 +26426,180 @@ mod tests {
             serde_json::json!({"filter": {"term": {"rank": 7}}}),
         );
         assert_eq!(status_of(&resp), 400, "{resp}");
+    }
+
+    /// #731: a multi-field OR and an all-BM25 composite sum prune with
+    /// MaxScore ceilings, yet return the exhaustive scorer's exact top k
+    /// (ids, order, scores) and `total_hits`. `search_after: [""]` forces
+    /// the exhaustive path.
+    #[test]
+    fn multi_field_or_pruning_matches_exhaustive_scoring() {
+        let state = test_state();
+        let words = [
+            "alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "iota",
+        ];
+        let docs: Vec<serde_json::Value> = (0..600)
+            .map(|i: usize| {
+                let text = |n: usize, salt: usize| -> String {
+                    (0..n)
+                        .map(|j| {
+                            let r = (i * 2654435761 + j * salt) % 1000;
+                            words[(r * r / 1000) * words.len() / 1000]
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                serde_json::json!({"id": format!("d{i:03}"), "fields": [
+                    {"name": "title", "field_type": "Text", "value": text(1 + i % 4, 97)},
+                    {"name": "body", "field_type": "Text", "value": text(4 + i % 9, 31)},
+                ]})
+            })
+            .collect();
+        for chunk in docs.chunks(150) {
+            shard_v1(
+                &state,
+                "POST /v1/namespaces/mw/documents",
+                serde_json::json!({"documents": chunk}),
+            );
+            shard_v1(
+                &state,
+                "POST /v1/namespaces/mw/flush",
+                serde_json::json!({}),
+            );
+        }
+        let bodies = [
+            serde_json::json!({"query_text": "alpha theta iota", "fields": ["title^3", "body"],
+                "operator": "or", "max_results": 10}),
+            serde_json::json!({"query_text": "beta eps", "fields": ["title", "body^0.5"],
+                "operator": "or", "max_results": 5, "from": 3}),
+            serde_json::json!({"query_text": "", "max_results": 10, "rank_by": {"sum": [
+                {"bm25": {"field": "title", "query": "alpha iota"}, "weight": 2.0},
+                {"bm25": {"field": "body", "query": "theta gamma"}}]}}),
+        ];
+        for body in bodies {
+            let fast = shard_v1(&state, "POST /v1/namespaces/mw/search", body.clone());
+            // `search_after` pages by cursor, not `from`: ask for the
+            // whole prefix and skip `from` here.
+            let from = body["from"].as_u64().unwrap_or(0) as usize;
+            let mut slow_body = body.clone();
+            slow_body["search_after"] = serde_json::json!([""]);
+            slow_body["from"] = serde_json::json!(0);
+            slow_body["max_results"] =
+                serde_json::json!(from as u64 + body["max_results"].as_u64().unwrap());
+            let slow = shard_v1(&state, "POST /v1/namespaces/mw/search", slow_body);
+            let (fast_hits, slow_hits) = (hits(&fast), hits(&slow)[from..].to_vec());
+            assert!(!slow_hits.is_empty(), "{body}");
+            assert_eq!(fast["total_hits"], slow["total_hits"], "{body}");
+            assert_eq!(fast_hits.len(), slow_hits.len(), "{body}");
+            for ((fid, fs), (sid, ss)) in fast_hits.iter().zip(&slow_hits) {
+                assert_eq!(fid, sid, "{body}: {fast_hits:?} vs {slow_hits:?}");
+                assert!((fs - ss).abs() < 1e-9, "{body}");
+            }
+        }
+    }
+
+    /// #728: `rank_by` sum/max of per-field BM25 clauses and constant-score
+    /// filters equals the clauses' own scores combined by hand: each BM25
+    /// clause against a one-field OR query, each filter against its
+    /// weight. Candidates are the union of the clauses' matches; the
+    /// request filter still applies; ties break by id.
+    #[test]
+    fn composite_rank_by_matches_a_brute_force_reference() {
+        let state = test_state();
+        let words = ["breach", "contract", "notice", "court", "delay", "fee"];
+        let docs: Vec<serde_json::Value> = (0..60)
+            .map(|i: usize| {
+                let pick = |n: usize, salt: usize| -> String {
+                    (0..n)
+                        .map(|j| words[(i * 7 + j * salt + i / 3) % words.len()])
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                serde_json::json!({"id": format!("d{i:02}"), "fields": [
+                    {"name": "title", "field_type": "Text", "value": pick(1 + i % 3, 5)},
+                    {"name": "body", "field_type": "Text", "value": pick(3 + i % 5, 3)},
+                    {"name": "tier", "field_type": "Keyword", "value": if i.is_multiple_of(4) { "gold" } else { "base" }},
+                    {"name": "matter", "field_type": "Keyword", "value": if i.is_multiple_of(5) { "m2" } else { "m1" }},
+                ]})
+            })
+            .collect();
+        for chunk in docs.chunks(25) {
+            shard_v1(
+                &state,
+                "POST /v1/namespaces/cr/documents",
+                serde_json::json!({"documents": chunk}),
+            );
+            shard_v1(
+                &state,
+                "POST /v1/namespaces/cr/flush",
+                serde_json::json!({}),
+            );
+        }
+        let scores = |body: serde_json::Value| -> HashMap<String, f64> {
+            let result = shard_v1(&state, "POST /v1/namespaces/cr/search", body);
+            hits(&result).into_iter().collect()
+        };
+        let filter = serde_json::json!({"term": {"matter": "m1"}});
+        let field = |field: &str, text: &str| {
+            scores(serde_json::json!({"query_text": text, "fields": [field],
+                "operator": "or", "filter": filter, "max_results": 100}))
+        };
+        let gold = scores(serde_json::json!({"query_text": "",
+            "filter": {"bool": {"must": [filter, {"term": {"tier": "gold"}}]}},
+            "max_results": 100}));
+        let title = field("title", "breach notice");
+        let body = field("body", "contract delay");
+        for (mode, combine) in [("sum", 0), ("max", 1)] {
+            let mut expected: HashMap<String, f64> = HashMap::new();
+            let parts: [(&HashMap<String, f64>, f64); 3] =
+                [(&title, 2.0), (&body, 1.0), (&gold, 0.5)];
+            for (part, weight) in parts {
+                for id in part.keys() {
+                    let score = if std::ptr::eq(part, &gold) {
+                        weight
+                    } else {
+                        weight * part[id]
+                    };
+                    let slot = expected.entry(id.clone()).or_insert(0.0);
+                    *slot = if combine == 0 {
+                        *slot + score
+                    } else {
+                        slot.max(score)
+                    };
+                }
+            }
+            let mut want: Vec<(String, f64)> = expected.into_iter().collect();
+            want.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            want.truncate(10);
+            let got = shard_v1(
+                &state,
+                "POST /v1/namespaces/cr/search",
+                serde_json::json!({"query_text": "", "filter": filter, "max_results": 10,
+                "rank_by": {mode: [
+                    {"bm25": {"field": "title", "query": "breach notice"}, "weight": 2.0},
+                    {"bm25": {"field": "body", "query": "contract delay"}},
+                    {"filter": {"term": {"tier": "gold"}}, "weight": 0.5},
+                ]}}),
+            );
+            let got = hits(&got);
+            assert_eq!(want.len(), 10, "{mode}: reference too small: {want:?}");
+            assert!(!gold.is_empty() && !title.is_empty() && !body.is_empty());
+            assert_eq!(got.len(), want.len(), "{mode}: {got:?} vs {want:?}");
+            for ((gid, gs), (wid, ws)) in got.iter().zip(&want) {
+                assert!((gs - ws).abs() < 1e-6, "{mode}: {got:?} vs {want:?}");
+                if (gs - ws).abs() < 1e-9 {
+                    assert_eq!(gid, wid, "{mode}: {got:?} vs {want:?}");
+                }
+            }
+        }
+        let bad = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/cr/search",
+            serde_json::json!({"query_text": "x", "rank_by": {"sum": [
+                {"bm25": {"field": "title", "query": "breach"}}]}}),
+        );
+        assert_eq!(status_of(&bad), 400, "{bad}");
     }
 
     #[test]

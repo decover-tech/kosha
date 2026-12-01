@@ -1621,6 +1621,9 @@ pub struct QueryAnalysis {
     /// the per-segment hot path.
     legacy: Arc<AnalyzedQuery>,
     by_chain: Mutex<HashMap<AnalyzerSpec, Arc<AnalyzedQuery>>>,
+    /// A composite `rank_by`'s BM25 clauses (#728), in order: each its own
+    /// analysis, read as a one-field query with the clause's weight.
+    composite: Vec<(QueryAnalysis, Vec<FieldBoost>)>,
 }
 
 impl QueryAnalysis {
@@ -1634,8 +1637,36 @@ impl QueryAnalysis {
             phrase.as_deref(),
             fuzzy.as_ref().map(|fuzzy| fuzzy.value.as_str()),
         ));
+        let composite: Vec<(QueryAnalysis, Vec<FieldBoost>)> = query
+            .composite_rank()
+            .map(|c| {
+                c.bm25_clauses()
+                    .map(|(bm25, weight)| {
+                        let field = match bm25.field.trim() {
+                            "*" => kosha_core::fields::ALL_FIELD.to_string(),
+                            field => field.to_string(),
+                        };
+                        let mut child = query.clone();
+                        child.query_text = bm25.query.clone();
+                        child.fields.clear();
+                        child.rank_by = None;
+                        child.match_phrase = None;
+                        child.fuzzy = None;
+                        child.wildcard = None;
+                        (
+                            QueryAnalysis::new(&child),
+                            vec![FieldBoost {
+                                field,
+                                boost: weight,
+                            }],
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
-            has_text: !legacy.terms.is_empty(),
+            has_text: !legacy.terms.is_empty() || query.composite_rank().is_some(),
+            composite,
             text,
             phrase,
             fields: query.field_boosts(),
@@ -1748,6 +1779,12 @@ impl QueryAnalysis {
         self.phrase_fields.as_deref()
     }
 
+    /// A composite `rank_by`'s BM25 clauses (#728): each clause's analysis
+    /// and its one field, boosted by the clause's weight.
+    pub fn composite(&self) -> &[(QueryAnalysis, Vec<FieldBoost>)] {
+        &self.composite
+    }
+
     /// Whether the request reads per-field indexes at all.
     pub fn is_field_query(&self) -> bool {
         self.fields.is_some() || self.phrase_fields.is_some()
@@ -1788,6 +1825,22 @@ impl QueryAnalysis {
                     keys.extend(phrase.iter().map(|(term, _)| field_term_key(field, term)));
                 }
                 keys.push(field_norms_key(field));
+            }
+        }
+        for (child, fields) in &self.composite {
+            for boost in fields {
+                let reading = child.for_field(analysis, &boost.field);
+                if boost.is_all() {
+                    keys.extend(reading.terms.iter().cloned());
+                } else {
+                    keys.extend(
+                        reading
+                            .terms
+                            .iter()
+                            .map(|term| field_term_key(&boost.field, term)),
+                    );
+                    keys.push(field_norms_key(&boost.field));
+                }
             }
         }
         keys
@@ -2429,18 +2482,197 @@ fn score_fuzzy_query(
 /// matched when any field's term at that position occurs; with AND every
 /// slot some field reads a term at must be matched, in any of the fields.
 /// A field the segment doesn't have contributes nothing.
+/// Evaluates a filter clause over one segment (`TrackedSegment::filter_set`).
+type FilterSetFn<'a> = dyn Fn(&str, &FilterClause) -> Result<Arc<DocSet>, KoshaError> + 'a;
+
+/// A composite `rank_by` (#728) in one segment: each BM25 clause scored
+/// over its field's own postings and statistics (as a one-field OR query),
+/// each filter clause a constant `weight` for the documents it matches,
+/// combined by sum or max over the union of the clauses' matches.
+#[allow(clippy::too_many_arguments)]
+fn score_composite(
+    reader: &SegmentReader,
+    segment: &str,
+    analysis: &QueryAnalysis,
+    composite: &kosha_core::CompositeRankBy,
+    corpus: Option<&Arc<CorpusStats>>,
+    params: Bm25Params,
+    combined: &Bm25Scorer,
+    rejected: &dyn Fn(u32) -> bool,
+    filter_set: &FilterSetFn<'_>,
+    span_fetch: Option<VectorSpanFetch<'_>>,
+    top_k: Option<usize>,
+) -> Result<DocScores, KoshaError> {
+    let (combine, clauses) = composite.parts();
+    if combine == kosha_core::RankCombine::Sum && composite.all_bm25() {
+        // One OR over every clause's lists: a sum of BM25 clauses is the
+        // sum of their lists' scores, pruned with block-max ceilings.
+        let groups: Vec<(&QueryAnalysis, &[FieldBoost])> = analysis
+            .composite()
+            .iter()
+            .map(|(child, fields)| (child, fields.as_slice()))
+            .collect();
+        return score_field_query(
+            reader,
+            segment,
+            &groups,
+            kosha_core::QueryOperator::Or,
+            corpus,
+            params,
+            combined,
+            rejected,
+            span_fetch,
+            top_k,
+        );
+    }
+    let mut children = analysis.composite().iter();
+    let mut out = DocScores::default();
+    let merge = |scores: DocScores, out: &mut DocScores| {
+        for (doc, score) in scores {
+            let slot = out.entry(doc).or_insert(match combine {
+                kosha_core::RankCombine::Sum => 0.0,
+                kosha_core::RankCombine::Max => f64::NEG_INFINITY,
+            });
+            match combine {
+                kosha_core::RankCombine::Sum => *slot += score,
+                kosha_core::RankCombine::Max => *slot = slot.max(score),
+            }
+        }
+    };
+    for clause in clauses {
+        let scores = if clause.bm25.is_some() {
+            let Some((child, fields)) = children.next() else {
+                continue;
+            };
+            score_field_query(
+                reader,
+                segment,
+                &[(child, fields.as_slice())],
+                kosha_core::QueryOperator::Or,
+                corpus,
+                params.clone(),
+                combined,
+                rejected,
+                span_fetch,
+                None,
+            )?
+        } else if let Some(ref filter) = clause.filter {
+            let key = serde_json::to_string(filter).map_err(KoshaError::Serde)?;
+            let set = filter_set(&key, filter)?;
+            let weight = clause.weight();
+            set.iter()
+                .filter(|&doc| !rejected(doc))
+                .map(|doc| (doc, weight))
+                .collect()
+        } else {
+            continue;
+        };
+        merge(scores, &mut out);
+    }
+    Ok(out)
+}
+
+/// How one field of a field query is scored (`None`: the combined scorer
+/// and lengths, for `_all`).
+struct FieldScoring {
+    boost: f64,
+    scorer: Option<Bm25Scorer>,
+    lengths: Option<Arc<Vec<u32>>>,
+}
+
+/// Exact top-`k` of an OR over per-field posting lists (#731), each list
+/// scored `boost × BM25` with its field's scorer: MaxScore, term at a time.
+/// A list's ceiling is `boost × BM25(max tf, df, length 0)` (BM25 falls
+/// with length). Lists are taken in query order; once the k-th best
+/// partial score beats the sum of the remaining lists' ceilings, a
+/// document first seen in those lists cannot reach the top `k` and is not
+/// scored, only counted — with a 0 score, below every top-`k` hit — so
+/// `total_hits` stays exact and the top `k` (ties by id) match the
+/// exhaustive scorer.
+fn max_score_union(
+    mut lists: Vec<(
+        &FieldScoring,
+        &Bm25Scorer,
+        u32,
+        kosha_segment::ScoringPostingsRef<'_>,
+    )>,
+    k: usize,
+    segment: &str,
+    rejected: &dyn Fn(u32) -> bool,
+    length_of: &dyn Fn(&FieldScoring, u32) -> Option<u32>,
+) -> Result<DocScores, KoshaError> {
+    let ceiling = |(field, scorer, df, postings): &(
+        &FieldScoring,
+        &Bm25Scorer,
+        u32,
+        kosha_segment::ScoringPostingsRef<'_>,
+    )| {
+        let max_tf = match postings {
+            kosha_segment::ScoringPostingsRef::Blocked(blocked) => (0..blocked.block_count())
+                .map(|b| blocked.summary(b).max_tf)
+                .max()
+                .unwrap_or(0),
+            kosha_segment::ScoringPostingsRef::Decoded(decoded) => {
+                decoded.iter().map(|p| p.term_frequency).max().unwrap_or(0)
+            }
+        };
+        field.boost * scorer.score_term(max_tf, *df, 0)
+    };
+    // Taken in query order, not best ceiling first: each document then sums
+    // its terms in the order the exhaustive scorer does, so the scores are
+    // bit-identical to it.
+    let bounded: Vec<(f64, _)> = lists.drain(..).map(|l| (ceiling(&l), l)).collect();
+    let mut rest: Vec<f64> = vec![0.0; bounded.len() + 1];
+    for i in (0..bounded.len()).rev() {
+        rest[i] = rest[i + 1] + bounded[i].0;
+    }
+    let mut scores = DocScores::default();
+    let mut counted: HashSet<u32> = HashSet::new();
+    let mut block: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
+    let mut kth: Vec<f64> = Vec::new();
+    for (i, (_, (field, scorer, df, postings))) in bounded.iter().enumerate() {
+        let threshold = if scores.len() >= k {
+            kth.clear();
+            kth.extend(scores.values().copied());
+            let (_, nth, _) = kth.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+            *nth
+        } else {
+            f64::NEG_INFINITY
+        };
+        let prune = threshold > rest[i];
+        for_each_scoring_posting(postings, &mut block, segment, |doc_seq, tf| {
+            if rejected(doc_seq) {
+                return;
+            }
+            if prune && !scores.contains_key(&doc_seq) {
+                counted.insert(doc_seq);
+                return;
+            }
+            let Some(length) = length_of(field, doc_seq) else {
+                return;
+            };
+            *scores.entry(doc_seq).or_insert(0.0) +=
+                field.boost * scorer.score_term(tf, *df, length);
+        })?;
+    }
+    for doc_seq in counted {
+        scores.entry(doc_seq).or_insert(0.0);
+    }
+    Ok(scores)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_field_query(
     reader: &SegmentReader,
     segment: &str,
-    analysis: &QueryAnalysis,
-    fields: &[FieldBoost],
+    groups: &[(&QueryAnalysis, &[FieldBoost])],
     operator: kosha_core::QueryOperator,
     corpus: Option<&Arc<CorpusStats>>,
     params: Bm25Params,
     combined: &Bm25Scorer,
     rejected: &dyn Fn(u32) -> bool,
     span_fetch: Option<VectorSpanFetch<'_>>,
+    top_k: Option<usize>,
 ) -> Result<DocScores, KoshaError> {
     let Some(field_index) = reader.field_index() else {
         return Ok(DocScores::default());
@@ -2448,19 +2680,20 @@ fn score_field_query(
     let segment_analysis = reader.footer().analysis.as_ref();
 
     // How each field is scored, and which (slot, key) pairs it reads.
-    struct FieldScoring {
-        boost: f64,
-        scorer: Option<Bm25Scorer>,
-        lengths: Option<Arc<Vec<u32>>>,
-    }
-    let mut scoring: Vec<FieldScoring> = Vec::with_capacity(fields.len());
-    let mut slots: std::collections::BTreeMap<u32, Vec<(usize, String)>> =
+    let mut scoring: Vec<FieldScoring> = Vec::new();
+    // Slots are per group (a composite `rank_by` clause, #728): an AND
+    // query needs each of its own slots matched.
+    let mut slots: std::collections::BTreeMap<(usize, u32), Vec<(usize, String)>> =
         std::collections::BTreeMap::new();
-    for (i, field) in fields.iter().enumerate() {
+    let fields = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(g, (analysis, fields))| fields.iter().map(move |f| (g, *analysis, f)));
+    for (i, (group, analysis, field)) in fields.enumerate() {
         let reading = analysis.for_field(segment_analysis, &field.field);
         let present = field.is_all() || field_index.fields.contains_key(&field.field);
         for (term, slot) in &reading.positioned {
-            let entry = slots.entry(*slot).or_default();
+            let entry = slots.entry((group, *slot)).or_default();
             if present {
                 let key = if field.is_all() {
                     term.clone()
@@ -2497,6 +2730,34 @@ fn score_field_query(
         slots.values().flatten().map(|(_, key)| key.as_str()),
         span_fetch,
     );
+    let length_of = |field: &FieldScoring, doc_seq: u32| -> Option<u32> {
+        match field.lengths {
+            Some(ref lengths) => Some(lengths.get(doc_seq as usize).copied().unwrap_or(0)),
+            None => reader.doc_meta(doc_seq).map(|meta| meta.field_length),
+        }
+    };
+    if let (kosha_core::QueryOperator::Or, Some(k)) = (operator, top_k.filter(|&k| k > 0)) {
+        let mut lists = Vec::new();
+        for (i, key) in slots.values().flatten() {
+            if let Some((_, postings)) = reader
+                .read_scoring_postings_for_terms(std::slice::from_ref(key))?
+                .pop()
+            {
+                let field = &scoring[*i];
+                let scorer = field.scorer.as_ref().unwrap_or(combined);
+                let segment_df = u32::try_from(postings.doc_count()).unwrap_or(u32::MAX);
+                let df = scorer.doc_frequency(key, segment_df);
+                lists.push((field, scorer, df, postings));
+            }
+        }
+        if !reader.is_tiered() && reader.take_blob_read_failure() {
+            return Err(KoshaError::CorruptSegment(format!(
+                "segment {segment}: posting blob unreadable for a present field term \
+                 (evicted or corrupt) — retry after rehydration"
+            )));
+        }
+        return max_score_union(lists, k, segment, rejected, &length_of);
+    }
     // `(doc_seq, tf)` only: this scorer never reads positions (a phrase
     // restricted to fields is matched on the general path).
     let mut union = SlotUnion::new(
@@ -2532,12 +2793,8 @@ fn score_field_query(
                 if !union.wanted(doc_seq) || rejected(doc_seq) {
                     return;
                 }
-                let length = match field.lengths {
-                    Some(ref lengths) => lengths.get(doc_seq as usize).copied().unwrap_or(0),
-                    None => match reader.doc_meta(doc_seq) {
-                        Some(meta) => meta.field_length,
-                        None => return,
-                    },
+                let Some(length) = length_of(field, doc_seq) else {
+                    return;
                 };
                 union.add(doc_seq, field.boost * scorer.score_term(tf, df, length));
             })?;
@@ -6802,6 +7059,7 @@ impl Searcher {
             .zip(reader.field_index());
         let _tier_holds = if reader.is_tiered() && (has_query || multi_reading) {
             if self.two_tier_exact
+                && query.composite_rank().is_none()
                 && !multi_reading
                 && wand_eligible_query(query, analysis.has_text())
                 && (operator == kosha_core::QueryOperator::Or || effective_terms.len() == 1)
@@ -6832,7 +7090,24 @@ impl Searcher {
         } else {
             None
         };
-        if let Some(ref fuzzy) = query.fuzzy {
+        let field_top_k =
+            field_wand_eligible(query).then(|| query.from.saturating_add(query.max_results));
+        if let Some(composite) = query.composite_rank() {
+            seg_hits = score_composite(
+                &reader,
+                &entry.segment_id.0,
+                analysis,
+                composite,
+                corpus,
+                params.clone(),
+                &scorer,
+                &rejected,
+                &|key, clause| reader.filter_set(key, clause),
+                vector_fetch,
+                field_top_k,
+            )?;
+            seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+        } else if let Some(ref fuzzy) = query.fuzzy {
             let scored = score_fuzzy_query(
                 &reader,
                 &entry.segment_id.0,
@@ -6852,14 +7127,14 @@ impl Searcher {
             let scored = score_field_query(
                 &reader,
                 &entry.segment_id.0,
-                analysis,
-                fields,
+                &[(analysis, fields)],
                 operator,
                 corpus,
                 params.clone(),
                 &scorer,
                 &rejected,
                 vector_fetch,
+                field_top_k,
             )?;
             seg_hits = scored;
             seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
@@ -11353,6 +11628,25 @@ fn shape_scorer(
 /// query can use a namespace-wide top-k floor (issue #248); the rest of
 /// the gate is per segment (ordered postings, every required term present)
 /// and is still checked there.
+/// Whether a field query's OR (or a composite `rank_by` sum, #731) may
+/// return only its exact top `from + max_results` with the rest counted:
+/// the conditions of [`wand_eligible_query`] bar `fields`, plus no score
+/// modifiers rescoring past the page.
+fn field_wand_eligible(query: &SearchQuery) -> bool {
+    query.fuzzy.is_none()
+        && query.limit_per.is_none()
+        && query.wildcard.is_none()
+        && query.match_phrase.is_none()
+        && query.knn.is_none()
+        && query.search_after.as_ref().is_none_or(|a| a.is_empty())
+        && sort_is_default_ranking(&query.sort)
+        && query.collapse.is_none()
+        && query.aggs.is_empty()
+        && query.score_modifiers().is_none()
+        && query.multi_rrf().is_none()
+        && query.from.saturating_add(query.max_results) > 0
+}
+
 fn wand_eligible_query(query: &SearchQuery, has_text: bool) -> bool {
     has_text
         // `fields` (#249) and `fuzzy` (#201) score on exhaustive paths whose
