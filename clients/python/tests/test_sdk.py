@@ -206,6 +206,16 @@ def test_search_many_is_ordered_bounded_and_isolates_failures():
         k.namespace("d").search_many([{"text": "a", "size": 3}])
 
 
+def test_search_many_takes_operator_and_highlight_tags():
+    bodies = []
+    k, _ = client({"search": lambda body: bodies.append(body) or {"results": []}})
+    out = k.namespace("d").search_many(
+        [{"text": "a b", "operator": "or", "highlight": ["t"], "highlight_tags": ("[", "]")}]
+    )
+    assert out[0]["ok"], out
+    assert bodies[0]["operator"] == "or" and bodies[0]["highlight"]["pre_tags"] == ["["]
+
+
 def test_iterate_pages_and_rejects_unsupported_modes():
     pages = [[{"doc_id": "1", "fields": []}, {"doc_id": "2", "fields": []}], [{"doc_id": "3", "fields": []}]]
 

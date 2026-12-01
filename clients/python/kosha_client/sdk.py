@@ -42,8 +42,8 @@ CONSISTENCY = ("strong", "eventual")
 RERANK_KEYS = {"provider", "model", "field", "query", "top_n", "timeout_ms"}
 MAX_SEARCH_MANY_CONCURRENCY = 32
 _SEARCH_KWARGS = {
-    "filter", "fields", "select", "limit", "offset", "sort", "highlight", "rerank",
-    "consistency", "exact_total", "timings",
+    "filter", "fields", "select", "limit", "offset", "sort", "highlight", "highlight_tags",
+    "operator", "rerank", "consistency", "exact_total", "timings",
 }
 
 
