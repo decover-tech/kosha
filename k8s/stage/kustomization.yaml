@@ -16,6 +16,7 @@ namespace: kosha
 resources:
   - ../base
   - cronjob-compaction.yaml
+  - ingress.yaml
 
 # Billing plans (Stripe test mode). Not hashed: pods re-read the file
 # (KOSHA_BILLING_PLANS_WATCH), so an edit applies without a rollout.
