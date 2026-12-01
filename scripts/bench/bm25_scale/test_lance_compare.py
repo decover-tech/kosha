@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import bench_internals  # noqa: E402
 import iceberg_prefix_proxy  # noqa: E402
 import lance_compare  # noqa: E402
 import lucene_compare  # noqa: E402
@@ -100,6 +101,74 @@ class Wiring(unittest.TestCase):
         self.assertNotIn("lance/load.json", lucene_md)
         self.assertIn("opensearch/load.json", lucene_md)
 
+
+    def test_search_columns_by_id_source(self):
+        sc = lance_compare.search_columns
+        self.assertEqual(sc("ids", "take"), ["id", "_score"])
+        self.assertEqual(sc("source", "take"), lance_compare.projected_columns("source"))
+        # map: the search never projects id, so it never reads data files for it.
+        self.assertEqual(sc("ids", "map"), ["_score"])
+        with self.assertRaises(ValueError):
+            sc("source", "map")
+        with self.assertRaises(ValueError):
+            sc("ids", "s3")
+
+
+try:
+    import numpy  # noqa: F401
+    import pyarrow  # noqa: F401
+
+    HAVE_ARROW = True
+except ImportError:
+    HAVE_ARROW = False
+
+
+@unittest.skipUnless(HAVE_ARROW, "numpy + pyarrow not installed")
+class IdMap(unittest.TestCase):
+    # Lance row addresses: fragment << 32 | offset, in scan order per fragment.
+    ROW_IDS = [0, 1, 2, 1 << 32, (1 << 32) + 1, 2 << 32]
+    IDS = ["a0", "a1", "a2", "b0", "b1", "c0"]
+
+    def test_lookup_returns_ids_in_hit_order(self):
+        m = lance_compare.RowIdMap(self.ROW_IDS[::-1], self.IDS[::-1])
+        self.assertEqual(len(m), 6)
+        self.assertEqual(m.lookup([2 << 32, 1, (1 << 32) + 1]), ["c0", "a1", "b1"])
+        self.assertEqual(m.lookup([]), [])
+        self.assertGreater(m.nbytes, 0)
+
+    def test_unknown_row_id_raises(self):
+        m = lance_compare.RowIdMap(self.ROW_IDS, self.IDS)
+        for bad in (3, (2 << 32) + 1, 7 << 32):
+            with self.assertRaises(KeyError):
+                m.lookup([0, bad])
+
+
+class RemoteFetches(unittest.TestCase):
+    @staticmethod
+    def stats(pg, pw, dg, dw, nbytes=0):
+        return {
+            "posting_reads": {"mode": "ranged", "ranged_gets": pg, "whole_files": pw,
+                              "ranged_bytes": nbytes, "whole_bytes": 0},
+            "doc_store_reads": {"mode": "ranged", "ranged_gets": dg, "whole_files": dw,
+                                "ranged_bytes": 0, "whole_bytes": nbytes},
+        }
+
+    def test_zero_when_nothing_was_fetched(self):
+        before = self.stats(10, 2, 30, 4, 100)
+        out = bench_internals.remote_fetches(before, before)
+        self.assertEqual(out["total"], 0)
+        self.assertEqual(out["bytes"], 0)
+
+    def test_counts_every_kind(self):
+        out = bench_internals.remote_fetches(self.stats(1, 1, 1, 1, 10), self.stats(4, 2, 6, 1, 15))
+        self.assertEqual(out["posting_reads.ranged_gets"], 3)
+        self.assertEqual(out["doc_store_reads.ranged_gets"], 5)
+        self.assertEqual(out["total"], 9)
+        self.assertEqual(out["bytes"], 10)
+
+    def test_missing_counters_are_unknown_not_zero(self):
+        self.assertIsNone(bench_internals.remote_fetches(None, self.stats(0, 0, 0, 0)))
+        self.assertIsNone(bench_internals.remote_fetches({"posting_reads": {}}, self.stats(0, 0, 0, 0)))
 
 
 class PrefixProxy(unittest.TestCase):

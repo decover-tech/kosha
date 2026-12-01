@@ -101,6 +101,13 @@ open), never on the query path.
   gets. Each phase records Lance's object-store reads for the measured
   window (`io_stats`): fetching `id` for the top 10 reads the data files
   on S3 on every query, warm or not.
+- `warm_nocache_idmap` (`--id-source map`, ids runs only) is the
+  like-for-like warm phase next to Kosha. It builds a resident
+  `_rowid -> id` map before timing, the search returns only `_rowid` +
+  `_score`, and `split_ms` reports ranking and id-lookup percentiles
+  separately. Kosha's warm gate keeps its doc-id store resident in the same
+  way; its phase JSON's `remote_fetches` counts any posting/doc-store
+  object-store fetches in the measured window (#698).
 - The client calls Lance in-process. There is no HTTP hop, which slightly
   favors Lance against the Kosha and Lucene clients.
 - Pinned: pylance 14.0.3, lance-namespace 0.13.0, lance-namespace-impls

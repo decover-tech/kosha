@@ -160,6 +160,68 @@ def table_location(root: str) -> str:
     return f"{root.rstrip('/')}/{'/'.join(TABLE_ID)}"
 
 
+# Where the top-10 external ids come from.
+#
+# * ``take`` (the 2026-11-29 published setup): the search projects ``id``,
+#   so Lance reads it from the data files on S3 for every query. In that
+#   run about 31 ms of the 41 ms p50 was this fetch, not BM25 ranking.
+# * ``map``: the search returns ``_rowid`` + ``_score`` only, and the ids
+#   come from an in-memory ``_rowid -> id`` map built once per process
+#   (``RowIdMap``). Kosha keeps its doc-id store resident after warmup, so
+#   this is the like-for-like setup for a warm comparison. The map's build
+#   time and Arrow bytes are recorded on the phase JSON.
+ID_SOURCES = ("take", "map")
+
+
+def search_columns(return_fields: str, id_source: str) -> list[str]:
+    """Columns the full-text search projects. ``map`` asks for ``_score``
+    only (plus ``with_row_id``); the ids are resolved after the search."""
+    if id_source not in ID_SOURCES:
+        raise ValueError(f"id_source must be one of {ID_SOURCES}, got {id_source!r}")
+    if id_source == "map":
+        if return_fields != "ids":
+            raise ValueError("id_source=map only serves ids; stored text still comes from S3")
+        return ["_score"]
+    return projected_columns(return_fields)
+
+
+class RowIdMap:
+    """``_rowid -> id`` for every row, sorted by row id and looked up with a
+    binary search. Built from one ``to_table(columns=["id"],
+    with_row_id=True)`` scan. A row id the map does not hold raises
+    KeyError, so a stale map can not turn into silently wrong ids."""
+
+    def __init__(self, row_ids, ids):
+        import numpy as np
+        import pyarrow as pa
+
+        row_ids = np.asarray(row_ids, dtype=np.uint64)
+        order = np.argsort(row_ids, kind="stable")
+        self._row_ids = row_ids[order]
+        self._ids = pa.array(ids).take(pa.array(order))
+
+    def __len__(self) -> int:
+        return len(self._row_ids)
+
+    @property
+    def nbytes(self) -> int:
+        return int(self._row_ids.nbytes) + int(self._ids.nbytes)
+
+    def lookup(self, row_ids) -> list:
+        import numpy as np
+        import pyarrow as pa
+
+        want = np.asarray(row_ids, dtype=np.uint64)
+        if want.size == 0:
+            return []
+        pos = np.searchsorted(self._row_ids, want)
+        pos_clamped = np.minimum(pos, len(self._row_ids) - 1)
+        missing = (pos >= len(self._row_ids)) | (self._row_ids[pos_clamped] != want)
+        if missing.any():
+            raise KeyError(f"row id {int(want[missing][0])} not in the id map")
+        return self._ids.take(pa.array(pos)).to_pylist()
+
+
 def projected_columns(return_fields: str) -> list[str]:
     if return_fields == "ids":
         return ["id", "_score"]

@@ -13,22 +13,21 @@ Architecture: [DESIGN.md](DESIGN.md). What the server actually promises, and wha
 
 ## Benchmarks: BM25 at 10M documents
 
-Same 10M MS MARCO passages, same single `m7i.8xlarge`, same open-loop client at 8 QPS, top 10, ids only, 30 minutes per phase. Every phase: 14,401 requests, 0 errors, 0 zero-hit queries. Client-side latency in ms. Kosha and Lance read from S3; OpenSearch and Elasticsearch hold the whole index on local disk.
+Same 10M MS MARCO passages, same single `m7i.8xlarge`, same open-loop client at 8 QPS, top 10, ids only, 30 minutes per phase. Every phase: 14,401 requests, 0 errors, 0 zero-hit queries. Client-side latency in ms. Every row is a warm phase with no result cache, except Lance's cold first pass. Kosha's segments live on S3, but its warmup gate loads the working set into memory and local disk before timing, so its timed queries do not read postings or stored ids from S3. OpenSearch and Elasticsearch hold the whole index on local disk. In the Lance rows, every query read its top-10 ids from the data files on S3 (see below).
 
 | Engine | Data | Phase | p50 | p90 | p99 |
 | --- | --- | --- | ---: | ---: | ---: |
-| **Kosha** | 10M · S3 | result cache off | **13.8** | **23.7** | **36.3** |
-| **Kosha** | 10M · S3 | result cache on | **2.1** | **9.8** | **24.5** |
+| **Kosha** | 10M · S3, warmed to RAM + local disk | result cache off | **13.8** | **23.7** | **36.3** |
 | OpenSearch 3.10.1 \* | 10M · local disk | caches off | 6.6 | 8.6 | 10.7 |
 | OpenSearch 3.10.1 \* | 10M · local disk | defaults | 6.4 | 8.4 | 10.6 |
 | Elasticsearch 9.5.7 | 10M · local disk | caches off | 6.4 | 9.8 | 13.3 |
 | Elasticsearch 9.5.7 | 10M · local disk | defaults | 6.4 | 9.7 | 13.2 |
-| Lance 14.0.3 + Iceberg | 10M · S3 | warm | 41.2 | 68.9 | 116.9 |
+| Lance 14.0.3 + Iceberg | 10M · S3, ids read from S3 per query | warm | 41.2 | 68.9 | 116.9 |
 | Lance 14.0.3 + Iceberg | 10M · S3 | cold first pass | 109.2 | 173.1 | 362.8 |
 | _Turbopuffer †_ | _1M · published_ | _warm_ | _13_ | _18_ | _29_ |
 | _Turbopuffer †_ | _1M · published_ | _cold_ | _316_ | _381_ | _559_ |
 
-With its result cache off, Kosha's median is about 2× behind the Lucene engines. That's the gap we're closing. OpenSearch and Elasticsearch don't cache top-10 hit lists, so their "defaults" rows match "caches off".
+Kosha's median is about 2× behind the Lucene engines. The Lance rows are not a like-for-like warm comparison: about 31 ms of Lance's 41 ms median was the per-query S3 read of the 10 external ids, and BM25 ranking took about 10.5 ms. An external reproduction that kept Lance's ids in memory measured Lance 15.0.0 at 3.8–6.2 ms p50. The harness now runs that setup too (`warm_nocache_idmap`); see [#698](https://github.com/decover-tech/kosha/issues/698). Kosha's result-cache-on numbers are left out of this table: with a repeated query set they mostly measure cache hits. That's the gap we're closing. OpenSearch and Elasticsearch don't cache top-10 hit lists, so their "defaults" rows match "caches off".
 
 \* Measured on an index that wasn't fully merged (175 segments instead of 8); a rerun is pending.
 
