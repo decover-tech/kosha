@@ -202,6 +202,13 @@ pub fn evaluate_filter_columns(
             set
         }
         FilterClause::MatchAll { .. } => DocSet::full(doc_count),
+        // `SegmentReader::evaluate_filter` answers these from postings and
+        // never hands them to the column evaluator.
+        FilterClause::ContainsTokens { .. } | FilterClause::ContainsTokenSequence { .. } => {
+            return Err(KoshaError::InvalidQuery(
+                kosha_core::docset::TOKEN_CLAUSE_NEEDS_POSTINGS.to_string(),
+            ))
+        }
         FilterClause::Exists { exists } => {
             let mut set = DocSet::empty(doc_count);
             let field = exists.field.as_str();

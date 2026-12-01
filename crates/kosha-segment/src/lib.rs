@@ -6,6 +6,8 @@ pub mod filter_eval;
 pub mod multivec;
 pub mod reorder;
 pub mod span_cache;
+mod token_filter;
+pub use token_filter::MAX_PREFIX_EXPANSIONS;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -12884,7 +12886,19 @@ impl SegmentReader {
     /// legacy `filters.bin` segment keeps the row scan of
     /// [`kosha_core::evaluate_filter`]. Both return the same set; a damaged
     /// column fails the call instead of matching nothing.
+    ///
+    /// A clause holding `contains_tokens` / `contains_token_sequence` is
+    /// answered from this segment's postings instead (see
+    /// [`token_filter`]); the clauses around it still read the columns.
     pub fn evaluate_filter(&self, clause: &FilterClause) -> Result<DocSet, KoshaError> {
+        if clause.has_token_clause() {
+            return self.evaluate_token_filter(clause);
+        }
+        self.evaluate_plain_filter(clause)
+    }
+
+    /// [`Self::evaluate_filter`] for a clause with no token clause in it.
+    fn evaluate_plain_filter(&self, clause: &FilterClause) -> Result<DocSet, KoshaError> {
         if self.has_filter_columns() {
             filter_eval::check_filter_columns(clause, self)?;
             return filter_eval::evaluate_filter_columns(clause, self, self.doc_count());

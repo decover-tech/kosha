@@ -13115,7 +13115,31 @@ fn posting_terms_for_query<'a>(
     if query.wildcard.is_some() || query.fuzzy.is_some() {
         return Vec::new();
     }
-    analysis.union_terms(analyses)
+    // A token filter's prefix expands per segment, like a wildcard.
+    let Some(filter_terms) = token_filter_terms_for_query(query) else {
+        return Vec::new();
+    };
+    let mut terms = analysis.union_terms(analyses);
+    terms.extend(filter_terms);
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+/// The posting keys the token filter clauses (`contains_tokens`,
+/// `contains_token_sequence`) of `query`'s filter and kNN filter read, or
+/// `None` when one of them expands a prefix, which can read any shard.
+#[cfg(feature = "s3")]
+fn token_filter_terms_for_query(query: &SearchQuery) -> Option<Vec<String>> {
+    let mut terms = Vec::new();
+    let filters = query
+        .filter
+        .iter()
+        .chain(query.knn.as_ref().and_then(|k| k.filter.as_ref()));
+    for filter in filters {
+        terms.extend(filter.token_filter_terms()?);
+    }
+    Some(terms)
 }
 
 /// [`posting_spans::PostingFetchStats`] of a whole-shard pass: one round
@@ -13141,10 +13165,19 @@ fn posting_blob_files_for_query<'a>(
     if query.wildcard.is_some() || query.fuzzy.is_some() {
         return kosha_segment::all_posting_blob_files();
     }
+    // So may a token filter's prefix.
+    let Some(filter_terms) = token_filter_terms_for_query(query) else {
+        return kosha_segment::all_posting_blob_files();
+    };
 
-    // Every term any segment's reading of the query holds (#220).
+    // Every term any segment's reading of the query holds (#220), and every
+    // key a token filter reads.
     let mut files = std::collections::HashSet::new();
-    for term in analysis.union_terms(analyses) {
+    for term in analysis
+        .union_terms(analyses)
+        .into_iter()
+        .chain(filter_terms)
+    {
         files.insert(kosha_segment::posting_blob_file_for_term(&term));
     }
     let mut files: Vec<String> = files.into_iter().collect();
@@ -17703,6 +17736,50 @@ mod tests {
             terms(r#"{"query_text": "", "wildcard": {"field": "text", "pattern": "bre*"}}"#)
                 .is_empty()
         );
+    }
+
+    /// Token filter clauses read postings too: their per-field keys (and
+    /// plain terms, for segments before per-field indexes) are fetched with
+    /// the query's own, from the filter and the kNN filter alike. A prefix
+    /// expands per segment, so it reads whole shards.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn posting_terms_include_token_filter_keys() {
+        let query = |json: &str| -> SearchQuery { serde_json::from_str(json).unwrap() };
+        let terms = |q: &SearchQuery| {
+            posting_terms_for_query(q, &kosha_query::QueryAnalysis::new(q), [None])
+        };
+        let files = |q: &SearchQuery| {
+            posting_blob_files_for_query(q, &kosha_query::QueryAnalysis::new(q), [None])
+        };
+        let filtered = query(
+            r#"{"query_text": "contract", "filter": {"bool": {"must": [
+                {"term": {"matter": "m1"}},
+                {"contains_tokens": {"field": "body", "tokens": ["breach"]}}
+            ]}}}"#,
+        );
+        let got = terms(&filtered);
+        assert!(got.contains(&"contract".to_string()));
+        assert!(got.contains(&kosha_core::fields::field_term_key("body", "breach")));
+        assert!(got.contains(&"breach".to_string()));
+        assert!(
+            files(&filtered).contains(&kosha_segment::posting_blob_file_for_term(
+                &kosha_core::fields::field_term_key("body", "breach")
+            ))
+        );
+
+        let knn = query(
+            r#"{"query_text": "", "knn": {"field": "emb", "vector": [1.0, 0.0], "k": 5,
+                "filter": {"contains_token_sequence": {"field": "_all", "tokens": ["new", "york"]}}}}"#,
+        );
+        assert_eq!(terms(&knn), ["new", "york"]);
+
+        let prefix = query(
+            r#"{"query_text": "contract", "filter": {"contains_tokens": {
+                "field": "body", "tokens": ["bre"], "last_as_prefix": true}}}"#,
+        );
+        assert!(terms(&prefix).is_empty());
+        assert_eq!(files(&prefix), kosha_segment::all_posting_blob_files());
     }
 
     #[test]
