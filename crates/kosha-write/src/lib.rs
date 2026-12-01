@@ -507,6 +507,9 @@ pub struct DeleteOutcome {
     /// the segment's doc store is). Zero for documents in legacy segments
     /// written before `doc_store.offsets`.
     pub stored_bytes: u64,
+    /// Segments never opened because their footer's filter blooms or column
+    /// stats prove no document can match the filter (#702).
+    pub segments_pruned: usize,
 }
 
 /// Thread-safe indexer with per-namespace isolation (DESIGN.md §7.1).
@@ -811,10 +814,21 @@ impl Indexer {
         let mut changes = Vec::new();
         let mut deleted_ids = HashSet::new();
         let mut stored_bytes = 0u64;
+        let mut segments_pruned = 0usize;
         for entry in &state.manifest.segments {
             let seg_dir = state
                 .manifest
                 .segment_dir(&self.data_dir, namespace, &entry.segment_id);
+            // Same admission as search: a segment whose blooms or column
+            // stats rule the filter out is never opened. A missing or
+            // unreadable footer keeps the segment.
+            let footer = state.manifest.footer_or_read(&entry.segment_id, || {
+                kosha_segment::SegmentReader::read_footer(&seg_dir).ok()
+            });
+            if footer.is_some_and(|footer| !kosha_core::footer_may_match(filter, &footer)) {
+                segments_pruned += 1;
+                continue;
+            }
             let reader = kosha_segment::SegmentReader::open(seg_dir)?;
             // The search path's evaluator (columnar or `filters.bin`), so a
             // delete matches exactly the documents a search would.
@@ -863,6 +877,7 @@ impl Indexer {
         Ok(DeleteOutcome {
             documents: total,
             stored_bytes: if total > 0 { stored_bytes } else { 0 },
+            segments_pruned,
         })
     }
 
@@ -5942,6 +5957,40 @@ mod tests {
             assert!(seqs.contains(&1));
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_by_query_skips_segments_its_footer_rules_out() {
+        let dir = std::env::temp_dir().join("kosha-test-delete-prune");
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let idx = Indexer::new(dir.clone());
+        for (id, status) in [("d1", "active"), ("d2", "active"), ("d3", "deleted")] {
+            idx.index_documents(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId(id.into()),
+                    fields: vec![
+                        Field::text("title", "hello world"),
+                        Field::keyword("status", status),
+                    ],
+                }],
+            )
+            .unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        }
+        let manifest = idx.manifest(&ns).unwrap().clone();
+        assert_eq!(manifest.segments.len(), 3);
+        let filter: FilterClause =
+            serde_json::from_str(r#"{"term": {"status": "deleted"}}"#).unwrap();
+        let outcome = idx
+            .delete_by_query_measured(&ns, &manifest, &filter)
+            .unwrap();
+        assert_eq!(outcome.documents, 1);
+        assert_eq!(outcome.segments_pruned, 2);
+        let tombstones = idx.get_tombstones(&ns).unwrap();
+        assert_eq!(tombstones.values().map(HashSet::len).sum::<usize>(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
