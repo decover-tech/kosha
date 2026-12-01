@@ -10196,6 +10196,7 @@ fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String
         && !time_dependent
         && query.multi_rrf().is_none()
         && view.is_plain()
+        && view.fallback.is_none()
     {
         canonical_query_for_cache(&query).map(|mut canonical| {
             let mut generations: Vec<_> = manifest
