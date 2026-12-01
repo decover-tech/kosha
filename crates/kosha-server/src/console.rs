@@ -58,7 +58,7 @@ use kosha_control::Scopes;
 use serde_json::{json, Value};
 
 use crate::console_crypto::{constant_time_eq, pkce_challenge, random_url_token, SecretKey};
-use crate::console_dns::{DnsTxtResolver, SystemDnsResolver};
+use crate::console_dns::{verify_domain_txt, DnsTxtResolver, SystemDnsResolver};
 use crate::console_oauth::{self, AuthRequest, Discovery, GitHub, Google, OidcClient};
 use crate::mailer::Mailer;
 use crate::{http, url_decode, AppState};
@@ -222,7 +222,7 @@ pub(crate) struct Console {
     google: Option<Google>,
     github: Option<GitHub>,
     oidc: OidcClient,
-    #[allow(dead_code)] // TODO(#546): used once domain verification routes are wired up.
+    /// Resolves the TXT records that prove an organization owns a domain.
     dns: Arc<dyn DnsTxtResolver>,
     limiter: RateLimiter,
     client_ip_header: Option<String>,
@@ -298,7 +298,6 @@ impl Console {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn with_dns(mut self, dns: Arc<dyn DnsTxtResolver>) -> Self {
         self.dns = dns;
         self
@@ -456,6 +455,18 @@ fn org_error(e: &OrgError) -> http::Response {
         }
     };
     error(status, &e.to_string())
+}
+
+/// A registered domain, with the TXT record that proves ownership.
+fn domain_view(d: &identity::OrgDomain) -> Value {
+    json!({
+        "domain": d.domain,
+        "verified": d.verified_at_ms.is_some(),
+        "verified_at_ms": d.verified_at_ms,
+        "created_at_ms": d.created_at_ms,
+        "txt_name": format!("_kosha-verify.{}", d.domain),
+        "txt_value": d.verification_token,
+    })
 }
 
 fn oe(e: OrgError) -> http::Response {
@@ -1448,6 +1459,25 @@ impl Ctx<'_> {
                 let removed = identity::delete_sso_config(store, &actor, org).map_err(oe)?;
                 ok(json!({ "removed": removed }))
             }
+            // Verified domains (#546): SSO provisions newcomers only from a
+            // domain the organization proved it owns with a DNS TXT record.
+            ("GET", ["domains"]) => {
+                let domains = identity::list_org_domains(store, &actor, org).map_err(oe)?;
+                let views: Vec<Value> = domains.iter().map(domain_view).collect();
+                ok(json!({ "domains": views }))
+            }
+            ("POST", ["domains"]) => {
+                let body = self.req.json()?;
+                let domain = required(&body, "domain")?;
+                let record = identity::add_org_domain(store, &actor, org, domain).map_err(oe)?;
+                ok(domain_view(&record))
+            }
+            ("POST", ["domains", domain, "verify"]) => self.verify_domain(&actor, org, domain),
+            ("DELETE", ["domains", domain]) => {
+                let removed =
+                    identity::delete_org_domain(store, &actor, org, domain).map_err(oe)?;
+                ok(json!({ "removed": removed }))
+            }
             _ => Err(error(404, "not found")),
         }
     }
@@ -1656,6 +1686,36 @@ impl Ctx<'_> {
             value["actions"] = billing_actions(self.state, org, &tenant).unwrap_or(Value::Null);
         }
         Ok(reply(status, value))
+    }
+
+    /// Look up the domain's TXT records and mark it verified when the
+    /// organization's token is there.
+    fn verify_domain(&self, actor: &Actor, org: &str, domain: &str) -> Answer {
+        let record = identity::get_org_domain(self.store, actor, org, domain).map_err(oe)?;
+        if record.verified_at_ms.is_some() {
+            return Ok(reply(200, domain_view(&record)));
+        }
+        // Each check is one or two DNS round trips from the server.
+        limit(self.console, &format!("domain-verify:{org}"), 60, 3600)?;
+        let found = verify_domain_txt(
+            self.console.dns.as_ref(),
+            &record.domain,
+            &record.verification_token,
+        )
+        .map_err(|e| error(502, &format!("DNS lookup failed: {e}")))?;
+        if !found {
+            return Err(error(
+                409,
+                &format!(
+                    "no TXT record with the verification token on _kosha-verify.{} or {} yet \
+                     (DNS changes can take a while to propagate)",
+                    record.domain, record.domain
+                ),
+            ));
+        }
+        let record =
+            identity::mark_domain_verified(self.store, actor, org, &record.domain).map_err(oe)?;
+        Ok(reply(200, domain_view(&record)))
     }
 
     fn sso_view(&self, config: Option<identity::SsoConfig>) -> Value {

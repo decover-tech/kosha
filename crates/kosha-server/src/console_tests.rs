@@ -4,6 +4,7 @@
 //! work on the data plane.
 
 use super::*;
+use crate::console_dns::tests::FakeDnsResolver;
 use crate::console_oauth::tests::{FakeHttp, TestKey};
 use crate::mailer::CapturingMailer;
 use crate::{auth, http, org_admin::OrgBackend};
@@ -16,6 +17,8 @@ const PASSWORD: &str = "correct horse battery";
 struct Server {
     state: AppState,
     mail: Arc<CapturingMailer>,
+    /// DNS TXT records the server sees (no real lookups in tests).
+    dns: Arc<FakeDnsResolver>,
 }
 
 impl Server {
@@ -29,8 +32,9 @@ impl Server {
         state.orgs = OrgBackend::in_memory();
         state.auth_override = Some(auth::Auth::Keys(auth::KeyStore::with_keys(HashMap::new())));
         let mail = Arc::new(CapturingMailer::default());
-        state.console = configure(Console::for_tests(PUBLIC, mail.clone()));
-        Server { state, mail }
+        let dns = Arc::new(FakeDnsResolver::default());
+        state.console = configure(Console::for_tests(PUBLIC, mail.clone()).with_dns(dns.clone()));
+        Server { state, mail, dns }
     }
 
     fn browser(&self) -> Browser<'_> {
@@ -1156,6 +1160,17 @@ fn organization_sso_is_scoped_to_its_organization() {
     );
     assert!(!sso.to_string().contains("acme-secret"));
 
+    // An allowed domain that is not verified yet provisions no one (#546).
+    let mut kim = server.browser();
+    let (status, location) = idp.sign_in(
+        &mut kim,
+        "/v1/console/sso/start?org=acme",
+        person("okta-1", "kim@acme.example"),
+    );
+    assert_eq!(status, 302);
+    assert!(location.unwrap().contains("error="));
+    verify_domain(&server, &mut ada, &base, "acme.example");
+
     // A newcomer in the domain: a just-in-time read-only member.
     let mut kim = server.browser();
     let (status, location) = idp.sign_in(
@@ -1326,6 +1341,7 @@ fn an_issuer_with_a_trailing_slash_signs_in() {
                 "client_secret": "s", "allowed_domains": ["acme.example"] }),
     );
     assert_eq!(sso["issuer"], json!(format!("{}/", idp.http.url)));
+    verify_domain(&server, &mut ada, &base, "acme.example");
     let mut kim = server.browser();
     let (status, location) = idp.sign_in(
         &mut kim,
@@ -1335,6 +1351,93 @@ fn an_issuer_with_a_trailing_slash_signs_in() {
     assert_eq!(status, 302);
     assert!(!location.unwrap().contains("error="));
     kim.ok("GET", &base, Value::Null);
+}
+
+/// Register `domain` for the organization at `base` and prove ownership
+/// with the TXT record the console hands out.
+fn verify_domain(server: &Server, owner: &mut Browser<'_>, base: &str, domain: &str) {
+    let added = owner.ok(
+        "POST",
+        &format!("{base}/domains"),
+        json!({ "domain": domain }),
+    );
+    server.dns.set(
+        added["txt_name"].as_str().unwrap(),
+        vec![added["txt_value"].as_str().unwrap().to_string()],
+    );
+    let verified = owner.ok(
+        "POST",
+        &format!("{base}/domains/{domain}/verify"),
+        Value::Null,
+    );
+    assert_eq!(verified["verified"], json!(true));
+}
+
+/// Verified domains (#546): an owner registers a domain, gets a TXT
+/// record to publish, and the check passes only once DNS has it.
+#[test]
+fn a_domain_is_verified_by_its_dns_txt_record() {
+    let server = Server::new();
+    let mut ada = server.browser();
+    ada.join("ada@acme.example");
+    let org = ada.ok(
+        "POST",
+        "/v1/console/orgs",
+        json!({ "slug": "acme", "name": "Acme" }),
+    );
+    let base = format!("/v1/console/orgs/{}", org["id"].as_str().unwrap());
+
+    let added = ada.ok(
+        "POST",
+        &format!("{base}/domains"),
+        json!({ "domain": "Acme.Example" }),
+    );
+    assert_eq!(added["domain"], json!("acme.example"));
+    assert_eq!(added["verified"], json!(false));
+    assert_eq!(added["txt_name"], json!("_kosha-verify.acme.example"));
+    let token = added["txt_value"].as_str().unwrap().to_string();
+    // Adding again is idempotent: the token does not rotate.
+    let again = ada.ok(
+        "POST",
+        &format!("{base}/domains"),
+        json!({ "domain": "acme.example" }),
+    );
+    assert_eq!(again["txt_value"], json!(token));
+
+    // No record yet, then a wrong one: not verified.
+    let verify = format!("{base}/domains/acme.example/verify");
+    assert_eq!(ada.call("POST", &verify, Value::Null).0, 409);
+    server
+        .dns
+        .set("_kosha-verify.acme.example", vec!["something-else".into()]);
+    assert_eq!(ada.call("POST", &verify, Value::Null).0, 409);
+    // The apex works as well as the subdomain.
+    server.dns.set("acme.example", vec![token.clone()]);
+    let verified = ada.ok("POST", &verify, Value::Null);
+    assert_eq!(verified["verified"], json!(true));
+    let listed = ada.ok("GET", &format!("{base}/domains"), Value::Null);
+    assert_eq!(listed["domains"][0]["verified"], json!(true));
+
+    // Only those who manage SSO see or change domains.
+    let mut eve = server.browser();
+    eve.join("eve@elsewhere.example");
+    assert_eq!(
+        eve.call("GET", &format!("{base}/domains"), Value::Null).0,
+        403
+    );
+    assert_eq!(eve.call("POST", &verify, Value::Null).0, 403);
+
+    // Unknown domains are 404; removing one forgets it.
+    let unknown = format!("{base}/domains/other.example/verify");
+    assert_eq!(ada.call("POST", &unknown, Value::Null).0, 404);
+    let removed = ada.ok(
+        "DELETE",
+        &format!("{base}/domains/acme.example"),
+        Value::Null,
+    );
+    assert_eq!(removed["removed"], json!(true));
+    let listed = ada.ok("GET", &format!("{base}/domains"), Value::Null);
+    assert_eq!(listed["domains"], json!([]));
 }
 
 // ── Billing (#349 wired into the console) ───────────────────────────────────
@@ -1519,7 +1622,7 @@ fn dunning_notices_are_emailed_to_owners_and_admins() {
         );
     }
 
-    let Server { state, mail } = server;
+    let Server { state, mail, .. } = server;
     let state = Arc::new(state);
     let inner = Arc::new(Notices::default());
     let notifier = crate::billing_notify::EmailNotifier::new(inner.clone());
