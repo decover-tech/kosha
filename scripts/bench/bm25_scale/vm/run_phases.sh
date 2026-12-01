@@ -127,6 +127,24 @@ next_order_args() {
 }
 echo "WARM_GATE=$WARM_GATE RETURN_FIELDS=$RETURN_FIELDS QUERY_ORDER=$QUERY_ORDER"
 
+# Sustained throughput (#698), bm25 only: after the latency phases, one
+# closed-loop phase per THROUGHPUT_CONCURRENCY level (space-separated, e.g.
+# "8 16 32 64"), THROUGHPUT_HOLD seconds each (default 180) after a 10 s
+# unmeasured ramp, result cache off: tp_c<N>.json carries achieved QPS,
+# errors by status (429 = admission shed), server CPU-ms per request and
+# RSS. THROUGHPUT_PERF_C=<level> also samples a flat CPU profile of the
+# server for 60 s inside that level (perf_c<N>.txt; best effort: needs
+# perf on the host, a missing profile never fails the run).
+THROUGHPUT_CONCURRENCY="${THROUGHPUT_CONCURRENCY:-}"
+THROUGHPUT_HOLD="${THROUGHPUT_HOLD:-180}"
+THROUGHPUT_PERF_C="${THROUGHPUT_PERF_C:-}"
+case "$THROUGHPUT_CONCURRENCY" in *[!0-9\ ]*) echo "THROUGHPUT_CONCURRENCY must be space-separated integers, got: $THROUGHPUT_CONCURRENCY"; exit 1 ;; esac
+case "$THROUGHPUT_HOLD$THROUGHPUT_PERF_C" in *[!0-9]*|'') echo "THROUGHPUT_HOLD and THROUGHPUT_PERF_C must be integers"; exit 1 ;; esac
+if [ -n "${THROUGHPUT_CONCURRENCY// /}" ]; then
+  [ "$SUITE" = bm25 ] || { echo "THROUGHPUT_CONCURRENCY is supported for the bm25 suite only"; exit 1; }
+  $PY $BENCH --help | grep -q -- "--concurrency" || { echo "FLAGS-MISSING --concurrency"; exit 1; }
+fi
+
 for f in --no-cache --raw-out --server-timings --return; do $PY $BENCH --help | grep -q -- "$f" || { echo "FLAGS-MISSING $f"; exit 1; }; done
 [ "$QUERY_ORDER" = cycle ] || { $PY $BENCH --help | grep -q -- "--order" || { echo "FLAGS-MISSING --order"; exit 1; }; }
 [ "$SUITE" = "vector" ] && { $PY $BENCH --help | grep -q -- "--knn-embeddings" || { echo FLAGS-MISSING; exit 1; }; }
@@ -346,5 +364,27 @@ else
   phase knn_cold_nocache --phase cold --knn-embeddings /data/queries_emb.f32 --no-cache
   phase knn_warm_cache   --phase warm --knn-embeddings /data/queries_emb.f32
 fi
+# Flat CPU profile of the server during one throughput level (see above).
+perf_sample() { # perf_sample <label> <delay-s>
+  local pid
+  sleep "$2"
+  command -v perf >/dev/null 2>&1 || sudo dnf install -y -q perf >/dev/null 2>&1 || { echo "PERF-UNAVAILABLE"; return 0; }
+  pid=$(pgrep -x kosha-server | head -1) || { echo "PERF-NO-PID"; return 0; }
+  sudo perf record -F 199 -p "$pid" -o "$OUT/$1.data" -- sleep 60 >/dev/null 2>&1 || { echo "PERF-RECORD-FAILED"; return 0; }
+  sudo perf report -i "$OUT/$1.data" --stdio --no-children --sort dso,symbol --percent-limit 0.2 2>/dev/null \
+    | head -250 > "$OUT/$1.txt" || true
+  sudo rm -f "$OUT/$1.data"
+  echo "PERF-SAMPLED $OUT/$1.txt"
+}
+for c in $THROUGHPUT_CONCURRENCY; do
+  PERF_PID=""
+  if [ "$c" = "$THROUGHPUT_PERF_C" ]; then
+    # Starts 30 s into the measured window (after the 10 s ramp).
+    perf_sample "perf_c$c" 40 &
+    PERF_PID=$!
+  fi
+  phase "tp_c$c" --phase warm --operator or --no-cache --concurrency "$c" --duration "$THROUGHPUT_HOLD"
+  if [ -n "$PERF_PID" ]; then wait "$PERF_PID" || true; fi
+done
 local_bytes after_phases
 echo "PHASES-COMPLETE"
