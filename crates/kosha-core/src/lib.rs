@@ -712,6 +712,102 @@ pub enum FilterClause {
     GeoDistance {
         geo_distance: GeoDistanceFilter,
     },
+    /// A `Text` field holds all (or any) of a list of indexed tokens. See
+    /// [`ContainsTokensFilter`].
+    ContainsTokens {
+        contains_tokens: ContainsTokensFilter,
+    },
+    /// A `Text` field holds a list of indexed tokens at consecutive
+    /// positions (an exact phrase). See [`ContainsTokenSequenceFilter`].
+    ContainsTokenSequence {
+        contains_token_sequence: ContainsTokenSequenceFilter,
+    },
+}
+
+/// Whether a [`ContainsTokensFilter`] needs every token or any one of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenMatchMode {
+    #[default]
+    All,
+    Any,
+}
+
+/// Body of a `contains_tokens` clause: the document's `field` holds every
+/// token (`"mode": "all"`, the default) or at least one (`"any"`).
+///
+/// ```json
+/// {"contains_tokens": {"field": "body", "tokens": ["breach", "contract"], "mode": "all"}}
+/// ```
+///
+/// Tokens are matched as indexed terms, without running them through the
+/// field's analyzer: send them already analyzed (lower-cased, split) the
+/// way the field was. With `last_as_prefix`, the last token matches every
+/// indexed term that starts with it.
+///
+/// Unlike the query text, this is a filter: it does not score, and it
+/// combines with every other clause inside `bool` (including `must_not`)
+/// and inside a kNN filter. It reads the field's own postings, so a
+/// segment written before per-field indexes (#249) answers from the
+/// combined index of all `Text` fields. The field `_all` (or `*`) names
+/// the combined index on purpose.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainsTokensFilter {
+    pub field: String,
+    pub tokens: Vec<String>,
+    #[serde(default)]
+    pub mode: TokenMatchMode,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_as_prefix: bool,
+}
+
+/// Body of a `contains_token_sequence` clause: the document's `field`
+/// holds `tokens` at consecutive positions within one value.
+///
+/// ```json
+/// {"contains_token_sequence": {"field": "body", "tokens": ["new", "york"]}}
+/// ```
+///
+/// Tokens are matched as indexed terms, as in [`ContainsTokensFilter`].
+/// A sequence never matches across two values of a field (or, on the
+/// combined index, across two fields): consecutive values are
+/// [`fields::DEFAULT_POSITION_GAP`] positions apart. The exception is a
+/// segment written before per-field indexes (#249), whose values all
+/// start at position 0, exactly as for `match_phrase` there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainsTokenSequenceFilter {
+    pub field: String,
+    pub tokens: Vec<String>,
+}
+
+/// The inverted-index key of `token` in `field`: its per-field key, or the
+/// plain term for the combined index (`_all` / `*`).
+pub fn token_filter_key(field: &str, token: &str) -> String {
+    if is_all_field(field) {
+        token.to_string()
+    } else {
+        fields::field_term_key(field, token)
+    }
+}
+
+/// Whether a token clause's `field` names the combined index.
+pub fn is_all_field(field: &str) -> bool {
+    field == fields::ALL_FIELD || field == "*"
+}
+
+fn check_token_clause(kind: &str, field: &str, tokens: &[String]) -> Result<(), String> {
+    if field.is_empty() || field.contains('\0') {
+        return Err(format!("`{kind}` needs a non-empty `field`"));
+    }
+    if tokens.is_empty() {
+        return Err(format!("`{kind}` needs at least one token"));
+    }
+    if tokens.iter().any(|t| t.is_empty()) {
+        return Err(format!("`{kind}` tokens must be non-empty strings"));
+    }
+    Ok(())
 }
 
 /// Body of a `geo_distance` clause, in Elasticsearch's shape:
@@ -796,13 +892,72 @@ impl FilterClause {
             Self::GeoDistance { geo_distance } => f(&geo_distance.field),
             Self::Prefix { prefix } => f(&prefix.field),
             Self::Glob { glob } => f(&glob.field),
-            Self::MatchAll { .. } => {}
+            // Token clauses read postings, never filter columns.
+            Self::MatchAll { .. }
+            | Self::ContainsTokens { .. }
+            | Self::ContainsTokenSequence { .. } => {}
             Self::Bool { bool } => {
                 for clause in bool.must.iter().chain(&bool.must_not).chain(&bool.should) {
                     clause.for_each_field(f);
                 }
             }
         }
+    }
+
+    /// Whether this clause (recursively) holds a `contains_tokens` or
+    /// `contains_token_sequence` clause, which only a segment's postings
+    /// can answer.
+    pub fn has_token_clause(&self) -> bool {
+        match self {
+            Self::ContainsTokens { .. } | Self::ContainsTokenSequence { .. } => true,
+            Self::Bool { bool } => bool
+                .must
+                .iter()
+                .chain(&bool.must_not)
+                .chain(&bool.should)
+                .any(Self::has_token_clause),
+            _ => false,
+        }
+    }
+
+    /// The inverted-index keys this clause's token clauses read, for
+    /// hydrating posting blobs: each token's per-field key and its plain
+    /// term (a segment without per-field indexes answers from the combined
+    /// index). `None` when some clause expands a prefix, whose terms are
+    /// only known from each segment's dictionary.
+    pub fn token_filter_terms(&self) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        self.collect_token_terms(&mut out).then_some(out)
+    }
+
+    fn collect_token_terms(&self, out: &mut Vec<String>) -> bool {
+        let (field, tokens) = match self {
+            Self::ContainsTokens { contains_tokens: c } => {
+                if c.last_as_prefix {
+                    return false;
+                }
+                (&c.field, &c.tokens)
+            }
+            Self::ContainsTokenSequence {
+                contains_token_sequence: c,
+            } => (&c.field, &c.tokens),
+            Self::Bool { bool } => {
+                return bool
+                    .must
+                    .iter()
+                    .chain(&bool.must_not)
+                    .chain(&bool.should)
+                    .all(|c| c.collect_token_terms(out));
+            }
+            _ => return true,
+        };
+        for token in tokens {
+            out.push(token_filter_key(field, token));
+            if !is_all_field(field) {
+                out.push(token.clone());
+            }
+        }
+        true
     }
 }
 
@@ -1235,7 +1390,7 @@ impl<'de> Deserialize<'de> for FilterValue {
 }
 
 /// Clause keys `FilterClause` accepts, as reported in parse errors.
-const FILTER_CLAUSE_KEYS: [&str; 9] = [
+const FILTER_CLAUSE_KEYS: [&str; 11] = [
     "term",
     "terms",
     "range",
@@ -1245,6 +1400,8 @@ const FILTER_CLAUSE_KEYS: [&str; 9] = [
     "geo_distance",
     "prefix",
     "glob",
+    "contains_tokens",
+    "contains_token_sequence",
 ];
 
 /// Deserialized by dispatching on the clause's single key rather than with
@@ -1345,6 +1502,22 @@ impl<'de> Deserialize<'de> for FilterClause {
                 prefix: body(inner)?,
             }),
             "glob" => Ok(FilterClause::Glob { glob: body(inner)? }),
+            "contains_tokens" => {
+                let body: ContainsTokensFilter = body(inner)?;
+                check_token_clause("contains_tokens", &body.field, &body.tokens)
+                    .map_err(D::Error::custom)?;
+                Ok(FilterClause::ContainsTokens {
+                    contains_tokens: body,
+                })
+            }
+            "contains_token_sequence" => {
+                let body: ContainsTokenSequenceFilter = body(inner)?;
+                check_token_clause("contains_token_sequence", &body.field, &body.tokens)
+                    .map_err(D::Error::custom)?;
+                Ok(FilterClause::ContainsTokenSequence {
+                    contains_token_sequence: body,
+                })
+            }
             other => {
                 let hint = match other {
                     "filter" | "must" | "must_not" | "should" | "minimum_should_match" => {
@@ -1352,10 +1525,11 @@ impl<'de> Deserialize<'de> for FilterClause {
                          {\"bool\": {\"must\": [...]}}"
                     }
                     "match" | "match_phrase" | "wildcard" | "regexp" => {
-                        " — full-text and wildcard matching is not part of the \
-                         filter language; use the query text instead (for a \
-                         keyword prefix or path pattern, use the `prefix` or \
-                         `glob` filter clause)"
+                        " — scored full-text matching is not part of the \
+                         filter language; use the query text instead. To \
+                         filter on indexed tokens use `contains_tokens` or \
+                         `contains_token_sequence`; for a keyword prefix or \
+                         path pattern, use `prefix` or `glob`"
                     }
                     _ => "",
                 };
@@ -3552,7 +3726,9 @@ fn segment_filter_may_match(
         | FilterClause::Exists { .. }
         | FilterClause::GeoDistance { .. }
         | FilterClause::Prefix { .. }
-        | FilterClause::Glob { .. } => true,
+        | FilterClause::Glob { .. }
+        | FilterClause::ContainsTokens { .. }
+        | FilterClause::ContainsTokenSequence { .. } => true,
     }
 }
 

@@ -5891,6 +5891,52 @@ mod tests {
     }
 
     #[test]
+    fn delete_by_query_with_token_filters() {
+        let dir = std::env::temp_dir().join("kosha-test-delete-token-filter");
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let idx = Indexer::new(dir.clone());
+        let doc = |id: &str, title: &str, status: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![
+                Field::text("title", title),
+                Field::keyword("status", status),
+            ],
+        };
+        idx.index_documents(
+            ns.clone(),
+            vec![
+                doc("d1", "hello world", "active"),
+                doc("d2", "world hello", "active"),
+                doc("d3", "hello world", "archived"),
+            ],
+        )
+        .unwrap();
+        // Buffered, not flushed: delete-by-query must see them too.
+        let manifest = idx.manifest(&ns).unwrap().clone();
+        let filter: FilterClause = serde_json::from_str(
+            r#"{"bool": {"must": [
+                {"contains_token_sequence": {"field": "title", "tokens": ["hello", "world"]}},
+                {"term": {"status": "active"}}
+            ]}}"#,
+        )
+        .unwrap();
+        assert_eq!(idx.delete_by_query(&ns, &manifest, &filter).unwrap(), 1);
+        let deleted: Vec<u32> = idx
+            .get_tombstones(&ns)
+            .unwrap()
+            .values()
+            .flat_map(|seqs| seqs.iter().copied())
+            .collect();
+        assert_eq!(
+            deleted,
+            vec![0],
+            "only d1: d2 has the words reversed, d3 is archived"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn delete_by_query_tombstones() {
         let dir = std::env::temp_dir().join("kosha-test-delete");
         let _ = std::fs::remove_dir_all(&dir);

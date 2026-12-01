@@ -179,6 +179,10 @@ fn filter_paths<'a>(clause: &'a FilterClause, out: &mut Vec<&'a str>) {
         FilterClause::GeoDistance { geo_distance } => out.push(&geo_distance.field),
         FilterClause::Prefix { prefix } => out.push(&prefix.field),
         FilterClause::Glob { glob } => out.push(&glob.field),
+        FilterClause::ContainsTokens { contains_tokens } => out.push(&contains_tokens.field),
+        FilterClause::ContainsTokenSequence {
+            contains_token_sequence,
+        } => out.push(&contains_token_sequence.field),
         FilterClause::MatchAll { .. } => {}
         FilterClause::Bool { bool: b } => {
             for c in b.must.iter().chain(&b.should).chain(&b.must_not) {

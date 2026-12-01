@@ -16002,6 +16002,87 @@ mod tests {
     }
 
     #[test]
+    fn token_filter_clauses_work_with_text_filter_only_and_knn() {
+        let dir = std::env::temp_dir().join("kosha-test-token-filters");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ns, manifest) = mk_matter_corpus(&dir);
+        let searcher = Searcher::new(dir.clone());
+        let filter = |v: serde_json::Value| -> FilterClause { serde_json::from_value(v).unwrap() };
+        let breach =
+            serde_json::json!({"contains_tokens": {"field": "content", "tokens": ["breach"]}});
+        let phrase = serde_json::json!({"contains_token_sequence": {
+            "field": "content", "tokens": ["contract", "breach"]
+        }});
+
+        // Filter only: the two m1 page-1 chunks (one per segment).
+        let mut query = mk_query("", 10);
+        query.exact_total_hits = Some(true);
+        query.filter = Some(filter(phrase.clone()));
+        let r = searcher.search(&ns, &manifest, &query, None).unwrap();
+        assert_eq!(r.total_hits, 2);
+        assert!(r
+            .results
+            .iter()
+            .all(|d| field(d, "pageNumber") == Some("1")));
+        // Both words occur in "contract breach contract", but never as
+        // "contract contract".
+        query.filter = Some(filter(serde_json::json!({"contains_token_sequence": {
+            "field": "content", "tokens": ["contract", "contract"]
+        }})));
+        assert_eq!(
+            searcher
+                .search(&ns, &manifest, &query, None)
+                .unwrap()
+                .total_hits,
+            0
+        );
+
+        // Beside scored text, negated: every chunk holds "contract", 21 in all.
+        let mut query = mk_query("contract", 50);
+        query.exact_total_hits = Some(true);
+        query.filter = Some(filter(
+            serde_json::json!({"bool": {"must_not": [breach.clone()]}}),
+        ));
+        assert_eq!(
+            searcher
+                .search(&ns, &manifest, &query, None)
+                .unwrap()
+                .total_hits,
+            19
+        );
+        // Mixed with a column filter: m2 never says "breach".
+        query.filter = Some(filter(serde_json::json!({"bool": {"must": [
+            {"term": {"matterId": "m2"}}, breach.clone()
+        ]}})));
+        assert_eq!(
+            searcher
+                .search(&ns, &manifest, &query, None)
+                .unwrap()
+                .total_hits,
+            0
+        );
+
+        // Inside a kNN filter: the vector points at m2, the filter allows
+        // only the two "breach" chunks, so those are all it returns.
+        let mut query = mk_query("", 5);
+        query.knn = Some(kosha_core::KnnQuery {
+            query_text: None,
+            embedding_model: None,
+            field: "contentEmbedding".into(),
+            vector: vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            k: 5,
+            num_candidates: 100,
+            filter: Some(filter(breach)),
+            vectors: None,
+            scoring: None,
+        });
+        let r = searcher.search(&ns, &manifest, &query, None).unwrap();
+        assert_eq!(r.results.len(), 2);
+        assert!(r.results.iter().all(|d| field(d, "matterId") == Some("m1")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn knn_filter_is_applied_inside_the_probe() {
         let dir = std::env::temp_dir().join("kosha-test-knn-prefilter");
         let _ = std::fs::remove_dir_all(&dir);
