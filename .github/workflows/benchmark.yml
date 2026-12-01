@@ -271,6 +271,16 @@ on:
           default 0.05). Empty (default) = unset. Must be a number with
           0 < x <= 1; do not also set the key in server_env.
         default: ""
+      throughput:
+        description: >-
+          sustained-throughput phases after the BM25 warm phases (#698),
+          space-separated key=value: c=<levels, comma-separated, e.g.
+          8,16,32,64> hold=<seconds per level, default 180>
+          perf=<one of the levels: 60 s flat CPU profile of the server>.
+          Each level runs closed loop with the result cache off and writes
+          tp_c<N>.json (QPS, errors by status, server CPU-ms/request, RSS).
+          Empty (default) = none.
+        default: ""
 
 concurrency:
   group: bench-vm            # one bench stack; never two runs at once
@@ -304,6 +314,7 @@ env:
   IN_SERVER_ENV: ${{ inputs.server_env }}
   IN_RUSTFLAGS: ${{ inputs.rustflags }}
   IN_KNN_BUDGET_FRACTION: ${{ inputs.knn_budget_fraction }}
+  IN_THROUGHPUT: ${{ inputs.throughput }}
 
 jobs:
   bench:
@@ -393,6 +404,29 @@ jobs:
             ARGS="${ARGS:+$ARGS }-e $pair"
           done
           set +f
+          # throughput (#698): c=8,16,32 hold=180 perf=32 -> THROUGHPUT_*.
+          TP_C=""; TP_HOLD=180; TP_PERF=0
+          set -f
+          for kv in $IN_THROUGHPUT; do
+            k="${kv%%=*}"; v="${kv#*=}"
+            [ "$k" != "$kv" ] || fail "throughput entries must be key=value, got: $kv"
+            case "$k" in
+              c) [[ "$v" =~ ^[0-9]+(,[0-9]+)*$ ]] || fail "throughput c must be comma-separated integers, got: $v"; TP_C="${v//,/ }" ;;
+              hold) [[ "$v" =~ ^[0-9]+$ ]] || fail "throughput hold must be whole seconds, got: $v"; TP_HOLD=$v ;;
+              perf) [[ "$v" =~ ^[0-9]+$ ]] || fail "throughput perf must be one concurrency level, got: $v"; TP_PERF=$v ;;
+              *) fail "unknown throughput key: $k (allowed: c hold perf)" ;;
+            esac
+          done
+          set +f
+          if [ -n "$IN_THROUGHPUT" ]; then
+            [ -n "$TP_C" ] || fail "throughput needs c=<levels>"
+            case '${{ inputs.suite }}' in both|bm25) ;; *) fail "throughput needs suite bm25 or both" ;; esac
+          fi
+          {
+            echo "THROUGHPUT_CONCURRENCY=$TP_C"
+            echo "THROUGHPUT_HOLD=$TP_HOLD"
+            echo "THROUGHPUT_PERF_C=$TP_PERF"
+          } >> "$GITHUB_ENV"
           echo "SERVER_ENV_ARGS=$ARGS" >> "$GITHUB_ENV"
           echo "KOSHA_RUSTFLAGS=$IN_RUSTFLAGS" >> "$GITHUB_ENV"
           echo "experiment inputs: bm25_snapshot=$BM25_SNAPSHOT vector_snapshot=$VEC_SNAPSHOT server env args=[${ARGS:-none}] rustflags=[${IN_RUSTFLAGS:-none}]"
@@ -569,10 +603,13 @@ jobs:
               # (once, with server_env applied to the builder) if it does not
               # exist. build_and_import.sh never overwrites a snapshot.
               MAX_DOCS=0; [ "$BM25_NS" = msmarco-1m ] && MAX_DOCS=1000000
+              case "$BUILD_SEGMENTS_ARGS" in
+                *[!A-Za-z0-9\ =._-]*) echo "::error::build_segments_args may only contain [A-Za-z0-9 =._-], got: $BUILD_SEGMENTS_ARGS"; exit 1 ;;
+              esac
               $SSH "cd ~/kosha/scripts/bench/bm25_scale/vm && \
                 if ! aws s3 ls s3://decoverai-bench-corpus-cache/snapshots/$BM25_SNAPSHOT/pg-kosha.sql.gz >/dev/null 2>&1; then \
                   echo snapshot $BM25_SNAPSHOT missing, building it offline; \
-                  MAX_DOCS=$MAX_DOCS SNAPSHOT_NAME=$BM25_SNAPSHOT BUILD_DOCKER_ENV='$SERVER_ENV_ARGS' ./build_and_import.sh $BM25_NS; \
+                  MAX_DOCS=$MAX_DOCS SNAPSHOT_NAME=$BM25_SNAPSHOT BUILD_DOCKER_ENV='$SERVER_ENV_ARGS' BUILD_ARGS='$BUILD_SEGMENTS_ARGS' BUILDER_SHA=$GITHUB_SHA ./build_and_import.sh $BM25_NS; \
                 fi && ./restore_namespace.sh $BM25_NS $BM25_SNAPSHOT"
             fi
           else
@@ -585,6 +622,7 @@ jobs:
           fi
           $SSH "cd ~/kosha/scripts/bench/bm25_scale/vm && WARM_GATE=$WARM_GATE RETURN_FIELDS=$RETURN_FIELDS \
             QUERY_ORDER=$QUERY_ORDER WARM_FILL_S=$WARM_FILL_S PHASE_REPEATS=$PHASE_REPEATS \
+            THROUGHPUT_CONCURRENCY='$THROUGHPUT_CONCURRENCY' THROUGHPUT_HOLD=$THROUGHPUT_HOLD THROUGHPUT_PERF_C=$THROUGHPUT_PERF_C \
             ./run_phases.sh bm25 $BM25_NS /data/results-ci/bm25 '${{ inputs.qps }}' '${{ inputs.duration }}'"
 
       - name: Two-tier analysis (research 387, offline, measurement only)
@@ -779,6 +817,7 @@ jobs:
            \"cache_max_bytes\": \"$CACHE_MAX_BYTES\", \"cache_policy\": \"$CACHE_POLICY\",
            \"cache_trace\": \"$CACHE_TRACE\", \"query_order\": \"$QUERY_ORDER\", \"warm_fill_s\": \"$WARM_FILL_S\", \"phase_repeats\": \"$PHASE_REPEATS\",
            \"bm25_snapshot\": \"$BM25_SNAPSHOT\", \"server_env_args\": \"$SERVER_ENV_ARGS\", \"rustflags\": \"$KOSHA_RUSTFLAGS\",
+           \"build_segments_args\": \"$BUILD_SEGMENTS_ARGS\", \"throughput\": \"c=$THROUGHPUT_CONCURRENCY hold=$THROUGHPUT_HOLD perf=$THROUGHPUT_PERF_C\",
            \"two_tier_eval\": \"${{ inputs.two_tier_eval }}\", \"two_tier_fractions\": \"${{ inputs.two_tier_fractions }}\",
            \"archived_at\": \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}
           META
@@ -822,6 +861,15 @@ jobs:
             # only, so a failure here never fails the run.
             echo ""
             python3 scripts/bench/bm25_scale/internals_report.py results || true
+            echo ""
+            python3 scripts/bench/bm25_scale/throughput_report.py results || true
+            for f in results/*/perf_c*.txt; do
+              if [ -f "$f" ]; then
+                echo ""; echo "### CPU profile $(basename "$f" .txt) (top symbols, self time)"; echo '```'
+                grep -E '^ +[0-9.]+%' "$f" | head -40 || true
+                echo '```'
+              fi
+            done
             python3 scripts/bench/bm25_scale/lucene_compare.py report-load results || true
             python3 scripts/bench/bm25_scale/lance_compare.py report-load results || true
             # recall.json has a different schema entirely (mean_recall_at_k,

@@ -80,6 +80,7 @@ mod org_admin;
 mod posting_presence_tests;
 mod posting_spans;
 mod public_url;
+mod query_pool;
 mod rerank;
 mod role;
 mod routes;
@@ -9934,7 +9935,7 @@ fn add_manifest_follow_stats(state: &AppState, ns: &NamespaceId, entry: &mut ser
 // ─── POST /search (JSON body, supports filters) ─────────────────────────────
 
 fn handle_search_post(body: &[u8], state: &AppState) -> String {
-    observe_search(state, |obs| search_post(body, state, obs))
+    query_pool::run_search(|| observe_search(state, |obs| search_post(body, state, obs)))
 }
 
 fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String {
@@ -11357,8 +11358,10 @@ fn handle_search_post_with_ns(
 ) -> String {
     // Observed here rather than through `handle_search_post`, so a body
     // rejected before it reaches the search is still counted.
-    observe_search(state, |obs| {
-        search_post_with_ns(namespace, tenant, body, state, obs)
+    query_pool::run_search(|| {
+        observe_search(state, |obs| {
+            search_post_with_ns(namespace, tenant, body, state, obs)
+        })
     })
 }
 

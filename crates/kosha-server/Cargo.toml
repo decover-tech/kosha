@@ -85,6 +85,9 @@ rustls-platform-verifier = "=0.7.0"
 # XML tokenizer for SAML 2.0 SP metadata and assertions (#546). Pure Rust,
 # zero unsafe, already in the workspace lockfile.
 xmlparser = "0.13.6"
+# KOSHA_SEARCH_THREADS_PER_QUERY (query_pool.rs): a per-search thread pool
+# (#698 research knob); also the one-thread pool in the posting_spans tests.
+rayon = { workspace = true }
 
 # Cache writeback control (writeback.rs): start writing a freshly filled
 # cache range to disk without waiting, and `syncfs` before the pod reports
@@ -94,8 +97,6 @@ xmlparser = "0.13.6"
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
-# A one-thread pool for the scoring-never-writes test (posting_spans).
-rayon = { workspace = true }
 # Paused clock for budget-wait tests (`hydration_budget`).
 tokio = { version = "1", features = ["test-util"] }
 # Self-signed certificates for the TLS smoke test (http.rs).
