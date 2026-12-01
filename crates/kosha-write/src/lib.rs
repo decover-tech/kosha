@@ -791,9 +791,10 @@ impl Indexer {
     pub fn delete_by_query_measured(
         &self,
         namespace: &NamespaceId,
-        _manifest: &Manifest,
+        manifest: &Manifest,
         filter: &FilterClause,
     ) -> Result<DeleteOutcome, KoshaError> {
+        filter.check_indexed(&manifest.analysis_config())?;
         let handle = self.ns_handle(namespace);
         let _writes = handle.writes.lock().unwrap();
         if self.needs_recovery_hydration(namespace) {

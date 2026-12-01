@@ -904,6 +904,43 @@ impl FilterClause {
         }
     }
 
+    /// Call `f` with every field a token clause (recursively) reads from
+    /// the postings. `_all` / `*` included.
+    pub fn for_each_token_field(&self, f: &mut impl FnMut(&str)) {
+        match self {
+            Self::ContainsTokens { contains_tokens } => f(&contains_tokens.field),
+            Self::ContainsTokenSequence {
+                contains_token_sequence,
+            } => f(&contains_token_sequence.field),
+            Self::Bool { bool } => {
+                for clause in bool.must.iter().chain(&bool.must_not).chain(&bool.should) {
+                    clause.for_each_token_field(f);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reject a clause naming a store-only field (#727): it has no column
+    /// or postings, so it would silently match nothing.
+    pub fn check_indexed(&self, analysis: &AnalysisConfig) -> Result<(), KoshaError> {
+        if analysis.unindexed.is_empty() {
+            return Ok(());
+        }
+        let mut bad = None;
+        let mut check = |field: &str| {
+            if bad.is_none() && !analysis.is_indexed(field) {
+                bad = Some(field.to_string());
+            }
+        };
+        self.for_each_field(&mut check);
+        self.for_each_token_field(&mut check);
+        match bad {
+            Some(field) => Err(unindexed_field_error(&field)),
+            None => Ok(()),
+        }
+    }
+
     /// Whether this clause (recursively) holds a `contains_tokens` or
     /// `contains_token_sequence` clause, which only a segment's postings
     /// can answer.
@@ -3559,6 +3596,13 @@ fn base64_byte(text: &[u8], index: usize) -> Option<u8> {
 /// Returns `true` when the segment must be opened (possible match, or not
 /// enough bloom metadata to decide). Returns `false` only when blooms prove
 /// no document in the segment can match.
+fn unindexed_field_error(field: &str) -> KoshaError {
+    KoshaError::InvalidQuery(format!(
+        "field {field:?} is store-only (schema indexed: false): it can be returned \
+         but not searched, filtered, sorted or aggregated on"
+    ))
+}
+
 /// The stored name behind an OpenSearch sub-field reference.
 ///
 /// OpenSearch mappings give a text field an exact-match twin, addressed as
@@ -5182,6 +5226,53 @@ impl SearchQuery {
             }
         }
         out
+    }
+
+    /// Reject a query that filters, sorts, aggregates or searches on a
+    /// store-only field (#727): `indexed: false` fields have no postings,
+    /// column or vector index, so it would quietly return nothing. An
+    /// `Err` is a client error (HTTP 400).
+    pub fn check_indexed(&self, analysis: &AnalysisConfig) -> Result<(), KoshaError> {
+        if analysis.unindexed.is_empty() {
+            return Ok(());
+        }
+        let mut names: Vec<String> = self.filter_column_fields().into_iter().collect();
+        let mut add = |field: &str| names.push(field.to_string());
+        for filter in self
+            .filter
+            .iter()
+            .chain(self.knn.as_ref().and_then(|k| k.filter.as_ref()))
+        {
+            filter.for_each_token_field(&mut add);
+        }
+        if let Ok(boosts) = fields::parse_field_boosts(&self.fields) {
+            boosts.iter().for_each(|b| add(&b.field));
+        }
+        if let Some(ref phrase) = self.match_phrase {
+            phrase.fields.iter().for_each(|f| add(f));
+            add(&phrase.field);
+        }
+        if let Some(ref wildcard) = self.wildcard {
+            add(&wildcard.field);
+        }
+        if let Some(ref fuzzy) = self.fuzzy {
+            add(&fuzzy.field);
+        }
+        if let Some(ref knn) = self.knn {
+            add(&knn.field);
+        }
+        if let Some(field) = names
+            .iter()
+            .find(|name| !name.is_empty() && !analysis.is_indexed(name))
+        {
+            return Err(unindexed_field_error(field));
+        }
+        if let Some(subqueries) = self.rrf_subqueries() {
+            for subquery in subqueries {
+                subquery.check_indexed(analysis)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether `field` should be returned with a hit, per

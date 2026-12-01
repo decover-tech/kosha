@@ -169,6 +169,9 @@ pub struct SegmentWriter {
     /// positions of consecutive `Text` values (#249). See
     /// [`field_index_enabled`].
     field_index: bool,
+    /// Store-only fields (`indexed: false`, #727): their values go to the
+    /// doc store and nowhere else.
+    unindexed_fields: std::collections::BTreeSet<String>,
     /// Per-field statistics for the footer's `field_index`.
     field_stats: BTreeMap<String, kosha_core::FieldStats>,
     /// Late-interaction bags (#205), written to `multivec.*` at finalize.
@@ -293,6 +296,7 @@ impl SegmentWriter {
             analyzed_fields: BTreeMap::new(),
             default_analyzer_used: false,
             field_index: field_index_enabled(),
+            unindexed_fields: Default::default(),
             field_stats: BTreeMap::new(),
             multi_vectors: multivec::MultiVectorBuilder::default(),
             embedding_models: BTreeMap::new(),
@@ -372,7 +376,17 @@ impl SegmentWriter {
             .map(|(name, spec)| (name.clone(), Analyzer::new(spec)))
             .collect();
         self.embedding_models = config.embedding_models.clone();
+        self.unindexed_fields = config.unindexed.clone();
         self
+    }
+
+    /// Whether `name` is a store-only field (#727), directly or as the
+    /// `x.keyword` / `x.raw` view or nested path of one.
+    fn is_store_only(&self, name: &str) -> bool {
+        self.unindexed_fields.contains(name)
+            || self
+                .unindexed_fields
+                .contains(kosha_core::base_field_name(name))
     }
 
     /// The footer's `analysis`: `None` when every `Text` value went
@@ -677,6 +691,9 @@ impl SegmentWriter {
         let mut doc_field_lengths: Vec<(usize, u32)> = Vec::new();
 
         for (index, field) in fields.iter().enumerate() {
+            if !self.unindexed_fields.is_empty() && self.is_store_only(&field.name) {
+                continue;
+            }
             if field.field_type == FieldType::Text {
                 let analyzer = match self.field_analyzers.get(&field.name) {
                     Some(analyzer) => {
@@ -17656,6 +17673,61 @@ mod bounded_build_tests {
             }
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// #727: a store-only field (`indexed: false`) reaches the doc store
+    /// and nothing else: no postings (combined or per-field), no norms, no
+    /// field statistics, no filter column and no bloom.
+    #[test]
+    fn store_only_fields_are_stored_but_not_indexed() {
+        let analysis = AnalysisConfig {
+            unindexed: ["secret".to_string(), "rank".to_string()].into(),
+            ..AnalysisConfig::default()
+        };
+        let dir = scratch("store-only");
+        let mut writer = SegmentWriter::new(SegmentId("store-only".into()), dir.clone())
+            .with_field_index(true)
+            .with_analysis(&analysis);
+        writer.add_document(
+            DocumentId("0".into()),
+            vec![
+                Field::text("body", "visible words"),
+                Field::text("secret", "hidden"),
+                Field::integer("rank", 7),
+                Field::keyword("tag", "t1"),
+            ],
+        );
+        writer.finalize(Bm25Params::default()).unwrap();
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        assert!(reader.contains_term("visible"));
+        assert!(!reader.contains_term("hidden"));
+        assert!(reader.postings("hidden").is_none_or(|p| p.is_empty()));
+        let field_key = kosha_core::fields::field_term_key("secret", "hidden");
+        assert!(reader.postings(&field_key).is_none_or(|p| p.is_empty()));
+        let footer = reader.footer();
+        let index = footer.field_index.as_ref().unwrap();
+        assert!(index.fields.contains_key("body"));
+        assert!(!index.fields.contains_key("secret"));
+        let blooms = footer.filter_blooms.as_ref().unwrap();
+        assert!(blooms.contains_key("tag"));
+        assert!(!blooms.contains_key("secret") && !blooms.contains_key("rank"));
+        if let Some(columns) = footer.filter_columns.as_ref() {
+            assert!(columns.iter().any(|c| c.name == "tag"));
+            assert!(!columns
+                .iter()
+                .any(|c| c.name == "secret" || c.name == "rank"));
+        }
+        let record = reader.doc_record_full(0).unwrap().unwrap();
+        let value = |name: &str| {
+            record
+                .fields
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.value.clone())
+        };
+        assert_eq!(value("secret").as_deref(), Some("hidden"));
+        assert_eq!(value("rank").as_deref(), Some("7"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

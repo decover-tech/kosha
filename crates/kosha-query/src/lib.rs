@@ -8882,6 +8882,7 @@ impl Searcher {
         // Out-of-range BM25 parameters are a client error, not something
         // to clamp: every entry point funnels through here.
         query.validate()?;
+        query.check_indexed(&manifest.analysis_config())?;
         if query.rerank.is_some() {
             // The searcher never calls a provider; ignoring the field would
             // silently return an unreranked page.

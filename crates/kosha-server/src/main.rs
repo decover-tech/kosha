@@ -26347,6 +26347,83 @@ mod tests {
         }
     }
 
+    /// #727: a store-only field (`indexed: false`) comes back with its
+    /// hit but cannot be searched, filtered, sorted or aggregated on: each
+    /// is a 400, not zero hits.
+    #[test]
+    fn store_only_fields_are_returned_but_not_queryable() {
+        let state = test_state();
+        let ok = |resp: String| {
+            assert_eq!(status_of(&resp), 200, "{resp}");
+            body_of(&resp)
+        };
+        ok(v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/so/schema",
+            serde_json::json!({"fields": {
+                "secret": {"indexed": false},
+                "rank": {"indexed": false},
+            }}),
+        ));
+        ok(v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/so/documents",
+            serde_json::json!({"documents": [{"id": "d1", "fields": [
+                {"name": "body", "field_type": "Text", "value": "visible words"},
+                {"name": "secret", "field_type": "Text", "value": "hidden words"},
+                {"name": "rank", "field_type": "Integer", "value": "7"},
+            ]}]}),
+        ));
+        ok(v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/so/flush",
+            serde_json::json!({}),
+        ));
+        let found = ok(v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/so/search",
+            serde_json::json!({"query_text": "words"}),
+        ));
+        assert_eq!(found["total_hits"], 1, "{found}");
+        assert!(found.to_string().contains("hidden words"), "{found}");
+        let none = ok(v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/so/search",
+            serde_json::json!({"query_text": "hidden"}),
+        ));
+        assert_eq!(none["total_hits"], 0, "{none}");
+        for body in [
+            serde_json::json!({"query_text": "", "filter": {"term": {"secret": "hidden words"}}}),
+            serde_json::json!({"query_text": "", "filter": {"range": {"rank": {"gte": "1"}}}}),
+            serde_json::json!({"query_text": "", "filter": {"bool": {"must_not": [
+                {"contains_tokens": {"field": "secret", "tokens": ["hidden"]}}]}}}),
+            serde_json::json!({"query_text": "hidden", "fields": ["secret"]}),
+            serde_json::json!({"query_text": "words", "sort": [{"rank": {"order": "desc"}}]}),
+            serde_json::json!({"query_text": "", "aggs": {"r": {"max": {"field": "rank"}}}}),
+        ] {
+            let resp = v1(
+                &state,
+                "acme",
+                "POST /v1/namespaces/so/search",
+                body.clone(),
+            );
+            assert_eq!(status_of(&resp), 400, "{body}: {resp}");
+            assert!(resp.contains("store-only"), "{resp}");
+        }
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/so/delete",
+            serde_json::json!({"filter": {"term": {"rank": 7}}}),
+        );
+        assert_eq!(status_of(&resp), 400, "{resp}");
+    }
+
     #[test]
     fn sharded_namespace_inherits_and_propagates_schema() {
         let state = test_state();
