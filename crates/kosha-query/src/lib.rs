@@ -4300,6 +4300,10 @@ pub struct SearchPhaseStats {
     /// namespace-wide top-k floor, so no block of theirs was scored
     /// (issue #248).
     pub wand_segments_skipped: usize,
+    /// Segments skipped before opening because their footer's column stats
+    /// put every value outside the query's `range` (#702), where the filter
+    /// blooms alone would have kept them.
+    pub segments_pruned_by_range: usize,
     /// Whether segments shared one top-k floor and were visited in
     /// descending order of their score ceiling (issue #248). Only plain
     /// ranked lexical queries over more than one segment do.
@@ -4407,6 +4411,8 @@ struct OpenStatsCollector {
     wand_docs_scored: AtomicUsize,
     /// See [`SearchPhaseStats::wand_segments_skipped`].
     wand_segments_skipped: AtomicUsize,
+    /// See [`SearchPhaseStats::segments_pruned_by_range`].
+    segments_pruned_by_range: AtomicUsize,
     /// See [`SearchPhaseStats::and_join_early_exits`].
     and_join_early_exits: AtomicUsize,
     /// See [`SearchPhaseStats::and_join_members_past_cap`].
@@ -6579,6 +6585,11 @@ impl Searcher {
             };
             if let Some(footer) = footer.as_deref() {
                 if !query.segment_may_match_filters(footer) {
+                    if query.segment_pruned_by_range(footer) {
+                        open_stats
+                            .segments_pruned_by_range
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     return Ok(None);
                 }
                 if let Some(mode) = term_prune {
@@ -9427,6 +9438,9 @@ impl Searcher {
                 phase_stats.wand_global_threshold = false;
                 open_stats.wand_docs_scored.store(0, Ordering::Relaxed);
                 open_stats.wand_segments_skipped.store(0, Ordering::Relaxed);
+                open_stats
+                    .segments_pruned_by_range
+                    .store(0, Ordering::Relaxed);
                 open_stats.and_join_early_exits.store(0, Ordering::Relaxed);
                 open_stats
                     .and_join_members_past_cap
@@ -9456,6 +9470,8 @@ impl Searcher {
         phase_stats.wand_docs_scored = open_stats.wand_docs_scored.load(Ordering::Relaxed);
         phase_stats.wand_segments_skipped =
             open_stats.wand_segments_skipped.load(Ordering::Relaxed);
+        phase_stats.segments_pruned_by_range =
+            open_stats.segments_pruned_by_range.load(Ordering::Relaxed);
         phase_stats.and_join_early_exits = open_stats.and_join_early_exits.load(Ordering::Relaxed);
         phase_stats.and_join_members_past_cap =
             open_stats.and_join_members_past_cap.load(Ordering::Relaxed);
@@ -21990,10 +22006,11 @@ mod columnar_eval_differential_tests {
             .map(|e| e.segment_id.0.clone())
             .collect();
         assert_eq!(admitted, vec![format!("s{target:03}")]);
-        let want = Searcher::new(root.clone())
-            .search(&ns, &m, &q, None)
+        let (want, stats) = Searcher::new(root.clone())
+            .search_with_stats(&ns, &m, &q, None)
             .unwrap();
         assert_eq!(want.total_hits, 5, "vacuous query");
+        assert_eq!(stats.segments_pruned_by_range, 99);
         for entry in &m.segments {
             if entry.segment_id.0 != admitted[0] {
                 std::fs::remove_dir_all(root.join("ns").join(&entry.segment_id.0)).unwrap();

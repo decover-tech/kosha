@@ -91,6 +91,10 @@ pub struct SearchTimings {
     /// search), so a sweep point that misses the bar can be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub knn_cutoff_rule: Option<&'static str>,
+    /// Segments skipped before hydration because their footer column stats
+    /// fall outside the query's `range` (#702). Absent when none were.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segments_pruned_by_range: Option<usize>,
 }
 
 /// One search in a namespace's recent-query ring.

@@ -4872,14 +4872,28 @@ impl SearchQuery {
     /// what to fetch from S3 and once when scoring. Both ask this, so they
     /// cannot disagree about which segments are in play.
     pub fn segment_may_match_filters(&self, footer: &Footer) -> bool {
+        self.filters_may_match(|filter| footer_may_match(filter, footer))
+    }
+
+    /// Whether [`Self::segment_may_match_filters`] rules this footer's
+    /// segment out only through its column stats on a `range` (#702): its
+    /// filter blooms alone would have kept it.
+    pub fn segment_pruned_by_range(&self, footer: &Footer) -> bool {
+        !self.segment_may_match_filters(footer)
+            && self.filters_may_match(|filter| {
+                segment_may_match(filter, footer.filter_blooms.as_ref())
+            })
+    }
+
+    fn filters_may_match(&self, may_match: impl Fn(&FilterClause) -> bool) -> bool {
         if let Some(ref filter) = self.filter {
-            if !footer_may_match(filter, footer) {
+            if !may_match(filter) {
                 return false;
             }
         }
         if self.is_pure_knn() {
             if let Some(filter) = self.knn.as_ref().and_then(|knn| knn.filter.as_ref()) {
-                if !footer_may_match(filter, footer) {
+                if !may_match(filter) {
                     return false;
                 }
             }

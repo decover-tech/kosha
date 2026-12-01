@@ -10560,6 +10560,8 @@ fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String
                 fully_cached: search_fully_cached(&hydration, &phases, knn_degraded),
                 knn_postings: phases.knn_mode.map(|_| phases.knn_postings_probed),
                 knn_cutoff_rule: phases.knn_cutoff_rule.map(|rule| rule.as_str()),
+                segments_pruned_by_range: (phases.segments_pruned_by_range > 0)
+                    .then_some(phases.segments_pruned_by_range),
             };
             state.dashboard.record(
                 &ns.0,
@@ -13428,6 +13430,12 @@ fn log_search_timing(
         knn_rescore.push_str(&format!(
             " knn_segments_pruned={}",
             phases.knn_segments_pruned
+        ));
+    }
+    if phases.segments_pruned_by_range > 0 {
+        knn_rescore.push_str(&format!(
+            " segments_pruned_by_range={}",
+            phases.segments_pruned_by_range
         ));
     }
     println!(
