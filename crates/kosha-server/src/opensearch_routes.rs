@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 
 use crate::AppState;
 use crate::{handle_search_post_with_ns, response_body_json};
+use kosha_opensearch::mapping::{mapping_rules, rewrite_fields};
 use kosha_opensearch::search::{translate_search, Context, TopHits};
 use kosha_opensearch::{response::build_search_response, Unsupported};
 
@@ -148,6 +149,12 @@ pub(crate) fn route(
                 Ok(v) => respond(200, &v),
                 Err(e) => error_response(&e),
             }
+        }
+        Op::Msearch if msearch_query_count(body) > crate::MAX_MSEARCH_QUERIES => {
+            error_response(&bad_request(format!(
+                "_msearch takes at most {} searches",
+                crate::MAX_MSEARCH_QUERIES
+            )))
         }
         Op::Msearch => respond(200, &msearch(&index, body, tenant, state)),
         Op::IndexDoc | Op::Create => done(body_json(body).and_then(|b| {
@@ -317,6 +324,53 @@ pub(crate) fn native(response: &str) -> Result<Value, OsError> {
     })
 }
 
+/// URL parameters that would change which documents match or their
+/// order, which the translator does not read: refused, not ignored.
+const UNREAD_URL_PARAMS: [&str; 10] = [
+    "q",
+    "df",
+    "default_operator",
+    "analyzer",
+    "analyze_wildcard",
+    "lenient",
+    "sort",
+    "terminate_after",
+    "stored_fields",
+    "docvalue_fields",
+];
+
+fn refuse_url_query(params: &Map<String, Value>) -> Result<(), OsError> {
+    match UNREAD_URL_PARAMS.iter().find(|p| params.contains_key(**p)) {
+        Some(p) => Err(Unsupported::new(format!("the URL parameter '{p}'")).into()),
+        None => Ok(()),
+    }
+}
+
+/// `body` with the index's mapping rules (keyword multi-fields,
+/// `path_hierarchy` fields) applied, as `KoshaClient` applies them.
+fn rewrite_for_mapping(
+    index: &str,
+    body: &Map<String, Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Result<Map<String, Value>, OsError> {
+    let ns = kosha_core::NamespaceId(crate::tenant_namespace(tenant, index));
+    let schema = state
+        .indexer
+        .manifest_shared(&ns)
+        .and_then(|m| m.schema.clone())
+        .and_then(|s| serde_json::to_value(s).ok())
+        .unwrap_or(Value::Null);
+    let rules = mapping_rules(&schema);
+    if rules.is_empty() {
+        return Ok(body.clone());
+    }
+    match rewrite_fields(&Value::Object(body.clone()), &rules, None)? {
+        Value::Object(m) => Ok(m),
+        _ => unreachable!("an object rewrites to an object"),
+    }
+}
+
 pub(crate) fn search(
     index: &str,
     body: &Map<String, Value>,
@@ -325,15 +379,18 @@ pub(crate) fn search(
     state: &AppState,
 ) -> Result<Value, OsError> {
     let started = std::time::Instant::now();
+    refuse_url_query(params)?;
+    let rewritten = rewrite_for_mapping(index, body, tenant, state)?;
+    let body = &rewritten;
     let (request, context) = translate_search(body, params)?;
+    if !context.top_hits.is_empty() && request.contains_key("knn") {
+        // The buckets hold the search's k neighbours; a search per
+        // bucket would find other neighbours inside it.
+        return Err(Unsupported::new("top_hits with a knn query").into());
+    }
     let result = native_search(index, &Value::Object(request.clone()), tenant, state)?;
     let mut response = build_search_response(index, &result, 0, &context);
     if !context.top_hits.is_empty() {
-        if request.contains_key("knn") {
-            // The buckets hold the search's k neighbours; a search per
-            // bucket would find other neighbours inside it.
-            return Err(Unsupported::new("top_hits with a knn query").into());
-        }
         let matching: Map<String, Value> = ["query", "post_filter", "min_score"]
             .iter()
             .filter_map(|k| body.get(*k).map(|v| (k.to_string(), v.clone())))
@@ -428,6 +485,9 @@ fn count(
     tenant: &str,
     state: &AppState,
 ) -> Result<Value, OsError> {
+    refuse_url_query(params)?;
+    let rewritten = rewrite_for_mapping(index, body, tenant, state)?;
+    let body = &rewritten;
     if let Some(extra) = body.keys().find(|k| *k != "query") {
         return Err(bad_request(format!("request does not support [{extra}]")));
     }
@@ -435,7 +495,6 @@ fn count(
     search_body.insert("size".into(), json!(0));
     search_body.insert("track_total_hits".into(), json!(true));
     let (request, _) = translate_search(&search_body, &Map::new())?;
-    let _ = params;
     let result = native_search(index, &Value::Object(request), tenant, state)?;
     Ok(json!({
         "count": result.get("total_hits").cloned().unwrap_or(json!(0)),
