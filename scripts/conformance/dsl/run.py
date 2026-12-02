@@ -340,8 +340,14 @@ def check_live(case: Dict, translated: Dict, live: Live) -> str:
         _require((total or 0) >= expect["min_hits"], "total_hits %s, want at least %s" % (total, expect["min_hits"]))
     if "max_hits" in expect:
         _require((total or 0) <= expect["max_hits"], "total_hits %s, want at most %s" % (total, expect["max_hits"]))
+    shaped = out
+    _, context = KoshaClient._translate_search(json.loads(json.dumps(case["es_body"])))
+    if context.get("top_hits"):
+        # top_hits runs in the client, as further searches: check the
+        # OpenSearch-shaped response it builds.
+        shaped = live.client().search(index=live.kosha.ns, body=json.loads(json.dumps(case["es_body"])))
     for path in expect.get("response_nonempty") or []:
-        got = _get(out, path)
+        got = _get(shaped, path)
         _require(got is not _MISSING and got not in (None, [], {}), "response %s is empty or missing" % path)
     for path, n in (expect.get("response_len") or {}).items():
         got = _get(out, path)

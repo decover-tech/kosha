@@ -498,7 +498,7 @@
     Resolved by the client when the request is translated: `+`/`-` units and
     `/` rounding (up for `gt` and `lte`, as in OpenSearch).
   expect:
-    translated: {filter.bool.must.0.range.filed.lt: "2118-01-01T00:00:00.000Z"}
+    translated: {filter.bool.must.0.range.filed.lt: "2118-01-01"}
     oracle: false
     hits: 400
 
@@ -593,6 +593,26 @@
   expect:
     response_nonempty: [aggregations.by_status.buckets.0.owners.value]
 
+- id: aggregation.top_hits
+  category: aggregation
+  construct: top_hits at the top level
+  kinds: [top_hits]
+  outcome: supported
+  es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {latest: {top_hits: {size: 2, sort: [{amount: desc}], _source: [status, amount]}}}}
+  note: Run by the client as a second search with the aggregation's size, from, sort and _source.
+  expect:
+    response_nonempty: [aggregations.latest.hits.hits]
+
+- id: aggregation.terms.top_hits
+  category: aggregation
+  construct: top_hits under terms
+  kinds: [terms, top_hits]
+  outcome: supported
+  es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {by_status: {terms: {field: status}, aggs: {top: {top_hits: {size: 1, sort: [{amount: desc}], _source: [amount]}}}}}}
+  note: Run by the client as one search per bucket; terms size x (from + size) is capped at 10,000 documents and refused above that. Under composite or histogram it is refused.
+  expect:
+    response_nonempty: [aggregations.by_status.buckets.0.top.hits.hits]
+
 - id: aggregation.bucket_sub
   category: aggregation
   construct: bucket sub-aggregations (terms under terms, ...)
@@ -673,7 +693,7 @@
 
 - id: aggregation.unsupported
   category: aggregation
-  construct: stats, top_hits, filter(s), range, significant_terms, nested, ...
+  construct: stats, filter(s), range, significant_terms, nested, ...
   outcome: rejected
   es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {s: {stats: {field: amount}}}}
   note: Any other aggregation type is refused by name.

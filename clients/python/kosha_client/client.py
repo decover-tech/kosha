@@ -287,6 +287,11 @@ class KoshaClient:
                 result = {"results": [], "total_hits": 0}
             else:
                 raise
+        if context["top_hits"]:
+            response = self._build_search_response(result, 0, context)
+            self._run_top_hits(kosha_body, context["top_hits"], response, headers)
+            response["took"] = int((time.monotonic() - start) * 1000)
+            return response
         took_ms = int((time.monotonic() - start) * 1000)
         return self._build_search_response(result, took_ms, context)
 
@@ -1477,7 +1482,7 @@ class KoshaClient:
                 raise cls._unsupported("function_score inside a scored boolean query")
             kosha["rank_by"] = plan["function_score"]
 
-        aggs = cls._extract_aggs(body)
+        aggs, top_hits = cls._split_top_hits(cls._extract_aggs(body))
         if aggs:
             kosha["aggs"] = aggs
         if sort:
@@ -1535,6 +1540,7 @@ class KoshaClient:
             "collapse_field": (collapse or {}).get("field"),
             "min_score": body.get("min_score"),
             "highlight_options": highlight_options,
+            "top_hits": top_hits,
         }
         return kosha, context
 
@@ -1543,8 +1549,110 @@ class KoshaClient:
     # rather than ignored: the caller would read buckets that are not there.
     _BUCKET_AGG_TYPES = ("terms", "composite", "histogram", "date_histogram")
     _METRIC_AGG_TYPES = ("min", "max", "sum", "avg", "value_count", "percentiles")
-    _AGG_TYPES = ("cardinality", *_BUCKET_AGG_TYPES, *_METRIC_AGG_TYPES)
-    _SUB_AGG_TYPES = (*_METRIC_AGG_TYPES, "cardinality")
+    _AGG_TYPES = ("cardinality", "top_hits", *_BUCKET_AGG_TYPES, *_METRIC_AGG_TYPES)
+    _SUB_AGG_TYPES = (*_METRIC_AGG_TYPES, "cardinality", "top_hits")
+
+    # `top_hits` is run by the client: one search per aggregation, or per
+    # bucket under `terms`. The documents it may fetch are capped, so a
+    # `terms` over many buckets cannot turn into an unbounded fan-out.
+    TOP_HITS_FETCH_BUDGET = 10_000
+    _TOP_HITS_KEYS = frozenset({"size", "from", "sort", "_source"})
+
+    @classmethod
+    def _split_top_hits(cls, aggs: dict | None) -> tuple[dict | None, list[dict]]:
+        """Take the ``top_hits`` aggregations out of the native ``aggs``.
+
+        Returns the remaining aggregations and one entry per ``top_hits``:
+        its name, the ``terms`` aggregation it is under (``None`` at the
+        top level) with that aggregation's field, and its spec.
+        """
+        if not aggs:
+            return aggs, []
+        out: dict = {}
+        found: list[dict] = []
+        for name, spec in aggs.items():
+            if "top_hits" in spec:
+                found.append(
+                    {"name": name, "parent": None, "field": None, "spec": cls._top_hits_spec(name, spec)}
+                )
+                continue
+            subs = spec.get("aggs")
+            tops = {n: s for n, s in (subs or {}).items() if "top_hits" in s}
+            if tops:
+                if "terms" not in spec:
+                    raise cls._unsupported(f"top_hits under {next(iter(spec))!r} (in {name!r})")
+                buckets = spec["terms"].get("size", 10)
+                for sub_name, sub in tops.items():
+                    th = cls._top_hits_spec(sub_name, sub)
+                    docs = buckets * (th.get("from", 0) + th.get("size", 3))
+                    if docs > cls.TOP_HITS_FETCH_BUDGET:
+                        raise cls._unsupported(
+                            f"top_hits {sub_name!r} under {name!r}: {docs} documents "
+                            f"(terms size x top_hits from+size) exceeds the fetch budget of "
+                            f"{cls.TOP_HITS_FETCH_BUDGET}"
+                        )
+                    found.append(
+                        {"name": sub_name, "parent": name, "field": spec["terms"]["field"], "spec": th}
+                    )
+                spec = dict(spec)
+                rest = {n: s for n, s in subs.items() if n not in tops}
+                if rest:
+                    spec["aggs"] = rest
+                else:
+                    del spec["aggs"]
+            out[name] = spec
+        return out or None, found
+
+    @classmethod
+    def _top_hits_spec(cls, name: str, spec: dict) -> dict:
+        th = spec["top_hits"] or {}
+        if not isinstance(th, dict) or set(th) - cls._TOP_HITS_KEYS:
+            extra = sorted(set(th) - cls._TOP_HITS_KEYS) if isinstance(th, dict) else th
+            raise cls._unsupported(f"top_hits options {extra} (in {name!r})")
+        if spec.get("aggs"):
+            raise cls._unsupported(f"sub-aggregations under 'top_hits' (in {name!r})")
+        return th
+
+    def _run_top_hits(
+        self, base: dict, top_hits: list[dict], response: dict, headers: Any = None
+    ) -> None:
+        """Fill in each ``top_hits`` result of a search ``response``."""
+        aggs = response.setdefault("aggregations", {})
+        for th in top_hits:
+            if th["parent"] is None:
+                aggs[th["name"]] = self._top_hits(base, th["spec"], None, headers)
+                continue
+            for bucket in (aggs.get(th["parent"]) or {}).get("buckets", []):
+                term = {"term": {th["field"]: bucket["key"]}}
+                bucket[th["name"]] = self._top_hits(base, th["spec"], term, headers)
+
+    _TOP_HITS_DROPPED = frozenset(
+        {"aggs", "max_results", "from", "sort", "source_includes", "source_excludes",
+         "search_after", "collapse", "highlight", "rerank", "exact_total_hits", "total_hits_cap"}
+    )
+
+    def _top_hits(self, base: dict, spec: dict, term: dict | None, headers: Any) -> dict:
+        """One ``top_hits`` result: the search's query (narrowed to a bucket
+        by ``term``) with the aggregation's size, sort and ``_source``."""
+        page = {"size": spec.get("size", 3), **{k: v for k, v in spec.items() if k != "size"}}
+        shape, context = self._translate_search(page)
+        sub = {k: v for k, v in base.items() if k not in self._TOP_HITS_DROPPED}
+        sub.update(
+            {k: shape[k] for k in ("max_results", "from", "sort", "source_includes", "source_excludes") if k in shape}
+        )
+        sub["exact_total_hits"] = True
+        if term is not None:
+            sub["filter"] = {"bool": {"must": [sub["filter"], term]}} if "filter" in sub else term
+        elif "filter" not in sub and "query_text" not in sub and "knn" not in sub:
+            sub["filter"] = {"match_all": {}}
+        try:
+            extra = {"headers": headers} if headers else {}
+            result = self._request("POST", "search", body=sub, **extra)
+        except KoshaRequestError as e:
+            if e.status_code != 404:
+                raise
+            result = {"results": [], "total_hits": 0}
+        return {"hits": self._build_search_response(result, 0, context)["hits"]}
 
     @classmethod
     def _extract_aggs(cls, body: dict | None) -> dict | None:
