@@ -357,6 +357,8 @@ pub struct WalWriter {
     wake: Condvar,
     /// Serializes reclamation (`clear_through`, `clear`).
     reclaim: Mutex<()>,
+    /// Receives one report per group commit (#785).
+    observer: crate::write_stats::ObserverSlot,
 }
 
 /// Records recovered when a [`WalWriter`] opens, with their LSNs, in order.
@@ -622,6 +624,7 @@ impl WalWriter {
             }),
             wake: Condvar::new(),
             reclaim: Mutex::new(()),
+            observer: crate::write_stats::ObserverSlot::default(),
         };
         Ok((writer, recovered.records))
     }
@@ -953,6 +956,7 @@ impl WalWriter {
         // Crash-point seam (#257): nothing of this group is durable yet, and
         // no caller has been acknowledged.
         fail::fail_point!("wal.append.before_fsync");
+        let persisting = Instant::now();
         let outcome = match fenced {
             Some(reason) => GroupOutcome {
                 key,
@@ -970,6 +974,14 @@ impl WalWriter {
             },
         };
 
+        if let Some(observer) = self.observer.get() {
+            observer.wal_group(&crate::write_stats::WalGroup {
+                records: batch.len(),
+                bytes: bytes.len(),
+                persist: persisting.elapsed(),
+                ok: outcome.result.is_ok(),
+            });
+        }
         if outcome.result.is_ok() {
             // Crash-point seam (#257): the group is durable, but no caller
             // has been acknowledged yet.
@@ -1216,6 +1228,13 @@ pub struct StripedWalWriter {
 }
 
 impl StripedWalWriter {
+    /// Report every stripe's group commits to `observer` (#785).
+    pub(crate) fn set_observer(&self, observer: Arc<dyn crate::write_stats::WriteObserver>) {
+        for stripe in &self.stripes {
+            stripe.observer.set(Arc::clone(&observer));
+        }
+    }
+
     pub fn single(writer: WalWriter) -> Self {
         Self {
             stripes: vec![writer],
