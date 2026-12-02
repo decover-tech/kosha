@@ -14,7 +14,8 @@ schema applies.
 | --- | --- |
 | Add a field (any settings) | online |
 | Remove a field from the schema | online: new segments use the defaults |
-| Change `type`, `indexed` or `stored` (declare, change or drop) | online, reported as `declarative_changed`: the engine does not read them, so documents keep the types they were sent with and are indexed and stored as before |
+| Change `type` or `stored` (declare, change or drop) | online, reported as `declarative_changed`: the engine does not read them, so documents keep the types they were sent with and are indexed and stored as before |
+| Set or clear `indexed: false` | online, reported as `indexing_changed`: segments written from then on (flushes and compactions) store the field without indexing it; segments already written keep what they indexed until compacted. While the schema says `indexed: false`, queries naming the field are a 400 |
 | Change `analyzer` / `stopwords` of a field, `default_analyzer`, `default_stopwords` | online, lazily: new segments use the new chain, existing segments answer with the chain their footer records until compaction re-analyzes them (`POST /v1/admin/compact-namespace` with `"mode": "full"`) or a reindex |
 | Declare an `embedding` on a field holding no vectors | online |
 | Drop a field's `embedding` | online: stored vectors stay, clients send vectors again |

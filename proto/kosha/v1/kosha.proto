@@ -5,6 +5,7 @@ package kosha.v1;
 import "google/api/annotations.proto";
 import "google/api/field_behavior.proto";
 import "google/protobuf/struct.proto";
+import "kosha/v1/errors.proto";
 import "protoc-gen-openapiv2/options/annotations.proto";
 
 option go_package = "github.com/decover-tech/kosha/proto/kosha/v1;koshav1";
@@ -16,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.3.0"
+    version: "1.4.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -819,6 +820,97 @@ service KoshaService {
       extensions: {
         key: "x-stability-level"
         value: {string_value: "stable"}
+      }
+    };
+  }
+
+  // Batch search (#730): up to 64 searches run concurrently over one
+  // manifest snapshot of the namespace, answered in input order. A query
+  // that fails is an error item; the batch is admitted as that many
+  // queries.
+  rpc MultiSearch(MultiSearchRequest) returns (MultiSearchResponse) {
+    option (google.api.http) = {
+      post: "/v1/namespaces/{namespace}/msearch"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "invalid_query"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "not_implemented"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}, {string_value: "upstream_error"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "beta"}
       }
     };
   }
@@ -3575,12 +3667,45 @@ message Document {
 message IndexDocumentsRequest {
   string namespace = 1;
   repeated Document documents = 2 [(google.api.field_behavior) = REQUIRED];
+  // Write each document only when this holds against its latest version
+  // (#729); the others are skipped and reported in `results`.
+  WriteCondition condition = 3;
+}
+
+// A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
+// stored document's `field` with the incoming one's (`stored op new`), or
+// `{"not_exists": true}` requires that no live document has the id.
+message WriteCondition {
+  string field = 1;
+  string op = 2 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    enum: [
+      "lt",
+      "lte",
+      "eq"
+    ]
+  }];
+  // `"new"`: the incoming document's value of `field`.
+  string ref = 3;
+  bool not_exists = 4;
+}
+
+// One document of a conditional write.
+message WriteItemResult {
+  string id = 1;
+  string status = 2 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    enum: [
+      "applied",
+      "skipped"
+    ]
+  }];
 }
 
 message ReplaceDocumentsRequest {
   string namespace = 1;
   // Full or partial documents, matched by `id`.
   repeated Document documents = 2 [(google.api.field_behavior) = REQUIRED];
+  // As IndexDocumentsRequest.condition (#729).
+  WriteCondition condition = 3;
 }
 
 message ReplaceDocumentsResponse {
@@ -3589,6 +3714,8 @@ message ReplaceDocumentsResponse {
     format: "int64"
   }];
   string namespace = 2;
+  // A conditional write only (#729): each document, in request order.
+  repeated WriteItemResult results = 3;
 }
 
 message IndexDocumentsResponse {
@@ -3597,6 +3724,8 @@ message IndexDocumentsResponse {
     format: "int64"
   }];
   string namespace = 2;
+  // A conditional write only (#729): each document, in request order.
+  repeated WriteItemResult results = 3;
 }
 
 // ─── Read (issue #586) ──────────────────────────────────────────────────────
@@ -3942,6 +4071,34 @@ message SearchResponse {
   optional string consistency_fallback = 11;
   // `"timings": true` requests with the dashboard on (#214).
   google.protobuf.Struct timings = 12;
+}
+
+message MultiSearchRequest {
+  string namespace = 1;
+  // 1 to 64 search bodies (SearchRequest without namespace, consistency
+  // or max_staleness_seconds, which the batch sets for all of them).
+  repeated SearchRequest queries = 2 [(google.api.field_behavior) = REQUIRED];
+  // As SearchRequest.consistency, for every query of the batch.
+  optional string consistency = 3 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    enum: [
+      "strong",
+      "eventual"
+    ]
+  }];
+  // As SearchRequest.max_staleness_seconds, for every query of the batch.
+  optional double max_staleness_seconds = 4;
+}
+
+// One query's answer: `result` when `status` is 200, else `error`.
+message MultiSearchItem {
+  uint32 status = 1;
+  SearchResponse result = 2;
+  ErrorResponse error = 3;
+}
+
+message MultiSearchResponse {
+  // One per query, in request order.
+  repeated MultiSearchItem responses = 1;
 }
 
 message ScoredDocument {

@@ -8,6 +8,12 @@ const (
 	BearerAuthScopes = "BearerAuth.Scopes"
 )
 
+// Defines values for KoshaServiceMultiSearchBodyConsistency.
+const (
+	KoshaServiceMultiSearchBodyConsistencyEventual KoshaServiceMultiSearchBodyConsistency = "eventual"
+	KoshaServiceMultiSearchBodyConsistencyStrong   KoshaServiceMultiSearchBodyConsistency = "strong"
+)
+
 // Defines values for KoshaServiceSearchBodyConsistency.
 const (
 	KoshaServiceSearchBodyConsistencyEventual KoshaServiceSearchBodyConsistency = "eventual"
@@ -101,6 +107,25 @@ const (
 	V1NamespaceSchemaDefaultOperatorOr  V1NamespaceSchemaDefaultOperator = "or"
 )
 
+// Defines values for V1SearchRequestConsistency.
+const (
+	V1SearchRequestConsistencyEventual V1SearchRequestConsistency = "eventual"
+	V1SearchRequestConsistencyStrong   V1SearchRequestConsistency = "strong"
+)
+
+// Defines values for V1SearchRequestMode.
+const (
+	V1SearchRequestModeHybrid   V1SearchRequestMode = "hybrid"
+	V1SearchRequestModeLexical  V1SearchRequestMode = "lexical"
+	V1SearchRequestModeSemantic V1SearchRequestMode = "semantic"
+)
+
+// Defines values for V1SearchRequestOperator.
+const (
+	V1SearchRequestOperatorAnd V1SearchRequestOperator = "and"
+	V1SearchRequestOperatorOr  V1SearchRequestOperator = "or"
+)
+
 // Defines values for V1SearchResponseKnnMode.
 const (
 	V1SearchResponseKnnModeAnn   V1SearchResponseKnnMode = "ann"
@@ -112,6 +137,19 @@ const (
 const (
 	V1SearchResponseTotalHitsRelationEq  V1SearchResponseTotalHitsRelation = "eq"
 	V1SearchResponseTotalHitsRelationGte V1SearchResponseTotalHitsRelation = "gte"
+)
+
+// Defines values for V1WriteConditionOp.
+const (
+	V1WriteConditionOpEq  V1WriteConditionOp = "eq"
+	V1WriteConditionOpLt  V1WriteConditionOp = "lt"
+	V1WriteConditionOpLte V1WriteConditionOp = "lte"
+)
+
+// Defines values for V1WriteItemResultStatus.
+const (
+	V1WriteItemResultStatusApplied V1WriteItemResultStatus = "applied"
+	V1WriteItemResultStatusSkipped V1WriteItemResultStatus = "skipped"
 )
 
 // KoshaServiceBranchNamespaceBody defines model for KoshaServiceBranchNamespaceBody.
@@ -139,8 +177,28 @@ type KoshaServiceFlushBody = map[string]interface{}
 
 // KoshaServiceIndexDocumentsBody defines model for KoshaServiceIndexDocumentsBody.
 type KoshaServiceIndexDocumentsBody struct {
-	Documents []V1Document `json:"documents"`
+	// Condition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
+	// stored document's `field` with the incoming one's (`stored op new`), or
+	// `{"not_exists": true}` requires that no live document has the id.
+	Condition *V1WriteCondition `json:"condition,omitempty"`
+	Documents []V1Document      `json:"documents"`
 }
+
+// KoshaServiceMultiSearchBody defines model for KoshaServiceMultiSearchBody.
+type KoshaServiceMultiSearchBody struct {
+	// Consistency As SearchRequest.consistency, for every query of the batch.
+	Consistency *KoshaServiceMultiSearchBodyConsistency `json:"consistency,omitempty"`
+
+	// MaxStalenessSeconds As SearchRequest.max_staleness_seconds, for every query of the batch.
+	MaxStalenessSeconds *float64 `json:"max_staleness_seconds,omitempty"`
+
+	// Queries 1 to 64 search bodies (SearchRequest without namespace, consistency
+	// or max_staleness_seconds, which the batch sets for all of them).
+	Queries []V1SearchRequest `json:"queries"`
+}
+
+// KoshaServiceMultiSearchBodyConsistency As SearchRequest.consistency, for every query of the batch.
+type KoshaServiceMultiSearchBodyConsistency string
 
 // KoshaServicePutShardsBody defines model for KoshaServicePutShardsBody.
 type KoshaServicePutShardsBody struct {
@@ -179,6 +237,11 @@ type KoshaServiceReadDocumentBody struct {
 
 // KoshaServiceReplaceDocumentsBody defines model for KoshaServiceReplaceDocumentsBody.
 type KoshaServiceReplaceDocumentsBody struct {
+	// Condition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
+	// stored document's `field` with the incoming one's (`stored op new`), or
+	// `{"not_exists": true}` requires that no live document has the id.
+	Condition *V1WriteCondition `json:"condition,omitempty"`
+
 	// Documents Full or partial documents, matched by `id`.
 	Documents []V1Document `json:"documents"`
 }
@@ -720,6 +783,9 @@ type V1HealthCheckResponse struct {
 type V1IndexDocumentsResponse struct {
 	IndexedCount *int64  `json:"indexed_count,omitempty"`
 	Namespace    *string `json:"namespace,omitempty"`
+
+	// Results A conditional write only (#729): each document, in request order.
+	Results *[]V1WriteItemResult `json:"results,omitempty"`
 }
 
 // V1KnnQuery defines model for v1KnnQuery.
@@ -814,6 +880,21 @@ type V1MatchPhraseQuery struct {
 	Fields *[]string `json:"fields,omitempty"`
 	Phrase string    `json:"phrase"`
 	Slop   *int64    `json:"slop,omitempty"`
+}
+
+// V1MultiSearchItem One query's answer: `result` when `status` is 200, else `error`.
+type V1MultiSearchItem struct {
+	// Error The body of every non-2xx JSON response, on every route (ADR-350 §b).
+	// See docs/api/errors.md for the code table.
+	Error  *V1ErrorResponse  `json:"error,omitempty"`
+	Result *V1SearchResponse `json:"result,omitempty"`
+	Status *int64            `json:"status,omitempty"`
+}
+
+// V1MultiSearchResponse defines model for v1MultiSearchResponse.
+type V1MultiSearchResponse struct {
+	// Responses One per query, in request order.
+	Responses *[]V1MultiSearchItem `json:"responses,omitempty"`
 }
 
 // V1NamespaceBranch defines model for v1NamespaceBranch.
@@ -916,6 +997,9 @@ type V1ReadDocumentResponse struct {
 type V1ReplaceDocumentsResponse struct {
 	IndexedCount *int64  `json:"indexed_count,omitempty"`
 	Namespace    *string `json:"namespace,omitempty"`
+
+	// Results A conditional write only (#729): each document, in request order.
+	Results *[]V1WriteItemResult `json:"results,omitempty"`
 }
 
 // V1Rerank defines model for v1Rerank.
@@ -1000,6 +1084,112 @@ type V1ScoredDocument struct {
 	// reranked.
 	Score *float64 `json:"score,omitempty"`
 }
+
+// V1SearchRequest defines model for v1SearchRequest.
+type V1SearchRequest struct {
+	// Aggs Aggregations keyed by name (terms, histogram, date_histogram, range,
+	// stats, composite, ...).
+	Aggs       *map[string]map[string]interface{} `json:"aggs,omitempty"`
+	Bm25Params *V1Bm25Params                      `json:"bm25_params,omitempty"`
+	Collapse   *V1CollapseSpec                    `json:"collapse,omitempty"`
+
+	// Consistency Read-your-writes (#255): "strong" also scans the namespace's
+	// acknowledged-but-unindexed writes; "eventual" searches indexed segments
+	// only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself
+	// strong).
+	Consistency *V1SearchRequestConsistency `json:"consistency,omitempty"`
+
+	// ExactTotalHits Count every match instead of stopping at `total_hits_cap`.
+	ExactTotalHits *bool `json:"exact_total_hits,omitempty"`
+
+	// Fields Restrict query_text to these Text fields, each optionally boosted:
+	// ["title^2", "content"]. Empty = every Text field; "_all" names that
+	// explicitly.
+	Fields *[]string `json:"fields,omitempty"`
+
+	// Filter Kosha-native filter clause (term/terms/range/bool/exists/geo_distance).
+	Filter *map[string]interface{} `json:"filter,omitempty"`
+
+	// From Offset of the page (default 0).
+	From  *int64        `json:"from,omitempty"`
+	Fuzzy *V1FuzzyQuery `json:"fuzzy,omitempty"`
+
+	// Highlight Highlighting (#195): `{"fields": {"title": {}, "body": {"pre_tags":
+	// ["<em>"]}}, "pre_tags": [..], "post_tags": [..]}`, or the deprecated
+	// single-field `{"field": "title"}`.
+	Highlight   *map[string]interface{} `json:"highlight,omitempty"`
+	Knn         *V1KnnQuery             `json:"knn,omitempty"`
+	LimitPer    *V1LimitPer             `json:"limit_per,omitempty"`
+	MatchPhrase *V1MatchPhraseQuery     `json:"match_phrase,omitempty"`
+
+	// MaxResults Page size (default 10).
+	MaxResults *int64 `json:"max_results,omitempty"`
+
+	// MaxStalenessSeconds Query replicas only (#232): accept a manifest at most this many
+	// seconds old instead of checking the control store first.
+	MaxStalenessSeconds *float64 `json:"max_staleness_seconds,omitempty"`
+
+	// Mode "lexical", "semantic" or "hybrid". Unset infers it from the clauses
+	// present; a set value is checked against them.
+	Mode      *V1SearchRequestMode `json:"mode,omitempty"`
+	Namespace *string              `json:"namespace,omitempty"`
+
+	// NoCache Bypass the result cache.
+	NoCache *bool `json:"no_cache,omitempty"`
+
+	// Operator How query_text terms combine: "and" (every term must match) or "or"
+	// (any term matches; more matching terms rank higher). Unset uses the
+	// namespace schema's `default_operator`, else "and".
+	Operator *V1SearchRequestOperator `json:"operator,omitempty"`
+
+	// QueryText The lexical query; "" for a query with no lexical part (kNN only,
+	// filter only, fuzzy).
+	QueryText string  `json:"query_text"`
+	Rank      *V1Rank `json:"rank,omitempty"`
+
+	// RankBy Score modifiers: field-value boosts and linear / exp / gauss decays
+	// over Integer, Float, Date and GeoPoint fields, applied to the best
+	// `window_size` hits. See README "Score modifiers".
+	RankBy *map[string]interface{} `json:"rank_by,omitempty"`
+	Rerank *V1Rerank               `json:"rerank,omitempty"`
+
+	// SearchAfter Keyset pagination: the `sort` values of the last hit of the previous
+	// page, as strings.
+	SearchAfter *[]string `json:"search_after,omitempty"`
+
+	// Sort Sort keys, in order: `[{"date": {"order": "desc"}}, {"_score": {...}}]`.
+	Sort *[]map[string]interface{} `json:"sort,omitempty"`
+
+	// SourceExcludes Leave out these stored fields.
+	SourceExcludes *[]string `json:"source_excludes,omitempty"`
+
+	// SourceIncludes Return only these stored fields.
+	SourceIncludes *[]string `json:"source_includes,omitempty"`
+
+	// Timings With the dashboard on (#214): add the phase breakdown `timings` to the
+	// response.
+	Timings *bool `json:"timings,omitempty"`
+
+	// TotalHitsCap Count matches up to this many (default 10,000), then report
+	// `total_hits_relation: "gte"`.
+	TotalHitsCap *int64           `json:"total_hits_cap,omitempty"`
+	Wildcard     *V1WildcardQuery `json:"wildcard,omitempty"`
+}
+
+// V1SearchRequestConsistency Read-your-writes (#255): "strong" also scans the namespace's
+// acknowledged-but-unindexed writes; "eventual" searches indexed segments
+// only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself
+// strong).
+type V1SearchRequestConsistency string
+
+// V1SearchRequestMode "lexical", "semantic" or "hybrid". Unset infers it from the clauses
+// present; a set value is checked against them.
+type V1SearchRequestMode string
+
+// V1SearchRequestOperator How query_text terms combine: "and" (every term must match) or "or"
+// (any term matches; more matching terms rank higher). Unset uses the
+// namespace schema's `default_operator`, else "and".
+type V1SearchRequestOperator string
 
 // V1SearchResponse defines model for v1SearchResponse.
 type V1SearchResponse struct {
@@ -1092,6 +1282,30 @@ type V1WildcardQuery struct {
 	Pattern         string `json:"pattern"`
 }
 
+// V1WriteCondition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
+// stored document's `field` with the incoming one's (`stored op new`), or
+// `{"not_exists": true}` requires that no live document has the id.
+type V1WriteCondition struct {
+	Field     *string             `json:"field,omitempty"`
+	NotExists *bool               `json:"not_exists,omitempty"`
+	Op        *V1WriteConditionOp `json:"op,omitempty"`
+
+	// Ref `"new"`: the incoming document's value of `field`.
+	Ref *string `json:"ref,omitempty"`
+}
+
+// V1WriteConditionOp defines model for V1WriteCondition.Op.
+type V1WriteConditionOp string
+
+// V1WriteItemResult One document of a conditional write.
+type V1WriteItemResult struct {
+	Id     *string                  `json:"id,omitempty"`
+	Status *V1WriteItemResultStatus `json:"status,omitempty"`
+}
+
+// V1WriteItemResultStatus defines model for V1WriteItemResult.Status.
+type V1WriteItemResultStatus string
+
 // KoshaServiceCreateTenantApiKeyJSONBody defines parameters for KoshaServiceCreateTenantApiKey.
 type KoshaServiceCreateTenantApiKeyJSONBody = map[string]interface{}
 
@@ -1175,6 +1389,9 @@ type KoshaServiceCreateExportJSONRequestBody = KoshaServiceCreateExportJSONBody
 
 // KoshaServiceFlushJSONRequestBody defines body for KoshaServiceFlush for application/json ContentType.
 type KoshaServiceFlushJSONRequestBody = KoshaServiceFlushBody
+
+// KoshaServiceMultiSearchJSONRequestBody defines body for KoshaServiceMultiSearch for application/json ContentType.
+type KoshaServiceMultiSearchJSONRequestBody = KoshaServiceMultiSearchBody
 
 // KoshaServiceReadDocumentJSONRequestBody defines body for KoshaServiceReadDocument for application/json ContentType.
 type KoshaServiceReadDocumentJSONRequestBody = KoshaServiceReadDocumentBody

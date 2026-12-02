@@ -327,6 +327,10 @@ pub(super) fn route_inner(
         return handle_replace_with_ns(&ns, tenant, body, state);
     }
 
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/msearch") {
+        return crate::handle_msearch_with_ns(&ns, tenant, body, state);
+    }
+
     if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/search") {
         return handle_search_post_with_ns(&ns, tenant, body, state);
     }

@@ -904,6 +904,43 @@ impl FilterClause {
         }
     }
 
+    /// Call `f` with every field a token clause (recursively) reads from
+    /// the postings. `_all` / `*` included.
+    pub fn for_each_token_field(&self, f: &mut impl FnMut(&str)) {
+        match self {
+            Self::ContainsTokens { contains_tokens } => f(&contains_tokens.field),
+            Self::ContainsTokenSequence {
+                contains_token_sequence,
+            } => f(&contains_token_sequence.field),
+            Self::Bool { bool } => {
+                for clause in bool.must.iter().chain(&bool.must_not).chain(&bool.should) {
+                    clause.for_each_token_field(f);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reject a clause naming a store-only field (#727): it has no column
+    /// or postings, so it would silently match nothing.
+    pub fn check_indexed(&self, analysis: &AnalysisConfig) -> Result<(), KoshaError> {
+        if analysis.unindexed.is_empty() {
+            return Ok(());
+        }
+        let mut bad = None;
+        let mut check = |field: &str| {
+            if bad.is_none() && !analysis.is_indexed(field) {
+                bad = Some(field.to_string());
+            }
+        };
+        self.for_each_field(&mut check);
+        self.for_each_token_field(&mut check);
+        match bad {
+            Some(field) => Err(unindexed_field_error(&field)),
+            None => Ok(()),
+        }
+    }
+
     /// Whether this clause (recursively) holds a `contains_tokens` or
     /// `contains_token_sequence` clause, which only a segment's postings
     /// can answer.
@@ -3559,6 +3596,13 @@ fn base64_byte(text: &[u8], index: usize) -> Option<u8> {
 /// Returns `true` when the segment must be opened (possible match, or not
 /// enough bloom metadata to decide). Returns `false` only when blooms prove
 /// no document in the segment can match.
+fn unindexed_field_error(field: &str) -> KoshaError {
+    KoshaError::InvalidQuery(format!(
+        "field {field:?} is store-only (schema indexed: false): it can be returned \
+         but not searched, filtered, sorted or aggregated on"
+    ))
+}
+
 /// The stored name behind an OpenSearch sub-field reference.
 ///
 /// OpenSearch mappings give a text field an exact-match twin, addressed as
@@ -4398,6 +4442,130 @@ pub struct SearchQuery {
 pub enum RankBy {
     Modifiers(RankBySpec),
     Fusion(RrfRankBy),
+    Composite(CompositeRankBy),
+}
+
+/// Composite lexical ranking (#728): a document's score is the `sum` or
+/// `max` of its clauses' scores — per-field BM25 clauses, each with its own
+/// field and query, and constant-score filters. The candidates are the
+/// documents any clause matches; the request's `filter` still applies.
+/// turbopuffer's `rank_by: ["Sum", [["title", "BM25", "q"], ...]]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompositeRankBy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum: Option<Vec<RankClause>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<Vec<RankClause>>,
+}
+
+/// How a [`CompositeRankBy`] combines its clauses' scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RankCombine {
+    Sum,
+    Max,
+}
+
+/// One clause of a [`CompositeRankBy`]: exactly one of `bm25` / `filter`,
+/// times `weight` (default 1). A filter clause scores `weight` for every
+/// document it matches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RankClause {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bm25: Option<Bm25RankClause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<FilterClause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<f64>,
+}
+
+/// BM25 of `query` (analyzed with the field's analyzer, terms OR-ed) over
+/// one field's own postings and statistics. `_all` reads the combined
+/// index.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bm25RankClause {
+    pub field: String,
+    pub query: String,
+}
+
+/// At most this many clauses in one composite `rank_by`.
+pub const MAX_RANK_CLAUSES: usize = 64;
+
+impl RankClause {
+    pub fn weight(&self) -> f64 {
+        self.weight.unwrap_or(1.0)
+    }
+}
+
+impl CompositeRankBy {
+    /// How the clauses combine, and the clauses. Call after
+    /// [`Self::validate`]: an invalid spec reads as an empty `sum`.
+    pub fn parts(&self) -> (RankCombine, &[RankClause]) {
+        match (&self.sum, &self.max) {
+            (Some(sum), None) => (RankCombine::Sum, sum),
+            (None, Some(max)) => (RankCombine::Max, max),
+            _ => (RankCombine::Sum, &[]),
+        }
+    }
+
+    /// The BM25 clauses, in order.
+    pub fn bm25_clauses(&self) -> impl Iterator<Item = (&Bm25RankClause, f64)> {
+        self.parts()
+            .1
+            .iter()
+            .filter_map(|c| c.bm25.as_ref().map(|b| (b, c.weight())))
+    }
+
+    /// The filter clauses, in order.
+    pub fn filter_clauses(&self) -> impl Iterator<Item = (&FilterClause, f64)> {
+        self.parts()
+            .1
+            .iter()
+            .filter_map(|c| c.filter.as_ref().map(|f| (f, c.weight())))
+    }
+
+    /// Whether every clause is BM25 (the clauses can then be pruned with
+    /// block-max bounds instead of scoring every candidate).
+    pub fn all_bm25(&self) -> bool {
+        self.parts().1.iter().all(|c| c.bm25.is_some())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let clauses = match (&self.sum, &self.max) {
+            (Some(c), None) | (None, Some(c)) => c,
+            _ => return Err("rank_by needs exactly one of sum, max".into()),
+        };
+        if clauses.is_empty() || clauses.len() > MAX_RANK_CLAUSES {
+            return Err(format!(
+                "rank_by sum/max takes 1..={MAX_RANK_CLAUSES} clauses, got {}",
+                clauses.len()
+            ));
+        }
+        for (i, clause) in clauses.iter().enumerate() {
+            if clause.bm25.is_some() == clause.filter.is_some() {
+                return Err(format!(
+                    "rank_by clause {i}: needs exactly one of bm25, filter"
+                ));
+            }
+            let weight = clause.weight();
+            if !weight.is_finite() || weight <= 0.0 {
+                return Err(format!("rank_by clause {i}: weight must be > 0"));
+            }
+            if let Some(ref bm25) = clause.bm25 {
+                let field = bm25.field.trim();
+                if field.is_empty() || field.contains('^') || (field.contains('*') && field != "*")
+                {
+                    return Err(format!(
+                        "rank_by clause {i}: bm25.field must name one field, got {:?}",
+                        bm25.field
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4583,14 +4751,22 @@ impl SearchQuery {
     pub fn score_modifiers(&self) -> Option<&RankBySpec> {
         match self.rank_by.as_ref()? {
             RankBy::Modifiers(spec) => Some(spec),
-            RankBy::Fusion(_) => None,
+            _ => None,
+        }
+    }
+
+    /// The composite lexical ranking (#728), when `rank_by` is one.
+    pub fn composite_rank(&self) -> Option<&CompositeRankBy> {
+        match self.rank_by.as_ref()? {
+            RankBy::Composite(spec) => Some(spec),
+            _ => None,
         }
     }
 
     pub fn multi_rrf(&self) -> Option<&MultiRrfSpec> {
         match self.rank_by.as_ref()? {
             RankBy::Fusion(spec) => Some(&spec.rrf),
-            RankBy::Modifiers(_) => None,
+            _ => None,
         }
     }
 
@@ -4740,6 +4916,26 @@ impl SearchQuery {
                         "match_phrase field {name:?}: boosts and field patterns are not supported"
                     )));
                 }
+            }
+        }
+        if let Some(composite) = self.composite_rank() {
+            composite.validate().map_err(KoshaError::InvalidQuery)?;
+            if self.has_lexical_query_besides_rank()
+                || !self.fields.is_empty()
+                || self.knn.is_some()
+            {
+                return Err(KoshaError::InvalidQuery(
+                    "rank_by sum/max is the lexical query: it cannot be combined with \
+                     query_text, fields, wildcard, match_phrase, fuzzy or knn"
+                        .into(),
+                ));
+            }
+            if !sort_is_by_score(&self.sort) {
+                return Err(KoshaError::InvalidQuery(
+                    "rank_by sum/max ranks by its score; it cannot be combined with a \
+                     sort other than [_score desc] / [_score desc, _id asc]"
+                        .into(),
+                ));
             }
         }
         if let Some(ref limit) = self.limit_per {
@@ -4996,6 +5192,14 @@ impl SearchQuery {
             || self.wildcard.is_some()
             || self.match_phrase.is_some()
             || self.fuzzy.is_some()
+            || self.composite_rank().is_some()
+    }
+
+    fn has_lexical_query_besides_rank(&self) -> bool {
+        !self.query_text.trim().is_empty()
+            || self.wildcard.is_some()
+            || self.match_phrase.is_some()
+            || self.fuzzy.is_some()
     }
 
     /// The parsed `fields` list, or `None` when `query_text` searches the
@@ -5105,6 +5309,9 @@ impl SearchQuery {
             || self.collapse.is_some()
             || self.limit_per.is_some()
             || self.score_modifiers().is_some()
+            || self
+                .composite_rank()
+                .is_some_and(|c| c.filter_clauses().next().is_some())
             || self.knn.as_ref().is_some_and(|k| k.filter.is_some())
             || !self.aggs.is_empty()
             || self.sort.iter().any(|spec| {
@@ -5135,6 +5342,11 @@ impl SearchQuery {
         }
         if let Some(filter) = self.knn.as_ref().and_then(|k| k.filter.as_ref()) {
             filter.for_each_field(&mut add);
+        }
+        if let Some(composite) = self.composite_rank() {
+            for (filter, _) in composite.filter_clauses() {
+                filter.for_each_field(&mut add);
+            }
         }
         if let Some(collapse) = &self.collapse {
             add(&collapse.field);
@@ -5182,6 +5394,61 @@ impl SearchQuery {
             }
         }
         out
+    }
+
+    /// Reject a query that filters, sorts, aggregates or searches on a
+    /// store-only field (#727): `indexed: false` fields have no postings,
+    /// column or vector index, so it would quietly return nothing. An
+    /// `Err` is a client error (HTTP 400).
+    pub fn check_indexed(&self, analysis: &AnalysisConfig) -> Result<(), KoshaError> {
+        if analysis.unindexed.is_empty() {
+            return Ok(());
+        }
+        let mut names: Vec<String> = self.filter_column_fields().into_iter().collect();
+        let mut add = |field: &str| names.push(field.to_string());
+        for filter in self
+            .filter
+            .iter()
+            .chain(self.knn.as_ref().and_then(|k| k.filter.as_ref()))
+        {
+            filter.for_each_token_field(&mut add);
+        }
+        if let Ok(boosts) = fields::parse_field_boosts(&self.fields) {
+            boosts.iter().for_each(|b| add(&b.field));
+        }
+        if let Some(ref phrase) = self.match_phrase {
+            phrase.fields.iter().for_each(|f| add(f));
+            add(&phrase.field);
+        }
+        if let Some(ref wildcard) = self.wildcard {
+            add(&wildcard.field);
+        }
+        if let Some(ref fuzzy) = self.fuzzy {
+            add(&fuzzy.field);
+        }
+        if let Some(ref knn) = self.knn {
+            add(&knn.field);
+        }
+        if let Some(composite) = self.composite_rank() {
+            for (bm25, _) in composite.bm25_clauses() {
+                add(&bm25.field);
+            }
+            for (filter, _) in composite.filter_clauses() {
+                filter.for_each_token_field(&mut add);
+            }
+        }
+        if let Some(field) = names
+            .iter()
+            .find(|name| !name.is_empty() && !analysis.is_indexed(name))
+        {
+            return Err(unindexed_field_error(field));
+        }
+        if let Some(subqueries) = self.rrf_subqueries() {
+            for subquery in subqueries {
+                subquery.check_indexed(analysis)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether `field` should be returned with a hit, per
@@ -5330,11 +5597,111 @@ pub struct SearchResult {
 pub struct IndexRequest {
     pub namespace: NamespaceId,
     pub documents: Vec<Document>,
+    /// Write each document only if this holds against the latest committed
+    /// version of it (#729); failing documents are skipped and reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<WriteCondition>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexResponse {
     pub indexed_count: usize,
     pub namespace: NamespaceId,
+    /// Per document, in request order, when the request had a `condition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<Vec<WriteItemResult>>,
+}
+
+/// One document's outcome under a conditional write (#729).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteItemResult {
+    pub id: String,
+    /// `applied` or `skipped` (the condition did not hold).
+    pub status: String,
+}
+
+/// A conditional write (#729): `{"field": "version", "op": "lt", "ref":
+/// "new"}` writes a document when its latest committed version's `field`
+/// is `op` the incoming document's (`lt`: strictly older), and
+/// `{"not_exists": true}` only when no live document has its id. A
+/// document with no live version is always written under a comparison;
+/// one whose stored or incoming value is missing is skipped. Values
+/// compare as numbers when both parse as numbers, else as strings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteCondition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<ConditionOp>,
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_exists: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConditionOp {
+    Lt,
+    Lte,
+    Eq,
+}
+
+impl WriteCondition {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.not_exists {
+            if self.field.is_some() || self.op.is_some() || self.reference.is_some() {
+                return Err("condition: not_exists takes no field, op or ref".into());
+            }
+            return Ok(());
+        }
+        if self.field.as_deref().is_none_or(|f| f.trim().is_empty()) || self.op.is_none() {
+            return Err(
+                "condition needs {\"field\", \"op\": lt|lte|eq, \"ref\": \"new\"} or \
+                 {\"not_exists\": true}"
+                    .into(),
+            );
+        }
+        match self.reference.as_deref() {
+            None | Some("new") => Ok(()),
+            Some(other) => Err(format!("condition: ref must be \"new\", got {other:?}")),
+        }
+    }
+
+    /// Whether `new` may be written over `existing`, the latest committed
+    /// fields of its id (`None`: no live document).
+    pub fn holds(&self, existing: Option<&[Field]>, new: &[Field]) -> bool {
+        let Some(existing) = existing else {
+            return true;
+        };
+        if self.not_exists {
+            return false;
+        }
+        let (Some(field), Some(op)) = (self.field.as_deref(), self.op) else {
+            return false;
+        };
+        let value = |fields: &[Field]| {
+            fields
+                .iter()
+                .rev()
+                .find(|f| f.name == field)
+                .map(|f| f.value.clone())
+        };
+        let (Some(old), Some(new)) = (value(existing), value(new)) else {
+            return false;
+        };
+        let order = match (old.trim().parse::<f64>(), new.trim().parse::<f64>()) {
+            (Ok(a), Ok(b)) => a.partial_cmp(&b),
+            _ => Some(old.cmp(&new)),
+        };
+        use std::cmp::Ordering::{Equal, Less};
+        matches!(
+            (op, order),
+            (ConditionOp::Lt, Some(Less))
+                | (ConditionOp::Lte, Some(Less | Equal))
+                | (ConditionOp::Eq, Some(Equal))
+        )
+    }
 }
 
 // ─── Errors ────────────────────────────────────────────────────────────────

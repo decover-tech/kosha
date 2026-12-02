@@ -7757,7 +7757,8 @@ fn serve_tenant_request(
             return tenant_rejection(state, tenant, &rejection);
         }
         if is_search_route(request_line) {
-            match state.tenant_limits.admit_query(tenant) {
+            let queries = admitted_query_count(request_line, body);
+            match state.tenant_limits.admit_queries(tenant, queries) {
                 Ok(slot) => _query_slot = Some(slot),
                 Err(rejection) => return tenant_rejection(state, tenant, &rejection),
             }
@@ -9185,6 +9186,21 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
 
     let ns = request.namespace;
     let mut documents = request.documents;
+    let _conditional = request.condition.as_ref().map(|_| conditional_write_lock());
+    let results = match request.condition {
+        Some(ref condition) => match apply_condition(state, &ns, condition, &mut documents) {
+            Ok(results) => Some(results),
+            Err(response) => return response,
+        },
+        None => None,
+    };
+    if documents.is_empty() && results.is_some() {
+        return json_ok(&IndexResponse {
+            indexed_count: 0,
+            namespace: ns,
+            results,
+        });
+    }
     if let Err(response) = check_document_write(state, &ns, &documents) {
         return response;
     }
@@ -9209,6 +9225,7 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
             json_ok(&IndexResponse {
                 indexed_count: count,
                 namespace: ns,
+                results,
             })
         }
         Err(response) => response,
@@ -9562,6 +9579,75 @@ fn handle_exists(body: &[u8], state: &AppState) -> String {
 
 /// The subset of `ids` live in one (unsharded or shard) namespace. `Err`
 /// carries a ready-to-send error response.
+/// Serializes conditional writes (#729) in this process — the namespace
+/// writer — so each condition is checked against the version the write
+/// replaces: check-then-write is atomic between conditional writers.
+fn conditional_write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static CONDITIONAL_WRITES: Mutex<()> = Mutex::new(());
+    CONDITIONAL_WRITES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Drops from `documents` those `condition` fails for against their latest
+/// committed versions (#729) and reports each document's outcome in
+/// request order. Documents later in the batch see the earlier ones that
+/// applied. Call under [`conditional_write_lock`].
+fn apply_condition(
+    state: &AppState,
+    namespace: &NamespaceId,
+    condition: &kosha_core::WriteCondition,
+    documents: &mut Vec<kosha_core::Document>,
+) -> Result<Vec<kosha_core::WriteItemResult>, String> {
+    condition
+        .validate()
+        .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
+    let ids: Vec<kosha_core::DocumentId> = documents.iter().map(|d| d.id.clone()).collect();
+    let mut grouped: HashMap<NamespaceId, Vec<kosha_core::DocumentId>> = HashMap::new();
+    match state.indexer.shard_count(namespace) {
+        None => {
+            grouped.insert(namespace.clone(), ids);
+        }
+        Some(shards) => {
+            for id in ids {
+                let shard = kosha_core::sharding::shard_for_document(&id.0, shards);
+                let shard = kosha_core::sharding::shard_namespace(namespace, shard);
+                grouped.entry(shard).or_default().push(id);
+            }
+        }
+    }
+    let mut latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
+    for (target, ids) in grouped {
+        if state.indexer.manifest_version(&target).is_none()
+            && state.indexer.shard_count(namespace).is_some()
+        {
+            continue;
+        }
+        // Materializes the segments and rebases on a newer publication.
+        existing_ids_in(state, &target, &ids)?;
+        let found = state
+            .indexer
+            .latest_fields(&target, &ids)
+            .map_err(|e| api_error(ErrorCode::Internal, &format!("condition lookup: {e}")))?;
+        latest.extend(found);
+    }
+    let mut results = Vec::with_capacity(documents.len());
+    let mut kept = Vec::with_capacity(documents.len());
+    for doc in documents.drain(..) {
+        let applies = condition.holds(latest.get(&doc.id).map(Vec::as_slice), &doc.fields);
+        results.push(kosha_core::WriteItemResult {
+            id: doc.id.0.clone(),
+            status: if applies { "applied" } else { "skipped" }.into(),
+        });
+        if applies {
+            latest.insert(doc.id.clone(), doc.fields.clone());
+            kept.push(doc);
+        }
+    }
+    *documents = kept;
+    Ok(results)
+}
+
 fn existing_ids_in(
     state: &AppState,
     namespace: &NamespaceId,
@@ -9631,6 +9717,23 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     };
     let namespace = request.namespace;
     let mut documents = request.documents;
+    let _conditional = request.condition.as_ref().map(|_| conditional_write_lock());
+    let results = match request.condition {
+        Some(ref condition) => {
+            match apply_condition(state, &namespace, condition, &mut documents) {
+                Ok(results) => Some(results),
+                Err(response) => return response,
+            }
+        }
+        None => None,
+    };
+    if documents.is_empty() && results.is_some() {
+        return json_ok(&IndexResponse {
+            indexed_count: 0,
+            namespace,
+            results,
+        });
+    }
     if let Err(response) = check_document_write(state, &namespace, &documents) {
         return response;
     }
@@ -9654,6 +9757,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
             json_ok(&IndexResponse {
                 indexed_count: count,
                 namespace,
+                results,
             })
         }
         Err(response) => response,
@@ -10106,6 +10210,17 @@ fn handle_search_post(body: &[u8], state: &AppState) -> String {
 }
 
 fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String {
+    search_post_in(body, state, obs, None)
+}
+
+/// [`search_post`], over `pinned` when a batch search (#730) already took
+/// the namespace's snapshot.
+fn search_post_in(
+    body: &[u8],
+    state: &AppState,
+    obs: &SearchObservation,
+    pinned: Option<&unindexed::SearchView>,
+) -> String {
     let t_request = Instant::now();
     // Parse the full JSON body that includes namespace alongside SearchQuery fields.
     let mut body_val: serde_json::Value = match serde_json::from_slice(body) {
@@ -10217,10 +10332,17 @@ fn search_post(body: &[u8], state: &AppState, obs: &SearchObservation) -> String
     // namespace's (or each shard's) unindexed tail (#255); hydration and
     // every manifest-version keyed cache use the plain snapshot,
     // `view.base`.
-    let view = match state.search_view(&ns, consistency, max_staleness) {
-        Ok(Some(view)) => view,
-        Ok(None) => return namespace_not_found(&ns.0),
-        Err(response) => return response,
+    let owned_view;
+    let view: &unindexed::SearchView = match pinned {
+        Some(view) => view,
+        None => {
+            owned_view = match state.search_view(&ns, consistency, max_staleness) {
+                Ok(Some(view)) => view,
+                Ok(None) => return namespace_not_found(&ns.0),
+                Err(response) => return response,
+            };
+            &owned_view
+        }
     };
     let manifest: &kosha_core::Manifest = &view.base;
     let searched: &kosha_core::Manifest = &view.search;
@@ -11557,6 +11679,117 @@ fn handle_search_post_with_ns(
             search_post_with_ns(namespace, tenant, body, state, obs)
         })
     })
+}
+
+/// Most search bodies one batch search carries (#730).
+const MAX_MSEARCH_QUERIES: usize = 64;
+
+/// How many queries a request counts as for tenant admission: the number
+/// of bodies of a batch search (#730), else 1.
+fn admitted_query_count(request_line: &str, body: &[u8]) -> u32 {
+    if extract_namespace(request_line, "POST /v1/namespaces/", "/msearch").is_none() {
+        return 1;
+    }
+    let n = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("queries").and_then(|q| q.as_array()).map(Vec::len))
+        .unwrap_or(1);
+    n.clamp(1, MAX_MSEARCH_QUERIES) as u32
+}
+
+/// `POST /v1/namespaces/{ns}/msearch` (#730): up to [`MAX_MSEARCH_QUERIES`]
+/// search bodies run concurrently over one manifest snapshot, answered in
+/// input order. A failing query is an error item, not a failed batch.
+pub(crate) fn handle_msearch_with_ns(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    state: &AppState,
+) -> String {
+    use rayon::prelude::*;
+    let scoped_ns = tenant_namespace(tenant, namespace);
+    let body_val: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return api_error(ErrorCode::InvalidArgument, "invalid JSON"),
+    };
+    let Some(queries) = body_val.get("queries").and_then(|q| q.as_array()) else {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            "'queries' must be an array of search bodies",
+        );
+    };
+    if queries.is_empty() || queries.len() > MAX_MSEARCH_QUERIES {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            &format!(
+                "'queries' must hold 1 to {MAX_MSEARCH_QUERIES} search bodies, got {}",
+                queries.len()
+            ),
+        );
+    }
+    let max_staleness =
+        match manifest_follow::parse_max_staleness(body_val.get("max_staleness_seconds")) {
+            Ok(v) => v,
+            Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+        };
+    let consistency = match unindexed::Consistency::from_json(body_val.get("consistency")) {
+        Ok(c) => c.unwrap_or_else(|| state.default_consistency()),
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+    let ns = NamespaceId(scoped_ns.clone());
+    let view = match state.search_view(&ns, consistency, max_staleness) {
+        Ok(Some(view)) => view,
+        Ok(None) => return namespace_not_found(&ns.0),
+        Err(response) => return response,
+    };
+    let request_id = api_error::current_request_id();
+    let principal = authz::current_principal();
+    let responses: Vec<serde_json::Value> = queries
+        .par_iter()
+        .map(|query| {
+            api_error::begin_request(Some(&request_id));
+            authz::with_principal(principal.clone(), || {
+                msearch_one(query, &scoped_ns, state, &view)
+            })
+        })
+        .collect();
+    json_ok(&serde_json::json!({ "responses": responses }))
+}
+
+/// One query of a batch search: `{"status": 200, "result": <search
+/// response>}` or `{"status": <code>, "error": <error body>}`.
+fn msearch_one(
+    query: &serde_json::Value,
+    scoped_ns: &str,
+    state: &AppState,
+    view: &unindexed::SearchView,
+) -> serde_json::Value {
+    let response =
+        if query.get("consistency").is_some() || query.get("max_staleness_seconds").is_some() {
+            api_error(
+                ErrorCode::InvalidArgument,
+                "set 'consistency' and 'max_staleness_seconds' on the msearch body: \
+             every query of a batch reads one snapshot",
+            )
+        } else {
+            match scope_body_to_namespace(query.clone(), scoped_ns) {
+                Ok(body) => query_pool::run_search(|| {
+                    observe_search(state, |obs| search_post_in(&body, state, obs, Some(view)))
+                }),
+                Err(response) => response,
+            }
+        };
+    let status = response
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    let body = response_body_json(&response);
+    if status == 200 {
+        serde_json::json!({"status": status, "result": body})
+    } else {
+        serde_json::json!({"status": status, "error": body})
+    }
 }
 
 fn search_post_with_ns(
@@ -13136,7 +13369,11 @@ fn token_filter_terms_for_query(query: &SearchQuery) -> Option<Vec<String>> {
         .filter
         .iter()
         .chain(query.knn.as_ref().and_then(|k| k.filter.as_ref()));
-    for filter in filters {
+    let ranked = query
+        .composite_rank()
+        .into_iter()
+        .flat_map(|c| c.filter_clauses().map(|(filter, _)| filter));
+    for filter in filters.chain(ranked) {
         terms.extend(filter.token_filter_terms()?);
     }
     Some(terms)
@@ -15092,6 +15329,7 @@ mod tests {
 
     fn index_body(ns: &str, ids: &[&str]) -> Vec<u8> {
         serde_json::to_vec(&IndexRequest {
+            condition: None,
             namespace: NamespaceId(ns.into()),
             documents: ids
                 .iter()
@@ -16561,6 +16799,7 @@ mod tests {
         };
         let index = |docs: Vec<Document>| {
             let body = serde_json::to_vec(&kosha_core::IndexRequest {
+                condition: None,
                 namespace: ns.clone(),
                 documents: docs,
             })
@@ -19864,6 +20103,7 @@ mod tests {
             })
             .collect();
         let body = serde_json::to_vec(&kosha_core::IndexRequest {
+            condition: None,
             namespace: ns.clone(),
             documents: docs,
         })
@@ -22359,6 +22599,7 @@ mod tests {
         let _legacy = auth::override_legacy_policy(true, "");
         let state = test_state();
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId("test-ns".into()),
             documents: vec![Document {
                 id: DocumentId("doc1".into()),
@@ -22383,6 +22624,7 @@ mod tests {
         let state = test_state();
         let ns = NamespaceId("exists-ns".into());
         let req = IndexRequest {
+            condition: None,
             namespace: ns.clone(),
             documents: vec![Document {
                 id: DocumentId("present".into()),
@@ -22438,6 +22680,7 @@ mod tests {
             ],
         };
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId("pages-ns".into()),
             documents: vec![
                 page(1, "first page\n"),
@@ -22483,6 +22726,7 @@ mod tests {
 
         // The same file also stored whole: the path is ambiguous again.
         let whole = IndexRequest {
+            condition: None,
             namespace: NamespaceId("pages-ns".into()),
             documents: vec![Document {
                 id: DocumentId("whole".into()),
@@ -22624,6 +22868,7 @@ mod tests {
         let state = test_state();
         let body_text = "alpha\nbeta\ngamma\x0cdelta\nepsilon\n";
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId("read-ns".into()),
             documents: vec![
                 Document {
@@ -22786,6 +23031,7 @@ mod tests {
         // production (each flush call appends exactly one segment).
         for i in 0..3 {
             let req = IndexRequest {
+                condition: None,
                 namespace: ns.clone(),
                 documents: vec![Document {
                     id: DocumentId(format!("doc{i}")),
@@ -22861,6 +23107,7 @@ mod tests {
         let ns = NamespaceId(tenant_namespace("test", "gc-ns"));
         for i in 0..3 {
             let req = IndexRequest {
+                condition: None,
                 namespace: NamespaceId("gc-ns".into()),
                 documents: vec![Document {
                     id: DocumentId(format!("doc{i}")),
@@ -22980,6 +23227,7 @@ mod tests {
         // The writer rebases onto the pruned version on its next publish,
         // and every document is still searchable.
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId("gc-ns".into()),
             documents: vec![Document {
                 id: DocumentId("doc9".into()),
@@ -23023,6 +23271,7 @@ mod tests {
         let ns = NamespaceId(tenant_namespace("test", "lgc-ns"));
         for i in 0..2 {
             let req = IndexRequest {
+                condition: None,
                 namespace: NamespaceId("lgc-ns".into()),
                 documents: vec![Document {
                     id: DocumentId(format!("doc{i}")),
@@ -23111,6 +23360,7 @@ mod tests {
         let _legacy = auth::override_legacy_policy(true, "");
         for i in 0..n {
             let req = IndexRequest {
+                condition: None,
                 namespace: NamespaceId(name.into()),
                 documents: vec![Document {
                     id: DocumentId(format!("doc{i}")),
@@ -23730,6 +23980,7 @@ mod tests {
         let state = test_state();
         let namespace = NamespaceId("test-replace".into());
         let initial = IndexRequest {
+            condition: None,
             namespace: namespace.clone(),
             documents: vec![Document {
                 id: DocumentId("doc1".into()),
@@ -23746,6 +23997,7 @@ mod tests {
         state.indexer.flush_namespace(&namespace).unwrap();
 
         let replacement = IndexRequest {
+            condition: None,
             namespace,
             documents: vec![Document {
                 id: DocumentId("doc1".into()),
@@ -23787,6 +24039,7 @@ mod tests {
 
         // Index a document.
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId(ns.into()),
             documents: vec![
                 Document {
@@ -24111,6 +24364,7 @@ mod tests {
         let ns = "test-ns-persist";
 
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId(ns.into()),
             documents: vec![Document {
                 id: DocumentId("doc1".into()),
@@ -24160,6 +24414,7 @@ mod tests {
             })
             .collect();
         let req = IndexRequest {
+            condition: None,
             namespace: NamespaceId(ns.into()),
             documents: docs,
         };
@@ -24776,6 +25031,7 @@ mod tests {
 
     fn ryw_index(state: &AppState, ns: &str, docs: Vec<Document>) -> String {
         let body = serde_json::to_vec(&IndexRequest {
+            condition: None,
             namespace: NamespaceId(ns.into()),
             documents: docs,
         })
@@ -25265,6 +25521,7 @@ mod tests {
             "{refused}"
         );
         let replace = serde_json::to_vec(&IndexRequest {
+            condition: None,
             namespace: NamespaceId(ns.into()),
             documents: vec![ryw_doc("a", "patched", "x")],
         })
@@ -26345,6 +26602,482 @@ mod tests {
         for shard in kosha_core::sharding::shard_namespaces(&root, 3) {
             assert!(controller.has_namespace(&shard), "{}", shard.0);
         }
+    }
+
+    /// #727: a store-only field (`indexed: false`) comes back with its
+    /// hit but cannot be searched, filtered, sorted or aggregated on: each
+    /// is a 400, not zero hits.
+    #[test]
+    fn store_only_fields_are_returned_but_not_queryable() {
+        let state = test_state();
+        let ok = |resp: String| {
+            assert_eq!(status_of(&resp), 200, "{resp}");
+            body_of(&resp)
+        };
+        ok(v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/so/schema",
+            serde_json::json!({"fields": {
+                "secret": {"indexed": false},
+                "rank": {"indexed": false},
+            }}),
+        ));
+        ok(v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/so/documents",
+            serde_json::json!({"documents": [{"id": "d1", "fields": [
+                {"name": "body", "field_type": "Text", "value": "visible words"},
+                {"name": "secret", "field_type": "Text", "value": "hidden words"},
+                {"name": "rank", "field_type": "Integer", "value": "7"},
+            ]}]}),
+        ));
+        ok(v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/so/flush",
+            serde_json::json!({}),
+        ));
+        let found = ok(v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/so/search",
+            serde_json::json!({"query_text": "words"}),
+        ));
+        assert_eq!(found["total_hits"], 1, "{found}");
+        assert!(found.to_string().contains("hidden words"), "{found}");
+        let none = ok(v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/so/search",
+            serde_json::json!({"query_text": "hidden"}),
+        ));
+        assert_eq!(none["total_hits"], 0, "{none}");
+        for body in [
+            serde_json::json!({"query_text": "", "filter": {"term": {"secret": "hidden words"}}}),
+            serde_json::json!({"query_text": "", "filter": {"range": {"rank": {"gte": "1"}}}}),
+            serde_json::json!({"query_text": "", "filter": {"bool": {"must_not": [
+                {"contains_tokens": {"field": "secret", "tokens": ["hidden"]}}]}}}),
+            serde_json::json!({"query_text": "hidden", "fields": ["secret"]}),
+            serde_json::json!({"query_text": "words", "sort": [{"rank": {"order": "desc"}}]}),
+            serde_json::json!({"query_text": "", "aggs": {"r": {"max": {"field": "rank"}}}}),
+        ] {
+            let resp = v1(
+                &state,
+                "acme",
+                "POST /v1/namespaces/so/search",
+                body.clone(),
+            );
+            assert_eq!(status_of(&resp), 400, "{body}: {resp}");
+            assert!(resp.contains("store-only"), "{resp}");
+        }
+        let resp = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/so/delete",
+            serde_json::json!({"filter": {"term": {"rank": 7}}}),
+        );
+        assert_eq!(status_of(&resp), 400, "{resp}");
+    }
+
+    /// #730: a batch search answers in input order with per-query errors
+    /// and matches the single searches.
+    #[test]
+    fn msearch_answers_in_order_with_per_query_errors() {
+        let state = test_state();
+        let text = |id: &str, body: &str| {
+            serde_json::json!({"id": id, "fields": [
+                {"name": "body", "field_type": "Text", "value": body}]})
+        };
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/ms/documents",
+            serde_json::json!({"documents": [
+                text("a", "apple pie"), text("b", "banana bread"), text("c", "apple banana")
+            ]}),
+        );
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/ms/flush",
+            serde_json::json!({}),
+        );
+        let single = |q: serde_json::Value| shard_v1(&state, "POST /v1/namespaces/ms/search", q);
+        let batch = shard_v1(
+            &state,
+            "POST /v1/namespaces/ms/msearch",
+            serde_json::json!({"queries": [
+                {"query_text": "banana"},
+                "not a search",
+                {"query_text": "apple", "consistency": "eventual"},
+                {"query_text": "apple", "filter": {"term": {"id": "c"}}},
+                {"query_text": "apple", "max_results": 1},
+            ]}),
+        );
+        let items = batch["responses"].as_array().unwrap();
+        assert_eq!(items.len(), 5, "{batch}");
+        let statuses: Vec<_> = items
+            .iter()
+            .map(|i| i["status"].as_u64().unwrap())
+            .collect();
+        assert_eq!(statuses, [200, 400, 400, 200, 200], "{batch}");
+        assert_eq!(items[1]["error"]["code"], "invalid_argument");
+        for (item, query) in [
+            (0, serde_json::json!({"query_text": "banana"})),
+            (
+                3,
+                serde_json::json!({"query_text": "apple", "filter": {"term": {"id": "c"}}}),
+            ),
+            (
+                4,
+                serde_json::json!({"query_text": "apple", "max_results": 1}),
+            ),
+        ] {
+            let alone = single(query);
+            let result = &items[item]["result"];
+            assert_eq!(result["results"], alone["results"], "query {item}");
+            assert_eq!(result["total_hits"], alone["total_hits"], "query {item}");
+        }
+        let empty = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/ms/msearch",
+            serde_json::json!({"queries": []}),
+        );
+        assert_eq!(status_of(&empty), 400, "{empty}");
+        let missing = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/nope/msearch",
+            serde_json::json!({"queries": [{"query_text": "x"}]}),
+        );
+        assert_eq!(status_of(&missing), 404, "{missing}");
+    }
+
+    /// #730: a batch of N searches takes N qps tokens.
+    #[test]
+    fn msearch_is_admitted_as_n_queries() {
+        let state = limited_state(r#"{"tenants": {"dev": {"qps": 3}}}"#);
+        let create = dispatch(
+            &state,
+            test_request("POST /v1/namespaces HTTP/1.1\r\n\r\n{\"namespace\":\"docs\"}"),
+        );
+        assert_eq!(create.status(), 200);
+        let batch = |n: usize| {
+            let queries = vec![serde_json::json!({"query_text": "x"}); n];
+            let body = serde_json::json!({ "queries": queries }).to_string();
+            dispatch(
+                &state,
+                test_request(&format!(
+                    "POST /v1/namespaces/docs/msearch HTTP/1.1\r\n\r\n{body}"
+                )),
+            )
+        };
+        assert_eq!(batch(2).status(), 200);
+        let mut refused = batch(2);
+        assert_eq!(refused.status(), 429, "only one token is left");
+        let body: serde_json::Value = serde_json::from_slice(&refused.body_bytes()).unwrap();
+        assert_eq!(body["reason"], "tenant_qps_exceeded");
+    }
+
+    /// #729: conditional upserts and patches are checked against the latest
+    /// committed version (buffered or flushed), skip and report failing
+    /// documents, and converge to the highest version under concurrent
+    /// out-of-order writers; replaying an older version is a no-op.
+    #[test]
+    fn conditional_writes_converge_to_the_highest_version() {
+        let state = test_state();
+        let doc = |id: &str, version: u64, body: &str| {
+            serde_json::json!({"id": id, "fields": [
+                {"name": "version", "field_type": "Integer", "value": version.to_string()},
+                {"name": "body", "field_type": "Text", "value": body},
+            ]})
+        };
+        let newer = serde_json::json!({"field": "version", "op": "lt", "ref": "new"});
+        let write = |path: &str, docs: Vec<serde_json::Value>, condition: &serde_json::Value| {
+            shard_v1(
+                &state,
+                path,
+                serde_json::json!({"documents": docs, "condition": condition}),
+            )
+        };
+        let statuses = |response: &serde_json::Value| -> Vec<String> {
+            response["results"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{response}"))
+                .iter()
+                .map(|r| r["status"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let docs_path = "POST /v1/namespaces/cw/documents";
+        let first = write(docs_path, vec![doc("a", 3, "three")], &newer);
+        assert_eq!(statuses(&first), ["applied"], "a missing doc is written");
+        for flush in [false, true] {
+            if flush {
+                shard_v1(
+                    &state,
+                    "POST /v1/namespaces/cw/flush",
+                    serde_json::json!({}),
+                );
+            }
+            let stale = write(docs_path, vec![doc("a", 2, "two")], &newer);
+            assert_eq!(statuses(&stale), ["skipped"], "flush={flush}");
+            assert_eq!(stale["indexed_count"], 0);
+            let same = write(docs_path, vec![doc("a", 3, "again")], &newer);
+            assert_eq!(statuses(&same), ["skipped"], "flush={flush}: replay");
+        }
+        let batch = write(
+            docs_path,
+            vec![doc("a", 5, "five"), doc("a", 4, "four"), doc("b", 1, "one")],
+            &newer,
+        );
+        assert_eq!(statuses(&batch), ["applied", "skipped", "applied"]);
+        let absent = serde_json::json!({"not_exists": true});
+        let create = write(docs_path, vec![doc("a", 9, "x"), doc("c", 1, "c")], &absent);
+        assert_eq!(statuses(&create), ["skipped", "applied"]);
+        let patch = shard_v1(
+            &state,
+            "POST /v1/namespaces/cw/replace",
+            serde_json::json!({"documents": [
+                {"id": "a", "fields": [{"name": "version", "field_type": "Integer", "value": "4"}]},
+                {"id": "b", "fields": [{"name": "version", "field_type": "Integer", "value": "2"}]},
+            ], "condition": {"field": "version", "op": "lte", "ref": "new"}}),
+        );
+        assert_eq!(statuses(&patch), ["skipped", "applied"], "{patch}");
+        let bad = v1(
+            &state,
+            "acme",
+            docs_path,
+            serde_json::json!({"documents": [doc("a", 1, "x")], "condition": {"op": "lt"}}),
+        );
+        assert_eq!(status_of(&bad), 400, "{bad}");
+
+        // Concurrent writers replaying versions out of order converge on
+        // the highest.
+        let ids = ["p", "q", "r"];
+        std::thread::scope(|scope| {
+            for writer in 0..4u64 {
+                let (state, newer) = (&state, &newer);
+                scope.spawn(move || {
+                    for step in 0..30u64 {
+                        let version = (step * 7 + writer * 13) % 40;
+                        let id = ids[((step + writer) % 3) as usize];
+                        shard_v1(
+                            state,
+                            "POST /v1/namespaces/cw/documents",
+                            serde_json::json!({"documents": [
+                                serde_json::json!({"id": id, "fields": [
+                                    {"name": "version", "field_type": "Integer",
+                                     "value": version.to_string()}]})
+                            ], "condition": newer}),
+                        );
+                        if step % 10 == 9 {
+                            shard_v1(state, "POST /v1/namespaces/cw/flush", serde_json::json!({}));
+                        }
+                    }
+                });
+            }
+        });
+        let mut highest: HashMap<&str, u64> = HashMap::new();
+        for writer in 0..4u64 {
+            for step in 0..30u64 {
+                let id = ids[((step + writer) % 3) as usize];
+                let version = (step * 7 + writer * 13) % 40;
+                let slot = highest.entry(id).or_insert(0);
+                *slot = (*slot).max(version);
+            }
+        }
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/cw/flush",
+            serde_json::json!({}),
+        );
+        let found = state
+            .indexer
+            .latest_fields(
+                &NamespaceId(tenant_namespace("acme", "cw")),
+                &ids.map(|id| kosha_core::DocumentId(id.into())),
+            )
+            .unwrap();
+        for id in ids {
+            let fields = &found[&kosha_core::DocumentId(id.into())];
+            let version = fields.iter().find(|f| f.name == "version").unwrap();
+            assert_eq!(version.value, highest[id].to_string(), "{id}");
+        }
+    }
+
+    /// #731: a multi-field OR and an all-BM25 composite sum prune with
+    /// MaxScore ceilings, yet return the exhaustive scorer's exact top k
+    /// (ids, order, scores) and `total_hits`. `search_after: [""]` forces
+    /// the exhaustive path.
+    #[test]
+    fn multi_field_or_pruning_matches_exhaustive_scoring() {
+        let state = test_state();
+        let words = [
+            "alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "iota",
+        ];
+        let docs: Vec<serde_json::Value> = (0..600)
+            .map(|i: usize| {
+                let text = |n: usize, salt: usize| -> String {
+                    (0..n)
+                        .map(|j| {
+                            let r = (i * 2654435761 + j * salt) % 1000;
+                            words[(r * r / 1000) * words.len() / 1000]
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                serde_json::json!({"id": format!("d{i:03}"), "fields": [
+                    {"name": "title", "field_type": "Text", "value": text(1 + i % 4, 97)},
+                    {"name": "body", "field_type": "Text", "value": text(4 + i % 9, 31)},
+                ]})
+            })
+            .collect();
+        for chunk in docs.chunks(150) {
+            shard_v1(
+                &state,
+                "POST /v1/namespaces/mw/documents",
+                serde_json::json!({"documents": chunk}),
+            );
+            shard_v1(
+                &state,
+                "POST /v1/namespaces/mw/flush",
+                serde_json::json!({}),
+            );
+        }
+        let bodies = [
+            serde_json::json!({"query_text": "alpha theta iota", "fields": ["title^3", "body"],
+                "operator": "or", "max_results": 10}),
+            serde_json::json!({"query_text": "beta eps", "fields": ["title", "body^0.5"],
+                "operator": "or", "max_results": 5, "from": 3}),
+            serde_json::json!({"query_text": "", "max_results": 10, "rank_by": {"sum": [
+                {"bm25": {"field": "title", "query": "alpha iota"}, "weight": 2.0},
+                {"bm25": {"field": "body", "query": "theta gamma"}}]}}),
+        ];
+        for body in bodies {
+            let fast = shard_v1(&state, "POST /v1/namespaces/mw/search", body.clone());
+            // `search_after` pages by cursor, not `from`: ask for the
+            // whole prefix and skip `from` here.
+            let from = body["from"].as_u64().unwrap_or(0) as usize;
+            let mut slow_body = body.clone();
+            slow_body["search_after"] = serde_json::json!([""]);
+            slow_body["from"] = serde_json::json!(0);
+            slow_body["max_results"] =
+                serde_json::json!(from as u64 + body["max_results"].as_u64().unwrap());
+            let slow = shard_v1(&state, "POST /v1/namespaces/mw/search", slow_body);
+            let (fast_hits, slow_hits) = (hits(&fast), hits(&slow)[from..].to_vec());
+            assert!(!slow_hits.is_empty(), "{body}");
+            assert_eq!(fast["total_hits"], slow["total_hits"], "{body}");
+            assert_eq!(fast_hits.len(), slow_hits.len(), "{body}");
+            for ((fid, fs), (sid, ss)) in fast_hits.iter().zip(&slow_hits) {
+                assert_eq!(fid, sid, "{body}: {fast_hits:?} vs {slow_hits:?}");
+                assert!((fs - ss).abs() < 1e-9, "{body}");
+            }
+        }
+    }
+
+    /// #728: `rank_by` sum/max of per-field BM25 clauses and constant-score
+    /// filters equals the clauses' own scores combined by hand: each BM25
+    /// clause against a one-field OR query, each filter against its
+    /// weight. Candidates are the union of the clauses' matches; the
+    /// request filter still applies; ties break by id.
+    #[test]
+    fn composite_rank_by_matches_a_brute_force_reference() {
+        let state = test_state();
+        let words = ["breach", "contract", "notice", "court", "delay", "fee"];
+        let docs: Vec<serde_json::Value> = (0..60)
+            .map(|i: usize| {
+                let pick = |n: usize, salt: usize| -> String {
+                    (0..n)
+                        .map(|j| words[(i * 7 + j * salt + i / 3) % words.len()])
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                serde_json::json!({"id": format!("d{i:02}"), "fields": [
+                    {"name": "title", "field_type": "Text", "value": pick(1 + i % 3, 5)},
+                    {"name": "body", "field_type": "Text", "value": pick(3 + i % 5, 3)},
+                    {"name": "tier", "field_type": "Keyword", "value": if i.is_multiple_of(4) { "gold" } else { "base" }},
+                    {"name": "matter", "field_type": "Keyword", "value": if i.is_multiple_of(5) { "m2" } else { "m1" }},
+                ]})
+            })
+            .collect();
+        for chunk in docs.chunks(25) {
+            shard_v1(
+                &state,
+                "POST /v1/namespaces/cr/documents",
+                serde_json::json!({"documents": chunk}),
+            );
+            shard_v1(
+                &state,
+                "POST /v1/namespaces/cr/flush",
+                serde_json::json!({}),
+            );
+        }
+        let scores = |body: serde_json::Value| -> HashMap<String, f64> {
+            let result = shard_v1(&state, "POST /v1/namespaces/cr/search", body);
+            hits(&result).into_iter().collect()
+        };
+        let filter = serde_json::json!({"term": {"matter": "m1"}});
+        let field = |field: &str, text: &str| {
+            scores(serde_json::json!({"query_text": text, "fields": [field],
+                "operator": "or", "filter": filter, "max_results": 100}))
+        };
+        let gold = scores(serde_json::json!({"query_text": "",
+            "filter": {"bool": {"must": [filter, {"term": {"tier": "gold"}}]}},
+            "max_results": 100}));
+        let title = field("title", "breach notice");
+        let body = field("body", "contract delay");
+        for (mode, combine) in [("sum", 0), ("max", 1)] {
+            let mut expected: HashMap<String, f64> = HashMap::new();
+            let parts: [(&HashMap<String, f64>, f64); 3] =
+                [(&title, 2.0), (&body, 1.0), (&gold, 0.5)];
+            for (part, weight) in parts {
+                for id in part.keys() {
+                    let score = if std::ptr::eq(part, &gold) {
+                        weight
+                    } else {
+                        weight * part[id]
+                    };
+                    let slot = expected.entry(id.clone()).or_insert(0.0);
+                    *slot = if combine == 0 {
+                        *slot + score
+                    } else {
+                        slot.max(score)
+                    };
+                }
+            }
+            let mut want: Vec<(String, f64)> = expected.into_iter().collect();
+            want.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            want.truncate(10);
+            let got = shard_v1(
+                &state,
+                "POST /v1/namespaces/cr/search",
+                serde_json::json!({"query_text": "", "filter": filter, "max_results": 10,
+                "rank_by": {mode: [
+                    {"bm25": {"field": "title", "query": "breach notice"}, "weight": 2.0},
+                    {"bm25": {"field": "body", "query": "contract delay"}},
+                    {"filter": {"term": {"tier": "gold"}}, "weight": 0.5},
+                ]}}),
+            );
+            let got = hits(&got);
+            assert_eq!(want.len(), 10, "{mode}: reference too small: {want:?}");
+            assert!(!gold.is_empty() && !title.is_empty() && !body.is_empty());
+            assert_eq!(got.len(), want.len(), "{mode}: {got:?} vs {want:?}");
+            for ((gid, gs), (wid, ws)) in got.iter().zip(&want) {
+                assert!((gs - ws).abs() < 1e-6, "{mode}: {got:?} vs {want:?}");
+                if (gs - ws).abs() < 1e-9 {
+                    assert_eq!(gid, wid, "{mode}: {got:?} vs {want:?}");
+                }
+            }
+        }
+        let bad = v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/cr/search",
+            serde_json::json!({"query_text": "x", "rank_by": {"sum": [
+                {"bm25": {"field": "title", "query": "breach"}}]}}),
+        );
+        assert_eq!(status_of(&bad), 400, "{bad}");
     }
 
     #[test]

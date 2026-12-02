@@ -137,6 +137,7 @@ fn main() {
             default: AnalyzerSpec::resolve(&names, None).unwrap(),
             fields: Default::default(),
             embedding_models: Default::default(),
+            unindexed: Default::default(),
         };
         let mut best = f64::MAX;
         for round in 0..3 {

@@ -178,7 +178,8 @@ impl AnalyzerSpec {
 
 /// Proto `NamespaceSchema`. Kosha is otherwise schemaless (clients send
 /// typed fields with every document), so only the analysis and embedding
-/// settings are honored; the other members are accepted and stored.
+/// settings and `indexed: false` (a store-only field, #727) are honored;
+/// the other members are accepted and stored.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NamespaceSchema {
     #[serde(default)]
@@ -313,10 +314,17 @@ impl NamespaceSchema {
             .embedded_fields()
             .map(|(name, spec)| (name.clone(), spec.model.clone()))
             .collect();
+        let unindexed = self
+            .fields
+            .iter()
+            .filter(|(_, field)| field.indexed == Some(false))
+            .map(|(name, _)| name.clone())
+            .collect();
         Ok(AnalysisConfig {
             default,
             fields,
             embedding_models,
+            unindexed,
         })
     }
 }
@@ -332,6 +340,9 @@ pub struct AnalysisConfig {
     /// (#209). The segment writer records the model in each such column's
     /// [`crate::VectorFieldMeta::embedding_model`].
     pub embedding_models: BTreeMap<String, String>,
+    /// Store-only fields (`indexed: false`, #727): kept in the doc store,
+    /// with no postings, filter column, bloom entry or vector index.
+    pub unindexed: std::collections::BTreeSet<String>,
 }
 
 impl Default for AnalysisConfig {
@@ -340,11 +351,18 @@ impl Default for AnalysisConfig {
             default: AnalyzerSpec::legacy(),
             fields: BTreeMap::new(),
             embedding_models: BTreeMap::new(),
+            unindexed: Default::default(),
         }
     }
 }
 
 impl AnalysisConfig {
+    /// Whether values of `name` are indexed. A `x.keyword` / `x.raw` view
+    /// of a store-only `x` is store-only too.
+    pub fn is_indexed(&self, name: &str) -> bool {
+        !self.unindexed.contains(name) && !self.unindexed.contains(crate::base_field_name(name))
+    }
+
     /// The chain for a `Text` field called `name`.
     pub fn spec_for(&self, name: &str) -> &AnalyzerSpec {
         self.fields.get(name).unwrap_or(&self.default)
