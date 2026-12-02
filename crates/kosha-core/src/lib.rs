@@ -2318,7 +2318,7 @@ impl Aggregation {
         }
         if let Some(subs) = self.sub_aggregations() {
             for (sub_name, sub) in subs {
-                if sub.metric().is_none() {
+                if sub.metric().is_none() && !matches!(sub, Aggregation::Cardinality { .. }) {
                     return Err(nested_bucket_error(name, sub_name, sub.type_name()));
                 }
                 sub.validate(sub_name)?;
@@ -2369,8 +2369,8 @@ fn reject_unsupported_histogram_options(
 fn nested_bucket_error(parent: &str, name: &str, kind: &str) -> String {
     format!(
         "sub-aggregation `{name}` of `{parent}` is a `{kind}` aggregation; only metric \
-         aggregations (min, max, sum, avg, value_count, percentiles) can be nested under a \
-         bucket aggregation"
+         aggregations (min, max, sum, avg, value_count, percentiles, cardinality) can be nested \
+         under a bucket aggregation"
     )
 }
 
@@ -2449,7 +2449,7 @@ impl<'de> Deserialize<'de> for Aggregation {
                 let map: std::collections::HashMap<String, Aggregation> =
                     serde_json::from_value(v).map_err(D::Error::custom)?;
                 for (name, sub) in &map {
-                    if sub.metric().is_none() {
+                    if sub.metric().is_none() && !matches!(sub, Aggregation::Cardinality { .. }) {
                         return Err(D::Error::custom(nested_bucket_error(
                             &key,
                             name,
@@ -7536,11 +7536,12 @@ mod aggregation_parsing {
                 },
                 aggs: Some(HashMap::from([(
                     "inner".into(),
-                    Aggregation::Cardinality {
-                        cardinality: AggCardinality {
+                    Aggregation::Terms {
+                        terms: AggTerms {
                             field: "b".into(),
-                            precision_threshold: 10,
+                            size: 10,
                         },
+                        aggs: None,
                     },
                 )])),
             },

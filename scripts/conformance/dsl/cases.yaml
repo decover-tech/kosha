@@ -579,9 +579,19 @@
   kinds: [terms, max, avg]
   outcome: supported
   es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {by_status: {terms: {field: status}, aggs: {top_amount: {max: {field: amount}}, mean_priority: {avg: {field: priority}}}}}}
-  note: min, max, sum, avg and value_count can be nested under terms, composite, histogram and date_histogram.
+  note: min, max, sum, avg, value_count, percentiles and cardinality can be nested under terms, composite, histogram and date_histogram.
   expect:
     response_nonempty: [aggregations.by_status.buckets]
+
+- id: aggregation.terms.cardinality_sub
+  category: aggregation
+  construct: cardinality under a bucket aggregation
+  kinds: [terms, cardinality]
+  outcome: supported
+  es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {by_status: {terms: {field: status}, aggs: {owners: {cardinality: {field: owner}}}}}}
+  note: Distinct values per bucket, counted exactly like the top-level `cardinality`.
+  expect:
+    response_nonempty: [aggregations.by_status.buckets.0.owners.value]
 
 - id: aggregation.bucket_sub
   category: aggregation

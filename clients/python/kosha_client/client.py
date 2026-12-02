@@ -1533,6 +1533,7 @@ class KoshaClient:
     _BUCKET_AGG_TYPES = ("terms", "composite", "histogram", "date_histogram")
     _METRIC_AGG_TYPES = ("min", "max", "sum", "avg", "value_count", "percentiles")
     _AGG_TYPES = ("cardinality", *_BUCKET_AGG_TYPES, *_METRIC_AGG_TYPES)
+    _SUB_AGG_TYPES = (*_METRIC_AGG_TYPES, "cardinality")
 
     @classmethod
     def _extract_aggs(cls, body: dict | None) -> dict | None:
@@ -1555,9 +1556,9 @@ class KoshaClient:
             if len(kinds) != 1 or kinds[0] not in cls._AGG_TYPES:
                 raise cls._unsupported(f"aggregation type(s) {kinds} (in {name!r})")
             kind = kinds[0]
-            if parent is not None and kind not in cls._METRIC_AGG_TYPES:
+            if parent is not None and kind not in cls._SUB_AGG_TYPES:
                 raise cls._unsupported(
-                    f"sub-aggregations other than {', '.join(cls._METRIC_AGG_TYPES)} "
+                    f"sub-aggregations other than {', '.join(cls._SUB_AGG_TYPES)} "
                     f"(in {parent!r}: {name!r} is {kind!r})"
                 )
             translated = {kind: spec[kind]}

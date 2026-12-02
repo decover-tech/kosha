@@ -1062,3 +1062,9 @@ def test_cosine_script_score_becomes_filtered_knn():
     assert kosha["knn"]["filter"] == {"term": {"status": "open"}}
     with pytest.raises(KoshaRequestError):
         KoshaClient._translate_search({"query": {"script_score": {"query": {"match_all": {}}, "script": {"source": "_score * 2"}}}})
+
+
+def test_cardinality_nests_under_terms():
+    # #718
+    aggs = {"t": {"terms": {"field": "tag"}, "aggs": {"docs": {"cardinality": {"field": "docId"}}}}}
+    assert KoshaClient._translate_search({"size": 0, "aggs": aggs})[0]["aggs"] == aggs
