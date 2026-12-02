@@ -29,6 +29,117 @@ patches:
                 env:
                   - name: KOSHA_WAL_WRITER_ID
                     value: 4pc-ingest
+  # Kosha runs on the client cluster's own node group (2 x 32 GiB, tainted
+  # dedicated=kosha, labelled kosha.dev/node=true), sized for its corpus
+  # (about 3M chunks, a tenth of prod): requests 36 GiB in all, with room for
+  # a query pod's surge rollout.
+  - target:
+      kind: Deployment
+      name: kosha(-query|-indexer)?
+    patch: |-
+      - op: add
+        path: /spec/template/spec/nodeSelector
+        value:
+          kosha.dev/node: "true"
+      - op: add
+        path: /spec/template/spec/tolerations
+        value:
+          - key: dedicated
+            operator: Equal
+            value: kosha
+            effect: NoSchedule
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kosha
+        namespace: kosha
+      spec:
+        template:
+          spec:
+            containers:
+              - name: kosha
+                resources:
+                  requests:
+                    memory: "12Gi"
+                  limits:
+                    memory: "20Gi"
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kosha-indexer
+        namespace: kosha
+      spec:
+        template:
+          spec:
+            containers:
+              - name: kosha
+                resources:
+                  requests:
+                    memory: "4Gi"
+                  limits:
+                    memory: "12Gi"
+  # Query pods: prod's cache budget scaled to a 14 GiB limit, same rule
+  # (segment cache + vector postings cache = live-bytes watermark < limit),
+  # and a 50Gi cache volume on kosha-ebs (gp3, deleted with the pod).
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kosha-query
+        namespace: kosha
+      spec:
+        template:
+          spec:
+            containers:
+              - name: kosha
+                env:
+                  - name: KOSHA_SEGMENT_CACHE_MAX_BYTES
+                    value: "6442450944"
+                  - name: KOSHA_VECTOR_POSTINGS_CACHE_MAX_BYTES
+                    value: "2147483648"
+                  - name: KOSHA_SEGMENT_LIVE_MAX_BYTES
+                    value: "8589934592"
+                  - name: KOSHA_CACHE_MAX_BYTES
+                    value: "42949672960"
+                  - name: KOSHA_HYDRATE_REQUEST_MAX_BYTES
+                    value: "3221225472"
+                  - name: KOSHA_WARMUP_BUDGET_BYTES
+                    value: "6G"
+                resources:
+                  requests:
+                    cpu: "1"
+                    memory: "10Gi"
+                  limits:
+                    cpu: "4"
+                    memory: "14Gi"
+            volumes:
+              - name: cache
+                ephemeral:
+                  volumeClaimTemplate:
+                    spec:
+                      storageClassName: kosha-ebs
+                      resources:
+                        requests:
+                          storage: 50Gi
+  - patch: |-
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: kosha-query
+        namespace: kosha
+      spec:
+        minReplicas: 2
+        maxReplicas: 3
+  - patch: |-
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: kosha-indexer
+        namespace: kosha
+      spec:
+        maxReplicas: 2
   # The client cluster's infrastructure creates the namespace (infra
   # terraform/envs/aws/4pumps/kosha), and the deploy role may edit only inside
   # it: a Namespace object here would need cluster-wide rights to apply.
