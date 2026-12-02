@@ -63,6 +63,7 @@ proto/kosha/v1/*.proto
   -> make clients-gen
        -> clients/typescript/src/generated/schema.ts   (openapi-typescript, pinned in package-lock.json)
        -> clients/go/zz_generated_types.go             (oapi-codegen models only, pinned in clients/go/tools/go.mod)
+       -> clients/rust/src/generated.rs                (clients/rust/tools/gen_types.py, stdlib Python)
 ```
 
 Both outputs are committed; `make clients-gen-check` (CI: `clients.yml`)
