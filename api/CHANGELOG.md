@@ -7,6 +7,15 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.5.0]
+
+### Added
+
+- `ingest` on `GET /v1/namespaces/{namespace}/stats` (#785): on a writer pod,
+  the namespace's flush passes (count, segments and documents written, last
+  pass time) and manifest publications (count, last and slowest time,
+  segments in the last one) since the pod started.
+
 ## [1.4.1]
 
 ### Added
