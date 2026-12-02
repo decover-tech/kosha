@@ -10,6 +10,7 @@
 mod dates;
 pub mod query;
 mod scoring;
+pub mod search;
 mod util;
 
 pub use util::Unsupported;
