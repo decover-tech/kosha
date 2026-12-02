@@ -47,6 +47,9 @@ Phase T OpenSearch application compatibility.
   and `POST /opensearch[/{index}]/_refresh`, answered as OpenSearch does
   (`created` / `updated` / `deleted`, 404 for a missing document, 409 for an
   existing `_create` id, per-item `_bulk` statuses) (#722).
+- `source_includes` / `source_excludes` entries may use `*` wildcards
+  (`meta.*`, `*_at`), as OpenSearch `_source` filters do; before, they matched
+  field names literally (#722).
 
 ## [1.4.1]
 
