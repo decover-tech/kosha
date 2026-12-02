@@ -2482,8 +2482,22 @@ class KoshaClient:
             "Supported forms are simple assignments and params.<map>[_did] lookups."
         )
 
+    @staticmethod
+    def _unscored(query: Any) -> Any:
+        """The matches of ``query`` without its scoring: a ``function_score``
+        (without ``min_score``) only reorders, and ranking cannot be
+        combined with the ``_id`` cursor update_by_query pages by."""
+        while (
+            isinstance(query, dict)
+            and len(query) == 1
+            and isinstance(query.get("function_score"), dict)
+            and "min_score" not in query["function_score"]
+        ):
+            query = query["function_score"].get("query", {"match_all": {}})
+        return query
+
     def _execute_update_by_query(self, ns: str, body: dict) -> dict:
-        query = body.get("query", {})
+        query = self._unscored(body.get("query", {}))
         script = body.get("script", {})
         lookup_field, assignments = self._compile_update_script(script)
         script_params = script.get("params", {})

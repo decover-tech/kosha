@@ -1091,3 +1091,11 @@ def test_bulk_items_keep_request_order(monkeypatch):
     assert out["items"][0]["update"]["status"] == 400
     assert out["items"][1]["index"]["_id"] == "2"
     assert out["errors"] is True
+
+
+def test_update_by_query_drops_function_score_ordering():
+    inner = {"match": {"title": "breach"}}
+    fs = {"function_score": {"query": inner, "functions": [{"field_value_factor": {"field": "n"}}]}}
+    assert KoshaClient._unscored(fs) == inner
+    kept = {"function_score": {"query": inner, "min_score": 2}}
+    assert KoshaClient._unscored(kept) == kept
