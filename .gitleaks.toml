@@ -11,6 +11,12 @@ regexes = [
   # AWS's published SigV4 example key pair (scripts/faults/run_faults.py test vector).
   '''AKIAIOSFODNN7EXAMPLE''',
   '''wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY''',
+  # The local dev key from the README / docs quickstart (docker run -e KOSHA_API_KEY=...).
+  '''^sk-kosha-dev$''',
+  # The throwaway key the benchmark VM's single-node server starts with (benchmark.yml, scripts/bench/).
+  '''^sk-bench$''',
+  # Sequential-hex placeholder in crates/kosha-control/tests/postgres_api_keys.rs.
+  '''^0123456789ab$''',
 ]
 paths = [
   # Generated API types: identifiers such as ApiKeyAuthScopes, not values.
