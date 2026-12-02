@@ -5059,7 +5059,7 @@ impl SearchQuery {
         }
         if let Some(rank_by) = self.score_modifiers() {
             rank_by
-                .compile(self.from.saturating_add(self.max_results), 0)
+                .compile(self.max_results, 0)
                 .map_err(KoshaError::InvalidQuery)?;
             if !sort_is_by_score(&self.sort) {
                 return Err(KoshaError::InvalidQuery(
@@ -5153,7 +5153,7 @@ impl SearchQuery {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         rank_by
-            .compile(self.from.saturating_add(self.max_results), now_ms)
+            .compile(self.max_results, now_ms)
             .map(Some)
             .map_err(KoshaError::InvalidQuery)
     }
@@ -5165,7 +5165,7 @@ impl SearchQuery {
     pub fn collect_depth(&self) -> usize {
         let page = self.from.saturating_add(self.max_results);
         match self.score_modifiers() {
-            Some(rank_by) if page > 0 => page.max(rank_by.window(page)),
+            Some(rank_by) if page > 0 => page.max(rank_by.window(self.max_results)),
             _ => page,
         }
     }
