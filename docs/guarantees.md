@@ -130,13 +130,13 @@ write for up to one poll interval; use `strong` to read your own writes.
 | Read | Visible after |
 | --- | --- |
 | `strong` (the default) | the write's acknowledgement. The tail scan sees it immediately |
-| `eventual`, same pod | the next flush, plus the time to build the segment. A flush is triggered by the idle-flush timer, by the size threshold below, by a delete-by-query on the namespace (it flushes the buffer and publishes), or by an explicit flush |
+| `eventual`, same pod | the next flush, plus the time to build the segment. A flush is triggered by the idle-flush timer, by the size thresholds below (run by a background flush worker, #785), by a delete-by-query on the namespace (it flushes the buffer and publishes), or by an explicit flush |
 | `eventual`, another query pod | the next flush, plus up to one manifest poll interval |
 
 | Setting | Value | Source |
 | --- | --- | --- |
 | Idle flush | 1000 ms | `crates/kosha-server/src/main.rs` (`DEFAULT_FLUSH_MAX_AGE_MS`), override `KOSHA_FLUSH_MAX_AGE_MS` (`0` disables the timer) |
-| Size flush | 1000 docs per namespace | `crates/kosha-server/src/main.rs` (`flush_threshold`), override `KOSHA_FLUSH_THRESHOLD` |
+| Size flush | 1000 docs or 64 MiB per namespace, whichever comes first | `crates/kosha-server/src/main.rs` (`flush_threshold`, `flush_bytes`), override `KOSHA_FLUSH_THRESHOLD`, `KOSHA_FLUSH_BYTES` |
 | Idle flush check | every 250 ms (a quarter of the idle flush, at least 50 ms) | `crates/kosha-server/src/main.rs` (`idle_flush_tick`), follows `KOSHA_FLUSH_MAX_AGE_MS` |
 
 The idle timer measures a namespace's age from its oldest pending document.

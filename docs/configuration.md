@@ -962,6 +962,7 @@ has lapsed. Writes it acknowledged but never published stay in its WAL.
 | `KOSHA_FLUSH_THRESHOLD` | Buffered documents per namespace that trigger an auto-flush. Must be > 0 | `1000` | documents |
 | `KOSHA_FLUSH_BYTES` | Approximate buffered bytes per namespace (ids, field names and values, counted as `KOSHA_MAX_UNINDEXED_BYTES` counts them) that also trigger an auto-flush, whatever the document count (#785). Lets large-vector documents and small text documents both cut sensibly sized segments. `0` disables it. Ignored with `KOSHA_WAL_INDEXING=indexer`, like `KOSHA_FLUSH_THRESHOLD` | `67108864` (64 MiB) | bytes |
 | `KOSHA_FLUSH_MAX_AGE_MS` | Longest pending documents wait before an idle flush; `0` disables the timer | `1000` | milliseconds |
+| `KOSHA_FLUSH_WORKERS` | Background threads that flush and publish a namespace once a write takes it past `KOSHA_FLUSH_THRESHOLD` or `KOSHA_FLUSH_BYTES` (#785). The write returns once durable in the WAL instead of building the segment and publishing the manifest itself; a namespace already holding twice its trigger is still flushed by the write, as backpressure. `0` flushes on the writing request, the earlier behaviour. Writer pods only, and not with `KOSHA_WAL_INDEXING=indexer` | `4` | threads |
 | `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS` | Segment writers one flush round may run for one namespace; `1` means a single writer | `4` | writers |
 | `KOSHA_MIN_DOCS_PER_FLUSH_WRITER` | Backlog per writer before a flush splits across several writers | value of `KOSHA_FLUSH_THRESHOLD` | documents |
 | `KOSHA_SEGMENT_BUILD_MEMORY_BYTES` | In-memory postings per segment build before spilling sorted runs to disk (`kosha-segment`) | `268435456` (256 MiB) | bytes |
@@ -974,7 +975,9 @@ quickly. A backfill of millions of documents with many concurrent writers needs 
 segments, and enough concurrent writes to hide the S3 PUT latency (#785).
 
 How a write is acknowledged with `KOSHA_WAL_MODE=s3`: each write queues its WAL record and waits
-for the group commit (one conditional PUT) that carries it. Concurrent writes share that PUT,
+for the group commit (one conditional PUT) that carries it. It does not build segments or publish
+the manifest: a write that takes the namespace past a flush trigger hands it to a background flush
+worker (`KOSHA_FLUSH_WORKERS`), so concurrent writes no longer queue behind a publication. Concurrent writes share that PUT,
 whether they go to one namespace or to many. Each WAL stripe has one PUT in flight at a time, so a
 write that arrives while a PUT is in flight waits for it and then rides the next one. An
 acknowledgement therefore takes one to two PUT round trips whatever the concurrency, and
@@ -989,6 +992,7 @@ Recommended settings for the ingest pod during a bulk load:
 | `KOSHA_FLUSH_MAX_AGE_MS` | `5000` to `30000` | The idle-flush timer otherwise cuts a segment about every second under constant load. Writes are durable in the WAL either way; this only delays visibility |
 | `KOSHA_WAL_STRIPES` | `4` to `8` | Namespaces on different stripes commit in parallel PUTs. One namespace always uses one stripe |
 | `KOSHA_WAL_GROUP_COMMIT_MS` | `2` (the default) to `20` | Gathers more writers into each PUT once concurrency is seen. A lone writer never waits |
+| `KOSHA_FLUSH_WORKERS` | `4` (the default) to `8` | Namespaces flushed and published in parallel, off the write path |
 | `KOSHA_MAX_UNINDEXED_DOCS`, `KOSHA_MAX_UNINDEXED_BYTES` | leave set | The backpressure (429 with `Retry-After`) that stops a loader from outrunning flushes |
 
 On the loader side: run 8 to 32 concurrent writers, more than one per namespace when a namespace is

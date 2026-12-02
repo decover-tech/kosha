@@ -1482,10 +1482,39 @@ impl Indexer {
         namespace: NamespaceId,
         documents: Vec<Document>,
     ) -> Result<usize, KoshaError> {
+        let ns = namespace.clone();
+        let (count, needs_flush) = self.index_documents_deferred(namespace, documents)?;
+        if needs_flush {
+            self.flush_for_write(&ns)?;
+        }
+        Ok(count)
+    }
+
+    /// The flush a write runs (or joins) because its namespace crossed a
+    /// flush trigger, timed as the write's `flush` stage.
+    pub fn flush_for_write(&self, namespace: &NamespaceId) -> Result<(), KoshaError> {
+        let flushing = Instant::now();
+        let flushed = self.flush_namespace(namespace);
+        self.observe_stage(namespace, write_stats::WriteStage::Flush, flushing);
+        flushed
+    }
+
+    /// [`Self::index_documents`] without the threshold flush: returns the
+    /// documents accepted and whether the namespace's buffer is now due
+    /// for a flush (`flush_threshold` documents or `flush_bytes` bytes).
+    /// The caller flushes, now or on another thread (#785: the server
+    /// flushes and publishes in the background so writes stop queueing
+    /// behind segment builds and manifest publications). The write is
+    /// durable and visible either way.
+    pub fn index_documents_deferred(
+        &self,
+        namespace: NamespaceId,
+        documents: Vec<Document>,
+    ) -> Result<(usize, bool), KoshaError> {
         let documents = dedupe_documents_last_wins(documents);
         let count = documents.len();
         if count == 0 {
-            return Ok(0);
+            return Ok((0, false));
         }
 
         let ids: Vec<DocumentId> = documents.iter().map(|doc| doc.id.clone()).collect();
@@ -1523,13 +1552,12 @@ impl Indexer {
         if collides && !self.buffered_upserts {
             drop(state);
             drop(writes);
-            return self.upsert_documents(namespace, documents, false);
+            return Ok((self.upsert_documents(namespace, documents, false)?, false));
         }
         let Some(encoded) = encoded else {
             drop(writes);
             let needs_flush = self.apply_indexed(&mut state, &namespace, documents, collides);
-            drop(state);
-            return self.finish_index(&namespace, needs_flush, count);
+            return Ok((count, needs_flush));
         };
 
         // Group commit (#785): take this write's place in the WAL order
@@ -1581,11 +1609,12 @@ impl Indexer {
         drop(state);
         drop(inflight);
         match (outcome?, documents) {
-            (Some(needs_flush), _) => self.finish_index(&namespace, needs_flush, count),
+            (Some(needs_flush), _) => Ok((count, needs_flush)),
             // Out of `inflight` first: the upsert path drains it.
-            (None, documents) => {
-                self.upsert_documents(namespace, documents.unwrap_or_default(), false)
-            }
+            (None, documents) => Ok((
+                self.upsert_documents(namespace, documents.unwrap_or_default(), false)?,
+                false,
+            )),
         }
     }
 
@@ -1617,23 +1646,30 @@ impl Indexer {
             || (self.flush_bytes > 0 && buf.approx_bytes >= self.flush_bytes)
     }
 
-    /// `needs_flush` is decided under `state` but acted on after it's
-    /// released: flush_namespace re-acquires state itself for its own
-    /// (much shorter) phase 1. Holding it across the segment-write I/O is
-    /// exactly the contention issue #176 fixes.
-    fn finish_index(
-        &self,
-        namespace: &NamespaceId,
-        needs_flush: bool,
-        count: usize,
-    ) -> Result<usize, KoshaError> {
-        if needs_flush {
-            let flushing = Instant::now();
-            let flushed = self.flush_namespace(namespace);
-            self.observe_stage(namespace, write_stats::WriteStage::Flush, flushing);
-            flushed?;
-        }
-        Ok(count)
+    /// The auto-flush triggers: `(flush_threshold, flush_bytes)`.
+    pub fn flush_triggers(&self) -> (usize, u64) {
+        (self.flush_threshold, self.flush_bytes)
+    }
+
+    /// Whether an append to `namespace` can be accepted without its
+    /// segments being local (#785): the id index and the vector dimensions
+    /// a write checks against are already built in memory, and no WAL
+    /// recovery is waiting to tombstone flushed copies. A write that
+    /// collides with a flushed id builds a new segment and tombstones the
+    /// old copies by position, which reads no old segment. Otherwise the
+    /// caller makes every segment local first.
+    pub fn append_ready(&self, namespace: &NamespaceId) -> bool {
+        let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
+            return false;
+        };
+        let ready = {
+            let state = handle.state.lock().unwrap();
+            state.known
+                && state.id_index.is_some()
+                && !state.replay_required
+                && state.recovered_deletes.is_empty()
+        };
+        ready && handle.vector_dims.lock().unwrap().is_some()
     }
 
     /// Replace documents by id with atomic mark-deleted + append publication.
