@@ -33,8 +33,8 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 
 | Area | Supported | Partial | Rejected |
 | --- | ---: | ---: | ---: |
-| [Query DSL](#query-dsl) | 20 | 6 | 8 |
-| [Filters (bool filter context)](#filters-bool-filter-context) | 13 | 1 | 2 |
+| [Query DSL](#query-dsl) | 21 | 6 | 8 |
+| [Filters (bool filter context)](#filters-bool-filter-context) | 14 | 1 | 2 |
 | [Aggregations](#aggregations) | 10 | 1 | 3 |
 | [Sort](#sort) | 2 | 2 | 0 |
 | [Paging and totals](#paging-and-totals) | 3 | 0 | 0 |
@@ -59,6 +59,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | span_near over span_term / span_multi (prefix, wildcard), nested | supported | A `spans` filter evaluated on positions, Lucene's ordered / unordered span near. Prefix and wildcard expand to at most 1024 terms per segment. | live | `query.span_near` |
 | span_or, span_not, span_first | supported | The span queries in a bool, with BM25 of their terms as the score. | live | `query.span_or` |
 | intervals (all_of, any_of, match, prefix, wildcard) | supported | `max_gaps` is the slop of a span near; no `filter`, `analyzer`, `use_field` or `fuzzy` rules. | live | `query.intervals` |
+| the same bool over an object array without nested | supported | Without `nested`, object arrays are flattened as in OpenSearch: the two terms may match different elements, so the docs with owner01 as the lead match too (40 hits, against 20 for filter.nested). | live | `query.object_flattened` |
 | wildcard | partial | One wildcard per query, with `*` and `?`. **Divergence:** The field is not applied: the pattern matches terms of every Text field, and keyword fields are never matched (this case names the keyword `status` and matches body text). Case-insensitive unless the clause sets `case_insensitive: false`; Elasticsearch is case-sensitive by default. Known engine bug: the part of a pattern before its first `*` is not anchored, so `op*` also matches `co-op`. | live | `query.wildcard` |
 | knn (vector, k, num_candidates, filter) | supported | The filter runs inside the vector search, so a filtered search still returns up to k hits. | live | `query.knn` |
 | knn with query_text (server-side embedding) | supported | The server embeds the text with the model the namespace schema declares for the field (native embedding). *Not run live: needs an embedding model configured on the server.* | client | `query.knn.query_text` |
@@ -70,7 +71,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | bool should mixing text and filters | supported | A filter tree OR-ing a `contains_tokens` clause with the term; the term scores its boost. | live | `query.bool.text_or_filter` |
 | bool minimum_should_match > 1 over text | supported | A filter tree `should` with `minimum_should_match`, scored by the sum of the matching clauses' BM25. | live | `query.bool.msm_over_text` |
 | term, terms, range, exists, prefix in query context | partial | The clause runs as a Kosha filter and matches the same documents. **Divergence:** Hits get a small length-normalised constant score instead of Elasticsearch's term score (or constant 1.0), so ties are ordered differently. | exact | `query.term_level` |
-| nested, has_child, has_parent | rejected (client) | Kosha has no nested documents; an object field's leaves are indexed under dotted paths instead. | client | `query.nested` |
+| has_child, has_parent, nested with a text query inside | rejected (client) | Kosha has no parent/child joins. A `nested` query holds filters only (filter.nested); text inside an object array is not indexed per element. | client | `query.has_child` |
 | query_string, simple_query_string | rejected (client) | Rewrite as match / bool clauses. | client | `query.query_string` |
 | fuzzy, and match with fuzziness | supported | Kosha's native `fuzzy` query: `fuzziness` (an edit count or `AUTO`), `prefix_length`, `max_expansions` and `transpositions`. A `match` with `fuzziness` keeps its `operator` (OR by default). | live | `query.fuzzy` |
 | regexp, match_phrase_prefix, match_bool_prefix | rejected (client) | No regular-expression or prefix-phrase matching. | client | `query.regexp` |
@@ -84,6 +85,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 
 | Construct | Status | Notes | Checked | Case |
 | --- | --- | --- | --- | --- |
+| nested (path, inner bool/term/range/exists, score_mode) | supported | One element of the array has to pass the whole inner query. The inner query is a filter (term, terms, range, exists, prefix, bool); text queries inside `nested`, `inner_hits` and per-element scores (`score_mode`) are not supported. Each seeded doc n has contacts [{lead, owner n%20}, {reviewer, owner (n+1)%20}]: 20 of 400 have a reviewer owner01. | live | `filter.nested` |
 | ids, and term / terms on _id | supported | An `ids` filter; ids no document has match nothing. | live | `filter.ids` |
 | term | supported | Values compare as strings; booleans become "true"/"false". | exact | `filter.term` |
 | term on a boolean | supported | `true` is sent as "true", the way the client stores booleans. | exact | `filter.term.boolean` |
@@ -99,7 +101,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | match_all as a filter | supported | A no-op next to other clauses. | exact | `filter.match_all` |
 | nested bool (must, filter, must_not, should) | supported | Any depth. `should` follows Elasticsearch: required (at least one) when the bool has no must/filter, optional otherwise. | exact | `filter.bool` |
 | minimum_should_match as a percentage or combination | rejected (client) | Only an integer count. | client | `filter.bool.msm_percent` |
-| nested, regexp, wildcard, script, geo_* as filters | rejected (client) | Refused, never dropped; dropping a filter would return documents the caller excluded. | client | `filter.unsupported` |
+| regexp, wildcard, script, geo_* as filters | rejected (client) | Refused, never dropped; dropping a filter would return documents the caller excluded. | client | `filter.unsupported` |
 
 ## Aggregations
 

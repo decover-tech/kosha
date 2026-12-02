@@ -4,12 +4,12 @@
   "generated_by": "scripts/conformance/dsl/run.py",
   "summary": {
     "query": {
-      "supported": 20,
+      "supported": 21,
       "partial": 6,
       "rejected": 8
     },
     "filter": {
-      "supported": 13,
+      "supported": 14,
       "partial": 1,
       "rejected": 2
     },
@@ -413,6 +413,64 @@
       }
     },
     {
+      "id": "filter.nested",
+      "category": "filter",
+      "construct": "nested (path, inner bool/term/range/exists, score_mode)",
+      "outcome": "supported",
+      "note": "One element of the array has to pass the whole inner query. The inner query is a filter (term, terms, range, exists, prefix, bool); text queries inside `nested`, `inner_hits` and per-element scores (`score_mode`) are not supported. Each seeded doc n has contacts [{lead, owner n%20}, {reviewer, owner (n+1)%20}]: 20 of 400 have a reviewer owner01.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "nested": {
+            "path": "contacts",
+            "score_mode": "max",
+            "query": {
+              "bool": {
+                "must": [
+                  {
+                    "term": {
+                      "contacts.role": "reviewer"
+                    }
+                  },
+                  {
+                    "term": {
+                      "contacts.owner": "owner01"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "query.object_flattened",
+      "category": "query",
+      "construct": "the same bool over an object array without nested",
+      "outcome": "supported",
+      "note": "Without `nested`, object arrays are flattened as in OpenSearch: the two terms may match different elements, so the docs with owner01 as the lead match too (40 hits, against 20 for filter.nested).",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "term": {
+                  "contacts.role": "reviewer"
+                }
+              },
+              {
+                "term": {
+                  "contacts.owner": "owner01"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
       "id": "query.wildcard",
       "category": "query",
       "construct": "wildcard",
@@ -719,11 +777,11 @@
       }
     },
     {
-      "id": "query.nested",
+      "id": "query.has_child",
       "category": "query",
-      "construct": "nested, has_child, has_parent",
+      "construct": "has_child, has_parent, nested with a text query inside",
       "outcome": "rejected",
-      "note": "Kosha has no nested documents; an object field's leaves are indexed under dotted paths instead.",
+      "note": "Kosha has no parent/child joins. A `nested` query holds filters only (filter.nested); text inside an object array is not indexed per element.",
       "rejected_by": "client",
       "verified": "client",
       "es_body": {
@@ -1320,7 +1378,7 @@
     {
       "id": "filter.unsupported",
       "category": "filter",
-      "construct": "nested, regexp, wildcard, script, geo_* as filters",
+      "construct": "regexp, wildcard, script, geo_* as filters",
       "outcome": "rejected",
       "note": "Refused, never dropped; dropping a filter would return documents the caller excluded.",
       "rejected_by": "client",

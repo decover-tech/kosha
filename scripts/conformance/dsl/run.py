@@ -305,6 +305,12 @@ class Live:
             rng = random.Random("emb/%s" % doc["id"])
             vector = [round(rng.uniform(-1, 1), 4) for _ in range(VECTOR_DIMS)]
             doc["fields"].append({"name": "emb", "field_type": "Vector", "value": json.dumps(vector)})
+            n = int(doc["id"][1:])
+            contacts = [
+                {"role": "lead", "owner": corpus.OWNERS[n % 20]},
+                {"role": "reviewer", "owner": corpus.OWNERS[(n + 1) % 20]},
+            ]
+            doc["fields"].append({"name": "contacts", "field_type": "Keyword", "value": json.dumps(contacts)})
         self.kosha.index(docs)
         self.kosha.flush()
         self.oracle.index(docs)

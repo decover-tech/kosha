@@ -39,7 +39,9 @@ logger = logging.getLogger(__name__)
 # kind is added here without one. Anything not listed is refused.
 
 # Clauses ``_to_filter`` translates, in filter or query context.
-FILTER_KINDS = frozenset({"match_all", "term", "terms", "range", "exists", "prefix", "bool", "ids"})
+FILTER_KINDS = frozenset({
+    "match_all", "term", "terms", "range", "exists", "prefix", "bool", "ids", "nested",
+})
 # Full-text leaves ``_text_leaf`` translates.
 TEXT_QUERY_KINDS = frozenset({"match", "multi_match", "match_phrase", "wildcard"})
 # Positional queries ``_span_filter`` translates to a ``spans`` filter (#716).
@@ -703,6 +705,21 @@ class KoshaClient:
 
         if kind == "prefix":
             return cls._prefix_filter(clause, spec)
+
+        if kind == "nested":
+            # One element of the objects at `path` has to pass the inner
+            # query on its own (#717). It runs as a filter: `score_mode`
+            # has no score to combine.
+            spec = spec if isinstance(spec, dict) else {}
+            unknown = set(spec) - {"path", "query", "score_mode", "ignore_unmapped", "boost", "_name"}
+            if unknown:
+                raise cls._unsupported(f"nested option(s) {sorted(unknown)}")
+            path = spec.get("path")
+            if not isinstance(path, str) or not path or "query" not in spec:
+                raise cls._unsupported(f"nested clause {clause!r}")
+            if spec.get("score_mode", "avg") not in ("avg", "max", "min", "sum", "none"):
+                raise cls._unsupported(f"nested score_mode {spec['score_mode']!r}")
+            return {"nested": {"path": path, "query": cls._to_filter(spec["query"])}}
 
         if kind == "bool":
             spec = spec or {}
