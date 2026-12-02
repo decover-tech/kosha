@@ -938,6 +938,7 @@ and reclaim WAL files once committed manifests advance.
 | `KOSHA_INGEST_PROXY_TIMEOUT_SECS` | Timeout for a forwarded write | `300` | seconds |
 | `KOSHA_WAL_INDEXING` | Which role turns WAL records into segments (#254): `ingest` (default, ingest flushes segments) or `indexer` (ingest appends to the S3 WAL; autoscaled `indexer` pods build segments under writer leases). `indexer` requires `KOSHA_WAL_MODE=s3` on `ingest` and `indexer` pods | `ingest` | enum |
 | `KOSHA_INDEXER_WAL_POLL_MS` | How often an `indexer` pod polls the durable S3 WAL stream when `KOSHA_WAL_INDEXING=indexer` (minimum 50) | `1000` | milliseconds |
+| `KOSHA_WAL_INDEXER_CONCURRENCY` | Maximum namespaces an `indexer` pod builds from the WAL concurrently per poll tick (Phase V.2, clamped to 1..=32) | `4` | workers |
 
 ## Writer lease and fencing
 
@@ -963,6 +964,7 @@ has lapsed. Writes it acknowledged but never published stay in its WAL.
 | `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS` | Segment writers one flush round may run for one namespace; `1` means a single writer | `4` | writers |
 | `KOSHA_MIN_DOCS_PER_FLUSH_WRITER` | Backlog per writer before a flush splits across several writers | value of `KOSHA_FLUSH_THRESHOLD` | documents |
 | `KOSHA_SEGMENT_BUILD_MEMORY_BYTES` | In-memory postings per segment build before spilling sorted runs to disk (`kosha-segment`) | `268435456` (256 MiB) | bytes |
+| `KOSHA_BUFFERED_UPSERTS` | Keep ID-colliding upserts in the write buffer and tombstone superseded flushed copies atomically on flush instead of building a synchronous `-upsert-` segment (Phase V.1). Auto-enabled on `ingest` when `KOSHA_WAL_INDEXING=indexer` | `off` (`on` under `KOSHA_WAL_INDEXING=indexer`) | bool |
 
 ## WAL
 
@@ -971,9 +973,11 @@ Read in `GroupCommitConfig::from_env` (`crates/kosha-write/src/wal.rs`).
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_WAL_GROUP_COMMIT_MS` | How long a commit waits for more records once concurrent writers are seen; `0` commits when the previous fsync ends. A single writer never waits | `2` | milliseconds |
-| `KOSHA_WAL_GROUP_COMMIT_BYTES` | Size at which a commit group is cut | `4194304` (4 MiB) | bytes |
+| `KOSHA_WAL_GROUP_COMMIT_BYTES` | Size at which a commit group is cut | `16777216` (16 MiB) | bytes |
+| `KOSHA_WAL_COMPRESSION` | WAL v4 frame compression (`zstd`, `zstd:<1-19>`, or `none`/`off`). Compresses on caller threads outside the commit lock and falls back to v3 when compression does not shrink a record (Phase V.2) | `zstd` (level 1) | enum |
 | `KOSHA_WAL_MODE` | `local` keeps the WAL on the ingest pod's disk; `s3` writes every group-commit file to S3 (create-if-absent) before acknowledging it (#236). `s3` needs **s3** and `KOSHA_S3_BUCKET` (`main.rs`) | `local` | enum |
 | `KOSHA_WAL_WRITER_ID` | `KOSHA_WAL_MODE=s3`: the writer stream, stored under `_wal/{id}/`. Give each ingest writer its own | `default` | string |
+| `KOSHA_WAL_STRIPES` | `KOSHA_WAL_MODE=s3`: number of independent WAL stripes (`_wal/{writer}-s{0..N-1}/`, clamped to 1..=64) so distinct namespaces issue concurrent S3 PUTs in parallel (Phase V.2). `1` keeps the single `_wal/{writer}/` prefix | `1` | stripes |
 | `KOSHA_WAL_S3_TIMEOUT_MS` | `KOSHA_WAL_MODE=s3`: deadline for each S3 WAL call (`s3_wal.rs`) | `10000` | milliseconds |
 
 ## Compaction

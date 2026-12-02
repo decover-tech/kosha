@@ -1,26 +1,26 @@
 # The Kosha SDK contract
 
-One contract for the Python (`kosha-client`), TypeScript (`@decover/kosha`)
-and Go (`github.com/decover-tech/kosha/clients/go`) SDKs (Phase M, #590). The
-same application code works against managed and self-hosted Kosha: only
-`KOSHA_HOST` and `KOSHA_API_KEY` change.
+One contract for the Python (`kosha-client`), TypeScript (`@decover/kosha`),
+Go (`github.com/decover-tech/kosha/clients/go`) and Rust (`kosha-client`)
+SDKs (Phase M #590, Phase W #757). The same application code works against
+managed and self-hosted Kosha: only `KOSHA_HOST` and `KOSHA_API_KEY` change.
 
 Shared fixtures in [`conformance/sdk/`](conformance/sdk) pin the document
 mapping and result normalization; each SDK's tests load them.
 
 ## Client
 
-| | Python | TypeScript | Go |
-| --- | --- | --- | --- |
-| Create | `Kosha()` / `AsyncKosha()` | `new Kosha()` | `kosha.NewClient()` |
-| Endpoint | `host` arg, then `KOSHA_HOST` | `baseUrl`, then `KOSHA_HOST` | `WithBaseURL`, then `KOSHA_HOST` |
-| API key | `api_key` arg, then `KOSHA_API_KEY` | `apiKey`, then `KOSHA_API_KEY` | `WithAPIKey`, then `KOSHA_API_KEY` |
-| Unknown option | `TypeError` | `KoshaConfigError` | compile error |
-| Close | `close()` / `with`; `aclose()` / `async with` | nothing to close | nothing to close |
-| Raw request | `kosha.request(method, path, body)` | `kosha.request(method, path, body)` | `client.Do(ctx, method, path, body, &out)` |
-| Who am I | `kosha.whoami()` | `kosha.whoami()` | `client.WhoAmI(ctx)` |
-| Embedding models | `kosha.list_embedding_models()` | `kosha.listEmbeddingModels()` | `client.ListEmbeddingModels(ctx)` |
-| Namespaces | `list_namespaces(details=True)` | `listNamespaces()` | `client.ListNamespaces(ctx)` |
+| | Python | TypeScript | Go | Rust |
+| --- | --- | --- | --- | --- |
+| Create | `Kosha()` / `AsyncKosha()` | `new Kosha()` | `kosha.NewClient()` | `Kosha::from_env()` / `Kosha::builder()` |
+| Endpoint | `host` arg, then `KOSHA_HOST` | `baseUrl`, then `KOSHA_HOST` | `WithBaseURL`, then `KOSHA_HOST` | `.base_url(...)`, then `KOSHA_HOST` |
+| API key | `api_key` arg, then `KOSHA_API_KEY` | `apiKey`, then `KOSHA_API_KEY` | `WithAPIKey`, then `KOSHA_API_KEY` | `.api_key(...)`, then `KOSHA_API_KEY` |
+| Unknown option | `TypeError` | `KoshaConfigError` | compile error | compile error |
+| Close | `close()` / `with`; `aclose()` / `async with` | nothing to close | nothing to close | nothing to close |
+| Raw request | `kosha.request(method, path, body)` | `kosha.request(method, path, body)` | `client.Do(ctx, method, path, body, &out)` | `client.request(method, path, body, opts)` |
+| Who am I | `kosha.whoami()` | `kosha.whoami()` | `client.WhoAmI(ctx)` | `client.whoami(None)` |
+| Embedding models | `kosha.list_embedding_models()` | `kosha.listEmbeddingModels()` | `client.ListEmbeddingModels(ctx)` | `client.list_embedding_models(None)` |
+| Namespaces | `list_namespaces(details=True)` | `listNamespaces()` | `client.ListNamespaces(ctx)` | `client.list_namespaces(None)` |
 
 An explicit argument always beats the environment. A missing key is a
 configuration error before any request (Python falls back to
@@ -225,6 +225,7 @@ becomes the default in the next major release. New code should use
 | Python | 0.5.0 | `pip install kosha-client` | 0.2.0+ |
 | TypeScript | 0.2.0 | `npm install @decover/kosha` | 0.2.0+ |
 | Go | 0.2.0 | `go get github.com/decover-tech/kosha/clients/go@v0.2.0` | 0.2.0+ |
+| Rust (preview) | 0.1.0 | `cargo add kosha-client` | 0.2.0+ |
 
 Releases are tagged `clients/<sdk>/vX.Y.Z`; `release-clients.yml` checks the
 package version against the tag, publishes, and `sdk-onboarding.yml` then

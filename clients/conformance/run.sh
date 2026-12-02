@@ -42,6 +42,8 @@ echo "== typescript"
   --reporter=default --reporter=junit --outputFile.junit="$OUT/typescript.xml") || status=1
 echo "== go"
 (cd clients/go && "$GO" test -tags conformance -run Conformance -count=1 -v ./... 2>&1 | tee "$OUT/go.log") || status=1
+echo "== rust"
+(cd clients/rust && cargo test --test conformance -- --nocapture 2>&1 | tee "$OUT/rust.log") || status=1
 
-[ "$status" = 0 ] && echo "conformance: all three SDKs passed" || echo "conformance: FAILED (see $OUT)"
+[ "$status" = 0 ] && echo "conformance: all four SDKs passed" || echo "conformance: FAILED (see $OUT)"
 exit "$status"
