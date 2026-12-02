@@ -39,7 +39,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | [Sort](#sort) | 2 | 2 | 0 |
 | [Paging and totals](#paging-and-totals) | 3 | 0 | 0 |
 | [Top-level search body keys](#top-level-search-body-keys) | 7 | 4 | 0 |
-| [Index and document APIs](#index-and-document-apis) | 10 | 8 | 2 |
+| [Index and document APIs](#index-and-document-apis) | 11 | 8 | 2 |
 
 ## Query DSL
 
@@ -154,13 +154,14 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 
 | Construct | Status | Notes | Checked | Case |
 | --- | --- | --- | --- | --- |
-| indices.create (with mappings) | partial | Creates the namespace (`POST /v1/namespaces`); plain mapping types become the namespace schema. **Divergence:** `settings` are ignored (no shards, replicas or refresh interval), and object, nested and multi-field mappings are left out of the schema. A text field's `analyzer` is passed through, and the server refuses a name it does not have (language analyzers, custom analyzers) with a 400. | live | `api.indices.create` |
+| indices.create (with mappings) | partial | Creates the namespace (`POST /v1/namespaces`); plain mapping types become the namespace schema. A `keyword` multi-field (`fields: {keyword: {type: keyword}}`) is declared as `name.keyword`, and `field.keyword` in term, terms, sort and aggregations reads the parent's exact values. Custom analyzers in `settings.analysis` (standard, whitespace, keyword and `path_hierarchy` tokenizers; lowercase, stop and English stemming filters) and `english` become the field's analyzer chain; a term filter on a `path_hierarchy` field matches the path and everything below it. **Divergence:** Other `settings` are ignored (no shards, replicas or refresh interval), and object, nested and non-keyword multi-field mappings are left out of the schema. An analyzer, tokenizer or token filter Kosha has no equivalent for is refused with a 400. | live | `api.indices.create` |
 | indices.exists | supported | True when every named namespace exists. | live | `api.indices.exists` |
-| indices.get_mapping, indices.get | supported | The schema's fields with ES types; a namespace without a schema has empty properties. Fields are never guessed. | live | `api.indices.get_mapping` |
+| indices.get_mapping, indices.get | supported | The schema's fields with ES types, keyword multi-fields under their parent's `fields` and non-default analyzers by name (a custom analyzer by its tokenizer, e.g. `path_hierarchy`); a namespace without a schema has empty properties. Fields are never guessed. | live | `api.indices.get_mapping` |
 | indices.get_settings | partial | Returns the index name. **Divergence:** Nothing else is reported; Kosha has no shard, replica or refresh settings. | live | `api.indices.get_settings` |
-| indices.put_mapping, indices.put_settings | partial | Not applied; warns (`KoshaCompatibilityWarning`) and returns `acknowledged: false`, or raises under `KOSHA_COMPAT_STRICT=1`. **Divergence:** The schema is unchanged. Set the schema when creating the namespace. | live | `api.indices.put_mapping` |
+| indices.put_mapping | partial | Not applied; warns (`KoshaCompatibilityWarning`) and returns `acknowledged: false`, or raises under `KOSHA_COMPAT_STRICT=1`. **Divergence:** The schema is unchanged. Set the schema when creating the namespace. | live | `api.indices.put_mapping` |
 | indices.refresh | supported | Makes every write searchable now (a flush). | live | `api.indices.refresh` |
-| indices.flush, indices.close | partial | `flush` persists buffered writes (one `/flush`); `close` is not applied: it warns and returns `acknowledged: false`. **Divergence:** Kosha has no closed indices; use `indices.refresh` to make writes searchable. | live | `api.indices.flush` |
+| indices.flush | supported | `flush` persists buffered writes (one `/flush`). | live | `api.indices.flush` |
+| indices.open, indices.close, indices.put_settings | partial | Acknowledged no-ops, as apps call them around kNN re-initialisation. `put_settings` with `analysis` warns and returns `acknowledged: false`. **Divergence:** A closed namespace stays searchable; Kosha has no shard, replica, refresh or kNN settings to change. Set analyzers at create. | live | `api.indices.open_close` |
 | indices.delete | supported | Deletes the namespace and its data. `ignore_unavailable` and `ignore=404` are honoured. | live | `api.indices.delete` |
 | index (one document) | supported | Upserts by id. `refresh=true` / `wait_for` makes it searchable on return. | live | `api.index` |
 | bulk / helpers.bulk | partial | index, create and update (partial `doc` merge) actions. **Divergence:** `delete` actions are not applied: each comes back as an item error with status 501. An `update` with `script`, `upsert`, `doc_as_upsert` or `scripted_upsert` comes back as an item error with status 400 and writes nothing. | live | `api.bulk` |

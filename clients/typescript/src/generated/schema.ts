@@ -1027,7 +1027,7 @@ export interface components {
         v1FieldSchema: {
             /**
              * @description Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
-             *     "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace".
+             *     "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace", "path_hierarchy".
              *     Filters: "lowercase", "stop", "stem" (English Snowball). Empty =
              *     "standard".
              */

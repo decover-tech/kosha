@@ -636,7 +636,7 @@ type V1FieldFieldType string
 // V1FieldSchema defines model for v1FieldSchema.
 type V1FieldSchema struct {
 	// Analyzer Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
-	// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace".
+	// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace", "path_hierarchy".
 	// Filters: "lowercase", "stop", "stem" (English Snowball). Empty =
 	// "standard".
 	Analyzer *[]string `json:"analyzer,omitempty"`

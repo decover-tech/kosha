@@ -95,7 +95,7 @@ def test_create_translates_plain_mappings_and_ignores_settings(server, client):
         "type": "FIELD_TYPE_TEXT",
         "indexed": True,
         "stored": True,
-        "analyzer": ["english"],
+        "analyzer": ["standard", "stop", "stem"],
     }
     assert fields["sku"]["type"] == "FIELD_TYPE_KEYWORD"
     assert fields["qty"]["type"] == "FIELD_TYPE_INTEGER"

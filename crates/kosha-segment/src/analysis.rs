@@ -93,6 +93,14 @@ impl Analyzer {
                     emit(text, 0);
                 }
             }
+            TokenizerKind::PathHierarchy => {
+                for (i, _) in text.match_indices('/').filter(|&(i, _)| i > 0) {
+                    emit(&text[..i], 0);
+                }
+                if !text.is_empty() {
+                    emit(text, 0);
+                }
+            }
         }
         out
     }
@@ -465,5 +473,18 @@ mod tests {
                 crate::tokenize_with_positions(text)
             );
         }
+    }
+
+    #[test]
+    fn path_hierarchy_emits_every_prefix() {
+        let spec = kosha_core::analysis::AnalyzerSpec::resolve(
+            &["path_hierarchy".to_string(), "lowercase".to_string()],
+            None,
+        )
+        .unwrap();
+        let a = Analyzer::new(&spec);
+        assert_eq!(a.analyze("/A/b/c"), ["/a", "/a/b", "/a/b/c"]);
+        assert_eq!(a.analyze("a/b"), ["a", "a/b"]);
+        assert!(a.analyze("").is_empty());
     }
 }
