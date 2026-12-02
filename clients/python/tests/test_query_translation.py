@@ -990,7 +990,7 @@ def test_ids_and_term_on_id_become_an_ids_filter(clause, values):
 @pytest.mark.parametrize(
     "bounds, want",
     [
-        ({"gte": "2024-01-31||+1M/M"}, {"gte": "2024-02-01T00:00:00.000Z"}),
+        ({"gte": "2024-01-31||+1M/M"}, {"gte": "2024-02-01"}),
         ({"lte": "2024-01-31||/d"}, {"lte": "2024-01-31T23:59:59.999Z"}),
         ({"gt": "2024-03-10||-1w/d", "time_zone": "+01:00"}, {"gt": "2024-03-03T22:59:59.999Z"}),
         ({"gte": "2024-01-01", "time_zone": "-05:00"}, {"gte": "2024-01-01T05:00:00.000Z"}),
@@ -1062,3 +1062,32 @@ def test_cosine_script_score_becomes_filtered_knn():
     assert kosha["knn"]["filter"] == {"term": {"status": "open"}}
     with pytest.raises(KoshaRequestError):
         KoshaClient._translate_search({"query": {"script_score": {"query": {"match_all": {}}, "script": {"source": "_score * 2"}}}})
+
+
+def test_lower_day_bounds_stay_bare_dates():
+    # A stored `2024-02-01` must not sort before an exclusive `lt` at that midnight.
+    assert KoshaClient._date_bound("2024-02-01||/d", "lt", None) == "2024-02-01"
+    assert KoshaClient._date_bound("2024-02-01||+1d", "gte", None) == "2024-02-02"
+    assert KoshaClient._date_bound("2024-02-01||/d", "lte", None) == "2024-02-01T23:59:59.999Z"
+
+
+def test_blank_required_match_matches_nothing():
+    kosha = translate({"query": {"match": {"title": "  "}}})
+    assert kosha["filter"] == {"bool": {"must_not": [{"match_all": {}}]}}
+
+
+def test_bulk_items_keep_request_order(monkeypatch):
+    client = KoshaClient("http://x", namespace="ns")
+    monkeypatch.setattr(client, "_request", lambda *a, **k: {})
+    out = client.bulk(
+        body=[
+            {"update": {"_id": "1"}},
+            {"script": {"source": "ctx._source.n += 1"}},
+            {"index": {"_id": "2"}},
+            {"n": 1},
+        ]
+    )
+    assert [next(iter(item)) for item in out["items"]] == ["update", "index"]
+    assert out["items"][0]["update"]["status"] == 400
+    assert out["items"][1]["index"]["_id"] == "2"
+    assert out["errors"] is True
