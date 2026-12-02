@@ -153,6 +153,13 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         };
         return scoped(Read, Target::Path(ns));
     }
+    // OpenSearch-shaped searches (#722) read the index they name.
+    if let Some((op, index)) = crate::opensearch_routes::parse(method, path) {
+        return match op {
+            crate::opensearch_routes::Op::Info => scoped(Read, Target::Filtered),
+            _ => scoped(Read, Target::Path(index)),
+        };
+    }
     if let Some(rest) = bare.strip_prefix("/v1/namespaces/") {
         let Some((ns, action)) = rest.rsplit_once('/') else {
             // The bare `/v1/namespaces/{ns}`.
@@ -305,6 +312,13 @@ mod tests {
     const BODY: &[u8] = br#"{"namespace":"docs","name":"docs-branch"}"#;
     const ROUTES: &[(&str, &str, Scope)] = &[
         ("POST", "/v1/namespaces/docs/search", Scope::Read),
+        ("GET", "/opensearch", Scope::Read),
+        ("GET", "/opensearch/docs/_search", Scope::Read),
+        ("POST", "/opensearch/docs/_search", Scope::Read),
+        ("GET", "/opensearch/docs/_count", Scope::Read),
+        ("POST", "/opensearch/docs/_count", Scope::Read),
+        ("POST", "/opensearch/docs/_msearch", Scope::Read),
+        ("GET", "/opensearch/docs/_msearch", Scope::Read),
         ("POST", "/v1/namespaces/docs/read", Scope::Read),
         ("POST", "/v1/namespaces/docs/exists", Scope::Read),
         ("GET", "/v1/namespaces/docs/schema", Scope::Read),
@@ -364,6 +378,7 @@ mod tests {
     /// The routes of `ROUTES` that answer for the whole tenant but narrow
     /// the answer to a restricted key's namespaces.
     const FILTERED: &[(&str, &str)] = &[
+        ("GET", "/opensearch"),
         ("GET", "/v1/namespaces"),
         ("GET", "/v1/whoami"),
         ("GET", "/v1/embedding-models"),
@@ -446,6 +461,11 @@ mod tests {
         Delegate {
             call: "is_list_namespaces_route(request_line)",
             routes: &[("GET", "/v1/namespaces")],
+            source: None,
+        },
+        Delegate {
+            call: "opensearch_routes::route(request_line, body, tenant, state)",
+            routes: &crate::opensearch_routes::ROUTES,
             source: None,
         },
         Delegate {

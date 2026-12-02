@@ -35,6 +35,11 @@ Phase T OpenSearch application compatibility.
   `doc`, with `upsert`, `scripted_upsert` and `doc_as_upsert`, executed on
   the server in one all-or-nothing write; `ctx.op = 'noop'` writes nothing
   (#719).
+- OpenSearch-shaped search routes outside `/v1`: `GET|POST
+  /opensearch/{index}/_search`, `_count` and `_msearch`, and `GET /opensearch`
+  (cluster info). They take OpenSearch request bodies and answer OpenSearch
+  responses, so a stock client works with `url_prefix="opensearch"`. The API
+  key may be sent as the HTTP Basic password (#722).
 
 ## [1.6.0]
 

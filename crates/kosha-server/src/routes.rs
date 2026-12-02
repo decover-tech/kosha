@@ -797,6 +797,11 @@ mod tests {
         ("POST /exists HTTP/1.1", true, false),
         ("POST /search HTTP/1.1", false, true),
         ("GET /search?ns=docs&q=x HTTP/1.1", false, true),
+        // OpenSearch-shaped routes (#722): searches.
+        ("POST /opensearch/docs/_search HTTP/1.1", false, true),
+        ("GET /opensearch/docs/_count HTTP/1.1", false, true),
+        ("POST /opensearch/docs/_msearch HTTP/1.1", false, true),
+        ("GET /opensearch HTTP/1.1", false, false),
         ("GET /stats HTTP/1.1", false, false),
         ("GET /healthz HTTP/1.1", false, false),
     ];

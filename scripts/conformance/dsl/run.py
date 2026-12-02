@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """OpenSearch / Elasticsearch DSL compatibility matrix, checked live.
 
-Kosha has no server-side OpenSearch endpoint. OpenSearch and Elasticsearch
-request bodies are translated on the client by kosha-client (Python,
-``clients/python``) into the native ``/v1`` API. This runner checks every
-case in ``cases.yaml`` against that path and, when all of them hold, writes
-the compatibility matrix:
+OpenSearch and Elasticsearch request bodies are translated by kosha-client
+(Python, ``clients/python``) into the native ``/v1`` API, and by the server's
+``/opensearch/{index}/_search`` routes (#722), which port that translation.
+This runner checks every case in ``cases.yaml`` against the client path (and,
+with ``--opensearch-py``, that stock opensearch-py on the server routes
+answers what the client does) and, when all of them hold, writes the
+compatibility matrix:
 
   docs/compat/opensearch.md     the matrix, for people
   docs/compat/opensearch.json   the same rows, for tools
@@ -298,6 +300,7 @@ class Live:
         self.host = host
         self.api_key = api_key
         self.oracle = Oracle()
+        self.via_opensearch_py = False
 
     def seed(self) -> None:
         docs = corpus.batch(SEED, 0, DOCS)
@@ -328,6 +331,84 @@ class Live:
 
     def client(self, **kwargs) -> KoshaClient:
         return KoshaClient(hosts=self.host, api_key=self.api_key, **kwargs)
+
+    def opensearch(self):
+        """A stock opensearch-py client on the server's `/opensearch` routes (#722)."""
+        from opensearchpy import OpenSearch
+
+        return OpenSearch(hosts=[self.host], url_prefix="opensearch", http_auth=("kosha", self.api_key), timeout=30)
+
+
+def _comparable(response: Dict) -> Dict:
+    """An OpenSearch response without what differs between two runs, and
+    without hits' ``_index`` (the client names its default namespace there,
+    the server the index searched; checked separately) or the client's
+    ``__type__`` round-trip hints in ``_source``."""
+
+    def strip(v):
+        if isinstance(v, dict):
+            return {k: strip(x) for k, x in v.items() if k != "_index" and not k.startswith("__type__")}
+        if isinstance(v, list):
+            return [strip(x) for x in v]
+        return v
+
+    out = strip(json.loads(json.dumps(response)))
+    out.pop("took", None)
+    out.pop("kosha", None)
+    return out
+
+
+def _same(a, b) -> bool:
+    """Equal JSON, floats to within a rounding error."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    if isinstance(a, float) or isinstance(b, float):
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+            return abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
+    return a == b
+
+
+def check_http(case: Dict, refused: Optional[str], live: Live) -> str:
+    """The case through stock opensearch-py on the server's OpenSearch routes
+    answers what `KoshaClient` translating it answers."""
+    from opensearchpy.exceptions import RequestError
+
+    body = json.loads(json.dumps(case["es_body"]))
+    try:
+        got = live.opensearch().search(index=live.kosha.ns, body=body)
+    except RequestError as e:
+        _require(case["outcome"] == "rejected", "opensearch-py: HTTP 400 %s" % str(e.info)[:300])
+        if refused is not None:
+            reason = (e.info or {}).get("error", {}).get("reason") if isinstance(e.info, dict) else None
+            _require(reason and reason in refused, "server reason %r, client %r" % (reason, refused))
+        return "opensearch-py refused it: HTTP 400"
+    _require(case["outcome"] != "rejected", "opensearch-py: expected a 400, got 200")
+    want = live.client().search(index=live.kosha.ns, body=json.loads(json.dumps(case["es_body"])))
+    for h in got["hits"]["hits"]:
+        _require(h.get("_index") == live.kosha.ns, "hit _index %r, want %r" % (h.get("_index"), live.kosha.ns))
+    got, want = _comparable(got), _comparable(want)
+    _require(got["hits"]["total"] == want["hits"]["total"], "hits.total %s, client %s" % (got["hits"]["total"], want["hits"]["total"]))
+    got_ids = [h["_id"] for h in got["hits"]["hits"]]
+    want_ids = [h["_id"] for h in want["hits"]["hits"]]
+    _require(got_ids == want_ids, "ids %s, client %s" % (got_ids[:5], want_ids[:5]))
+    _require(_same(got, want), "response differs from the client's: %s" % _first_difference(got, want))
+    return "opensearch-py response equal to KoshaClient's"
+
+
+def _first_difference(a, b, path: str = "") -> str:
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted(set(a) | set(b)):
+            if k not in a or k not in b:
+                return "%s/%s only in %s" % (path, k, "server" if k in a else "client")
+            if not _same(a[k], b[k]):
+                return _first_difference(a[k], b[k], "%s/%s" % (path, k))
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        for i, (x, y) in enumerate(zip(a, b)):
+            if not _same(x, y):
+                return _first_difference(x, y, "%s/%d" % (path, i))
+    return "%s: %s != %s" % (path, json.dumps(a)[:120], json.dumps(b)[:120])
 
 
 def check_live(case: Dict, translated: Dict, live: Live) -> str:
@@ -826,6 +907,8 @@ def run_case(case: Dict, live: Optional[Live], api_ctx: Optional[ApiContext]) ->
                 return "translation-only", "needs a server"
             return "pass", check(api_ctx)
         translated, refused = check_translation(case)
+        if live is not None and live.via_opensearch_py and case.get("live", True) is not False:
+            return "pass", check_http(case, refused, live)
         if refused is not None:
             return "pass", "client refused it: %s" % refused
         if live is None or case.get("live", True) is False:
@@ -852,7 +935,8 @@ def run(cases: List[Dict], live: Optional[Live], api_ctx: Optional[ApiContext]) 
 DESCRIBES = (
     "kosha-client (Python): its translation of OpenSearch / Elasticsearch "
     "request bodies into Kosha's native /v1 API, and how that API answers "
-    "them. Kosha has no server-side OpenSearch endpoint (_search, _bulk). "
+    "them. The server's /opensearch/{index}/_search, _count and _msearch "
+    "routes translate the same way (checked with stock opensearch-py). "
     "The TypeScript and Go SDKs send native /v1 bodies only and do not "
     "translate the DSL."
 )
@@ -925,10 +1009,11 @@ def render_markdown(cases: List[Dict]) -> str:
         "<!-- GENERATED FILE: do not edit by hand. Source: scripts/conformance/dsl/cases.yaml.",
         "     Regenerate with `make compat-matrix`; CI fails when this file is stale. -->",
         "",
-        "**What this describes:** kosha-client (Python) and the native `/v1` API. Kosha has no",
-        "server-side OpenSearch endpoint (`_search`, `_bulk`). `KoshaClient` (`clients/python`)",
-        "translates OpenSearch and Elasticsearch request bodies into native `/v1` requests, and this",
-        "matrix says what that translation does with each construct. The TypeScript and Go SDKs send",
+        "**What this describes:** kosha-client (Python) and the native `/v1` API. `KoshaClient`",
+        "(`clients/python`) translates OpenSearch and Elasticsearch request bodies into native `/v1`",
+        "requests, and this matrix says what that translation does with each construct. The server's",
+        "`/opensearch/{index}/_search`, `_count` and `_msearch` routes translate the same way: CI runs",
+        "every search row through stock `opensearch-py` against them too. The TypeScript and Go SDKs send",
         "native `/v1` bodies only; they do not translate the DSL, so this matrix does not apply to them.",
         "",
         "Every row is a case in [`scripts/conformance/dsl/cases.yaml`](../../scripts/conformance/dsl/cases.yaml).",
@@ -1005,6 +1090,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--no-write", action="store_true", help="check the cases, write nothing")
     p.add_argument("--out", help="write a JSON report of the run here")
     p.add_argument("--keep", action="store_true", help="keep the --spawn data dir and log")
+    p.add_argument(
+        "--opensearch-py",
+        action="store_true",
+        help="run the search cases through stock opensearch-py on the server's /opensearch routes",
+    )
     args = p.parse_args(argv)
     json_out = args.json_out or os.path.splitext(args.matrix_out)[0] + ".json"
 
@@ -1028,6 +1118,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             kosha = helpers.Kosha(host, args.api_key, ns, args.admin_key, "default")
             kosha.wait_healthy()
             live = Live(kosha, host, args.api_key)
+            live.via_opensearch_py = args.opensearch_py
             live.seed()
             api_ctx = ApiContext(live, ns)
             print("namespace %s: %d documents, one segment" % (ns, DOCS))
