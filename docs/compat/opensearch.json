@@ -4,9 +4,9 @@
   "generated_by": "scripts/conformance/dsl/run.py",
   "summary": {
     "query": {
-      "supported": 10,
+      "supported": 14,
       "partial": 6,
-      "rejected": 13
+      "rejected": 9
     },
     "filter": {
       "supported": 10,
@@ -234,10 +234,10 @@
       "id": "query.match_phrase.two_phrases",
       "category": "query",
       "construct": "two different phrases in one query",
-      "outcome": "rejected",
-      "note": "A Kosha query holds one phrase.",
-      "rejected_by": "client",
-      "verified": "client",
+      "outcome": "partial",
+      "note": "Each phrase is a `contains_token_sequence` filter (with `slop`) analyzed by the field's analyzer.",
+      "divergence": "A phrase inside a boolean tree scores as the BM25 of its terms, not of the phrase's frequency.",
+      "verified": "live",
       "es_body": {
         "query": {
           "bool": {
@@ -390,10 +390,9 @@
       "id": "query.bool.optional_should",
       "category": "query",
       "construct": "bool should next to must (score-only clauses)",
-      "outcome": "partial",
-      "note": "Optional clauses never change which documents match, in Elasticsearch or in Kosha.",
-      "divergence": "The optional clauses are dropped, so they do not raise the score of the documents that also match them.",
-      "verified": "exact",
+      "outcome": "supported",
+      "note": "Optional clauses never change which documents match; a score-ranked search adds each one's boost to the documents it matches (a composite `rank_by` sum).",
+      "verified": "live",
       "es_body": {
         "query": {
           "bool": {
@@ -454,10 +453,9 @@
       "id": "query.bool.must_not_text",
       "category": "query",
       "construct": "bool must_not over text",
-      "outcome": "rejected",
-      "note": "Only a filter can be negated; Kosha has no \"text must not match\".",
-      "rejected_by": "client",
-      "verified": "client",
+      "outcome": "supported",
+      "note": "The whole bool becomes a filter tree whose text leaves are `contains_tokens` clauses, analyzed per field by the server, scored by a composite `rank_by` sum of each scoring leaf's BM25.",
+      "verified": "live",
       "es_body": {
         "query": {
           "bool": {
@@ -483,10 +481,9 @@
       "id": "query.bool.text_or_filter",
       "category": "query",
       "construct": "bool should mixing text and filters",
-      "outcome": "rejected",
-      "note": "Text OR a filter has no Kosha equivalent.",
-      "rejected_by": "client",
-      "verified": "client",
+      "outcome": "supported",
+      "note": "A filter tree OR-ing a `contains_tokens` clause with the term; the term scores its boost.",
+      "verified": "live",
       "es_body": {
         "query": {
           "bool": {
@@ -511,10 +508,9 @@
       "id": "query.bool.msm_over_text",
       "category": "query",
       "construct": "bool minimum_should_match > 1 over text",
-      "outcome": "rejected",
-      "note": "Use `operator: and` when every term is required.",
-      "rejected_by": "client",
-      "verified": "client",
+      "outcome": "supported",
+      "note": "A filter tree `should` with `minimum_should_match`, scored by the sum of the matching clauses' BM25.",
+      "verified": "live",
       "es_body": {
         "query": {
           "bool": {

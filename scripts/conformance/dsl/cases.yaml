@@ -161,9 +161,14 @@
   category: query
   construct: two different phrases in one query
   kinds: [match_phrase]
-  outcome: rejected
+  outcome: partial
   es_body: {query: {bool: {must: [{match_phrase: {title: w0000 w0001}}, {match_phrase: {body: w0002 w0003}}]}}}
-  note: A Kosha query holds one phrase.
+  note: Each phrase is a `contains_token_sequence` filter (with `slop`) analyzed by the field's analyzer.
+  divergence: >-
+    A phrase inside a boolean tree scores as the BM25 of its terms, not of
+    the phrase's frequency.
+  expect:
+    translated: {filter.bool.must.1.contains_token_sequence.field: body}
 
 - id: query.wildcard
   category: query
@@ -232,14 +237,14 @@
   category: query
   construct: bool should next to must (score-only clauses)
   kinds: [bool]
-  outcome: partial
+  outcome: supported
   es_body: {query: {bool: {must: [{multi_match: {query: w0008, fields: ["*"]}}], should: [{term: {status: open}}]}}}
-  note: Optional clauses never change which documents match, in Elasticsearch or in Kosha.
-  divergence: >-
-    The optional clauses are dropped, so they do not raise the score of the
-    documents that also match them.
+  note: >-
+    Optional clauses never change which documents match; a score-ranked
+    search adds each one's boost to the documents it matches (a composite
+    `rank_by` sum).
   expect:
-    translated_absent: [filter]
+    translated: {rank_by.sum.1.filter.term.status: open, query_text: ""}
 
 - id: query.bool.should_text
   category: query
@@ -255,25 +260,35 @@
   category: query
   construct: bool must_not over text
   kinds: [bool]
-  outcome: rejected
+  outcome: supported
   es_body: {query: {bool: {must: [{match: {title: w0000}}], must_not: [{match: {body: w0001}}]}}}
-  note: Only a filter can be negated; Kosha has no "text must not match".
+  note: >-
+    The whole bool becomes a filter tree whose text leaves are
+    `contains_tokens` clauses, analyzed per field by the server, scored by a
+    composite `rank_by` sum of each scoring leaf's BM25.
+  expect:
+    translated: {filter.bool.must_not.0.contains_tokens.field: body}
 
 - id: query.bool.text_or_filter
   category: query
   construct: bool should mixing text and filters
   kinds: [bool]
-  outcome: rejected
+  outcome: supported
   es_body: {query: {bool: {should: [{match: {title: w0000}}, {term: {status: open}}], minimum_should_match: 1}}}
-  note: Text OR a filter has no Kosha equivalent.
+  note: A filter tree OR-ing a `contains_tokens` clause with the term; the term scores its boost.
+  expect:
+    translated: {filter.bool.should.1.term.status: open}
+    min_hits: 1
 
 - id: query.bool.msm_over_text
   category: query
   construct: bool minimum_should_match > 1 over text
   kinds: [bool]
-  outcome: rejected
+  outcome: supported
   es_body: {query: {bool: {should: [{match: {title: w0000}}, {match: {title: w0001}}, {match: {title: w0002}}], minimum_should_match: 2}}}
-  note: "Use `operator: and` when every term is required."
+  note: A filter tree `should` with `minimum_should_match`, scored by the sum of the matching clauses' BM25.
+  expect:
+    translated: {filter.bool.minimum_should_match: 2}
 
 - id: query.term_level
   category: query

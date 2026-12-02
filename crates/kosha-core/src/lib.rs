@@ -755,9 +755,18 @@ pub enum TokenMatchMode {
 #[serde(deny_unknown_fields)]
 pub struct ContainsTokensFilter {
     pub field: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<String>,
+    /// Instead of `tokens`: text each segment runs through `field`'s own
+    /// analyzer (#715), so the caller need not know how it was analyzed.
+    /// Text that analyzes to no tokens (only stopwords) matches nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     #[serde(default)]
     pub mode: TokenMatchMode,
+    /// With `"mode": "any"`: at least this many of the tokens (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_should_match: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub last_as_prefix: bool,
 }
@@ -779,7 +788,21 @@ pub struct ContainsTokensFilter {
 #[serde(deny_unknown_fields)]
 pub struct ContainsTokenSequenceFilter {
     pub field: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<String>,
+    /// Instead of `tokens`: a phrase analyzed with `field`'s analyzer in
+    /// each segment (#715). Positions a stop filter removed stay gaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// How far the tokens may move from their places in the phrase, in
+    /// positions summed over the tokens (`match_phrase` `slop`): `0` is
+    /// an exact phrase, and two swapped tokens cost 2.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub slop: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// The inverted-index key of `token` in `field`: its per-field key, or the
@@ -797,12 +820,23 @@ pub fn is_all_field(field: &str) -> bool {
     field == fields::ALL_FIELD || field == "*"
 }
 
-fn check_token_clause(kind: &str, field: &str, tokens: &[String]) -> Result<(), String> {
+fn check_token_clause(
+    kind: &str,
+    field: &str,
+    tokens: &[String],
+    text: Option<&str>,
+) -> Result<(), String> {
     if field.is_empty() || field.contains('\0') {
         return Err(format!("`{kind}` needs a non-empty `field`"));
     }
+    if text.is_some() {
+        if !tokens.is_empty() {
+            return Err(format!("`{kind}` takes one of `tokens`, `text`"));
+        }
+        return Ok(());
+    }
     if tokens.is_empty() {
-        return Err(format!("`{kind}` needs at least one token"));
+        return Err(format!("`{kind}` needs at least one token (or `text`)"));
     }
     if tokens.iter().any(|t| t.is_empty()) {
         return Err(format!("`{kind}` tokens must be non-empty strings"));
@@ -969,15 +1003,22 @@ impl FilterClause {
 
     fn collect_token_terms(&self, out: &mut Vec<String>) -> bool {
         let (field, tokens) = match self {
+            // Analyzed `text` has its terms only once each segment's
+            // analyzer has run.
             Self::ContainsTokens { contains_tokens: c } => {
-                if c.last_as_prefix {
+                if c.last_as_prefix || c.text.is_some() {
                     return false;
                 }
                 (&c.field, &c.tokens)
             }
             Self::ContainsTokenSequence {
                 contains_token_sequence: c,
-            } => (&c.field, &c.tokens),
+            } => {
+                if c.text.is_some() {
+                    return false;
+                }
+                (&c.field, &c.tokens)
+            }
             Self::Bool { bool } => {
                 return bool
                     .must
@@ -1541,16 +1582,31 @@ impl<'de> Deserialize<'de> for FilterClause {
             "glob" => Ok(FilterClause::Glob { glob: body(inner)? }),
             "contains_tokens" => {
                 let body: ContainsTokensFilter = body(inner)?;
-                check_token_clause("contains_tokens", &body.field, &body.tokens)
-                    .map_err(D::Error::custom)?;
+                check_token_clause(
+                    "contains_tokens",
+                    &body.field,
+                    &body.tokens,
+                    body.text.as_deref(),
+                )
+                .map_err(D::Error::custom)?;
+                if body.minimum_should_match == Some(0) {
+                    return Err(D::Error::custom(
+                        "`contains_tokens` minimum_should_match must be >= 1",
+                    ));
+                }
                 Ok(FilterClause::ContainsTokens {
                     contains_tokens: body,
                 })
             }
             "contains_token_sequence" => {
                 let body: ContainsTokenSequenceFilter = body(inner)?;
-                check_token_clause("contains_token_sequence", &body.field, &body.tokens)
-                    .map_err(D::Error::custom)?;
+                check_token_clause(
+                    "contains_token_sequence",
+                    &body.field,
+                    &body.tokens,
+                    body.text.as_deref(),
+                )
+                .map_err(D::Error::custom)?;
                 Ok(FilterClause::ContainsTokenSequence {
                     contains_token_sequence: body,
                 })
@@ -4549,9 +4605,17 @@ impl CompositeRankBy {
                     "rank_by clause {i}: needs exactly one of bm25, filter"
                 ));
             }
+            // A filter clause may weigh 0: it only adds candidates (#715).
             let weight = clause.weight();
-            if !weight.is_finite() || weight <= 0.0 {
-                return Err(format!("rank_by clause {i}: weight must be > 0"));
+            let floor_ok = if clause.filter.is_some() {
+                weight >= 0.0
+            } else {
+                weight > 0.0
+            };
+            if !weight.is_finite() || !floor_ok {
+                return Err(format!(
+                    "rank_by clause {i}: weight must be > 0 (>= 0 for a filter)"
+                ));
             }
             if let Some(ref bm25) = clause.bm25 {
                 let field = bm25.field.trim();

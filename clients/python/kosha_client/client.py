@@ -706,9 +706,159 @@ class KoshaClient:
             "knn": None,
             "must": [],
             "must_not": [],
+            "scored_should": False,  # optional should clauses were dropped
         }
         cls._absorb(query or {}, plan, required=True)
         return plan
+
+    @classmethod
+    def _plan_or_tree(cls, query: dict, scored: bool) -> tuple[dict, dict | None]:
+        """``(plan, tree)``: the one-text-query plan when the query fits it,
+        else (or when it drops scoring clauses a score-ranked search needs)
+        an empty plan plus the whole query as one filter tree (#715)."""
+        try:
+            plan = cls._plan_query(query)
+        except KoshaRequestError as err:
+            try:
+                tree = cls._tree_filter(query)
+            except KoshaRequestError:
+                raise err from None
+            return cls._plan_query({}), tree
+        if plan["scored_should"] and scored:
+            try:
+                return cls._plan_query({}), cls._tree_filter(query)
+            except KoshaRequestError:
+                pass
+        return plan, None
+
+    @classmethod
+    def _tree_filter(cls, clause: Any) -> dict:
+        """Any boolean query as a Kosha filter tree. Text leaves become
+        token clauses the server analyzes with each field's analyzer:
+        ``match`` → ``contains_tokens`` (all / any), ``match_phrase`` →
+        ``contains_token_sequence`` (with ``slop``)."""
+        if not clause:
+            return {"match_all": {}}
+        if not isinstance(clause, dict) or len(clause) != 1:
+            raise cls._unsupported(f"query clause {clause!r}")
+        kind, spec = next(iter(clause.items()))
+        if kind == "match_all":
+            return {"match_all": {}}
+        if kind == "function_score":
+            return cls._tree_filter((spec or {}).get("query") or {})
+        leaf = cls._text_leaf(clause)
+        if leaf is not None:
+            return cls._leaf_filter(*leaf)
+        if kind != "bool":
+            return cls._to_filter(clause)
+        spec = spec or {}
+        unknown = set(spec) - {
+            "must", "filter", "must_not", "should", "minimum_should_match", "boost",
+        }
+        if unknown:
+            raise cls._unsupported(f"bool option(s) {sorted(unknown)}")
+        required = cls._as_list(spec.get("must")) + cls._as_list(spec.get("filter"))
+        must = [m for m in map(cls._tree_filter, required) if m != {"match_all": {}}]
+        must_not = [cls._tree_filter(c) for c in cls._as_list(spec.get("must_not"))]
+        should_raw = cls._as_list(spec.get("should"))
+        need = cls._should_need(spec, has_required=bool(required))
+        out: dict = {}
+        if must:
+            out["must"] = must
+        if must_not:
+            out["must_not"] = must_not
+        if should_raw and need > 0:
+            out["should"] = [cls._tree_filter(c) for c in should_raw]
+            out["minimum_should_match"] = need
+        if not out:
+            return {"match_all": {}}
+        if list(out) == ["must"] and len(must) == 1:
+            return must[0]
+        return {"bool": out}
+
+    @classmethod
+    def _leaf_filter(cls, what: str, payload: Any) -> dict:
+        """A text / phrase leaf of :meth:`_text_leaf` as a token filter."""
+        if what == "text":
+            text, operator, fields = payload
+            mode = "all" if operator == "and" else "any"
+            names = [f.split("^", 1)[0] for f in fields] or ["_all"]
+            clauses = [
+                {"contains_tokens": {"field": name, "text": text, "mode": mode}}
+                for name in dict.fromkeys(names)
+            ]
+        elif what == "phrase":
+            names = payload.get("fields") or [payload["field"]]
+            clauses = []
+            for name in names:
+                body = {"field": name, "text": payload["phrase"]}
+                if payload.get("slop"):
+                    body["slop"] = int(payload["slop"])
+                clauses.append({"contains_token_sequence": body})
+        else:
+            raise cls._unsupported(f"a {what} clause inside a boolean text query")
+        if len(clauses) == 1:
+            return clauses[0]
+        return {"bool": {"should": clauses, "minimum_should_match": 1}}
+
+    @staticmethod
+    def _clause_boost(clause: dict) -> float:
+        """The ``boost`` of a leaf clause (``{kind: {boost}}`` or
+        ``{kind: {field: {boost}}}``), 1 when it has none."""
+        _, spec = next(iter(clause.items()))
+        if isinstance(spec, dict):
+            if "boost" in spec and not isinstance(spec["boost"], dict):
+                return float(spec["boost"])
+            for value in spec.values():
+                if isinstance(value, dict) and "boost" in value:
+                    return float(value["boost"])
+        return 1.0
+
+    @classmethod
+    def _rank_clauses(cls, clause: Any, weight: float, out: list) -> None:
+        """Append the composite ``rank_by`` clauses that score ``clause``:
+        BM25 per field of every scoring text leaf (``must`` / ``should``,
+        never ``filter`` / ``must_not``) times its boost, and the boost of
+        each non-text ``should`` clause a document matches. Term-level
+        ``must`` clauses add the same score to every hit and are left out."""
+        if not isinstance(clause, dict) or len(clause) != 1 or weight <= 0:
+            return
+        kind, spec = next(iter(clause.items()))
+        if kind == "function_score":
+            cls._rank_clauses((spec or {}).get("query") or {}, weight, out)
+            return
+        leaf = cls._text_leaf(clause)
+        if leaf is not None:
+            what, payload = leaf
+            if what == "text":
+                text, _, fields = payload
+                if not text.strip():
+                    return
+                for spec_ in fields or ("_all",):
+                    name, _, boost = spec_.partition("^")
+                    w = weight * float(boost or 1)
+                    if w > 0:
+                        out.append({"bm25": {"field": name or "_all", "query": text}, "weight": w})
+            elif what == "phrase":
+                w = weight * cls._clause_boost(clause)
+                for name in payload.get("fields") or [payload["field"]]:
+                    if w > 0 and payload["phrase"].strip():
+                        out.append({"bm25": {"field": name, "query": payload["phrase"]}, "weight": w})
+            return
+        if kind != "bool":
+            return
+        spec = spec or {}
+        w = weight * float(spec.get("boost", 1))
+        for child in cls._as_list(spec.get("must")):
+            cls._rank_clauses(child, w, out)
+        for child in cls._as_list(spec.get("should")):
+            child_kind = next(iter(child), None) if isinstance(child, dict) else None
+            if cls._text_leaf(child) is None and child_kind not in ("bool", "function_score"):
+                boost = w * cls._clause_boost(child)
+                if boost > 0:
+                    out.append({"filter": cls._to_filter(child), "weight": boost})
+            else:
+                cls._rank_clauses(child, w, out)
 
     @classmethod
     def _set_once(cls, plan: dict, key: str, value: dict) -> None:
@@ -778,8 +928,9 @@ class KoshaClient:
         need = cls._should_need(spec, has_required=bool(required))
         if need == 0:
             # Optional clauses only adjust the score of documents that
-            # already match. Kosha cannot apply the boost; the set of
-            # matching documents is unchanged.
+            # already match; the set of matching documents is unchanged.
+            # A score-ranked search re-plans as a tree to apply them.
+            plan["scored_should"] = True
             return
         if need > 1:
             raise cls._unsupported("minimum_should_match > 1 over text clauses")
@@ -921,7 +1072,8 @@ class KoshaClient:
         from_ = int(body.get("from", params.get("from_", 0)) or 0)
 
         query = body.get("query") or {}
-        plan = cls._plan_query(query)
+        sort = cls._extract_sort(body)
+        plan, tree = cls._plan_or_tree(query, scored=not sort and not body.get("knn"))
         if body.get("knn"):
             # Legacy top-level form: {"knn": {field: {...}}}.
             cls._set_once(plan, "knn", cls._knn(body["knn"]))
@@ -943,6 +1095,8 @@ class KoshaClient:
         if fields and text:
             kosha["fields"] = list(fields)
 
+        if tree is not None and tree != {"match_all": {}}:
+            plan["must"].append(tree)
         must, must_not = plan["must"], plan["must_not"]
         if must_not or len(must) > 1:
             node: dict = {}
@@ -961,10 +1115,21 @@ class KoshaClient:
         if plan["knn"]:
             kosha["knn"] = plan["knn"]
 
+        if tree is not None and not sort and not plan["knn"]:
+            # Score as OpenSearch's bool does: the sum of its scoring
+            # clauses. The weight-0 match_all keeps every document the
+            # filter tree admits a candidate, scored or not.
+            rank: list = []
+            cls._rank_clauses(query, 1.0, rank)
+            if rank:
+                rank.append({"filter": {"match_all": {}}, "weight": 0})
+                if len(rank) > 64:
+                    raise cls._unsupported("a boolean text query with more than 63 scoring clauses")
+                kosha["rank_by"] = {"sum": rank}
+
         aggs = cls._extract_aggs(body)
         if aggs:
             kosha["aggs"] = aggs
-        sort = cls._extract_sort(body)
         if sort:
             kosha["sort"] = sort
         if search_after:

@@ -17,11 +17,11 @@
 //! Tokens are matched as indexed terms, without analysis: the caller sends
 //! them the way the field's analyzer wrote them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use kosha_core::{
-    is_all_field, token_filter_key, BoolFilter, ContainsTokenSequenceFilter, ContainsTokensFilter,
-    DocSet, FilterClause, KoshaError, TokenMatchMode,
+    is_all_field, token_filter_key, AnalyzerSpec, BoolFilter, ContainsTokenSequenceFilter,
+    ContainsTokensFilter, DocSet, FilterClause, KoshaError, TokenMatchMode,
 };
 
 use crate::{PostingsRef, SegmentReader};
@@ -146,27 +146,97 @@ impl SegmentReader {
         Ok(set)
     }
 
+    /// `field`'s analysis chain in this segment.
+    fn field_analyzer(&self, field: &str) -> crate::analysis::Analyzer {
+        let legacy = AnalyzerSpec::legacy();
+        let spec = match self.footer().analysis.as_ref() {
+            None => &legacy,
+            Some(a) if is_all_field(field) => &a.default,
+            Some(a) => a.fields.get(field).unwrap_or(&a.default),
+        };
+        crate::analysis::Analyzer::new(spec)
+    }
+
+    /// A clause's tokens with their positions relative to the first: the
+    /// literal `tokens` at 0, 1, 2, ..., or `text` run through the field's
+    /// analyzer (a dropped stopword leaves a gap).
+    fn clause_tokens(
+        &self,
+        field: &str,
+        tokens: &[String],
+        text: Option<&str>,
+    ) -> Vec<(String, u32)> {
+        match text {
+            Some(text) => {
+                let analyzed = self.field_analyzer(field).analyze_with_positions(text);
+                let base = analyzed.first().map_or(0, |(_, p)| *p);
+                analyzed
+                    .into_iter()
+                    .map(|(t, p)| (t, p.saturating_sub(base)))
+                    .collect()
+            }
+            None => tokens
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.clone(), i as u32))
+                .collect(),
+        }
+    }
+
     fn contains_tokens(&self, clause: &ContainsTokensFilter) -> Result<DocSet, KoshaError> {
         let doc_count = self.doc_count();
-        let last = clause.tokens.len().saturating_sub(1);
+        let mut tokens: Vec<String> = self
+            .clause_tokens(&clause.field, &clause.tokens, clause.text.as_deref())
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        if clause.text.is_some() {
+            let mut seen = HashSet::new();
+            tokens.retain(|t| seen.insert(t.clone()));
+        }
+        if tokens.is_empty() {
+            return Ok(DocSet::empty(doc_count));
+        }
+        let need = match clause.mode {
+            TokenMatchMode::All => tokens.len(),
+            TokenMatchMode::Any => clause.minimum_should_match.unwrap_or(1).max(1),
+        };
+        if need > tokens.len() {
+            return Ok(DocSet::empty(doc_count));
+        }
+        let all = need == tokens.len();
+        let mut counts = (need > 1 && !all).then(|| vec![0u32; doc_count as usize]);
+        let last = tokens.len() - 1;
         let mut out: Option<DocSet> = None;
-        for (i, token) in clause.tokens.iter().enumerate() {
-            let Some(key) = self.token_key(&clause.field, token) else {
-                return Ok(DocSet::empty(doc_count));
+        for (i, token) in tokens.iter().enumerate() {
+            let docs = match self.token_key(&clause.field, token) {
+                None => DocSet::empty(doc_count),
+                Some(key) if clause.last_as_prefix && i == last => self.docs_with_prefix(&key)?,
+                Some(key) => self.docs_of(&key)?,
             };
-            let docs = if clause.last_as_prefix && i == last {
-                self.docs_with_prefix(&key)?
-            } else {
-                self.docs_of(&key)?
-            };
-            match (&mut out, clause.mode) {
-                (None, _) => out = Some(docs),
-                (Some(acc), TokenMatchMode::All) => acc.intersect_with(&docs),
-                (Some(acc), TokenMatchMode::Any) => acc.union_with(&docs),
+            if let Some(counts) = counts.as_mut() {
+                for doc in docs.iter() {
+                    counts[doc as usize] += 1;
+                }
+                continue;
             }
-            if clause.mode == TokenMatchMode::All && out.as_ref().is_some_and(DocSet::is_empty) {
+            match &mut out {
+                None => out = Some(docs),
+                Some(acc) if all => acc.intersect_with(&docs),
+                Some(acc) => acc.union_with(&docs),
+            }
+            if all && out.as_ref().is_some_and(DocSet::is_empty) {
                 break;
             }
+        }
+        if let Some(counts) = counts {
+            let mut set = DocSet::empty(doc_count);
+            for (doc, count) in counts.into_iter().enumerate() {
+                if count as usize >= need {
+                    set.insert(doc as u32);
+                }
+            }
+            return Ok(set);
         }
         Ok(out.unwrap_or_else(|| DocSet::empty(doc_count)))
     }
@@ -176,15 +246,19 @@ impl SegmentReader {
         clause: &ContainsTokenSequenceFilter,
     ) -> Result<DocSet, KoshaError> {
         let doc_count = self.doc_count();
+        let tokens = self.clause_tokens(&clause.field, &clause.tokens, clause.text.as_deref());
+        if tokens.is_empty() {
+            return Ok(DocSet::empty(doc_count));
+        }
         // One token is a sequence wherever it occurs: no positions needed.
-        if let [token] = clause.tokens.as_slice() {
+        if let [(token, _)] = tokens.as_slice() {
             return match self.token_key(&clause.field, token) {
                 Some(key) => self.docs_of(&key),
                 None => Ok(DocSet::empty(doc_count)),
             };
         }
-        let mut lists: Vec<PostingsRef<'_>> = Vec::with_capacity(clause.tokens.len());
-        for token in &clause.tokens {
+        let mut lists: Vec<PostingsRef<'_>> = Vec::with_capacity(tokens.len());
+        for (token, _) in &tokens {
             let Some(key) = self.token_key(&clause.field, token) else {
                 return Ok(DocSet::empty(doc_count));
             };
@@ -193,6 +267,7 @@ impl SegmentReader {
                 None => return Ok(DocSet::empty(doc_count)),
             }
         }
+        let offsets: Vec<u32> = tokens[1..].iter().map(|(_, p)| *p).collect();
         // Positions of each later token, by document.
         let later: Vec<HashMap<u32, &[u32]>> = lists[1..]
             .iter()
@@ -218,7 +293,7 @@ impl SegmentReader {
             if first
                 .positions
                 .iter()
-                .any(|&start| sequence_at(start, &rest))
+                .any(|&start| sequence_at(start, &rest, &offsets, clause.slop))
             {
                 set.insert(first.doc_id);
             }
@@ -227,14 +302,34 @@ impl SegmentReader {
     }
 }
 
-/// Whether token `i + 1` of a sequence sits at `start + i + 1`, for every
-/// later token's `positions`.
-fn sequence_at(start: u32, rest: &[&[u32]]) -> bool {
-    rest.iter().enumerate().all(|(i, positions)| {
-        start
-            .checked_add(i as u32 + 1)
-            .is_some_and(|want| positions.contains(&want))
-    })
+/// Whether the later tokens of a sequence starting at `start` sit at
+/// `start + offsets[i]`, give or take `slop` positions summed over the
+/// tokens (each at its nearest occurrence other than `start`).
+fn sequence_at(start: u32, rest: &[&[u32]], offsets: &[u32], slop: u32) -> bool {
+    if slop == 0 {
+        return rest.iter().zip(offsets).all(|(positions, &offset)| {
+            start
+                .checked_add(offset)
+                .is_some_and(|want| positions.contains(&want))
+        });
+    }
+    let mut cost: u64 = 0;
+    for (positions, &offset) in rest.iter().zip(offsets) {
+        let want = i64::from(start) + i64::from(offset);
+        let Some(best) = positions
+            .iter()
+            .filter(|&&p| p != start)
+            .map(|&p| (i64::from(p) - want).unsigned_abs())
+            .min()
+        else {
+            return false;
+        };
+        cost += best;
+        if cost > u64::from(slop) {
+            return false;
+        }
+    }
+    true
 }
 
 fn insert_postings(set: &mut DocSet, len: u32, postings: &[kosha_core::Posting]) {
@@ -545,6 +640,58 @@ mod tests {
         assert_eq!(got(&reader, &seq("_all")), vec![1]);
         let all = clause(json!({"contains_tokens": {"field": "body", "tokens": ["new", "york"]}}));
         assert_eq!(got(&reader, &all), vec![0, 1]);
+    }
+
+    #[test]
+    fn analyzed_text_minimum_should_match_and_slop() {
+        let dir = temp_dir("text");
+        let mut w = SegmentWriter::new(SegmentId("s".into()), dir.clone()).with_field_index(true);
+        w.add_document(
+            DocumentId("a".into()),
+            vec![Field::text("body", "Breach of the Contract")],
+        );
+        w.add_document(
+            DocumentId("b".into()),
+            vec![Field::text("body", "contract breach")],
+        );
+        w.add_document(
+            DocumentId("c".into()),
+            vec![Field::text("body", "breach notice for a contract")],
+        );
+        w.finalize(Bm25Params::default()).unwrap();
+        let reader = SegmentReader::open(dir).unwrap();
+        let any = |text: &str, msm: usize| {
+            clause(json!({"contains_tokens": {
+                "field": "body", "text": text, "mode": "any", "minimum_should_match": msm
+            }}))
+        };
+        assert_eq!(got(&reader, &any("BREACH", 1)), vec![0, 1, 2]);
+        assert_eq!(got(&reader, &any("breach notice contract", 3)), vec![2]);
+        assert_eq!(
+            got(&reader, &any("breach notice contract", 2)),
+            vec![0, 1, 2]
+        );
+        assert_eq!(got(&reader, &any("of the", 1)), vec![0]);
+        let phrase = |text: &str, slop: u32| {
+            clause(json!({"contains_token_sequence": {
+                "field": "body", "text": text, "slop": slop
+            }}))
+        };
+        assert_eq!(got(&reader, &phrase("breach of the contract", 0)), vec![0]);
+        assert_eq!(
+            got(&reader, &phrase("breach contract", 0)),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            got(&reader, &phrase("breach contract", 1)),
+            Vec::<u32>::new()
+        );
+        // Two places forward, or swapped (Lucene's slop 2 for a reversal).
+        assert_eq!(got(&reader, &phrase("breach contract", 2)), vec![0, 1]);
+        assert_eq!(got(&reader, &phrase("breach contract", 3)), vec![0, 1, 2]);
+        assert_eq!(got(&reader, &phrase("contract breach", 0)), vec![1]);
+        let both = json!({"contains_tokens": {"field": "body", "tokens": ["a"], "text": "a"}});
+        assert!(serde_json::from_value::<FilterClause>(both).is_err());
     }
 
     #[test]

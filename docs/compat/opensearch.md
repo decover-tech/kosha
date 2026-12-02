@@ -33,7 +33,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 
 | Area | Supported | Partial | Rejected |
 | --- | ---: | ---: | ---: |
-| [Query DSL](#query-dsl) | 10 | 6 | 13 |
+| [Query DSL](#query-dsl) | 14 | 6 | 9 |
 | [Filters (bool filter context)](#filters-bool-filter-context) | 10 | 1 | 3 |
 | [Aggregations](#aggregations) | 7 | 1 | 3 |
 | [Sort](#sort) | 2 | 2 | 0 |
@@ -55,17 +55,17 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | multi_match over every field (`*`, `_all`) | supported | Searches every Text field. | exact | `query.multi_match.all_fields` |
 | multi_match type phrase, phrase_prefix, bool_prefix | rejected (client) | Use `match_phrase` per field instead. | client | `query.multi_match.phrase_type` |
 | match_phrase (with slop) | supported | The same phrase in several fields (a bool should) searches any of them. | live | `query.match_phrase` |
-| two different phrases in one query | rejected (client) | A Kosha query holds one phrase. | client | `query.match_phrase.two_phrases` |
+| two different phrases in one query | partial | Each phrase is a `contains_token_sequence` filter (with `slop`) analyzed by the field's analyzer. **Divergence:** A phrase inside a boolean tree scores as the BM25 of its terms, not of the phrase's frequency. | live | `query.match_phrase.two_phrases` |
 | wildcard | partial | One wildcard per query, with `*` and `?`. **Divergence:** The field is not applied: the pattern matches terms of every Text field, and keyword fields are never matched (this case names the keyword `status` and matches body text). Case-insensitive unless the clause sets `case_insensitive: false`; Elasticsearch is case-sensitive by default. Known engine bug: the part of a pattern before its first `*` is not anchored, so `op*` also matches `co-op`. | live | `query.wildcard` |
 | knn (vector, k, num_candidates, filter) | supported | The filter runs inside the vector search, so a filtered search still returns up to k hits. | live | `query.knn` |
 | knn with query_text (server-side embedding) | supported | The server embeds the text with the model the namespace schema declares for the field (native embedding). *Not run live: needs an embedding model configured on the server.* | client | `query.knn.query_text` |
 | function_score | partial | The inner query is translated as usual. **Divergence:** `functions`, `boost_mode` and `score_mode` are ignored: hits are the inner query's, ranked by plain BM25. | exact | `query.function_score` |
 | bool with must and filter | supported | Required text plus a filter tree. | exact | `query.bool` |
-| bool should next to must (score-only clauses) | partial | Optional clauses never change which documents match, in Elasticsearch or in Kosha. **Divergence:** The optional clauses are dropped, so they do not raise the score of the documents that also match them. | exact | `query.bool.optional_should` |
+| bool should next to must (score-only clauses) | supported | Optional clauses never change which documents match; a score-ranked search adds each one's boost to the documents it matches (a composite `rank_by` sum). | live | `query.bool.optional_should` |
 | bool should over text (at least one) | supported | One Kosha query with operator `or`. | exact | `query.bool.should_text` |
-| bool must_not over text | rejected (client) | Only a filter can be negated; Kosha has no "text must not match". | client | `query.bool.must_not_text` |
-| bool should mixing text and filters | rejected (client) | Text OR a filter has no Kosha equivalent. | client | `query.bool.text_or_filter` |
-| bool minimum_should_match > 1 over text | rejected (client) | Use `operator: and` when every term is required. | client | `query.bool.msm_over_text` |
+| bool must_not over text | supported | The whole bool becomes a filter tree whose text leaves are `contains_tokens` clauses, analyzed per field by the server, scored by a composite `rank_by` sum of each scoring leaf's BM25. | live | `query.bool.must_not_text` |
+| bool should mixing text and filters | supported | A filter tree OR-ing a `contains_tokens` clause with the term; the term scores its boost. | live | `query.bool.text_or_filter` |
+| bool minimum_should_match > 1 over text | supported | A filter tree `should` with `minimum_should_match`, scored by the sum of the matching clauses' BM25. | live | `query.bool.msm_over_text` |
 | term, terms, range, exists, prefix in query context | partial | The clause runs as a Kosha filter and matches the same documents. **Divergence:** Hits get a small length-normalised constant score instead of Elasticsearch's term score (or constant 1.0), so ties are ordered differently. | exact | `query.term_level` |
 | nested, has_child, has_parent | rejected (client) | Kosha has no nested documents; an object field's leaves are indexed under dotted paths instead. | client | `query.nested` |
 | query_string, simple_query_string | rejected (client) | Rewrite as match / bool clauses. | client | `query.query_string` |

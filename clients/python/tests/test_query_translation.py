@@ -379,7 +379,8 @@ def test_or_of_terms_is_or():
     assert kosha["operator"] == "or"
 
 
-def test_optional_score_boosts_do_not_change_the_query():
+def test_optional_score_boosts_are_scored_not_required():
+    # #715: an optional should clause raises the score of what it matches.
     kosha = translate(
         {
             "query": {
@@ -391,8 +392,77 @@ def test_optional_score_boosts_do_not_change_the_query():
             }
         }
     )
+    assert kosha["query_text"] == ""
+    assert kosha["filter"] == {
+        "contains_tokens": {"field": "content", "text": "indemnity", "mode": "any"}
+    }
+    assert kosha["rank_by"]["sum"] == [
+        {"bm25": {"field": "content", "query": "indemnity"}, "weight": 1.0},
+        {"bm25": {"field": "content", "query": "indemnity"}, "weight": 2.0},
+        {"filter": {"match_all": {}}, "weight": 0},
+    ]
+
+
+def test_optional_should_with_a_sort_keeps_the_text_query():
+    kosha = translate(
+        {
+            "sort": [{"filed": "desc"}],
+            "query": {
+                "bool": {
+                    "must": [{"match": {"content": "indemnity"}}],
+                    "should": [{"term": {"tag": "x"}}],
+                }
+            },
+        }
+    )
     assert kosha["query_text"] == "indemnity"
-    assert "match_phrase" not in kosha
+    assert "rank_by" not in kosha
+
+
+@pytest.mark.parametrize(
+    "query, want",
+    [
+        (
+            {"bool": {"must_not": [{"match": {"content": "draft"}}]}},
+            {"bool": {"must_not": [
+                {"contains_tokens": {"field": "content", "text": "draft", "mode": "any"}}
+            ]}},
+        ),
+        (
+            {"bool": {"should": [{"match": {"content": "a"}}, {"term": {"tag": "x"}}],
+                      "minimum_should_match": 1}},
+            {"bool": {"should": [
+                {"contains_tokens": {"field": "content", "text": "a", "mode": "any"}},
+                {"term": {"tag": "x"}},
+            ], "minimum_should_match": 1}},
+        ),
+        (
+            {"bool": {"must": [
+                {"match_phrase": {"content": "first phrase"}},
+                {"match_phrase": {"content": {"query": "second phrase", "slop": 2}}},
+            ]}},
+            {"bool": {"must": [
+                {"contains_token_sequence": {"field": "content", "text": "first phrase"}},
+                {"contains_token_sequence": {"field": "content", "text": "second phrase", "slop": 2}},
+            ]}},
+        ),
+        (
+            {"bool": {"should": [{"match": {"content": w}} for w in ("a", "b", "c")],
+                      "minimum_should_match": 2}},
+            {"bool": {"should": [
+                {"contains_tokens": {"field": "content", "text": w, "mode": "any"}}
+                for w in ("a", "b", "c")
+            ], "minimum_should_match": 2}},
+        ),
+    ],
+)
+def test_boolean_text_queries_become_a_filter_tree(query, want):
+    # #715: shapes the one-text-query plan cannot hold.
+    kosha = translate({"query": query})
+    assert kosha["query_text"] == ""
+    assert kosha["filter"] == want
+    if "rank_by" in kosha:  # absent when nothing scores (a bare must_not)
+        assert kosha["rank_by"]["sum"][-1] == {"filter": {"match_all": {}}, "weight": 0}
 
 
 def test_phrase_inside_a_bool_is_kept():
@@ -425,24 +495,6 @@ def test_phrase_inside_a_bool_is_kept():
 @pytest.mark.parametrize(
     "query",
     [
-        # NOT over text.
-        {"bool": {"must_not": [{"match": {"content": "draft"}}]}},
-        # Text OR a filter.
-        {
-            "bool": {
-                "should": [{"match": {"content": "a"}}, {"term": {"tag": "x"}}],
-                "minimum_should_match": 1,
-            }
-        },
-        # Two different phrases.
-        {
-            "bool": {
-                "must": [
-                    {"match_phrase": {"content": "first phrase"}},
-                    {"match_phrase": {"content": "second phrase"}},
-                ]
-            }
-        },
         # Proximity.
         {"span_near": {"clauses": [], "slop": 3}},
         {"intervals": {"content": {"match": {"query": "a b"}}}},
