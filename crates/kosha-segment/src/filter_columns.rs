@@ -289,6 +289,17 @@ impl StringColumn {
         self.ordinal(value).map(|ord| self.bitmap(ord))
     }
 
+    /// Last stored string value for `doc_seq`, matching `WriteCondition::holds`
+    /// (`fields.iter().rev().find(...)`). `docs` is sorted ascending.
+    pub fn value_for_doc(&self, doc_seq: u32) -> Option<&str> {
+        let end = self.docs.partition_point(|&d| d <= doc_seq);
+        if end > 0 && self.docs[end - 1] == doc_seq {
+            Some(self.term(self.ords[end - 1]))
+        } else {
+            None
+        }
+    }
+
     /// Documents holding dictionary term `ord`. Validated at decode time,
     /// so this cannot fail.
     pub fn bitmap(&self, ord: u32) -> RoaringBitmap {
@@ -567,6 +578,16 @@ impl<T: ColumnValue> NumericColumn<T> {
 
     pub fn entries(&self) -> impl Iterator<Item = (u32, T)> + '_ {
         self.docs.iter().copied().zip(self.values.iter().copied())
+    }
+
+    /// Last stored numeric value for `doc_seq`. `docs` is sorted ascending.
+    pub fn value_for_doc(&self, doc_seq: u32) -> Option<T> {
+        let end = self.docs.partition_point(|&d| d <= doc_seq);
+        if end > 0 && self.docs[end - 1] == doc_seq {
+            Some(self.values[end - 1])
+        } else {
+            None
+        }
     }
 
     /// Build from `(doc_seq, value)` entries in doc order.

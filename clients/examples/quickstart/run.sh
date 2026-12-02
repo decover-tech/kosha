@@ -7,9 +7,9 @@
 #                              i.e. SDK.md's compatibility matrix)
 #   run.sh checkout [SDK...]   install this checkout's SDKs instead
 #
-# SDK is python, typescript or go (default: all three).
+# SDK is python, typescript, go or rust (default: python typescript go).
 #
-# Nothing else is used: no source tree on the import path, no Rust, no flush.
+# Nothing else is used: no source tree on the import path, no flush.
 set -euo pipefail
 MODE="${1:-published}"
 shift || true
@@ -23,6 +23,7 @@ trap 'rm -rf "$WORK"' EXIT
 PY_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$CLIENTS/python/pyproject.toml")"
 TS_VERSION="$(node -p "require('$CLIENTS/typescript/package.json').version")"
 GO_VERSION="$(sed -n 's/^const Version = "\(.*\)"$/\1/p' "$CLIENTS/go/version.go")"
+RUST_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$CLIENTS/rust/Cargo.toml" | head -n 1)"
 
 if want python; then
 echo "--- python ($MODE)"
@@ -60,6 +61,20 @@ cd "$WORK/go"
 if [ "$MODE" = published ]; then go mod edit -require="github.com/decover-tech/kosha/clients/go@v$GO_VERSION"
 else go mod edit -replace="github.com/decover-tech/kosha/clients/go=$CLIENTS/go"; fi
 GOFLAGS=-mod=mod go run .
+)
+fi
+
+if want rust; then
+echo "--- rust ($MODE)"
+cp -R "$HERE/rust" "$WORK/rust"
+(
+cd "$WORK/rust"
+if [ "$MODE" = published ]; then
+  sed -i.bak "s|^kosha-client = .*|kosha-client = \"=$RUST_VERSION\"|" Cargo.toml && rm -f Cargo.toml.bak
+else
+  sed -i.bak "s|^kosha-client = .*|kosha-client = { path = \"$CLIENTS/rust\" }|" Cargo.toml && rm -f Cargo.toml.bak
+fi
+cargo run --quiet
 )
 fi
 echo "quickstarts passed: $SDKS ($MODE)"

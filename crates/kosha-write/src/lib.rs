@@ -69,6 +69,11 @@ struct NamespaceState {
     recovered: Vec<(u64, kosha_core::WalRecord)>,
     recovered_deletes: HashSet<DocumentId>,
     replay_required: bool,
+    /// True when `buffer` contains at least one document whose id also lives
+    /// in a flushed or currently-flushing segment (Phase V.1 buffered upserts).
+    /// Cleared when a flush pass tombstones the superseded locations atomically
+    /// with the new segment.
+    buffered_upserts_pending: bool,
     /// The manifest as last handed to a search, with what it was built
     /// from — see [`Indexer::manifest_shared`].
     shared_manifest: Option<(ManifestStamp, Arc<Manifest>)>,
@@ -326,6 +331,7 @@ impl NamespaceState {
             recovered: Vec::new(),
             recovered_deletes: HashSet::new(),
             replay_required: false,
+            buffered_upserts_pending: false,
             shared_manifest: None,
             snapshots: Vec::new(),
             committed: CommittedRefs::default(),
@@ -520,8 +526,8 @@ pub struct Indexer {
     data_dir: PathBuf,
     flush_threshold: usize,
     bm25_params: Bm25Params,
-    /// Write-Ahead Log for durability
-    wal: crate::wal::WalWriter,
+    /// Write-Ahead Log for durability (single or striped across namespaces, Phase V.2)
+    wal: crate::wal::StripedWalWriter,
     /// Whether WAL is enabled
     wal_enabled: bool,
     namespaces: Mutex<HashMap<NamespaceId, Arc<NamespaceHandle>>>,
@@ -554,6 +560,11 @@ pub struct Indexer {
     /// `0` (the default) never. `KOSHA_DOC_REORDER_COMPACTION_MAX_DOCS`;
     /// see [`kosha_segment::reorder::compaction_max_docs_from_env`].
     doc_reorder_compaction_max_docs: u64,
+    /// When true (Phase V.1), `index_documents` absorbs ID-colliding upserts
+    /// into the namespace write buffer and tombstones superseded flushed
+    /// copies atomically at flush time instead of bypassing the buffer into a
+    /// synchronous `-upsert-` segment.
+    buffered_upserts: bool,
 }
 
 impl Indexer {
@@ -567,7 +578,7 @@ impl Indexer {
             crate::wal::GroupCommitConfig::from_env(),
         )
         .expect("WAL recovery failed");
-        Self::with_wal_writer(data_dir, wal, records)
+        Self::with_wal_writer(data_dir, crate::wal::StripedWalWriter::single(wal), records)
     }
 
     /// An indexer whose WAL lives in `store` instead of `data_dir/_wal`
@@ -580,16 +591,46 @@ impl Indexer {
         data_dir: PathBuf,
         store: Arc<dyn crate::wal::WalStore>,
     ) -> Result<Self, KoshaError> {
+        Self::with_wal_stores(data_dir, vec![store])
+    }
+
+    /// An indexer whose WAL is partitioned across `stores.len()` independent
+    /// stripes (`KOSHA_WAL_STRIPES`, Phase V.2). When `stores.len() == 1`,
+    /// this is identical to [`Self::with_wal_store`]. When `stores.len() > 1`,
+    /// namespaces hash deterministically to stripes so up to `N` S3 WAL PUTs
+    /// execute concurrently across namespaces.
+    pub fn with_wal_stores(
+        data_dir: PathBuf,
+        stores: Vec<Arc<dyn crate::wal::WalStore>>,
+    ) -> Result<Self, KoshaError> {
+        Self::with_wal_stores_and_config(
+            data_dir,
+            stores,
+            crate::wal::GroupCommitConfig::from_env(),
+        )
+    }
+
+    /// Like [`Self::with_wal_stores`] with an explicit [`crate::wal::GroupCommitConfig`].
+    pub fn with_wal_stores_and_config(
+        data_dir: PathBuf,
+        stores: Vec<Arc<dyn crate::wal::WalStore>>,
+        config: crate::wal::GroupCommitConfig,
+    ) -> Result<Self, KoshaError> {
+        assert!(
+            !stores.is_empty(),
+            "with_wal_stores requires at least one store"
+        );
         std::fs::create_dir_all(&data_dir)?;
-        crate::object_wal::migrate_local_wal(&data_dir.join("_wal"), store.as_ref())?;
-        let (wal, records) =
-            crate::wal::WalWriter::open(store, crate::wal::GroupCommitConfig::from_env())?;
+        if stores.len() == 1 {
+            crate::object_wal::migrate_local_wal(&data_dir.join("_wal"), stores[0].as_ref())?;
+        }
+        let (wal, records) = crate::wal::StripedWalWriter::open(stores, config)?;
         Ok(Self::with_wal_writer(data_dir, wal, records))
     }
 
     fn with_wal_writer(
         data_dir: PathBuf,
-        wal: crate::wal::WalWriter,
+        wal: crate::wal::StripedWalWriter,
         records: crate::wal::RecoveredRecords,
     ) -> Self {
         let idx = Self {
@@ -608,6 +649,7 @@ impl Indexer {
             instance: uuid::Uuid::new_v4().simple().to_string(),
             doc_reorder: kosha_segment::DocReorder::from_env(),
             doc_reorder_compaction_max_docs: kosha_segment::reorder::compaction_max_docs_from_env(),
+            buffered_upserts: false,
         };
 
         // Recover un-flushed documents from WAL on startup.
@@ -664,6 +706,14 @@ impl Indexer {
 
     pub fn with_flush_threshold(mut self, threshold: usize) -> Self {
         self.flush_threshold = threshold;
+        self
+    }
+
+    /// Enable buffered upserts (Phase V.1): ID-colliding writes stay in the
+    /// write buffer and tombstone superseded flushed locations atomically on
+    /// flush instead of forcing a synchronous `-upsert-` segment build.
+    pub fn with_buffered_upserts(mut self, enabled: bool) -> Self {
+        self.buffered_upserts = enabled;
         self
     }
 
@@ -808,7 +858,7 @@ impl Indexer {
             namespace,
             &self.data_dir,
             self.wal_enabled,
-            &self.wal,
+            self.wal.stripe_for(namespace),
         )?;
         // First compute every match; read failure must not leave a partial
         // deletion in memory that the caller was told failed.
@@ -859,7 +909,7 @@ impl Indexer {
                 .append_delete(namespace, deleted_ids.into_iter().collect())?;
             state.wal_sequence = state.wal_sequence.max(lsn);
             state.manifest.wal_checkpoint = state.wal_sequence;
-            state.manifest.wal_origin = Some(self.wal.origin().to_owned());
+            state.manifest.wal_origin = Some(self.wal.origin_for(namespace).to_owned());
         }
         for (segment, matching) in changes {
             if !matching.is_empty() {
@@ -952,11 +1002,30 @@ impl Indexer {
 
     /// The latest committed fields of each of `ids` that has a live
     /// version: the newest buffered copy, else the newest live segment copy
+    /// Latest committed fields for each id in `ids` that is live in `namespace`
     /// (conditional writes, #729).
     pub fn latest_fields(
         &self,
         namespace: &NamespaceId,
         ids: &[DocumentId],
+    ) -> Result<HashMap<DocumentId, Vec<kosha_core::Field>>, KoshaError> {
+        self.latest_fields_for(namespace, ids, None)
+    }
+
+    /// Optimized variant of [`Self::latest_fields`] for conditional writes
+    /// (Phase V.1):
+    /// - Resolves buffered docs first, then snapshots flushed `(SegmentId, PathBuf, doc_seq)`
+    ///   locations under `handle.state` and **releases `handle.state` before segment I/O**.
+    /// - Groups lookups by `SegmentId` so each segment is opened at most **once** per batch.
+    /// - When `needed_field` is `Some(field)`, attempts O(log N) columnar lookup via
+    ///   [`kosha_segment::SegmentReader::condition_field_values`] first, falling back to
+    ///   `page_doc_record(seq, needs_vectors, &mut spans)` (skipping `doc_vectors.bin` unless
+    ///   `field` is a vector column) instead of decompressing full records with vectors per doc.
+    pub fn latest_fields_for(
+        &self,
+        namespace: &NamespaceId,
+        ids: &[DocumentId],
+        needed_field: Option<&str>,
     ) -> Result<HashMap<DocumentId, Vec<kosha_core::Field>>, KoshaError> {
         let mut found: HashMap<DocumentId, Vec<kosha_core::Field>> = HashMap::new();
         if ids.is_empty() {
@@ -964,41 +1033,122 @@ impl Indexer {
         }
         let wanted: HashSet<&DocumentId> = ids.iter().collect();
         let handle = self.ns_handle(namespace);
-        let mut state = handle.state.lock().unwrap();
-        if let Some(buf) = state.buffer.as_ref() {
-            for doc in buf.documents.iter().rev() {
-                if wanted.contains(&doc.id) && !found.contains_key(&doc.id) {
-                    found.insert(doc.id.clone(), doc.fields.clone());
+
+        // Phase 1: check buffered writes and snapshot flushed locations under `handle.state`,
+        // then release the lock before opening any segment on disk.
+        let mut by_segment: HashMap<SegmentId, (PathBuf, Vec<(DocumentId, u32)>)> = HashMap::new();
+        {
+            let mut state = handle.state.lock().unwrap();
+            if let Some(buf) = state.buffer.as_ref() {
+                for doc in buf.documents.iter().rev() {
+                    if wanted.contains(&doc.id) && !found.contains_key(&doc.id) {
+                        let fields = match needed_field {
+                            Some(name) => doc
+                                .fields
+                                .iter()
+                                .rev()
+                                .find(|f| f.name == name)
+                                .cloned()
+                                .into_iter()
+                                .collect(),
+                            None => doc.fields.clone(),
+                        };
+                        found.insert(doc.id.clone(), fields);
+                    }
                 }
             }
-        }
-        // Acknowledged documents a background flush is turning into a
-        // segment: no longer in the buffer, not yet in the manifest.
-        for doc in state
-            .flushing_docs
-            .iter()
-            .rev()
-            .flat_map(|c| c.iter().rev())
-        {
-            if wanted.contains(&doc.id) && !found.contains_key(&doc.id) {
-                found.insert(doc.id.clone(), doc.fields.clone());
+            if found.len() == wanted.len() {
+                return Ok(found);
+            }
+            // Check in-flight flushing_docs too (still newer than flushed segments).
+            for chunk in state.flushing_docs.iter().rev() {
+                for doc in chunk.iter().rev() {
+                    if wanted.contains(&doc.id) && !found.contains_key(&doc.id) {
+                        let fields = match needed_field {
+                            Some(name) => doc
+                                .fields
+                                .iter()
+                                .rev()
+                                .find(|f| f.name == name)
+                                .cloned()
+                                .into_iter()
+                                .collect(),
+                            None => doc.fields.clone(),
+                        };
+                        found.insert(doc.id.clone(), fields);
+                    }
+                }
+            }
+            if found.len() == wanted.len() {
+                return Ok(found);
+            }
+            Self::ensure_id_index_in(&mut state, namespace, &self.data_dir)?;
+            let mut seen = HashSet::new();
+            for id in ids {
+                if found.contains_key(id)
+                    || state.recovered_deletes.contains(id)
+                    || !seen.insert(id)
+                {
+                    continue;
+                }
+                let Some((seg, seq)) = Self::live_upsert_locations(&state, id).next_back() else {
+                    continue;
+                };
+                let entry = by_segment.entry(seg.clone()).or_insert_with(|| {
+                    (
+                        state.manifest.segment_dir(&self.data_dir, namespace, seg),
+                        Vec::new(),
+                    )
+                });
+                entry.1.push((id.clone(), *seq));
             }
         }
-        if found.len() == wanted.len() {
-            return Ok(found);
-        }
-        Self::ensure_id_index_in(&mut state, namespace, &self.data_dir)?;
-        for id in ids {
-            if found.contains_key(id) || state.recovered_deletes.contains(id) {
-                continue;
-            }
-            let Some((seg, seq)) = Self::live_upsert_locations(&state, id).next_back() else {
-                continue;
-            };
-            let path = state.manifest.segment_dir(&self.data_dir, namespace, seg);
+
+        // Phase 2 (state unlocked): open each referenced segment once.
+        for (_seg_id, (path, targets)) in by_segment {
             let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
-            if let Some(record) = reader.doc_record_full(*seq)? {
-                found.insert(id.clone(), record.fields);
+            let mut fallback_indices: Vec<usize> = Vec::new();
+            if let Some(field_name) = needed_field {
+                let seqs: Vec<u32> = targets.iter().map(|(_, seq)| *seq).collect();
+                if let Some(values) = reader.condition_field_values(field_name, &seqs)? {
+                    for (idx, val) in values.into_iter().enumerate() {
+                        if let Some(field) = val {
+                            found.insert(targets[idx].0.clone(), vec![field]);
+                        } else {
+                            // Fall back on None to preserve exact semantics for
+                            // store-only, malformed, or truncated text fields.
+                            fallback_indices.push(idx);
+                        }
+                    }
+                } else {
+                    fallback_indices.extend(0..targets.len());
+                }
+            } else {
+                fallback_indices.extend(0..targets.len());
+            }
+
+            if !fallback_indices.is_empty() {
+                let load_vectors = match needed_field {
+                    Some(name) => reader.page_reads_doc_vectors(|f| f == name),
+                    None => true,
+                };
+                let mut spans = kosha_segment::PageSpans::default();
+                for idx in fallback_indices {
+                    let (ref id, seq) = targets[idx];
+                    if let Some(record) = reader.page_doc_record(seq, load_vectors, &mut spans)? {
+                        let fields = match needed_field {
+                            Some(name) => record
+                                .fields
+                                .into_iter()
+                                .rev()
+                                .find(|f| f.name == name)
+                                .into_iter()
+                                .collect(),
+                            None => record.fields,
+                        };
+                        found.insert(id.clone(), fields);
+                    }
+                }
             }
         }
         Ok(found)
@@ -1253,7 +1403,9 @@ impl Indexer {
             if state.id_index.is_none() {
                 continue;
             }
-            if Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)? {
+            let mut collides =
+                Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)?;
+            if collides && !self.buffered_upserts {
                 drop(state);
                 drop(writes);
                 return self.upsert_documents(namespace, documents, false);
@@ -1270,14 +1422,21 @@ impl Indexer {
                 state.wal_sequence = state.wal_sequence.max(lsn);
                 // A flush may have taken a buffered copy of one of these
                 // ids meanwhile. The record is durable (replay is
-                // last-write-wins), so publish through the upsert path.
+                // last-write-wins), so either publish through the upsert path
+                // or mark buffered upserts pending for the next flush pass.
                 if Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)? {
-                    drop(state);
-                    drop(writes);
-                    return self.upsert_documents(namespace, documents, false);
+                    if !self.buffered_upserts {
+                        drop(state);
+                        drop(writes);
+                        return self.upsert_documents(namespace, documents, false);
+                    }
+                    collides = true;
                 }
             }
 
+            if collides {
+                state.buffered_upserts_pending = true;
+            }
             if let Some(buf) = state.buffer.as_mut() {
                 buf.documents.retain(|doc| !id_set.contains(&doc.id));
             }
@@ -1464,7 +1623,7 @@ impl Indexer {
         // Crash-point seam (#257): the replacement segment is on disk; the
         // old copies are not tombstoned yet.
         fail::fail_point!("upsert.segment_written");
-        let origin = self.wal.origin().to_owned();
+        let origin = self.wal.origin_for(&namespace).to_owned();
         let mut state = handle.state.lock().unwrap();
         let ids: HashSet<_> = replacements.iter().map(|doc| &doc.id).collect();
         if let Some(buffer) = state.buffer.as_mut() {
@@ -1712,15 +1871,21 @@ impl Indexer {
         wal_origin: &str,
         checkpoint: u64,
     ) -> Result<(), KoshaError> {
-        if self.wal_enabled && wal_origin == self.wal.origin() && checkpoint > 0 {
+        if self.wal_enabled && wal_origin == self.wal.origin_for(namespace) && checkpoint > 0 {
             self.wal.clear_through(namespace, checkpoint)?;
         }
         Ok(())
     }
 
-    /// The origin UUID of this indexer's local/configured WAL writer.
+    /// The origin UUID of this indexer's primary WAL stripe (the sole WAL
+    /// origin when `KOSHA_WAL_STRIPES=1`).
     pub fn wal_origin(&self) -> &str {
-        self.wal.origin()
+        self.wal.primary_origin()
+    }
+
+    /// The origin UUID of the WAL stripe assigned to `namespace`.
+    pub fn wal_origin_for(&self, namespace: &NamespaceId) -> &str {
+        self.wal.origin_for(namespace)
     }
 
     /// One leader's snapshot -> segment-write I/O -> manifest-commit cycle
@@ -1754,16 +1919,26 @@ impl Indexer {
         handle: &NamespaceHandle,
         wal_origin_override: Option<&str>,
     ) -> Result<(), KoshaError> {
-        let _recovery_compact = if self.needs_recovery_hydration(namespace) {
+        // Lock order is always `compact` -> `mutation` -> `state`. Acquire
+        // `compact` whenever recovery OR buffered upserts will tombstone
+        // existing flushed locations so compaction cannot move them mid-flush.
+        let mut _recovery_compact = if self.needs_recovery_hydration(namespace)
+            || handle.state.lock().unwrap().buffered_upserts_pending
+        {
             Some(handle.compact.lock().unwrap())
         } else {
             None
         };
-        let _mutation = handle.mutation.lock().unwrap();
+        let mut _mutation = handle.mutation.lock().unwrap();
+        if _recovery_compact.is_none() && handle.state.lock().unwrap().buffered_upserts_pending {
+            drop(_mutation);
+            _recovery_compact = Some(handle.compact.lock().unwrap());
+            _mutation = handle.mutation.lock().unwrap();
+        }
         let recovery = self.prepare_recovery(namespace, handle)?;
         let origin = wal_origin_override
             .map(str::to_owned)
-            .unwrap_or_else(|| self.wal.origin().to_owned());
+            .unwrap_or_else(|| self.wal.origin_for(namespace).to_owned());
         // Phase 1 (state locked, cheap): snapshot whatever's buffered and
         // split it into chunks, each with its own reserved SegmentId.
         // Released immediately after — concurrent index_documents calls for
@@ -1772,7 +1947,7 @@ impl Indexer {
         // what keeps concurrent segment IDs collision-free: by the time
         // phase 2 spawns writer threads, every chunk already owns a
         // distinct, already-incremented counter value.
-        let (chunks, checkpoint, analysis) = {
+        let (chunks, checkpoint, analysis, upsert_tombstones) = {
             let mut state = handle.state.lock().unwrap();
             let checkpoint = state.wal_sequence;
             let analysis = state.manifest.analysis_config();
@@ -1781,6 +1956,29 @@ impl Indexer {
                 .as_ref()
                 .map(|b| b.documents.iter().map(|doc| doc.id.clone()).collect())
                 .unwrap_or_default();
+            let mut upsert_tombstones: HashMap<SegmentId, HashSet<u32>> = HashMap::new();
+            if state.buffered_upserts_pending {
+                Self::ensure_id_index_in(&mut state, namespace, &self.data_dir)?;
+                if let Some(index) = state.id_index.as_ref() {
+                    for id in &state.flushing_ids {
+                        if let Some(locs) = index.get(id) {
+                            for (seg, seq) in locs {
+                                let dead = state
+                                    .tombstones
+                                    .get(seg)
+                                    .is_some_and(|set| set.contains(seq));
+                                if !dead {
+                                    upsert_tombstones
+                                        .entry(seg.clone())
+                                        .or_default()
+                                        .insert(*seq);
+                                }
+                            }
+                        }
+                    }
+                }
+                state.buffered_upserts_pending = false;
+            }
             let chunks: Vec<_> = Self::take_flush_chunks_in(
                 &mut state,
                 self.max_concurrent_flush_writers,
@@ -1792,7 +1990,7 @@ impl Indexer {
             // Still unindexed until phase 3 commits them (#255).
             state.flushing_docs = chunks.iter().map(|(docs, _, _)| Arc::clone(docs)).collect();
             state.tail_epoch += 1;
-            (chunks, checkpoint, analysis)
+            (chunks, checkpoint, analysis, upsert_tombstones)
         };
         // Scheduling seam (#257): the buffer is snapshotted, nothing is
         // written yet.
@@ -1895,6 +2093,9 @@ impl Indexer {
             );
             failed_docs.append(&mut buf.documents);
             buf.documents = dedupe_documents_last_wins(failed_docs);
+            if !upsert_tombstones.is_empty() {
+                state.buffered_upserts_pending = true;
+            }
             state.flushing_ids.clear();
             return Err(error);
         }
@@ -1913,6 +2114,12 @@ impl Indexer {
         {
             let mut state = handle.state.lock().unwrap();
             Self::commit_recovery(&mut state, recovery);
+            if !upsert_tombstones.is_empty() {
+                for (seg, seqs) in upsert_tombstones {
+                    state.tombstones.entry(seg).or_default().extend(seqs);
+                }
+                state.manifest.tombstones = state.tombstones.clone();
+            }
             state.flushing_ids.clear();
             state.flushing_docs.clear();
             state.tail_epoch += 1;
@@ -2597,8 +2804,8 @@ impl Indexer {
         let checkpoint_applies = manifest
             .wal_origin
             .as_deref()
-            .is_none_or(|origin| origin == self.wal.origin());
-        self.wal.advance_past(manifest.wal_checkpoint);
+            .is_none_or(|origin| origin == self.wal.origin_for(&namespace));
+        self.wal.advance_past(&namespace, manifest.wal_checkpoint);
         if checkpoint_applies {
             // Lets a later reclamation of another namespace delete group
             // files this namespace shares with it.
@@ -3623,7 +3830,7 @@ impl Indexer {
         let own_checkpoint = manifest
             .wal_origin
             .as_deref()
-            .is_none_or(|origin| origin == self.wal.origin());
+            .is_none_or(|origin| origin == self.wal.origin_for(namespace));
         if own_checkpoint {
             // WAL records replayed at startup that this commit covers are
             // durable in segments now. Without this, a namespace that had
@@ -3763,7 +3970,7 @@ impl Indexer {
         namespace: &NamespaceId,
         mut remote: Manifest,
     ) -> Result<RebaseOutcome, KoshaError> {
-        let own_origin = self.wal.origin().to_owned();
+        let own_origin = self.wal.origin_for(namespace).to_owned();
         let handle = self.ns_handle(namespace);
         // Upserts and compactions hold `compact` across their I/O and
         // commit doc locations / merge inputs read before it; swapping the
@@ -3936,7 +4143,7 @@ impl Indexer {
         manifest.carry_segment_footers_from(&state.manifest);
         manifest.carry_segment_footers_from(&remote);
         if remote.wal_origin.as_deref() == Some(own_origin.as_str()) {
-            self.wal.advance_past(remote.wal_checkpoint);
+            self.wal.advance_past(namespace, remote.wal_checkpoint);
             state.wal_sequence = state.wal_sequence.max(remote.wal_checkpoint);
         }
         let max_counter = manifest
@@ -7658,7 +7865,10 @@ mod tests {
         // object storage; here, a copy of the ingest's directory).
         copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
         let compactor = Indexer::new(compactor_dir.clone());
-        assert_ne!(Some(compactor.wal.origin().to_owned()), ingest_origin);
+        assert_ne!(
+            Some(compactor.wal.primary_origin().to_owned()),
+            ingest_origin
+        );
         compactor.restore_manifest(ns.clone(), base.clone());
         let result = compactor
             .compact_namespace_with_options(&ns, CompactOptions::full())
@@ -8107,6 +8317,141 @@ mod tests {
         let (_, next) = idx.prepare_publication(&ns).unwrap().unwrap();
         assert!(next.retired.is_empty());
         assert_eq!(idx.retired_segment_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_fields_for_columnar_matches_doc_record_full() {
+        let dir = std::env::temp_dir().join(format!("kosha-col-cond-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ns = NamespaceId("t/col".into());
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+        idx.index_documents(
+            ns.clone(),
+            vec![
+                Document {
+                    id: DocumentId("d1".into()),
+                    fields: vec![
+                        Field::text("body", "hello world"),
+                        Field::integer("version", 42),
+                        Field::float_val("score", 3.5),
+                        Field::keyword("tag", "alpha"),
+                        Field::vector("emb", vec![0.1, 0.2, 0.3, 0.4]),
+                    ],
+                },
+                Document {
+                    id: DocumentId("d2".into()),
+                    fields: vec![
+                        Field::text("body", "second doc"),
+                        Field::integer("version", 99),
+                        Field::keyword("tag", "beta"),
+                    ],
+                },
+            ],
+        )
+        .unwrap();
+        idx.flush_namespace(&ns).unwrap();
+
+        let ids = vec![
+            DocumentId("d1".into()),
+            DocumentId("d2".into()),
+            DocumentId("missing".into()),
+        ];
+        for field in ["version", "score", "tag", "body"] {
+            let full = idx.latest_fields(&ns, &ids).unwrap();
+            let fast = idx.latest_fields_for(&ns, &ids, Some(field)).unwrap();
+            assert_eq!(fast.len(), full.len(), "field={field}");
+            for id in [&ids[0], &ids[1]] {
+                let expected_val = full[id]
+                    .iter()
+                    .rev()
+                    .find(|f| f.name == field)
+                    .map(|f| &f.value);
+                let got_val = fast[id]
+                    .iter()
+                    .rev()
+                    .find(|f| f.name == field)
+                    .map(|f| &f.value);
+                assert_eq!(got_val, expected_val, "field={field} id={}", id.0);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn buffered_upserts_mask_old_copies_in_tail_and_tombstone_on_flush() {
+        let dir = std::env::temp_dir().join(format!("kosha-buf-upsert-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ns = NamespaceId("t/buf-upsert".into());
+        let idx = Indexer::new(dir.clone())
+            .with_flush_threshold(100)
+            .with_buffered_upserts(true);
+
+        // Initial flushed segment with d1 (v=1) and d2 (v=1).
+        idx.index_documents(
+            ns.clone(),
+            vec![
+                Document {
+                    id: DocumentId("d1".into()),
+                    fields: vec![Field::integer("version", 1), Field::text("body", "old")],
+                },
+                Document {
+                    id: DocumentId("d2".into()),
+                    fields: vec![Field::integer("version", 1), Field::text("body", "keep")],
+                },
+            ],
+        )
+        .unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        let segs_before = idx.manifest_cloned(&ns).unwrap().segments.len();
+        assert_eq!(segs_before, 1);
+
+        // Upsert d1 (v=2) and insert d3 (v=1): must stay buffered (no extra segment yet).
+        idx.index_documents(
+            ns.clone(),
+            vec![
+                Document {
+                    id: DocumentId("d1".into()),
+                    fields: vec![Field::integer("version", 2), Field::text("body", "new")],
+                },
+                Document {
+                    id: DocumentId("d3".into()),
+                    fields: vec![Field::integer("version", 1), Field::text("body", "fresh")],
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            idx.manifest_cloned(&ns).unwrap().segments.len(),
+            1,
+            "buffered upsert must not build a synchronous -upsert- segment"
+        );
+
+        // Unindexed tail must mask d1's old location in segment 0.
+        let tail = idx.unindexed_tail(&ns, None, None).unwrap().unwrap();
+        assert_eq!(tail.documents.len(), 2);
+        assert_eq!(
+            tail.masked.values().map(Vec::len).sum::<usize>(),
+            1,
+            "old flushed copy of d1 must be masked in unindexed tail"
+        );
+
+        // latest_fields_for must immediately observe v=2 from the buffer.
+        let latest = idx
+            .latest_fields_for(&ns, &[DocumentId("d1".into())], Some("version"))
+            .unwrap();
+        assert_eq!(latest[&DocumentId("d1".into())][0].value, "2");
+
+        // Flush commits the new segment AND tombstones the old d1 copy atomically.
+        idx.flush_namespace(&ns).unwrap();
+        let manifest = idx.manifest_cloned(&ns).unwrap();
+        assert_eq!(manifest.segments.len(), 2);
+        let old_seg = &manifest.segments[0].segment_id;
+        assert_eq!(
+            manifest.tombstones.get(old_seg).map(HashSet::len),
+            Some(1),
+            "old copy of d1 must be tombstoned on flush"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

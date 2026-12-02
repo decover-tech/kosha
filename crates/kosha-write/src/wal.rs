@@ -38,6 +38,9 @@ pub(crate) fn durable_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), 
 
 const MAGIC: u32 = 0x4B57414C;
 const VERSION: u32 = 3;
+/// v4 WAL frame: identical header to v3, payload is Zstd-compressed binary record
+/// (Phase V.2). Readers transparently decode both v3 and v4 frames.
+const VERSION_ZSTD: u32 = 4;
 /// magic + version + lsn + len + crc.
 const FRAME_HEADER: usize = 4 + 4 + 8 + 8 + 4;
 
@@ -173,6 +176,18 @@ impl WalStore for LocalWalStore {
     }
 }
 
+/// WAL payload compression (Phase V.2).
+///
+/// Configured by `KOSHA_WAL_COMPRESSION`: `"zstd"` (default, level 1),
+/// `"zstd:<level>"` (e.g. `"zstd:3"`), or `"none"` / `"off"`. Compression runs
+/// on caller threads outside the commit-leader lock, and falls back to an
+/// uncompressed v3 frame whenever compression does not shrink the record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalCompression {
+    None,
+    Zstd(i32),
+}
+
 /// Group-commit tuning. `max_delay` is how long a commit leader waits for
 /// more records once concurrent appends have been observed (the previous
 /// group held more than one record); a lone writer never waits. A group is
@@ -181,21 +196,23 @@ impl WalStore for LocalWalStore {
 pub struct GroupCommitConfig {
     pub max_delay: Duration,
     pub max_bytes: usize,
+    pub compression: WalCompression,
 }
 
 impl Default for GroupCommitConfig {
     fn default() -> Self {
         Self {
             max_delay: Duration::from_millis(2),
-            max_bytes: 4 * 1024 * 1024,
+            max_bytes: 16 * 1024 * 1024,
+            compression: WalCompression::Zstd(1),
         }
     }
 }
 
 impl GroupCommitConfig {
     /// `KOSHA_WAL_GROUP_COMMIT_MS` (default 2, `0` commits as soon as the
-    /// previous fsync finishes) and `KOSHA_WAL_GROUP_COMMIT_BYTES`
-    /// (default 4 MiB).
+    /// previous fsync finishes), `KOSHA_WAL_GROUP_COMMIT_BYTES`
+    /// (default 16 MiB), and `KOSHA_WAL_COMPRESSION` (default `zstd` level 1).
     pub fn from_env() -> Self {
         let mut config = Self::default();
         if let Some(ms) = std::env::var("KOSHA_WAL_GROUP_COMMIT_MS")
@@ -210,6 +227,21 @@ impl GroupCommitConfig {
         {
             config.max_bytes = bytes.max(1);
         }
+        if let Ok(raw) = std::env::var("KOSHA_WAL_COMPRESSION") {
+            let v = raw.trim().to_ascii_lowercase();
+            match v.as_str() {
+                "none" | "off" | "0" | "false" => config.compression = WalCompression::None,
+                "zstd" | "on" | "1" | "true" => config.compression = WalCompression::Zstd(1),
+                other => {
+                    if let Some(level) = other
+                        .strip_prefix("zstd:")
+                        .and_then(|s| s.parse::<i32>().ok())
+                    {
+                        config.compression = WalCompression::Zstd(level.clamp(1, 19));
+                    }
+                }
+            }
+        }
         config
     }
 }
@@ -218,6 +250,7 @@ struct PendingRecord {
     lsn: u64,
     namespace: NamespaceId,
     payload: Vec<u8>,
+    compressed: bool,
 }
 
 struct WriterState {
@@ -793,20 +826,23 @@ impl WalWriter {
     }
 
     pub fn append_record(&self, record: &WalRecord) -> Result<u64, KoshaError> {
-        let payload = encode_record(record);
+        let (payload, compressed) = encode_record_with_compression(record, self.config.compression);
         let state = self.state.lock().unwrap();
-        let (state, lsn) = self.enqueue(state, record.namespace.clone(), payload);
+        let (state, lsn) = self.enqueue(state, record.namespace.clone(), payload, compressed);
         self.await_commit(state, lsn)
     }
 
     /// Append several records into one commit (they land in the same file
     /// unless the group is cut by `max_bytes`). Returns their LSNs in order.
     pub fn append_records(&self, records: &[WalRecord]) -> Result<Vec<u64>, KoshaError> {
-        let payloads: Vec<_> = records.iter().map(encode_record).collect();
+        let payloads: Vec<_> = records
+            .iter()
+            .map(|r| encode_record_with_compression(r, self.config.compression))
+            .collect();
         let mut state = self.state.lock().unwrap();
         let mut lsns = Vec::with_capacity(records.len());
-        for (record, payload) in records.iter().zip(payloads) {
-            let (next, lsn) = self.enqueue(state, record.namespace.clone(), payload);
+        for (record, (payload, compressed)) in records.iter().zip(payloads) {
+            let (next, lsn) = self.enqueue(state, record.namespace.clone(), payload, compressed);
             state = next;
             lsns.push(lsn);
         }
@@ -829,6 +865,7 @@ impl WalWriter {
         mut state: MutexGuard<'a, WriterState>,
         namespace: NamespaceId,
         payload: Vec<u8>,
+        compressed: bool,
     ) -> (MutexGuard<'a, WriterState>, u64) {
         let lsn = state.next_lsn;
         state.next_lsn += 1;
@@ -837,6 +874,7 @@ impl WalWriter {
             lsn,
             namespace,
             payload,
+            compressed,
         });
         if state.leader_active && state.pending_bytes >= self.config.max_bytes {
             self.wake.notify_all();
@@ -904,7 +942,12 @@ impl WalWriter {
 
         let mut bytes = Vec::with_capacity(taken_bytes);
         for record in &batch {
-            encode_frame(&mut bytes, record.lsn, &record.payload);
+            let version = if record.compressed {
+                VERSION_ZSTD
+            } else {
+                VERSION
+            };
+            encode_frame_version(&mut bytes, record.lsn, &record.payload, version);
         }
         let last = batch[batch.len() - 1].lsn;
         // Crash-point seam (#257): nothing of this group is durable yet, and
@@ -1144,6 +1187,220 @@ impl WalWriter {
     }
 }
 
+/// Deterministic namespace-to-stripe mapping (FNV-1a 64-bit, Phase V.2).
+///
+/// Every namespace always maps to the same stripe for a given `stripes` count,
+/// keeping per-namespace LSNs strictly monotonic while letting distinct
+/// namespaces commit to object storage concurrently across `stripes` lanes.
+pub fn stripe_for_namespace(namespace: &NamespaceId, stripes: usize) -> usize {
+    if stripes <= 1 {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in namespace.0.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash as usize) % stripes
+}
+
+/// Partitioned WAL writer backed by `N >= 1` independent [`WalWriter`] stripes
+/// (Phase V.2).
+///
+/// When `N == 1`, behavior and on-disk/S3 layout are identical to a single
+/// [`WalWriter`]. When `N > 1`, each namespace hashes deterministically to one
+/// stripe so up to `N` group-commit S3 PUTs execute concurrently across
+/// namespaces while preserving strict per-namespace LSN ordering and fencing.
+pub struct StripedWalWriter {
+    stripes: Vec<WalWriter>,
+}
+
+impl StripedWalWriter {
+    pub fn single(writer: WalWriter) -> Self {
+        Self {
+            stripes: vec![writer],
+        }
+    }
+
+    /// Open `stores.len()` independent WAL stripes (`stores` must be non-empty).
+    pub fn open(
+        stores: Vec<Arc<dyn WalStore>>,
+        config: GroupCommitConfig,
+    ) -> Result<(Self, RecoveredRecords), KoshaError> {
+        assert!(
+            !stores.is_empty(),
+            "StripedWalWriter requires at least one store"
+        );
+        let mut stripes = Vec::with_capacity(stores.len());
+        let mut recovered = Vec::new();
+        for store in stores {
+            let (writer, records) = WalWriter::open(store, config.clone())?;
+            stripes.push(writer);
+            recovered.extend(records);
+        }
+        Ok((Self { stripes }, recovered))
+    }
+
+    pub fn stripe_count(&self) -> usize {
+        self.stripes.len()
+    }
+
+    pub fn primary_origin(&self) -> &str {
+        self.stripes[0].origin()
+    }
+
+    pub fn stripe_for(&self, namespace: &NamespaceId) -> &WalWriter {
+        &self.stripes[stripe_for_namespace(namespace, self.stripes.len())]
+    }
+
+    pub fn origin_for(&self, namespace: &NamespaceId) -> &str {
+        self.stripe_for(namespace).origin()
+    }
+
+    pub fn append(
+        &self,
+        namespace: &NamespaceId,
+        documents: &[Document],
+    ) -> Result<u64, KoshaError> {
+        self.stripe_for(namespace).append(namespace, documents)
+    }
+
+    pub fn append_delete(
+        &self,
+        namespace: &NamespaceId,
+        ids: Vec<DocumentId>,
+    ) -> Result<u64, KoshaError> {
+        self.stripe_for(namespace).append_delete(namespace, ids)
+    }
+
+    pub fn clear_through(
+        &self,
+        namespace: &NamespaceId,
+        checkpoint: u64,
+    ) -> Result<(), KoshaError> {
+        self.stripe_for(namespace)
+            .clear_through(namespace, checkpoint)
+    }
+
+    pub fn discard_namespace(&self, namespace: &NamespaceId) -> Result<usize, KoshaError> {
+        self.stripe_for(namespace).discard_namespace(namespace)
+    }
+
+    pub fn note_checkpoint(&self, namespace: &NamespaceId, checkpoint: u64) {
+        self.stripe_for(namespace)
+            .note_checkpoint(namespace, checkpoint);
+    }
+
+    pub fn advance_past(&self, namespace: &NamespaceId, lsn: u64) {
+        self.stripe_for(namespace).advance_past(lsn);
+    }
+
+    pub fn clear(&self) -> Result<(), KoshaError> {
+        for stripe in &self.stripes {
+            stripe.clear()?;
+        }
+        Ok(())
+    }
+}
+
+/// Read-only counterpart to [`StripedWalWriter`] for `Role::Indexer` pods
+/// (Phase V.2).
+///
+/// Discovers pending namespaces across all stripes in parallel and reads any
+/// namespace's tail exclusively from its 1/N stripe.
+pub struct StripedWalReader {
+    stripes: Vec<Option<WalReader>>,
+}
+
+impl StripedWalReader {
+    pub fn open(stores: &[Arc<dyn WalStore>]) -> Result<Self, KoshaError> {
+        let mut stripes = Vec::with_capacity(stores.len());
+        for store in stores {
+            stripes.push(WalReader::open(Arc::clone(store))?);
+        }
+        Ok(Self { stripes })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stripes.iter().all(Option::is_none)
+    }
+
+    pub fn stripe_count(&self) -> usize {
+        self.stripes.len()
+    }
+
+    pub fn origin_for(&self, namespace: &NamespaceId) -> Option<&str> {
+        let idx = stripe_for_namespace(namespace, self.stripes.len());
+        self.stripes.get(idx)?.as_ref().map(WalReader::origin)
+    }
+
+    /// Discover pending namespaces across all initialized stripes in parallel.
+    /// `checkpoints` maps `(namespace, wal_origin) -> committed wal_checkpoint`.
+    pub fn discover_pending(
+        &self,
+        checkpoints: &HashMap<(NamespaceId, String), u64>,
+    ) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
+        let active: Vec<&WalReader> = self.stripes.iter().flatten().collect();
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        let per_stripe: Vec<Result<Vec<(NamespaceId, u64)>, KoshaError>> = if active.len() == 1 {
+            let r = active[0];
+            let origin = r.origin();
+            let cp: HashMap<NamespaceId, u64> = checkpoints
+                .iter()
+                .filter(|((_, o), _)| o == origin)
+                .map(|((ns, _), &v)| (ns.clone(), v))
+                .collect();
+            vec![r.discover_pending(&cp)]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = active
+                    .into_iter()
+                    .map(|r| {
+                        scope.spawn(move || {
+                            let origin = r.origin();
+                            let cp: HashMap<NamespaceId, u64> = checkpoints
+                                .iter()
+                                .filter(|((_, o), _)| o == origin)
+                                .map(|((ns, _), &v)| (ns.clone(), v))
+                                .collect();
+                            r.discover_pending(&cp)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("WAL discovery thread panicked"))
+                    .collect()
+            })
+        };
+        let mut merged: BTreeMap<String, u64> = BTreeMap::new();
+        for res in per_stripe {
+            for (ns, lsn) in res? {
+                let entry = merged.entry(ns.0).or_insert(lsn);
+                *entry = (*entry).max(lsn);
+            }
+        }
+        Ok(merged
+            .into_iter()
+            .map(|(ns, lsn)| (NamespaceId(ns), lsn))
+            .collect())
+    }
+
+    pub fn read_namespace_tail(
+        &self,
+        namespace: &NamespaceId,
+        after: u64,
+    ) -> Result<(u64, RecoveredRecords), KoshaError> {
+        let idx = stripe_for_namespace(namespace, self.stripes.len());
+        match self.stripes.get(idx).and_then(Option::as_ref) {
+            Some(reader) => reader.read_namespace_tail(namespace, after),
+            None => Ok((after, Vec::new())),
+        }
+    }
+}
+
 /// An earlier put of this writer that landed although it reported a
 /// failure: `(key, highest LSN, (lsn, namespace) of each record)`.
 type AdoptedFile = (u64, u64, Vec<(u64, NamespaceId)>);
@@ -1246,14 +1503,38 @@ fn recover_from(store: &dyn WalStore) -> Result<Recovered, KoshaError> {
 }
 
 fn encode_frame(out: &mut Vec<u8>, lsn: u64, payload: &[u8]) {
+    encode_frame_version(out, lsn, payload, VERSION);
+}
+
+fn encode_frame_version(out: &mut Vec<u8>, lsn: u64, payload: &[u8], version: u32) {
     let lsn_bytes = lsn.to_le_bytes();
     let crc = crc32c::crc32c_append(crc32c::crc32c(&lsn_bytes), payload);
     out.extend_from_slice(&MAGIC.to_le_bytes());
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&lsn_bytes);
     out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(payload);
+}
+
+fn encode_record_with_compression(
+    record: &WalRecord,
+    compression: WalCompression,
+) -> (Vec<u8>, bool) {
+    let raw = encode_record(record);
+    match compression {
+        WalCompression::None => (raw, false),
+        WalCompression::Zstd(level) => {
+            // Skip compression for tiny records where zstd framing cannot win.
+            if raw.len() < 128 {
+                return (raw, false);
+            }
+            match zstd::bulk::compress(&raw, level) {
+                Ok(compressed) if compressed.len() < raw.len() => (compressed, true),
+                _ => (raw, false),
+            }
+        }
+    }
 }
 
 const VALUE_STRING: u8 = 0;
@@ -1424,7 +1705,7 @@ fn decode_frames(data: &[u8], file_lsn: u64) -> Result<DecodedFile, KoshaError> 
     if u32::from_le_bytes(data[..4].try_into().unwrap()) != MAGIC {
         return Err(invalid("invalid WAL magic"));
     }
-    if version != VERSION {
+    if version != VERSION && version != VERSION_ZSTD {
         // v1/v2: a whole file is one unit and takes the file's LSN.
         return match decode_file(data) {
             Ok(records) => Ok(DecodedFile {
@@ -1454,7 +1735,8 @@ fn decode_frames(data: &[u8], file_lsn: u64) -> Result<DecodedFile, KoshaError> 
         if u32_value(&mut header)? != MAGIC {
             return Err(invalid("invalid WAL magic"));
         }
-        if u32_value(&mut header)? != VERSION {
+        let frame_version = u32_value(&mut header)?;
+        if frame_version != VERSION && frame_version != VERSION_ZSTD {
             return Err(invalid("mixed WAL frame versions"));
         }
         let lsn_bytes: [u8; 8] = header[..8].try_into().unwrap();
@@ -1479,7 +1761,15 @@ fn decode_frames(data: &[u8], file_lsn: u64) -> Result<DecodedFile, KoshaError> 
         previous = Some(lsn);
         // The payload is complete and checksummed: a short read inside it
         // is corruption, not a torn tail.
-        let record = decode_record(payload).map_err(|e| match e {
+        let decompressed;
+        let raw_payload = if frame_version == VERSION_ZSTD {
+            decompressed = zstd::stream::decode_all(payload)
+                .map_err(|_| invalid("corrupt zstd WAL record payload"))?;
+            decompressed.as_slice()
+        } else {
+            payload
+        };
+        let record = decode_record(raw_payload).map_err(|e| match e {
             KoshaError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
                 invalid("truncated WAL record payload")
             }
@@ -1847,6 +2137,7 @@ mod tests {
             GroupCommitConfig {
                 max_delay: Duration::from_millis(5),
                 max_bytes: 4 * 1024 * 1024,
+                ..GroupCommitConfig::default()
             },
         ));
         let barrier = Arc::new(Barrier::new(THREADS));
@@ -2291,5 +2582,93 @@ mod tests {
                 > high
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn v4_zstd_frames_roundtrip_and_mix_with_v3_frames() {
+        let dir = temp_dir("v4-zstd");
+        let ns = NamespaceId("t/zstd".into());
+        let big_doc = Document {
+            id: DocumentId("big-1".into()),
+            fields: vec![
+                Field::text("body", "contract indemnity deposition ".repeat(64)),
+                Field::integer("version", 7),
+                Field::vector("emb", vec![0.125; 64]),
+            ],
+        };
+        let wal_zstd = WalWriter::with_config(
+            dir.clone(),
+            GroupCommitConfig {
+                compression: WalCompression::Zstd(1),
+                ..GroupCommitConfig::default()
+            },
+        );
+        let lsn1 = wal_zstd
+            .append(&ns, std::slice::from_ref(&big_doc))
+            .unwrap();
+        drop(wal_zstd);
+
+        // Reopen with compression disabled and append an uncompressed v3 frame.
+        let wal_plain = WalWriter::with_config(
+            dir.clone(),
+            GroupCommitConfig {
+                compression: WalCompression::None,
+                ..GroupCommitConfig::default()
+            },
+        );
+        let lsn2 = wal_plain.append(&ns, &[doc("plain-2")]).unwrap();
+        assert!(lsn2 > lsn1);
+        drop(wal_plain);
+
+        // Recovery must decode both v4 (zstd) and v3 (plain) files seamlessly.
+        let recovered = WalWriter::recover_sequenced(&dir).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].0, lsn1);
+        assert_eq!(recovered[0].1.documents[0].id.0, "big-1");
+        assert_eq!(recovered[1].0, lsn2);
+        assert_eq!(recovered[1].1.documents[0].id.0, "plain-2");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn striped_wal_writer_and_reader_discover_and_recover_across_stripes() {
+        use crate::object_wal::{MemoryObjectBackend, ObjectWalStore, WalObjectBackend};
+
+        let backend: Arc<dyn WalObjectBackend> = Arc::new(MemoryObjectBackend::new());
+        let stores: Vec<Arc<dyn WalStore>> = (0..4)
+            .map(|i| {
+                Arc::new(ObjectWalStore::new(Arc::clone(&backend), &format!("w-s{i}")).unwrap())
+                    as Arc<dyn WalStore>
+            })
+            .collect();
+        let (writer, initial) =
+            StripedWalWriter::open(stores.clone(), GroupCommitConfig::default()).unwrap();
+        assert!(initial.is_empty());
+
+        let namespaces: Vec<NamespaceId> = (0..8)
+            .map(|i| NamespaceId(format!("tenant/ns-{i}")))
+            .collect();
+        for (i, ns) in namespaces.iter().enumerate() {
+            let lsn = writer.append(ns, &[doc(&format!("d-{i}"))]).unwrap();
+            assert_eq!(
+                lsn,
+                writer.append(ns, &[doc(&format!("d-{i}-b"))]).unwrap() - 1
+            );
+        }
+
+        let reader = StripedWalReader::open(&stores).unwrap();
+        let pending = reader.discover_pending(&HashMap::new()).unwrap();
+        assert_eq!(pending.len(), namespaces.len());
+        for (i, ns) in namespaces.iter().enumerate() {
+            let (_, records) = reader.read_namespace_tail(ns, 0).unwrap();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].1.documents[0].id.0, format!("d-{i}"));
+            assert_eq!(records[1].1.documents[0].id.0, format!("d-{i}-b"));
+        }
+
+        // Reopen recovers all records across all 4 stripes.
+        let (_reopened, recovered) =
+            StripedWalWriter::open(stores, GroupCommitConfig::default()).unwrap();
+        assert_eq!(recovered.len(), namespaces.len() * 2);
     }
 }
