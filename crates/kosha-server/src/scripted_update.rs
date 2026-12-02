@@ -120,12 +120,10 @@ fn source_to_fields(source: &Map<String, Value>, original: &[Field]) -> Vec<Fiel
             changed.insert(name.clone(), value.clone());
         }
     }
-    // A scalar that became a list (or the reverse) is typed by its new shape.
+    // A scalar that became a list is typed by its new shape; a list that
+    // became a string keeps its type (a keyword list stays a keyword).
     for (name, value) in &changed {
-        if before
-            .get(name)
-            .is_some_and(|b| b.is_array() != value.is_array())
-        {
+        if value.is_array() && before.get(name).is_some_and(|b| !b.is_array()) {
             types.remove(name);
         }
     }
@@ -566,6 +564,12 @@ mod tests {
         assert_eq!(
             source_to_fields(&replaced, &scalar)[0].field_type,
             FieldType::Vector
+        );
+        let tags = [f("tags", FieldType::Keyword, "[\"a\",\"b\"]")];
+        let one = Map::from_iter([("tags".to_string(), json!("a"))]);
+        assert_eq!(
+            source_to_fields(&one, &tags)[0].field_type,
+            FieldType::Keyword
         );
         let repeated = [
             f("emb", FieldType::Keyword, "[1]"),
