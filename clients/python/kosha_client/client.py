@@ -413,6 +413,10 @@ class KoshaClient:
                 n = int(m.group(2)) * (1 if m.group(1) == "+" else -1)
                 anchor = cls._add_date(anchor, m.group(3), n)
         out = anchor.astimezone(dt.timezone.utc)
+        if bound in ("gte", "lt") and out.time() == dt.time():
+            # A lower day boundary as a bare date: a stored day value
+            # (`2024-02-01`) then compares equal to it, not before it.
+            return out.strftime("%Y-%m-%d")
         return out.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (out.microsecond // 1000)
 
     @classmethod
@@ -927,6 +931,7 @@ class KoshaClient:
             "must": [],
             "must_not": [],
             "scored_should": False,  # optional should clauses were dropped
+            "match_none": False,     # a required clause with no terms
         }
         cls._absorb(query or {}, plan, required=True)
         return plan
@@ -1126,6 +1131,10 @@ class KoshaClient:
             if what == "text":
                 if payload[0].strip():
                     plan["required_text"].append(payload)
+                elif required:
+                    # No terms: matches nothing (OpenSearch's default
+                    # `zero_terms_query: none`), not everything.
+                    plan["match_none"] = True
             else:
                 cls._set_once(plan, what, payload)
             return
@@ -1444,6 +1453,8 @@ class KoshaClient:
             depth = int(body.get("size") or 10) + int(body.get("from") or 0)
             kosha["knn"]["k"] = max(kosha["knn"]["k"], depth)
             kosha["knn"]["num_candidates"] = max(kosha["knn"]["num_candidates"], depth)
+        if plan.get("match_none"):
+            kosha["filter"] = {"bool": {"must_not": [{"match_all": {}}]}}
         if not any(kosha.get(k) for k in ("query_text", "filter", "match_phrase", "wildcard", "knn", "fuzzy")):
             # `match_all` or no query: every document, as in OpenSearch. A
             # Kosha search with neither text nor a filter matches nothing.
@@ -1935,7 +1946,9 @@ class KoshaClient:
         # (namespace, op, doc) triples in original order — response items must
         # stay aligned with the request actions for opensearchpy parsing.
         actions: list[tuple[str, str, dict]] = []
-        errors: list[dict] = []
+        # Per action, in request order: its error item, or its index in
+        # `actions` once written.
+        items: list = []
 
         # Parse the bulk body.
         lines = body if isinstance(body, list) else body.strip().split("\n")
@@ -1963,7 +1976,7 @@ class KoshaClient:
                     break
 
             if op_type == "delete":
-                errors.append(
+                items.append(
                     {
                         "delete": {
                             "_id": doc_id,
@@ -1993,7 +2006,7 @@ class KoshaClient:
                 if scripted:
                     # #724: a scripted update or upsert must never be stored
                     # as a partial document with `script` / `upsert` fields.
-                    errors.append(
+                    items.append(
                         {
                             "update": {
                                 "_index": doc_index or default_ns,
@@ -2019,6 +2032,7 @@ class KoshaClient:
                 "id": doc_id or "",
                 "fields": fields,
             }
+            items.append(len(actions))
             actions.append((doc_index or default_ns, op_type or "index", doc))
 
         # Route each document to the namespace named by its action's _index.
@@ -2042,21 +2056,21 @@ class KoshaClient:
             for doc_ns in dict.fromkeys([*docs_by_ns, *updates_by_ns]):
                 self._flush(doc_ns)
 
+        def item(entry: Any) -> dict:
+            if not isinstance(entry, int):
+                return entry
+            doc_ns, op_type, d = actions[entry]
+            return {
+                ("update" if op_type == "update" else "index"): {
+                    "_index": doc_ns,
+                    "_id": d["id"],
+                    "status": 200 if op_type == "update" else 201,
+                }
+            }
+
         return {
-            "errors": bool(errors),
-            "items": (
-                [
-                    {
-                        ("update" if op_type == "update" else "index"): {
-                            "_index": doc_ns,
-                            "_id": d["id"],
-                            "status": 200 if op_type == "update" else 201,
-                        }
-                    }
-                    for doc_ns, op_type, d in actions
-                ]
-                + errors
-            ),
+            "errors": any(not isinstance(e, int) for e in items),
+            "items": [item(e) for e in items],
         }
 
     # ── Count ──────────────────────────────────────────────────────────────

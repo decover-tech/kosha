@@ -222,10 +222,12 @@ fn finite(name: &str, v: f64) -> Result<f64, String> {
 }
 
 impl RankBySpec {
-    /// The rescore window for a request returning `max_results` hits.
-    pub fn window(&self, max_results: usize) -> usize {
+    /// The rescore window for a request whose page ends at hit `depth`
+    /// (`from + max_results`): deep enough for that page, up to the largest
+    /// accepted window, unless `window_size` sets it.
+    pub fn window(&self, depth: usize) -> usize {
         self.window_size
-            .unwrap_or(DEFAULT_RANK_BY_WINDOW.max(max_results))
+            .unwrap_or(DEFAULT_RANK_BY_WINDOW.max(depth).min(MAX_RANK_BY_WINDOW))
     }
 
     /// True when the expression depends on the time it runs at
@@ -1045,6 +1047,8 @@ mod tests {
             500,
             "never below max_results"
         );
+        assert_eq!(ok.window(250), 250, "deep enough for the page's end");
+        assert_eq!(ok.window(50_000), MAX_RANK_BY_WINDOW);
         assert!(ok.is_time_dependent());
         assert_eq!(ok.fields().collect::<Vec<_>>(), ["d", "g", "n"]);
     }
