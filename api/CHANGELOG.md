@@ -63,6 +63,13 @@ Phase T OpenSearch application compatibility.
   `wait_for_completion=false` answers once the update has run, with a task
   id whose result `_tasks` returns from the writer pod. `max_docs`, `routing`
   and `slices` are refused (#722).
+- OpenSearch-shaped scroll and point in time: `_search?scroll=`,
+  `POST`/`DELETE /opensearch/_search/scroll`,
+  `POST /opensearch/{index}/_search/point_in_time`, a `pit` search on
+  `POST /opensearch/_search`, and `DELETE /opensearch/_search/point_in_time`
+  (and `/_all`). The id carries the cursor, so it works on any server until
+  its keep-alive (at most `1d`) runs out. Pages see writes made since the
+  cursor opened, and clearing an id does not revoke it (#722).
 - `source_includes` / `source_excludes` entries may use `*` wildcards
   (`meta.*`, `*_at`), as OpenSearch `_source` filters do; before, they matched
   field names literally (#722).

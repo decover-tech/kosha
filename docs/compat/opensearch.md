@@ -40,7 +40,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | [Sort](#sort) | 2 | 2 | 0 |
 | [Paging and totals](#paging-and-totals) | 3 | 0 | 0 |
 | [Top-level search body keys](#top-level-search-body-keys) | 7 | 4 | 0 |
-| [Index and document APIs](#index-and-document-apis) | 11 | 8 | 2 |
+| [Index and document APIs](#index-and-document-apis) | 11 | 9 | 1 |
 
 ## Query DSL
 
@@ -178,7 +178,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | search | supported | The translator described by every row above; the response has the OpenSearch shape. | live | `api.search` |
 | update (doc, script, upsert, scripted_upsert) | partial | Merges a partial `doc`, or runs the script on the server, atomically per request (#719): array add/remove/de-duplicate, `if`/`else`, `ctx.op = 'noop'` (nothing is written), string methods, merging objects from `params`, `upsert`, `scripted_upsert` and `doc_as_upsert`. **Divergence:** Scripts are a sandboxed Painless subset: a construct outside it (other classes and methods, `try`, `instanceof`, stored scripts) is refused with a 400 naming it, and nothing is written. `ctx.op = 'delete'` is refused. `_version` is not tracked. | live | `api.update` |
 | delete_by_query | supported | The query must translate as a filter; a text query is refused rather than over-deleting. | live | `api.delete_by_query` |
-| update_by_query, tasks.get | partial | The script runs on the server per document, in batches of 1,000 written all-or-nothing; runs synchronously, or as a task polled with `tasks.get`. **Divergence:** The same Painless subset as `update`. Tasks live in the client process. | live | `api.update_by_query` |
-| scroll, clear_scroll | rejected (client) | `scroll` raises NotImplementedError; walk results with `search_after` (or from / size). `clear_scroll` is a no-op. | live | `api.scroll` |
+| update_by_query, tasks.get | partial | The script runs on the server per document, in batches of 1,000 written all-or-nothing; runs synchronously, or as a task polled with `tasks.get`. **Divergence:** The same Painless subset as `update`. `wait_for_completion=false` runs the update before answering; the task result is kept in memory on the writer and lost on restart. | live | `api.update_by_query` |
+| scroll, clear_scroll, create_pit, delete_pit, delete_all_pits | partial | Scroll and point-in-time ids carry their cursor, so they work on any server until their keep-alive (at most 1d) runs out. **Divergence:** Not a snapshot: later pages see writes made since the cursor opened. `clear_scroll` and `delete_pit` cannot revoke an id before it expires. | live | `api.scroll` |
 | ping | supported | True when the server answers. | live | `api.ping` |
 | delete (by id), exists, create, reindex, aliases, point in time, ... | rejected (client) | Not on KoshaClient (AttributeError). There is no delete by id (`delete_by_query` takes a filter on fields, not `_id`); copy indices with scripts/copy_es_to_kosha.py. | client | `api.not_implemented` |

@@ -272,6 +272,12 @@ class KoshaClient:
         ``rerank`` (or a ``"rerank"`` key in the body) asks the server to
         rerank the top hits with an external model; see ``rerank_spec``.
         """
+        if "scroll" in params or "pit" in (body or {}):
+            # Scroll and point-in-time cursors live on the server (#722).
+            path = "_search"
+            if "pit" not in (body or {}):
+                path = urllib.parse.quote(self._resolve_ns(index), safe="") + "/_search"
+            return self._opensearch("POST", path, body or {}, params)
         ns = self._resolve_ns(index)
         body = self._with_mapping(ns, body or {})
         # Extra HTTP headers, as in opensearch-py; `X-Request-Id` is echoed
@@ -2961,15 +2967,51 @@ class KoshaClient:
 
     # ── Scan / Scroll ──────────────────────────────────────────────────────
 
-    def scroll(self, scroll_id: str = None, scroll: str = "5m", **params):
-        """Compatibility stub — Kosha uses pagination, not scroll cursors."""
-        raise NotImplementedError(
-            "Kosha does not support scroll cursors. "
-            "Use paginated search (from/size) instead."
-        )
+    def _opensearch(self, method: str, path: str, body: Any = None, params: dict | None = None) -> Any:
+        """``method /opensearch/{path}`` on the server's OpenSearch-shaped
+        routes (#722), with ``params`` as the query string."""
+        query = {
+            k: str(v).lower() if isinstance(v, bool) else v
+            for k, v in (params or {}).items()
+            if v is not None
+        }
+        headers = query.pop("headers", None)
+        if query:
+            path += "?" + urllib.parse.urlencode(query)
+        return self._transport.request(method, "opensearch/" + path, body, headers)
 
-    def clear_scroll(self, scroll_id: str, **params):
-        """No-op — Kosha has no scroll state to clear."""
+    def scroll(self, body: dict | None = None, scroll_id: str | None = None, **params: Any) -> dict:
+        """The next page of a scroll opened by ``search(..., scroll=...)``.
+
+        The id carries the cursor, so it works on any server within its
+        ``scroll`` keep-alive; pages see writes made since the scroll opened.
+        """
+        body = dict(body or {})
+        if scroll_id is not None:
+            body["scroll_id"] = scroll_id
+        if "scroll" in params:
+            body["scroll"] = params.pop("scroll")
+        return self._opensearch("POST", "_search/scroll", body, params)
+
+    def clear_scroll(self, body: dict | None = None, scroll_id: Any = None, **params: Any) -> dict:
+        """Acknowledges ``scroll_id``. The server holds no scroll state, so
+        an id stays usable until its keep-alive runs out."""
+        body = dict(body or {})
+        if scroll_id is not None:
+            body["scroll_id"] = scroll_id
+        return self._opensearch("DELETE", "_search/scroll", body, params)
+
+    def create_pit(self, index: str | None = None, **params: Any) -> dict:
+        """Open a point in time; search it with a ``pit`` body and no index.
+        Unlike OpenSearch, it is not a snapshot: searches see later writes."""
+        ns = urllib.parse.quote(self._resolve_ns(index), safe="")
+        return self._opensearch("POST", ns + "/_search/point_in_time", None, params)
+
+    def delete_pit(self, body: dict | None = None, **params: Any) -> dict:
+        return self._opensearch("DELETE", "_search/point_in_time", body or {}, params)
+
+    def delete_all_pits(self, **params: Any) -> dict:
+        return self._opensearch("DELETE", "_search/point_in_time/_all", None, params)
 
     # ── kNN no-op (Phase 2) ────────────────────────────────────────────────
 
