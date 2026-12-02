@@ -321,7 +321,8 @@ impl SegmentReader {
 
 /// Whether the later tokens of a sequence starting at `start` sit at
 /// `start + offsets[i]`, give or take `slop` positions summed over the
-/// tokens (each at its nearest occurrence other than `start`).
+/// tokens (each at its nearest occurrence not taken by `start` or an
+/// earlier token, so a repeated query token needs a repeated occurrence).
 fn sequence_at(start: u32, rest: &[&[u32]], offsets: &[u32], slop: u32) -> bool {
     if slop == 0 {
         return rest.iter().zip(offsets).all(|(positions, &offset)| {
@@ -331,16 +332,18 @@ fn sequence_at(start: u32, rest: &[&[u32]], offsets: &[u32], slop: u32) -> bool 
         });
     }
     let mut cost: u64 = 0;
+    let mut used = vec![start];
     for (positions, &offset) in rest.iter().zip(offsets) {
         let want = i64::from(start) + i64::from(offset);
-        let Some(best) = positions
+        let Some((best, at)) = positions
             .iter()
-            .filter(|&&p| p != start)
-            .map(|&p| (i64::from(p) - want).unsigned_abs())
+            .filter(|p| !used.contains(p))
+            .map(|&p| ((i64::from(p) - want).unsigned_abs(), p))
             .min()
         else {
             return false;
         };
+        used.push(at);
         cost += best;
         if cost > u64::from(slop) {
             return false;
@@ -657,6 +660,23 @@ mod tests {
         assert_eq!(got(&reader, &seq("_all")), vec![1]);
         let all = clause(json!({"contains_tokens": {"field": "body", "tokens": ["new", "york"]}}));
         assert_eq!(got(&reader, &all), vec![0, 1]);
+    }
+
+    #[test]
+    fn sloppy_phrase_needs_an_occurrence_per_repeated_token() {
+        let dir = temp_dir("repeat");
+        let mut w = SegmentWriter::new(SegmentId("s".into()), dir.clone()).with_field_index(true);
+        w.add_document(DocumentId("a".into()), vec![Field::text("body", "go go")]);
+        w.add_document(
+            DocumentId("b".into()),
+            vec![Field::text("body", "go go go")],
+        );
+        w.finalize(Bm25Params::default()).unwrap();
+        let reader = SegmentReader::open(dir).unwrap();
+        let phrase = clause(json!({"contains_token_sequence": {
+            "field": "body", "text": "go go go", "slop": 1
+        }}));
+        assert_eq!(got(&reader, &phrase), vec![1]);
     }
 
     #[test]
