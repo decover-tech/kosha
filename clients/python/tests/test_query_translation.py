@@ -1,3 +1,4 @@
+import json
 """OpenSearch search body -> Kosha request.
 
 The rule under test throughout: a clause is either translated faithfully or
@@ -1209,3 +1210,12 @@ def test_top_hits_refuses_knn_searches():
     client = KoshaClient("http://x", namespace="ns")
     with pytest.raises(KoshaRequestError):
         client._run_top_hits({"knn": {"field": "emb", "vector": [1.0], "k": 3}}, [], {})
+
+
+def test_top_hits_keep_the_post_filter():
+    client = KoshaClient("http://x", namespace="ns")
+    sent = []
+    client._request = lambda method, path, body=None, **kw: sent.append(body) or {"results": [], "total_hits": 0}
+    search = {"query": {"match_all": {}}, "post_filter": {"term": {"s": "x"}}}
+    client._top_hits({"namespace": "ns"}, {"size": 1}, None, None, search)
+    assert "s" in json.dumps(sent[0]["filter"]), sent[0]

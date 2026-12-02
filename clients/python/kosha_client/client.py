@@ -289,9 +289,8 @@ class KoshaClient:
                 raise
         if context["top_hits"]:
             response = self._build_search_response(result, 0, context)
-            self._run_top_hits(
-                kosha_body, context["top_hits"], response, headers, body.get("query")
-            )
+            matching = {k: body[k] for k in ("query", "post_filter", "min_score") if k in body}
+            self._run_top_hits(kosha_body, context["top_hits"], response, headers, matching)
             response["took"] = int((time.monotonic() - start) * 1000)
             return response
         took_ms = int((time.monotonic() - start) * 1000)
@@ -1624,7 +1623,7 @@ class KoshaClient:
         top_hits: list[dict],
         response: dict,
         headers: Any = None,
-        query: Any = None,
+        search: dict | None = None,
     ) -> None:
         """Fill in each ``top_hits`` result of a search ``response``."""
         if "knn" in base:
@@ -1634,11 +1633,11 @@ class KoshaClient:
         aggs = response.setdefault("aggregations", {})
         for th in top_hits:
             if th["parent"] is None:
-                aggs[th["name"]] = self._top_hits(base, th["spec"], None, headers, query)
+                aggs[th["name"]] = self._top_hits(base, th["spec"], None, headers, search)
                 continue
             for bucket in (aggs.get(th["parent"]) or {}).get("buckets", []):
                 term = {"term": {th["field"]: bucket["key"]}}
-                bucket[th["name"]] = self._top_hits(base, th["spec"], term, headers, query)
+                bucket[th["name"]] = self._top_hits(base, th["spec"], term, headers, search)
 
     _TOP_HITS_DROPPED = frozenset(
         {"aggs", "max_results", "from", "sort", "source_includes", "source_excludes",
@@ -1646,17 +1645,18 @@ class KoshaClient:
     )
 
     def _top_hits(
-        self, base: dict, spec: dict, term: dict | None, headers: Any, query: Any = None
+        self, base: dict, spec: dict, term: dict | None, headers: Any, search: dict | None = None
     ) -> dict:
         """One ``top_hits`` result: the search's query (narrowed to a bucket
         by ``term``) with the aggregation's size, sort and ``_source``."""
         page = {"size": spec.get("size", 3), **{k: v for k, v in spec.items() if k != "size"}}
-        if query is not None:
-            # Planned with the aggregation's sort, not the search's: a
-            # field-sorted search drops the scoring a score-ranked page needs.
-            page["query"] = query
+        if search is not None:
+            # The search's query, post_filter and min_score, planned with the
+            # aggregation's sort, not the search's: a field-sorted search
+            # drops the scoring a score-ranked page needs.
+            page.update(search)
         shape, context = self._translate_search(page)
-        if query is not None:
+        if search is not None:
             sub = {k: v for k, v in base.items() if k in ("namespace", "consistency")}
             sub.update({k: v for k, v in shape.items() if k != "aggs"})
         else:
