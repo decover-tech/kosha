@@ -155,6 +155,34 @@ impl SegmentReader {
         Ok(keys)
     }
 
+    /// The dictionary keys starting with `key_prefix` that `keep` accepts;
+    /// `None` once more than `limit` are accepted. Unlike
+    /// [`Self::keys_with_prefix`] the cap counts matches, not candidates.
+    pub(crate) fn keys_with_prefix_matching(
+        &self,
+        key_prefix: &str,
+        limit: usize,
+        keep: impl Fn(&str) -> bool,
+    ) -> Option<Vec<String>> {
+        use kosha_core::fuzzy::SortedTerms;
+        let dict = self.term_dictionary();
+        let start = partition_point(&dict, 0, dict.term_count(), |t| t < key_prefix);
+        let mut keys = Vec::new();
+        for i in start..dict.term_count() {
+            let term = dict.term(i);
+            if !term.starts_with(key_prefix) {
+                break;
+            }
+            if keep(term) {
+                if keys.len() == limit {
+                    return None;
+                }
+                keys.push(term.to_string());
+            }
+        }
+        Some(keys)
+    }
+
     fn docs_with_prefix(&self, key_prefix: &str) -> Result<DocSet, KoshaError> {
         let mut set = DocSet::empty(self.doc_count());
         let keys = self.keys_with_prefix(key_prefix)?;
@@ -784,6 +812,29 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<FilterClause>(bad).is_err());
         }
+    }
+
+    #[test]
+    fn a_selective_wildcard_works_on_a_large_vocabulary() {
+        let dir = temp_dir("span-vocab");
+        let mut w = SegmentWriter::new(SegmentId("s".into()), dir.clone()).with_field_index(true);
+        let words: Vec<String> = (0..MAX_PREFIX_EXPANSIONS + 10)
+            .map(|i| format!("w{i}"))
+            .collect();
+        w.add_document(
+            DocumentId("a".into()),
+            vec![Field::text("body", words.join(" "))],
+        );
+        w.add_document(DocumentId("b".into()), vec![Field::text("body", "zebra")]);
+        w.finalize(Bm25Params::default()).unwrap();
+        let reader = SegmentReader::open(dir).unwrap();
+        let wildcard = |value: &str| {
+            clause(json!({"spans": {"field": "body", "query": {"wildcard": {"value": value}}}}))
+        };
+        assert_eq!(got(&reader, &wildcard("*bra")), vec![1]);
+        assert_eq!(got(&reader, &wildcard("*12345")), vec![0]);
+        let wide = reader.evaluate_filter(&wildcard("*1*")).unwrap_err();
+        assert!(wide.to_string().contains("max_expansions"));
     }
 
     #[test]
