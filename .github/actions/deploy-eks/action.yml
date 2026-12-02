@@ -28,6 +28,10 @@ inputs:
     description: "Admin credential (kosha-secret admin-bootstrap-key) for /v1/admin/*. Optional; empty leaves it out."
     required: false
     default: ""
+  kosha_gc_api_key:
+    description: "Admin credential the segment-GC CronJob sends (kosha-secret admin-api-key), e.g. a per-operator credential. Optional; empty uses kosha_admin_api_key."
+    required: false
+    default: ""
   eks_cluster_name:
     description: "Target EKS cluster name"
     required: true
@@ -193,6 +197,7 @@ runs:
         KOSHA_API_KEY: ${{ inputs.kosha_api_key }}
         KOSHA_INTERNAL_API_KEY: ${{ inputs.kosha_internal_api_key }}
         KOSHA_ADMIN_API_KEY: ${{ inputs.kosha_admin_api_key }}
+        KOSHA_GC_API_KEY: ${{ inputs.kosha_gc_api_key }}
         KOSHA_STRIPE_API_KEY: ${{ inputs.stripe_api_key }}
         KOSHA_STRIPE_WEBHOOK_SECRET: ${{ inputs.stripe_webhook_secret }}
         KOSHA_CONSOLE_SECRET_KEY: ${{ inputs.console_secret_key }}
@@ -230,6 +235,12 @@ runs:
         )
         [[ -n "$KOSHA_INTERNAL_API_KEY" ]]      && secret_args+=(--from-literal=internal-api-key="$KOSHA_INTERNAL_API_KEY")
         [[ -n "$KOSHA_ADMIN_API_KEY" ]]         && secret_args+=(--from-literal=admin-bootstrap-key="$KOSHA_ADMIN_API_KEY")
+        # The segment-GC CronJob reads admin-api-key; without it its pod never
+        # starts (CreateContainerConfigError). It is written on every deploy so
+        # this field manager keeps owning it (server-side apply would drop it
+        # from a later apply that left it out).
+        gc_key="${KOSHA_GC_API_KEY:-$KOSHA_ADMIN_API_KEY}"
+        [[ -n "$gc_key" ]]                      && secret_args+=(--from-literal=admin-api-key="$gc_key")
         [[ -n "$KOSHA_STRIPE_API_KEY" ]]        && secret_args+=(--from-literal=stripe-api-key="$KOSHA_STRIPE_API_KEY")
         [[ -n "$KOSHA_STRIPE_WEBHOOK_SECRET" ]] && secret_args+=(--from-literal=stripe-webhook-secret="$KOSHA_STRIPE_WEBHOOK_SECRET")
         [[ -n "$KOSHA_CONSOLE_SECRET_KEY" ]]    && secret_args+=(--from-literal=console-secret-key="$KOSHA_CONSOLE_SECRET_KEY")
