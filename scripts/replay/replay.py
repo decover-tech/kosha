@@ -118,8 +118,14 @@ def _scroll_ids(client: OpenSearch, body: Dict, params: Dict) -> List[str]:
 
 def _all_sources(client: OpenSearch) -> List[Tuple[str, Any]]:
     client.indices.refresh(index=INDEX)
-    r = client.search(index=INDEX, body={"query": {"match_all": {}}, "sort": [{"_id": "asc"}], "size": 10000})
-    return [(h["_id"], h["_source"]) for h in r["hits"]["hits"]]
+    out: List[Tuple[str, Any]] = []
+    body: Dict[str, Any] = {"query": {"match_all": {}}, "sort": [{"_id": "asc"}], "size": 1000}
+    while True:
+        hits = client.search(index=INDEX, body=body)["hits"]["hits"]
+        out += [(h["_id"], h["_source"]) for h in hits]
+        if len(hits) < body["size"]:
+            return out
+        body["search_after"] = [hits[-1]["_id"]]
 
 
 WRITE_COUNTS = ("result", "total", "updated", "deleted", "noops", "created")
@@ -127,6 +133,13 @@ WRITE_COUNTS = ("result", "total", "updated", "deleted", "noops", "created")
 
 def run_one(req: Dict, os_c: OpenSearch, k_c: OpenSearch) -> Tuple[str, str]:
     op, body, params = req["op"], req.get("body"), dict(req.get("params") or {})
+
+    actions = set()
+    if op == "bulk":
+        i = 0
+        while i < len(body):
+            actions.add(i)
+            i += 1 if "delete" in body[i] else 2
 
     def send(c: OpenSearch) -> Any:
         if op == "search":
@@ -138,7 +151,9 @@ def run_one(req: Dict, os_c: OpenSearch, k_c: OpenSearch) -> Tuple[str, str]:
         if op == "update":
             return c.update(index=INDEX, id=req["doc_id"], body=body, params={"refresh": "true", **params})
         if op == "bulk":
-            return c.bulk(index=INDEX, body=body, params={"refresh": "true", **params})
+            # Every action targets the replay index, whatever it was captured against.
+            lines = [{k: {f: v for f, v in m.items() if f != "_index"} for k, m in line.items()} if i in actions else line for i, line in enumerate(body)]
+            return c.bulk(index=INDEX, body=lines, params={"refresh": "true", **params})
         if op in ("update_by_query", "delete_by_query"):
             return getattr(c, op)(index=INDEX, body=body, params={"refresh": "true", **params})
         raise ValueError("unknown op %r" % op)
@@ -227,6 +242,7 @@ def main() -> int:
     p.add_argument("--corpus", help="captured requests (JSON lines); default: the synthetic corpus")
     p.add_argument("--docs", help="captured documents (JSON lines, `_id` per line)")
     p.add_argument("--accepted", default=os.path.join(HERE, "accepted.json"))
+    p.add_argument("--reset", action="store_true", help="delete an existing replay index first")
     p.add_argument("--known", default=os.path.join(HERE, "known.json"))
     p.add_argument("--out", help="write the JSON report here")
     p.add_argument("--markdown", help="write the Markdown report here")
@@ -251,6 +267,8 @@ def main() -> int:
         mappings = synthetic.MAPPINGS
         for c in (os_c, k_c):
             if c.indices.exists(index=INDEX):
+                if not args.reset:
+                    sys.exit("index %r exists; pass --reset to delete it" % INDEX)
                 c.indices.delete(index=INDEX)
             c.indices.create(index=INDEX, body={"mappings": mappings})
         docs = _load_jsonl(args.docs) if args.docs else synthetic.documents()

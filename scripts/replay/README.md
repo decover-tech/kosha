@@ -15,7 +15,8 @@ python3 scripts/replay/replay.py --spawn target/debug/kosha-server \
   --markdown replay-report.md
 ```
 
-`--host URL --api-key KEY` replays against a running server instead.
+`--host URL --api-key KEY` replays against a running server instead. Both
+engines get a `replay` index; an existing one is deleted only with `--reset`.
 
 **What is compared:** search totals and hit ids (as a set when the page
 holds every match; in order under an explicit sort, with `_source`; a

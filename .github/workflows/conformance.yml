@@ -97,7 +97,7 @@ jobs:
             -e DISABLE_INSTALL_DEMO_CONFIG=true -e "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m" \
             public.ecr.aws/opensearchproject/opensearch:2.18.0
           python scripts/replay/replay.py --opensearch http://localhost:9200 \
-            --host http://localhost:8080 --api-key sk-kosha-dev \
+            --host http://localhost:8080 --api-key sk-kosha-dev --reset \
             --out replay-report.json --markdown replay-report.md
           cat replay-report.md >> "$GITHUB_STEP_SUMMARY"
 
