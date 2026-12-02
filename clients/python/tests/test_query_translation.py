@@ -1,3 +1,4 @@
+import json
 """OpenSearch search body -> Kosha request.
 
 The rule under test throughout: a clause is either translated faithfully or
@@ -1203,3 +1204,35 @@ def test_zero_minimum_should_match_without_required_clauses_still_needs_one():
     assert shape.get("filter") or shape.get("text") or shape.get("query"), shape
     assert KoshaClient._should_need({"minimum_should_match": 0}, has_required=False) == 1
     assert KoshaClient._should_need({"minimum_should_match": 0}, has_required=True) == 0
+
+
+def test_top_hits_refuses_knn_searches():
+    client = KoshaClient("http://x", namespace="ns")
+    with pytest.raises(KoshaRequestError):
+        client._run_top_hits({"knn": {"field": "emb", "vector": [1.0], "k": 3}}, [], {})
+
+
+def test_top_hits_keep_the_post_filter():
+    client = KoshaClient("http://x", namespace="ns")
+    sent = []
+    client._request = lambda method, path, body=None, **kw: sent.append(body) or {"results": [], "total_hits": 0}
+    search = {"query": {"match_all": {}}, "post_filter": {"term": {"s": "x"}}}
+    client._top_hits({"namespace": "ns"}, {"size": 1}, None, None, search)
+    assert "s" in json.dumps(sent[0]["filter"]), sent[0]
+
+
+def test_explicit_score_sort_keeps_optional_boosts():
+    query = {"bool": {"must": [{"match": {"t": "a"}}],
+                      "should": [{"match": {"t": {"query": "b", "boost": 3}}}]}}
+    implicit, _ = KoshaClient._translate_search({"query": query})
+    explicit, _ = KoshaClient._translate_search({"query": query, "sort": [{"_score": "desc"}]})
+    assert "rank_by" in implicit
+    assert explicit.get("rank_by") == implicit["rank_by"]
+
+
+def test_top_hits_keep_the_cache_bypass():
+    client = KoshaClient("http://x", namespace="ns")
+    sent = []
+    client._request = lambda method, path, body=None, **kw: sent.append(body) or {"results": [], "total_hits": 0}
+    client._top_hits({"namespace": "ns", "no_cache": True}, {"size": 1}, None, None, {})
+    assert sent[0]["no_cache"] is True

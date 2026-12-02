@@ -289,7 +289,8 @@ class KoshaClient:
                 raise
         if context["top_hits"]:
             response = self._build_search_response(result, 0, context)
-            self._run_top_hits(kosha_body, context["top_hits"], response, headers)
+            matching = {k: body[k] for k in ("query", "post_filter", "min_score") if k in body}
+            self._run_top_hits(kosha_body, context["top_hits"], response, headers, matching)
             response["took"] = int((time.monotonic() - start) * 1000)
             return response
         took_ms = int((time.monotonic() - start) * 1000)
@@ -1420,7 +1421,8 @@ class KoshaClient:
 
         query = body.get("query") or {}
         sort = cls._extract_sort(body)
-        plan, tree = cls._plan_or_tree(query, scored=not sort and not body.get("knn"))
+        score_ranked = not sort or sort == [{"_score": {"order": "desc"}}]
+        plan, tree = cls._plan_or_tree(query, scored=score_ranked and not body.get("knn"))
         if body.get("knn"):
             # Legacy top-level form: {"knn": {field: {...}}}.
             cls._set_once(plan, "knn", cls._knn(body["knn"]))
@@ -1477,7 +1479,7 @@ class KoshaClient:
             # Kosha search with neither text nor a filter matches nothing.
             kosha["filter"] = {"match_all": {}}
 
-        if tree is not None and not sort and not plan["knn"]:
+        if tree is not None and score_ranked and not plan["knn"]:
             # Score as OpenSearch's bool does: the sum of its scoring
             # clauses. The weight-0 match_all keeps every document the
             # filter tree admits a candidate, scored or not.
@@ -1626,32 +1628,52 @@ class KoshaClient:
         return th
 
     def _run_top_hits(
-        self, base: dict, top_hits: list[dict], response: dict, headers: Any = None
+        self,
+        base: dict,
+        top_hits: list[dict],
+        response: dict,
+        headers: Any = None,
+        search: dict | None = None,
     ) -> None:
         """Fill in each ``top_hits`` result of a search ``response``."""
+        if "knn" in base:
+            # The buckets hold the search's k neighbours; a search per
+            # bucket would find other neighbours inside it.
+            raise self._unsupported("top_hits with a knn query")
         aggs = response.setdefault("aggregations", {})
         for th in top_hits:
             if th["parent"] is None:
-                aggs[th["name"]] = self._top_hits(base, th["spec"], None, headers)
+                aggs[th["name"]] = self._top_hits(base, th["spec"], None, headers, search)
                 continue
             for bucket in (aggs.get(th["parent"]) or {}).get("buckets", []):
                 term = {"term": {th["field"]: bucket["key"]}}
-                bucket[th["name"]] = self._top_hits(base, th["spec"], term, headers)
+                bucket[th["name"]] = self._top_hits(base, th["spec"], term, headers, search)
 
     _TOP_HITS_DROPPED = frozenset(
         {"aggs", "max_results", "from", "sort", "source_includes", "source_excludes",
          "search_after", "collapse", "highlight", "rerank", "exact_total_hits", "total_hits_cap"}
     )
 
-    def _top_hits(self, base: dict, spec: dict, term: dict | None, headers: Any) -> dict:
+    def _top_hits(
+        self, base: dict, spec: dict, term: dict | None, headers: Any, search: dict | None = None
+    ) -> dict:
         """One ``top_hits`` result: the search's query (narrowed to a bucket
         by ``term``) with the aggregation's size, sort and ``_source``."""
         page = {"size": spec.get("size", 3), **{k: v for k, v in spec.items() if k != "size"}}
+        if search is not None:
+            # The search's query, post_filter and min_score, planned with the
+            # aggregation's sort, not the search's: a field-sorted search
+            # drops the scoring a score-ranked page needs.
+            page.update(search)
         shape, context = self._translate_search(page)
-        sub = {k: v for k, v in base.items() if k not in self._TOP_HITS_DROPPED}
-        sub.update(
-            {k: shape[k] for k in ("max_results", "from", "sort", "source_includes", "source_excludes") if k in shape}
-        )
+        if search is not None:
+            sub = {k: v for k, v in base.items() if k in ("namespace", "consistency", "no_cache")}
+            sub.update({k: v for k, v in shape.items() if k != "aggs"})
+        else:
+            sub = {k: v for k, v in base.items() if k not in self._TOP_HITS_DROPPED}
+            sub.update(
+                {k: shape[k] for k in ("max_results", "from", "sort", "source_includes", "source_excludes") if k in shape}
+            )
         sub["exact_total_hits"] = True
         if term is not None:
             sub["filter"] = {"bool": {"must": [sub["filter"], term]}} if "filter" in sub else term
