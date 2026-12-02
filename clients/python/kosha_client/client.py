@@ -2532,7 +2532,7 @@ class KoshaClient:
     ) -> dict:
         """Delete documents matching a filter query."""
         ns = self._resolve_ns(index)
-        query = body.get("query", {}) if body else {}
+        query = self._with_mapping(ns, body or {}).get("query", {})
         if not query:
             raise self._unsupported("delete_by_query without a query")
         # The whole query has to translate as a filter. A clause that cannot
