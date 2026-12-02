@@ -43,6 +43,7 @@ mod authz;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
+mod opensearch_routes;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 mod console;
 mod console_crypto;
@@ -8392,24 +8393,30 @@ fn authenticate(
         auth::Auth::Keys(store) => store,
     };
 
-    let api_key: Option<&str> = headers
+    let api_key: Option<std::borrow::Cow<'_, str>> = headers
         .get("authorization")
         .map(|v| v.as_str())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .or_else(|| headers.get("x-api-key").map(|v| v.as_str()))
+        .map(std::borrow::Cow::Borrowed)
+        // HTTP Basic, as OpenSearch clients send it: the key is the password.
+        .or_else(|| basic_password(headers).map(std::borrow::Cow::Owned))
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .map(|v| std::borrow::Cow::Borrowed(v.as_str()))
+        })
         .or_else(|| {
             // Check case-insensitively for x-api-key (raw headers may preserve case)
             headers.iter().find_map(|(k, v)| {
                 if k.eq_ignore_ascii_case("x-api-key") {
-                    Some(v.as_str())
+                    Some(std::borrow::Cow::Borrowed(v.as_str()))
                 } else {
                     None
                 }
             })
-        })
-        .map(str::trim);
+        });
 
-    match api_key {
+    match api_key.as_deref().map(str::trim) {
         Some(key) => match store.lookup(key) {
             Ok(principal) => Ok(principal),
             Err(auth::Rejected::Unknown) => Err(unauthenticated("invalid API key")),
@@ -8419,6 +8426,19 @@ fn authenticate(
             "missing API key — use Authorization: Bearer <key> or X-Api-Key header",
         )),
     }
+}
+
+/// The password of an `Authorization: Basic` header, which OpenSearch
+/// clients send (`http_auth=(user, key)`); the user name is ignored.
+fn basic_password(headers: &HashMap<String, String>) -> Option<String> {
+    use base64::Engine;
+    let encoded = headers.get("authorization")?.strip_prefix("Basic ")?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let decoded = String::from_utf8(decoded).ok()?;
+    let (_, password) = decoded.split_once(':')?;
+    Some(password.to_string()).filter(|p| !p.is_empty())
 }
 
 /// The 401 for a missing, unknown or expired key.
@@ -8432,6 +8452,14 @@ fn request_route_class(request_line: &str) -> routes::Class {
     use routes::Class::{Read, Search, Write, WriterRead};
     if let Some(route) = routes::lookup_line(request_line) {
         return route.class;
+    }
+    if let Some((op, _)) =
+        parse_method_and_path(request_line).and_then(|(m, p)| opensearch_routes::parse(m, p))
+    {
+        return match op {
+            opensearch_routes::Op::Info => Read,
+            _ => Search,
+        };
     }
     match legacy_route(request_line) {
         Some(("POST", "/index" | "/replace" | "/flush" | "/delete")) => Write,
@@ -11853,6 +11881,11 @@ const MAX_MSEARCH_QUERIES: usize = 64;
 /// How many queries a request counts as for tenant admission: the number
 /// of bodies of a batch search (#730), else 1.
 fn admitted_query_count(request_line: &str, body: &[u8]) -> u32 {
+    if let Some((opensearch_routes::Op::Msearch, _)) =
+        parse_method_and_path(request_line).and_then(|(m, p)| opensearch_routes::parse(m, p))
+    {
+        return opensearch_routes::msearch_query_count(body).clamp(1, MAX_MSEARCH_QUERIES) as u32;
+    }
     if extract_namespace(request_line, "POST /v1/namespaces/", "/msearch").is_none() {
         return 1;
     }

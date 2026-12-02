@@ -2551,6 +2551,7 @@ dependencies = [
  "kosha-cache",
  "kosha-control",
  "kosha-core",
+ "kosha-opensearch",
  "kosha-query",
  "kosha-segment",
  "kosha-write",

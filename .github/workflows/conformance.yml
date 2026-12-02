@@ -78,6 +78,15 @@ jobs:
             --admin-key sk-kosha-admin-dev \
             --out dsl-report.json
 
+      # The same cases through stock opensearch-py on the server's
+      # /opensearch routes (#722): each answer equals KoshaClient's.
+      - name: OpenSearch DSL through opensearch-py
+        run: |
+          python -m pip install opensearch-py
+          python scripts/conformance/dsl/run.py \
+            --host http://localhost:8080 --api-key sk-kosha-dev \
+            --admin-key sk-kosha-admin-dev --opensearch-py --no-write
+
       - name: Compatibility matrix is up to date
         run: |
           git diff --stat -- docs/compat/
