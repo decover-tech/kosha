@@ -58,8 +58,23 @@ pub(crate) struct FlushQueue {
 struct Queued {
     order: VecDeque<NamespaceId>,
     members: HashSet<NamespaceId>,
+    /// Queued namespaces that need only their manifest published, not
+    /// their buffer flushed (a subset of `members`).
+    publish_only: HashSet<NamespaceId>,
     /// Namespaces a worker is flushing now.
     running: HashSet<NamespaceId>,
+}
+
+/// What a worker does with a namespace it pops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pass {
+    /// Flush the write buffer into a segment, then publish.
+    Flush,
+    /// Publish the manifest only. For a manifest a write changed without
+    /// flushing (a segment rewrite on an id collision): flushing would cut
+    /// the namespace's buffer into a segment before its flush trigger, and
+    /// make buffered writes visible to eventual reads early.
+    Publish,
 }
 
 impl FlushQueue {
@@ -73,9 +88,11 @@ impl FlushQueue {
         self.workers.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Queue `namespace` unless it is already waiting.
+    /// Queue a flush of `namespace` unless one is already waiting. A
+    /// waiting publish-only pass becomes a flush.
     pub(crate) fn push(&self, namespace: &NamespaceId) {
         let mut queued = self.queue.lock().unwrap();
+        queued.publish_only.remove(namespace);
         if queued.members.insert(namespace.clone()) {
             queued.order.push_back(namespace.clone());
             drop(queued);
@@ -83,17 +100,35 @@ impl FlushQueue {
         }
     }
 
+    /// Queue a publish-only pass of `namespace` ([`Pass::Publish`]) unless
+    /// a pass of it is already waiting: a waiting flush publishes too.
+    pub(crate) fn push_publish(&self, namespace: &NamespaceId) {
+        let mut queued = self.queue.lock().unwrap();
+        if queued.members.insert(namespace.clone()) {
+            queued.publish_only.insert(namespace.clone());
+            queued.order.push_back(namespace.clone());
+            drop(queued);
+            self.ready.notify_one();
+        }
+    }
+
     /// The oldest queued namespace no worker is flushing, claimed for the
-    /// caller; blocks until there is one. Pair with [`FlushQueue::done`].
-    pub(crate) fn pop(&self) -> NamespaceId {
+    /// caller, and the pass it needs; blocks until there is one. Pair with
+    /// [`FlushQueue::done`].
+    pub(crate) fn pop(&self) -> (NamespaceId, Pass) {
         let mut queued = self.queue.lock().unwrap();
         loop {
             let running = &queued.running;
             if let Some(i) = queued.order.iter().position(|ns| !running.contains(ns)) {
                 let namespace = queued.order.remove(i).expect("index in range");
                 queued.members.remove(&namespace);
+                let pass = if queued.publish_only.remove(&namespace) {
+                    Pass::Publish
+                } else {
+                    Pass::Flush
+                };
                 queued.running.insert(namespace.clone());
-                return namespace;
+                return (namespace, pass);
             }
             queued = self.ready.wait(queued).unwrap();
         }
@@ -140,11 +175,11 @@ mod tests {
         queue.push(&b);
         queue.push(&a);
         assert_eq!(queue.len(), 2);
-        assert_eq!(queue.pop(), a);
+        assert_eq!(queue.pop().0, a);
         queue.done(&a);
         queue.push(&a);
-        assert_eq!(queue.pop(), b);
-        assert_eq!(queue.pop(), a);
+        assert_eq!(queue.pop().0, b);
+        assert_eq!(queue.pop().0, a);
         assert_eq!(queue.len(), 0);
     }
 
@@ -153,15 +188,15 @@ mod tests {
         let queue = std::sync::Arc::new(FlushQueue::default());
         let (a, b) = (NamespaceId("t/a".into()), NamespaceId("t/b".into()));
         queue.push(&a);
-        assert_eq!(queue.pop(), a);
+        assert_eq!(queue.pop().0, a);
         // `a` is queued again while a worker still flushes it; another
         // worker takes `b` and must not take `a` until `done`.
         queue.push(&a);
         queue.push(&b);
-        assert_eq!(queue.pop(), b);
+        assert_eq!(queue.pop().0, b);
         let second = {
             let queue = queue.clone();
-            std::thread::spawn(move || queue.pop())
+            std::thread::spawn(move || queue.pop().0)
         };
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!second.is_finished(), "took a namespace mid-flush");
@@ -170,6 +205,24 @@ mod tests {
         queue.done(&a);
         queue.done(&b);
         assert!(queue.idle());
+    }
+
+    #[test]
+    fn a_publish_only_pass_is_upgraded_by_a_flush_and_never_downgraded() {
+        let queue = FlushQueue::default();
+        let (a, b) = (NamespaceId("t/a".into()), NamespaceId("t/b".into()));
+        queue.push_publish(&a);
+        queue.push(&a);
+        queue.push(&b);
+        queue.push_publish(&b);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue.pop(), (a.clone(), Pass::Flush));
+        assert_eq!(queue.pop(), (b.clone(), Pass::Flush));
+        queue.push_publish(&a);
+        queue.push_publish(&a);
+        assert_eq!(queue.len(), 1);
+        queue.done(&a);
+        assert_eq!(queue.pop(), (a.clone(), Pass::Publish));
     }
 
     #[test]
