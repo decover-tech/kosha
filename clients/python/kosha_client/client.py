@@ -2482,22 +2482,48 @@ class KoshaClient:
             "Supported forms are simple assignments and params.<map>[_did] lookups."
         )
 
-    @staticmethod
-    def _unscored(query: Any) -> Any:
-        """The matches of ``query`` without its scoring: a ``function_score``
-        (without ``min_score``) only reorders, and ranking cannot be
-        combined with the ``_id`` cursor update_by_query pages by."""
-        while (
-            isinstance(query, dict)
-            and len(query) == 1
-            and isinstance(query.get("function_score"), dict)
-            and "min_score" not in query["function_score"]
-        ):
-            query = query["function_score"].get("query", {"match_all": {}})
+    _SCORE_WRAPPERS = ("function_score", "script_score")
+    _BOOL_CLAUSES = ("must", "should", "filter", "must_not")
+
+    @classmethod
+    def _unscored(cls, query: Any) -> Any:
+        """``query`` with its score wrappers (``function_score`` /
+        ``script_score`` without ``min_score``, at any ``bool`` depth)
+        replaced by their inner query: they change the order of the
+        matches, not which documents match."""
+        if not isinstance(query, dict) or len(query) != 1:
+            return query
+        ((kind, spec),) = query.items()
+        if not isinstance(spec, dict):
+            return query
+        if kind in cls._SCORE_WRAPPERS and "min_score" not in spec:
+            return cls._unscored(spec.get("query", {"match_all": {}}))
+        if kind == "bool":
+            return {
+                "bool": {
+                    k: (
+                        [cls._unscored(q) for q in v]
+                        if isinstance(v, list)
+                        else cls._unscored(v)
+                    )
+                    if k in cls._BOOL_CLAUSES
+                    else v
+                    for k, v in spec.items()
+                }
+            }
         return query
 
     def _execute_update_by_query(self, ns: str, body: dict) -> dict:
-        query = self._unscored(body.get("query", {}))
+        given = body.get("query", {})
+        # Refuse what a search would refuse before dropping any scoring.
+        self._translate_search({"query": given})
+        query = self._unscored(given)
+        shape, _ = self._translate_search({"query": query, "sort": [{"_id": "asc"}]})
+        if "rank_by" in shape or "knn" in shape:
+            raise self._unsupported(
+                "update_by_query with a query whose matches depend on its scores "
+                "(min_score, knn)"
+            )
         script = body.get("script", {})
         lookup_field, assignments = self._compile_update_script(script)
         script_params = script.get("params", {})
