@@ -383,10 +383,7 @@ impl SegmentWriter {
     /// Whether `name` is a store-only field (#727), directly or as the
     /// `x.keyword` / `x.raw` view or nested path of one.
     fn is_store_only(&self, name: &str) -> bool {
-        self.unindexed_fields.contains(name)
-            || self
-                .unindexed_fields
-                .contains(kosha_core::base_field_name(name))
+        kosha_core::analysis::is_store_only_path(&self.unindexed_fields, name)
     }
 
     /// The footer's `analysis`: `None` when every `Text` value went
@@ -17697,7 +17694,7 @@ mod bounded_build_tests {
     #[test]
     fn store_only_fields_are_stored_but_not_indexed() {
         let analysis = AnalysisConfig {
-            unindexed: ["secret".to_string(), "rank".to_string()].into(),
+            unindexed: ["secret".to_string(), "rank".to_string(), "meta".to_string()].into(),
             ..AnalysisConfig::default()
         };
         let dir = scratch("store-only");
@@ -17711,12 +17708,14 @@ mod bounded_build_tests {
                 Field::text("secret", "hidden"),
                 Field::integer("rank", 7),
                 Field::keyword("tag", "t1"),
+                Field::text("meta.note", "nested"),
             ],
         );
         writer.finalize(Bm25Params::default()).unwrap();
         let reader = SegmentReader::open(dir.clone()).unwrap();
         assert!(reader.contains_term("visible"));
         assert!(!reader.contains_term("hidden"));
+        assert!(!reader.contains_term("nested"));
         assert!(reader.postings("hidden").is_none_or(|p| p.is_empty()));
         let field_key = kosha_core::fields::field_term_key("secret", "hidden");
         assert!(reader.postings(&field_key).is_none_or(|p| p.is_empty()));
