@@ -29,6 +29,51 @@ patches:
                 env:
                   - name: KOSHA_WAL_WRITER_ID
                     value: 4pc-ingest
+  # Disks. Prod's ingest cache is a hostPath on the node's NVMe instance store,
+  # which the prod node user data creates mode 1777; these r6i nodes have
+  # neither, so the kubelet would create it root-owned and Kosha (uid 10001)
+  # could not write it. The WAL is in S3 (KOSHA_WAL_MODE=s3), so the ingest
+  # disk is a rebuildable cache: an ephemeral encrypted gp3 volume like the
+  # query pods'. The indexer's prod class (decoverai-sc-ebs) does not exist
+  # here either.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kosha
+        namespace: kosha
+      spec:
+        template:
+          spec:
+            securityContext:
+              fsGroup: 10001
+              fsGroupChangePolicy: OnRootMismatch
+            volumes:
+              - name: cache
+                hostPath: null
+                ephemeral:
+                  volumeClaimTemplate:
+                    spec:
+                      accessModes: ["ReadWriteOnce"]
+                      storageClassName: kosha-ebs
+                      resources:
+                        requests:
+                          storage: 100Gi
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kosha-indexer
+        namespace: kosha
+      spec:
+        template:
+          spec:
+            volumes:
+              - name: cache
+                ephemeral:
+                  volumeClaimTemplate:
+                    spec:
+                      storageClassName: kosha-ebs
   # Kosha runs on the client cluster's own node group (2 x 32 GiB, tainted
   # dedicated=kosha, labelled kosha.dev/node=true), sized for its corpus
   # (about 3M chunks, a tenth of prod): requests 36 GiB in all, with room for

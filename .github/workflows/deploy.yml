@@ -24,7 +24,7 @@ on:
           - production
         default: staging
       overlay:
-        description: "Kustomize overlay (default: stage for staging, prod for production; saas = public SaaS cell in namespace kosha-saas, secrets from the <environment>-saas GitHub environment)"
+        description: "Kustomize overlay (default: stage for staging, prod for production; saas = public SaaS cell in namespace kosha-saas, secrets from the <environment>-saas GitHub environment; 4pc = the 4PC client cluster's cell, production only, secrets from the 4pc GitHub environment)"
         required: false
         type: choice
         options:
@@ -32,6 +32,7 @@ on:
           - saas
           - prod
           - stage
+          - 4pc
         default: default
       image_tag:
         description: "Image tag to deploy. Required for production: a release (v0.3.0) or main@sha256:<digest>. Blank = main for staging. Always deployed by digest."
@@ -41,15 +42,22 @@ on:
 jobs:
   deploy:
     name: Deploy to EKS (${{ inputs.environment }})
-    runs-on: ${{ inputs.environment == 'production' && 'prod-runner-kosha' || 'nonprod-runner-kosha' }}
+    # 4pc is another AWS account: GitHub-hosted, as in release.yml's deploy-4pc.
+    runs-on: ${{ inputs.overlay == '4pc' && 'ubuntu-24.04' || (inputs.environment == 'production' && 'prod-runner-kosha' || 'nonprod-runner-kosha') }}
     # The SaaS cell has its own database, keys, bucket and IRSA role, so its
     # secrets live in a separate GitHub environment (production-saas) and can
     # never be mixed with the Decover backend cell's.
-    environment: ${{ inputs.overlay == 'saas' && format('{0}-saas', inputs.environment) || inputs.environment }}
+    # The 4PC cell's secrets (another AWS account) live in the 4pc environment.
+    environment: ${{ inputs.overlay == '4pc' && '4pc' || (inputs.overlay == 'saas' && format('{0}-saas', inputs.environment) || inputs.environment) }}
     permissions:
       contents: read
       id-token: write # AWS OIDC
     steps:
+      - name: 4pc runs released images only
+        if: inputs.overlay == '4pc' && inputs.environment != 'production'
+        run: |
+          echo "::error::overlay 4pc needs environment production (released Docker Hub image)"
+          exit 1
       - uses: actions/checkout@v4
       - uses: ./.github/actions/deploy-eks
         with:
