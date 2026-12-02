@@ -1240,3 +1240,41 @@ fn absorb_bool(spec: &Map<String, Value>, plan: &mut Plan) -> Res<()> {
     }
     Ok(())
 }
+
+/// The plan's text clauses as one `(query_text, operator, fields)`. Clauses
+/// on different fields are searched over the union of those fields.
+pub fn resolve_text(plan: &Plan) -> Res<(String, Option<String>, Vec<String>)> {
+    let required = merge_text(plan.required_text.clone())?;
+    let any_of = merge_text(plan.any_text.clone())?;
+    if !required.is_empty() && !any_of.is_empty() {
+        return unsupported("text that must match combined with an OR group of text");
+    }
+    let words = |t: &Text| t.text.split_whitespace().count();
+    let join = |ts: &[Text]| {
+        ts.iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let fields_of =
+        |ts: &[Text]| merge_fields(&ts.iter().map(|t| t.fields.clone()).collect::<Vec<_>>());
+    if !any_of.is_empty() {
+        if any_of.iter().any(|t| t.operator == "and" && words(t) > 1) {
+            return unsupported("an OR group of multi-word AND clauses");
+        }
+        return Ok((join(&any_of), Some("or".into()), fields_of(&any_of)?));
+    }
+    match required.len() {
+        0 => Ok((String::new(), None, Vec::new())),
+        1 => {
+            let t = &required[0];
+            Ok((t.text.clone(), Some(t.operator.clone()), t.fields.clone()))
+        }
+        _ => {
+            if required.iter().any(|t| t.operator != "and" && words(t) > 1) {
+                return unsupported("several required text clauses where one is a multi-word OR");
+            }
+            Ok((join(&required), Some("and".into()), fields_of(&required)?))
+        }
+    }
+}
