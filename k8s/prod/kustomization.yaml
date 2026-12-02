@@ -27,6 +27,8 @@ patches:
   # Single writer with the WAL in S3.
   - path: deployment-ingest-patch.yaml
   - path: deployment-indexer-patch.yaml
+  # Indexer floor until the HPA scales on compaction backlog (#785).
+  - path: hpa-indexer-patch.yaml
   # Admin credential for /v1/admin/* (create API keys, compaction), same
   # wiring scripts/kosha_cluster.py applies. Optional: pods start without it.
   - target:
