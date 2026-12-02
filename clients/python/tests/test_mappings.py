@@ -93,6 +93,15 @@ def test_term_values_are_never_renamed_as_fields():
     }
 
 
+def test_path_terms_over_several_fields_are_refused():
+    rules = {"aliases": {}, "paths": {"path"}}
+    with pytest.raises(KoshaRequestError, match="several fields"):
+        IndexOps._rewrite_fields({"terms": {"path": ["/a"], "status": ["x"]}}, rules)
+    assert IndexOps._rewrite_fields({"term": {"path": "/a", "boost": 2}}, rules) == {
+        "term": {"path": {"value": "/a", "_kosha_tokens": True}}
+    }
+
+
 def test_get_mapping_returns_multi_fields_and_analyzers(monkeypatch):
     schema = IndexOps._schema_from_mappings(MAPPINGS, SETTINGS)
     client = KoshaClient("http://x", namespace="ns")
