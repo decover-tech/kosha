@@ -32,3 +32,27 @@
 
 # OpenAPI generation scratch and the pinned API tool binaries (make openapi)
 /build
+
+# Secrets and credentials. Never commit these; the gitleaks workflow
+# (.github/workflows/secrets.yml) and GitHub push protection back this up.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+kubeconfig*
+*.kubeconfig
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+credentials.json
+service-account*.json
+.npmrc
+.pypirc
