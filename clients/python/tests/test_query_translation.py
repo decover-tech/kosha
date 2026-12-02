@@ -1219,3 +1219,12 @@ def test_top_hits_keep_the_post_filter():
     search = {"query": {"match_all": {}}, "post_filter": {"term": {"s": "x"}}}
     client._top_hits({"namespace": "ns"}, {"size": 1}, None, None, search)
     assert "s" in json.dumps(sent[0]["filter"]), sent[0]
+
+
+def test_explicit_score_sort_keeps_optional_boosts():
+    query = {"bool": {"must": [{"match": {"t": "a"}}],
+                      "should": [{"match": {"t": {"query": "b", "boost": 3}}}]}}
+    implicit, _ = KoshaClient._translate_search({"query": query})
+    explicit, _ = KoshaClient._translate_search({"query": query, "sort": [{"_score": "desc"}]})
+    assert "rank_by" in implicit
+    assert explicit.get("rank_by") == implicit["rank_by"]

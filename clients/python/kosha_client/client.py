@@ -1412,7 +1412,8 @@ class KoshaClient:
 
         query = body.get("query") or {}
         sort = cls._extract_sort(body)
-        plan, tree = cls._plan_or_tree(query, scored=not sort and not body.get("knn"))
+        score_ranked = not sort or sort == [{"_score": {"order": "desc"}}]
+        plan, tree = cls._plan_or_tree(query, scored=score_ranked and not body.get("knn"))
         if body.get("knn"):
             # Legacy top-level form: {"knn": {field: {...}}}.
             cls._set_once(plan, "knn", cls._knn(body["knn"]))
@@ -1469,7 +1470,7 @@ class KoshaClient:
             # Kosha search with neither text nor a filter matches nothing.
             kosha["filter"] = {"match_all": {}}
 
-        if tree is not None and not sort and not plan["knn"]:
+        if tree is not None and score_ranked and not plan["knn"]:
             # Score as OpenSearch's bool does: the sum of its scoring
             # clauses. The weight-0 match_all keeps every document the
             # filter tree admits a candidate, scored or not.
