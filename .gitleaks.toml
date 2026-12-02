@@ -1,0 +1,21 @@
+# gitleaks config for .github/workflows/secrets.yml: the default rules plus an
+# allowlist for known non-secrets. Before adding to the allowlist, make sure
+# the value is fake (a doc example or test fixture). Never allowlist a real
+# credential: rotate it instead.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Documented example credentials and test fixtures"
+regexes = [
+  # AWS's published SigV4 example key pair (scripts/faults/run_faults.py test vector).
+  '''AKIAIOSFODNN7EXAMPLE''',
+  '''wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY''',
+]
+paths = [
+  # Generated API types: identifiers such as ApiKeyAuthScopes, not values.
+  '''clients/go/zz_generated_types\.go''',
+  '''clients/rust/src/generated\.rs''',
+  '''clients/typescript/src/generated/''',
+  '''api/openapi/''',
+]
