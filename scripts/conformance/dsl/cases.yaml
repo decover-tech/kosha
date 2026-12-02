@@ -207,7 +207,7 @@
     `max_gaps` is the slop of a span near; no `filter`, `analyzer`,
     `use_field` or `fuzzy` rules.
   expect:
-    translated: {filter.spans.query.near.slop: 5, filter.spans.query.near.clauses.1.or.0.wildcard.value: "w000?"}
+    translated: {filter.spans.query.near.slop: 5, filter.spans.query.near.clauses.1.or.0.wildcard.value: "W000?"}
     min_hits: 1
     oracle: false
 
