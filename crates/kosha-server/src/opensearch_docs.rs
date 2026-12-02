@@ -631,9 +631,12 @@ pub(crate) fn bulk(
         }
         match a.op {
             "index" | "create" => {
+                // A run ends before an id repeats: the existence lookup
+                // and `not_exists` see the state before the whole run.
+                let mut ids = HashSet::new();
                 let run = actions[i..]
                     .iter()
-                    .take_while(|b| b.op == a.op && b.index == a.index)
+                    .take_while(|b| b.op == a.op && b.index == a.index && ids.insert(&b.id))
                     .count();
                 let batch: Vec<(String, &Map<String, Value>)> = actions[i..i + run]
                     .iter()
