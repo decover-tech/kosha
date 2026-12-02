@@ -625,6 +625,8 @@ pub struct V1GetStatsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documents: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<V1NamespaceIngestStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_lag_seconds: Option<f64>,
@@ -839,6 +841,31 @@ pub struct V1NamespaceBranch {
     pub shared_segments: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<i64>,
+}
+
+/// A writer pod's write-path figures for one namespace since it started (#785).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1NamespaceIngestStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flushed_documents: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flushed_segments: Option<i64>,
+    /// Flush passes that wrote segments, the segments and documents they wrote,
+    /// and the last pass's time (before publication).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flushes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_flush_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_publish_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_publish_segments: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_publish_ms: Option<f64>,
+    /// Manifest publications that committed: count, last and slowest time
+    /// (upload + compare-and-swap), and the segments in the last one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publishes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

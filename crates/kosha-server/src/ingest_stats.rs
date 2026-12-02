@@ -1,0 +1,350 @@
+//! Write-path observability (#785): where a write's time goes, how big WAL
+//! group commits are, how often namespaces flush and publish, and how many
+//! segments they hold.
+//!
+//! [`WriteMetrics`] holds the Prometheus handles (registered by
+//! [`Metrics`](crate::metrics::Metrics)); [`IngestStats`] is the
+//! [`WriteObserver`] installed on the indexer, recording into those handles
+//! and keeping a small per-namespace summary for `GET
+//! /v1/namespaces/{ns}/stats`. Documented in `docs/metrics.md`.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use kosha_core::NamespaceId;
+use kosha_write::write_stats::{FlushPass, WalGroup, WriteObserver, WriteStage};
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::registry::Registry;
+
+use crate::metrics::AtomicHistogram;
+
+/// Stages of `index_into` timed in the server, around the indexer's own
+/// ([`WriteStage`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServerStage {
+    /// Making every segment of the manifest local before the write.
+    Hydrate,
+    /// Publishing the manifest after the write (upload + CAS).
+    Publish,
+    /// The whole write, from `index_into` to its answer.
+    Total,
+}
+
+impl ServerStage {
+    const ALL: [ServerStage; 3] = [Self::Hydrate, Self::Publish, Self::Total];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Hydrate => "hydrate",
+            Self::Publish => "publish",
+            Self::Total => "total",
+        }
+    }
+}
+
+/// Prometheus handles of the write path. Clones share their series.
+#[derive(Clone, Debug)]
+pub(crate) struct WriteMetrics {
+    lib_stages: [AtomicHistogram; WriteStage::ALL.len()],
+    server_stages: [AtomicHistogram; ServerStage::ALL.len()],
+    wal_persist: AtomicHistogram,
+    wal_groups: [Counter; 2],
+    wal_records: Counter,
+    wal_bytes: Counter,
+    flush_pass: AtomicHistogram,
+    flushed_segments: Counter,
+    flushed_documents: Counter,
+    publish_phases: [AtomicHistogram; 3],
+}
+
+fn label(name: &'static str, value: &str) -> Vec<(&'static str, String)> {
+    vec![(name, value.to_string())]
+}
+
+impl WriteMetrics {
+    pub(crate) fn register(registry: &mut Registry) -> Self {
+        let stages = Family::<Vec<(&'static str, String)>, AtomicHistogram>::default();
+        registry.register(
+            "kosha_write_stage_seconds",
+            "Time index requests spent in each stage of the write path: hydrate, \
+             lock_wait, wal_append, flush and publish, plus the total",
+            stages.clone(),
+        );
+        let lib_stages =
+            WriteStage::ALL.map(|s| stages.get_or_create(&label("stage", s.as_str())).clone());
+        let server_stages =
+            ServerStage::ALL.map(|s| stages.get_or_create(&label("stage", s.as_str())).clone());
+
+        let wal_persist = AtomicHistogram::default();
+        registry.register(
+            "kosha_wal_group_persist_seconds",
+            "Time to persist one WAL group commit (an S3 PUT, or a local fsync)",
+            wal_persist.clone(),
+        );
+        let groups = Family::<Vec<(&'static str, String)>, Counter>::default();
+        registry.register(
+            "kosha_wal_groups",
+            "WAL group commits, by outcome",
+            groups.clone(),
+        );
+        let wal_groups =
+            ["ok", "failed"].map(|o| groups.get_or_create(&label("outcome", o)).clone());
+        let wal_records = Counter::default();
+        registry.register(
+            "kosha_wal_group_records",
+            "Records in WAL group commits (divide by kosha_wal_groups_total for the mean group size)",
+            wal_records.clone(),
+        );
+        let wal_bytes = Counter::default();
+        registry.register(
+            "kosha_wal_group_bytes",
+            "Encoded bytes of WAL group commits",
+            wal_bytes.clone(),
+        );
+
+        let flush_pass = AtomicHistogram::default();
+        registry.register(
+            "kosha_flush_pass_seconds",
+            "Time of one namespace flush pass that wrote segments (before publication)",
+            flush_pass.clone(),
+        );
+        let flushed_segments = Counter::default();
+        registry.register(
+            "kosha_flushed_segments",
+            "Segments written by flush passes",
+            flushed_segments.clone(),
+        );
+        let flushed_documents = Counter::default();
+        registry.register(
+            "kosha_flushed_documents",
+            "Documents written by flush passes",
+            flushed_documents.clone(),
+        );
+
+        let phases = Family::<Vec<(&'static str, String)>, AtomicHistogram>::default();
+        registry.register(
+            "kosha_publish_phase_seconds",
+            "Time of manifest publications that committed, by phase: upload, cas, total",
+            phases.clone(),
+        );
+        let publish_phases =
+            ["upload", "cas", "total"].map(|p| phases.get_or_create(&label("phase", p)).clone());
+
+        Self {
+            lib_stages,
+            server_stages,
+            wal_persist,
+            wal_groups,
+            wal_records,
+            wal_bytes,
+            flush_pass,
+            flushed_segments,
+            flushed_documents,
+            publish_phases,
+        }
+    }
+
+    pub(crate) fn server_stage(&self, stage: ServerStage, elapsed: Duration) {
+        self.server_stages[stage as usize].observe_secs(elapsed.as_secs_f64());
+    }
+}
+
+/// One namespace's write-path figures since this process started.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub(crate) struct NamespaceIngest {
+    pub flushes: u64,
+    pub flushed_segments: u64,
+    pub flushed_documents: u64,
+    pub last_flush_ms: f64,
+    pub publishes: u64,
+    pub last_publish_ms: f64,
+    pub max_publish_ms: f64,
+    /// Segments in the manifest the last publication committed.
+    pub last_publish_segments: u64,
+}
+
+/// The observer the server installs on its indexer.
+#[derive(Debug)]
+pub(crate) struct IngestStats {
+    metrics: WriteMetrics,
+    namespaces: Mutex<HashMap<NamespaceId, NamespaceIngest>>,
+}
+
+impl IngestStats {
+    pub(crate) fn new(metrics: WriteMetrics) -> Self {
+        Self {
+            metrics,
+            namespaces: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn metrics(&self) -> &WriteMetrics {
+        &self.metrics
+    }
+
+    /// A publication of `namespace` committed a manifest of `segments`
+    /// segments.
+    pub(crate) fn published(
+        &self,
+        namespace: &NamespaceId,
+        upload: Duration,
+        cas: Duration,
+        segments: usize,
+    ) {
+        let total = upload + cas;
+        for (hist, d) in self.metrics.publish_phases.iter().zip([upload, cas, total]) {
+            hist.observe_secs(d.as_secs_f64());
+        }
+        let ms = total.as_secs_f64() * 1e3;
+        self.update(namespace, |ns| {
+            ns.publishes += 1;
+            ns.last_publish_ms = ms;
+            ns.max_publish_ms = ns.max_publish_ms.max(ms);
+            ns.last_publish_segments = segments as u64;
+        });
+    }
+
+    /// This process's figures for `namespace`, if it wrote any.
+    pub(crate) fn namespace(&self, namespace: &NamespaceId) -> Option<NamespaceIngest> {
+        self.lock().get(namespace).cloned()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<NamespaceId, NamespaceIngest>> {
+        self.namespaces.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn update(&self, namespace: &NamespaceId, f: impl FnOnce(&mut NamespaceIngest)) {
+        let mut map = self.lock();
+        match map.get_mut(namespace) {
+            Some(ns) => f(ns),
+            None => f(map.entry(namespace.clone()).or_default()),
+        }
+    }
+}
+
+impl WriteObserver for IngestStats {
+    fn stage(&self, _namespace: &NamespaceId, stage: WriteStage, elapsed: Duration) {
+        let idx = WriteStage::ALL
+            .iter()
+            .position(|s| *s == stage)
+            .unwrap_or(0);
+        self.metrics.lib_stages[idx].observe_secs(elapsed.as_secs_f64());
+    }
+
+    fn wal_group(&self, group: &WalGroup) {
+        self.metrics
+            .wal_persist
+            .observe_secs(group.persist.as_secs_f64());
+        self.metrics.wal_groups[usize::from(!group.ok)].inc();
+        if group.ok {
+            self.metrics.wal_records.inc_by(group.records as u64);
+            self.metrics.wal_bytes.inc_by(group.bytes as u64);
+        }
+    }
+
+    fn flush_pass(&self, namespace: &NamespaceId, pass: &FlushPass) {
+        let m = &self.metrics;
+        m.flush_pass.observe_secs(pass.elapsed.as_secs_f64());
+        m.flushed_segments.inc_by(pass.segments as u64);
+        m.flushed_documents.inc_by(pass.documents as u64);
+        let ms = pass.elapsed.as_secs_f64() * 1e3;
+        self.update(namespace, |ns| {
+            ns.flushes += 1;
+            ns.flushed_segments += pass.segments as u64;
+            ns.flushed_documents += pass.documents as u64;
+            ns.last_flush_ms = ms;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats() -> (IngestStats, Registry) {
+        let mut registry = Registry::default();
+        let metrics = WriteMetrics::register(&mut registry);
+        (IngestStats::new(metrics), registry)
+    }
+
+    fn render(registry: &Registry) -> String {
+        let mut out = String::new();
+        prometheus_client::encoding::text::encode(&mut out, registry).unwrap();
+        out
+    }
+
+    #[test]
+    fn flushes_and_publications_add_up_per_namespace() {
+        let (stats, _) = stats();
+        let ns = NamespaceId("a".into());
+        let pass = FlushPass {
+            segments: 2,
+            documents: 1500,
+            elapsed: Duration::from_millis(40),
+        };
+        stats.flush_pass(&ns, &pass);
+        stats.flush_pass(&ns, &pass);
+        stats.published(&ns, Duration::from_millis(30), Duration::from_millis(20), 7);
+        stats.published(&ns, Duration::from_millis(5), Duration::from_millis(5), 9);
+        let got = stats.namespace(&ns).unwrap();
+        assert_eq!(got.flushes, 2);
+        assert_eq!(got.flushed_segments, 4);
+        assert_eq!(got.flushed_documents, 3000);
+        assert_eq!(got.publishes, 2);
+        assert_eq!(got.last_publish_segments, 9);
+        assert!((got.last_publish_ms - 10.0).abs() < 1e-6);
+        assert!((got.max_publish_ms - 50.0).abs() < 1e-6);
+        assert!(stats.namespace(&NamespaceId("b".into())).is_none());
+    }
+
+    #[test]
+    fn every_series_is_exported_and_counts_land() {
+        let (stats, registry) = stats();
+        let ns = NamespaceId("a".into());
+        stats.stage(&ns, WriteStage::WalAppend, Duration::from_millis(120));
+        stats
+            .metrics()
+            .server_stage(ServerStage::Total, Duration::from_millis(900));
+        stats.wal_group(&WalGroup {
+            records: 3,
+            bytes: 4096,
+            persist: Duration::from_millis(80),
+            ok: true,
+        });
+        stats.wal_group(&WalGroup {
+            records: 1,
+            bytes: 10,
+            persist: Duration::from_millis(5),
+            ok: false,
+        });
+        let text = render(&registry);
+        for stage in [
+            "hydrate",
+            "lock_wait",
+            "wal_append",
+            "flush",
+            "publish",
+            "total",
+        ] {
+            assert!(
+                text.contains(&format!(
+                    "kosha_write_stage_seconds_count{{stage=\"{stage}\"}}"
+                )),
+                "missing stage {stage}:\n{text}"
+            );
+        }
+        assert!(text.contains("kosha_write_stage_seconds_count{stage=\"wal_append\"} 1"));
+        assert!(text.contains("kosha_wal_groups_total{outcome=\"ok\"} 1"));
+        assert!(text.contains("kosha_wal_groups_total{outcome=\"failed\"} 1"));
+        assert!(text.contains("kosha_wal_group_records_total 3"));
+        assert!(text.contains("kosha_wal_group_bytes_total 4096"));
+        assert!(text.contains("kosha_wal_group_persist_seconds_count 2"));
+        for phase in ["upload", "cas", "total"] {
+            assert!(text.contains(&format!(
+                "kosha_publish_phase_seconds_count{{phase=\"{phase}\"}}"
+            )));
+        }
+    }
+}
