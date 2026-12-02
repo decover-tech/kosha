@@ -94,6 +94,24 @@ def test_delete_by_query_refuses_to_run_without_the_mapping(monkeypatch):
         client.delete_by_query(index="docs", body={"query": {"term": {"path": "/legal"}}})
 
 
+def test_delete_by_query_with_a_write_only_key_runs_unless_it_negates(monkeypatch):
+    def forbidden(self, ns):
+        raise KoshaRequestError(403, "forbidden")
+
+    monkeypatch.setattr(IndexOps, "_namespace_schema", forbidden)
+    client = KoshaClient(hosts="http://kosha.invalid")
+    sent = []
+    monkeypatch.setattr(client, "_request", lambda m, p, body=None: sent.append(body) or {"deleted": 1})
+    client.delete_by_query(index="docs", body={"query": {"term": {"path": "/legal"}}})
+    assert sent[0]["filter"] == {"term": {"path": "/legal"}}
+    with pytest.raises(KoshaRequestError):
+        client.delete_by_query(
+            index="docs",
+            body={"query": {"bool": {"must_not": [{"term": {"path": "/legal"}}]}}},
+        )
+    assert len(sent) == 1
+
+
 def test_term_values_are_never_renamed_as_fields():
     rules = {"aliases": {"title.keyword": "title"}, "paths": set()}
     for query in (
