@@ -3147,6 +3147,9 @@ class IndexOps:
                 if hit:
                     # A path_hierarchy field indexes every prefix of the
                     # path: a path matches as all of its own prefixes.
+                    extra = sorted(set(spec) - {hit[0], "boost", "_name"})
+                    if extra:
+                        raise KoshaClient._unsupported(f"{kind} on several fields {[hit[0], *extra]}")
                     field, value = hit[0], spec[hit[0]]
                     if isinstance(value, dict):
                         value = value.get("value")
