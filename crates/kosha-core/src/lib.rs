@@ -1708,6 +1708,22 @@ fn default_minimum_should_match() -> usize {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SortOrder {
     pub order: String,
+    /// Where documents without the field go: `"_first"` or `"_last"`, in
+    /// either order. Unset: before every value, so first ascending and last
+    /// descending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+}
+
+impl SortOrder {
+    /// `Some(true)` for `missing: "_first"`, `Some(false)` for `"_last"`.
+    pub fn missing_first(&self) -> Option<bool> {
+        match self.missing.as_deref() {
+            Some("_first") => Some(true),
+            Some("_last") => Some(false),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

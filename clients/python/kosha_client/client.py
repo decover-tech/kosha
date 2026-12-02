@@ -43,7 +43,7 @@ FILTER_KINDS = frozenset({"match_all", "term", "terms", "range", "exists", "pref
 # Full-text leaves ``_text_leaf`` translates.
 TEXT_QUERY_KINDS = frozenset({"match", "multi_match", "match_phrase", "wildcard"})
 # Every query clause the translator places (filters run in query context too).
-QUERY_KINDS = TEXT_QUERY_KINDS | FILTER_KINDS | frozenset({"knn", "function_score"})
+QUERY_KINDS = TEXT_QUERY_KINDS | FILTER_KINDS | frozenset({"knn", "function_score", "fuzzy"})
 # Top-level search body keys ``_translate_search`` reads. Any other key is
 # not sent to Kosha.
 SEARCH_BODY_KEYS = frozenset(
@@ -580,6 +580,45 @@ class KoshaClient:
         except KoshaRequestError:
             return False
 
+    _FUZZY_OPTIONS = {
+        "fuzziness": "fuzziness",
+        "prefix_length": "prefix_length",
+        "max_expansions": "max_expansions",
+        "transpositions": "transpositions",
+        "fuzzy_transpositions": "transpositions",
+    }
+
+    @classmethod
+    def _fuzzy_leaf(cls, clause: dict) -> tuple[dict, str] | None:
+        """``(FuzzyQuery, operator)`` for a ``fuzzy`` query or a ``match``
+        with ``fuzziness``; ``None`` for anything else."""
+        if not isinstance(clause, dict) or len(clause) != 1:
+            return None
+        kind, spec = next(iter(clause.items()))
+        if kind not in ("fuzzy", "match") or not isinstance(spec, dict) or len(spec) != 1:
+            return None
+        field, value = next(iter(spec.items()))
+        if kind == "match" and not (isinstance(value, dict) and "fuzziness" in value):
+            return None
+        if not isinstance(value, dict):
+            value = {"value": value}
+        text_key = "query" if kind == "match" else "value"
+        allowed = set(cls._FUZZY_OPTIONS) | {text_key, "boost", "rewrite"}
+        if kind == "match":
+            allowed |= {"operator"}
+        extra = set(value) - allowed
+        if extra:
+            raise cls._unsupported(f"{kind} option(s) {sorted(extra)}")
+        out: dict = {"field": "" if cls._is_all_fields(field) else field, "value": str(value.get(text_key, ""))}
+        for key, native in cls._FUZZY_OPTIONS.items():
+            if key in value:
+                option = value[key]
+                if key == "fuzziness" and isinstance(option, str) and option.isdigit():
+                    option = int(option)
+                out[native] = option
+        operator = str(value.get("operator", "or")).lower() if kind == "match" else "and"
+        return out, operator
+
     @classmethod
     def _text_leaf(cls, clause: dict) -> tuple[str, Any] | None:
         """``("text"|"phrase"|"wildcard", payload)`` for a full-text leaf.
@@ -704,6 +743,7 @@ class KoshaClient:
             "phrase": None,
             "wildcard": None,
             "knn": None,
+            "fuzzy": None,         # ({FuzzyQuery}, operator)
             "must": [],
             "must_not": [],
             "scored_should": False,  # optional should clauses were dropped
@@ -881,6 +921,11 @@ class KoshaClient:
 
         if kind == "knn":
             cls._set_once(plan, "knn", cls._knn(spec))
+            return
+
+        fuzzy = cls._fuzzy_leaf(clause)
+        if fuzzy is not None:
+            cls._set_once(plan, "fuzzy", fuzzy)
             return
 
         leaf = cls._text_leaf(clause)
@@ -1114,6 +1159,12 @@ class KoshaClient:
             kosha["wildcard"] = plan["wildcard"]
         if plan["knn"]:
             kosha["knn"] = plan["knn"]
+        if plan.get("fuzzy"):
+            kosha["fuzzy"], kosha["operator"] = plan["fuzzy"]
+        if not any(kosha.get(k) for k in ("query_text", "filter", "match_phrase", "wildcard", "knn", "fuzzy")):
+            # `match_all` or no query: every document, as in OpenSearch. A
+            # Kosha search with neither text nor a filter matches nothing.
+            kosha["filter"] = {"match_all": {}}
 
         if tree is not None and not sort and not plan["knn"]:
             # Score as OpenSearch's bool does: the sum of its scoring
@@ -1232,9 +1283,10 @@ class KoshaClient:
         Accepts ``"field"``, ``{"field": "asc"}`` and
         ``{"field": {"order": "asc", ...}}`` entries. ``_doc`` (index
         order, used to walk a result set) becomes ``_id`` ascending, which
-        is equally stable. Other per-field options (``missing``, ``mode``,
-        ``unmapped_type``) are not applied: a document without the field
-        sorts first.
+        is equally stable. ``missing`` is ``_last`` unless the request says
+        ``_first``, as in OpenSearch; a custom missing value is refused.
+        ``unmapped_type`` needs nothing: a field no document has sorts every
+        hit as missing. ``mode`` is not applied.
         """
         if not body:
             return None
@@ -1259,6 +1311,12 @@ class KoshaClient:
                     spec[field] = {"order": str(val.get("order", "asc"))}
                 else:
                     spec[field] = {"order": "asc"}
+                if field in ("_id", "_score"):
+                    continue
+                missing = val.get("missing", "_last") if isinstance(val, dict) else "_last"
+                if missing not in ("_first", "_last"):
+                    raise KoshaClient._unsupported(f"sort missing value {missing!r}")
+                spec[field]["missing"] = missing
             if spec:
                 out.append(spec)
         return out or None

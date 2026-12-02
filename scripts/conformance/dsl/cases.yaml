@@ -50,16 +50,15 @@
   category: query
   construct: match_all alone, or no query
   kinds: [match_all]
-  outcome: partial
+  outcome: supported
   es_body: {query: {match_all: {}}}
-  note: Inside a bool next to other clauses it adds nothing, as in Elasticsearch.
-  divergence: >-
-    On its own (and likewise a body with no `query`) it matches no
-    documents, so aggregations over it are empty too: the translator drops
-    it, and a Kosha search with neither query text nor a filter matches
-    nothing. Write it as a filter, `{"bool": {"filter": [{"match_all": {}}]}}`,
-    to match every document.
-  expect: {hits: 0, oracle: false}
+  note: >-
+    Matches every document, on its own or as a body with no `query`, sent as
+    a `match_all` filter. Inside a bool next to other clauses it adds
+    nothing, as in Elasticsearch.
+  expect:
+    translated: {filter.match_all: {}}
+    hits: 400
 
 - id: query.match_all.as_filter
   category: query
@@ -107,11 +106,13 @@
 
 - id: query.match.unsupported_options
   category: query
-  construct: match with fuzziness, minimum_should_match, analyzer, ...
+  construct: match with minimum_should_match, analyzer, ...
   kinds: [match]
   outcome: rejected
-  es_body: {query: {match: {body: {query: w0001, fuzziness: AUTO}}}}
-  note: Only `query`, `operator` and `boost` are understood. Any other option is refused rather than ignored.
+  es_body: {query: {match: {body: {query: w0001, analyzer: standard}}}}
+  note: >-
+    Only `query`, `operator`, `boost` and the fuzzy options (see `fuzzy`) are
+    understood. Any other option is refused rather than ignored.
 
 - id: query.multi_match
   category: query
@@ -320,10 +321,24 @@
 
 - id: query.fuzzy
   category: query
-  construct: fuzzy, regexp, match_phrase_prefix, match_bool_prefix
+  construct: fuzzy, and match with fuzziness
+  kinds: [fuzzy]
+  outcome: supported
+  es_body: {query: {fuzzy: {title: {value: w0000, fuzziness: 1, prefix_length: 1}}}}
+  note: >-
+    Kosha's native `fuzzy` query: `fuzziness` (an edit count or `AUTO`),
+    `prefix_length`, `max_expansions` and `transpositions`. A `match` with
+    `fuzziness` keeps its `operator` (OR by default).
+  expect:
+    translated: {fuzzy.field: title, fuzzy.fuzziness: 1}
+    min_hits: 1
+
+- id: query.regexp
+  category: query
+  construct: regexp, match_phrase_prefix, match_bool_prefix
   outcome: rejected
-  es_body: {query: {fuzzy: {title: w0000}}}
-  note: No fuzzy or regular-expression matching.
+  es_body: {query: {regexp: {title: "w00.*"}}}
+  note: No regular-expression or prefix-phrase matching.
 
 - id: query.ids
   category: query
@@ -602,7 +617,7 @@
   es_body: {query: {bool: {filter: [{range: {priority: {gte: 1}}}]}}, sort: [{priority: {order: desc}}, {owner: asc}]}
   note: Numeric fields sort numerically, others as strings; ties break by `_id`.
   expect:
-    translated: {sort: [{priority: {order: desc}}, {owner: {order: asc}}]}
+    translated: {sort: [{priority: {order: desc, missing: _last}}, {owner: {order: asc, missing: _last}}]}
 
 - id: sort.score_and_id
   category: sort
@@ -629,12 +644,16 @@
   kinds: [sort]
   outcome: partial
   es_body: {query: {bool: {filter: [{range: {priority: {gte: 1}}}]}}, sort: [{tags: {order: asc, missing: _last, mode: min}}]}
-  note: Field and order are applied.
+  note: >-
+    Field, order and `missing` (`_first` or `_last`, by default `_last` as in
+    OpenSearch) are applied. `unmapped_type` needs nothing: hits without the
+    field sort as missing.
   divergence: >-
-    The other options are dropped: a document without the field sorts first,
-    and a multi-valued field sorts by its first value.
+    A custom `missing` value is refused; `mode` and `nested` are dropped, so
+    a multi-valued field always sorts by its smallest value ascending and its
+    largest descending (OpenSearch's default `mode`).
   expect:
-    translated: {sort: [{tags: {order: asc}}]}
+    translated: {sort: [{tags: {order: asc, missing: _last}}]}
 
 # ─── Paging and totals ──────────────────────────────────────────────────────
 
@@ -904,12 +923,8 @@
   construct: count
   kinds: [count]
   api: count
-  outcome: partial
-  note: Counts the documents matching the query, exactly.
-  divergence: >-
-    Without a query (or with `match_all`) it counts 0, for the reason in the
-    `match_all` row; pass `{"query": {"bool": {"filter": [{"match_all": {}}]}}}`
-    to count every document.
+  outcome: supported
+  note: Counts the documents matching the query, exactly; every document without one.
 
 - id: api.msearch
   category: index_api

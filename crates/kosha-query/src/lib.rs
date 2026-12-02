@@ -13313,7 +13313,17 @@ fn candidate_is_strictly_after_cursor(
                         .unwrap_or(std::cmp::Ordering::Equal)
                 }
                 "_id" => cand.doc_id.0.as_str().cmp(cursor.as_str()),
-                _ => candidate_sort_value(cand, field, sort_value_fields).compare_to_cursor(cursor),
+                _ => {
+                    let value = candidate_sort_value(cand, field, sort_value_fields);
+                    if matches!(value, SortValue::Missing) {
+                        match order.missing_first() {
+                            Some(true) => return false,
+                            Some(false) => return true,
+                            None => {}
+                        }
+                    }
+                    value.compare_to_cursor(cursor)
+                }
             };
             // Interpret comparison in the field's sort direction: "greater"
             // means further along the result list.
@@ -13349,7 +13359,17 @@ fn compare_candidate_sort_keys(
                 _ => {
                     let a_val = candidate_sort_value(a, field, sort_value_fields);
                     let b_val = candidate_sort_value(b, field, sort_value_fields);
-                    a_val.compare(b_val)
+                    let a_missing = matches!(a_val, SortValue::Missing);
+                    let b_missing = matches!(b_val, SortValue::Missing);
+                    match order.missing_first() {
+                        Some(first) if a_missing != b_missing => {
+                            if a_missing == first {
+                                return std::cmp::Ordering::Less;
+                            }
+                            return std::cmp::Ordering::Greater;
+                        }
+                        _ => a_val.compare(b_val),
+                    }
                 }
             };
             let ord = if order.order == "desc" {
@@ -16514,6 +16534,7 @@ mod tests {
                 field.to_string(),
                 SortOrder {
                     order: order.into(),
+                    missing: None,
                 },
             )]),
         };
@@ -20823,6 +20844,7 @@ mod tests {
                     field.into(),
                     kosha_core::SortOrder {
                         order: "asc".into(),
+                        missing: None,
                     },
                 )]),
             }];
@@ -21016,6 +21038,7 @@ mod tests {
             "custodian".into(),
             SortOrder {
                 order: "asc".into(),
+                missing: None,
             },
         );
         let r = searcher
@@ -21132,6 +21155,7 @@ mod tests {
             "custodian".into(),
             SortOrder {
                 order: "asc".into(),
+                missing: None,
             },
         );
         let r = searcher
@@ -21222,6 +21246,7 @@ mod tests {
             "_id".into(),
             SortOrder {
                 order: "asc".into(),
+                missing: None,
             },
         );
 

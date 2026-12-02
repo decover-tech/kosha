@@ -656,7 +656,7 @@ def test_paging_sort_collapse_source_and_highlight():
     assert (kosha["from"], kosha["max_results"]) == (40, 20)
     assert kosha["sort"] == [
         {"_score": {"order": "desc"}},
-        {"pageNumber": {"order": "asc"}},
+        {"pageNumber": {"order": "asc", "missing": "_last"}},
         {"_id": {"order": "asc"}},
     ]
     assert kosha["collapse"] == {"field": "documentId"}
@@ -953,3 +953,22 @@ def test_delete_by_query_refuses_a_query_it_cannot_fully_express(monkeypatch):
     assert calls == []
     with pytest.raises(KoshaRequestError):
         client.delete_by_query(index="idx", body={})
+
+
+def test_fuzzy_and_match_with_fuzziness_use_the_native_fuzzy_query():
+    # #720
+    kosha = translate({"query": {"fuzzy": {"title": {"value": "shoe", "fuzziness": "2"}}}})
+    assert kosha["fuzzy"] == {"field": "title", "value": "shoe", "fuzziness": 2}
+    assert kosha["operator"] == "and"
+    kosha = translate(
+        {"query": {"match": {"title": {"query": "red shoe", "fuzziness": "AUTO", "prefix_length": 1}}}}
+    )
+    assert kosha["fuzzy"] == {"field": "title", "value": "red shoe", "fuzziness": "AUTO", "prefix_length": 1}
+    assert kosha["operator"] == "or"
+    assert kosha["query_text"] == ""
+
+
+@pytest.mark.parametrize("body", [{}, {"query": {"match_all": {}}}, {"query": {"bool": {}}}])
+def test_match_all_or_no_query_matches_every_document(body):
+    # #720: a Kosha search with neither text nor a filter matches nothing.
+    assert translate(body)["filter"] == {"match_all": {}}

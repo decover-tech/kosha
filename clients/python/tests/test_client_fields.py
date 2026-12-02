@@ -196,7 +196,7 @@ def test_extract_sort_and_search_after_shape():
     sort = KoshaClient._extract_sort(
         {"sort": [{"_id": "asc"}, {"score": {"order": "desc"}}]}
     )
-    assert sort == [{"_id": {"order": "asc"}}, {"score": {"order": "desc"}}]
+    assert sort == [{"_id": {"order": "asc"}}, {"score": {"order": "desc", "missing": "_last"}}]
 
 
 def test_search_body_includes_search_after(monkeypatch):

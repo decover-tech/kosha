@@ -33,24 +33,24 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 
 | Area | Supported | Partial | Rejected |
 | --- | ---: | ---: | ---: |
-| [Query DSL](#query-dsl) | 14 | 6 | 9 |
+| [Query DSL](#query-dsl) | 16 | 5 | 9 |
 | [Filters (bool filter context)](#filters-bool-filter-context) | 10 | 1 | 3 |
 | [Aggregations](#aggregations) | 7 | 1 | 3 |
 | [Sort](#sort) | 2 | 2 | 0 |
 | [Paging and totals](#paging-and-totals) | 3 | 0 | 0 |
 | [Top-level search body keys](#top-level-search-body-keys) | 7 | 4 | 0 |
-| [Index and document APIs](#index-and-document-apis) | 9 | 9 | 2 |
+| [Index and document APIs](#index-and-document-apis) | 10 | 8 | 2 |
 
 ## Query DSL
 
 | Construct | Status | Notes | Checked | Case |
 | --- | --- | --- | --- | --- |
-| match_all alone, or no query | partial | Inside a bool next to other clauses it adds nothing, as in Elasticsearch. **Divergence:** On its own (and likewise a body with no `query`) it matches no documents, so aggregations over it are empty too: the translator drops it, and a Kosha search with neither query text nor a filter matches nothing. Write it as a filter, `{"bool": {"filter": [{"match_all": {}}]}}`, to match every document. | live | `query.match_all` |
+| match_all alone, or no query | supported | Matches every document, on its own or as a body with no `query`, sent as a `match_all` filter. Inside a bool next to other clauses it adds nothing, as in Elasticsearch. | exact | `query.match_all` |
 | match_all as a bool filter (match every document) | supported | Matches every document; the way to list or aggregate over a whole index. | exact | `query.match_all.as_filter` |
 | match | supported | The field restricts the search (Kosha `fields`). `operator` defaults to `or`, as in Elasticsearch. | live | `query.match` |
 | match with operator and | supported | Every term must match. | live | `query.match.operator_and` |
 | match with boost | supported | The same text in several fields is one Kosha query over those fields, each keeping its boost (`title^3`). | live | `query.match.boost` |
-| match with fuzziness, minimum_should_match, analyzer, ... | rejected (client) | Only `query`, `operator` and `boost` are understood. Any other option is refused rather than ignored. | client | `query.match.unsupported_options` |
+| match with minimum_should_match, analyzer, ... | rejected (client) | Only `query`, `operator`, `boost` and the fuzzy options (see `fuzzy`) are understood. Any other option is refused rather than ignored. | client | `query.match.unsupported_options` |
 | multi_match (best_fields, most_fields, cross_fields) | partial | Field boosts are kept. **Divergence:** Every type is scored as `most_fields`: the sum of each field's boosted BM25. The matching documents are the same; the ranking differs from `best_fields` (the default) and `cross_fields`. | live | `query.multi_match` |
 | multi_match over every field (`*`, `_all`) | supported | Searches every Text field. | exact | `query.multi_match.all_fields` |
 | multi_match type phrase, phrase_prefix, bool_prefix | rejected (client) | Use `match_phrase` per field instead. | client | `query.multi_match.phrase_type` |
@@ -69,7 +69,8 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | term, terms, range, exists, prefix in query context | partial | The clause runs as a Kosha filter and matches the same documents. **Divergence:** Hits get a small length-normalised constant score instead of Elasticsearch's term score (or constant 1.0), so ties are ordered differently. | exact | `query.term_level` |
 | nested, has_child, has_parent | rejected (client) | Kosha has no nested documents; an object field's leaves are indexed under dotted paths instead. | client | `query.nested` |
 | query_string, simple_query_string | rejected (client) | Rewrite as match / bool clauses. | client | `query.query_string` |
-| fuzzy, regexp, match_phrase_prefix, match_bool_prefix | rejected (client) | No fuzzy or regular-expression matching. | client | `query.fuzzy` |
+| fuzzy, and match with fuzziness | supported | Kosha's native `fuzzy` query: `fuzziness` (an edit count or `AUTO`), `prefix_length`, `max_expansions` and `transpositions`. A `match` with `fuzziness` keeps its `operator` (OR by default). | live | `query.fuzzy` |
+| regexp, match_phrase_prefix, match_bool_prefix | rejected (client) | No regular-expression or prefix-phrase matching. | client | `query.regexp` |
 | ids, and term / terms / prefix on _id | rejected (client) | Use `client.get` / `client.mget` to fetch by id. | client | `query.ids` |
 | constant_score, dis_max, boosting | rejected (client) | Put the clause in a bool `filter` instead. | client | `query.constant_score` |
 | script_score, script, more_like_this, span_*, intervals | rejected (client) | No scripting, similarity or positional span queries. | client | `query.script_score` |
@@ -117,7 +118,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | sort by a field (asc / desc, string or object form) | supported | Numeric fields sort numerically, others as strings; ties break by `_id`. | exact | `sort.field` |
 | sort by _score and _id | supported | `_score` sorts by BM25; `_id` sorts by document id. | exact | `sort.score_and_id` |
 | sort by _doc | partial | Stable, so it still walks a result set exactly once. **Divergence:** `_doc` (index order) becomes `_id` ascending. | exact | `sort.doc` |
-| sort with missing, mode, unmapped_type, nested | partial | Field and order are applied. **Divergence:** The other options are dropped: a document without the field sorts first, and a multi-valued field sorts by its first value. | exact | `sort.options` |
+| sort with missing, mode, unmapped_type, nested | partial | Field, order and `missing` (`_first` or `_last`, by default `_last` as in OpenSearch) are applied. `unmapped_type` needs nothing: hits without the field sort as missing. **Divergence:** A custom `missing` value is refused; `mode` and `nested` are dropped, so a multi-valued field always sorts by its smallest value ascending and its largest descending (OpenSearch's default `mode`). | exact | `sort.options` |
 
 ## Paging and totals
 
@@ -158,7 +159,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | index (one document) | supported | Upserts by id. `refresh=true` / `wait_for` makes it searchable on return. | live | `api.index` |
 | bulk / helpers.bulk | partial | index, create and update (partial `doc` merge) actions. **Divergence:** `delete` actions are not applied: each comes back as an item error with status 501. An `update` with `script`, `upsert`, `doc_as_upsert` or `scripted_upsert` comes back as an item error with status 400 and writes nothing. | live | `api.bulk` |
 | get, mget | partial | A one-hit search per id, so it sees what search sees. **Divergence:** A missing document returns `found: false` instead of raising NotFoundError. | live | `api.get` |
-| count | partial | Counts the documents matching the query, exactly. **Divergence:** Without a query (or with `match_all`) it counts 0, for the reason in the `match_all` row; pass `{"query": {"bool": {"filter": [{"match_all": {}}]}}}` to count every document. | live | `api.count` |
+| count | supported | Counts the documents matching the query, exactly; every document without one. | live | `api.count` |
 | msearch | supported | Runs as one search per body, in order; a failed search becomes an error item and the others still run. | live | `api.msearch` |
 | search | supported | The translator described by every row above; the response has the OpenSearch shape. | live | `api.search` |
 | update (doc) | partial | Merges the partial `doc` into the stored document. **Divergence:** `script`, `upsert`, `doc_as_upsert` and `scripted_upsert` are refused with a 400 (a per-item 400 in `bulk`) and nothing is written. | live | `api.update` |

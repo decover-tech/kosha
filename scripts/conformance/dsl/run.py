@@ -555,10 +555,10 @@ def api_count(ctx: ApiContext) -> str:
     _require(_count(ctx.client, ns) == 6, "count of all is not 6")
     _require(_count(ctx.client, ns, {"term": {"status": "open"}}) == 3, "count with a query is not 3")
     bare = ctx.client.count(index=ns)["count"]
-    _require(bare == 0, "count without a query is %s; the divergence no longer holds, update the case" % bare)
+    _require(bare == 6, "count without a query is %s, want 6" % bare)
     every = _count(ctx.client, ns, {"bool": {"filter": [{"match_all": {}}]}})
     _require(every == 6, "count with a match_all filter is %s, want 6" % every)
-    return "exact with a query; 0 without one"
+    return "exact, with or without a query"
 
 
 def api_msearch(ctx: ApiContext) -> str:
@@ -566,7 +566,7 @@ def api_msearch(ctx: ApiContext) -> str:
     ctx.client.index(index=ns, id="m1", body={"title": "alpha", "status": "open"}, refresh=True)
     out = ctx.client.msearch(
         index=ns,
-        body=[{}, {"query": {"match": {"title": "alpha"}}}, {}, {"query": {"fuzzy": {"title": "alpha"}}}],
+        body=[{}, {"query": {"match": {"title": "alpha"}}}, {}, {"query": {"more_like_this": {"like": "alpha"}}}],
     )
     statuses = [r["status"] for r in out["responses"]]
     _require(statuses == [200, 400], "msearch statuses %s" % statuses)

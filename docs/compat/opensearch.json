@@ -4,8 +4,8 @@
   "generated_by": "scripts/conformance/dsl/run.py",
   "summary": {
     "query": {
-      "supported": 14,
-      "partial": 6,
+      "supported": 16,
+      "partial": 5,
       "rejected": 9
     },
     "filter": {
@@ -34,8 +34,8 @@
       "rejected": 0
     },
     "index_api": {
-      "supported": 9,
-      "partial": 9,
+      "supported": 10,
+      "partial": 8,
       "rejected": 2
     }
   },
@@ -44,10 +44,9 @@
       "id": "query.match_all",
       "category": "query",
       "construct": "match_all alone, or no query",
-      "outcome": "partial",
-      "note": "Inside a bool next to other clauses it adds nothing, as in Elasticsearch.",
-      "divergence": "On its own (and likewise a body with no `query`) it matches no documents, so aggregations over it are empty too: the translator drops it, and a Kosha search with neither query text nor a filter matches nothing. Write it as a filter, `{\"bool\": {\"filter\": [{\"match_all\": {}}]}}`, to match every document.",
-      "verified": "live",
+      "outcome": "supported",
+      "note": "Matches every document, on its own or as a body with no `query`, sent as a `match_all` filter. Inside a bool next to other clauses it adds nothing, as in Elasticsearch.",
+      "verified": "exact",
       "es_body": {
         "query": {
           "match_all": {}
@@ -138,9 +137,9 @@
     {
       "id": "query.match.unsupported_options",
       "category": "query",
-      "construct": "match with fuzziness, minimum_should_match, analyzer, ...",
+      "construct": "match with minimum_should_match, analyzer, ...",
       "outcome": "rejected",
-      "note": "Only `query`, `operator` and `boost` are understood. Any other option is refused rather than ignored.",
+      "note": "Only `query`, `operator`, `boost` and the fuzzy options (see `fuzzy`) are understood. Any other option is refused rather than ignored.",
       "rejected_by": "client",
       "verified": "client",
       "es_body": {
@@ -148,7 +147,7 @@
           "match": {
             "body": {
               "query": "w0001",
-              "fuzziness": "AUTO"
+              "analyzer": "standard"
             }
           }
         }
@@ -592,15 +591,34 @@
     {
       "id": "query.fuzzy",
       "category": "query",
-      "construct": "fuzzy, regexp, match_phrase_prefix, match_bool_prefix",
+      "construct": "fuzzy, and match with fuzziness",
+      "outcome": "supported",
+      "note": "Kosha's native `fuzzy` query: `fuzziness` (an edit count or `AUTO`), `prefix_length`, `max_expansions` and `transpositions`. A `match` with `fuzziness` keeps its `operator` (OR by default).",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "fuzzy": {
+            "title": {
+              "value": "w0000",
+              "fuzziness": 1,
+              "prefix_length": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "query.regexp",
+      "category": "query",
+      "construct": "regexp, match_phrase_prefix, match_bool_prefix",
       "outcome": "rejected",
-      "note": "No fuzzy or regular-expression matching.",
+      "note": "No regular-expression or prefix-phrase matching.",
       "rejected_by": "client",
       "verified": "client",
       "es_body": {
         "query": {
-          "fuzzy": {
-            "title": "w0000"
+          "regexp": {
+            "title": "w00.*"
           }
         }
       }
@@ -1526,8 +1544,8 @@
       "category": "sort",
       "construct": "sort with missing, mode, unmapped_type, nested",
       "outcome": "partial",
-      "note": "Field and order are applied.",
-      "divergence": "The other options are dropped: a document without the field sorts first, and a multi-valued field sorts by its first value.",
+      "note": "Field, order and `missing` (`_first` or `_last`, by default `_last` as in OpenSearch) are applied. `unmapped_type` needs nothing: hits without the field sort as missing.",
+      "divergence": "A custom `missing` value is refused; `mode` and `nested` are dropped, so a multi-valued field always sorts by its smallest value ascending and its largest descending (OpenSearch's default `mode`).",
       "verified": "exact",
       "es_body": {
         "query": {
@@ -2026,9 +2044,8 @@
       "id": "api.count",
       "category": "index_api",
       "construct": "count",
-      "outcome": "partial",
-      "note": "Counts the documents matching the query, exactly.",
-      "divergence": "Without a query (or with `match_all`) it counts 0, for the reason in the `match_all` row; pass `{\"query\": {\"bool\": {\"filter\": [{\"match_all\": {}}]}}}` to count every document.",
+      "outcome": "supported",
+      "note": "Counts the documents matching the query, exactly; every document without one.",
       "verified": "live",
       "api": "count"
     },
