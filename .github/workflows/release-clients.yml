@@ -47,12 +47,13 @@ on:
       - "clients/typescript/v*"
       - "clients/go/v*"
       - "clients/python/v*"
+      - "clients/rust/v*"
   workflow_dispatch:
     inputs:
       sdk:
         description: SDK to rehearse (dry run; nothing is published)
         type: choice
-        options: [typescript, go, python]
+        options: [typescript, go, python, rust]
 
 permissions:
   contents: read
@@ -356,3 +357,60 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ env.TAGS }}
+
+  crates:
+    name: crates.io kosha-client
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/clients/rust/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.sdk == 'rust')
+    runs-on: ubuntu-latest
+    environment: crates
+    permissions:
+      contents: write # the GitHub release
+    defaults:
+      run:
+        working-directory: clients/rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/rust -> target
+
+      - name: The version agrees with the tag
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [ "$EVENT" = push ] && [ "${TAG#clients/rust/v}" != "$version" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $version"; exit 1;
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+      - name: Publish
+        env:
+          EVENT: ${{ github.event_name }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ "$EVENT" = push ]; then
+            cargo publish --locked
+          else
+            cargo publish --dry-run --locked
+          fi
+
+      - name: GitHub release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --title "Rust SDK v$VERSION" \
+            --notes "Published \`kosha-client\` v$VERSION to crates.io. See \`clients/rust/CHANGELOG.md\`."

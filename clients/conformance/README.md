@@ -17,7 +17,8 @@ three SDKs without a red check.
 
 Runners: `clients/python/tests/conformance/test_conformance.py` (pytest),
 `clients/typescript/test/conformance.test.ts` (vitest),
-`clients/go/conformance_test.go` (`go test -tags conformance`). Each skips
+`clients/go/conformance_test.go` (`go test -tags conformance`),
+`clients/rust/tests/conformance.rs` (`cargo test --test conformance`). Each skips
 unless `KOSHA_CONFORMANCE_URL` is set, and checks that it implements exactly
 the schema's ops and matchers: an unknown op or matcher fails.
 
