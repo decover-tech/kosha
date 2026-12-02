@@ -178,6 +178,7 @@ class KoshaClient:
     _V1_ACTIONS = {
         "index": "documents",
         "replace": "replace",
+        "update": "update",
         "search": "search",
         "exists": "exists",
         "flush": "flush",
@@ -2279,6 +2280,8 @@ class KoshaClient:
         # Per action, in request order: its error item, or its index in
         # `actions` once written.
         items: list = []
+        # (position in items, namespace, id, body) of each scripted update.
+        scripted: list[tuple[int, str, str, dict]] = []
 
         # Parse the bulk body.
         lines = body if isinstance(body, list) else body.strip().split("\n")
@@ -2332,27 +2335,13 @@ class KoshaClient:
             i += 2
 
             if op_type == "update" and isinstance(source, dict):
-                scripted = [k for k in self._SCRIPTED_UPDATE_KEYS if k in source]
-                if scripted:
-                    # #724: a scripted update or upsert must never be stored
-                    # as a partial document with `script` / `upsert` fields.
-                    items.append(
-                        {
-                            "update": {
-                                "_index": doc_index or default_ns,
-                                "_id": doc_id,
-                                "status": 400,
-                                "error": {
-                                    "type": "illegal_argument_exception",
-                                    "reason": (
-                                        f"unsupported by Kosha: update with "
-                                        f"{', '.join(scripted)}; "
-                                        "nothing was written"
-                                    ),
-                                },
-                            }
-                        }
+                if any(k in source for k in self._SCRIPTED_UPDATE_KEYS):
+                    # Run on the server (#719), never stored as a partial
+                    # document with `script` / `upsert` fields (#724).
+                    scripted.append(
+                        (len(items), doc_index or default_ns, doc_id or "", source)
                     )
+                    items.append(None)
                     continue
 
             # helpers.bulk update actions send {"doc": {...}} — unwrap + keep
@@ -2382,8 +2371,11 @@ class KoshaClient:
             self._request(
                 "POST", "replace", body={"namespace": doc_ns, "documents": docs}
             )
+        for position, doc_ns, doc_id, source in scripted:
+            items[position] = self._bulk_scripted_item(doc_ns, doc_id, source)
         if self._wants_refresh(params):
-            for doc_ns in dict.fromkeys([*docs_by_ns, *updates_by_ns]):
+            touched = [*docs_by_ns, *updates_by_ns, *(ns for _, ns, _, _ in scripted)]
+            for doc_ns in dict.fromkeys(touched):
                 self._flush(doc_ns)
 
         def item(entry: Any) -> dict:
@@ -2398,9 +2390,51 @@ class KoshaClient:
                 }
             }
 
+        out = [item(e) for e in items]
         return {
-            "errors": any(not isinstance(e, int) for e in items),
-            "items": [item(e) for e in items],
+            "errors": any("error" in v for e in out for v in e.values()),
+            "items": out,
+        }
+
+    def _bulk_scripted_item(self, ns: str, doc_id: str, source: dict) -> dict:
+        """One bulk ``update`` with a script or upsert, run on the server."""
+        try:
+            result = self._server_update(ns, [doc_id], source)
+        except KoshaRequestError as e:
+            return {
+                "update": {
+                    "_index": ns,
+                    "_id": doc_id,
+                    "status": e.status_code or 500,
+                    "error": {
+                        "type": "illegal_argument_exception"
+                        if e.status_code == 400
+                        else "kosha_exception",
+                        "reason": str(e),
+                    },
+                }
+            }
+        (entry,) = result.get("results") or [{"status": "updated"}]
+        status = entry.get("status")
+        if status == "not_found":
+            return {
+                "update": {
+                    "_index": ns,
+                    "_id": doc_id,
+                    "status": 404,
+                    "error": {
+                        "type": "document_missing_exception",
+                        "reason": f"[{doc_id}]: document missing",
+                    },
+                }
+            }
+        return {
+            "update": {
+                "_index": ns,
+                "_id": doc_id,
+                "status": 201 if status == "created" else 200,
+                "result": status,
+            }
         }
 
     # ── Count ──────────────────────────────────────────────────────────────
@@ -2698,11 +2732,29 @@ class KoshaClient:
         body: dict | None = None,
         **params: Any,
     ) -> dict:
-        """Update a document by durable replace (merges partial ``doc`` patches)."""
+        """Update a document: a partial ``doc`` merges by durable replace; a
+        ``script``, ``upsert``, ``scripted_upsert`` or ``doc_as_upsert`` runs
+        on the server (#719)."""
         ns = self._resolve_ns(index)
-        scripted = [k for k in self._SCRIPTED_UPDATE_KEYS if k in (body or {})]
-        if scripted:
-            raise self._unsupported(f"update with {', '.join(scripted)}")
+        if any(k in (body or {}) for k in self._SCRIPTED_UPDATE_KEYS):
+            result = self._server_update(ns, [id or ""], body or {})
+            (entry,) = result.get("results") or [{"status": "updated"}]
+            status = entry.get("status")
+            if status == "not_found":
+                message = f"[{id}]: document missing"
+                raise KoshaRequestError(
+                    404,
+                    message,
+                    {"error": {"type": "document_missing_exception", "reason": message}},
+                )
+            if self._wants_refresh(params):
+                self._flush(ns)
+            return {
+                "_index": ns,
+                "_id": id or "",
+                "_version": 1 if status == "created" else 2,
+                "result": status,
+            }
         fields = self._source_to_fields(body or {})
         payload = {"namespace": ns, "documents": [{"id": id or "", "fields": fields}]}
         self._request("POST", "replace", body=payload)
@@ -2712,6 +2764,47 @@ class KoshaClient:
             "_version": 2,
             "result": "updated",
         }
+
+    _UPDATE_BODY_KEYS = frozenset(
+        {"doc", "script", "upsert", "scripted_upsert", "doc_as_upsert", "detect_noop"}
+    )
+
+    def _script_spec(self, script: Any) -> dict:
+        """An update ``script`` as the server's ``UpdateScript``."""
+        if isinstance(script, str):
+            script = {"source": script}
+        if not isinstance(script, dict) or not isinstance(script.get("source"), str):
+            raise self._unsupported("a script without an inline source (stored scripts)")
+        extra = sorted(set(script) - {"source", "params", "lang", "options"})
+        if extra:
+            raise self._unsupported(f"script with {', '.join(extra)}")
+        spec = {"source": script["source"]}
+        for key in ("params", "lang"):
+            if script.get(key) is not None:
+                spec[key] = script[key]
+        return spec
+
+    @staticmethod
+    def _plain_source(source: Any) -> Any:
+        if not isinstance(source, dict):
+            return source
+        return {k: v for k, v in source.items() if not k.startswith("__type__")}
+
+    def _server_update(self, ns: str, ids: list[str], body: dict) -> dict:
+        """``POST /v1/namespaces/{ns}/update`` (#719) for ``ids``."""
+        extra = sorted(set(body) - self._UPDATE_BODY_KEYS)
+        if extra:
+            raise self._unsupported(f"update with {', '.join(extra)}")
+        payload: dict = {"namespace": ns, "ids": ids}
+        if "script" in body:
+            payload["script"] = self._script_spec(body["script"])
+        for key in ("doc", "upsert"):
+            if body.get(key) is not None:
+                payload[key] = self._plain_source(body[key])
+        for flag in ("scripted_upsert", "doc_as_upsert"):
+            if body.get(flag):
+                payload[flag] = True
+        return self._request("POST", "update", body=payload)
 
     # ── Delete by query ────────────────────────────────────────────────────
 
@@ -2744,8 +2837,8 @@ class KoshaClient:
     ) -> dict:
         """Update documents matching a query.
 
-        Supports simple field-copy/literal scripts and parameter-map scripts
-        used by metadata backfills. ``wait_for_completion=False`` returns an
+        The script runs on the server (#719), in Kosha's sandboxed Painless
+        subset. ``wait_for_completion=False`` returns an
         OpenSearch-compatible task id that can be polled through
         ``client.tasks.get(task_id=...)``.
         """
@@ -2782,40 +2875,6 @@ class KoshaClient:
             return {"task": task_id}
 
         return self._execute_update_by_query(ns, request_body)
-
-    @staticmethod
-    def _compile_update_script(
-        script: dict,
-    ) -> tuple[str | None, list[tuple[str, str]]]:
-        """Compile the supported Painless subset into assignments."""
-        source = script.get("source", "").strip()
-        lookup_match = re.search(
-            r"(?:String|def)\s+_did\s*=\s*ctx\._source\.(\w+)", source
-        )
-        lookup_field = lookup_match.group(1) if lookup_match else None
-        map_assignments = re.findall(
-            r"ctx\._source\.(\w+)\s*=\s*params\.(\w+)\s*\[\s*_did\s*\]",
-            source,
-        )
-        if map_assignments:
-            if not lookup_field:
-                raise NotImplementedError(
-                    "Kosha parameter-map scripts must define "
-                    "'_did = ctx._source.<field>'"
-                )
-            return lookup_field, map_assignments
-
-        simple = re.fullmatch(r"\s*ctx\._source\.(\w+)\s*=\s*(.+?)\s*;?\s*", source)
-        if simple:
-            expression = simple.group(2).strip().strip("'").strip('"')
-            if expression.startswith("ctx._source."):
-                expression = expression.removeprefix("ctx._source.")
-            return None, [(simple.group(1), expression)]
-
-        raise NotImplementedError(
-            f"Kosha does not support script: {source!r}. "
-            "Supported forms are simple assignments and params.<map>[_did] lookups."
-        )
 
     _BOOL_CLAUSES = ("must", "should", "filter", "must_not")
 
@@ -2856,80 +2915,46 @@ class KoshaClient:
                 "update_by_query with a query whose matches depend on its scores "
                 "(min_score, knn)"
             )
-        script = body.get("script", {})
-        lookup_field, assignments = self._compile_update_script(script)
-        script_params = script.get("params", {})
+        if "script" not in body:
+            raise self._unsupported("update_by_query without a script")
+        update = {"script": body["script"]}
+        self._script_spec(body["script"])
 
-        # Snapshot every match before replacing any document. This keeps
-        # pagination stable and preserves all fields on immutable segments.
-        # Paged by an `_id` cursor, not `from`: a scored query's offset pages
-        # end at its rescore window, and its order is no use here.
-        page_size = 100
+        # Snapshot every match before updating any document, paged by an
+        # `_id` cursor, not `from`: a scored query's offset pages end at its
+        # rescore window, and its order is no use here.
+        page_size = 1000
         after: list | None = None
-        hits: list[dict] = []
+        ids: list[str] = []
         while True:
             search_body = {
                 "query": query,
                 "size": page_size,
                 "sort": [{"_id": "asc"}],
-                "_source": True,
+                "_source": False,
             }
             if after is not None:
                 search_body["search_after"] = after
             result = self.search(index=ns, body=search_body)
             page = result.get("hits", {}).get("hits", [])
-            hits.extend(page)
+            ids.extend(hit["_id"] for hit in page)
             if len(page) < page_size:
                 break
             after = page[-1].get("sort") or [page[-1]["_id"]]
 
+        # Each batch is one all-or-nothing server write; an unsupported
+        # script fails the first batch before anything is written.
         updated = 0
         noops = 0
-        documents: list[dict] = []
-        for hit in hits:
-            source_fields = dict(hit.get("_source", {}))
-            changed = False
-            for target_field, expression in assignments:
-                if lookup_field is not None:
-                    lookup_value = source_fields.get(lookup_field)
-                    values = script_params.get(expression, {})
-                    if lookup_value not in values:
-                        continue
-                    new_value = values[lookup_value]
-                elif expression in source_fields:
-                    new_value = source_fields[expression]
-                else:
-                    new_value = expression
-
-                if source_fields.get(target_field) != new_value:
-                    source_fields[target_field] = new_value
-                    changed = True
-
-            if changed:
-                updated += 1
-            else:
-                noops += 1
-            documents.append(
-                {
-                    "id": hit["_id"],
-                    "fields": self._source_to_fields(source_fields),
-                }
-            )
-
-        if updated:
-            # The replace route rewrites affected immutable segments, so old
-            # versions cannot reappear after a server restart. Include no-op
-            # snapshots because the query is replaced as one consistent set.
-            self._request(
-                "POST",
-                "replace",
-                {"namespace": ns, "documents": documents},
-            )
+        for i in range(0, len(ids), page_size):
+            result = self._server_update(ns, ids[i : i + page_size], update)
+            updated += int(result.get("updated", 0)) + int(result.get("created", 0))
+            noops += int(result.get("noop", 0))
 
         return {
             "updated": updated,
             "noop": noops,
-            "total": len(hits),
+            "total": len(ids),
             "version_conflicts": 0,
             "failures": [],
         }
