@@ -76,9 +76,9 @@ pub(crate) enum Op {
     DeleteByQuery,
     /// `GET /_tasks/{id}`.
     Task,
-    /// `POST /_search/scroll[/{id}]`.
+    /// `POST /_search/scroll`.
     Scroll,
-    /// `DELETE /_search/scroll[/{id}]`.
+    /// `DELETE /_search/scroll`.
     ClearScroll,
     /// `POST /{index}/_search/point_in_time`.
     CreatePit,
