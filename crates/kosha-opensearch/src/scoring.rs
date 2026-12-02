@@ -149,7 +149,10 @@ pub fn script_score_knn(spec: &Map<String, Value>) -> Res<Value> {
             .cloned()
     });
     let (Some(caps), Some(vector)) = (caps, vector) else {
-        return unsupported(format!("script_score script {source:?}"));
+        return unsupported(format!(
+            "script_score script {}",
+            crate::util::repr_str(&source)
+        ));
     };
     let mut options = json!({"vector": vector, "k": 10});
     if let Some(inner) = spec

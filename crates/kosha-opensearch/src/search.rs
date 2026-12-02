@@ -190,7 +190,11 @@ pub fn split_top_hits(
             .collect();
         if !tops.is_empty() {
             let Some(terms) = spec.get("terms") else {
-                let first = spec.keys().next().cloned().unwrap_or_default();
+                let first = spec
+                    .keys()
+                    .find(|k| !matches!(k.as_str(), "meta" | "aggs" | "aggregations"))
+                    .cloned()
+                    .unwrap_or_default();
                 return unsupported(format!("top_hits under '{first}' (in '{name}')"));
             };
             let buckets = py_int(terms.get("size").unwrap_or(&json!(10)), "size")?;
