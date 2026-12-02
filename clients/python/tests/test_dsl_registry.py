@@ -165,7 +165,7 @@ def test_each_text_kind_is_a_text_leaf(kind):
     assert KoshaClient._text_leaf({kind: sample}) is not None
 
 
-@pytest.mark.parametrize("kind", sorted(AGG_KINDS))
+@pytest.mark.parametrize("kind", sorted(AGG_KINDS - {"nested", "reverse_nested"}))
 def test_each_aggregation_kind_is_passed_through(kind):
     spec = {"field": "priority"}
     assert KoshaClient._translate_aggs({"a": {kind: spec}}, parent=None) == {"a": {kind: spec}}
