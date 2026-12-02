@@ -183,6 +183,21 @@ fn execute_update(
         )
         .into());
     }
+    // Text over several fields is searched over their union, and a
+    // wildcard over every text field: both match documents the query
+    // would not, which an update would then write to.
+    if shape.contains_key("wildcard") {
+        return Err(Unsupported::new("update_by_query with a wildcard query").into());
+    }
+    if shape
+        .get("fields")
+        .and_then(Value::as_array)
+        .is_some_and(|f| f.len() > 1)
+    {
+        return Err(
+            Unsupported::new("update_by_query with text queries over several fields").into(),
+        );
+    }
     let script = match body.get("script") {
         None => return Err(Unsupported::new("update_by_query without a script").into()),
         Some(Value::String(source)) => json!({"source": source}),
@@ -251,7 +266,10 @@ fn execute_update(
 pub(crate) fn get_task(id: &str, tenant: &str, state: &AppState) -> Done {
     let tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
     match tasks.get(id).filter(|t| t.tenant == tenant) {
-        Some(t) if crate::addressable_namespace(state, tenant, &t.index) => {
+        Some(t)
+            if crate::addressable_namespace(state, tenant, &t.index)
+                && crate::authz::may_see_namespace(&t.index) =>
+        {
             Ok((200, t.status.clone()))
         }
         _ => Err(OsError {

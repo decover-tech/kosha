@@ -291,6 +291,12 @@ pub fn should_need(spec: &Map<String, Value>, has_required: bool) -> Res<i64> {
             .map_err(|_| Unsupported::new(format!("minimum_should_match={}", repr(raw))))?,
         _ => return unsupported(format!("minimum_should_match={}", repr(raw))),
     };
+    // A negative minimum is how many should clauses may be missed.
+    let need = if need < 0 {
+        (as_list(spec.get("should")).len() as i64 + need).max(0)
+    } else {
+        need
+    };
     // Without must/filter, a bool still needs one should clause to match.
     Ok(if has_required { need } else { need.max(1) })
 }
@@ -1278,5 +1284,22 @@ pub fn resolve_text(plan: &Plan) -> Res<(String, Option<String>, Vec<String>)> {
             }
             Ok((join(&required), Some("and".into()), fields_of(&required)?))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_negative_minimum_should_match_counts_clauses_that_may_miss() {
+        let clause = json!({"bool": {
+            "filter": [{"term": {"s": "a"}}],
+            "should": [{"term": {"t": 1}}, {"term": {"t": 2}}, {"term": {"t": 3}}],
+            "minimum_should_match": -1,
+        }});
+        let filter = to_filter(&clause).unwrap();
+        assert_eq!(filter["bool"]["minimum_should_match"], json!(2));
+        assert_eq!(filter["bool"]["should"].as_array().unwrap().len(), 3);
     }
 }
