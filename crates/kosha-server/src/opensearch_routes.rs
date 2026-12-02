@@ -275,7 +275,7 @@ pub(crate) fn body_json(body: &[u8]) -> Result<Map<String, Value>, OsError> {
 }
 
 /// URL query parameters, as the values OpenSearch's body would carry.
-fn query_params(path: &str) -> Map<String, Value> {
+pub(crate) fn query_params(path: &str) -> Map<String, Value> {
     let mut out = Map::new();
     let Some((_, query)) = path.split_once('?') else {
         return out;

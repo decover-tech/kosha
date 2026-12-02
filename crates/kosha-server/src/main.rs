@@ -11883,10 +11883,19 @@ const MAX_MSEARCH_QUERIES: usize = 64;
 /// How many queries a request counts as for tenant admission: the number
 /// of bodies of a batch search (#730), else 1.
 fn admitted_query_count(request_line: &str, body: &[u8]) -> u32 {
-    if let Some((opensearch_routes::Op::Msearch, _)) =
-        parse_method_and_path(request_line).and_then(|(m, p)| opensearch_routes::parse(m, p))
-    {
-        return opensearch_routes::msearch_query_count(body).clamp(1, MAX_MSEARCH_QUERIES) as u32;
+    if let Some((method, path)) = parse_method_and_path(request_line) {
+        match opensearch_routes::parse(method, path) {
+            Some((opensearch_routes::Op::Msearch, _)) => {
+                return opensearch_routes::msearch_query_count(body).clamp(1, MAX_MSEARCH_QUERIES)
+                    as u32;
+            }
+            Some((opensearch_routes::Op::Mget, index)) => {
+                let params = opensearch_routes::query_params(path);
+                return opensearch_docs::mget_query_count(&index, body, &params)
+                    .clamp(1, MAX_MSEARCH_QUERIES) as u32;
+            }
+            _ => {}
+        }
     }
     if extract_namespace(request_line, "POST /v1/namespaces/", "/msearch").is_none() {
         return 1;

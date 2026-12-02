@@ -418,21 +418,22 @@ pub(crate) fn get_doc(
     ))
 }
 
-pub(crate) fn mget(
+type Wanted = Vec<(String, String, Option<Value>)>;
+type Groups = BTreeMap<(String, String), (Option<Value>, Vec<String>)>;
+
+/// (index, id, _source filter) per requested doc, in request order.
+fn mget_wanted(
     default_index: &str,
     body: &Map<String, Value>,
     params: &Map<String, Value>,
-    tenant: &str,
-    state: &AppState,
-) -> Done {
+) -> Result<Wanted, OsError> {
     let default_source = source_spec(params);
     let id_of = |v: &Value| match v {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     };
-    // (index, id, _source filter) per requested doc, in request order.
-    let mut wanted: Vec<(String, String, Option<Value>)> = Vec::new();
+    let mut wanted: Wanted = Vec::new();
     match (body.get("docs"), body.get("ids")) {
         (Some(Value::Array(docs)), None) => {
             for doc in docs {
@@ -464,16 +465,13 @@ pub(crate) fn mget(
             ))
         }
     }
-    if params.get("refresh").is_some_and(|_| wants_refresh(params)) {
-        for index in wanted.iter().map(|w| &w.0).collect::<HashSet<_>>() {
-            if check_index(index, tenant, state).is_ok() {
-                flush(index, tenant, state)?;
-            }
-        }
-    }
-    // One search per (index, _source filter).
+    Ok(wanted)
+}
+
+/// One search per (index, _source filter).
+fn mget_groups(wanted: &Wanted) -> Groups {
     let mut groups: BTreeMap<(String, String), (Option<Value>, Vec<String>)> = BTreeMap::new();
-    for (index, id, source) in &wanted {
+    for (index, id, source) in wanted {
         let key = (
             index.clone(),
             source.as_ref().map_or(String::new(), Value::to_string),
@@ -484,6 +482,53 @@ pub(crate) fn mget(
             .1
             .push(id.clone());
     }
+    groups
+}
+
+/// The searches an `_mget` runs: one per index and `_source` filter per
+/// [`MGET_BATCH`] ids.
+fn mget_searches(wanted: &Wanted) -> usize {
+    mget_groups(wanted)
+        .values()
+        .map(|(_, ids)| ids.len().div_ceil(MGET_BATCH))
+        .sum()
+}
+
+/// What an `_mget` is charged against the tenant's query rate.
+pub(crate) fn mget_query_count(
+    default_index: &str,
+    body: &[u8],
+    params: &Map<String, Value>,
+) -> usize {
+    crate::opensearch_routes::body_json(body)
+        .and_then(|b| mget_wanted(default_index, &b, params))
+        .map_or(1, |w| mget_searches(&w))
+}
+
+pub(crate) fn mget(
+    default_index: &str,
+    body: &Map<String, Value>,
+    params: &Map<String, Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Done {
+    let wanted = mget_wanted(default_index, body, params)?;
+    let searches = mget_searches(&wanted);
+    if searches > crate::MAX_MSEARCH_QUERIES {
+        return Err(bad_request(format!(
+            "_mget runs one search per index, _source filter and {MGET_BATCH} ids: \
+             at most {} searches",
+            crate::MAX_MSEARCH_QUERIES
+        )));
+    }
+    if params.get("refresh").is_some_and(|_| wants_refresh(params)) {
+        for index in wanted.iter().map(|w| &w.0).collect::<HashSet<_>>() {
+            if check_index(index, tenant, state).is_ok() {
+                flush(index, tenant, state)?;
+            }
+        }
+    }
+    let groups = mget_groups(&wanted);
     let mut results = HashMap::new();
     for ((index, key), (source, ids)) in groups {
         let found = check_index(&index, tenant, state)
@@ -729,6 +774,22 @@ mod tests {
                 ("title", "Text"),
             ]
         );
+    }
+
+    #[test]
+    fn mget_is_charged_per_search() {
+        let ids: Vec<String> = (0..MGET_BATCH + 1).map(|i| i.to_string()).collect();
+        let body = json!({"docs": [
+            {"_index": "a", "_id": "1"},
+            {"_index": "a", "_id": "2", "_source": ["x"]},
+            {"_index": "b", "_id": "1"},
+        ]});
+        assert_eq!(
+            mget_query_count("", body.to_string().as_bytes(), &Map::new()),
+            3
+        );
+        let body = json!({"ids": ids}).to_string();
+        assert_eq!(mget_query_count("a", body.as_bytes(), &Map::new()), 2);
     }
 
     #[test]
