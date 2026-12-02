@@ -118,6 +118,10 @@ fn source_to_fields(source: &Map<String, Value>, original: &[Field]) -> Vec<Fiel
     out
 }
 
+/// The shortest new numeric array stored as a vector; shorter ones are
+/// tuples (coordinates, RGB), as in the Python client's `_MIN_VECTOR_DIM`.
+const MIN_VECTOR_DIM: usize = 8;
+
 /// `_source` JSON to fields, keeping a field's stored type where the new
 /// value still fits it, as the Python client types a new one.
 fn typed_fields(source: &Map<String, Value>, types: &HashMap<String, FieldType>) -> Vec<Field> {
@@ -147,9 +151,12 @@ fn typed_fields(source: &Map<String, Value>, types: &HashMap<String, FieldType>)
                 },
                 n.to_string(),
             ),
+            // A cleared embedding is dropped rather than stored as a keyword,
+            // so restoring it later types it as a vector again.
+            Value::Array(items) if items.is_empty() && was == Some(FieldType::Vector) => continue,
             Value::Array(items) => (
-                if matches!(was, Some(FieldType::Vector) | None)
-                    && !items.is_empty()
+                if (was == Some(FieldType::Vector)
+                    || (was.is_none() && items.len() >= MIN_VECTOR_DIM))
                     && items.iter().all(Value::is_number)
                 {
                     FieldType::Vector
@@ -501,7 +508,8 @@ mod tests {
         ];
         let (mut source, _) = fields_to_source(&original);
         source.insert("n".into(), json!(2));
-        source.insert("embedding".into(), json!([0.5, 0.25]));
+        source.insert("embedding".into(), json!(vec![0.5; 8]));
+        source.insert("rgb".into(), json!([1, 2, 3]));
         let back = source_to_fields(&source, &original);
         let named = |n: &str| {
             back.iter()
@@ -518,5 +526,9 @@ mod tests {
         assert_eq!(named("tokens"), pairs(&original[2..3]));
         assert_eq!(named("n")[0].1, "2");
         assert_eq!(named("embedding")[0].0, FieldType::Vector);
+        assert_eq!(named("rgb")[0].0, FieldType::Keyword);
+        let tokens = [f("embedding", FieldType::Vector, "[0.5,0.5]")];
+        let cleared = Map::from_iter([("embedding".to_string(), json!([]))]);
+        assert!(source_to_fields(&cleared, &tokens).is_empty());
     }
 }
