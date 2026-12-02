@@ -3770,6 +3770,29 @@ impl AppState {
             for entry in &remote.segments {
                 synced.insert(synced_key(&remote, ns, &entry.segment_id));
             }
+            drop(synced);
+            // A remote compaction that removed a segment carrying this
+            // writer's unpublished deletes: the rebase re-applies them by
+            // id to the compaction output, which it reads from local disk.
+            let reads = self.indexer.rebase_reads(ns, &remote);
+            if !reads.is_empty() {
+                let paths: Vec<PathBuf> = reads
+                    .iter()
+                    .map(|segment| remote.segment_dir(&self.data_dir, ns, segment))
+                    .collect();
+                // A segment still missing makes the rebase abort with a
+                // retryable conflict, as before.
+                let outcome = self.ensure_segments_local(&paths, true);
+                if !outcome.missing.is_empty() {
+                    eprintln!(
+                        "WARN: manifest rebase of namespace {}: could not hydrate {} of {} \
+                         remote segment(s)",
+                        ns.0,
+                        outcome.missing.len(),
+                        paths.len()
+                    );
+                }
+            }
         }
         self.indexer.rebase_onto(ns, remote)
     }
@@ -23637,6 +23660,122 @@ mod tests {
             &ingest,
         );
         assert_eq!(json_body(&found)["existing"], serde_json::json!(["a", "b"]));
+    }
+
+    /// The ingest writer replaces an id whose old copy is in a published
+    /// segment (an unpublished delete on it), and the indexer compacts that
+    /// segment away and publishes first. The ingest publish used to abort
+    /// its rebase ("remote removed segment ..., which has unpublished local
+    /// deletes") on every attempt: a 409 loop that survived restarts. It
+    /// must publish, re-applying the delete to the compaction output, with
+    /// the new version live and nothing resurrected.
+    #[test]
+    fn publish_rebases_unpublished_deletes_onto_a_remote_compaction() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ns = NamespaceId(tenant_namespace("test", "retarget"));
+        let ingest = test_state();
+        let compactor = test_state();
+        for state in [&ingest, &compactor] {
+            *state.controller.lock().unwrap() = Box::new(shared.clone());
+        }
+        let write = |id: &str, title: &str| {
+            ingest
+                .indexer
+                .index_documents(
+                    ns.clone(),
+                    vec![Document {
+                        id: DocumentId(id.into()),
+                        fields: vec![Field::keyword("id", id), Field::text("title", title)],
+                    }],
+                )
+                .unwrap();
+            ingest.indexer.flush_namespace(&ns).unwrap();
+        };
+        write("a", "original");
+        write("b", "original");
+        write("c", "original");
+        ingest.publish_namespace(&ns).unwrap();
+        let before = shared.manifest_cloned(&ns).unwrap();
+
+        // The indexer compacts the published segments and publishes.
+        for segment in &before.segments {
+            copy_dir(
+                &before.segment_dir(&ingest.data_dir, &ns, &segment.segment_id),
+                &before.segment_dir(&compactor.data_dir, &ns, &segment.segment_id),
+            );
+        }
+        compactor
+            .indexer
+            .restore_manifest(ns.clone(), before.clone());
+        assert!(
+            compactor
+                .indexer
+                .compact_namespace_with_options(&ns, kosha_write::CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        compactor.publish_namespace(&ns).unwrap();
+        let compacted = shared.manifest_cloned(&ns).unwrap();
+        assert!(segment_set(&before).is_disjoint(&segment_set(&compacted)));
+        // What S3 hydration does on a real ingest pod.
+        for segment in &compacted.segments {
+            copy_dir(
+                &compacted.segment_dir(&compactor.data_dir, &ns, &segment.segment_id),
+                &compacted.segment_dir(&ingest.data_dir, &ns, &segment.segment_id),
+            );
+        }
+
+        // Meanwhile ingest replaced "a" and deleted "c": unpublished deletes
+        // on segments the indexer just retired.
+        write("a", "rewritten");
+        let manifest = ingest.indexer.manifest_cloned(&ns).unwrap();
+        let c: kosha_core::FilterClause =
+            serde_json::from_value(serde_json::json!({"term": {"id": "c"}})).unwrap();
+        assert_eq!(
+            ingest.indexer.delete_by_query(&ns, &manifest, &c).unwrap(),
+            1
+        );
+
+        ingest
+            .publish_namespace(&ns)
+            .expect("the rebase re-applies the deletes instead of aborting");
+        let published = ingest.hydrated_remote_manifest(&ns).unwrap().unwrap();
+        assert!(published.version > compacted.version);
+        let live: u32 = published
+            .segments
+            .iter()
+            .map(|entry| {
+                entry.doc_count
+                    - published
+                        .tombstones
+                        .get(&entry.segment_id)
+                        .map_or(0, |ids| ids.len() as u32)
+            })
+            .sum();
+        assert_eq!(live, 2, "\"a\" (new) and \"b\": no resurrected rows");
+
+        let search = |q: &str| {
+            route(
+                &format!("GET /search?ns=retarget&q={q} HTTP/1.1\r\n"),
+                &HashMap::new(),
+                b"",
+                "test",
+                &ingest,
+            )
+        };
+        let original = search("original");
+        assert!(original.contains("\"b\""), "{original}");
+        assert!(
+            !original.contains("\"a\""),
+            "old \"a\" resurrected: {original}"
+        );
+        assert!(
+            !original.contains("\"c\""),
+            "deleted \"c\" resurrected: {original}"
+        );
+        let rewritten = search("rewritten");
+        assert!(rewritten.contains("\"a\""), "{rewritten}");
     }
 
     #[test]
