@@ -1,16 +1,19 @@
-//! Fenced WAL-to-segment consumer for `KOSHA_ROLE=indexer` (#254).
+//! Fenced WAL-to-segment consumer for `KOSHA_ROLE=indexer` (#254, Phase V.2).
 //!
 //! When `KOSHA_WAL_INDEXING=indexer` (with `KOSHA_WAL_MODE=s3`), ingest pods
-//! append writes to the durable S3 WAL without building segments locally, and
+//! append writes to the durable S3 WAL (single or striped via
+//! `KOSHA_WAL_STRIPES`) without building segments locally, and
 //! horizontally-scaled `indexer` pods run this loop:
 //!
-//! 1. Open a read-only [`WalReader`](kosha_write::wal::WalReader) on the
-//!    durable WAL stream.
+//! 1. Open a read-only [`StripedWalReader`](kosha_write::wal::StripedWalReader)
+//!    across all configured WAL stripes.
 //! 2. Follow committed manifests from the control store and discover
-//!    namespaces whose WAL records extend past their committed `wal_checkpoint`.
-//! 3. For each pending namespace, acquire its per-namespace writer lease
-//!    (`kosha.writer_leases`). Another indexer holding the lease causes this
-//!    pod to skip the namespace and work on others.
+//!    namespaces whose WAL records extend past their committed `wal_checkpoint`
+//!    (in parallel across stripes).
+//! 3. Process pending namespaces concurrently across a bounded worker pool
+//!    (`KOSHA_WAL_INDEXER_CONCURRENCY`, default 4). For each pending namespace,
+//!    acquire its per-namespace writer lease (`kosha.writer_leases`); another
+//!    indexer holding the lease causes this pod to skip it and work on others.
 //! 4. Re-read the latest committed manifest after taking the lease, replay the
 //!    WAL tail `(wal_checkpoint, head]`, build segment(s) with
 //!    [`Indexer::index_wal_records`](kosha_write::Indexer::index_wal_records),
@@ -21,11 +24,12 @@
 //!    publishes the range without losing any acknowledged writes.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use kosha_core::{KoshaError, NamespaceId};
-use kosha_write::wal::WalReader;
+use kosha_write::wal::StripedWalReader;
 
 use crate::{role, AppState};
 
@@ -39,18 +43,29 @@ pub(crate) struct WalIndexTickReport {
     pub errors: usize,
 }
 
+fn wal_indexer_concurrency() -> usize {
+    std::env::var("KOSHA_WAL_INDEXER_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(4)
+        .min(32)
+}
+
 /// Spawn the background WAL-to-segment indexer loop on `Role::Indexer` pods
 /// when `KOSHA_WAL_INDEXING=indexer`.
 pub(crate) fn spawn_wal_indexer(state: &Arc<AppState>) {
     if state.role != role::Role::Indexer || state.wal_indexing != role::WalIndexingMode::Indexer {
         return;
     }
-    if state.wal_reader_store.is_none() {
+    if state.wal_reader_stores.is_empty() {
         return;
     }
     let poll = state.indexer_wal_poll;
+    let workers = wal_indexer_concurrency();
     println!(
-        "WAL indexer: on (polling durable WAL every {} ms under per-namespace writer leases)",
+        "WAL indexer: on (polling {} WAL stripe(s) every {} ms, concurrency={workers}, under per-namespace writer leases)",
+        state.wal_reader_stores.len(),
         poll.as_millis()
     );
     let weak = Arc::downgrade(state);
@@ -78,16 +93,16 @@ pub(crate) fn spawn_wal_indexer(state: &Arc<AppState>) {
 }
 
 /// Execute one WAL-to-segment indexing pass across every namespace with
-/// unindexed records in the durable WAL stream.
+/// unindexed records in the durable WAL stream(s).
 pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
     let mut report = WalIndexTickReport::default();
-    let Some(store) = state.wal_reader_store.as_ref() else {
+    if state.wal_reader_stores.is_empty() {
         return report;
-    };
-    let reader = match WalReader::open(Arc::clone(store)) {
-        Ok(Some(reader)) => reader,
+    }
+    let reader = match StripedWalReader::open(&state.wal_reader_stores) {
+        Ok(reader) if !reader.is_empty() => reader,
         // Stream has not been initialized by an ingest writer yet.
-        Ok(None) => return report,
+        Ok(_) => return report,
         Err(error) => {
             eprintln!("WARN: WAL indexer: cannot open WAL stream: {error}");
             report.errors += 1;
@@ -97,12 +112,11 @@ pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
 
     state.indexer_follow_all();
 
-    let origin = reader.origin().to_owned();
-    let mut checkpoints: HashMap<NamespaceId, u64> = HashMap::new();
+    let mut checkpoints: HashMap<(NamespaceId, String), u64> = HashMap::new();
     for ns in state.indexer.namespaces() {
         if let Some(manifest) = state.indexer.manifest_cloned(&ns) {
-            if manifest.wal_origin.as_deref() == Some(origin.as_str()) {
-                checkpoints.insert(ns, manifest.wal_checkpoint);
+            if let Some(origin) = manifest.wal_origin {
+                checkpoints.insert((ns, origin), manifest.wal_checkpoint);
             }
         }
     }
@@ -115,54 +129,108 @@ pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
             return report;
         }
     };
+    if pending.is_empty() {
+        return report;
+    }
 
-    for (ns, _head_lsn) in pending {
-        match state.writer_leases.token(&ns, &state.controller) {
-            Ok(_) => {}
-            Err(KoshaError::Fenced { .. }) => {
-                report.skipped_leased += 1;
-                continue;
-            }
-            Err(error) => {
-                eprintln!(
-                    "WARN: WAL indexer: writer lease acquire for {} failed: {error}",
-                    ns.0
-                );
-                report.errors += 1;
-                continue;
-            }
+    let workers = wal_indexer_concurrency().min(pending.len()).max(1);
+    if workers == 1 {
+        for (ns, _head_lsn) in &pending {
+            process_pending_namespace(state, &reader, ns, &mut report);
         }
+        return report;
+    }
 
-        let outcome = index_one_namespace(state, &reader, &origin, &ns);
-        // Release the lease once this namespace's pass finishes so another
-        // indexer replica can pick up future work cleanly. If publish was
-        // fenced, `fence_namespace` already cleared the local lease entry so
-        // `release` is a no-op.
-        state.writer_leases.release(&ns, &state.controller);
+    // Phase V.2: fan out namespace WAL indexing across a bounded worker pool
+    // using a work-stealing cursor so large namespaces never block small ones.
+    let next_idx = AtomicUsize::new(0);
+    let partial_reports: Vec<WalIndexTickReport> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let pending = &pending;
+                let reader = &reader;
+                let next_idx = &next_idx;
+                scope.spawn(move || {
+                    let mut local = WalIndexTickReport::default();
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some((ns, _)) = pending.get(i) else {
+                            break;
+                        };
+                        process_pending_namespace(state, reader, ns, &mut local);
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("WAL indexer worker panicked"))
+            .collect()
+    });
 
-        match outcome {
-            Ok(0) => {}
-            Ok(records) => {
-                report.indexed_namespaces += 1;
-                report.indexed_records += records;
-            }
-            Err(KoshaError::Fenced { .. }) => {
-                report.fenced += 1;
-            }
-            Err(error) => {
-                eprintln!("WARN: WAL indexer: ns={} failed: {error}", ns.0);
-                report.errors += 1;
-            }
+    for local in partial_reports {
+        report.indexed_namespaces += local.indexed_namespaces;
+        report.indexed_records += local.indexed_records;
+        report.skipped_leased += local.skipped_leased;
+        report.fenced += local.fenced;
+        report.errors += local.errors;
+    }
+    report
+}
+
+fn process_pending_namespace(
+    state: &AppState,
+    reader: &StripedWalReader,
+    ns: &NamespaceId,
+    report: &mut WalIndexTickReport,
+) {
+    let Some(origin) = reader.origin_for(ns) else {
+        return;
+    };
+    match state.writer_leases.token(ns, &state.controller) {
+        Ok(_) => {}
+        Err(KoshaError::Fenced { .. }) => {
+            report.skipped_leased += 1;
+            return;
+        }
+        Err(error) => {
+            eprintln!(
+                "WARN: WAL indexer: writer lease acquire for {} failed: {error}",
+                ns.0
+            );
+            report.errors += 1;
+            return;
         }
     }
 
-    report
+    let outcome = index_one_namespace(state, reader, origin, ns);
+    // Release the lease once this namespace's pass finishes so another
+    // indexer replica can pick up future work cleanly. If publish was
+    // fenced, `fence_namespace` already cleared the local lease entry so
+    // `release` is a no-op.
+    state.writer_leases.release(ns, &state.controller);
+
+    match outcome {
+        Ok(0) => {}
+        Ok(records) => {
+            report.indexed_namespaces += 1;
+            report.indexed_records += records;
+        }
+        Err(KoshaError::Fenced { .. }) => {
+            report.fenced += 1;
+        }
+        Err(error) => {
+            eprintln!("WARN: WAL indexer: ns={} failed: {error}", ns.0);
+            report.errors += 1;
+        }
+    }
 }
 
 /// Index all pending WAL records for `ns` (caller holds the writer lease).
 fn index_one_namespace(
     state: &AppState,
-    reader: &WalReader,
+    reader: &StripedWalReader,
     origin: &str,
     ns: &NamespaceId,
 ) -> Result<usize, KoshaError> {

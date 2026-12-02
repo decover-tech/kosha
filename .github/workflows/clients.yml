@@ -111,8 +111,28 @@ jobs:
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go test -race ./...
 
+  rust:
+    name: rust (stable)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: clients/rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/rust -> target
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo package --list --allow-dirty
+
   conformance:
-    name: SDK conformance (python + ts + go, live)
+    name: SDK conformance (python + ts + go + rust, live)
     needs: changes
     if: needs.changes.outputs.live == 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -140,6 +160,12 @@ jobs:
         with:
           go-version-file: clients/go/go.mod
           cache: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/rust -> target
 
       - name: Install the runners' dependencies
         run: |
@@ -169,7 +195,7 @@ jobs:
   clients-ok:
     name: clients-ok
     if: always()
-    needs: [changes, gen-check, ts, go, conformance]
+    needs: [changes, gen-check, ts, go, rust, conformance]
     runs-on: ubuntu-latest
     steps:
       - name: Every needed job passed or was skipped by the path filter

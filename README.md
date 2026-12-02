@@ -112,6 +112,7 @@ There is no measured "Nx cheaper than OpenSearch" result in this repo. [DESIGN.m
 | Python | [PyPI `kosha-client`](https://pypi.org/project/kosha-client/) | `pip install kosha-client` |
 | TypeScript (preview) | [`clients/typescript`](clients/typescript) | `npm install @decover/kosha` |
 | Go (preview) | [`clients/go`](clients/go) | `go get github.com/decover-tech/kosha/clients/go` |
+| Rust (preview) | [`clients/rust`](clients/rust) | `cargo add kosha-client` |
 | CLI | not on crates.io yet | `cargo install --path crates/kosha-cli` |
 
 Which image name is the one CI publishes, and why an older `ravidecoverai/kosha` tag still exists: [docs/development.md](docs/development.md#which-docker-image).

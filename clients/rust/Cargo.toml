@@ -1,0 +1,37 @@
+[package]
+name = "kosha-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Official async Rust SDK for Kosha (BM25, kNN, and hybrid search)"
+repository = "https://github.com/decover-tech/kosha"
+homepage = "https://github.com/decover-tech/kosha/tree/main/clients/rust"
+documentation = "https://docs.rs/kosha-client"
+readme = "README.md"
+keywords = ["kosha", "search", "vector", "bm25", "hybrid-search"]
+categories = ["api-bindings", "asynchronous", "database"]
+exclude = ["tools/"]
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dependencies]
+bytes = "1"
+fastrand = "2"
+httpdate = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["sync", "time", "rt", "macros"] }
+url = "2"
+
+[dev-dependencies]
+regex = "1"
+tokio = { version = "1", features = ["full"] }

@@ -2558,6 +2558,7 @@ dependencies = [
  "tokio-rustls 0.26.4",
  "tract-onnx",
  "xmlparser",
+ "zstd",
 ]
 
 [[package]]
@@ -2585,6 +2586,7 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
