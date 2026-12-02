@@ -2591,30 +2591,74 @@ class KoshaClient:
             "Supported forms are simple assignments and params.<map>[_did] lookups."
         )
 
+    _SCORE_WRAPPERS = ("function_score", "script_score")
+    _BOOL_CLAUSES = ("must", "should", "filter", "must_not")
+
+    @classmethod
+    def _unscored(cls, query: Any) -> Any:
+        """``query`` with its score wrappers (``function_score`` /
+        ``script_score`` without ``min_score``, at any ``bool`` depth)
+        replaced by their inner query: they change the order of the
+        matches, not which documents match."""
+        if not isinstance(query, dict) or len(query) != 1:
+            return query
+        ((kind, spec),) = query.items()
+        if not isinstance(spec, dict):
+            return query
+        if kind in cls._SCORE_WRAPPERS and "min_score" not in spec:
+            return cls._unscored(spec.get("query", {"match_all": {}}))
+        if kind == "bool":
+            return {
+                "bool": {
+                    k: (
+                        [cls._unscored(q) for q in v]
+                        if isinstance(v, list)
+                        else cls._unscored(v)
+                    )
+                    if k in cls._BOOL_CLAUSES
+                    else v
+                    for k, v in spec.items()
+                }
+            }
+        return query
+
     def _execute_update_by_query(self, ns: str, body: dict) -> dict:
-        query = body.get("query", {})
+        given = body.get("query", {})
+        # Refuse what a search would refuse before dropping any scoring.
+        self._translate_search({"query": given})
+        query = self._unscored(given)
+        shape, _ = self._translate_search({"query": query, "sort": [{"_id": "asc"}]})
+        if "rank_by" in shape or "knn" in shape:
+            raise self._unsupported(
+                "update_by_query with a query whose matches depend on its scores "
+                "(min_score, knn)"
+            )
         script = body.get("script", {})
         lookup_field, assignments = self._compile_update_script(script)
         script_params = script.get("params", {})
 
         # Snapshot every match before replacing any document. This keeps
         # pagination stable and preserves all fields on immutable segments.
+        # Paged by an `_id` cursor, not `from`: a scored query's offset pages
+        # end at its rescore window, and its order is no use here.
         page_size = 100
-        from_ = 0
+        after: list | None = None
         hits: list[dict] = []
         while True:
             search_body = {
                 "query": query,
                 "size": page_size,
-                "from": from_,
+                "sort": [{"_id": "asc"}],
                 "_source": True,
             }
+            if after is not None:
+                search_body["search_after"] = after
             result = self.search(index=ns, body=search_body)
             page = result.get("hits", {}).get("hits", [])
-            if not page:
-                break
             hits.extend(page)
-            from_ += page_size
+            if len(page) < page_size:
+                break
+            after = page[-1].get("sort") or [page[-1]["_id"]]
 
         updated = 0
         noops = 0

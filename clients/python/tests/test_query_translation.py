@@ -1161,3 +1161,27 @@ def test_top_hits_is_bounded_and_refuses_unknown_options():
         KoshaClient._translate_search(
             {"aggs": {"d": {"histogram": {"field": "n", "interval": 1}, "aggs": {"h": {"top_hits": {}}}}}}
         )
+
+
+
+def test_update_by_query_drops_function_score_ordering():
+    inner = {"match": {"title": "breach"}}
+    fs = {"function_score": {"query": inner, "functions": [{"field_value_factor": {"field": "n"}}]}}
+    assert KoshaClient._unscored(fs) == inner
+    kept = {"function_score": {"query": inner, "min_score": 2}}
+    assert KoshaClient._unscored(kept) == kept
+    cosine = {"script_score": {"query": inner, "script": {"source": "cosineSimilarity(params.v, 'emb') + 1.0"}}}
+    nested = {"bool": {"must": [fs, {"term": {"s": "x"}}], "should": cosine}}
+    assert KoshaClient._unscored(nested) == {"bool": {"must": [inner, {"term": {"s": "x"}}], "should": inner}}
+
+
+def test_update_by_query_refuses_invalid_and_score_dependent_queries():
+    client = KoshaClient("http://x", namespace="ns")
+    script = {"source": "ctx._source.flag = 'new'"}
+    for query in (
+        {"function_score": {"filter": {"match": {"t": "a"}}}},
+        {"function_score": {"query": {"match": {"t": "a"}}, "min_score": 2,
+                            "functions": [{"field_value_factor": {"field": "n"}}]}},
+    ):
+        with pytest.raises(KoshaRequestError):
+            client._execute_update_by_query("ns", {"query": query, "script": script})

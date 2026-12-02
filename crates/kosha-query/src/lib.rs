@@ -13349,6 +13349,10 @@ fn candidate_is_strictly_after_cursor(
                     match (order.missing_first(), missing, cursor.is_empty()) {
                         (_, true, true) => std::cmp::Ordering::Equal,
                         (Some(first), true, false) => return !first,
+                        // A real empty string ties with an empty cursor.
+                        (Some(_), false, true) if matches!(value, SortValue::Text(t) if t.is_empty()) => {
+                            std::cmp::Ordering::Equal
+                        }
                         (Some(first), false, true) => return first,
                         _ => value.compare_to_cursor(cursor),
                     }
