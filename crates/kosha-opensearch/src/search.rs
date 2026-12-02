@@ -165,9 +165,10 @@ fn top_hits_spec(name: &str, spec: &Map<String, Value>) -> Res<Map<String, Value
 }
 
 /// Take the `top_hits` aggregations out of the native `aggs`.
-pub fn split_top_hits(
-    aggs: Option<Map<String, Value>>,
-) -> Res<(Option<Map<String, Value>>, Vec<TopHits>)> {
+/// The native `aggs` left after [`split_top_hits`], and the `top_hits` taken out.
+pub type SplitAggs = (Option<Map<String, Value>>, Vec<TopHits>);
+
+pub fn split_top_hits(aggs: Option<Map<String, Value>>) -> Res<SplitAggs> {
     let Some(aggs) = aggs else {
         return Ok((None, Vec::new()));
     };

@@ -32,6 +32,7 @@ kosha-query = { path = "../kosha-query" }
 kosha-write = { path = "../kosha-write" }
 kosha-control = { path = "../kosha-control" }
 kosha-cache = { path = "../kosha-cache" }
+kosha-opensearch = { path = "../kosha-opensearch" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 aws-sdk-s3 = { version = "1", optional = true }

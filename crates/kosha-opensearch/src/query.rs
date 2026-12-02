@@ -780,7 +780,9 @@ fn merge_fields(groups: &[Vec<String>]) -> Res<Vec<String>> {
 /// Clauses with the same text and operator are one clause over the union
 /// of their fields.
 fn merge_text(payloads: Vec<Text>) -> Res<Vec<Text>> {
-    let mut merged: Vec<((String, String), Vec<Vec<String>>)> = Vec::new();
+    // ((text, operator), the field groups it was asked over)
+    type Merged = ((String, String), Vec<Vec<String>>);
+    let mut merged: Vec<Merged> = Vec::new();
     for t in payloads {
         let key = (t.text, t.operator);
         match merged.iter_mut().find(|(k, _)| *k == key) {
