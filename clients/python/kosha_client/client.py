@@ -757,9 +757,12 @@ class KoshaClient:
         if raw is None:
             return 0 if has_required else 1
         try:
-            return int(raw)
+            need = int(raw)
         except (TypeError, ValueError):
             raise cls._unsupported(f"minimum_should_match={raw!r}") from None
+        # Without must/filter, a bool still needs one should clause to match
+        # (Lucene's rule); 0 does not turn them optional.
+        return need if has_required else max(need, 1)
 
     @classmethod
     def _is_filter(cls, clause: Any) -> bool:

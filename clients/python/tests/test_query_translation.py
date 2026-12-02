@@ -1191,3 +1191,15 @@ def test_update_by_query_refuses_invalid_and_score_dependent_queries():
     ):
         with pytest.raises(KoshaRequestError):
             client._execute_update_by_query("ns", {"query": query, "script": script})
+
+
+def test_zero_minimum_should_match_without_required_clauses_still_needs_one():
+    body = {"query": {"bool": {
+        "should": [{"match": {"title": "breach"}}],
+        "must_not": [{"term": {"s": "x"}}],
+        "minimum_should_match": 0,
+    }}}
+    shape, _ = KoshaClient._translate_search(body)
+    assert shape.get("filter") or shape.get("text") or shape.get("query"), shape
+    assert KoshaClient._should_need({"minimum_should_match": 0}, has_required=False) == 1
+    assert KoshaClient._should_need({"minimum_should_match": 0}, has_required=True) == 0
