@@ -237,6 +237,13 @@ fn respond(status: u16, body: &Value) -> String {
     )
 }
 
+/// A `_doc` / `_mget` read with `refresh` flushes the index first, so it
+/// needs the write scope a `_refresh` does.
+pub(crate) fn read_flushes(op: Op, path: &str) -> bool {
+    matches!(op, Op::GetDoc | Op::Mget)
+        && crate::opensearch_docs::wants_refresh(&query_params(path))
+}
+
 /// An optimistic-concurrency parameter of a document write. Kosha keeps
 /// no sequence numbers or versions, so the write is refused rather than
 /// applied without its precondition.

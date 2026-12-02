@@ -81,7 +81,7 @@ fn new_id() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn wants_refresh(params: &Map<String, Value>) -> bool {
+pub(crate) fn wants_refresh(params: &Map<String, Value>) -> bool {
     match params.get("refresh") {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => matches!(s.as_str(), "" | "true" | "wait_for"),
