@@ -173,10 +173,10 @@ struct AppState {
     /// `KOSHA_WAL_INDEXING` (#254): whether `ingest` (default) or `indexer`
     /// pods turn durable WAL records into segments.
     wal_indexing: role::WalIndexingMode,
-    /// Read-only handle to the durable WAL stream for `Role::Indexer` when
-    /// `wal_indexing == WalIndexingMode::Indexer` (#254). Never opened as a
-    /// `WalWriter`.
-    wal_reader_store: Option<Arc<dyn kosha_write::wal::WalStore>>,
+    /// Read-only handles to the durable WAL stream(s) for `Role::Indexer` when
+    /// `wal_indexing == WalIndexingMode::Indexer` (#254, Phase V.2). Never
+    /// opened as a `WalWriter`.
+    wal_reader_stores: Vec<Arc<dyn kosha_write::wal::WalStore>>,
     /// Poll interval for the `indexer` WAL consumer (`KOSHA_INDEXER_WAL_POLL_MS`).
     indexer_wal_poll: Duration,
     namespace_centroids_enabled: bool,
@@ -261,6 +261,12 @@ struct AppState {
     /// immutable, so once durable, always durable).
     #[cfg(feature = "s3")]
     synced_segments: Mutex<std::collections::HashSet<(NamespaceId, kosha_core::SegmentId)>>,
+    /// Relative S3 paths of deletion-vector generations already uploaded
+    /// (Phase V.1). Each generation path is immutable, so skipping paths in
+    /// this set avoids re-reading and re-uploading every deletion vector in
+    /// the manifest on every publish.
+    #[cfg(feature = "s3")]
+    synced_deletion_vectors: Mutex<std::collections::HashSet<String>>,
     /// Segments currently being hydrated from S3, keyed by local segment
     /// path. Guards against every concurrent request against a cold
     /// namespace independently re-fetching the same segments — see
@@ -1599,11 +1605,32 @@ fn fatal(message: &str) -> ! {
 /// `data_dir/_wal`; `s3` puts every group commit in the segment bucket
 /// before acknowledging it, under `_wal/{KOSHA_WAL_WRITER_ID}/`, so an
 /// acknowledged write survives losing the node. Only a node that accepts
-/// writes uses it: a query pod forwards writes to ingest.
-fn wal_store_from_env(
+#[cfg(feature = "s3")]
+fn wal_stripes_from_env() -> usize {
+    std::env::var("KOSHA_WAL_STRIPES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(1)
+        .min(64)
+}
+
+#[cfg(feature = "s3")]
+fn wal_stripe_writer_id(base: &str, stripe: usize, total: usize) -> String {
+    if total <= 1 {
+        base.to_owned()
+    } else {
+        format!("{base}-s{stripe}")
+    }
+}
+
+/// Build the durable WAL store(s) from `KOSHA_WAL_MODE` and `KOSHA_WAL_STRIPES`
+/// (Phase V.2). `None` means the default local directory WAL. Only a node that
+/// accepts writes uses it: a query pod forwards writes to ingest.
+fn wal_stores_from_env(
     role: role::Role,
     #[cfg(feature = "s3")] s3: Option<&s3_storage::S3Storage>,
-) -> Option<Arc<dyn kosha_write::wal::WalStore>> {
+) -> Option<Vec<Arc<dyn kosha_write::wal::WalStore>>> {
     let mode = std::env::var("KOSHA_WAL_MODE")
         .unwrap_or_default()
         .trim()
@@ -1637,25 +1664,35 @@ fn wal_store_from_env(
                     .map(|w| w.trim().to_owned())
                     .filter(|w| !w.is_empty())
                     .unwrap_or_else(|| "default".into());
+                let stripes = wal_stripes_from_env();
                 let timeout = s3_wal::timeout_from_env();
-                let backend = s3_wal::S3WalBackend::new(s3, timeout)
-                    .unwrap_or_else(|e| fatal(&format!("cannot start the S3 WAL client: {e}")));
-                let store =
-                    kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), &writer)
-                        .unwrap_or_else(|e| fatal(&e.to_string()));
-                if let Err(e) = store.verify_conditional_put() {
-                    fatal(&format!(
-                        "KOSHA_WAL_MODE=s3: the object store must honor If-None-Match: * on \
-                         PutObject so one writer owns each WAL key ({e})"
-                    ));
+                let backend: Arc<dyn kosha_write::object_wal::WalObjectBackend> =
+                    Arc::new(s3_wal::S3WalBackend::new(s3, timeout).unwrap_or_else(|e| {
+                        fatal(&format!("cannot start the S3 WAL client: {e}"))
+                    }));
+                let mut stores: Vec<Arc<dyn kosha_write::wal::WalStore>> =
+                    Vec::with_capacity(stripes);
+                for stripe in 0..stripes {
+                    let id = wal_stripe_writer_id(&writer, stripe, stripes);
+                    let store =
+                        kosha_write::object_wal::ObjectWalStore::new(Arc::clone(&backend), &id)
+                            .unwrap_or_else(|e| fatal(&e.to_string()));
+                    if stripe == 0 {
+                        if let Err(e) = store.verify_conditional_put() {
+                            fatal(&format!(
+                                "KOSHA_WAL_MODE=s3: the object store must honor If-None-Match: * on \
+                                 PutObject so one writer owns each WAL key ({e})"
+                            ));
+                        }
+                    }
+                    stores.push(Arc::new(store));
                 }
                 println!(
-                    "WAL: s3 (bucket={} key={}/{}, timeout {timeout:?}); writes are acked after the S3 PUT",
+                    "WAL: s3 (bucket={} prefix={} writer={writer} stripes={stripes}, timeout {timeout:?}); writes are acked after the S3 PUT",
                     s3.bucket(),
                     s3.prefix(),
-                    store.root()
                 );
-                Some(Arc::new(store))
+                Some(stores)
             }
             #[cfg(not(feature = "s3"))]
             fatal("KOSHA_WAL_MODE=s3 needs a build with the `s3` feature")
@@ -1797,39 +1834,48 @@ impl AppState {
                 fatal(&e);
             }
         }
-        let wal_reader_store = options.wal_reader_store.or_else(|| {
-            if role == role::Role::Indexer && wal_indexing == role::WalIndexingMode::Indexer {
-                #[cfg(feature = "s3")]
-                {
-                    let Some(ref s3) = s3_storage else {
-                        fatal("KOSHA_WAL_INDEXING=indexer needs S3 storage (set KOSHA_S3_BUCKET)");
-                    };
-                    let writer = std::env::var("KOSHA_WAL_WRITER_ID")
-                        .ok()
-                        .map(|w| w.trim().to_owned())
-                        .filter(|w| !w.is_empty())
-                        .unwrap_or_else(|| "default".into());
-                    let timeout = s3_wal::timeout_from_env();
-                    let backend = s3_wal::S3WalBackend::new(s3, timeout).unwrap_or_else(|e| {
+        let wal_reader_stores: Vec<Arc<dyn kosha_write::wal::WalStore>> = if let Some(store) =
+            options.wal_reader_store
+        {
+            vec![store]
+        } else if role == role::Role::Indexer && wal_indexing == role::WalIndexingMode::Indexer {
+            #[cfg(feature = "s3")]
+            {
+                let Some(ref s3) = s3_storage else {
+                    fatal("KOSHA_WAL_INDEXING=indexer needs S3 storage (set KOSHA_S3_BUCKET)");
+                };
+                let writer = std::env::var("KOSHA_WAL_WRITER_ID")
+                    .ok()
+                    .map(|w| w.trim().to_owned())
+                    .filter(|w| !w.is_empty())
+                    .unwrap_or_else(|| "default".into());
+                let stripes = wal_stripes_from_env();
+                let timeout = s3_wal::timeout_from_env();
+                let backend: Arc<dyn kosha_write::object_wal::WalObjectBackend> =
+                    Arc::new(s3_wal::S3WalBackend::new(s3, timeout).unwrap_or_else(|e| {
                         fatal(&format!("cannot start the S3 WAL reader client: {e}"))
-                    });
+                    }));
+                let mut stores: Vec<Arc<dyn kosha_write::wal::WalStore>> =
+                    Vec::with_capacity(stripes);
+                for stripe in 0..stripes {
+                    let id = wal_stripe_writer_id(&writer, stripe, stripes);
                     let store =
-                        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), &writer)
+                        kosha_write::object_wal::ObjectWalStore::new(Arc::clone(&backend), &id)
                             .unwrap_or_else(|e| fatal(&e.to_string()));
-                    println!(
-                        "WAL reader: s3 (bucket={} key={}/{}, timeout {timeout:?})",
+                    stores.push(Arc::new(store));
+                }
+                println!(
+                        "WAL reader: s3 (bucket={} prefix={} writer={writer} stripes={stripes}, timeout {timeout:?})",
                         s3.bucket(),
                         s3.prefix(),
-                        store.root()
                     );
-                    Some(Arc::new(store) as Arc<dyn kosha_write::wal::WalStore>)
-                }
-                #[cfg(not(feature = "s3"))]
-                fatal("KOSHA_WAL_INDEXING=indexer needs a build with the `s3` feature")
-            } else {
-                None
+                stores
             }
-        });
+            #[cfg(not(feature = "s3"))]
+            fatal("KOSHA_WAL_INDEXING=indexer needs a build with the `s3` feature")
+        } else {
+            Vec::new()
+        };
         let indexer_wal_poll =
             role::indexer_wal_poll_from(std::env::var("KOSHA_INDEXER_WAL_POLL_MS").ok().as_deref());
         let effective_flush_threshold =
@@ -1843,22 +1889,32 @@ impl AppState {
                 flush_threshold
             };
 
-        let wal_store = options.wal_store.or_else(|| {
-            wal_store_from_env(
+        let wal_stores = options.wal_store.map(|store| vec![store]).or_else(|| {
+            wal_stores_from_env(
                 role,
                 #[cfg(feature = "s3")]
                 s3_storage.as_ref(),
             )
         });
-        let indexer = match wal_store {
-            Some(store) => Indexer::with_wal_store(data_dir.clone(), store)
+        let indexer = match wal_stores {
+            Some(stores) => Indexer::with_wal_stores(data_dir.clone(), stores)
                 .unwrap_or_else(|e| fatal(&format!("cannot open the WAL: {e}"))),
             None => Indexer::new(data_dir.clone()),
+        };
+        let buffered_upserts = match std::env::var("KOSHA_BUFFERED_UPSERTS")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("1" | "on" | "true" | "yes") => true,
+            Some("0" | "off" | "false" | "no") => false,
+            _ => role == role::Role::Ingest && wal_indexing == role::WalIndexingMode::Indexer,
         };
         let indexer = indexer
             .with_flush_threshold(effective_flush_threshold)
             .with_max_concurrent_flush_writers(max_concurrent_flush_writers)
-            .with_min_docs_per_flush_writer(min_docs_per_flush_writer);
+            .with_min_docs_per_flush_writer(min_docs_per_flush_writer)
+            .with_buffered_upserts(buffered_upserts);
 
         // `KOSHA_SEGMENT_CACHE_CAPACITY` / `KOSHA_SEGMENT_CACHE_MAX_BYTES`:
         // how many parsed segments the searcher keeps resident in memory
@@ -2363,7 +2419,7 @@ impl AppState {
             writer_leases,
             compaction_on_ingest,
             wal_indexing,
-            wal_reader_store,
+            wal_reader_stores,
             indexer_wal_poll,
             namespace_centroids_enabled: kosha_segment::namespace_centroids::enabled(),
             // `None` when `KOSHA_ADMIN_BOOTSTRAP_KEY` switches it off (#346).
@@ -2415,6 +2471,8 @@ impl AppState {
                 .unwrap_or(64),
             #[cfg(feature = "s3")]
             synced_segments: Mutex::new(synced_segments),
+            #[cfg(feature = "s3")]
+            synced_deletion_vectors: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "s3")]
             in_flight_segments: Mutex::new(HashMap::new()),
             // Each hydration operation can itself fan out up to
@@ -3618,7 +3676,7 @@ impl AppState {
 
     /// Bring a quota-checked writer up to date without waiting for a
     /// publication conflict. Rebasing keeps unpublished writes intact.
-    fn refresh_write_manifest(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
+    pub(crate) fn refresh_write_manifest(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
         let lock = self.publication_lock(ns);
         let _guard = lock.lock().unwrap();
         let stored = self.controller.lock().unwrap().manifest_version(ns)?;
@@ -4116,8 +4174,12 @@ impl AppState {
                     continue;
                 }
                 let path = vector.path(ns, segment)?;
+                if self.synced_deletion_vectors.lock().unwrap().contains(&path) {
+                    continue;
+                }
                 let bytes = std::fs::read(self.data_dir.join(&path))?;
                 s3.write(&path, &bytes)?;
+                self.synced_deletion_vectors.lock().unwrap().insert(path);
             }
         }
         Ok(())
@@ -9241,7 +9303,13 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
 
     let ns = request.namespace;
     let mut documents = request.documents;
-    let _conditional = request.condition.as_ref().map(|_| conditional_write_lock());
+    let conditional_mu = request
+        .condition
+        .as_ref()
+        .map(|_| conditional_write_mutex(&ns));
+    let _conditional = conditional_mu
+        .as_ref()
+        .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     let results = match request.condition {
         Some(ref condition) => match apply_condition(state, &ns, condition, &mut documents) {
             Ok(results) => Some(results),
@@ -9475,9 +9543,28 @@ fn write_to_shards(
     let Some(shards) = state.indexer.shard_count(ns) else {
         return write(state, ns, documents);
     };
+    let routed = route_to_shards(ns, shards, documents);
+    if routed.len() <= 1 {
+        let mut total = 0;
+        for (shard, docs) in routed {
+            total += write(state, &shard, docs)?;
+        }
+        return Ok(total);
+    }
+    // Phase V.1: fan out writes across shards concurrently.
+    let results: Vec<Result<usize, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = routed
+            .into_iter()
+            .map(|(shard, docs)| scope.spawn(move || write(state, &shard, docs)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("shard writer thread panicked"))
+            .collect()
+    });
     let mut total = 0;
-    for (shard, docs) in route_to_shards(ns, shards, documents) {
-        total += write(state, &shard, docs)?;
+    for res in results {
+        total += res?;
     }
     Ok(total)
 }
@@ -9629,20 +9716,35 @@ fn handle_exists(body: &[u8], state: &AppState) -> String {
 
 /// The subset of `ids` live in one (unsharded or shard) namespace. `Err`
 /// carries a ready-to-send error response.
-/// Serializes conditional writes (#729) in this process — the namespace
-/// writer — so each condition is checked against the version the write
-/// replaces: check-then-write is atomic between conditional writers.
-fn conditional_write_lock() -> std::sync::MutexGuard<'static, ()> {
-    static CONDITIONAL_WRITES: Mutex<()> = Mutex::new(());
-    CONDITIONAL_WRITES
+/// Per-namespace serialization for conditional writes (#729, Phase V.1).
+///
+/// Replaces the process-wide `Mutex<()>` so conditional writes to distinct
+/// namespaces execute in parallel while preserving atomic check-then-write
+/// semantics within any single namespace. Uses weak references so idle
+/// namespace entries are reclaimed automatically.
+fn conditional_write_mutex(namespace: &NamespaceId) -> Arc<Mutex<()>> {
+    static CONDITIONAL_WRITES: std::sync::OnceLock<
+        Mutex<HashMap<NamespaceId, std::sync::Weak<Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let table = CONDITIONAL_WRITES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.get(namespace).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    if guard.len() > 1024 {
+        guard.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    guard.insert(namespace.clone(), Arc::downgrade(&lock));
+    lock
 }
 
 /// Drops from `documents` those `condition` fails for against their latest
 /// committed versions (#729) and reports each document's outcome in
 /// request order. Documents later in the batch see the earlier ones that
-/// applied. Call under [`conditional_write_lock`].
+/// applied. Call under [`conditional_write_mutex`].
 fn apply_condition(
     state: &AppState,
     namespace: &NamespaceId,
@@ -9674,10 +9776,21 @@ fn apply_condition(
             continue;
         }
         // Materializes the segments and rebases on a newer publication.
-        existing_ids_in(state, &target, &ids)?;
+        let existing = existing_ids_in(state, &target, &ids)?;
+        if existing.is_empty() {
+            continue;
+        }
+        if condition.not_exists {
+            // `not_exists` only checks presence — skip reading any fields.
+            for id in existing {
+                latest.insert(id, Vec::new());
+            }
+            continue;
+        }
+        let existing_ids: Vec<kosha_core::DocumentId> = existing.into_iter().collect();
         let found = state
             .indexer
-            .latest_fields(&target, &ids)
+            .latest_fields_for(&target, &existing_ids, condition.field.as_deref())
             .map_err(|e| write_error(state, &target, "condition lookup", &e))?;
         latest.extend(found);
     }
@@ -9767,7 +9880,13 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     };
     let namespace = request.namespace;
     let mut documents = request.documents;
-    let _conditional = request.condition.as_ref().map(|_| conditional_write_lock());
+    let conditional_mu = request
+        .condition
+        .as_ref()
+        .map(|_| conditional_write_mutex(&namespace));
+    let _conditional = conditional_mu
+        .as_ref()
+        .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
     let results = match request.condition {
         Some(ref condition) => {
             match apply_condition(state, &namespace, condition, &mut documents) {
@@ -28915,5 +29034,73 @@ mod internal_tls_tests {
         );
         assert_eq!(response.status(), 200, "{response:?}");
         assert_eq!(ingest.indexer.pending_doc_count(&ns), 1);
+    }
+
+    #[test]
+    fn conditional_write_mutex_isolates_distinct_namespaces() {
+        let a = NamespaceId("t/ns-a".into());
+        let b = NamespaceId("t/ns-b".into());
+        let lock_a1 = conditional_write_mutex(&a);
+        let lock_a2 = conditional_write_mutex(&a);
+        let lock_b = conditional_write_mutex(&b);
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+        assert!(!Arc::ptr_eq(&lock_a1, &lock_b));
+        let _guard_a = lock_a1.lock().unwrap();
+        assert!(
+            lock_b.try_lock().is_ok(),
+            "locking namespace A must never block conditional writes to namespace B"
+        );
+    }
+
+    #[test]
+    fn internal_unindexed_rebases_on_demand_when_manifest_is_ahead() {
+        // #756 regression: when an indexer publishes a newer manifest version
+        // ahead of the ingest pod, GET /internal/namespaces/{ns}/unindexed?manifest_version=V
+        // must rebase on demand instead of returning `stale: true` and forcing
+        // query pods to stall 2 s and fall back to eventual consistency.
+        let mut shared = crate::tests::shared_store();
+        let dir = crate::tests::test_dir();
+        let ingest = AppState::with_options(
+            dir.clone(),
+            StateOptions {
+                control_store: Some(Box::new(shared.clone())),
+                ..Default::default()
+            },
+        );
+        let ns = NamespaceId("t/rebase-756".into());
+        ingest
+            .indexer
+            .index_documents(
+                ns.clone(),
+                vec![kosha_core::Document {
+                    id: kosha_core::DocumentId("d1".into()),
+                    fields: vec![kosha_core::Field::text("body", "hello world")],
+                }],
+            )
+            .unwrap();
+        ingest.indexer.flush_namespace(&ns).unwrap();
+        ingest.publish_namespace(&ns).unwrap();
+        let v1 = ingest.indexer.manifest_version(&ns).unwrap();
+
+        // Simulate a separate indexer pod publishing version v1 + 1 directly
+        // into the shared control store while the ingest pod still holds v1.
+        let mut newer = ingest.indexer.manifest_cloned(&ns).unwrap();
+        newer.version = v1 + 1;
+        shared.compare_and_swap_manifest(&ns, v1, newer).unwrap();
+
+        let resp = unindexed::handle_internal_unindexed(
+            &ns.0,
+            &format!("manifest_version={}", v1 + 1),
+            &ingest,
+        );
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let body = resp.split_once("\r\n\r\n").unwrap().1;
+        let tail: kosha_write::UnindexedTail = serde_json::from_str(body).unwrap();
+        assert!(
+            !tail.stale,
+            "ingest should rebase on demand when requested version is ahead"
+        );
+        assert_eq!(tail.manifest_version, v1 + 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

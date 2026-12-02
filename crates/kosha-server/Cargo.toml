@@ -52,9 +52,12 @@ tokio-rustls = { version = "=0.26.4", default-features = false, features = ["tls
 # (see main.rs's is_write_path/forward_to_ingest), a core server feature
 # independent of the `migrate` CLI subcommand.
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls"] }
-# Gzip for namespace exports (#347, exports.rs): JSON Lines parts are gzip
-# members. The pure-Rust `miniz_oxide` backend only; no C zlib, no OpenSSL.
+# Gzip for namespace exports (#347, exports.rs) and HTTP request decompression
+# (Phase V.1, http.rs). Pure-Rust `miniz_oxide` backend only; no C zlib.
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+# Zstd for HTTP `Content-Encoding: zstd` bulk ingest decompression (Phase V.1).
+# Already in the workspace lockfile via `kosha-segment`.
+zstd = "0.13"
 tract-onnx = { version = "0.23.10", optional = true }
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
 aws-sigv4 = { version = "1.5.1", optional = true }
