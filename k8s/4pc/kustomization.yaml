@@ -1,0 +1,40 @@
+# Client-cluster overlay ("4pc"): the Decover backend cell of a client's own
+# cluster, namespace kosha. It is the production overlay plus what must differ
+# per cluster, so prod changes (probes, resources, the pinned release) carry
+# over. Like prod, account-specific values (bucket, IRSA role, database URL,
+# cluster, region) are not committed: the release workflow's deploy-4pc job
+# injects them from the `4pc` GitHub Environment's secrets.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: kosha
+
+resources:
+  - ../prod
+
+patches:
+  # Its own WAL stream: a writer id names a cell's S3 WAL stream and is never
+  # shared between cells.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kosha
+        namespace: kosha
+      spec:
+        template:
+          spec:
+            containers:
+              - name: kosha
+                env:
+                  - name: KOSHA_WAL_WRITER_ID
+                    value: 4pc-ingest
+  # The client cluster's infrastructure creates the namespace (infra
+  # terraform/envs/aws/4pumps/kosha), and the deploy role may edit only inside
+  # it: a Namespace object here would need cluster-wide rights to apply.
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: kosha
