@@ -142,6 +142,7 @@ def test_each_filter_kind_is_translated(kind):
         "exists": {"field": "status"},
         "prefix": {"status": "op"},
         "bool": {"filter": [{"term": {"status": "open"}}]},
+        "ids": {"values": ["d1"]},
     }[kind]
     assert KoshaClient._to_filter({kind: sample})
 

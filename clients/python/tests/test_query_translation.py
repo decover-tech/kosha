@@ -211,8 +211,6 @@ def test_prefix_composes_in_bool_and_query_context():
     "clause",
     [
         {"nested": {"path": "comments", "query": {"match_all": {}}}},
-        {"term": {"_id": "abc"}},
-        {"ids": {"values": ["a"]}},
         {"prefix": {"title": {"value": "ab", "fuzziness": 1}}},
         {"prefix": {"title": 12}},
         {"prefix": {"title": "ab", "path": "/a"}},
@@ -972,3 +970,95 @@ def test_fuzzy_and_match_with_fuzziness_use_the_native_fuzzy_query():
 def test_match_all_or_no_query_matches_every_document(body):
     # #720: a Kosha search with neither text nor a filter matches nothing.
     assert translate(body)["filter"] == {"match_all": {}}
+
+
+@pytest.mark.parametrize(
+    "clause, values",
+    [
+        ({"ids": {"values": ["a", "b"]}}, ["a", "b"]),
+        ({"term": {"_id": "abc"}}, ["abc"]),
+        ({"term": {"_id": {"value": "abc"}}}, ["abc"]),
+        ({"terms": {"_id": ["a", "b"]}}, ["a", "b"]),
+    ],
+)
+def test_ids_and_term_on_id_become_an_ids_filter(clause, values):
+    # #720
+    kosha = translate({"query": {"bool": {"filter": [clause, {"term": {"status": "open"}}]}}})
+    assert kosha["filter"]["bool"]["must"][0] == {"ids": {"values": values}}
+
+
+@pytest.mark.parametrize(
+    "bounds, want",
+    [
+        ({"gte": "2024-01-31||+1M/M"}, {"gte": "2024-02-01T00:00:00.000Z"}),
+        ({"lte": "2024-01-31||/d"}, {"lte": "2024-01-31T23:59:59.999Z"}),
+        ({"gt": "2024-03-10||-1w/d", "time_zone": "+01:00"}, {"gt": "2024-03-03T22:59:59.999Z"}),
+        ({"gte": "2024-01-01", "time_zone": "-05:00"}, {"gte": "2024-01-01T05:00:00.000Z"}),
+        ({"gte": "2024-01-01"}, {"gte": "2024-01-01"}),
+    ],
+)
+def test_range_date_math_and_time_zone_resolve_to_utc(bounds, want):
+    # #720
+    assert KoshaClient._to_filter({"range": {"filed": bounds}}) == {"range": {"filed": want}}
+
+
+def test_min_score_drops_lower_scoring_hits_from_the_page():
+    # #720
+    client = KoshaClient.__new__(KoshaClient)
+    client._namespace = "ns"
+    result = {"results": [{"doc_id": "a", "score": 2.0}, {"doc_id": "b", "score": 0.5}]}
+    response = client._build_search_response(result, context={"min_score": 1.0})
+    assert [h["_id"] for h in response["hits"]["hits"]] == ["a"]
+
+
+def test_highlight_fragment_options_shape_the_marked_up_values():
+    # #720
+    body = {"highlight": {"fields": {"t": {"fragment_size": 10, "number_of_fragments": 1}, "u": {"no_match_size": 4}, "v": {}}}}
+    kosha, context = KoshaClient._translate_search(body)
+    assert kosha["highlight"]["fields"] == {"t": {}, "u": {}, "v": {}}
+    shaped = KoshaClient._shape_highlight(
+        {
+            "t": ["one two three <b>four</b> five six seven eight", "<b>x</b>"],
+            "u": ["plain text"],
+            "v": ["kept whole"],
+        },
+        context["highlight_options"],
+    )
+    assert shaped == {"t": ["three <b>four</b> five"], "u": ["plai"], "v": ["kept whole"]}
+    whole = KoshaClient._shape_fragments(["a <b>b</b> c", "none"], {"pre": "<b>", "post": "</b>", "number_of_fragments": 0})
+    assert whole == ["a <b>b</b> c"]
+
+
+def test_function_score_becomes_rank_by_modifiers():
+    # #720
+    kosha, _ = KoshaClient._translate_search({"query": {"function_score": {
+        "query": {"match": {"title": "x"}},
+        "field_value_factor": {"field": "votes", "modifier": "log1p"},
+        "functions": [{"exp": {"published": {"origin": "now", "scale": "10d"}}, "weight": 3}],
+        "score_mode": "sum", "boost_mode": "sum",
+    }}})
+    assert kosha["rank_by"] == {
+        "functions": [
+            {"decay": {"field": "published", "function": "exp", "origin": "now", "scale": "10d"}, "weight": 3.0},
+            {"field_value": {"field": "votes", "modifier": "log1p"}},
+        ],
+        "score_mode": "sum",
+        "boost_mode": "sum",
+    }
+    for bad in ({"random_score": {}}, {"script_score": {"script": "1"}}):
+        with pytest.raises(KoshaRequestError):
+            KoshaClient._translate_search({"query": {"function_score": {"functions": [bad]}}})
+
+
+def test_cosine_script_score_becomes_filtered_knn():
+    # #720
+    kosha, _ = KoshaClient._translate_search({"size": 25, "query": {"script_score": {
+        "query": {"term": {"status": "open"}},
+        "script": {"source": "cosineSimilarity(params.v, 'emb') + 1.0", "params": {"v": [1.0, 0.0]}},
+    }}})
+    assert kosha["knn"]["field"] == "emb"
+    assert kosha["knn"]["vector"] == [1.0, 0.0]
+    assert kosha["knn"]["k"] == 25
+    assert kosha["knn"]["filter"] == {"term": {"status": "open"}}
+    with pytest.raises(KoshaRequestError):
+        KoshaClient._translate_search({"query": {"script_score": {"query": {"match_all": {}}, "script": {"source": "_score * 2"}}}})

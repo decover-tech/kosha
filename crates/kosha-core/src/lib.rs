@@ -694,6 +694,11 @@ pub enum FilterClause {
     MatchAll {
         match_all: Option<serde_json::Value>,
     },
+    /// The document's id is one of `values`: OpenSearch's `ids` query, and
+    /// `term` / `terms` on `_id`.
+    Ids {
+        ids: IdsFilter,
+    },
     /// The document has a value for the field.
     Exists {
         exists: ExistsFilter,
@@ -928,6 +933,7 @@ impl FilterClause {
             Self::Glob { glob } => f(&glob.field),
             // Token clauses read postings, never filter columns.
             Self::MatchAll { .. }
+            | Self::Ids { .. }
             | Self::ContainsTokens { .. }
             | Self::ContainsTokenSequence { .. } => {}
             Self::Bool { bool } => {
@@ -980,7 +986,11 @@ impl FilterClause {
     /// can answer.
     pub fn has_token_clause(&self) -> bool {
         match self {
-            Self::ContainsTokens { .. } | Self::ContainsTokenSequence { .. } => true,
+            // `ids` reads the segment's document ids, which only the
+            // segment reader has, so it takes the same path.
+            Self::ContainsTokens { .. } | Self::ContainsTokenSequence { .. } | Self::Ids { .. } => {
+                true
+            }
             Self::Bool { bool } => bool
                 .must
                 .iter()
@@ -1558,6 +1568,7 @@ impl<'de> Deserialize<'de> for FilterClause {
             "match_all" => Ok(FilterClause::MatchAll {
                 match_all: Some(inner),
             }),
+            "ids" => Ok(FilterClause::Ids { ids: body(inner)? }),
             "exists" => {
                 // serde's derived struct visitor also takes a sequence, so
                 // `{"exists": ["tag"]}` would parse; only the object form
@@ -1703,6 +1714,13 @@ impl From<BoolFilterWire> for BoolFilter {
 }
 fn default_minimum_should_match() -> usize {
     1
+}
+
+/// [`FilterClause::Ids`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdsFilter {
+    pub values: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3852,6 +3870,7 @@ fn segment_filter_may_match(
         // nothing about values that merely start with a prefix, so `prefix`
         // and `glob` never prune.
         FilterClause::MatchAll { .. }
+        | FilterClause::Ids { .. }
         | FilterClause::Exists { .. }
         | FilterClause::GeoDistance { .. }
         | FilterClause::Prefix { .. }

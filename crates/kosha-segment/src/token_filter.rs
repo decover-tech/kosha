@@ -45,9 +45,26 @@ impl SegmentReader {
             FilterClause::ContainsTokenSequence {
                 contains_token_sequence,
             } => self.contains_token_sequence(contains_token_sequence),
+            FilterClause::Ids { ids } => Ok(self.ids_filter(ids)),
             FilterClause::Bool { bool: b } if clause.has_token_clause() => self.token_bool(b),
             other => self.evaluate_plain_filter(other),
         }
+    }
+
+    /// The documents whose id is one of `ids.values`.
+    fn ids_filter(&self, ids: &kosha_core::IdsFilter) -> DocSet {
+        let wanted: std::collections::HashSet<&str> =
+            ids.values.iter().map(String::as_str).collect();
+        let mut set = DocSet::empty(self.doc_count());
+        for seq in 0..self.doc_count() {
+            if self
+                .doc_meta(seq)
+                .is_some_and(|meta| wanted.contains(meta.doc_id))
+            {
+                set.insert(seq);
+            }
+        }
+        set
     }
 
     fn token_bool(&self, b: &BoolFilter) -> Result<DocSet, KoshaError> {

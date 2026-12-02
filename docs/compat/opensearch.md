@@ -33,8 +33,8 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 
 | Area | Supported | Partial | Rejected |
 | --- | ---: | ---: | ---: |
-| [Query DSL](#query-dsl) | 16 | 5 | 9 |
-| [Filters (bool filter context)](#filters-bool-filter-context) | 10 | 1 | 3 |
+| [Query DSL](#query-dsl) | 17 | 6 | 8 |
+| [Filters (bool filter context)](#filters-bool-filter-context) | 13 | 1 | 2 |
 | [Aggregations](#aggregations) | 7 | 1 | 3 |
 | [Sort](#sort) | 2 | 2 | 0 |
 | [Paging and totals](#paging-and-totals) | 3 | 0 | 0 |
@@ -59,7 +59,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | wildcard | partial | One wildcard per query, with `*` and `?`. **Divergence:** The field is not applied: the pattern matches terms of every Text field, and keyword fields are never matched (this case names the keyword `status` and matches body text). Case-insensitive unless the clause sets `case_insensitive: false`; Elasticsearch is case-sensitive by default. Known engine bug: the part of a pattern before its first `*` is not anchored, so `op*` also matches `co-op`. | live | `query.wildcard` |
 | knn (vector, k, num_candidates, filter) | supported | The filter runs inside the vector search, so a filtered search still returns up to k hits. | live | `query.knn` |
 | knn with query_text (server-side embedding) | supported | The server embeds the text with the model the namespace schema declares for the field (native embedding). *Not run live: needs an embedding model configured on the server.* | client | `query.knn.query_text` |
-| function_score | partial | The inner query is translated as usual. **Divergence:** `functions`, `boost_mode` and `score_mode` are ignored: hits are the inner query's, ranked by plain BM25. | exact | `query.function_score` |
+| function_score | partial | `field_value_factor` and `gauss` / `exp` / `linear` decays, with `weight`, `score_mode` and `boost_mode`, become the native `rank_by` modifiers. **Divergence:** The functions rescore the best hits by text score (the `rank_by` window, at least 100), not every hit. Per-function `filter`, `random_score`, `script_score`, `max_boost`, `score_mode: first` and `boost_mode` avg / max / min are refused. | live | `query.function_score` |
 | bool with must and filter | supported | Required text plus a filter tree. | exact | `query.bool` |
 | bool should next to must (score-only clauses) | supported | Optional clauses never change which documents match; a score-ranked search adds each one's boost to the documents it matches (a composite `rank_by` sum). | live | `query.bool.optional_should` |
 | bool should over text (at least one) | supported | One Kosha query with operator `or`. | exact | `query.bool.should_text` |
@@ -71,23 +71,26 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | query_string, simple_query_string | rejected (client) | Rewrite as match / bool clauses. | client | `query.query_string` |
 | fuzzy, and match with fuzziness | supported | Kosha's native `fuzzy` query: `fuzziness` (an edit count or `AUTO`), `prefix_length`, `max_expansions` and `transpositions`. A `match` with `fuzziness` keeps its `operator` (OR by default). | live | `query.fuzzy` |
 | regexp, match_phrase_prefix, match_bool_prefix | rejected (client) | No regular-expression or prefix-phrase matching. | client | `query.regexp` |
-| ids, and term / terms / prefix on _id | rejected (client) | Use `client.get` / `client.mget` to fetch by id. | client | `query.ids` |
+| ids, and term / terms on _id | supported | An `ids` filter on the document id, usable anywhere in a bool next to other clauses. | live | `query.ids` |
 | constant_score, dis_max, boosting | rejected (client) | Put the clause in a bool `filter` instead. | client | `query.constant_score` |
-| script_score, script, more_like_this, span_*, intervals | rejected (client) | No scripting, similarity or positional span queries. | client | `query.script_score` |
+| script_score with cosineSimilarity | partial | A kNN search on the field, filtered by the inner query. **Divergence:** Scores are Kosha's vector similarity, not the script's value, and the nearest `size + from` (at least 10) are returned rather than every hit. Any other script is refused. | live | `query.script_score.cosine` |
+| script_score with another script, script, more_like_this, span_*, intervals | rejected (client) | No scripting, similarity or positional span queries. | client | `query.script_score` |
 | geo_distance, geo_bounding_box, geo_shape | rejected (client) | Not translated by the client, although the native /v1 filter has geo_distance; send a native body for geo search. | client | `query.geo_distance` |
 
 ## Filters (bool filter context)
 
 | Construct | Status | Notes | Checked | Case |
 | --- | --- | --- | --- | --- |
+| ids, and term / terms on _id | supported | An `ids` filter; ids no document has match nothing. | live | `filter.ids` |
 | term | supported | Values compare as strings; booleans become "true"/"false". | exact | `filter.term` |
 | term on a boolean | supported | `true` is sent as "true", the way the client stores booleans. | exact | `filter.term.boolean` |
-| term / terms / prefix on _id | rejected (client) | Document ids are not filterable; use `client.get` / `client.mget`. | client | `filter.term.id` |
+| term / terms on _id | supported | An `ids` filter on the document id. `prefix` on `_id` is refused. | live | `filter.term.id` |
 | terms | supported | Matches any value; a multi-valued field matches if any of its values does. | exact | `filter.terms` |
 | terms on a multi-valued keyword | supported | A document matches if any of its values is listed. | exact | `filter.terms.multivalued` |
 | range on a number (gt, gte, lt, lte) | supported | Numeric on Integer and Float fields. | exact | `filter.range.numeric` |
 | range on a date | supported | ISO-8601 dates compare chronologically. | exact | `filter.range.date` |
-| range with format, time_zone, relation | partial | The bounds are applied. **Divergence:** `format`, `time_zone` and `relation` are dropped: bounds are compared as given, with no date math or time-zone shift. Any other option is refused. | exact | `filter.range.options` |
+| range with format, time_zone, relation | partial | The bounds are applied. `time_zone` shifts zone-less dates (and date-math rounding) to UTC, sent as RFC 3339 instants. **Divergence:** `format` and `relation` are dropped: bounds must be ISO-8601. Any other option is refused. | live | `filter.range.options` |
+| range with date math (now-1d/d, 2024-01-01\|\|+1M) | supported | Resolved by the client when the request is translated: `+`/`-` units and `/` rounding (up for `gt` and `lte`, as in OpenSearch). | live | `filter.range.date_math` |
 | exists | supported | Matches documents that have the field. | live | `filter.exists` |
 | prefix (short and long form, case_insensitive) | supported | Case-sensitive by default, as in Elasticsearch. `boost` and `rewrite` are ignored; other options are refused. | live | `filter.prefix` |
 | match_all as a filter | supported | A no-op next to other clauses. | exact | `filter.match_all` |
@@ -137,11 +140,11 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | post_filter | partial | The hits are the same as in Elasticsearch. **Divergence:** It is merged into the main filter, so aggregations are computed over the post-filtered hits too; Elasticsearch computes them before post_filter. | live | `body_key.post_filter` |
 | aggs / aggregations | supported | Both spellings; sent as Kosha `aggs`. See the aggregation rows. | live | `body_key.aggs` |
 | _source (false, a field list, includes / excludes) | supported | Filters the stored fields returned with each hit. | live | `body_key.source` |
-| highlight | partial | Every listed field is highlighted with its own or the top-level tags. **Divergence:** Other highlighter options (`number_of_fragments`, `fragment_size`, `type`, ...) are dropped; they change only the markup, never which documents match. | live | `body_key.highlight` |
+| min_score | partial | Hits scoring below `min_score` are dropped from the returned page. **Divergence:** Applied by the client to each page: `hits.total` still counts them and a page can come back short. | live | `body_key.min_score` |
+| highlight | partial | Every listed field is highlighted with its own or the top-level tags. `number_of_fragments` (0 for whole values), `fragment_size` and `no_match_size` are applied by the client to the marked-up values. **Divergence:** Fragments are cut around the first match of each value, on word boundaries, not by OpenSearch's sentence fragmenter. Other highlighter options (`type`, `order`, ...) are dropped; they change only the markup, never which documents match. | live | `body_key.highlight` |
 | collapse | supported | One hit per value of the field. `inner_hits` and `max_concurrent_group_searches` are refused. | live | `body_key.collapse` |
 | request_cache | supported | `false` bypasses Kosha's response cache (`no_cache`). | exact | `body_key.request_cache` |
 | rerank (Kosha extension) | supported | Not Elasticsearch DSL. Asks the server to rerank the top hits with an external model; see `KoshaClient.rerank_spec`. *Not run live: needs a rerank provider configured on the server.* | client | `body_key.rerank` |
-| min_score | partial | Not sent to Kosha. **Divergence:** Ignored without an error; hits below the threshold are returned. | exact | `body_key.min_score` |
 | suggest, rescore, script_fields, terminate_after, timeout, explain, profile, ... | partial | Not sent to Kosha. **Divergence:** Every top-level key not listed above is ignored without an error: no suggestions, no rescoring, no early termination. | exact | `body_key.ignored` |
 
 ## Index and document APIs

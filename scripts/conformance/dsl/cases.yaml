@@ -220,11 +220,20 @@
   construct: function_score
   kinds: [function_score]
   outcome: partial
-  es_body: {query: {function_score: {query: {multi_match: {query: w0006, fields: ["*"]}}, functions: [{field_value_factor: {field: priority}}], boost_mode: multiply}}}
-  note: The inner query is translated as usual.
+  es_body: {query: {function_score: {query: {multi_match: {query: w0006, fields: ["*"]}}, functions: [{field_value_factor: {field: priority, modifier: log1p}, weight: 2}, {gauss: {filed: {origin: "2022-01-01", scale: 30d}}}], score_mode: sum, boost_mode: multiply}}}
+  note: >-
+    `field_value_factor` and `gauss` / `exp` / `linear` decays, with
+    `weight`, `score_mode` and `boost_mode`, become the native `rank_by`
+    modifiers.
   divergence: >-
-    `functions`, `boost_mode` and `score_mode` are ignored: hits are the
-    inner query's, ranked by plain BM25.
+    The functions rescore the best hits by text score (the `rank_by`
+    window, at least 100), not every hit. Per-function `filter`,
+    `random_score`, `script_score`, `max_boost`, `score_mode: first` and
+    `boost_mode` avg / max / min are refused.
+  expect:
+    translated: {rank_by.functions.0.field_value.field: priority, rank_by.functions.1.decay.function: gauss}
+    oracle: false
+    min_hits: 1
 
 - id: query.bool
   category: query
@@ -342,10 +351,14 @@
 
 - id: query.ids
   category: query
-  construct: ids, and term / terms / prefix on _id
-  outcome: rejected
-  es_body: {query: {ids: {values: [d000001]}}}
-  note: Use `client.get` / `client.mget` to fetch by id.
+  construct: ids, and term / terms on _id
+  kinds: [ids]
+  outcome: supported
+  es_body: {query: {bool: {must: [{ids: {values: [d000001, d000002, d000003]}}], must_not: [{term: {_id: d000002}}]}}}
+  note: An `ids` filter on the document id, usable anywhere in a bool next to other clauses.
+  expect:
+    translated: {filter.bool.must_not.0.ids.values: [d000002]}
+    hits: 2
 
 - id: query.constant_score
   category: query
@@ -354,9 +367,25 @@
   es_body: {query: {constant_score: {filter: {term: {status: open}}}}}
   note: Put the clause in a bool `filter` instead.
 
+- id: query.script_score.cosine
+  category: query
+  construct: script_score with cosineSimilarity
+  kinds: [script_score]
+  outcome: partial
+  es_body: {size: 3, query: {script_score: {query: {bool: {filter: [{term: {status: open}}]}}, script: {source: "cosineSimilarity(params.qv, 'emb') + 1.0", params: {qv: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]}}}}}
+  note: A kNN search on the field, filtered by the inner query.
+  divergence: >-
+    Scores are Kosha's vector similarity, not the script's value, and the
+    nearest `size + from` (at least 10) are returned rather than every hit.
+    Any other script is refused.
+  expect:
+    translated: {knn.field: emb, knn.filter.bool.must.0.term.status: open}
+    hits_where: {status: open}
+    min_hits: 1
+
 - id: query.script_score
   category: query
-  construct: script_score, script, more_like_this, span_*, intervals
+  construct: script_score with another script, script, more_like_this, span_*, intervals
   outcome: rejected
   es_body: {query: {script_score: {query: {match_all: {}}, script: {source: "1"}}}}
   note: No scripting, similarity or positional span queries.
@@ -369,6 +398,17 @@
   note: Not translated by the client, although the native /v1 filter has geo_distance; send a native body for geo search.
 
 # ─── Filters (bool filter context) ──────────────────────────────────────────
+
+- id: filter.ids
+  category: filter
+  construct: ids, and term / terms on _id
+  kinds: [ids]
+  outcome: supported
+  es_body: {query: {bool: {filter: [{ids: {values: [d000001, d000002, d000404]}}]}}}
+  note: An `ids` filter; ids no document has match nothing.
+  expect:
+    translated: {filter.bool.must.0.ids.values: [d000001, d000002, d000404]}
+    hits: 2
 
 - id: filter.term
   category: filter
@@ -390,11 +430,14 @@
 
 - id: filter.term.id
   category: filter
-  construct: term / terms / prefix on _id
+  construct: term / terms on _id
   kinds: [term, bool]
-  outcome: rejected
+  outcome: supported
   es_body: {query: {bool: {filter: [{term: {_id: d000001}}]}}}
-  note: Document ids are not filterable; use `client.get` / `client.mget`.
+  note: An `ids` filter on the document id. `prefix` on `_id` is refused.
+  expect:
+    translated: {filter.bool.must.0.ids.values: [d000001]}
+    hits: 1
 
 - id: filter.terms
   category: filter
@@ -434,12 +477,30 @@
   kinds: [range, bool]
   outcome: partial
   es_body: {query: {bool: {filter: [{range: {filed: {gte: "2020-01-01", format: yyyy-MM-dd, time_zone: "+05:00"}}}]}}}
-  note: The bounds are applied.
+  note: >-
+    The bounds are applied. `time_zone` shifts zone-less dates (and date-math
+    rounding) to UTC, sent as RFC 3339 instants.
   divergence: >-
-    `format`, `time_zone` and `relation` are dropped: bounds are compared as
-    given, with no date math or time-zone shift. Any other option is refused.
+    `format` and `relation` are dropped: bounds must be ISO-8601. Any other
+    option is refused.
   expect:
-    translated: {filter.bool.must.0.range.filed: {gte: "2020-01-01"}}
+    translated: {filter.bool.must.0.range.filed: {gte: "2019-12-31T19:00:00.000Z"}}
+    oracle: false
+    min_hits: 1
+
+- id: filter.range.date_math
+  category: filter
+  construct: range with date math (now-1d/d, 2024-01-01||+1M)
+  kinds: [range, bool]
+  outcome: supported
+  es_body: {query: {bool: {filter: [{range: {filed: {gte: "now-30y/y", lt: "2018-01-01||+100y"}}}]}}}
+  note: >-
+    Resolved by the client when the request is translated: `+`/`-` units and
+    `/` rounding (up for `gt` and `lte`, as in OpenSearch).
+  expect:
+    translated: {filter.bool.must.0.range.filed.lt: "2118-01-01T00:00:00.000Z"}
+    oracle: false
+    hits: 400
 
 - id: filter.exists
   category: filter
@@ -741,17 +802,34 @@
     min_hits: 1
     oracle: false
 
+- id: body_key.min_score
+  category: body_key
+  construct: min_score
+  kinds: [min_score]
+  outcome: partial
+  es_body: {query: {match: {title: w0000}}, min_score: 0.0001}
+  note: Hits scoring below `min_score` are dropped from the returned page.
+  divergence: >-
+    Applied by the client to each page: `hits.total` still counts them and a
+    page can come back short.
+  expect:
+    min_hits: 1
+
 - id: body_key.highlight
   category: body_key
   construct: highlight
   kinds: [highlight]
   outcome: partial
   es_body: {query: {match: {title: w0000}}, highlight: {pre_tags: ["<b>"], post_tags: ["</b>"], fields: {title: {number_of_fragments: 2}}}}
-  note: Every listed field is highlighted with its own or the top-level tags.
+  note: >-
+    Every listed field is highlighted with its own or the top-level tags.
+    `number_of_fragments` (0 for whole values), `fragment_size` and
+    `no_match_size` are applied by the client to the marked-up values.
   divergence: >-
-    Other highlighter options (`number_of_fragments`, `fragment_size`,
-    `type`, ...) are dropped; they change only the markup, never which
-    documents match.
+    Fragments are cut around the first match of each value, on word
+    boundaries, not by OpenSearch's sentence fragmenter. Other highlighter
+    options (`type`, `order`, ...) are dropped; they change only the markup,
+    never which documents match.
   expect:
     translated: {highlight.fields.title: {}, highlight.pre_tags: ["<b>"]}
     min_hits: 1
@@ -790,17 +868,6 @@
   live_reason: needs a rerank provider configured on the server
   expect:
     translated: {rerank.provider: cohere, rerank.field: body}
-
-- id: body_key.min_score
-  category: body_key
-  construct: min_score
-  outcome: partial
-  es_body: {query: {multi_match: {query: w0000, fields: ["*"]}}, min_score: 50}
-  note: Not sent to Kosha.
-  divergence: Ignored without an error; hits below the threshold are returned.
-  expect:
-    translated_absent: [min_score]
-    min_hits: 1
 
 - id: body_key.ignored
   category: body_key
