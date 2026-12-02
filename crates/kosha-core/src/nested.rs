@@ -231,7 +231,13 @@ pub fn append_element(store: &mut FilterStore, seq: u32, path: &str, element: &V
     }
     if let Value::Object(map) = element {
         for (key, child) in map {
-            if child.is_object() || child.is_array() {
+            // Only objects: a scalar array's values are its leaves above.
+            let holds_objects = match child {
+                Value::Object(_) => true,
+                Value::Array(items) => items.iter().any(|i| i.is_object() || i.is_array()),
+                _ => false,
+            };
+            if holds_objects {
                 store
                     .string_fields
                     .entry(format!("{path}.{key}"))
@@ -244,16 +250,43 @@ pub fn append_element(store: &mut FilterStore, seq: u32, path: &str, element: &V
 
 /// Whether a container holding `value` has an element at `rest` (relative
 /// to the container) that passes `query`. `path` is the full nested path
-/// the query's fields are under.
-pub fn container_matches(value: &str, rest: &str, path: &str, query: &FilterClause) -> bool {
+/// the query's fields are under. `Err` when `query` cannot run on an
+/// element (`check_filter`: a `prefix` or `glob` on a numeric leaf).
+pub fn container_matches(
+    value: &str,
+    rest: &str,
+    path: &str,
+    query: &FilterClause,
+) -> Result<bool, String> {
     let Some(parsed) = parse_container(value) else {
-        return false;
+        return Ok(false);
     };
     let mut elements = Vec::new();
     elements_at(&parsed, rest, &mut elements);
-    elements
-        .into_iter()
-        .any(|e| crate::docset::evaluate_filter(query, &element_store(path, e), 1).contains(0))
+    for element in elements {
+        let store = element_store(path, element);
+        crate::docset::check_filter(query, &store)?;
+        if crate::docset::evaluate_filter(query, &store, 1).contains(0) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `clause` holds a `prefix` or `glob`, which `check_filter`
+/// refuses on a numeric field.
+pub fn has_pattern_clause(clause: &FilterClause) -> bool {
+    match clause {
+        FilterClause::Prefix { .. } | FilterClause::Glob { .. } => true,
+        FilterClause::Bool { bool: b } => b
+            .must
+            .iter()
+            .chain(&b.must_not)
+            .chain(&b.should)
+            .any(has_pattern_clause),
+        FilterClause::Nested { nested } => has_pattern_clause(&nested.query),
+        _ => false,
+    }
 }
 
 // ─── Field references in a query ──────────────────────────────────────────
@@ -358,6 +391,26 @@ impl SearchQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn element_store_keeps_scalar_arrays_once() {
+        let element: Value = serde_json::from_str(r#"{"tags": ["a", "b"], "n": [1, 2]}"#).unwrap();
+        let store = element_store("x", &element);
+        assert_eq!(store.string_fields["x.tags"].len(), 1);
+        assert_eq!(store.float_fields["x.n"].len(), 2);
+        assert!(!store.string_fields.contains_key("x.n"));
+    }
+
+    #[test]
+    fn a_pattern_on_a_numeric_leaf_is_an_error() {
+        let query: FilterClause =
+            serde_json::from_value(serde_json::json!({"prefix": {"a.n": "1"}})).unwrap();
+        assert!(container_matches(r#"[{"n": 12}]"#, "", "a", &query).is_err());
+        assert_eq!(
+            container_matches(r#"[{"n": "12"}]"#, "", "a", &query),
+            Ok(true)
+        );
+    }
 
     fn cols(name: &str, json: &str) -> Vec<(String, NestedColumn)> {
         flatten_container(name, json)

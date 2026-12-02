@@ -28655,6 +28655,31 @@ mod nested_attribute_tests {
     }
 
     #[test]
+    fn nested_pattern_on_numeric_leaf_is_refused_under_must_not() {
+        let f = Fixture::new("nested-pattern");
+        let q: SearchQuery = serde_json::from_value(json!({"query_text": "", "max_results": 10,
+            "filter": {"bool": {"must_not": [{"nested": {"path": "authors",
+                "query": {"prefix": {"authors.score": "1"}}}}]}}}))
+        .unwrap();
+        assert!(Searcher::new(f.root.clone())
+            .search(&f.ns, &f.manifest, &q, None)
+            .is_err());
+    }
+
+    #[test]
+    fn nested_sum_counts_scalar_array_values_once() {
+        let f = Fixture::new("nested-scalar-array");
+        let result = f.search(json!({"filter": {"match_all": {}}, "aggs": {"a": {
+            "nested": {"path": "authors"},
+            "aggs": {"total": {"sum": {"field": "authors.score"}},
+                     "n": {"value_count": {"field": "authors.score"}}},
+        }}}));
+        let aggs = serde_json::to_value(result.aggregations.unwrap()).unwrap();
+        assert_eq!(aggs["a"]["total"]["value"], 19.0);
+        assert_eq!(aggs["a"]["n"]["value"], 4);
+    }
+
+    #[test]
     fn reverse_nested_outside_nested_is_refused() {
         let parse = |v: serde_json::Value| serde_json::from_value::<SearchQuery>(v);
         let q = parse(json!({"query_text": "", "aggs": {"r": {"reverse_nested": {}}}})).unwrap();

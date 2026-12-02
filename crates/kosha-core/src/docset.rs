@@ -293,6 +293,8 @@ pub fn evaluate_filter(clause: &FilterClause, store: &FilterStore, doc_count: u3
                                 &nested.path,
                                 &nested.query,
                             )
+                            // An `Err` is refused by `check_filter` first.
+                            .unwrap_or(false)
                         {
                             set.insert(*doc_seq);
                         }
@@ -354,6 +356,24 @@ pub fn check_filter(clause: &FilterClause, store: &FilterStore) -> Result<(), St
         | FilterClause::GeoDistance { .. } => Ok(()),
         FilterClause::Nested { nested } if nested.query.has_token_clause() => {
             Err(TOKEN_CLAUSE_NEEDS_POSTINGS.to_string())
+        }
+        // Every element is checked: one with a numeric leaf for a `prefix`
+        // or `glob` is a client error, not a non-match a `must_not` negates.
+        FilterClause::Nested { nested } if crate::nested::has_pattern_clause(&nested.query) => {
+            for (container, rest) in crate::nested::container_splits(&nested.path) {
+                for (_, value) in store.string_fields.get(container).into_iter().flatten() {
+                    let Some(parsed) = crate::nested::parse_container(value) else {
+                        continue;
+                    };
+                    let mut elements = Vec::new();
+                    crate::nested::elements_at(&parsed, rest, &mut elements);
+                    for element in elements {
+                        let element = crate::nested::element_store(&nested.path, element);
+                        check_filter(&nested.query, &element)?;
+                    }
+                }
+            }
+            Ok(())
         }
         FilterClause::Nested { .. } => Ok(()),
         FilterClause::ContainsTokens { .. }
