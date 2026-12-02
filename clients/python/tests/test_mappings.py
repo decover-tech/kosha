@@ -77,6 +77,10 @@ def test_delete_by_query_matches_path_terms_like_search(monkeypatch):
     assert sent[0]["filter"] == {"bool": {"must_not": [
         {"contains_tokens": {"field": "path", "text": "/legal", "mode": "all"}},
     ]}}
+    # The analyzer changed since: the next delete reads the schema again.
+    schema["fields"]["path"]["analyzer"] = ["standard"]
+    client.delete_by_query(index="docs", body={"query": {"term": {"path": "/legal"}}})
+    assert sent[1]["filter"] == {"term": {"path": "/legal"}}
 
 
 def test_term_values_are_never_renamed_as_fields():
