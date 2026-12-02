@@ -1658,7 +1658,7 @@ class KoshaClient:
             page.update(search)
         shape, context = self._translate_search(page)
         if search is not None:
-            sub = {k: v for k, v in base.items() if k in ("namespace", "consistency")}
+            sub = {k: v for k, v in base.items() if k in ("namespace", "consistency", "no_cache")}
             sub.update({k: v for k, v in shape.items() if k != "aggs"})
         else:
             sub = {k: v for k, v in base.items() if k not in self._TOP_HITS_DROPPED}
