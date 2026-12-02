@@ -145,12 +145,13 @@ fn typed_fields(source: &Map<String, Value>, types: &HashMap<String, FieldType>)
             Value::Null => continue,
             Value::String(s) => (
                 match was {
-                    Some(
-                        t @ (FieldType::Text
-                        | FieldType::Keyword
-                        | FieldType::Date
-                        | FieldType::GeoPoint),
-                    ) => t,
+                    Some(t @ (FieldType::Text | FieldType::Date | FieldType::GeoPoint)) => t,
+                    // Keyword values are read back as JSON, so a string that
+                    // parses as JSON ("123", "[1]") would come back as another
+                    // type: it is stored as Text.
+                    Some(FieldType::Keyword) if serde_json::from_str::<Value>(s).is_err() => {
+                        FieldType::Keyword
+                    }
                     _ => FieldType::Text,
                 },
                 s.clone(),
@@ -571,6 +572,12 @@ mod tests {
             source_to_fields(&one, &tags)[0].field_type,
             FieldType::Keyword
         );
+        for looks_like_json in ["123", "[123]", "true", "{\"a\":1}"] {
+            let set = Map::from_iter([("tags".to_string(), json!(looks_like_json))]);
+            let fields = source_to_fields(&set, &tags);
+            assert_eq!(fields[0].field_type, FieldType::Text);
+            assert_eq!(fields_to_source(&fields).0["tags"], json!(looks_like_json));
+        }
         let repeated = [
             f("emb", FieldType::Keyword, "[1]"),
             f("emb", FieldType::Keyword, "[]"),
