@@ -837,7 +837,7 @@
             "type": "string"
           },
           "indexed": {
-            "description": "Whether the field is full-text indexed.",
+            "description": "Whether the field is indexed (#727). `false` makes it store-only: its\nvalue is stored and returned but cannot be searched, filtered or\nsorted on. Omitted = true.",
             "type": "boolean"
           },
           "stopwords": {
@@ -1370,6 +1370,10 @@
               "$ref": "#/components/schemas/v1FieldSchema"
             },
             "type": "object"
+          },
+          "honours_indexed": {
+            "description": "Set by the server on schemas set from API 1.4.0: their fields'\n`indexed: false` makes a field store-only. A stored schema without it\npredates that, and its `indexed` flags are ignored. Clients may send\nit back; it has no effect on a request.",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -2020,7 +2024,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.4.0"
+    "version": "1.4.1"
   },
   "openapi": "3.0.3",
   "paths": {

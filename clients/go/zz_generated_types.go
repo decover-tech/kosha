@@ -648,7 +648,9 @@ type V1FieldSchema struct {
 	// FieldType Alias of `type`.
 	FieldType *string `json:"field_type,omitempty"`
 
-	// Indexed Whether the field is full-text indexed.
+	// Indexed Whether the field is indexed (#727). `false` makes it store-only: its
+	// value is stored and returned but cannot be searched, filtered or
+	// sorted on. Omitted = true.
 	Indexed *bool `json:"indexed,omitempty"`
 
 	// Stopwords Stopword list for this field's "stop" filter (built-in English list if
@@ -927,6 +929,12 @@ type V1NamespaceSchema struct {
 	// list if empty).
 	DefaultStopwords *[]string                 `json:"default_stopwords,omitempty"`
 	Fields           *map[string]V1FieldSchema `json:"fields,omitempty"`
+
+	// HonoursIndexed Set by the server on schemas set from API 1.4.0: their fields'
+	// `indexed: false` makes a field store-only. A stored schema without it
+	// predates that, and its `indexed` flags are ignored. Clients may send
+	// it back; it has no effect on a request.
+	HonoursIndexed *bool `json:"honours_indexed,omitempty"`
 }
 
 // V1NamespaceSchemaDefaultOperator How query_text terms combine when a search names no `operator`:

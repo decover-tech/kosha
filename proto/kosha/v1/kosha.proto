@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.4.0"
+    version: "1.4.1"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -3328,6 +3328,11 @@ message NamespaceSchema {
       "or"
     ]
   }];
+  // Set by the server on schemas set from API 1.4.0: their fields'
+  // `indexed: false` makes a field store-only. A stored schema without it
+  // predates that, and its `indexed` flags are ignored. Clients may send
+  // it back; it has no effect on a request.
+  bool honours_indexed = 5;
 }
 
 message FieldSchema {
@@ -3338,7 +3343,9 @@ message FieldSchema {
   string type = 1;
   // Alias of `type`.
   string field_type = 6;
-  // Whether the field is full-text indexed.
+  // Whether the field is indexed (#727). `false` makes it store-only: its
+  // value is stored and returned but cannot be searched, filtered or
+  // sorted on. Omitted = true.
   bool indexed = 2;
   // Whether the field value is stored and returned.
   bool stored = 3;

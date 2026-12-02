@@ -365,6 +365,21 @@ pub struct AnalysisConfig {
     pub unindexed: std::collections::BTreeSet<String>,
 }
 
+/// Whether `name` is store-only given the store-only fields `unindexed`:
+/// one of them, its `x.keyword` / `x.raw` view, or a dotted path inside a
+/// store-only nested container (#206).
+pub fn is_store_only_path(unindexed: &std::collections::BTreeSet<String>, name: &str) -> bool {
+    if unindexed.is_empty() {
+        return false;
+    }
+    let base = crate::base_field_name(name);
+    unindexed.contains(name)
+        || unindexed.contains(base)
+        || base
+            .match_indices('.')
+            .any(|(at, _)| unindexed.contains(&base[..at]))
+}
+
 impl Default for AnalysisConfig {
     fn default() -> Self {
         Self {
@@ -380,16 +395,7 @@ impl AnalysisConfig {
     /// Whether values of `name` are indexed. A `x.keyword` / `x.raw` view
     /// of a store-only `x` is store-only too.
     pub fn is_indexed(&self, name: &str) -> bool {
-        if self.unindexed.is_empty() {
-            return true;
-        }
-        let base = crate::base_field_name(name);
-        !self.unindexed.contains(name)
-            && !self.unindexed.contains(base)
-            // A dotted path inside a store-only nested container (#206).
-            && !base
-                .match_indices('.')
-                .any(|(at, _)| self.unindexed.contains(&base[..at]))
+        !is_store_only_path(&self.unindexed, name)
     }
 
     /// The chain for a `Text` field called `name`.
