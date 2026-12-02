@@ -35,6 +35,9 @@ def test_span_not_dist_and_span_first():
     assert spans({"span_not": {
         "include": {"span_term": {"body": "a"}}, "exclude": {"span_term": {"body": "b"}}, "dist": 2,
     }})["query"] == {"not": {"include": {"term": "a"}, "exclude": {"term": "b"}, "pre": 2, "post": 2}}
+    assert spans({"span_not": {
+        "include": {"span_term": {"body": "a"}}, "exclude": {"span_term": {"body": "b"}}, "pre": -1,
+    }})["query"] == {"not": {"include": {"term": "a"}, "exclude": {"term": "b"}, "pre": -1}}
     assert spans({"span_first": {"match": {"span_term": {"body": "a"}}, "end": 3}})["query"] == {
         "first": {"query": {"term": "a"}, "end": 3}
     }

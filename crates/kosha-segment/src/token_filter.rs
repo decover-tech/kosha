@@ -798,6 +798,13 @@ mod tests {
             ),
             vec![2, 4]
         );
+        // A negative `pre` lets the exclusion overlap the include's start.
+        assert_eq!(
+            spans(
+                json!({"not": {"include": {"term": "quick"}, "exclude": {"term": "the"}, "pre": -1}})
+            ),
+            vec![0, 1, 2, 4]
+        );
         assert_eq!(
             spans(json!({"first": {"query": {"term": "fox"}, "end": 1}})),
             vec![1]
