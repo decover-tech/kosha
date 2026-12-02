@@ -8,8 +8,8 @@ A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 
 ## [0.5.0] - 2026-12-02
 
-Follow-up to 0.4.0's bulk-load write path (#785). The HTTP API contract is
-unchanged (1.5.0).
+Follow-ups to 0.4.0's bulk-load write path (#785), and a fix for writers
+wedged by compaction. The HTTP API contract is unchanged (1.5.0).
 
 ### Bulk-load write path
 
@@ -23,6 +23,17 @@ unchanged (1.5.0).
 - At most one worker flushes a namespace at a time. A namespace queued again
   during its flush waits for that flush, then gets one more pass, instead of
   a second worker flushing and publishing it concurrently (#788).
+- The worker publishes such a manifest without flushing the buffer, and a
+  namespace's first write publishes before it answers. Without this, #788
+  flushed every new namespace's buffer before its flush trigger (#795).
+
+### Writes and compaction
+
+- A writer whose unpublished deletes (from upserts replacing existing ids) sat
+  on a segment that compaction then retired no longer stays wedged on
+  `409 write_conflict`. The manifest rebase now moves those deletes, by
+  document id, onto the compacted segment instead of aborting on every retry
+  (#796).
 
 ### Observability
 
