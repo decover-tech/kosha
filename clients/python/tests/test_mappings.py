@@ -57,6 +57,12 @@ def test_keyword_sub_field_is_searched_on_its_parent_and_path_terms_match_prefix
     assert "{'contains_tokens': {'field': 'path', 'text': '/legal/contracts', 'mode': 'all'}}" in text, text
 
 
+def test_empty_path_terms_match_nothing():
+    rules = {"aliases": {}, "paths": {"path"}}
+    rewritten = IndexOps._rewrite_fields({"terms": {"path": []}}, rules)
+    assert KoshaClient._to_filter(rewritten) == {"bool": {"must_not": [{"match_all": {}}]}}
+
+
 def test_get_mapping_returns_multi_fields_and_analyzers(monkeypatch):
     schema = IndexOps._schema_from_mappings(MAPPINGS, SETTINGS)
     client = KoshaClient("http://x", namespace="ns")

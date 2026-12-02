@@ -3150,6 +3150,8 @@ class IndexOps:
                     values = value if kind == "terms" else [value]
                     if not isinstance(values, list):
                         raise KoshaClient._unsupported(f"terms on {field!r} without a list")
+                    if not values:
+                        return {"bool": {"must_not": [{"match_all": {}}]}}
                     should = [
                         {"term": {field: {"value": v, "_kosha_tokens": True}}} for v in values
                     ]
