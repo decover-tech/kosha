@@ -54,7 +54,10 @@ def test_intervals_rules():
     }}}})
     assert got["query"] == {"near": {"clauses": [
         {"match": {"text": "data breach", "slop": 0, "ordered": True}},
-        {"or": [{"wildcard": {"value": "contr*"}}, {"prefix": {"value": "agree"}}]},
+        {"or": [
+            {"wildcard": {"value": "Contr*", "normalize": True}},
+            {"prefix": {"value": "agree", "normalize": True}},
+        ]},
     ], "slop": 2, "in_order": True}}
     # OpenSearch's defaults: unordered, any gap.
     assert spans({"intervals": {"body": {"match": {"query": "x y"}}}})["query"] == {
