@@ -706,7 +706,18 @@ impl TenantLimiter {
 
     /// Admit `n` queries at once, a batch search (#730): `n` qps tokens
     /// and `n` concurrent-query slots, all or none.
+    #[cfg(test)]
     pub(crate) fn admit_queries(&self, tenant: &str, n: u32) -> Result<QueryGuard, Rejection> {
+        self.admit_query_slots(tenant, n, n)
+    }
+
+    /// [`Self::admit_queries`] for `n` queries run `slots` at a time.
+    pub(crate) fn admit_query_slots(
+        &self,
+        tenant: &str,
+        n: u32,
+        slots: u32,
+    ) -> Result<QueryGuard, Rejection> {
         let Some(limits) = self.limits(tenant) else {
             return Ok(QueryGuard {
                 counters: None,
@@ -722,12 +733,12 @@ impl TenantLimiter {
         let counters = self.counters(tenant);
         let guard = match limits.concurrent_queries {
             Some(max) => {
-                let previous = counters.in_flight.fetch_add(n, Ordering::AcqRel);
+                let previous = counters.in_flight.fetch_add(slots, Ordering::AcqRel);
                 let guard = QueryGuard {
                     counters: Some(Arc::clone(&counters)),
-                    slots: n,
+                    slots,
                 };
-                if previous.saturating_add(n) > max {
+                if previous.saturating_add(slots) > max {
                     drop(guard);
                     return Err(Rejection {
                         reason: RejectReason::TenantConcurrency,
