@@ -2770,7 +2770,16 @@ class KoshaClient:
         cannot, as a delete or update must not run without the rules."""
         cache = self.__dict__.setdefault("_mapping_cache", {})
         if fresh:
-            cache[ns] = IndexOps._mapping_rules(IndexOps(self)._namespace_schema(ns))
+            try:
+                schema = IndexOps(self)._namespace_schema(ns)
+            except KoshaRequestError as e:
+                # A key that may write but not read the schema: without the
+                # rules a clause matches its exact value only, which narrows
+                # a positive query but would widen a negated one.
+                if e.status_code != 403 or IndexOps._has_negation(body):
+                    raise
+                return body
+            cache[ns] = IndexOps._mapping_rules(schema)
         if ns not in cache:
             try:
                 schema = IndexOps(self)._namespace_schema(ns)
@@ -3322,6 +3331,17 @@ class IndexOps:
         if field.get("analyzer"):
             return "text"
         return None
+
+    @staticmethod
+    def _has_negation(node: Any) -> bool:
+        """Whether a query body holds a ``must_not`` anywhere."""
+        if isinstance(node, dict):
+            return any(
+                k == "must_not" or IndexOps._has_negation(v) for k, v in node.items()
+            )
+        if isinstance(node, list):
+            return any(IndexOps._has_negation(v) for v in node)
+        return False
 
     def _namespace_schema(self, namespace: str) -> dict:
         """The namespace's stored ``NamespaceSchema`` (``{}`` if none).
