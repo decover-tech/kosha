@@ -151,13 +151,13 @@ fn typed_fields(source: &Map<String, Value>, types: &HashMap<String, FieldType>)
                 },
                 n.to_string(),
             ),
-            // A cleared embedding is dropped rather than stored as a keyword,
-            // so restoring it later types it as a vector again.
-            Value::Array(items) if items.is_empty() && was == Some(FieldType::Vector) => continue,
+            // Typed by shape as the Python client types a new document, so a
+            // cleared embedding (`[]`, a keyword) is a vector again once
+            // refilled.
             Value::Array(items) => (
-                if (was == Some(FieldType::Vector)
-                    || (was.is_none() && items.len() >= MIN_VECTOR_DIM))
+                if !items.is_empty()
                     && items.iter().all(Value::is_number)
+                    && (was == Some(FieldType::Vector) || items.len() >= MIN_VECTOR_DIM)
                 {
                     FieldType::Vector
                 } else {
@@ -529,6 +529,14 @@ mod tests {
         assert_eq!(named("rgb")[0].0, FieldType::Keyword);
         let tokens = [f("embedding", FieldType::Vector, "[0.5,0.5]")];
         let cleared = Map::from_iter([("embedding".to_string(), json!([]))]);
-        assert!(source_to_fields(&cleared, &tokens).is_empty());
+        let cleared = source_to_fields(&cleared, &tokens);
+        assert_eq!(cleared[0].field_type, FieldType::Keyword);
+        let (refilled, types) = fields_to_source(&cleared);
+        assert_eq!(refilled["embedding"], json!([]));
+        let refilled = Map::from_iter([("embedding".to_string(), json!(vec![0.5; 8]))]);
+        assert_eq!(
+            typed_fields(&refilled, &types)[0].field_type,
+            FieldType::Vector
+        );
     }
 }
