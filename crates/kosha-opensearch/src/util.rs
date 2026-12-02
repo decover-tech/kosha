@@ -53,8 +53,48 @@ pub fn py_str(value: &Value) -> String {
 }
 
 /// Python's `repr()`-ish rendering, for error messages.
+/// Python's `repr()` of a JSON value, so refusals read as the Python
+/// client's did.
 pub fn repr(value: &Value) -> String {
-    value.to_string()
+    match value {
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => repr_str(s),
+        Value::Array(a) => format!("[{}]", a.iter().map(repr).collect::<Vec<_>>().join(", ")),
+        Value::Object(m) => format!(
+            "{{{}}}",
+            m.iter()
+                .map(|(k, v)| format!("{}: {}", repr_str(k), repr(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+pub fn repr_str(s: &str) -> String {
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::from(quote);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
 }
 
 /// Python's `int()`: integers, floats (truncated), numeric strings.
@@ -68,7 +108,7 @@ pub fn py_int(value: &Value, what: &str) -> Res<i64> {
         Value::String(s) => s
             .trim()
             .parse::<i64>()
-            .map_err(|_| Unsupported::new(format!("{what} {s:?}"))),
+            .map_err(|_| Unsupported::new(format!("{what} {}", repr_str(s)))),
         Value::Null => Ok(0),
         other => unsupported(format!("{what} {}", repr(other))),
     }
@@ -82,7 +122,7 @@ pub fn py_float(value: &Value, what: &str) -> Res<f64> {
         Value::String(s) => s
             .trim()
             .parse::<f64>()
-            .map_err(|_| Unsupported::new(format!("{what} {s:?}"))),
+            .map_err(|_| Unsupported::new(format!("{what} {}", repr_str(s)))),
         other => unsupported(format!("{what} {}", repr(other))),
     }
 }
