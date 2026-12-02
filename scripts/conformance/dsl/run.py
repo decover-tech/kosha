@@ -575,17 +575,22 @@ def api_bulk(ctx: ApiContext) -> str:
         body += [{"index": {"_id": "b%d" % i}}, {"title": "bulk %d" % i, "status": "open"}]
     body += [{"update": {"_id": "b0"}}, {"doc": {"status": "closed"}}]
     body += [{"delete": {"_id": "b1"}}]
-    body += [{"update": {"_id": "b2"}}, {"script": {"source": "ctx._source.status = 'x'"}, "upsert": {"status": "x"}}]
+    body += [{"update": {"_id": "b2"}}, {"script": {"source": "ctx._source.status = params.s", "params": {"s": "x"}}, "upsert": {"status": "u"}}]
+    body += [{"update": {"_id": "b9"}}, {"script": {"source": "ctx._source.status = 'x'"}, "upsert": {"status": "new"}}]
+    body += [{"update": {"_id": "b3"}}, {"script": {"source": "ctx._source.n = ctx._source.getClass()"}}]
     out = ctx.client.bulk(body=body, index=ns, refresh=True)
     errors = [item for item in out["items"] if "delete" in item]
     _require(out["errors"] is True and len(errors) == 1 and errors[0]["delete"]["status"] == 501, "bulk items %s" % out["items"])
-    scripted = [item["update"] for item in out["items"] if item.get("update", {}).get("status") == 400]
-    _require(len(scripted) == 1 and "script" in scripted[0]["error"]["reason"], "scripted update item %s" % out["items"])
-    _require(_count(ctx.client, ns) == 5, "bulk did not index 5 documents (the delete must not apply)")
+    scripted = [item["update"] for item in out["items"] if "update" in item][1:]
+    _require([s["status"] for s in scripted] == [200, 201, 400], "scripted update items %s" % scripted)
+    _require("getClass" in scripted[2]["error"]["reason"], "unsupported script item %s" % scripted[2])
+    _require(_count(ctx.client, ns) == 6, "bulk did not leave 6 documents (the delete must not apply)")
     _require(_count(ctx.client, ns, {"term": {"status": "closed"}}) == 1, "bulk update did not merge")
     got = ctx.client.get(index=ns, id="b2")["_source"]
-    _require("script" not in got and "upsert" not in got and got.get("status") == "open", "scripted update wrote %s" % got)
-    return "index + update applied; delete item 501; scripted update item 400, nothing written"
+    _require("script" not in got and "upsert" not in got and got.get("status") == "x", "scripted update wrote %s" % got)
+    _require(ctx.client.get(index=ns, id="b9")["_source"].get("status") == "new", "upsert did not insert")
+    _require(ctx.client.get(index=ns, id="b3")["_source"].get("status") == "open", "a refused script wrote")
+    return "index + update applied; scripted update and upsert run on the server; refused script item 400; delete item 501"
 
 
 def api_get(ctx: ApiContext) -> str:
@@ -645,12 +650,48 @@ def api_update(ctx: ApiContext) -> str:
     ctx.client.indices.refresh(ns)
     got = ctx.client.get(index=ns, id="u1")["_source"]
     _require(got.get("status") == "closed" and got.get("title") == "keep me", "after update: %s" % got)
+    # Real-world update scripts (#719), each checked against what OpenSearch
+    # leaves in _source.
+    ctx.client.index(index=ns, id="u2", body={"tags": ["a", "old", "a"], "path": "/old/x_y", "n": 1, "contacts": [{"id": 1, "name": "A"}]}, refresh=True)
+    script = (
+        "if (!ctx._source.tags.contains(params.tag)) { ctx._source.tags.add(params.tag) } "
+        "ctx._source.tags.removeIf(t -> t == 'old'); "
+        "ctx._source.tags = ctx._source.tags.stream().distinct().collect(Collectors.toList()); "
+        "if (ctx._source.path.startsWith('/old/')) { ctx._source.path = '/new/' + ctx._source.path.substring(5).replace('_', '-') } "
+        "ctx._source.n += 1; "
+        "for (def c : params.contacts) { boolean found = false; "
+        "for (def e : ctx._source.contacts) { if (e.id == c.id) { e.putAll(c); found = true } } "
+        "if (!found) { ctx._source.contacts.add(c) } }"
+    )
+    params = {"tag": "b", "contacts": [{"id": 1, "role": "owner"}, {"id": 2, "name": "B"}]}
+    out = ctx.client.update(index=ns, id="u2", body={"script": {"source": script, "params": params}}, refresh=True)
+    _require(out["result"] == "updated", "scripted update answered %s" % out)
+    got = ctx.client.get(index=ns, id="u2")["_source"]
+    want = {"tags": ["a", "b"], "path": "/new/x-y", "n": 2, "contacts": [{"id": 1, "name": "A", "role": "owner"}, {"id": 2, "name": "B"}]}
+    _require(all(got.get(k) == v for k, v in want.items()), "after the script: %s" % got)
+    noop = "if (ctx._source.n >= params.max) { ctx.op = 'noop' } else { ctx._source.n++ }"
+    out = ctx.client.update(index=ns, id="u2", body={"script": {"source": noop, "params": {"max": 2}}})
+    _require(out["result"] == "noop", "a conditional noop answered %s" % out)
+    out = ctx.client.update(index=ns, id="u3", body={"script": {"source": "ctx._source.n += 1"}, "upsert": {"n": 0}}, refresh=True)
+    _require(out["result"] == "created" and ctx.client.get(index=ns, id="u3")["_source"].get("n") == 0, "upsert: %s" % out)
+    out = ctx.client.update(
+        index=ns, id="u4", body={"scripted_upsert": True, "script": {"source": "ctx._source.n = params.v", "params": {"v": 7}}, "upsert": {}}, refresh=True
+    )
+    _require(out["result"] == "created" and ctx.client.get(index=ns, id="u4")["_source"].get("n") == 7, "scripted upsert: %s" % out)
+    for bad in ("ctx._source.n = ctx._source.getClass()", "try { ctx._source.n = 1 } catch (Exception e) {}"):
+        try:
+            ctx.client.update(index=ns, id="u2", body={"script": {"source": bad}})
+            raise CaseFailed("an unsupported script was not refused: %s" % bad)
+        except KoshaRequestError as e:
+            _require(e.status_code == 400, "an unsupported script answered %s" % e.status_code)
     try:
-        ctx.client.update(index=ns, id="u1", body={"script": {"source": "ctx._source.status = 'x'"}, "upsert": {}})
-        raise CaseFailed("a scripted update was not refused")
+        ctx.client.update(index=ns, id="u2", body={"script": {"source": "ctx._source.n = 9; ctx._source.x.y = 1"}})
+        raise CaseFailed("a failing script was not refused")
     except KoshaRequestError as e:
-        _require(e.status_code == 400, "a scripted update answered %s" % e.status_code)
-    return "partial doc merged; script / upsert refused"
+        _require(e.status_code == 400, "a failing script answered %s" % e.status_code)
+    ctx.client.indices.refresh(ns)
+    _require(ctx.client.get(index=ns, id="u2")["_source"].get("n") == 2, "a failing script partly applied")
+    return "partial doc merged; arrays, conditionals, noop, strings, object merge, upsert, scripted_upsert run on the server; unsupported scripts 400, nothing applied"
 
 
 def api_delete_by_query(ctx: ApiContext) -> str:
@@ -694,12 +735,22 @@ def api_update_by_query(ctx: ApiContext) -> str:
         time.sleep(0.2)
         status = ctx.client.tasks.get(task_id=task)
     _require(status.get("completed") and "error" not in status, "task ended as %s" % status)
+    out = ctx.client.update_by_query(
+        index=ns,
+        body={
+            "query": {"term": {"status": "archived"}},
+            "script": {"source": "if (ctx._source.title == params.t) { ctx._source.status = 'kept' } else { ctx.op = 'noop' }", "params": {"t": "t 1"}},
+        },
+    )
+    _require(out.get("updated") == 1 and out.get("noop") == 2, "a conditional update_by_query returned %s" % out)
     try:
-        ctx.client.update_by_query(index=ns, body={"query": {"term": {"status": "x"}}, "script": {"source": "ctx._source.n += 1"}})
+        ctx.client.update_by_query(index=ns, body={"query": {"term": {"status": "archived"}}, "script": {"source": "ctx._source.getClass()"}})
         raise CaseFailed("an unsupported script was not refused")
-    except NotImplementedError:
-        pass
-    return "simple assignment, task polling; other scripts refused"
+    except KoshaRequestError as e:
+        _require(e.status_code == 400, "an unsupported script answered %s" % e.status_code)
+    ctx.client.indices.refresh(ns)
+    _require(_count(ctx.client, ns, {"term": {"status": "archived"}}) == 2, "a refused script wrote")
+    return "scripts run on the server per document; noop counted; task polling; unsupported scripts refused, nothing written"
 
 
 def api_scroll(ctx: ApiContext) -> str:

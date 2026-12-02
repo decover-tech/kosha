@@ -1111,12 +1111,14 @@
   kinds: [bulk]
   api: bulk
   outcome: partial
-  note: index, create and update (partial `doc` merge) actions.
+  note: >-
+    index, create and update actions; an update with `script`, `upsert`,
+    `doc_as_upsert` or `scripted_upsert` runs on the server (#719), and an
+    unsupported script is an item error with status 400 that writes nothing.
   divergence: >-
     `delete` actions are not applied: each comes back as an item error with
-    status 501. An `update` with `script`, `upsert`, `doc_as_upsert` or
-    `scripted_upsert` comes back as an item error with status 400 and writes
-    nothing.
+    status 501. Scripted updates are applied after the other actions of the
+    request.
 
 - id: api.get
   category: index_api
@@ -1153,14 +1155,20 @@
 
 - id: api.update
   category: index_api
-  construct: update (doc)
+  construct: update (doc, script, upsert, scripted_upsert)
   kinds: [update]
   api: update
   outcome: partial
-  note: Merges the partial `doc` into the stored document.
+  note: >-
+    Merges a partial `doc`, or runs the script on the server, atomically per
+    request (#719): array add/remove/de-duplicate, `if`/`else`,
+    `ctx.op = 'noop'` (nothing is written), string methods, merging objects
+    from `params`, `upsert`, `scripted_upsert` and `doc_as_upsert`.
   divergence: >-
-    `script`, `upsert`, `doc_as_upsert` and `scripted_upsert` are refused
-    with a 400 (a per-item 400 in `bulk`) and nothing is written.
+    Scripts are a sandboxed Painless subset: a construct outside it (other
+    classes and methods, `try`, `instanceof`, stored scripts) is refused with
+    a 400 naming it, and nothing is written. `ctx.op = 'delete'` is refused.
+    `_version` is not tracked.
 
 - id: api.delete_by_query
   category: index_api
@@ -1176,11 +1184,11 @@
   kinds: [update_by_query, tasks.get]
   api: update_by_query
   outcome: partial
-  note: Runs synchronously, or as a task polled with `tasks.get`.
+  note: >-
+    The script runs on the server per document, in batches of 1,000 written
+    all-or-nothing; runs synchronously, or as a task polled with `tasks.get`.
   divergence: >-
-    Only simple assignments (`ctx._source.f = 'v'` or another field) and
-    `params.<map>[_did]` lookups are understood; other Painless is refused.
-    Tasks live in the client process.
+    The same Painless subset as `update`. Tasks live in the client process.
 
 - id: api.scroll
   category: index_api

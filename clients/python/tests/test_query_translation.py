@@ -1098,9 +1098,9 @@ def test_bulk_items_keep_request_order(monkeypatch):
         ]
     )
     assert [next(iter(item)) for item in out["items"]] == ["update", "index"]
-    assert out["items"][0]["update"]["status"] == 400
+    assert out["items"][0]["update"]["status"] == 200
     assert out["items"][1]["index"]["_id"] == "2"
-    assert out["errors"] is True
+    assert out["errors"] is False
 
 
 
