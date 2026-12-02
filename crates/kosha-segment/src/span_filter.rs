@@ -11,7 +11,9 @@
 
 use std::collections::BTreeMap;
 
-use kosha_core::{DocSet, KoshaError, SpanQuery, SpansFilter, DEFAULT_SPAN_EXPANSIONS};
+use kosha_core::{
+    DocSet, KoshaError, SpanMultiTerm, SpanQuery, SpansFilter, DEFAULT_SPAN_EXPANSIONS,
+};
 
 use crate::{PostingsRef, SegmentReader};
 
@@ -74,11 +76,13 @@ impl SegmentReader {
                 }
             }
             SpanQuery::Prefix(m) => {
-                Node::Terms(self.span_expand(field, &m.value, None, m.max_expansions)?)
+                let value = self.span_value(field, m);
+                Node::Terms(self.span_expand(field, &value, None, m.max_expansions)?)
             }
             SpanQuery::Wildcard(m) => {
-                let literal = wildcard_literal_prefix(&m.value);
-                Node::Terms(self.span_expand(field, &literal, Some(&m.value), m.max_expansions)?)
+                let value = self.span_value(field, m);
+                let literal = wildcard_literal_prefix(&value);
+                Node::Terms(self.span_expand(field, &literal, Some(&value), m.max_expansions)?)
             }
             SpanQuery::Near(n) => Node::Near {
                 clauses: n
@@ -117,6 +121,14 @@ impl SegmentReader {
         };
         let max = index.position_gap.saturating_sub(1);
         Some(slop.map_or(max, |s| s.min(max)))
+    }
+
+    fn span_value(&self, field: &str, m: &SpanMultiTerm) -> String {
+        if m.normalize && self.field_analyzer(field).lowercases() {
+            m.value.to_lowercase()
+        } else {
+            m.value.clone()
+        }
     }
 
     fn span_term(&self, field: &str, token: &str) -> Result<Vec<PostingsRef<'_>>, KoshaError> {

@@ -886,8 +886,8 @@ class KoshaClient:
                 key = "prefix" if kind == "prefix" else "pattern"
                 if set(spec) - {key}:
                     raise cls._unsupported(f"intervals {kind} option(s) {sorted(spec)}")
-                # Normalized like the field's (lower-casing) analyzer.
-                return {kind: {"value": str(spec.get(key, "")).lower()}}
+                # Normalized by the field's analyzer, unlike span_multi.
+                return {kind: {"value": str(spec.get(key, "")), "normalize": True}}
             if kind in ("all_of", "any_of"):
                 allowed = {"intervals"} | ({"max_gaps", "ordered"} if kind == "all_of" else set())
                 if set(spec) - allowed:

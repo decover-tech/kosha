@@ -193,7 +193,7 @@ impl SegmentReader {
     }
 
     /// `field`'s analysis chain in this segment.
-    fn field_analyzer(&self, field: &str) -> crate::analysis::Analyzer {
+    pub(crate) fn field_analyzer(&self, field: &str) -> crate::analysis::Analyzer {
         let legacy = AnalyzerSpec::legacy();
         let spec = match self.footer().analysis.as_ref() {
             None => &legacy,
@@ -781,6 +781,10 @@ mod tests {
             ),
             vec![3]
         );
+        let upper =
+            |normalize: bool| spans(json!({"wildcard": {"value": "Q*Y", "normalize": normalize}}));
+        assert_eq!(upper(true), vec![3]);
+        assert!(upper(false).is_empty());
         assert_eq!(
             spans(json!({"or": [{"term": "dog"}, {"term": "jumps"}]})),
             vec![0, 2]
