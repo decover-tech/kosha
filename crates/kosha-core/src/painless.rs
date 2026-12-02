@@ -422,7 +422,8 @@ enum Expr {
 #[derive(Debug, Clone)]
 enum Stmt {
     Expr(Expr),
-    Decl(String, Option<Expr>),
+    /// A declaration: type, name, initial value.
+    Decl(String, String, Option<Expr>),
     Assign(Expr, &'static str, Expr),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     ForEach(String, Expr, Vec<Stmt>),
@@ -719,7 +720,7 @@ impl Parser {
     /// A declaration, assignment, `++`/`--` or expression statement.
     fn simple(&mut self) -> PResult<Stmt> {
         if self.at_declaration() {
-            self.pos += 1;
+            let ty = self.ident()?;
             self.skip_generics()?;
             let name = self.ident()?;
             let init = if self.eat("=") {
@@ -727,7 +728,7 @@ impl Parser {
             } else {
                 None
             };
-            return Ok(Stmt::Decl(name, init));
+            return Ok(Stmt::Decl(ty, name, init));
         }
         for op in ["++", "--"] {
             if self.eat(op) {
@@ -1126,10 +1127,19 @@ impl Exec {
             Stmt::Expr(e) => {
                 self.eval(e)?;
             }
-            Stmt::Decl(name, init) => {
+            Stmt::Decl(ty, name, init) => {
                 let v = match init {
                     Some(e) => self.eval(e)?,
                     None => Val::Null,
+                };
+                // `double n = 3` holds 3.0; `int i = 2.5` (an explicit cast
+                // in Painless) holds 2.
+                let v = match (ty.as_str(), &v) {
+                    ("double" | "float" | "Double" | "Float", Val::Int(_))
+                    | ("int" | "long" | "short" | "byte" | "Integer" | "Long", Val::Float(_)) => {
+                        cast(ty, v)?
+                    }
+                    _ => v,
                 };
                 self.scopes
                     .last_mut()
@@ -1971,5 +1981,10 @@ mod tests {
             let err = run(src, json!({}), json!({})).unwrap_err();
             assert!(err.contains("budget"), "{src}: {err}");
         }
+    }
+    #[test]
+    fn a_double_declaration_holds_a_double() {
+        let out = run("double n = 3; ctx._source.x = n / 2", json!({}), json!({})).unwrap();
+        assert_eq!(out.source, json!({"x": 1.5}));
     }
 }
