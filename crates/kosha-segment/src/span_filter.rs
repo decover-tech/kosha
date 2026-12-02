@@ -128,16 +128,13 @@ impl SegmentReader {
             return Ok(Vec::new());
         };
         let strip = key_prefix.len() - prefix.len();
-        let mut keys = self.keys_with_prefix(&key_prefix)?;
-        if strip == 0 {
-            // The combined index: per-field keys start with NUL.
-            keys.retain(|k| !k.starts_with('\0'));
-        }
-        if let Some(pattern) = pattern {
-            keys.retain(|k| wildcard_matches(pattern, &k[strip..]));
-        }
         let limit = limit.unwrap_or(DEFAULT_SPAN_EXPANSIONS);
-        if keys.len() > limit {
+        let keys = self.keys_with_prefix_matching(&key_prefix, limit, |k| {
+            // The combined index: per-field keys start with NUL.
+            (strip != 0 || !k.starts_with('\0'))
+                && pattern.is_none_or(|p| wildcard_matches(p, &k[strip..]))
+        });
+        let Some(keys) = keys else {
             let (kind, value) = match pattern {
                 Some(p) => ("wildcard", p),
                 None => ("prefix", prefix),
@@ -146,7 +143,7 @@ impl SegmentReader {
                 "`spans` {kind} {value:?} matches more than {limit} terms in one segment; \
                  narrow it or raise `max_expansions`"
             )));
-        }
+        };
         let mut out = Vec::with_capacity(keys.len());
         for key in &keys {
             if let Some(postings) = self.read_postings(key)? {
