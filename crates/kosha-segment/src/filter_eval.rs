@@ -212,6 +212,7 @@ pub fn evaluate_filter_columns(
         // never hands them to the column evaluator.
         FilterClause::ContainsTokens { .. }
         | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Spans { .. }
         | FilterClause::Ids { .. } => {
             return Err(KoshaError::InvalidQuery(
                 kosha_core::docset::TOKEN_CLAUSE_NEEDS_POSTINGS.to_string(),

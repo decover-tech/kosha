@@ -42,8 +42,12 @@ logger = logging.getLogger(__name__)
 FILTER_KINDS = frozenset({"match_all", "term", "terms", "range", "exists", "prefix", "bool", "ids"})
 # Full-text leaves ``_text_leaf`` translates.
 TEXT_QUERY_KINDS = frozenset({"match", "multi_match", "match_phrase", "wildcard"})
+# Positional queries ``_span_filter`` translates to a ``spans`` filter (#716).
+SPAN_QUERY_KINDS = frozenset({
+    "span_term", "span_near", "span_or", "span_multi", "span_not", "span_first", "intervals",
+})
 # Every query clause the translator places (filters run in query context too).
-QUERY_KINDS = TEXT_QUERY_KINDS | FILTER_KINDS | frozenset({"knn", "function_score", "fuzzy", "script_score"})
+QUERY_KINDS = TEXT_QUERY_KINDS | FILTER_KINDS | SPAN_QUERY_KINDS | frozenset({"knn", "function_score", "fuzzy", "script_score"})
 # Top-level search body keys ``_translate_search`` reads. Any other key is
 # not sent to Kosha.
 SEARCH_BODY_KEYS = frozenset(
@@ -621,6 +625,9 @@ class KoshaClient:
         if not isinstance(clause, dict) or len(clause) != 1:
             raise cls._unsupported(f"filter clause {clause!r}")
         kind, spec = next(iter(clause.items()))
+        if kind in SPAN_QUERY_KINDS:
+            field, query, _ = cls._span_filter(clause)
+            return {"spans": {"field": field, "query": query}}
         if kind not in FILTER_KINDS:
             raise cls._unsupported(f"'{kind}' as a filter")
 
@@ -781,6 +788,135 @@ class KoshaClient:
             return True
         except KoshaRequestError:
             return False
+
+    @classmethod
+    def _span_filter(cls, clause: dict) -> tuple[str, dict, list]:
+        """``(field, spans query, terms)`` for an OpenSearch ``span_*`` or
+        ``intervals`` query (#716); ``terms`` are its literal terms, which
+        score it with BM25."""
+        terms: list = []
+        fields: set = set()
+
+        def one(spec: Any, what: str) -> tuple:
+            if not isinstance(spec, dict) or len(spec) != 1:
+                raise cls._unsupported(f"{what} {spec!r}")
+            ((k, v),) = spec.items()
+            return k, v
+
+        def on(field: str) -> None:
+            fields.add(field)
+            if len(fields) > 1:
+                raise cls._unsupported(f"span clauses over several fields {sorted(fields)}")
+
+        def span(node: Any) -> dict:
+            kind, spec = one(node, "span clause")
+            spec = spec if isinstance(spec, dict) else {}
+            if kind == "span_term":
+                field, value = one(node[kind], "span_term")
+                on(field)
+                if isinstance(value, dict):
+                    if set(value) - {"value", "term", "boost"}:
+                        raise cls._unsupported(f"span_term option(s) {sorted(value)}")
+                    value = value.get("value", value.get("term"))
+                terms.append(str(value))
+                return {"term": str(value)}
+            if kind in ("span_near", "span_or"):
+                allowed = {"clauses", "boost"} | ({"slop", "in_order"} if kind == "span_near" else set())
+                if set(spec) - allowed:
+                    raise cls._unsupported(f"{kind} option(s) {sorted(set(spec) - allowed)}")
+                clauses = [span(c) for c in cls._as_list(spec.get("clauses"))]
+                if not clauses:
+                    raise cls._unsupported(f"{kind} without clauses")
+                if kind == "span_or":
+                    return {"or": clauses}
+                return {"near": {
+                    "clauses": clauses,
+                    "slop": int(spec.get("slop", 0)),
+                    "in_order": bool(spec.get("in_order", True)),
+                }}
+            if kind == "span_multi":
+                inner_kind, inner = one(spec.get("match"), "span_multi match")
+                if inner_kind not in ("prefix", "wildcard"):
+                    raise cls._unsupported(f"span_multi over {inner_kind}")
+                field, value = one(inner, inner_kind)
+                on(field)
+                if isinstance(value, dict):
+                    if value.get("case_insensitive"):
+                        raise cls._unsupported(f"span_multi {inner_kind} case_insensitive")
+                    value = value.get("value", value.get(inner_kind, value.get("wildcard")))
+                return {inner_kind: {"value": str(value)}}
+            if kind == "span_not":
+                if set(spec) - {"include", "exclude", "pre", "post", "dist", "boost"}:
+                    raise cls._unsupported(f"span_not option(s) {sorted(spec)}")
+                dist = int(spec.get("dist", 0))
+                out = {"include": span(spec.get("include")), "exclude": span(spec.get("exclude"))}
+                pre, post = int(spec.get("pre", dist)), int(spec.get("post", dist))
+                if pre:
+                    out["pre"] = pre
+                if post:
+                    out["post"] = post
+                return {"not": out}
+            if kind == "span_first":
+                if set(spec) - {"match", "end", "boost"}:
+                    raise cls._unsupported(f"span_first option(s) {sorted(spec)}")
+                return {"first": {"query": span(spec.get("match")), "end": int(spec.get("end", 0))}}
+            raise cls._unsupported(f"span clause {kind!r}")
+
+        def gaps(spec: dict) -> dict:
+            out: dict = {}
+            max_gaps = int(spec.get("max_gaps", -1))
+            if max_gaps >= 0:
+                out["slop"] = max_gaps
+            if spec.get("ordered"):
+                out["ordered" if "query" in spec else "in_order"] = True
+            return out
+
+        def rule(node: Any) -> dict:
+            kind, spec = one(node, "intervals rule")
+            spec = spec if isinstance(spec, dict) else {}
+            if "filter" in spec or "analyzer" in spec or "use_field" in spec:
+                raise cls._unsupported(f"intervals {kind} filter / analyzer / use_field")
+            if kind == "match":
+                if set(spec) - {"query", "max_gaps", "ordered"}:
+                    raise cls._unsupported(f"intervals match option(s) {sorted(spec)}")
+                text = str(spec.get("query", ""))
+                terms.append(text)
+                return {"match": {"text": text, **gaps(spec)}}
+            if kind in ("prefix", "wildcard"):
+                key = "prefix" if kind == "prefix" else "pattern"
+                if set(spec) - {key}:
+                    raise cls._unsupported(f"intervals {kind} option(s) {sorted(spec)}")
+                # Normalized like the field's (lower-casing) analyzer.
+                return {kind: {"value": str(spec.get(key, "")).lower()}}
+            if kind in ("all_of", "any_of"):
+                allowed = {"intervals"} | ({"max_gaps", "ordered"} if kind == "all_of" else set())
+                if set(spec) - allowed:
+                    raise cls._unsupported(f"intervals {kind} option(s) {sorted(set(spec) - allowed)}")
+                clauses = [rule(c) for c in cls._as_list(spec.get("intervals"))]
+                if not clauses:
+                    raise cls._unsupported(f"intervals {kind} without intervals")
+                if kind == "any_of":
+                    return {"or": clauses}
+                return {"near": {"clauses": clauses, **gaps(spec)}}
+            raise cls._unsupported(f"intervals rule {kind!r}")
+
+        kind, spec = one(clause, "query clause")
+        if kind == "intervals":
+            field, body = one(spec, "intervals")
+            on(field)
+            query = rule(body)
+        else:
+            query = span(clause)
+        (field,) = fields
+        return field, query, terms
+
+    @classmethod
+    def _has_span(cls, node: Any) -> bool:
+        if isinstance(node, list):
+            return any(cls._has_span(n) for n in node)
+        if isinstance(node, dict):
+            return any(k in SPAN_QUERY_KINDS or cls._has_span(v) for k, v in node.items())
+        return False
 
     _FUZZY_OPTIONS = {
         "fuzziness": "fuzziness",
@@ -967,7 +1103,8 @@ class KoshaClient:
             except KoshaRequestError:
                 raise err from None
             return cls._plan_query({}), tree
-        if plan["scored_should"] and scored:
+        # A span query is a filter in the plan; scoring it needs the tree.
+        if (plan["scored_should"] or cls._has_span(query)) and scored:
             try:
                 return cls._plan_query({}), cls._tree_filter(query)
             except KoshaRequestError:
@@ -1071,6 +1208,13 @@ class KoshaClient:
         kind, spec = next(iter(clause.items()))
         if kind == "function_score":
             cls._rank_clauses((spec or {}).get("query") or {}, weight, out)
+            return
+        if kind in SPAN_QUERY_KINDS:
+            field, _, terms = cls._span_filter(clause)
+            text = " ".join(t for t in terms if t.strip())
+            w = weight * cls._clause_boost(clause)
+            if text and w > 0:
+                out.append({"bm25": {"field": field, "query": text}, "weight": w})
             return
         leaf = cls._text_leaf(clause)
         if leaf is not None:

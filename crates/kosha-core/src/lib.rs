@@ -791,6 +791,11 @@ pub enum FilterClause {
     ContainsTokenSequence {
         contains_token_sequence: ContainsTokenSequenceFilter,
     },
+    /// A `Text` field holds tokens at positions that satisfy a span query
+    /// (#716). See [`SpansFilter`].
+    Spans {
+        spans: SpansFilter,
+    },
 }
 
 /// Whether a [`ContainsTokensFilter`] needs every token or any one of them.
@@ -872,6 +877,169 @@ pub struct ContainsTokenSequenceFilter {
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
+}
+
+/// Body of a `spans` clause (#716): the document's `field` holds tokens
+/// at positions that satisfy `query`, OpenSearch's `span_*` and
+/// `intervals` queries as a filter.
+///
+/// ```json
+/// {"spans": {"field": "body", "query": {"near": {
+///     "clauses": [{"term": "breach"}, {"prefix": {"value": "contract"}}],
+///     "slop": 3, "in_order": true}}}}
+/// ```
+///
+/// A span is a run of positions. `term`, `prefix` and `wildcard` match
+/// indexed terms without analysis, one position each; `match` is text
+/// run through the field's analyzer and matched as a `near` of its
+/// tokens. `near` matches one span of each clause with at most `slop`
+/// positions between them in total (no limit when absent), in clause
+/// order and without overlap when `in_order`, as Lucene's span near
+/// does; `or` matches any clause; `not` an `include` span that no
+/// `exclude` span overlaps (with `pre` / `post` positions around it);
+/// `first` a span ending at or before position `end`. Spans never join
+/// two values of a field. The clause does not score.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpansFilter {
+    pub field: String,
+    pub query: SpanQuery,
+}
+
+/// Most terms a `prefix` / `wildcard` span expands to in one segment when
+/// it sets no `max_expansions` (OpenSearch's clause limit). Past it the
+/// clause is refused.
+pub const DEFAULT_SPAN_EXPANSIONS: usize = 1024;
+
+/// Most clauses, at every depth, in one `spans` query.
+pub const MAX_SPAN_CLAUSES: usize = 1024;
+
+/// One node of a [`SpansFilter`] query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanQuery {
+    Term(String),
+    Match(SpanMatch),
+    Prefix(SpanMultiTerm),
+    Wildcard(SpanMultiTerm),
+    Near(SpanNear),
+    Or(Vec<SpanQuery>),
+    Not(SpanNot),
+    First(SpanFirst),
+}
+
+/// `match`: analyzed text, its tokens within `slop` positions of each
+/// other (no limit when absent), in order when `ordered`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanMatch {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slop: Option<u32>,
+}
+
+/// `prefix` / `wildcard` (`*` any run, `?` one character, `\` escapes):
+/// every indexed term the value matches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanMultiTerm {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expansions: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanNear {
+    pub clauses: Vec<SpanQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slop: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_order: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanNot {
+    pub include: Box<SpanQuery>,
+    pub exclude: Box<SpanQuery>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pre: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub post: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanFirst {
+    pub query: Box<SpanQuery>,
+    pub end: u32,
+}
+
+impl SpanQuery {
+    /// Reject an empty term or group, and a query over
+    /// [`MAX_SPAN_CLAUSES`] clauses.
+    pub fn check(&self) -> Result<(), String> {
+        self.check_counted(&mut 0)
+    }
+
+    fn check_counted(&self, seen: &mut usize) -> Result<(), String> {
+        *seen += 1;
+        if *seen > MAX_SPAN_CLAUSES {
+            return Err(format!(
+                "a `spans` query has more than {MAX_SPAN_CLAUSES} clauses"
+            ));
+        }
+        match self {
+            Self::Term(t) if t.is_empty() => Err("`spans` term must be non-empty".into()),
+            Self::Term(_) | Self::Match(_) => Ok(()),
+            Self::Prefix(m) | Self::Wildcard(m) => {
+                if m.value.is_empty() {
+                    Err("`spans` prefix / wildcard value must be non-empty".into())
+                } else if m.max_expansions == Some(0) {
+                    Err("`spans` max_expansions must be >= 1".into())
+                } else {
+                    Ok(())
+                }
+            }
+            Self::Near(SpanNear { clauses, .. }) | Self::Or(clauses) => {
+                if clauses.is_empty() {
+                    return Err("`spans` near / or needs at least one clause".into());
+                }
+                clauses.iter().try_for_each(|c| c.check_counted(seen))
+            }
+            Self::Not(n) => {
+                n.include.check_counted(seen)?;
+                n.exclude.check_counted(seen)
+            }
+            Self::First(f) => f.query.check_counted(seen),
+        }
+    }
+
+    /// Push the inverted-index keys of every `term` (see
+    /// [`FilterClause::token_filter_terms`]); `false` when a clause's
+    /// terms are only known per segment.
+    fn collect_terms(&self, field: &str, out: &mut Vec<String>) -> bool {
+        match self {
+            Self::Term(t) => {
+                out.push(token_filter_key(field, t));
+                if !is_all_field(field) {
+                    out.push(t.clone());
+                }
+                true
+            }
+            Self::Match(_) | Self::Prefix(_) | Self::Wildcard(_) => false,
+            Self::Near(SpanNear { clauses, .. }) | Self::Or(clauses) => {
+                clauses.iter().all(|c| c.collect_terms(field, out))
+            }
+            Self::Not(n) => {
+                n.include.collect_terms(field, out) && n.exclude.collect_terms(field, out)
+            }
+            Self::First(f) => f.query.collect_terms(field, out),
+        }
+    }
 }
 
 /// The inverted-index key of `token` in `field`: its per-field key, or the
@@ -1002,7 +1170,8 @@ impl FilterClause {
             Self::MatchAll { .. }
             | Self::Ids { .. }
             | Self::ContainsTokens { .. }
-            | Self::ContainsTokenSequence { .. } => {}
+            | Self::ContainsTokenSequence { .. }
+            | Self::Spans { .. } => {}
             Self::Bool { bool } => {
                 for clause in bool.must.iter().chain(&bool.must_not).chain(&bool.should) {
                     clause.for_each_field(f);
@@ -1019,6 +1188,7 @@ impl FilterClause {
             Self::ContainsTokenSequence {
                 contains_token_sequence,
             } => f(&contains_token_sequence.field),
+            Self::Spans { spans } => f(&spans.field),
             Self::Bool { bool } => {
                 for clause in bool.must.iter().chain(&bool.must_not).chain(&bool.should) {
                     clause.for_each_token_field(f);
@@ -1055,9 +1225,10 @@ impl FilterClause {
         match self {
             // `ids` reads the segment's document ids, which only the
             // segment reader has, so it takes the same path.
-            Self::ContainsTokens { .. } | Self::ContainsTokenSequence { .. } | Self::Ids { .. } => {
-                true
-            }
+            Self::ContainsTokens { .. }
+            | Self::ContainsTokenSequence { .. }
+            | Self::Spans { .. }
+            | Self::Ids { .. } => true,
             Self::Bool { bool } => bool
                 .must
                 .iter()
@@ -1096,6 +1267,7 @@ impl FilterClause {
                 }
                 (&c.field, &c.tokens)
             }
+            Self::Spans { spans } => return spans.query.collect_terms(&spans.field, out),
             Self::Bool { bool } => {
                 return bool
                     .must
@@ -1662,6 +1834,7 @@ const FILTER_CLAUSE_KEYS: [&str; 12] = [
     "regex",
     "contains_tokens",
     "contains_token_sequence",
+    "spans",
 ];
 
 /// Deserialized by dispatching on the clause's single key rather than with
@@ -1797,6 +1970,14 @@ impl<'de> Deserialize<'de> for FilterClause {
                     contains_token_sequence: body,
                 })
             }
+            "spans" => {
+                let body: SpansFilter = body(inner)?;
+                if body.field.is_empty() || body.field.contains('\0') {
+                    return Err(D::Error::custom("`spans` needs a non-empty `field`"));
+                }
+                body.query.check().map_err(D::Error::custom)?;
+                Ok(FilterClause::Spans { spans: body })
+            }
             other => {
                 let hint = match other {
                     "filter" | "must" | "must_not" | "should" | "minimum_should_match" => {
@@ -1809,6 +1990,11 @@ impl<'de> Deserialize<'de> for FilterClause {
                          filter on indexed tokens use `contains_tokens` or \
                          `contains_token_sequence`; for a keyword prefix or \
                          path pattern, use `prefix` or `glob`"
+                    }
+                    "span_near" | "span_term" | "span_or" | "intervals" => {
+                        " — positional queries are the `spans` clause, e.g. \
+                         {\"spans\": {\"field\": \"body\", \"query\": \
+                         {\"near\": {\"clauses\": [...], \"slop\": 2}}}}"
                     }
                     _ => "",
                 };
@@ -4055,7 +4241,8 @@ fn segment_filter_may_match(
         | FilterClause::Glob { .. }
         | FilterClause::Regex { .. }
         | FilterClause::ContainsTokens { .. }
-        | FilterClause::ContainsTokenSequence { .. } => true,
+        | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Spans { .. } => true,
     }
 }
 
