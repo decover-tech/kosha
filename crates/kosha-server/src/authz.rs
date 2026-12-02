@@ -165,7 +165,7 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         let scope = match (method, action) {
             ("POST", "search" | "msearch" | "read" | "exists") => Read,
             ("GET", "schema" | "branches" | "stats") => Read,
-            ("POST", "documents" | "replace" | "flush" | "delete") => Write,
+            ("POST", "documents" | "replace" | "update" | "flush" | "delete") => Write,
             ("POST", "schema" | "shards") => Admin,
             ("DELETE", "branch") => Admin,
             ("POST", "branch") => return scoped(Admin, Target::PathAndBody(ns, "name")),
@@ -322,6 +322,7 @@ mod tests {
         ("POST", "/v1/namespaces/docs/msearch", Scope::Read),
         ("POST", "/v1/namespaces/docs/documents", Scope::Write),
         ("POST", "/v1/namespaces/docs/replace", Scope::Write),
+        ("POST", "/v1/namespaces/docs/update", Scope::Write),
         ("POST", "/v1/namespaces/docs/flush", Scope::Write),
         ("POST", "/v1/namespaces/docs/delete", Scope::Write),
         ("POST", "/index", Scope::Write),
