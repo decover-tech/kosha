@@ -1139,12 +1139,14 @@ impl Exec {
                     Some(e) => self.eval(e)?,
                     None => Val::Null,
                 };
-                // `double n = 3` holds 3.0; `int i = 2.5` (an explicit cast
-                // in Painless) holds 2.
+                // `double n = 3` holds 3.0; `int i = 2.5` needs an explicit
+                // cast in Painless.
                 let v = match (ty.as_str(), &v) {
-                    ("double" | "float" | "Double" | "Float", Val::Int(_))
-                    | ("int" | "long" | "short" | "byte" | "Integer" | "Long", Val::Float(_)) => {
-                        cast(ty, v)?
+                    ("double" | "float" | "Double" | "Float", Val::Int(_)) => cast(ty, v)?,
+                    ("int" | "long" | "short" | "byte" | "Integer" | "Long", Val::Float(_)) => {
+                        return Err(format!(
+                            "cannot assign a double to `{ty} {name}` without a cast"
+                        ))
                     }
                     _ => v,
                 };
@@ -2024,5 +2026,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.source, json!({"l": [11, 20], "q": [1]}));
+    }
+    #[test]
+    fn an_int_declaration_refuses_a_double() {
+        let err = run("int n = 2.5; ctx._source.x = n", json!({}), json!({})).unwrap_err();
+        assert!(err.contains("without a cast"), "{err}");
+        let out = run("int n = (int) 2.5; ctx._source.x = n", json!({}), json!({})).unwrap();
+        assert_eq!(out.source, json!({"x": 2}));
     }
 }
