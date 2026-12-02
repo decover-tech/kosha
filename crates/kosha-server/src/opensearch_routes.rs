@@ -312,10 +312,10 @@ fn respond(status: u16, body: &Value) -> String {
     )
 }
 
-/// A `_doc` / `_mget` read with `refresh` flushes the index first, so it
+/// A `_doc` / `_mget` read or existence check with `refresh` flushes the index first, so it
 /// needs the write scope a `_refresh` does.
 pub(crate) fn read_flushes(op: Op, path: &str) -> bool {
-    matches!(op, Op::GetDoc | Op::Mget)
+    matches!(op, Op::GetDoc | Op::DocExists | Op::Mget)
         && crate::opensearch_docs::wants_refresh(&query_params(path))
 }
 

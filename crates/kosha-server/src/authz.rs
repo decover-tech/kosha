@@ -373,6 +373,11 @@ mod tests {
             "/opensearch/docs/_doc/d1?refresh=true",
             Scope::Write,
         ),
+        (
+            "HEAD",
+            "/opensearch/docs/_doc/d1?refresh=true",
+            Scope::Write,
+        ),
         ("POST", "/v1/namespaces/docs/read", Scope::Read),
         ("POST", "/v1/namespaces/docs/exists", Scope::Read),
         ("GET", "/v1/namespaces/docs/schema", Scope::Read),
