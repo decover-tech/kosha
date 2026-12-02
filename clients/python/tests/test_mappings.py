@@ -83,6 +83,17 @@ def test_delete_by_query_matches_path_terms_like_search(monkeypatch):
     assert sent[1]["filter"] == {"term": {"path": "/legal"}}
 
 
+def test_delete_by_query_refuses_to_run_without_the_mapping(monkeypatch):
+    def unreachable(self, ns):
+        raise KoshaRequestError(503, "unavailable")
+
+    monkeypatch.setattr(IndexOps, "_namespace_schema", unreachable)
+    client = KoshaClient(hosts="http://kosha.invalid")
+    monkeypatch.setattr(client, "_request", lambda *a, **kw: pytest.fail("delete was sent"))
+    with pytest.raises(KoshaRequestError):
+        client.delete_by_query(index="docs", body={"query": {"term": {"path": "/legal"}}})
+
+
 def test_term_values_are_never_renamed_as_fields():
     rules = {"aliases": {"title.keyword": "title"}, "paths": set()}
     for query in (
@@ -94,6 +105,18 @@ def test_term_values_are_never_renamed_as_fields():
     assert IndexOps._rewrite_fields({"term": {"title.keyword": "x"}}, rules) == {"term": {"title": "x"}}
     assert IndexOps._rewrite_fields({"exists": {"field": "title.keyword"}}, rules) == {
         "exists": {"field": "title"}
+    }
+
+
+def test_aggregation_and_knn_names_are_not_query_clauses():
+    rules = {"aliases": {"title.keyword": "title"}, "paths": set()}
+    body = {
+        "aggs": {"terms": {"terms": {"field": "title.keyword"}}},
+        "knn": {"match": {"vector": [1.0], "k": 1, "filter": {"term": {"title.keyword": "x"}}}},
+    }
+    assert IndexOps._rewrite_fields(body, rules) == {
+        "aggs": {"terms": {"terms": {"field": "title"}}},
+        "knn": {"match": {"vector": [1.0], "k": 1, "filter": {"term": {"title": "x"}}}},
     }
 
 

@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from kosha_client.client import KoshaClient
+from kosha_client.client import IndexOps, KoshaClient
 
 # Stand-in for a real embedding: length must clear _MIN_VECTOR_DIM. Real
 # providers (OpenAI, Azure OpenAI, Cohere, Mistral, Gemini) output at least
@@ -281,6 +281,7 @@ def test_search_bare_term_query_sends_empty_query_text_and_native_filter(monkeyp
 
 def test_update_by_query_supports_parameter_maps(monkeypatch):
     client = KoshaClient(hosts=["http://localhost:9"], api_key="k")
+    monkeypatch.setattr(IndexOps, "_namespace_schema", lambda self, ns: {})
     pages = [
         {
             "hits": {
@@ -370,6 +371,7 @@ def test_update_by_query_supports_parameter_maps(monkeypatch):
 
 def test_async_update_by_query_exposes_completed_task(monkeypatch):
     client = KoshaClient(hosts=["http://localhost:9"], api_key="k")
+    monkeypatch.setattr(IndexOps, "_namespace_schema", lambda self, ns: {})
     expected = {
         "updated": 3,
         "noop": 2,
