@@ -68,7 +68,7 @@ impl SegmentReader {
                     1 => clauses.pop().expect("one clause"),
                     _ => Node::Near {
                         clauses,
-                        slop: m.slop,
+                        slop: self.span_slop(m.slop),
                         in_order: m.ordered,
                     },
                 }
@@ -86,7 +86,7 @@ impl SegmentReader {
                     .iter()
                     .map(|c| self.span_node(field, c))
                     .collect::<Result<_, _>>()?,
-                slop: n.slop,
+                slop: self.span_slop(n.slop),
                 in_order: n.in_order,
             },
             SpanQuery::Or(clauses) => Node::Or(
@@ -106,6 +106,17 @@ impl SegmentReader {
                 end: f.end,
             },
         })
+    }
+
+    /// `slop` clamped below the gap between two `Text` values, so that a
+    /// span never joins two values (or fields) of a document, whatever
+    /// the slop.
+    fn span_slop(&self, slop: Option<u32>) -> Option<u32> {
+        let Some(index) = self.field_index() else {
+            return slop;
+        };
+        let max = index.position_gap.saturating_sub(1);
+        Some(slop.map_or(max, |s| s.min(max)))
     }
 
     fn span_term(&self, field: &str, token: &str) -> Result<Vec<PostingsRef<'_>>, KoshaError> {

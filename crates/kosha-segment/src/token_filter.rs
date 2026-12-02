@@ -762,6 +762,11 @@ mod tests {
         assert_eq!(spans(near(5, true)), vec![0, 2]);
         // Never across two values.
         assert_eq!(spans(near(10, false)), vec![0, 1, 2]);
+        assert_eq!(spans(near(u32::MAX, false)), vec![0, 1, 2]);
+        assert_eq!(
+            spans(json!({"near": {"clauses": [{"term": "quick"}, {"term": "fox"}]}})),
+            vec![0, 1, 2]
+        );
         assert_eq!(
             spans(
                 json!({"near": {"clauses": [{"prefix": {"value": "quick"}}, {"term": "brown"}],
