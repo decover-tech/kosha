@@ -1203,3 +1203,9 @@ def test_zero_minimum_should_match_without_required_clauses_still_needs_one():
     assert shape.get("filter") or shape.get("text") or shape.get("query"), shape
     assert KoshaClient._should_need({"minimum_should_match": 0}, has_required=False) == 1
     assert KoshaClient._should_need({"minimum_should_match": 0}, has_required=True) == 0
+
+
+def test_top_hits_refuses_knn_searches():
+    client = KoshaClient("http://x", namespace="ns")
+    with pytest.raises(KoshaRequestError):
+        client._run_top_hits({"knn": {"field": "emb", "vector": [1.0], "k": 3}}, [], {})
