@@ -1,6 +1,7 @@
 pub mod compaction;
 pub mod object_wal;
 pub mod wal;
+pub mod write_stats;
 
 pub use compaction::{
     needs_compaction, plan_merge_group, tombstone_heavy_segments, tombstone_ratio, CompactMode,
@@ -565,6 +566,8 @@ pub struct Indexer {
     /// copies atomically at flush time instead of bypassing the buffer into a
     /// synchronous `-upsert-` segment.
     buffered_upserts: bool,
+    /// Receives write-path timings (#785); unset in tests and tools.
+    observer: write_stats::ObserverSlot,
 }
 
 impl Indexer {
@@ -650,6 +653,7 @@ impl Indexer {
             doc_reorder: kosha_segment::DocReorder::from_env(),
             doc_reorder_compaction_max_docs: kosha_segment::reorder::compaction_max_docs_from_env(),
             buffered_upserts: false,
+            observer: write_stats::ObserverSlot::default(),
         };
 
         // Recover un-flushed documents from WAL on startup.
@@ -1369,6 +1373,25 @@ impl Indexer {
     /// dropped in place; flushed versions are marked deleted while a new
     /// immutable segment contains only the replacement documents. Incoming batches are last-write-wins
     /// on `doc_id`. New ids take the fast append path.
+    /// Report write-path timings (lock wait, WAL append, flushes and WAL
+    /// group commits) to `observer` from now on (#785). Set at most once;
+    /// a second call is ignored.
+    pub fn set_write_observer(&self, observer: Arc<dyn write_stats::WriteObserver>) {
+        self.wal.set_observer(Arc::clone(&observer));
+        self.observer.set(observer);
+    }
+
+    fn observe_stage(
+        &self,
+        namespace: &NamespaceId,
+        stage: write_stats::WriteStage,
+        started: Instant,
+    ) {
+        if let Some(observer) = self.observer.get() {
+            observer.stage(namespace, stage, started.elapsed());
+        }
+    }
+
     pub fn index_documents(
         &self,
         namespace: NamespaceId,
@@ -1384,7 +1407,9 @@ impl Indexer {
         let id_set: HashSet<&DocumentId> = ids.iter().collect();
         let handle = self.ns_handle(&namespace);
 
+        let waited = Instant::now();
         let writes = handle.writes.lock().unwrap();
+        self.observe_stage(&namespace, write_stats::WriteStage::LockWait, waited);
         Self::refuse_sharded_root(&handle, &namespace)?;
         if self.needs_recovery_hydration(&namespace) {
             self.flush_namespace(&namespace)?;
@@ -1417,7 +1442,9 @@ impl Indexer {
                 // namespace never wait on it; `writes` still orders it
                 // against other writes here.
                 drop(state);
+                let appending = Instant::now();
                 let lsn = self.wal.append(&namespace, &documents)?;
+                self.observe_stage(&namespace, write_stats::WriteStage::WalAppend, appending);
                 state = handle.state.lock().unwrap();
                 state.wal_sequence = state.wal_sequence.max(lsn);
                 // A flush may have taken a buffered copy of one of these
@@ -1454,7 +1481,10 @@ impl Indexer {
         };
         drop(writes);
         if needs_flush {
-            self.flush_namespace(&namespace)?;
+            let flushing = Instant::now();
+            let flushed = self.flush_namespace(&namespace);
+            self.observe_stage(&namespace, write_stats::WriteStage::Flush, flushing);
+            flushed?;
         }
         Ok(count)
     }
@@ -1919,6 +1949,34 @@ impl Indexer {
         handle: &NamespaceHandle,
         wal_origin_override: Option<&str>,
     ) -> Result<(), KoshaError> {
+        let started = Instant::now();
+        let mut planned = (0usize, 0usize);
+        let result = self.flush_pass_inner(namespace, handle, wal_origin_override, &mut planned);
+        if let (Ok(()), Some(observer)) = (&result, self.observer.get()) {
+            let (segments, documents) = planned;
+            if segments > 0 {
+                observer.flush_pass(
+                    namespace,
+                    &write_stats::FlushPass {
+                        segments,
+                        documents,
+                        elapsed: started.elapsed(),
+                    },
+                );
+            }
+        }
+        result
+    }
+
+    /// One flush pass; `planned` gets the (segments, documents) it set out
+    /// to write once the buffer is snapshotted.
+    fn flush_pass_inner(
+        &self,
+        namespace: &NamespaceId,
+        handle: &NamespaceHandle,
+        wal_origin_override: Option<&str>,
+        planned: &mut (usize, usize),
+    ) -> Result<(), KoshaError> {
         // Lock order is always `compact` -> `mutation` -> `state`. Acquire
         // `compact` whenever recovery OR buffered upserts will tombstone
         // existing flushed locations so compaction cannot move them mid-flush.
@@ -1992,6 +2050,10 @@ impl Indexer {
             state.tail_epoch += 1;
             (chunks, checkpoint, analysis, upsert_tombstones)
         };
+        *planned = (
+            chunks.len(),
+            chunks.iter().map(|(docs, _, _)| docs.len()).sum(),
+        );
         // Scheduling seam (#257): the buffer is snapshotted, nothing is
         // written yet.
         fail::fail_point!("flush.snapshot_taken");
@@ -4637,6 +4699,71 @@ mod tests {
     /// place; its writes, deletes, upserts and compactions go to its own
     /// prefix and leave every parent byte and the parent manifest as they
     /// were.
+    /// #785: the write observer sees every write's lock wait and WAL
+    /// append, the flush a write crosses the threshold into, and each WAL
+    /// group commit.
+    #[test]
+    fn the_write_observer_sees_stages_flushes_and_wal_groups() {
+        use crate::write_stats::{FlushPass, WalGroup, WriteObserver, WriteStage};
+
+        #[derive(Default)]
+        struct Seen {
+            stages: Mutex<Vec<WriteStage>>,
+            flushes: Mutex<Vec<(usize, usize)>>,
+            groups: Mutex<Vec<(usize, bool)>>,
+        }
+        impl WriteObserver for Seen {
+            fn stage(&self, _: &NamespaceId, stage: WriteStage, _: Duration) {
+                self.stages.lock().unwrap().push(stage);
+            }
+            fn wal_group(&self, group: &WalGroup) {
+                self.groups.lock().unwrap().push((group.records, group.ok));
+            }
+            fn flush_pass(&self, _: &NamespaceId, pass: &FlushPass) {
+                self.flushes
+                    .lock()
+                    .unwrap()
+                    .push((pass.segments, pass.documents));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("kosha-observer-{}", uuid::Uuid::new_v4()));
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(3);
+        let seen = Arc::new(Seen::default());
+        idx.set_write_observer(seen.clone());
+        let ns = NamespaceId("t/obs".into());
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", id)],
+        };
+        idx.index_documents(ns.clone(), vec![doc("a"), doc("b")])
+            .unwrap();
+        // Crosses the threshold: this write runs the flush.
+        idx.index_documents(ns.clone(), vec![doc("c"), doc("d")])
+            .unwrap();
+        // An explicit flush with nothing buffered writes no segment.
+        idx.flush_namespace(&ns).unwrap();
+
+        let stages = seen.stages.lock().unwrap().clone();
+        assert_eq!(
+            stages,
+            vec![
+                WriteStage::LockWait,
+                WriteStage::WalAppend,
+                WriteStage::LockWait,
+                WriteStage::WalAppend,
+                WriteStage::Flush,
+            ]
+        );
+        assert_eq!(*seen.flushes.lock().unwrap(), vec![(1, 4)]);
+        assert_eq!(*seen.groups.lock().unwrap(), vec![(1, true), (1, true)]);
+        // Installed once: a second observer is ignored.
+        idx.set_write_observer(Arc::new(Seen::default()));
+        idx.index_documents(ns.clone(), vec![doc("e")]).unwrap();
+        assert_eq!(seen.groups.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_branch_writes_deletes_and_compacts_without_touching_its_parent() {
         let dir = std::env::temp_dir().join(format!("kosha-branch-{}", uuid::Uuid::new_v4()));
