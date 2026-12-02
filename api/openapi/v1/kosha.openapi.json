@@ -309,6 +309,39 @@
         ],
         "type": "object"
       },
+      "KoshaServiceUpdateDocumentsBody": {
+        "properties": {
+          "doc": {
+            "description": "A partial document merged onto the stored one (objects merge by key).",
+            "type": "object"
+          },
+          "doc_as_upsert": {
+            "description": "Insert `doc` when an id is not stored.",
+            "type": "boolean"
+          },
+          "ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "script": {
+            "$ref": "#/components/schemas/v1UpdateScript"
+          },
+          "scripted_upsert": {
+            "description": "Run the script on `upsert` (or `{}`) when an id is not stored.",
+            "type": "boolean"
+          },
+          "upsert": {
+            "description": "The document to insert when an id is not stored.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "ids"
+        ],
+        "type": "object"
+      },
       "protobufNullValue": {
         "description": "`NullValue` is a singleton enumeration to represent the null value for the\n`Value` type union.\n\nThe JSON representation for `NullValue` is JSON `null`.",
         "type": "string"
@@ -1890,6 +1923,73 @@
             "type": "integer"
           }
         },
+        "type": "object"
+      },
+      "v1UpdateDocumentsResponse": {
+        "properties": {
+          "created": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "noop": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "not_found": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "results": {
+            "description": "Each id, in request order.",
+            "items": {
+              "$ref": "#/components/schemas/v1UpdateItemResult"
+            },
+            "type": "array"
+          },
+          "updated": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "v1UpdateItemResult": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "updated",
+              "created",
+              "noop",
+              "not_found"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "v1UpdateScript": {
+        "properties": {
+          "lang": {
+            "description": "Only `painless`.",
+            "type": "string"
+          },
+          "params": {
+            "type": "object"
+          },
+          "source": {
+            "description": "Painless (the supported subset) source.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
         "type": "object"
       },
       "v1WhoAmIKey": {
@@ -9670,6 +9770,251 @@
           "tenant_queue_full",
           "unauthenticated",
           "unavailable"
+        ],
+        "x-stability-level": "stable"
+      }
+    },
+    "/v1/namespaces/{namespace}/update": {
+      "post": {
+        "operationId": "KoshaService_UpdateDocuments",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KoshaServiceUpdateDocumentsBody"
+              }
+            }
+          },
+          "required": true,
+          "x-originalParamName": "body"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1UpdateDocumentsResponse"
+                }
+              }
+            },
+            "description": "A successful response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "invalid_argument, invalid_query"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unauthenticated"
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payment_required (billing refuses the operation for the account's standing)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "permission_denied and quota codes"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_found, namespace_not_found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "method_not_allowed; the `Allow` header lists the methods the path takes"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying; sent with write_conflict only.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payload_too_large"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "overloaded and tenant rate limits; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "internal"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unavailable; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Update documents by id with a script or a partial document, run on the\nserver (#719): OpenSearch's `_update` with `script`, `upsert`,\n`scripted_upsert` and `doc_as_upsert`. The script is a sandboxed\nPainless subset; one outside it is refused (400) before anything is\nread. All named documents are updated in one write: an error in any\nwrites none of them. A `ctx.op = 'noop'`, or an update that changes\nnothing, leaves the stored document as it was.",
+        "tags": [
+          "KoshaService"
+        ],
+        "x-kosha-error-codes": [
+          "doc_quota_exceeded",
+          "internal",
+          "invalid_argument",
+          "method_not_allowed",
+          "namespace_not_found",
+          "not_implemented",
+          "overloaded",
+          "payload_too_large",
+          "payment_required",
+          "permission_denied",
+          "request_timeout",
+          "tenant_concurrency_exceeded",
+          "tenant_qps_exceeded",
+          "tenant_queue_full",
+          "tenant_write_rate_exceeded",
+          "unauthenticated",
+          "unavailable",
+          "upstream_error",
+          "vector_dims_exceeded",
+          "write_conflict"
         ],
         "x-stability-level": "stable"
       }

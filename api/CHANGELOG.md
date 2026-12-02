@@ -30,6 +30,11 @@ Phase T OpenSearch application compatibility.
   running any aggregation over the elements of the object arrays at
   `path`, and `reverse_nested` (`{}`) inside it, counting root documents
   (#717).
+- `POST /v1/namespaces/{namespace}/update` (`UpdateDocuments`): update
+  documents by id with a script (a sandboxed Painless subset) or a partial
+  `doc`, with `upsert`, `scripted_upsert` and `doc_as_upsert`, executed on
+  the server in one all-or-nothing write; `ctx.op = 'noop'` writes nothing
+  (#719).
 
 ## [1.4.1]
 

@@ -89,6 +89,7 @@ mod s3_storage;
 #[cfg(feature = "s3")]
 mod s3_wal;
 mod schema_rules;
+mod scripted_update;
 // The crash-point harness uploads to an in-memory bucket through the same
 // commit-marker sequence as S3, so it needs this module without `s3`.
 mod billing;
