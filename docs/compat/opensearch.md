@@ -35,7 +35,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | --- | ---: | ---: | ---: |
 | [Query DSL](#query-dsl) | 21 | 6 | 8 |
 | [Filters (bool filter context)](#filters-bool-filter-context) | 14 | 1 | 2 |
-| [Aggregations](#aggregations) | 10 | 1 | 3 |
+| [Aggregations](#aggregations) | 11 | 1 | 3 |
 | [Sort](#sort) | 2 | 2 | 0 |
 | [Paging and totals](#paging-and-totals) | 3 | 0 | 0 |
 | [Top-level search body keys](#top-level-search-body-keys) | 7 | 4 | 0 |
@@ -120,7 +120,8 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | cardinality | supported | Top level only; it takes no sub-aggregations. | live | `aggregation.cardinality` |
 | min, max, sum, avg, value_count | supported | Single-value metrics. | live | `aggregation.metrics` |
 | percentiles (percents, keyed) | supported | Top level or under a bucket aggregation. Exact up to 4,096 values per aggregation or bucket, then a DDSketch within 1% relative error. | live | `aggregation.percentiles` |
-| stats, filter(s), range, significant_terms, nested, ... | rejected (client) | Any other aggregation type is refused by name. | client | `aggregation.unsupported` |
+| nested, reverse_nested; terms / metrics / cardinality inside | supported | Sub-aggregations run over the elements, each counting as one document; `reverse_nested` counts the root documents of a bucket's elements. `reverse_nested` with a `path` or sub-aggregations, `nested` under a bucket, and `top_hits` inside `nested` are refused. | live | `aggregation.nested` |
+| stats, filter(s), range, significant_terms, ... | rejected (client) | Any other aggregation type is refused by name. | client | `aggregation.unsupported` |
 
 ## Sort
 
@@ -159,7 +160,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 
 | Construct | Status | Notes | Checked | Case |
 | --- | --- | --- | --- | --- |
-| indices.create (with mappings) | partial | Creates the namespace (`POST /v1/namespaces`); plain mapping types become the namespace schema. A `keyword` multi-field (`fields: {keyword: {type: keyword}}`) is declared as `name.keyword`, and `field.keyword` in term, terms, sort and aggregations reads the parent's exact values. Custom analyzers in `settings.analysis` (standard, whitespace, keyword and `path_hierarchy` tokenizers; lowercase, stop and English stemming filters) and `english` become the field's analyzer chain; a term filter on a `path_hierarchy` field matches the path and everything below it. **Divergence:** Other `settings` are ignored (no shards, replicas or refresh interval), and object, nested and non-keyword multi-field mappings are left out of the schema. An analyzer, tokenizer or token filter Kosha has no equivalent for is refused with a 400. | live | `api.indices.create` |
+| indices.create (with mappings) | partial | Creates the namespace (`POST /v1/namespaces`); plain mapping types become the namespace schema. A `keyword` multi-field (`fields: {keyword: {type: keyword}}`) is declared as `name.keyword`, and `field.keyword` in term, terms, sort and aggregations reads the parent's exact values. Custom analyzers in `settings.analysis` (standard, whitespace, keyword and `path_hierarchy` tokenizers; lowercase, stop and English stemming filters) and `english` become the field's analyzer chain; a term filter on a `path_hierarchy` field matches the path and everything below it. **Divergence:** Other `settings` are ignored (no shards, replicas or refresh interval), non-keyword multi-field mappings are left out of the schema, and an `object` or `nested` mapping becomes a keyword field holding the JSON of its values, which `get_mapping` reports as `keyword`. An analyzer, tokenizer or token filter Kosha has no equivalent for is refused with a 400. | live | `api.indices.create` |
 | indices.exists | supported | True when every named namespace exists. | live | `api.indices.exists` |
 | indices.get_mapping, indices.get | supported | The schema's fields with ES types, keyword multi-fields under their parent's `fields` and non-default analyzers by name (a custom analyzer by its tokenizer, e.g. `path_hierarchy`); a namespace without a schema has empty properties. Fields are never guessed. | live | `api.indices.get_mapping` |
 | indices.get_settings | partial | Returns the index name. **Divergence:** Nothing else is reported; Kosha has no shard, replica or refresh settings. | live | `api.indices.get_settings` |

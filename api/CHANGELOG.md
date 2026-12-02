@@ -26,6 +26,10 @@ Phase T OpenSearch application compatibility.
 - The `nested` filter clause, `{"nested": {"path": ..., "query": ...}}`:
   one element of the object array at `path` has to pass the whole inner
   filter, OpenSearch's `nested` query (#717).
+- The `nested` aggregation, `{"nested": {"path": ...}, "aggs": {...}}`,
+  running any aggregation over the elements of the object arrays at
+  `path`, and `reverse_nested` (`{}`) inside it, counting root documents
+  (#717).
 
 ## [1.6.0]
 

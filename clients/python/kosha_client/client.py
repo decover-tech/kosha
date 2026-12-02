@@ -1724,8 +1724,10 @@ class KoshaClient:
     # rather than ignored: the caller would read buckets that are not there.
     _BUCKET_AGG_TYPES = ("terms", "composite", "histogram", "date_histogram")
     _METRIC_AGG_TYPES = ("min", "max", "sum", "avg", "value_count", "percentiles")
-    _AGG_TYPES = ("cardinality", "top_hits", *_BUCKET_AGG_TYPES, *_METRIC_AGG_TYPES)
-    _SUB_AGG_TYPES = (*_METRIC_AGG_TYPES, "cardinality", "top_hits")
+    _AGG_TYPES = (
+        "cardinality", "top_hits", "nested", "reverse_nested", *_BUCKET_AGG_TYPES, *_METRIC_AGG_TYPES
+    )
+    _SUB_AGG_TYPES = (*_METRIC_AGG_TYPES, "cardinality", "top_hits", "reverse_nested")
 
     # `top_hits` is run by the client: one search per aggregation, or per
     # bucket under `terms`. The documents it may fetch are capped, so a
@@ -1860,7 +1862,10 @@ class KoshaClient:
         return cls._translate_aggs(aggs, parent=None)
 
     @classmethod
-    def _translate_aggs(cls, aggs: dict, parent: str | None) -> dict:
+    def _translate_aggs(cls, aggs: dict, parent: str | None, in_nested: bool = False) -> dict:
+        """``in_nested``: under a ``nested`` aggregation (#717), where any
+        aggregation but ``top_hits`` may sit directly, and ``reverse_nested``
+        also under a bucket."""
         out = {}
         for name, spec in aggs.items():
             if not isinstance(spec, dict):
@@ -1870,6 +1875,28 @@ class KoshaClient:
             if len(kinds) != 1 or kinds[0] not in cls._AGG_TYPES:
                 raise cls._unsupported(f"aggregation type(s) {kinds} (in {name!r})")
             kind = kinds[0]
+            if kind == "nested":
+                body = spec["nested"]
+                if not isinstance(body, dict) or set(body) != {"path"} or not body["path"]:
+                    raise cls._unsupported(f"nested aggregation {body!r} (in {name!r})")
+                if parent is not None:
+                    raise cls._unsupported(f"a nested aggregation under {parent!r} ({name!r})")
+                translated = {"nested": {"path": body["path"]}}
+                if subs:
+                    if any("top_hits" in (s or {}) for s in subs.values()):
+                        raise cls._unsupported(f"top_hits under a nested aggregation ({name!r})")
+                    translated["aggs"] = cls._translate_aggs(subs, parent=None, in_nested=True)
+                out[name] = translated
+                continue
+            if kind == "reverse_nested":
+                body = spec["reverse_nested"] or {}
+                if not in_nested or body or subs:
+                    raise cls._unsupported(
+                        f"reverse_nested {name!r}: only inside a nested aggregation, "
+                        "without a path or sub-aggregations"
+                    )
+                out[name] = {"reverse_nested": {}}
+                continue
             if parent is not None and kind not in cls._SUB_AGG_TYPES:
                 raise cls._unsupported(
                     f"sub-aggregations other than {', '.join(cls._SUB_AGG_TYPES)} "
@@ -1879,7 +1906,7 @@ class KoshaClient:
             if subs:
                 if kind not in cls._BUCKET_AGG_TYPES:
                     raise cls._unsupported(f"sub-aggregations under {kind!r} (in {name!r})")
-                translated["aggs"] = cls._translate_aggs(subs, parent=name)
+                translated["aggs"] = cls._translate_aggs(subs, parent=name, in_nested=in_nested)
             out[name] = translated
         return out
 
@@ -3235,8 +3262,10 @@ class IndexOps:
         chain (see ``_analyzer_chain``). A ``keyword`` multi-field
         (``fields: {keyword: {type: keyword}}``) is declared as
         ``name.keyword``: searches read it from its parent's exact values.
-        Object/nested properties, other multi-fields and unknown types are
-        skipped. ``None`` when nothing translates.
+        An ``object`` or ``nested`` property becomes a keyword field holding
+        the JSON of its values (``get_mapping`` then reports ``keyword``).
+        Other multi-fields and unknown types are skipped. ``None`` when
+        nothing translates.
         """
         settings = settings if isinstance(settings, dict) else {}
         analysis = settings.get("analysis") or (settings.get("index") or {}).get("analysis")
@@ -3248,6 +3277,13 @@ class IndexOps:
         fields: dict[str, dict] = {}
         for name, spec in properties.items():
             if not isinstance(spec, dict):
+                continue
+            es_type = spec.get("type", "object" if "properties" in spec else "")
+            if es_type in ("nested", "object"):
+                # Object values are stored as their JSON text in a keyword
+                # field, which `nested` queries and aggregations walk
+                # element by element (#717).
+                fields[name] = {"type": "FIELD_TYPE_KEYWORD", "indexed": True, "stored": True}
                 continue
             field_type = cls._FIELD_TYPES_FROM_ES.get(str(spec.get("type", "")))
             if field_type is None:
