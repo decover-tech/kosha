@@ -250,27 +250,45 @@ pub fn append_element(store: &mut FilterStore, seq: u32, path: &str, element: &V
 
 /// Whether a container holding `value` has an element at `rest` (relative
 /// to the container) that passes `query`. `path` is the full nested path
-/// the query's fields are under. `Err` when `query` cannot run on an
-/// element (`check_filter`: a `prefix` or `glob` on a numeric leaf).
-pub fn container_matches(
-    value: &str,
-    rest: &str,
-    path: &str,
-    query: &FilterClause,
-) -> Result<bool, String> {
+/// the query's fields are under.
+pub fn container_matches(value: &str, rest: &str, path: &str, query: &FilterClause) -> bool {
     let Some(parsed) = parse_container(value) else {
-        return Ok(false);
+        return false;
     };
     let mut elements = Vec::new();
     elements_at(&parsed, rest, &mut elements);
-    for element in elements {
-        let store = element_store(path, element);
-        crate::docset::check_filter(query, &store)?;
-        if crate::docset::evaluate_filter(query, &store, 1).contains(0) {
-            return Ok(true);
+    elements
+        .into_iter()
+        .any(|e| crate::docset::evaluate_filter(query, &element_store(path, e), 1).contains(0))
+}
+
+/// `check_filter` for a `nested` clause, over every element of a
+/// segment's containers (`(rest, value)` per container value) merged into
+/// one store. A `prefix` or `glob` is then refused exactly when no element
+/// holds text at its path and some element holds a number, as for a
+/// flattened column: independent of element order and of which elements
+/// a query happens to evaluate.
+pub fn check_nested(
+    nested: &crate::NestedFilter,
+    containers: &[(&str, &str)],
+) -> Result<(), String> {
+    if !has_pattern_clause(&nested.query) {
+        return Ok(());
+    }
+    let mut store = FilterStore::default();
+    let mut seq = 0u32;
+    for (rest, value) in containers {
+        let Some(parsed) = parse_container(value) else {
+            continue;
+        };
+        let mut elements = Vec::new();
+        elements_at(&parsed, rest, &mut elements);
+        for element in elements {
+            append_element(&mut store, seq, &nested.path, element);
+            seq += 1;
         }
     }
-    Ok(false)
+    crate::docset::check_filter(&nested.query, &store)
 }
 
 /// Whether `clause` holds a `prefix` or `glob`, which `check_filter`
@@ -405,11 +423,18 @@ mod tests {
     fn a_pattern_on_a_numeric_leaf_is_an_error() {
         let query: FilterClause =
             serde_json::from_value(serde_json::json!({"prefix": {"a.n": "1"}})).unwrap();
-        assert!(container_matches(r#"[{"n": 12}]"#, "", "a", &query).is_err());
-        assert_eq!(
-            container_matches(r#"[{"n": "12"}]"#, "", "a", &query),
-            Ok(true)
-        );
+        let FilterClause::Nested { nested } = serde_json::from_value(serde_json::json!(
+            {"nested": {"path": "a", "query": query}}
+        ))
+        .unwrap() else {
+            unreachable!()
+        };
+        assert!(check_nested(&nested, &[("", r#"[{"n": 12}]"#)]).is_err());
+        // Text at the path anywhere in the segment makes it a text field,
+        // in either element order.
+        assert!(check_nested(&nested, &[("", r#"[{"n": "12"}, {"n": 3}]"#)]).is_ok());
+        assert!(check_nested(&nested, &[("", r#"[{"n": 3}, {"n": "12"}]"#)]).is_ok());
+        assert!(container_matches(r#"[{"n": "12"}]"#, "", "a", &query));
     }
 
     fn cols(name: &str, json: &str) -> Vec<(String, NestedColumn)> {
