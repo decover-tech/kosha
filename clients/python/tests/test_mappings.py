@@ -63,6 +63,22 @@ def test_empty_path_terms_match_nothing():
     assert KoshaClient._to_filter(rewritten) == {"bool": {"must_not": [{"match_all": {}}]}}
 
 
+def test_delete_by_query_matches_path_terms_like_search(monkeypatch):
+    schema = IndexOps._schema_from_mappings(MAPPINGS, SETTINGS)
+    monkeypatch.setattr(IndexOps, "_namespace_schema", lambda self, ns: schema)
+    client = KoshaClient(hosts="http://kosha.invalid")
+    sent = []
+    monkeypatch.setattr(
+        client, "_request", lambda method, path, body=None, **kw: sent.append(body) or {"deleted": 0}
+    )
+    client.delete_by_query(
+        index="docs", body={"query": {"bool": {"must_not": [{"term": {"path": "/legal"}}]}}}
+    )
+    assert sent[0]["filter"] == {"bool": {"must_not": [
+        {"contains_tokens": {"field": "path", "text": "/legal", "mode": "all"}},
+    ]}}
+
+
 def test_get_mapping_returns_multi_fields_and_analyzers(monkeypatch):
     schema = IndexOps._schema_from_mappings(MAPPINGS, SETTINGS)
     client = KoshaClient("http://x", namespace="ns")
