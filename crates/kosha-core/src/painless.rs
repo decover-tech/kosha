@@ -1009,6 +1009,13 @@ pub fn compile(source: &str) -> Result<Script, String> {
     Ok(Script { body })
 }
 
+/// An assignment target, its base and index already evaluated.
+enum Place {
+    Var(String),
+    Field(Val, String),
+    Index(Val, Val),
+}
+
 enum Flow {
     Normal,
     Break,
@@ -1147,14 +1154,15 @@ impl Exec {
                     .insert(name.clone(), v);
             }
             Stmt::Assign(target, op, value) => {
+                // The target's base and index are evaluated once, first.
+                let place = self.place(target)?;
                 let v = self.eval(value)?;
                 let v = if *op == "=" {
                     v
                 } else {
-                    let cur = self.eval(target)?;
-                    binary(&op[..1], &cur, &v)?
+                    binary(&op[..1], &self.read(&place)?, &v)?
                 };
-                self.assign(target, v)?;
+                self.write(place, v)?;
             }
             Stmt::If(cond, then, otherwise) => {
                 let branch = if self.truthy(cond)? { then } else { otherwise };
@@ -1234,43 +1242,63 @@ impl Exec {
         }
     }
 
-    fn assign(&mut self, target: &Expr, v: Val) -> RResult<()> {
-        match target {
-            Expr::Var(name) => {
+    fn place(&mut self, target: &Expr) -> RResult<Place> {
+        Ok(match target {
+            Expr::Var(name) => Place::Var(name.clone()),
+            Expr::Field(base, name, _) => Place::Field(self.eval(base)?, name.clone()),
+            Expr::Index(base, index) => Place::Index(self.eval(base)?, self.eval(index)?),
+            _ => return Err("not assignable".into()),
+        })
+    }
+
+    fn read(&self, place: &Place) -> RResult<Val> {
+        match place {
+            Place::Var(name) => self.lookup(name),
+            Place::Field(Val::Map(m), name) => Ok(map_get(&m.borrow(), name).unwrap_or(Val::Null)),
+            Place::Field(other, name) => {
+                Err(format!("cannot read `{name}` of a {}", type_name(other)))
+            }
+            Place::Index(Val::Map(m), index) => {
+                Ok(map_get(&m.borrow(), &map_key(index)?).unwrap_or(Val::Null))
+            }
+            Place::Index(Val::List(l), index) => {
+                let l = l.borrow();
+                Ok(l.items[list_index(index, l.items.len())?].clone())
+            }
+            Place::Index(other, _) => Err(format!("cannot index a {}", type_name(other))),
+        }
+    }
+
+    fn write(&mut self, place: Place, v: Val) -> RResult<()> {
+        match place {
+            Place::Var(name) => {
                 for scope in self.scopes.iter_mut().rev() {
-                    if let Some(slot) = scope.get_mut(name) {
+                    if let Some(slot) = scope.get_mut(&name) {
                         *slot = v;
                         return Ok(());
                     }
                 }
                 Err(format!("variable `{name}` is not defined"))
             }
-            Expr::Field(base, name, _) => match self.eval(base)? {
-                Val::Map(m) => {
-                    map_put(&mut m.borrow_mut(), name.clone(), v);
-                    Ok(())
-                }
-                Val::Null => Err(format!("cannot set `{name}` on null")),
-                other => Err(format!("cannot set `{name}` on a {}", type_name(&other))),
-            },
-            Expr::Index(base, index) => {
-                let base = self.eval(base)?;
-                let index = self.eval(index)?;
-                match base {
-                    Val::Map(m) => {
-                        map_put(&mut m.borrow_mut(), map_key(&index)?, v);
-                        Ok(())
-                    }
-                    Val::List(l) => {
-                        let mut l = l.borrow_mut();
-                        let i = list_index(&index, l.items.len())?;
-                        l.items[i] = v;
-                        Ok(())
-                    }
-                    other => Err(format!("cannot index a {}", type_name(&other))),
-                }
+            Place::Field(Val::Map(m), name) => {
+                map_put(&mut m.borrow_mut(), name, v);
+                Ok(())
             }
-            _ => Err("not assignable".into()),
+            Place::Field(Val::Null, name) => Err(format!("cannot set `{name}` on null")),
+            Place::Field(other, name) => {
+                Err(format!("cannot set `{name}` on a {}", type_name(&other)))
+            }
+            Place::Index(Val::Map(m), index) => {
+                map_put(&mut m.borrow_mut(), map_key(&index)?, v);
+                Ok(())
+            }
+            Place::Index(Val::List(l), index) => {
+                let mut l = l.borrow_mut();
+                let i = list_index(&index, l.items.len())?;
+                l.items[i] = v;
+                Ok(())
+            }
+            Place::Index(other, _) => Err(format!("cannot index a {}", type_name(&other))),
         }
     }
 
@@ -1986,5 +2014,15 @@ mod tests {
     fn a_double_declaration_holds_a_double() {
         let out = run("double n = 3; ctx._source.x = n / 2", json!({}), json!({})).unwrap();
         assert_eq!(out.source, json!({"x": 1.5}));
+    }
+    #[test]
+    fn a_compound_assignment_evaluates_its_index_once() {
+        let out = run(
+            "def q = [0, 1]; def l = [10, 20]; l[q.remove(0)] += 1; ctx._source.l = l; ctx._source.q = q",
+            json!({}),
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(out.source, json!({"l": [11, 20], "q": [1]}));
     }
 }
