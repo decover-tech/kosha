@@ -331,25 +331,32 @@ fn sequence_at(start: u32, rest: &[&[u32]], offsets: &[u32], slop: u32) -> bool 
                 .is_some_and(|want| positions.contains(&want))
         });
     }
-    let mut cost: u64 = 0;
     let mut used = vec![start];
-    for (positions, &offset) in rest.iter().zip(offsets) {
-        let want = i64::from(start) + i64::from(offset);
-        let Some((best, at)) = positions
-            .iter()
-            .filter(|p| !used.contains(p))
-            .map(|&p| ((i64::from(p) - want).unsigned_abs(), p))
-            .min()
-        else {
-            return false;
-        };
-        used.push(at);
-        cost += best;
-        if cost > u64::from(slop) {
-            return false;
+    assign(start, rest, offsets, u64::from(slop), &mut used)
+}
+
+/// Whether the remaining query tokens can each take a distinct occurrence,
+/// not one already `used`, within a total displacement of `budget`.
+fn assign(start: u32, rest: &[&[u32]], offsets: &[u32], budget: u64, used: &mut Vec<u32>) -> bool {
+    let (Some((positions, rest)), Some((&offset, offsets))) =
+        (rest.split_first(), offsets.split_first())
+    else {
+        return true;
+    };
+    let want = i64::from(start) + i64::from(offset);
+    for &p in positions.iter() {
+        let cost = (i64::from(p) - want).unsigned_abs();
+        if cost > budget || used.contains(&p) {
+            continue;
+        }
+        used.push(p);
+        let fits = assign(start, rest, offsets, budget - cost, used);
+        used.pop();
+        if fits {
+            return true;
         }
     }
-    true
+    false
 }
 
 fn insert_postings(set: &mut DocSet, len: u32, postings: &[kosha_core::Posting]) {
