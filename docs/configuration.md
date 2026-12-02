@@ -961,6 +961,8 @@ has lapsed. Writes it acknowledged but never published stay in its WAL.
 | --- | --- | --- | --- |
 | `KOSHA_FLUSH_THRESHOLD` | Buffered documents per namespace that trigger an auto-flush. Must be > 0 | `1000` | documents |
 | `KOSHA_FLUSH_MAX_AGE_MS` | Longest pending documents wait before an idle flush; `0` disables the timer | `1000` | milliseconds |
+| `KOSHA_BACKGROUND_FLUSH` | When a write fills its namespace's buffer (`KOSHA_FLUSH_THRESHOLD`), hand the flush and manifest publication to background workers and acknowledge the write once its WAL record is durable, instead of flushing and publishing before answering; later writes to the namespace no longer publish either (#785). After a background pass of a namespace fails, its writes publish on their own thread again (so the error reaches the client) until a pass succeeds. The unindexed-backlog cap (`KOSHA_MAX_UNINDEXED_*`) bounds what piles up. `off` restores the old behaviour. Pods that accept writes and build their own segments only | `on` | bool |
+| `KOSHA_FLUSH_WORKERS` | Background flush workers (`KOSHA_BACKGROUND_FLUSH`); one namespace is flushed by at most one at a time. Clamped to 1..=64 | `4` | threads |
 | `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS` | Segment writers one flush round may run for one namespace; `1` means a single writer | `4` | writers |
 | `KOSHA_MIN_DOCS_PER_FLUSH_WRITER` | Backlog per writer before a flush splits across several writers | value of `KOSHA_FLUSH_THRESHOLD` | documents |
 | `KOSHA_SEGMENT_BUILD_MEMORY_BYTES` | In-memory postings per segment build before spilling sorted runs to disk (`kosha-segment`) | `268435456` (256 MiB) | bytes |

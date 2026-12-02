@@ -61,6 +61,7 @@ mod embedding;
 mod embedding_server_tests;
 mod exports;
 mod fair_admission;
+mod flush_queue;
 mod http;
 mod http_routes;
 #[cfg(feature = "s3")]
@@ -196,6 +197,9 @@ struct AppState {
     /// Write-path timings and per-namespace flush/publish figures (#785),
     /// also installed on `indexer` as its write observer.
     ingest_stats: Arc<ingest_stats::IngestStats>,
+    /// Full write buffers waiting to be flushed and published by the
+    /// background flush workers (#785); inactive unless they were started.
+    flush_queue: Arc<flush_queue::FlushQueue>,
     /// Hydrated segment files that failed their `_COMMIT` size/CRC check
     /// (#231), counting refetch failures again. Reported in `/stats`.
     #[cfg(feature = "s3")]
@@ -2439,6 +2443,7 @@ impl AppState {
             branch_lock: Mutex::new(()),
             metrics,
             ingest_stats,
+            flush_queue: Arc::new(flush_queue::FlushQueue::default()),
             #[cfg(feature = "s3")]
             segment_checksum_failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "s3")]
@@ -2793,6 +2798,28 @@ impl AppState {
                 }
             })
             .expect("failed to spawn idle-flush thread");
+    }
+
+    /// Start the background flush workers (#785) where the idle-flush timer
+    /// runs, and have the indexer hand them full write buffers instead of
+    /// flushing on the writing thread. See [`flush_queue`].
+    fn spawn_flush_workers(self: &Arc<Self>) {
+        if !self.role.accepts_writes()
+            || (self.role == role::Role::Ingest
+                && self.wal_indexing == role::WalIndexingMode::Indexer)
+        {
+            return;
+        }
+        let Some(workers) = flush_queue::workers_from_env() else {
+            return;
+        };
+        let state = Arc::clone(self);
+        self.flush_queue
+            .spawn(workers, move |ns| flush_and_publish_namespace(&state, ns));
+        let queue = Arc::clone(&self.flush_queue);
+        self.indexer
+            .set_background_flush(Arc::new(move |ns: &NamespaceId| queue.request(ns)));
+        println!("background flush: {workers} worker(s)");
     }
 
     /// Start the background compaction scheduler (#242) on a pod that
@@ -7343,6 +7370,7 @@ fn main() {
     state.spawn_doc_store_promoter();
     state.spawn_posting_promoter();
     state.spawn_idle_flush_timer();
+    state.spawn_flush_workers();
     state.spawn_compaction_scheduler();
     wal_indexer::spawn_wal_indexer(&state);
     if state.namespace_centroids_enabled
@@ -7845,6 +7873,7 @@ fn handle_metrics(state: &AppState, headers: &HashMap<String, String>) -> String
         ],
         span_writes: state.span_writes.stats(),
         namespace_segments: namespace_segment_counts(state),
+        flush_queue_depth: state.flush_queue.depth() as u64,
     });
     format!(
         "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: {}\r\n\r\n{body}",
@@ -9651,7 +9680,9 @@ fn index_into(
 
     let (count, manifest_changed) = {
         let indexer = &state.indexer;
-        let version_before = indexer.manifest(&ns).map(|m| m.version);
+        // Versions only: cloning the manifest (every segment entry) per
+        // write is O(segments) (#785).
+        let version_before = indexer.manifest_version(&ns);
         let count = match indexer.index_documents(ns.clone(), documents) {
             Ok(c) => c,
             // A rejected document (e.g. a vector of the wrong dimension
@@ -9664,7 +9695,7 @@ fn index_into(
         // index_documents auto-flushes when the buffer hits the threshold
         // (or rewrites on id collision), which mutates the manifest —
         // detect that via the version.
-        let manifest_changed = indexer.manifest(&ns).map(|m| m.version) != version_before;
+        let manifest_changed = indexer.manifest_version(&ns) != version_before;
         (count, manifest_changed)
     };
 
@@ -9676,7 +9707,14 @@ fn index_into(
 
     // An auto-flush updated the segment list — publish manifest + S3 so the
     // write survives restarts (explicit flushes go through publish_namespace too).
-    if manifest_changed || state.indexer.manifest_cloned(&ns).is_some() {
+    // Every write also publishes whatever earlier flushes left unpublished, so
+    // a failed publication surfaces as this write's error. With background
+    // flush workers (#785) they flush and publish instead, and writes skip it
+    // unless the namespace's last background pass failed.
+    let publish = manifest_changed
+        || (state.indexer.manifest_version(&ns).is_some()
+            && (!state.flush_queue.active() || state.flush_queue.failed(&ns)));
+    if publish {
         let publishing = Instant::now();
         let published = state.publish_namespace(&ns);
         write_metrics.server_stage(ingest_stats::ServerStage::Publish, publishing.elapsed());
@@ -14674,6 +14712,76 @@ mod tests {
         assert_eq!(count("kosha_flushed_documents_total", &[]), 2.0);
         assert!(count("kosha_publish_phase_seconds_count", &[("phase", "total")]) >= 1.0);
         assert_eq!(count("kosha_namespace_segments_max", &[]), 1.0);
+    }
+
+    /// #785: with background flush workers, a write that fills the buffer
+    /// is answered without flushing, the workers flush and publish it, and
+    /// later writes do not publish, unless the namespace's last background
+    /// pass failed: then they publish on their own thread again.
+    #[test]
+    fn background_flush_workers_publish_full_buffers_instead_of_writes() {
+        let state = Arc::new(test_state());
+        state.spawn_flush_workers();
+        assert!(state.flush_queue.active());
+        let ns = NamespaceId(tenant_namespace("acme", "docs"));
+        let batch = |from: usize, n: usize| {
+            let docs: Vec<_> = (from..from + n)
+                .map(|i| {
+                    serde_json::json!({"id": format!("d{i}"), "fields": [
+                        {"name": "title", "field_type": "Text", "value": format!("doc {i}")}
+                    ]})
+                })
+                .collect();
+            let resp = v1(
+                &state,
+                "acme",
+                "POST /v1/namespaces/docs/documents",
+                serde_json::json!({ "documents": docs }),
+            );
+            assert_eq!(status_of(&resp), 200, "{resp}");
+        };
+        let publishes = || state.ingest_stats.namespace(&ns).map_or(0, |i| i.publishes);
+        let wait_until = |what: &str, f: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !f() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // 1,200 documents cross the default 1,000-document threshold.
+        batch(0, 600);
+        batch(600, 600);
+        let published_docs = || {
+            body_of(&handle_namespace_stats("docs", "acme", &state))["documents"]
+                .as_u64()
+                .unwrap_or(0)
+        };
+        wait_until("the background flush", &|| {
+            published_docs() == 1200
+                && state.indexer.unindexed_usage(&ns).0 == 0
+                && state.flush_queue.idle()
+        });
+        let stats = body_of(&handle_namespace_stats("docs", "acme", &state));
+        assert!(stats["ingest"]["flushes"].as_u64().unwrap() >= 1, "{stats}");
+
+        // A small write now neither flushes nor publishes.
+        let before = publishes();
+        batch(1200, 1);
+        assert_eq!(publishes(), before);
+        assert_eq!(state.indexer.pending_doc_count(&ns), 1);
+
+        // After a failed background pass, writes publish on their own thread.
+        state.flush_queue.mark_failed(&ns);
+        let manifest = state.indexer.manifest_version(&ns);
+        state.indexer.flush_namespace(&ns).unwrap();
+        assert_ne!(state.indexer.manifest_version(&ns), manifest);
+        let before = publishes();
+        batch(1201, 1);
+        assert_eq!(
+            publishes(),
+            before + 1,
+            "the write published the pending flush"
+        );
     }
 
     /// #342: a warm search served from the cached hydration verdict still

@@ -568,7 +568,14 @@ pub struct Indexer {
     buffered_upserts: bool,
     /// Receives write-path timings (#785); unset in tests and tools.
     observer: write_stats::ObserverSlot,
+    /// When set, a write that fills its namespace's buffer asks for a flush
+    /// here instead of running it on the writing thread (#785).
+    flush_requests: std::sync::OnceLock<FlushRequest>,
 }
+
+/// Asks for a namespace to be flushed (and published) in the background;
+/// see [`Indexer::set_background_flush`].
+pub type FlushRequest = Arc<dyn Fn(&NamespaceId) + Send + Sync>;
 
 impl Indexer {
     pub fn new(data_dir: PathBuf) -> Self {
@@ -654,6 +661,7 @@ impl Indexer {
             doc_reorder_compaction_max_docs: kosha_segment::reorder::compaction_max_docs_from_env(),
             buffered_upserts: false,
             observer: write_stats::ObserverSlot::default(),
+            flush_requests: std::sync::OnceLock::new(),
         };
 
         // Recover un-flushed documents from WAL on startup.
@@ -1381,6 +1389,16 @@ impl Indexer {
         self.observer.set(observer);
     }
 
+    /// From now on, a write whose namespace buffer reaches the flush
+    /// threshold calls `request` with the namespace and returns, instead of
+    /// flushing before it returns (#785). The write is already durable in
+    /// the WAL; whoever `request` hands the namespace to must flush it (and
+    /// publish), and the unindexed backlog caps what can pile up meanwhile.
+    /// Set at most once; a second call is ignored.
+    pub fn set_background_flush(&self, request: FlushRequest) {
+        let _ = self.flush_requests.set(request);
+    }
+
     fn observe_stage(
         &self,
         namespace: &NamespaceId,
@@ -1481,6 +1499,10 @@ impl Indexer {
         };
         drop(writes);
         if needs_flush {
+            if let Some(request) = self.flush_requests.get() {
+                request(&namespace);
+                return Ok(count);
+            }
             let flushing = Instant::now();
             let flushed = self.flush_namespace(&namespace);
             self.observe_stage(&namespace, write_stats::WriteStage::Flush, flushing);

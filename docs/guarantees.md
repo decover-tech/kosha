@@ -129,6 +129,7 @@ write for up to one poll interval; use `strong` to read your own writes.
 | --- | --- | --- |
 | Idle flush | 1000 ms | `crates/kosha-server/src/main.rs` (`DEFAULT_FLUSH_MAX_AGE_MS`), override `KOSHA_FLUSH_MAX_AGE_MS` (`0` disables the timer) |
 | Size flush | 1000 docs per namespace | `crates/kosha-server/src/main.rs` (`flush_threshold`), override `KOSHA_FLUSH_THRESHOLD` |
+| Size flush runs on | `KOSHA_FLUSH_WORKERS` (4) background threads; the write that fills the buffer is acknowledged without waiting for it (#785). `KOSHA_BACKGROUND_FLUSH=off`: on the write's own thread, which then waits for the flush and publish | `crates/kosha-server/src/flush_queue.rs` |
 | Idle flush check | every 250 ms (a quarter of the idle flush, at least 50 ms) | `crates/kosha-server/src/main.rs` (`idle_flush_tick`), follows `KOSHA_FLUSH_MAX_AGE_MS` |
 
 The idle timer measures a namespace's age from its oldest pending document.

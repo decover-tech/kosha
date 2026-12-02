@@ -379,6 +379,8 @@ pub(crate) struct Scrape {
     pub span_writes: crate::span_writes::SpanWriteStats,
     /// Live segments of each namespace this pod holds a manifest for (#785).
     pub namespace_segments: Vec<(String, u64)>,
+    /// Namespaces waiting for a background flush worker (#785).
+    pub flush_queue_depth: u64,
 }
 
 /// Encodes the latest [`Scrape`]. Counters only move forward (`fetch_max`)
@@ -404,6 +406,7 @@ struct ScrapeCollector {
     namespace_segments: Mutex<Vec<(String, u64)>>,
     /// Export `kosha_namespace_segments` by namespace.
     namespace_labels: bool,
+    flush_queue_depth: AtomicU64,
 }
 
 impl ScrapeCollector {
@@ -415,6 +418,8 @@ impl ScrapeCollector {
             .unwrap_or_else(|e| e.into_inner()) = s.namespace_segments.clone();
         self.queue_depth
             .store(s.search_queue_depth, Ordering::Relaxed);
+        self.flush_queue_depth
+            .store(s.flush_queue_depth, Ordering::Relaxed);
         self.nvme_bytes.store(s.nvme_cache_bytes, Ordering::Relaxed);
         self.segment_bytes
             .store(s.segment_cache_bytes, Ordering::Relaxed);
@@ -603,6 +608,11 @@ impl Collector for ScrapeCollector {
                 "kosha_namespace_segments_max",
                 "Live segments of the namespace with the most.",
                 segments.iter().map(|(_, n)| *n).max().unwrap_or(0),
+            ),
+            (
+                "kosha_flush_queue_depth",
+                "Namespaces waiting for a background flush worker.",
+                load(&self.flush_queue_depth),
             ),
         ] {
             let gauge = ConstGauge::new(value);
@@ -1148,6 +1158,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             namespace_segments: vec![("t/a".into(), 3), ("t/b".into(), 7)],
+            flush_queue_depth: 2,
         });
         parse_exposition(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
     }
