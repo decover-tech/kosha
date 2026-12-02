@@ -47,6 +47,7 @@ mod opensearch_byquery;
 mod opensearch_docs;
 mod opensearch_indices;
 mod opensearch_routes;
+mod opensearch_scroll;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 mod console;
 mod console_crypto;
@@ -8474,6 +8475,9 @@ fn request_route_class(request_line: &str) -> routes::Class {
             opensearch_routes::Op::Info => Read,
             // Tasks are kept on the pod that ran them, the writer.
             opensearch_routes::Op::Task => WriterRead,
+            opensearch_routes::Op::ClearScroll
+            | opensearch_routes::Op::CreatePit
+            | opensearch_routes::Op::DeletePit => Read,
             op if op.writes() => Write,
             _ => Search,
         };

@@ -825,6 +825,13 @@ mod tests {
             true,
             false,
         ),
+        ("POST /opensearch/_search/scroll HTTP/1.1", false, true),
+        ("DELETE /opensearch/_search/scroll HTTP/1.1", false, false),
+        (
+            "POST /opensearch/docs/_search/point_in_time HTTP/1.1",
+            false,
+            false,
+        ),
         ("GET /stats HTTP/1.1", false, false),
         ("GET /healthz HTTP/1.1", false, false),
     ];

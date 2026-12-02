@@ -111,7 +111,7 @@ pub(crate) fn refresh(index: &str, tenant: &str, state: &AppState) -> Done {
 
 /// Whether the request may act on `index`, named in a `_bulk` or `_mget`
 /// item rather than the path (which `authz` already checked).
-fn check_index(index: &str, tenant: &str, state: &AppState) -> Result<(), OsError> {
+pub(crate) fn check_index(index: &str, tenant: &str, state: &AppState) -> Result<(), OsError> {
     if index.is_empty() {
         return Err(OsError {
             status: 400,
