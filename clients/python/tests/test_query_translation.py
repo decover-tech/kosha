@@ -10,6 +10,7 @@ documents the caller meant to keep).
 import pytest
 
 from kosha_client import KoshaClient, KoshaRequestError
+from kosha_client.client import IndexOps
 
 PROJECT = "7f808c2f2d914c0cbf70912832d51036"
 
@@ -918,6 +919,7 @@ def test_count_counts_the_query_it_was_given(monkeypatch):
 
 def test_delete_by_query_refuses_a_query_it_cannot_fully_express(monkeypatch):
     client = KoshaClient(hosts=["http://localhost:9"], api_key="k", namespace="idx")
+    monkeypatch.setattr(IndexOps, "_namespace_schema", lambda self, ns: {})
     calls = []
 
     def fake_request(method, path, body=None):
