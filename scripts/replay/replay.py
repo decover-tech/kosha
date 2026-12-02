@@ -137,7 +137,7 @@ def run_one(req: Dict, os_c: OpenSearch, k_c: OpenSearch) -> Tuple[str, str]:
     actions = set()
     if op == "bulk":
         if isinstance(body, str):
-            body = [json.loads(line) for line in body.splitlines() if line.strip()]
+            body = [json.loads(line) for line in body.split("\n") if line.strip()]
         i = 0
         while i < len(body):
             actions.add(i)
