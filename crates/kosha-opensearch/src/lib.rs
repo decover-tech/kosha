@@ -9,6 +9,7 @@
 
 mod dates;
 pub mod query;
+pub mod response;
 mod scoring;
 pub mod search;
 mod util;
