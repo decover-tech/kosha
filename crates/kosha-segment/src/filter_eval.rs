@@ -223,7 +223,9 @@ pub fn evaluate_filter_columns(
                             rest,
                             &nested.path,
                             &nested.query,
-                        ) {
+                        )
+                        .map_err(KoshaError::InvalidQuery)?
+                        {
                             c.for_each_doc(ord, |doc| set.insert(doc));
                         }
                     }
