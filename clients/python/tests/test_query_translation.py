@@ -1101,7 +1101,11 @@ def test_update_by_query_drops_function_score_ordering():
     assert KoshaClient._unscored(kept) == kept
     cosine = {"script_score": {"query": inner, "script": {"source": "cosineSimilarity(params.v, 'emb') + 1.0"}}}
     nested = {"bool": {"must": [fs, {"term": {"s": "x"}}], "should": cosine}}
-    assert KoshaClient._unscored(nested) == {"bool": {"must": [inner, {"term": {"s": "x"}}], "should": inner}}
+    assert KoshaClient._unscored(nested) == {"bool": {"must": [inner, {"term": {"s": "x"}}], "should": cosine}}
+    mixed = {"bool": {"should": [inner, {"term": {"s": "x"}}]}}
+    unscored = KoshaClient._unscored({"function_score": {"query": mixed, "functions": [{"field_value_factor": {"field": "n"}}]}})
+    assert unscored == mixed
+    KoshaClient._translate_search({"query": unscored, "sort": [{"_id": "asc"}]})
 
 
 def test_update_by_query_refuses_invalid_and_score_dependent_queries():
@@ -1111,6 +1115,8 @@ def test_update_by_query_refuses_invalid_and_score_dependent_queries():
         {"function_score": {"filter": {"match": {"t": "a"}}}},
         {"function_score": {"query": {"match": {"t": "a"}}, "min_score": 2,
                             "functions": [{"field_value_factor": {"field": "n"}}]}},
+        {"script_score": {"query": {"match_all": {}}, "script": {
+            "source": "cosineSimilarity(params.v, 'emb') + 1.0", "params": {"v": [1.0, 0.0]}}}},
     ):
         with pytest.raises(KoshaRequestError):
             client._execute_update_by_query("ns", {"query": query, "script": script})

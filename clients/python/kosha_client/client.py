@@ -2482,21 +2482,21 @@ class KoshaClient:
             "Supported forms are simple assignments and params.<map>[_did] lookups."
         )
 
-    _SCORE_WRAPPERS = ("function_score", "script_score")
     _BOOL_CLAUSES = ("must", "should", "filter", "must_not")
 
     @classmethod
     def _unscored(cls, query: Any) -> Any:
-        """``query`` with its score wrappers (``function_score`` /
-        ``script_score`` without ``min_score``, at any ``bool`` depth)
-        replaced by their inner query: they change the order of the
-        matches, not which documents match."""
+        """``query`` with each ``function_score`` without ``min_score`` (at
+        any ``bool`` depth) replaced by its inner query, after validating
+        its functions: it changes the order of the matches, not which
+        documents match."""
         if not isinstance(query, dict) or len(query) != 1:
             return query
         ((kind, spec),) = query.items()
         if not isinstance(spec, dict):
             return query
-        if kind in cls._SCORE_WRAPPERS and "min_score" not in spec:
+        if kind == "function_score" and "min_score" not in spec:
+            cls._function_score(spec)
             return cls._unscored(spec.get("query", {"match_all": {}}))
         if kind == "bool":
             return {
@@ -2514,10 +2514,7 @@ class KoshaClient:
         return query
 
     def _execute_update_by_query(self, ns: str, body: dict) -> dict:
-        given = body.get("query", {})
-        # Refuse what a search would refuse before dropping any scoring.
-        self._translate_search({"query": given})
-        query = self._unscored(given)
+        query = self._unscored(body.get("query", {}))
         shape, _ = self._translate_search({"query": query, "sort": [{"_id": "asc"}]})
         if "rank_by" in shape or "knn" in shape:
             raise self._unsupported(
