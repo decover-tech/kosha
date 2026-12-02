@@ -94,8 +94,12 @@ fn fields_to_source(fields: &[Field]) -> (Map<String, Value>, HashMap<String, Fi
             }
             _ => Value::String(f.value.clone()),
         };
+        // An empty list has no element type: once refilled it is typed by
+        // shape, like a new field.
+        if value != Value::Array(Vec::new()) {
+            types.insert(f.name.clone(), f.field_type);
+        }
         source.insert(f.name.clone(), value);
-        types.insert(f.name.clone(), f.field_type);
     }
     (source, types)
 }
@@ -151,13 +155,13 @@ fn typed_fields(source: &Map<String, Value>, types: &HashMap<String, FieldType>)
                 },
                 n.to_string(),
             ),
-            // Typed by shape as the Python client types a new document, so a
-            // cleared embedding (`[]`, a keyword) is a vector again once
-            // refilled.
+            // A list keeps its stored type; a new (or emptied) one is typed
+            // by shape, as the Python client types a new document.
             Value::Array(items) => (
                 if !items.is_empty()
                     && items.iter().all(Value::is_number)
-                    && (was == Some(FieldType::Vector) || items.len() >= MIN_VECTOR_DIM)
+                    && (was == Some(FieldType::Vector)
+                        || (was.is_none() && items.len() >= MIN_VECTOR_DIM))
                 {
                     FieldType::Vector
                 } else {
@@ -537,6 +541,13 @@ mod tests {
         assert_eq!(
             typed_fields(&refilled, &types)[0].field_type,
             FieldType::Vector
+        );
+        let ids = [f("ids", FieldType::Keyword, "[1,2]")];
+        let (_, types) = fields_to_source(&ids);
+        let grown = Map::from_iter([("ids".to_string(), json!([1, 2, 3, 4, 5, 6, 7, 8]))]);
+        assert_eq!(
+            typed_fields(&grown, &types)[0].field_type,
+            FieldType::Keyword
         );
     }
 }
