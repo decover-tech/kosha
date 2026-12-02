@@ -183,6 +183,21 @@ fn execute_update(
         )
         .into());
     }
+    // Text over several fields is searched over their union, and a
+    // wildcard over every text field: both match documents the query
+    // would not, which an update would then write to.
+    if shape.contains_key("wildcard") {
+        return Err(Unsupported::new("update_by_query with a wildcard query").into());
+    }
+    if shape
+        .get("fields")
+        .and_then(Value::as_array)
+        .is_some_and(|f| f.len() > 1)
+    {
+        return Err(
+            Unsupported::new("update_by_query with text queries over several fields").into(),
+        );
+    }
     let script = match body.get("script") {
         None => return Err(Unsupported::new("update_by_query without a script").into()),
         Some(Value::String(source)) => json!({"source": source}),
