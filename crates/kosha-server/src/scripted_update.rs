@@ -44,6 +44,9 @@ struct ScriptSpec {
     params: Option<Value>,
     #[serde(default)]
     lang: Option<String>,
+    /// Compiler options, as opensearch-py may send; they change nothing here.
+    #[serde(default, rename = "options")]
+    _options: Option<Value>,
 }
 
 /// A document as `_source` JSON and the stored type of each field.
