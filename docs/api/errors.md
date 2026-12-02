@@ -45,7 +45,7 @@ Every response, success or error, carries `X-Request-Id` and `Kosha-Api-Version`
 | `request_timeout` | 408 | yes | The request body did not arrive in time. |
 | `already_exists` | 409 | no | The namespace (or other named thing) already exists. |
 | `conflict` | 409 | no | A precondition does not hold, e.g. deleting a namespace that is not a branch. |
-| `write_conflict` | 409 | yes | A concurrent writer published first. Retrying the identical request is safe. |
+| `write_conflict` | 409 | yes | A concurrent writer published first (`details.reason`: segment_retired when a compaction replaced a segment the write read). Retrying the identical request is safe. |
 | `legacy_route_disabled` | 410 | no | An unversioned legacy route that is off for this tenant. `details.replacement` names the /v1 route. |
 | `payload_too_large` | 413 | no | The body exceeds the pod limit (`details.scope: "pod"`) or the tenant's (`"tenant"`). |
 | `tenant_qps_exceeded` | 429 | yes | The tenant's query rate limit. |
