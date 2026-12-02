@@ -65,6 +65,7 @@ mod http;
 mod http_routes;
 #[cfg(feature = "s3")]
 mod hydration_budget;
+mod ingest_stats;
 mod internal_tls;
 mod mailer;
 mod manifest_follow;
@@ -192,6 +193,9 @@ struct AppState {
     branch_lock: Mutex<()>,
     /// Prometheus metrics served at `GET /metrics` (#223).
     metrics: metrics::Metrics,
+    /// Write-path timings and per-namespace flush/publish figures (#785),
+    /// also installed on `indexer` as its write observer.
+    ingest_stats: Arc<ingest_stats::IngestStats>,
     /// Hydrated segment files that failed their `_COMMIT` size/CRC check
     /// (#231), counting refetch failures again. Reported in `/stats`.
     #[cfg(feature = "s3")]
@@ -2410,6 +2414,9 @@ impl AppState {
         searcher.set_admission_tenant_shares(admission_tenant_shares);
         let mut result_cache = ResultCache::new(result_cache_budget());
         result_cache.shares = tenant_shares;
+        let metrics = pipeline_metrics::server_metrics(usage.as_ref(), billing.as_deref());
+        let ingest_stats = Arc::new(ingest_stats::IngestStats::new(metrics.write.clone()));
+        indexer.set_write_observer(ingest_stats.clone());
 
         Self {
             controller: Mutex::new(control_store),
@@ -2430,7 +2437,8 @@ impl AppState {
                 .filter(|k| !k.is_empty()),
             publication_locks: Mutex::new(HashMap::new()),
             branch_lock: Mutex::new(()),
-            metrics: pipeline_metrics::server_metrics(usage.as_ref(), billing.as_deref()),
+            metrics,
+            ingest_stats,
             #[cfg(feature = "s3")]
             segment_checksum_failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "s3")]
@@ -4021,8 +4029,11 @@ impl AppState {
             // Crash-point seams (#257): segment files are local only; then
             // uploaded, but no manifest references them.
             fail::fail_point!("flush.before_upload");
+            let uploading = Instant::now();
             upload(&manifest)?;
+            let uploaded = uploading.elapsed();
             fail::fail_point!("publish.before_cas");
+            let swapping = Instant::now();
             let committed = self
                 .controller
                 .lock()
@@ -4030,6 +4041,12 @@ impl AppState {
                 .compare_and_swap_manifest_fenced(ns, expected_version, manifest.clone(), token);
             match committed {
                 Ok(()) => {
+                    self.ingest_stats.published(
+                        ns,
+                        uploaded,
+                        swapping.elapsed(),
+                        manifest.segments.len(),
+                    );
                     // Crash-point seam (#257): committed remotely, not yet
                     // acknowledged locally (WAL not reclaimed).
                     fail::fail_point!("publish.after_cas_before_ack");
@@ -7784,6 +7801,19 @@ fn es_handshake(request_line: &str, state: &AppState) -> Option<String> {
     Some(json_ok(&body))
 }
 
+/// Live segments of every namespace this pod holds a manifest for (#785).
+fn namespace_segment_counts(state: &AppState) -> Vec<(String, u64)> {
+    state
+        .indexer
+        .namespaces()
+        .into_iter()
+        .filter_map(|ns| {
+            let n = state.indexer.manifest_shared(&ns)?.segments.len() as u64;
+            Some((ns.0, n))
+        })
+        .collect()
+}
+
 /// `GET /metrics`: the Prometheus text exposition of [`metrics::Metrics`],
 /// with the gauges and counters the server already keeps elsewhere read at
 /// scrape time. `KOSHA_METRICS=off` hides the route (404);
@@ -7814,6 +7844,7 @@ fn handle_metrics(state: &AppState, headers: &HashMap<String, String>) -> String
             kosha_segment::vector_postings_cache_stats(),
         ],
         span_writes: state.span_writes.stats(),
+        namespace_segments: namespace_segment_counts(state),
     });
     format!(
         "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: {}\r\n\r\n{body}",
@@ -9576,6 +9607,8 @@ fn index_into(
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
 ) -> Result<usize, String> {
+    let started = Instant::now();
+    let write_metrics = state.ingest_stats.metrics();
     let ns = ns.clone();
     // Only the namespace's writer-lease holder accepts writes (#254).
     state.ensure_writable(&ns)?;
@@ -9607,7 +9640,9 @@ fn index_into(
             // including vectors — unlike the search path, there's no
             // per-call signal here for whether vectors matter, so always
             // fetch them.
+            let hydrating = Instant::now();
             let outcome = state.ensure_segments_local(&paths, true);
+            write_metrics.server_stage(ingest_stats::ServerStage::Hydrate, hydrating.elapsed());
             if let Some(error) = hydration_error_response(&outcome) {
                 return Err(error);
             }
@@ -9642,11 +9677,15 @@ fn index_into(
     // An auto-flush updated the segment list — publish manifest + S3 so the
     // write survives restarts (explicit flushes go through publish_namespace too).
     if manifest_changed || state.indexer.manifest_cloned(&ns).is_some() {
-        if let Err(e) = state.publish_namespace(&ns) {
+        let publishing = Instant::now();
+        let published = state.publish_namespace(&ns);
+        write_metrics.server_stage(ingest_stats::ServerStage::Publish, publishing.elapsed());
+        if let Err(e) = published {
             return Err(publication_error("publication failed", &e));
         }
     }
 
+    write_metrics.server_stage(ingest_stats::ServerStage::Total, started.elapsed());
     Ok(count)
 }
 
@@ -12099,6 +12138,10 @@ fn handle_namespace_stats(namespace: &str, tenant: &str, state: &AppState) -> St
         "version": manifest.version,
         "manifest_version": manifest.version,
     });
+    // This pod's flush and publish figures, when it writes the namespace (#785).
+    if let Some(ingest) = state.ingest_stats.namespace(&root_id) {
+        body["ingest"] = serde_json::json!(ingest);
+    }
     if let Some(shards) = shards {
         body["shards"] = serde_json::json!(shards);
         body["shard_stats"] =
@@ -14574,6 +14617,63 @@ mod tests {
         serde_json::json!({"documents": [
             {"id": id, "fields": [{"name": "title", "field_type": "Text", "value": text}]}
         ]})
+    }
+
+    /// #785: a write reports its stages, the flush pass and the manifest
+    /// publication, and `/stats` and `/metrics` show them.
+    #[test]
+    fn write_path_reports_stages_flushes_and_publications() {
+        let state = test_state();
+        let ok = |resp: String| {
+            assert_eq!(status_of(&resp), 200, "{resp}");
+        };
+        for (id, text) in [("d1", "quick fox"), ("d2", "lazy dog")] {
+            ok(v1(
+                &state,
+                "acme",
+                "POST /v1/namespaces/docs/documents",
+                one_doc(id, text),
+            ));
+        }
+        ok(v1(
+            &state,
+            "acme",
+            "POST /v1/namespaces/docs/flush",
+            serde_json::json!({}),
+        ));
+
+        let stats = body_of(&handle_namespace_stats("docs", "acme", &state));
+        let ingest = &stats["ingest"];
+        assert_eq!(ingest["flushes"], 1, "{stats}");
+        assert_eq!(ingest["flushed_segments"], 1, "{stats}");
+        assert_eq!(ingest["flushed_documents"], 2, "{stats}");
+        assert!(ingest["publishes"].as_u64().unwrap() >= 1, "{stats}");
+        assert_eq!(
+            ingest["last_publish_segments"], stats["segments"],
+            "{stats}"
+        );
+
+        let samples = metrics::tests::parse_exposition(&state.metrics.render(&metrics::Scrape {
+            namespace_segments: namespace_segment_counts(&state),
+            ..Default::default()
+        }))
+        .unwrap();
+        let count = |name: &str, labels: &[(&str, &str)]| {
+            metrics::tests::value(&samples, name, labels).unwrap_or(0.0)
+        };
+        for stage in ["lock_wait", "wal_append", "total"] {
+            assert_eq!(
+                count("kosha_write_stage_seconds_count", &[("stage", stage)]),
+                2.0,
+                "{stage}"
+            );
+        }
+        assert!(count("kosha_wal_groups_total", &[("outcome", "ok")]) >= 2.0);
+        assert!(count("kosha_wal_group_records_total", &[]) >= 2.0);
+        assert_eq!(count("kosha_flushed_segments_total", &[]), 1.0);
+        assert_eq!(count("kosha_flushed_documents_total", &[]), 2.0);
+        assert!(count("kosha_publish_phase_seconds_count", &[("phase", "total")]) >= 1.0);
+        assert_eq!(count("kosha_namespace_segments_max", &[]), 1.0);
     }
 
     /// #342: a warm search served from the cached hydration verdict still
