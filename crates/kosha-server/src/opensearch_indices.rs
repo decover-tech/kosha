@@ -420,6 +420,19 @@ pub(crate) fn delete(
     tenant: &str,
     state: &AppState,
 ) -> Done {
+    // `KOSHA_NAMESPACE_DELETE_CONFIRM`, as `DELETE /v1/namespaces/{ns}`.
+    if state.namespace_delete_needs_confirm()
+        && params.get("confirm").map(text).as_deref() != Some(index)
+    {
+        return Err(OsError {
+            status: 400,
+            kind: "illegal_argument_exception",
+            reason: format!(
+                "deleting an index is permanent: confirm it with \
+                 DELETE /opensearch/{index}?confirm={index}"
+            ),
+        });
+    }
     match native(&crate::handle_delete_namespace(index, tenant, state)) {
         Ok(_) => Ok((200, json!({"acknowledged": true}))),
         Err(e) if e.status == 404 => {
