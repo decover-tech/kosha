@@ -30,6 +30,17 @@ spec:
               value: prod-ingest
             - name: KOSHA_HTTP_SHUTDOWN_GRACE_SECS
               value: "60"
+            # Flush every 5,000 docs or 5 s instead of the 1,000 / 1 s
+            # defaults. With many concurrent writers on one namespace (a bulk
+            # backfill), the defaults flushed a tiny segment every few writes:
+            # thousands of segments per namespace and a manifest publication
+            # per write (#785). 5,000 / 5 s kept segments sized and memory
+            # stable; much larger values (20,000 / 30 s) raised memory and
+            # slowed writes.
+            - name: KOSHA_FLUSH_THRESHOLD
+              value: "5000"
+            - name: KOSHA_FLUSH_MAX_AGE_MS
+              value: "5000"
           resources:
             requests:
               cpu: "1"
