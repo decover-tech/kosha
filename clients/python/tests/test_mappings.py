@@ -108,6 +108,18 @@ def test_term_values_are_never_renamed_as_fields():
     }
 
 
+def test_aggregation_and_knn_names_are_not_query_clauses():
+    rules = {"aliases": {"title.keyword": "title"}, "paths": set()}
+    body = {
+        "aggs": {"terms": {"terms": {"field": "title.keyword"}}},
+        "knn": {"match": {"vector": [1.0], "k": 1, "filter": {"term": {"title.keyword": "x"}}}},
+    }
+    assert IndexOps._rewrite_fields(body, rules) == {
+        "aggs": {"terms": {"terms": {"field": "title"}}},
+        "knn": {"match": {"vector": [1.0], "k": 1, "filter": {"term": {"title": "x"}}}},
+    }
+
+
 def test_path_terms_over_several_fields_are_refused():
     rules = {"aliases": {}, "paths": {"path"}}
     with pytest.raises(KoshaRequestError, match="several fields"):

@@ -3147,7 +3147,9 @@ class IndexOps:
             return aliases.get(node, node) if key in cls._FIELD_NAME_KEYS else node
         if not isinstance(node, dict):
             return node
-        if len(node) == 1:
+        # Under `aggs` / `knn` the single key is an aggregation or field
+        # name, not a query clause.
+        if len(node) == 1 and key not in ("aggs", "aggregations", "knn"):
             ((kind, spec),) = node.items()
             if kind in ("term", "terms") and isinstance(spec, dict):
                 hit = [f for f in spec if f in paths]
