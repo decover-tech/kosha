@@ -24,8 +24,9 @@ use serde_json::Value;
 /// Steps (statements, loop iterations, calls) one execution may take.
 const STEP_BUDGET: u64 = 1_000_000;
 
-/// How deep a value may nest (a list that contains itself never ends).
-const MAX_DEPTH: usize = 64;
+/// How deep a value may nest (a list that contains itself never ends). As
+/// deep as `serde_json` parses, so any stored `_source` round-trips.
+const MAX_DEPTH: usize = 128;
 
 /// The methods a script may call. Any other is refused at compile time.
 pub const METHODS: &[&str] = &[
@@ -2033,5 +2034,19 @@ mod tests {
         assert!(err.contains("without a cast"), "{err}");
         let out = run("int n = (int) 2.5; ctx._source.x = n", json!({}), json!({})).unwrap();
         assert_eq!(out.source, json!({"x": 2}));
+    }
+    #[test]
+    fn a_deep_stored_source_round_trips() {
+        let mut deep = json!(1);
+        for _ in 0..120 {
+            deep = json!({ "a": deep });
+        }
+        let out = run(
+            "ctx._source.n = 1",
+            json!({ "deep": deep.clone() }),
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(out.source, json!({ "deep": deep, "n": 1 }));
     }
 }
