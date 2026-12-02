@@ -96,7 +96,9 @@ fn fields_to_source(fields: &[Field]) -> (Map<String, Value>, HashMap<String, Fi
         };
         // An empty list has no element type: once refilled it is typed by
         // shape, like a new field.
-        if value != Value::Array(Vec::new()) {
+        if value == Value::Array(Vec::new()) {
+            types.remove(&f.name);
+        } else {
             types.insert(f.name.clone(), f.field_type);
         }
         source.insert(f.name.clone(), value);
@@ -108,7 +110,7 @@ fn fields_to_source(fields: &[Field]) -> (Map<String, Value>, HashMap<String, Fi
 /// stored fields verbatim (repeated names, token vectors); a changed one is
 /// retyped by [`typed_fields`].
 fn source_to_fields(source: &Map<String, Value>, original: &[Field]) -> Vec<Field> {
-    let (before, types) = fields_to_source(original);
+    let (before, mut types) = fields_to_source(original);
     let mut out = Vec::with_capacity(source.len());
     let mut changed = Map::new();
     for (name, value) in source {
@@ -116,6 +118,15 @@ fn source_to_fields(source: &Map<String, Value>, original: &[Field]) -> Vec<Fiel
             out.extend(original.iter().filter(|f| f.name == *name).cloned());
         } else {
             changed.insert(name.clone(), value.clone());
+        }
+    }
+    // A scalar that became a list (or the reverse) is typed by its new shape.
+    for (name, value) in &changed {
+        if before
+            .get(name)
+            .is_some_and(|b| b.is_array() != value.is_array())
+        {
+            types.remove(name);
         }
     }
     out.extend(typed_fields(&changed, &types));
@@ -548,6 +559,23 @@ mod tests {
         assert_eq!(
             typed_fields(&grown, &types)[0].field_type,
             FieldType::Keyword
+        );
+        let embedding = json!(vec![0.5; 8]);
+        let scalar = [f("emb", FieldType::Keyword, "pending")];
+        let replaced = Map::from_iter([("emb".to_string(), embedding.clone())]);
+        assert_eq!(
+            source_to_fields(&replaced, &scalar)[0].field_type,
+            FieldType::Vector
+        );
+        let repeated = [
+            f("emb", FieldType::Keyword, "[1]"),
+            f("emb", FieldType::Keyword, "[]"),
+        ];
+        let (_, types) = fields_to_source(&repeated);
+        let refilled = Map::from_iter([("emb".to_string(), embedding)]);
+        assert_eq!(
+            typed_fields(&refilled, &types)[0].field_type,
+            FieldType::Vector
         );
     }
 }
