@@ -181,7 +181,7 @@ fn open_scroll(
     state: &AppState,
 ) -> Result<Value, OsError> {
     let keep_alive_ms = keep_alive_ms(keep_alive)?;
-    for key in ["search_after", "collapse", "rerank"] {
+    for key in ["search_after", "collapse", "rerank", "min_score"] {
         if body.contains_key(key) {
             return Err(illegal(format!(
                 "[{key}] cannot be used in a scroll context"
@@ -345,6 +345,10 @@ fn pit_search(
         return Err(illegal(
             "using [point in time] is not allowed in a scroll context",
         ));
+    }
+    if body.contains_key("min_score") {
+        // A page whose hits all fall below it would end the walk early.
+        return Err(illegal("[min_score] cannot be used with point in time"));
     }
     let pit = body.remove("pit").unwrap_or_default();
     let id = pit["id"]
