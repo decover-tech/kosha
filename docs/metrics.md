@@ -90,6 +90,20 @@ plus `+Inf`.
 | `kosha_span_write_queue_bytes` | gauge | none | Span bytes queued for the background writer (at most 256 MiB, plus never-dropped header spans) |
 | `kosha_span_held_bytes` | gauge | none | Bytes of dropped span writes held in memory by in-flight requests (at most 1 GiB) |
 
+### Process memory
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `kosha_process_resident_bytes` | gauge | none | Resident set size of the server process (`VmRSS`). Linux only; 0 elsewhere |
+| `kosha_process_resident_anon_bytes` | gauge | none | Its anonymous part (`RssAnon`): heap and thread stacks, without file mappings or the page cache. Linux only; 0 elsewhere |
+| `kosha_allocator_bytes` | gauge | `state` | The heap allocator (jemalloc, #785). `allocated`: bytes in live allocations. `active`: bytes in the pages that hold them. `resident`: the allocator's memory in RAM, including freed pages not yet returned to the OS. `retained`: returned to the OS but still mapped (virtual only) |
+
+`resident` well above `allocated` for minutes is memory the allocator has not returned yet;
+freed pages go back on a decay timer (10 s by default, tunable with
+`_RJEM_MALLOC_CONF=dirty_decay_ms:...,muzzy_decay_ms:...`). `allocated` growing with no
+matching workload is a leak in the server. `kosha_process_resident_anon_bytes` far above the
+allocator's `resident` is memory outside the heap allocator.
+
 Values that already exist elsewhere in the server (cache bytes, NVMe evictions, checksum
 failures, queue depth) are read when Prometheus scrapes, not counted twice.
 

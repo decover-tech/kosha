@@ -33,6 +33,13 @@ fn namespace_tenant(ns: &str) -> Option<&str> {
 /// credentials. Operator traffic is never tenant-limited (#341).
 const SERVICE_TENANT: &str = "service";
 
+/// jemalloc, not the system allocator (#785): glibc malloc kept freed
+/// write-path memory in its arenas, so an ingest pod under bulk writes grew
+/// without bound and never shrank. See `memory.rs`.
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 mod admin_audit;
 mod api_error;
 mod api_key_admin;
@@ -69,6 +76,7 @@ mod ingest_stats;
 mod internal_tls;
 mod mailer;
 mod manifest_follow;
+mod memory;
 mod metrics;
 #[cfg(feature = "migrate")]
 mod migrate;
@@ -7271,6 +7279,9 @@ fn main() {
     // Load keys and fail closed before anything else, so a misconfigured
     // pod exits instead of serving unauthenticated traffic.
     auth::init_global();
+    // Freed memory goes back to the OS while idle, not only on the next
+    // allocation (#785).
+    println!("{}", memory::enable_background_purge());
 
     // Before anything else reads the environment: a pod whose KOSHA_ROLE
     // contradicts the rest of its configuration exits here (#254).
@@ -7845,6 +7856,7 @@ fn handle_metrics(state: &AppState, headers: &HashMap<String, String>) -> String
         ],
         span_writes: state.span_writes.stats(),
         namespace_segments: namespace_segment_counts(state),
+        memory: memory::stats(),
     });
     format!(
         "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: {}\r\n\r\n{body}",
@@ -15650,6 +15662,66 @@ mod tests {
         for dir in [second, third] {
             fs::remove_dir_all(dir).ok();
         }
+    }
+
+    /// #785: an ingest node keeps nothing per written row beyond its id
+    /// bookkeeping. Before jemalloc an S3-WAL ingest pod grew by about the
+    /// size of every row written and never shrank. Most of that was glibc
+    /// keeping freed memory in its arenas (see `memory.rs`); this pins the
+    /// other half: no write buffer, flushed batch, WAL record or segment
+    /// byte stays allocated after flush and publication.
+    #[cfg(not(target_env = "msvc"))]
+    #[test]
+    fn s3_wal_ingest_retains_no_row_bytes_after_flush() {
+        let bucket = kosha_write::object_wal::MemoryObjectBackend::new();
+        let control = shared_store();
+        let dir = test_dir();
+        let node = s3_wal_node(dir.clone(), &bucket, &control);
+        let filler = "lorem ipsum dolor sit amet ".repeat(300); // ~8 KB per row
+        let body = |batch: usize| {
+            serde_json::to_vec(&IndexRequest {
+                condition: None,
+                namespace: NamespaceId("t/ns".into()),
+                documents: (0..500)
+                    .map(|i| Document {
+                        id: DocumentId(format!("doc-{batch:03}-{i:03}")),
+                        fields: vec![
+                            Field::text("text", format!("{filler} {batch} {i}")),
+                            Field::keyword("kind", "chunk"),
+                        ],
+                    })
+                    .collect(),
+            })
+            .unwrap()
+        };
+        let flush = |node: &AppState| {
+            let r = handle_flush(br#"{"namespace":"t/ns"}"#, node);
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        };
+        // The first batch and flush create the namespace's structures.
+        let r = handle_index(&body(0), &node);
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        flush(&node);
+        let before = memory::thread_net_allocated();
+        let mut written = 0usize;
+        for batch in 1..=20 {
+            let request = body(batch);
+            written += request.len();
+            let r = handle_index(&request, &node);
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        }
+        flush(&node);
+        assert_eq!(wal_objects(&bucket), 0, "published checkpoint reclaims");
+        let retained = memory::thread_net_allocated() - before;
+        // 10,000 rows, ~80 MB of requests. What stays is per-id bookkeeping
+        // (the id index, a few hundred bytes a row) and the manifest: well
+        // under a tenth of what was written.
+        assert!(
+            retained < (written / 10) as i64,
+            "retained {retained} bytes after writing {written}"
+        );
+        drop(node);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
