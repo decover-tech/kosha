@@ -415,7 +415,11 @@ prerequisites](#fresh-install-on-an-existing-cluster):
   way into `/v1/admin/*` on a fresh cell. The segment-GC CronJob reads
   `admin-api-key` instead; give it its own operator credential (or the same
   value as `admin-bootstrap-key` until operator credentials exist), so
-  revoking a GC credential never leaves it accepted as the bootstrap key. Use it to create per-operator credentials
+  revoking a GC credential never leaves it accepted as the bootstrap key. The
+  `deploy-eks` action writes `admin-api-key` on every deploy: the
+  `kosha_gc_api_key` input when set, otherwise the admin bootstrap key. A
+  value set by hand is overwritten, so pass an operator credential through
+  that input. Use it to create per-operator credentials
   (`POST /v1/admin/operators`) for people and automation, then set
   `KOSHA_ADMIN_BOOTSTRAP_KEY=disabled` in `kosha-config` and keep the shared
   key only for break-glass (see `docs/configuration.md`).
