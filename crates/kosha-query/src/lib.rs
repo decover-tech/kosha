@@ -13315,14 +13315,16 @@ fn candidate_is_strictly_after_cursor(
                 "_id" => cand.doc_id.0.as_str().cmp(cursor.as_str()),
                 _ => {
                     let value = candidate_sort_value(cand, field, sort_value_fields);
-                    if matches!(value, SortValue::Missing) {
-                        match order.missing_first() {
-                            Some(true) => return false,
-                            Some(false) => return true,
-                            None => {}
-                        }
+                    // An empty cursor value is a missing one. Missing values
+                    // sit together at one end, whatever the direction; two
+                    // missing values tie and fall through to the next key.
+                    let missing = matches!(value, SortValue::Missing);
+                    match (order.missing_first(), missing, cursor.is_empty()) {
+                        (_, true, true) => std::cmp::Ordering::Equal,
+                        (Some(first), true, false) => return !first,
+                        (Some(first), false, true) => return first,
+                        _ => value.compare_to_cursor(cursor),
                     }
-                    value.compare_to_cursor(cursor)
                 }
             };
             // Interpret comparison in the field's sort direction: "greater"
