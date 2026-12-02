@@ -5,12 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import re
-import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from typing import Any, Iterable, Iterator, Sequence
 
 from . import native
@@ -162,8 +160,6 @@ class KoshaClient:
         # Duck-typed transport so opensearchpy.helpers.bulk() can chunk
         # actions before delegating to self.bulk().
         self.transport = CompatTransport()
-        self._tasks: dict[str, dict] = {}
-        self._tasks_lock = threading.Lock()
 
         logger.info(
             "KoshaClient targeting %s namespace=%s api_key=%s",
@@ -2817,153 +2813,23 @@ class KoshaClient:
     def delete_by_query(
         self, index: str | None = None, body: dict | None = None, **params: Any
     ) -> dict:
-        """Delete documents matching a filter query."""
-        ns = self._resolve_ns(index)
-        # Fresh mapping rules: a stale analyzer would widen the delete.
-        query = self._with_mapping(ns, body or {}, fresh=True).get("query", {})
-        if not query:
-            raise self._unsupported("delete_by_query without a query")
-        # The whole query has to translate as a filter. A clause that cannot
-        # be expressed raises: leaving it out would delete documents the
-        # caller meant to keep.
-        filter_clause = self._to_filter(query)
-        kosha_body = {"namespace": ns, "filter": filter_clause}
-        result = self._request("POST", "delete", body=kosha_body)
-        deleted = result.get("deleted", 0)
-        return {
-            "deleted": deleted,
-            "total": deleted,
-            "failures": [],
-        }
+        """``POST /opensearch/{index}/_delete_by_query`` on the server (#722)."""
+        ns = urllib.parse.quote(self._resolve_ns(index), safe="")
+        return self._opensearch("POST", ns + "/_delete_by_query", body or {}, params)
 
     # ── Update by query ────────────────────────────────────────────────────
 
     def update_by_query(
         self, index: str | None = None, body: dict | None = None, **params: Any
     ) -> dict:
-        """Update documents matching a query.
+        """``POST /opensearch/{index}/_update_by_query`` on the server (#722).
 
-        The script runs on the server (#719), in Kosha's sandboxed Painless
-        subset. ``wait_for_completion=False`` returns an
-        OpenSearch-compatible task id that can be polled through
+        The script runs in Kosha's sandboxed Painless subset (#719).
+        ``wait_for_completion=False`` returns a task id for
         ``client.tasks.get(task_id=...)``.
         """
-        ns = self._resolve_ns(index)
-        # Fresh mapping rules (the searches below use them): a stale
-        # analyzer would widen the update.
-        self._with_mapping(ns, {}, fresh=True)
-        request_body = body or {}
-        if params.get("wait_for_completion", True) is False:
-            task_id = f"kosha:{uuid.uuid4().hex}"
-            with self._tasks_lock:
-                self._tasks[task_id] = {"completed": False, "task": {"id": task_id}}
-
-            def run() -> None:
-                try:
-                    response = self._execute_update_by_query(ns, request_body)
-                    status = {"completed": True, "response": response}
-                except Exception as exc:  # surfaced through the tasks API
-                    status = {
-                        "completed": True,
-                        "error": {
-                            "type": type(exc).__name__,
-                            "reason": str(exc),
-                        },
-                    }
-                with self._tasks_lock:
-                    self._tasks[task_id] = status
-
-            threading.Thread(
-                target=run,
-                name=f"kosha-update-by-query-{task_id[-8:]}",
-                daemon=True,
-            ).start()
-            return {"task": task_id}
-
-        return self._execute_update_by_query(ns, request_body)
-
-    _BOOL_CLAUSES = ("must", "should", "filter", "must_not")
-
-    @classmethod
-    def _unscored(cls, query: Any) -> Any:
-        """``query`` with each ``function_score`` without ``min_score`` (at
-        any ``bool`` depth) replaced by its inner query, after validating
-        its functions: it changes the order of the matches, not which
-        documents match."""
-        if not isinstance(query, dict) or len(query) != 1:
-            return query
-        ((kind, spec),) = query.items()
-        if not isinstance(spec, dict):
-            return query
-        if kind == "function_score" and "min_score" not in spec:
-            cls._function_score(spec)
-            return cls._unscored(spec.get("query", {"match_all": {}}))
-        if kind == "bool":
-            return {
-                "bool": {
-                    k: (
-                        [cls._unscored(q) for q in v]
-                        if isinstance(v, list)
-                        else cls._unscored(v)
-                    )
-                    if k in cls._BOOL_CLAUSES
-                    else v
-                    for k, v in spec.items()
-                }
-            }
-        return query
-
-    def _execute_update_by_query(self, ns: str, body: dict) -> dict:
-        query = self._unscored(body.get("query", {}))
-        shape, _ = self._translate_search({"query": query, "sort": [{"_id": "asc"}]})
-        if "rank_by" in shape or "knn" in shape:
-            raise self._unsupported(
-                "update_by_query with a query whose matches depend on its scores "
-                "(min_score, knn)"
-            )
-        if "script" not in body:
-            raise self._unsupported("update_by_query without a script")
-        update = {"script": body["script"]}
-        self._script_spec(body["script"])
-
-        # Snapshot every match before updating any document, paged by an
-        # `_id` cursor, not `from`: a scored query's offset pages end at its
-        # rescore window, and its order is no use here.
-        page_size = 1000
-        after: list | None = None
-        ids: list[str] = []
-        while True:
-            search_body = {
-                "query": query,
-                "size": page_size,
-                "sort": [{"_id": "asc"}],
-                "_source": False,
-            }
-            if after is not None:
-                search_body["search_after"] = after
-            result = self.search(index=ns, body=search_body)
-            page = result.get("hits", {}).get("hits", [])
-            ids.extend(hit["_id"] for hit in page)
-            if len(page) < page_size:
-                break
-            after = page[-1].get("sort") or [page[-1]["_id"]]
-
-        # Each batch is one all-or-nothing server write; an unsupported
-        # script fails the first batch before anything is written.
-        updated = 0
-        noops = 0
-        for i in range(0, len(ids), page_size):
-            result = self._server_update(ns, ids[i : i + page_size], update)
-            updated += int(result.get("updated", 0)) + int(result.get("created", 0))
-            noops += int(result.get("noop", 0))
-
-        return {
-            "updated": updated,
-            "noop": noops,
-            "total": len(ids),
-            "version_conflicts": 0,
-            "failures": [],
-        }
+        ns = urllib.parse.quote(self._resolve_ns(index), safe="")
+        return self._opensearch("POST", ns + "/_update_by_query", body or {}, params)
 
     # ── Scan / Scroll ──────────────────────────────────────────────────────
 
@@ -3192,17 +3058,15 @@ AGG_KINDS = frozenset(KoshaClient._AGG_TYPES)
 
 
 class TasksOps:
-    """Minimal task polling API for asynchronous compatibility operations."""
+    """Task polling for ``update_by_query(wait_for_completion=False)``."""
 
     def __init__(self, client: KoshaClient) -> None:
         self._client = client
 
     def get(self, task_id: str, **params: Any) -> dict:
-        with self._client._tasks_lock:
-            task = self._client._tasks.get(task_id)
-            if task is None:
-                raise KoshaRequestError(404, f"task {task_id!r} not found")
-            return dict(task)
+        """``GET /opensearch/_tasks/{task_id}`` on the server (#722)."""
+        path = "_tasks/" + urllib.parse.quote(task_id, safe="")
+        return self._client._opensearch("GET", path, None, params)
 
 
 class IndexOps:
