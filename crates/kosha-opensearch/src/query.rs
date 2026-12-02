@@ -850,9 +850,13 @@ pub fn plan_or_tree(query: &Value, scored: bool) -> Res<(Plan, Option<Value>)> {
             return Ok((Plan::default(), Some(tree)));
         }
     };
-    // The plan would drop those clauses; refuse rather than rank without them.
     if (plan.scored_should || has_span(query)) && scored {
-        return Ok((Plan::default(), Some(tree_filter(query)?)));
+        match tree_filter(query) {
+            Ok(tree) => return Ok((Plan::default(), Some(tree))),
+            // The plan would rank without the should boosts.
+            Err(err) if plan.scored_should => return Err(err),
+            Err(_) => {}
+        }
     }
     Ok((plan, None))
 }
