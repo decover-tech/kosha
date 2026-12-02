@@ -12907,6 +12907,95 @@ impl SegmentReader {
         self.filters.column(field, kind)
     }
 
+    /// Fast columnar lookup of a single condition field across a batch of
+    /// `doc_seq`s without decompressing `doc_store.bin` or `doc_vectors.bin`.
+    ///
+    /// Returns `Ok(Some(values))` (aligned with `doc_seqs`) when this segment
+    /// has columnar filters and `field` can be answered authoritatively from
+    /// one column:
+    /// - an `Integer` or `Float` column (when `field` has no other filter column
+    ///   kind in this segment), or
+    /// - a `String` column when `field` has no other filter column kind and
+    ///   is not a truncated `Text` field (either `text_filter_ignore_above` is
+    ///   unset, or the segment's per-field inverted index proves `field` is
+    ///   not a `Text` field).
+    ///
+    /// Returns `Ok(None)` when callers should fall back to `page_doc_record`
+    /// (legacy segment, mixed field types, or a potentially truncated text
+    /// field).
+    pub fn condition_field_values(
+        &self,
+        field: &str,
+        doc_seqs: &[u32],
+    ) -> Result<Option<Vec<Option<Field>>>, KoshaError> {
+        let Some(cols) = self.footer.filter_columns.as_ref() else {
+            return Ok(None);
+        };
+        let mut matching = cols.iter().filter(|c| c.name == field);
+        let Some(first) = matching.next() else {
+            // No filter column for `field`: could be a store-only, vector,
+            // or unindexed text field — fall back to doc_store.
+            return Ok(None);
+        };
+        if matching.next().is_some() {
+            // Mixed types across documents in this segment — fall back so
+            // last-field ordering in the document is preserved verbatim.
+            return Ok(None);
+        }
+        if first.kind == kosha_core::FilterColumnKind::String
+            && self.footer.text_filter_ignore_above.is_some()
+        {
+            // A `Text` field longer than `ignore_above` is omitted from its
+            // string filter column. If `field_index` is present and does not
+            // list `field` as a text field, the column is authoritative;
+            // otherwise fall back for docs missing from the column.
+            let is_known_non_text = self
+                .footer
+                .field_index
+                .as_ref()
+                .is_some_and(|fi| !fi.fields.contains_key(field));
+            if !is_known_non_text {
+                let Some(col) = self.filter_column(field, first.kind)? else {
+                    return Ok(None);
+                };
+                if let filter_columns::FilterColumn::String(sc) = col.as_ref() {
+                    let mut out = Vec::with_capacity(doc_seqs.len());
+                    for &seq in doc_seqs {
+                        let Some(v) = sc.value_for_doc(seq) else {
+                            // Could be truncated text rather than truly missing.
+                            return Ok(None);
+                        };
+                        out.push(Some(Field::keyword(field, v)));
+                    }
+                    return Ok(Some(out));
+                }
+                return Ok(None);
+            }
+        }
+        let Some(col) = self.filter_column(field, first.kind)? else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(doc_seqs.len());
+        match col.as_ref() {
+            filter_columns::FilterColumn::String(sc) => {
+                for &seq in doc_seqs {
+                    out.push(sc.value_for_doc(seq).map(|v| Field::keyword(field, v)));
+                }
+            }
+            filter_columns::FilterColumn::Integer(ic) => {
+                for &seq in doc_seqs {
+                    out.push(ic.value_for_doc(seq).map(|v| Field::integer(field, v)));
+                }
+            }
+            filter_columns::FilterColumn::Float(fc) => {
+                for &seq in doc_seqs {
+                    out.push(fc.value_for_doc(seq).map(|v| Field::float_val(field, v)));
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// The documents of this segment that pass `clause` (#244).
     ///
     /// The one entry point for search and delete-by-query. A columnar
