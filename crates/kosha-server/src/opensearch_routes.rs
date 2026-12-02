@@ -380,9 +380,19 @@ pub(crate) fn search(
 ) -> Result<Value, OsError> {
     let started = std::time::Instant::now();
     refuse_url_query(params)?;
+    // A multi-field the mapping rewrites (`title.keyword` → `title`) is
+    // still answered under the name the request used.
+    let requested_collapse = body
+        .get("collapse")
+        .and_then(|c| c.get("field"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let rewritten = rewrite_for_mapping(index, body, tenant, state)?;
     let body = &rewritten;
-    let (request, context) = translate_search(body, params)?;
+    let (request, mut context) = translate_search(body, params)?;
+    if context.collapse_field.is_some() {
+        context.collapse_field = requested_collapse;
+    }
     if !context.top_hits.is_empty() && request.contains_key("knn") {
         // The buckets hold the search's k neighbours; a search per
         // bucket would find other neighbours inside it.
