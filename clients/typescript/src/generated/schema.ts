@@ -1039,7 +1039,11 @@ export interface components {
             embedding?: Record<string, unknown>;
             /** @description Alias of `type`. */
             field_type?: string;
-            /** @description Whether the field is full-text indexed. */
+            /**
+             * @description Whether the field is indexed (#727). `false` makes it store-only: its
+             *     value is stored and returned but cannot be searched, filtered or
+             *     sorted on. Omitted = true.
+             */
             indexed?: boolean;
             /**
              * @description Stopword list for this field's "stop" filter (built-in English list if
@@ -1307,6 +1311,13 @@ export interface components {
             fields?: {
                 [key: string]: components["schemas"]["v1FieldSchema"];
             };
+            /**
+             * @description Set by the server on schemas set from API 1.4.0: their fields'
+             *     `indexed: false` makes a field store-only. A stored schema without it
+             *     predates that, and its `indexed` flags are ignored. Clients may send
+             *     it back; it has no effect on a request.
+             */
+            honours_indexed?: boolean;
         };
         v1PutNamespaceSchemaResponse: {
             /** @description False when the stored schema was already identical. */
