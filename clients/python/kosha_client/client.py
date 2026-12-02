@@ -2490,22 +2490,26 @@ class KoshaClient:
 
         # Snapshot every match before replacing any document. This keeps
         # pagination stable and preserves all fields on immutable segments.
+        # Paged by an `_id` cursor, not `from`: a scored query's offset pages
+        # end at its rescore window, and its order is no use here.
         page_size = 100
-        from_ = 0
+        after: list | None = None
         hits: list[dict] = []
         while True:
             search_body = {
                 "query": query,
                 "size": page_size,
-                "from": from_,
+                "sort": [{"_id": "asc"}],
                 "_source": True,
             }
+            if after is not None:
+                search_body["search_after"] = after
             result = self.search(index=ns, body=search_body)
             page = result.get("hits", {}).get("hits", [])
-            if not page:
-                break
             hits.extend(page)
-            from_ += page_size
+            if len(page) < page_size:
+                break
+            after = page[-1].get("sort") or [page[-1]["_id"]]
 
         updated = 0
         noops = 0
