@@ -463,6 +463,37 @@ def test_bulk_update_routes_through_replace(monkeypatch):
     assert requests[1][2]["documents"][0]["id"] == "chunk-2"
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"script": {"source": "ctx._source.n += 1"}},
+        {"script": {"source": "ctx._source.n = 1"}, "upsert": {"n": 0}},
+        {"doc": {"n": 1}, "doc_as_upsert": True},
+        {"scripted_upsert": True, "script": {"source": "x"}, "upsert": {}},
+    ],
+)
+def test_bulk_scripted_update_is_an_item_error_and_writes_nothing(monkeypatch, body):
+    # #724: script / upsert used to be stored as document fields.
+    client, requests = _recording_client(monkeypatch)
+    response = client.bulk(
+        body=[{"update": {"_index": "a", "_id": "u1"}}, body], refresh=True
+    )
+    assert response["errors"] is True
+    (item,) = response["items"]
+    assert item["update"]["status"] == 400
+    assert item["update"]["_id"] == "u1"
+    reason = item["update"]["error"]["reason"]
+    assert all(key in reason for key in client._SCRIPTED_UPDATE_KEYS if key in body)
+    assert all(path not in ("index", "replace") for _, path, _ in requests)
+
+
+def test_update_with_script_is_refused(monkeypatch):
+    client, requests = _recording_client(monkeypatch)
+    with pytest.raises(Exception, match="script"):
+        client.update(index="a", id="u1", body={"script": {"source": "x"}})
+    assert requests == []
+
+
 def _recording_client(monkeypatch):
     client = KoshaClient(hosts=["http://localhost:9"], api_key="k")
     requests = []

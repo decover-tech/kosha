@@ -869,7 +869,11 @@
   api: bulk
   outcome: partial
   note: index, create and update (partial `doc` merge) actions.
-  divergence: "`delete` actions are not applied: each comes back as an item error with status 501."
+  divergence: >-
+    `delete` actions are not applied: each comes back as an item error with
+    status 501. An `update` with `script`, `upsert`, `doc_as_upsert` or
+    `scripted_upsert` comes back as an item error with status 400 and writes
+    nothing.
 
 - id: api.get
   category: index_api
@@ -915,7 +919,9 @@
   api: update
   outcome: partial
   note: Merges the partial `doc` into the stored document.
-  divergence: "`script`, `upsert` and `doc_as_upsert` are not interpreted."
+  divergence: >-
+    `script`, `upsert`, `doc_as_upsert` and `scripted_upsert` are refused
+    with a 400 (a per-item 400 in `bulk`) and nothing is written.
 
 - id: api.delete_by_query
   category: index_api

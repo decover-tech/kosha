@@ -1387,6 +1387,9 @@ class KoshaClient:
 
     # ── Bulk ───────────────────────────────────────────────────────────────
 
+    # Update-action keys that ask for a script or an upsert (#724).
+    _SCRIPTED_UPDATE_KEYS = ("script", "upsert", "doc_as_upsert", "scripted_upsert")
+
     def bulk(
         self, body: Sequence | str, index: str | None = None, **params: Any
     ) -> dict:
@@ -1460,6 +1463,30 @@ class KoshaClient:
             except json.JSONDecodeError:
                 source = {}
             i += 2
+
+            if op_type == "update" and isinstance(source, dict):
+                scripted = [k for k in self._SCRIPTED_UPDATE_KEYS if k in source]
+                if scripted:
+                    # #724: a scripted update or upsert must never be stored
+                    # as a partial document with `script` / `upsert` fields.
+                    errors.append(
+                        {
+                            "update": {
+                                "_index": doc_index or default_ns,
+                                "_id": doc_id,
+                                "status": 400,
+                                "error": {
+                                    "type": "illegal_argument_exception",
+                                    "reason": (
+                                        f"unsupported by Kosha: update with "
+                                        f"{', '.join(scripted)}; "
+                                        "nothing was written"
+                                    ),
+                                },
+                            }
+                        }
+                    )
+                    continue
 
             # helpers.bulk update actions send {"doc": {...}} — unwrap + keep
             # Vector fields (contentEmbedding) that index() already supported.
@@ -1805,6 +1832,9 @@ class KoshaClient:
     ) -> dict:
         """Update a document by durable replace (merges partial ``doc`` patches)."""
         ns = self._resolve_ns(index)
+        scripted = [k for k in self._SCRIPTED_UPDATE_KEYS if k in (body or {})]
+        if scripted:
+            raise self._unsupported(f"update with {', '.join(scripted)}")
         fields = self._source_to_fields(body or {})
         payload = {"namespace": ns, "documents": [{"id": id or "", "fields": fields}]}
         self._request("POST", "replace", body=payload)

@@ -520,12 +520,17 @@ def api_bulk(ctx: ApiContext) -> str:
         body += [{"index": {"_id": "b%d" % i}}, {"title": "bulk %d" % i, "status": "open"}]
     body += [{"update": {"_id": "b0"}}, {"doc": {"status": "closed"}}]
     body += [{"delete": {"_id": "b1"}}]
+    body += [{"update": {"_id": "b2"}}, {"script": {"source": "ctx._source.status = 'x'"}, "upsert": {"status": "x"}}]
     out = ctx.client.bulk(body=body, index=ns, refresh=True)
     errors = [item for item in out["items"] if "delete" in item]
     _require(out["errors"] is True and len(errors) == 1 and errors[0]["delete"]["status"] == 501, "bulk items %s" % out["items"])
+    scripted = [item["update"] for item in out["items"] if item.get("update", {}).get("status") == 400]
+    _require(len(scripted) == 1 and "script" in scripted[0]["error"]["reason"], "scripted update item %s" % out["items"])
     _require(_count(ctx.client, ns) == 5, "bulk did not index 5 documents (the delete must not apply)")
     _require(_count(ctx.client, ns, {"term": {"status": "closed"}}) == 1, "bulk update did not merge")
-    return "index + update applied; delete item has status 501"
+    got = ctx.client.get(index=ns, id="b2")["_source"]
+    _require("script" not in got and "upsert" not in got and got.get("status") == "open", "scripted update wrote %s" % got)
+    return "index + update applied; delete item 501; scripted update item 400, nothing written"
 
 
 def api_get(ctx: ApiContext) -> str:
@@ -585,7 +590,12 @@ def api_update(ctx: ApiContext) -> str:
     ctx.client.indices.refresh(ns)
     got = ctx.client.get(index=ns, id="u1")["_source"]
     _require(got.get("status") == "closed" and got.get("title") == "keep me", "after update: %s" % got)
-    return "partial doc merged"
+    try:
+        ctx.client.update(index=ns, id="u1", body={"script": {"source": "ctx._source.status = 'x'"}, "upsert": {}})
+        raise CaseFailed("a scripted update was not refused")
+    except KoshaRequestError as e:
+        _require(e.status_code == 400, "a scripted update answered %s" % e.status_code)
+    return "partial doc merged; script / upsert refused"
 
 
 def api_delete_by_query(ctx: ApiContext) -> str:
