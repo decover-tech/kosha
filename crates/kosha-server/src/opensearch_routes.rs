@@ -143,14 +143,8 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
         ("GET" | "POST", ["_search"]) => return root(Op::Search),
         ("GET" | "POST", ["_search", "scroll"]) => return root(Op::Scroll),
         ("DELETE", ["_search", "scroll"]) => return root(Op::ClearScroll),
-        ("GET" | "POST" | "DELETE", ["_search", "scroll", id]) if !id.is_empty() => {
-            let op = if method == "DELETE" {
-                Op::ClearScroll
-            } else {
-                Op::Scroll
-            };
-            return Some((op, String::new(), Some(crate::path_decode(id))));
-        }
+        // No `/_search/scroll/{id}`: the id carries the query, and request
+        // paths are logged.
         ("DELETE", ["_search", "point_in_time"]) => return root(Op::DeletePit),
         ("DELETE", ["_search", "point_in_time", "_all"]) => {
             return Some((Op::DeletePit, String::new(), Some("_all".into())))
@@ -774,10 +768,7 @@ mod tests {
             parse_full("POST", "/opensearch/_search/scroll?scroll=1m"),
             Some((Op::Scroll, String::new(), None))
         );
-        assert_eq!(
-            parse_full("DELETE", "/opensearch/_search/scroll/abc"),
-            Some((Op::ClearScroll, String::new(), Some("abc".into())))
-        );
+        assert_eq!(parse_full("DELETE", "/opensearch/_search/scroll/abc"), None);
         assert_eq!(
             parse(
                 "POST",
