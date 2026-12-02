@@ -415,6 +415,41 @@ jobs:
   # The API contract as release assets (#350, ADR-350 §d "Publishing"): on a
   # `v*` tag, create the GitHub Release if none exists yet and attach both
   # checked-in OpenAPI documents, the changelog and a Redoc HTML build.
+  # A client cluster's own Decover backend cell (k8s/4pc, namespace kosha),
+  # deployed on each release like prod. Its account-specific values (bucket,
+  # IRSA role, database URL, cluster, region, the deploy role in the client's
+  # account) are the `4pc` GitHub Environment's secrets, from that cluster's
+  # infra stack. Off until the repository variable DEPLOY_4PC is "true", so
+  # releases do not fail before that environment exists.
+  deploy-4pc:
+    name: Deploy to EKS (4pc)
+    needs: merge
+    if: always() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v') && vars.DEPLOY_4PC == 'true'
+    runs-on: ubuntu-24.04
+    environment: 4pc
+    permissions:
+      contents: read
+      id-token: write # AWS OIDC, into the client's account
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/deploy-eks
+        with:
+          # "production" selects the released Docker Hub image and requires an
+          # explicit tag, as for prod.
+          environment: production
+          overlay: 4pc
+          image_tag: ${{ github.ref_name }}
+          aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
+          database_url: ${{ secrets.KOSHA_DATABASE_URL }}
+          kosha_api_key: ${{ secrets.KOSHA_API_KEY }}
+          kosha_internal_api_key: ${{ secrets.KOSHA_INTERNAL_API_KEY }}
+          kosha_admin_api_key: ${{ secrets.KOSHA_ADMIN_API_KEY }}
+          eks_cluster_name: ${{ secrets.EKS_CLUSTER_NAME }}
+          s3_bucket: ${{ secrets.KOSHA_S3_BUCKET }}
+          s3_prefix: ${{ secrets.KOSHA_S3_PREFIX }}
+          irsa_role_arn: ${{ secrets.KOSHA_IRSA_ROLE_ARN }}
+          aws_region: ${{ secrets.KOSHA_AWS_REGION }}
+
   api-spec:
     name: Attach API spec to the release
     if: startsWith(github.ref, 'refs/tags/v')
