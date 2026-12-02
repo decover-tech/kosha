@@ -208,17 +208,25 @@ pub fn elements_at<'a>(value: &'a Value, rest: &str, out: &mut Vec<&'a Value>) {
 /// An inner array of objects is also kept whole, as a container column of
 /// its own, for a `nested` inside a `nested`.
 pub fn element_store(path: &str, element: &Value) -> FilterStore {
+    let mut store = FilterStore::default();
+    append_element(&mut store, 0, path, element);
+    store
+}
+
+/// Add one element of the objects at `path` to `store` as document
+/// `seq`: its leaves under their full dotted paths, and its object or
+/// array children as JSON text, so a deeper `nested` can walk them.
+pub fn append_element(store: &mut FilterStore, seq: u32, path: &str, element: &Value) {
     let mut leaves = BTreeMap::new();
     collect_leaves(element, path, &mut leaves);
-    let mut store = FilterStore::default();
     for (p, values) in leaves {
         match encode_column(&values) {
-            NestedColumn::Text(t) => store.string_fields.entry(p).or_default().push((0, t)),
+            NestedColumn::Text(t) => store.string_fields.entry(p).or_default().push((seq, t)),
             NestedColumn::Numbers(ns) => store
                 .float_fields
                 .entry(p)
                 .or_default()
-                .extend(ns.into_iter().map(|n| (0, n))),
+                .extend(ns.into_iter().map(|n| (seq, n))),
         }
     }
     if let Value::Object(map) = element {
@@ -228,11 +236,10 @@ pub fn element_store(path: &str, element: &Value) -> FilterStore {
                     .string_fields
                     .entry(format!("{path}.{key}"))
                     .or_default()
-                    .push((0, child.to_string()));
+                    .push((seq, child.to_string()));
             }
         }
     }
-    store
 }
 
 /// Whether a container holding `value` has an element at `rest` (relative

@@ -420,8 +420,13 @@ def api_indices_create(ctx: ApiContext) -> str:
     out = ctx.client.indices.create(ns, body={"settings": {"number_of_shards": 3}, "mappings": MAPPINGS})
     _require(out.get("acknowledged") is True, "create returned %s" % out)
     props = ctx.client.indices.get_mapping(ns)[ns]["mappings"]["properties"]
-    want = {"title": {"type": "text"}, "status": {"type": "keyword"}, "priority": {"type": "long"}}
-    _require(props == want, "mapping after create is %s, want %s (the object field left out)" % (props, want))
+    want = {
+        "title": {"type": "text"},
+        "status": {"type": "keyword"},
+        "priority": {"type": "long"},
+        "author": {"type": "keyword"},
+    }
+    _require(props == want, "mapping after create is %s, want %s (the object field as keyword JSON)" % (props, want))
     try:
         ctx.client.indices.create(ns)
         raise CaseFailed("creating an existing index did not fail")

@@ -8802,7 +8802,12 @@ impl Searcher {
             query
                 .aggs
                 .iter()
-                .map(|(name, agg)| Ok((name.clone(), aggregate_matches(src, &wanted, agg)?)))
+                .map(|(name, agg)| {
+                    Ok((
+                        name.clone(),
+                        aggregate_matches(src, &wanted, agg, Some(&reader))?,
+                    ))
+                })
                 .collect::<Result<_, KoshaError>>()?
         };
         let total_hits = filter_only_count.unwrap_or(seg_hits.len());
@@ -11417,7 +11422,7 @@ fn merge_vector_aggregations<'a>(
         for (name, agg) in &query.aggs {
             aggs.entry(name.clone())
                 .or_default()
-                .merge(aggregate_matches(src, &wanted, agg)?);
+                .merge(aggregate_matches(src, &wanted, agg, Some(reader))?);
         }
     }
     Ok(())
@@ -11941,6 +11946,14 @@ struct AggregationState {
     /// The bucketing the indices above were computed with, so a merge can
     /// check that every segment bucketed alike.
     histogram_params: Option<HistogramParams>,
+    /// `nested`: the elements counted and their sub-aggregations (#717).
+    nested: Option<Box<NestedPartial>>,
+}
+
+#[derive(Default)]
+struct NestedPartial {
+    doc_count: usize,
+    subs: HashMap<String, AggregationState>,
 }
 
 impl AggregationState {
@@ -11974,6 +11987,13 @@ impl AggregationState {
             let mine = self.histogram_sub.entry(index).or_default();
             for (name, partial) in subs {
                 mine.entry(name).or_default().merge(&partial);
+            }
+        }
+        if let Some(theirs) = other.nested {
+            let mine = self.nested.get_or_insert_with(Default::default);
+            mine.doc_count += theirs.doc_count;
+            for (name, state) in theirs.subs {
+                mine.subs.entry(name).or_default().merge(state);
             }
         }
     }
@@ -12298,6 +12318,9 @@ impl MetricPartial {
             Aggregation::Cardinality { .. } => Some(serde_json::json!({
                 "value": self.distinct.as_ref().map_or(0, |d| d.len())
             })),
+            Aggregation::ReverseNested { .. } => Some(serde_json::json!({
+                "doc_count": self.distinct.as_ref().map_or(0, |d| d.len())
+            })),
             other => other.metric().map(|(kind, _)| self.render(kind)),
         }
     }
@@ -12372,7 +12395,9 @@ fn aggregation_sources(agg: &Aggregation) -> Vec<(String, String)> {
         | Aggregation::ValueCount { .. }
         | Aggregation::Percentiles { .. }
         | Aggregation::Histogram { .. }
-        | Aggregation::DateHistogram { .. } => Vec::new(),
+        | Aggregation::DateHistogram { .. }
+        | Aggregation::Nested { .. }
+        | Aggregation::ReverseNested { .. } => Vec::new(),
     }
 }
 
@@ -12626,12 +12651,25 @@ fn source_values(
 
 /// One segment's partial of `agg` over its matching documents `wanted`
 /// (sorted, distinct doc_seqs).
+///
+/// `roots` names the segment's documents, for `reverse_nested` (#717);
+/// `None` when `src` holds the elements of a `nested` aggregation, whose
+/// roots are in [`NESTED_ROOT`].
 fn aggregate_matches(
     src: AggSource<'_>,
     wanted: &[u32],
     agg: &Aggregation,
+    roots: Option<&SegmentReader>,
 ) -> Result<AggregationState, KoshaError> {
     let mut state = AggregationState::default();
+    match agg {
+        Aggregation::Nested { nested, aggs } => {
+            return aggregate_nested(src, wanted, &nested.path, aggs.as_ref(), roots)
+        }
+        // Only under `nested`: see `aggregate_nested`.
+        Aggregation::ReverseNested { .. } => return Ok(state),
+        _ => {}
+    }
     if let Some((kind, field)) = agg.metric() {
         visit_metric_values(src, field, kind, wanted, |_, sample| {
             state.metric.observe(kind, sample)
@@ -12713,6 +12751,120 @@ fn aggregate_matches(
     Ok(state)
 }
 
+/// The element field holding the id of the root document an element of a
+/// `nested` aggregation came from. No document field can have this name.
+const NESTED_ROOT: &str = "\u{0}nested_root";
+
+/// The `(doc_seq, JSON text)` values of string column `container` for the
+/// candidates `wanted`.
+fn container_entries(
+    src: AggSource<'_>,
+    container: &str,
+    wanted: &[u32],
+) -> Result<Vec<(u32, String)>, KoshaError> {
+    use kosha_segment::filter_columns::FilterColumn;
+    let wanted_doc = |d: &u32| wanted.binary_search(d).is_ok();
+    Ok(match src {
+        AggSource::Rows(store) => store
+            .string_fields
+            .get(container)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|(d, _)| wanted_doc(d))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+        AggSource::Columns(reader) => {
+            match reader.filter_column(container, kosha_core::FilterColumnKind::String)? {
+                Some(column) => match &*column {
+                    FilterColumn::String(c) => c
+                        .entries()
+                        .filter(|(d, _)| wanted_doc(d))
+                        .map(|(d, v)| (d, v.to_string()))
+                        .collect(),
+                    _ => Vec::new(),
+                },
+                None => Vec::new(),
+            }
+        }
+    })
+}
+
+/// The root document `seq` of `src` belongs to: its id, or for an element
+/// of an enclosing `nested` aggregation, that element's root.
+fn nested_root(src: AggSource<'_>, roots: Option<&SegmentReader>, seq: u32) -> String {
+    if let Some(reader) = roots {
+        if let Some(meta) = reader.doc_meta(seq) {
+            return meta.doc_id.to_string();
+        }
+    } else if let AggSource::Rows(store) = src {
+        if let Some((_, root)) = store
+            .string_fields
+            .get(NESTED_ROOT)
+            .and_then(|rows| rows.get(seq as usize))
+        {
+            return root.clone();
+        }
+    }
+    seq.to_string()
+}
+
+/// One segment's partial of a `nested` aggregation (#717): every element
+/// of the objects at `path` in the matched documents becomes one row of an
+/// element store, tagged with its root document, and `aggs` run over all
+/// of them. `reverse_nested` counts distinct roots.
+fn aggregate_nested(
+    src: AggSource<'_>,
+    wanted: &[u32],
+    path: &str,
+    aggs: Option<&HashMap<String, Aggregation>>,
+    roots: Option<&SegmentReader>,
+) -> Result<AggregationState, KoshaError> {
+    let mut elements = FilterStore::default();
+    let mut root_rows: Vec<(u32, String)> = Vec::new();
+    for (container, rest) in kosha_core::nested::container_splits(path) {
+        for (doc, value) in container_entries(src, container, wanted)? {
+            let Some(parsed) = kosha_core::nested::parse_container(&value) else {
+                continue;
+            };
+            let mut found = Vec::new();
+            kosha_core::nested::elements_at(&parsed, rest, &mut found);
+            if found.is_empty() {
+                continue;
+            }
+            let root = nested_root(src, roots, doc);
+            for element in found {
+                let seq = root_rows.len() as u32;
+                kosha_core::nested::append_element(&mut elements, seq, path, element);
+                root_rows.push((seq, root.clone()));
+            }
+        }
+    }
+    let doc_count = root_rows.len();
+    let all: Vec<u32> = (0..doc_count as u32).collect();
+    elements
+        .string_fields
+        .insert(NESTED_ROOT.to_string(), root_rows);
+    let mut subs = HashMap::new();
+    for (name, sub) in aggs.into_iter().flatten() {
+        let state = if let Aggregation::ReverseNested { .. } = sub {
+            let mut state = AggregationState::default();
+            for (_, root) in &elements.string_fields[NESTED_ROOT] {
+                state.buckets.insert(vec![root.clone()], 1);
+            }
+            state
+        } else {
+            aggregate_matches(AggSource::Rows(&elements), &all, sub, None)?
+        };
+        subs.insert(name.clone(), state);
+    }
+    Ok(AggregationState {
+        nested: Some(Box::new(NestedPartial { doc_count, subs })),
+        ..Default::default()
+    })
+}
+
 /// Metric sub-aggregation partials by name, each keyed by index into the
 /// segment's sorted candidate list.
 type SubPartials<'a> = Vec<(&'a String, HashMap<usize, MetricPartial>)>;
@@ -12726,10 +12878,16 @@ fn metric_sub_partials<'a>(
 ) -> Result<SubPartials<'a>, KoshaError> {
     let mut subs = Vec::new();
     for (name, sub) in agg.sub_aggregations().into_iter().flatten() {
-        if let Aggregation::Cardinality { cardinality } = sub {
+        let distinct = match sub {
+            Aggregation::Cardinality { cardinality } => Some(cardinality.field.as_str()),
+            // The distinct root documents of the bucket's elements.
+            Aggregation::ReverseNested { .. } => Some(NESTED_ROOT),
+            _ => None,
+        };
+        if let Some(field) = distinct {
             // Exact, like the top-level `cardinality`: the distinct values
             // per bucket, unioned across documents and segments.
-            let values = source_values(src, &cardinality.field, wanted)?;
+            let values = source_values(src, field, wanted)?;
             let mut per_doc: HashMap<usize, MetricPartial> = HashMap::new();
             for (wi, id) in &values.pairs {
                 per_doc
@@ -13142,6 +13300,87 @@ fn render_sub_aggregations(
         .collect()
 }
 
+/// The response of aggregation `name` from its merged partial.
+fn finish_aggregation(
+    name: &str,
+    agg: &Aggregation,
+    state: AggregationState,
+) -> Result<serde_json::Value, KoshaError> {
+    let value = match agg {
+        Aggregation::Terms { terms, .. } => {
+            let mut buckets: Vec<AggBucket> = state
+                .buckets
+                .into_iter()
+                .map(|(key, doc_count)| AggBucket {
+                    sub_aggregations: render_sub_aggregations(agg, state.sub.get(&key)),
+                    key: key[0].clone(),
+                    doc_count,
+                })
+                .collect();
+            buckets.sort_by(|a, b| {
+                b.doc_count
+                    .cmp(&a.doc_count)
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+            buckets.truncate(terms.size);
+            serde_json::to_value(AggBucketResult { buckets }).unwrap()
+        }
+        Aggregation::Cardinality { .. } => serde_json::json!({"value": state.buckets.len()}),
+        Aggregation::Min { .. }
+        | Aggregation::Max { .. }
+        | Aggregation::Sum { .. }
+        | Aggregation::Avg { .. }
+        | Aggregation::ValueCount { .. }
+        | Aggregation::Percentiles { .. } => state.metric.render_for(agg).expect("metric variant"),
+        Aggregation::Histogram { .. } | Aggregation::DateHistogram { .. } => {
+            finish_histogram(name, agg, &state)?
+        }
+        Aggregation::Composite { composite, .. } => {
+            let sources = aggregation_sources(agg);
+            let after: Option<Vec<String>> = composite.after.as_ref().map(|cursor| {
+                sources
+                    .iter()
+                    .map(|(name, _)| cursor.get(name).cloned().unwrap_or_default())
+                    .collect()
+            });
+            let buckets: Vec<AggCompositeBucket> = state
+                .buckets
+                .into_iter()
+                .filter(|(key, _)| after.as_ref().is_none_or(|after| key > after))
+                .take(composite.size)
+                .map(|(key, doc_count)| AggCompositeBucket {
+                    sub_aggregations: render_sub_aggregations(agg, state.sub.get(&key)),
+                    key: sources
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .zip(key)
+                        .collect(),
+                    doc_count,
+                })
+                .collect();
+            let after_key = buckets.last().map(|b| b.key.clone());
+            serde_json::to_value(AggCompositeResult { buckets, after_key }).unwrap()
+        }
+        Aggregation::Nested { aggs, .. } => {
+            let mut partial = state.nested.map(|b| *b).unwrap_or_default();
+            let mut out = serde_json::Map::new();
+            out.insert("doc_count".into(), serde_json::json!(partial.doc_count));
+            for (sub_name, sub) in aggs.iter().flatten() {
+                let sub_state = partial.subs.remove(sub_name).unwrap_or_default();
+                out.insert(
+                    sub_name.clone(),
+                    finish_aggregation(sub_name, sub, sub_state)?,
+                );
+            }
+            serde_json::Value::Object(out)
+        }
+        Aggregation::ReverseNested { .. } => {
+            serde_json::json!({"doc_count": state.buckets.len()})
+        }
+    };
+    Ok(value)
+}
+
 fn finish_aggregations(
     query: &SearchQuery,
     mut states: HashMap<String, AggregationState>,
@@ -13152,65 +13391,7 @@ fn finish_aggregations(
     let mut output = serde_json::Map::new();
     for (name, agg) in &query.aggs {
         let state = states.remove(name).unwrap_or_default();
-        let value = match agg {
-            Aggregation::Terms { terms, .. } => {
-                let mut buckets: Vec<AggBucket> = state
-                    .buckets
-                    .into_iter()
-                    .map(|(key, doc_count)| AggBucket {
-                        sub_aggregations: render_sub_aggregations(agg, state.sub.get(&key)),
-                        key: key[0].clone(),
-                        doc_count,
-                    })
-                    .collect();
-                buckets.sort_by(|a, b| {
-                    b.doc_count
-                        .cmp(&a.doc_count)
-                        .then_with(|| a.key.cmp(&b.key))
-                });
-                buckets.truncate(terms.size);
-                serde_json::to_value(AggBucketResult { buckets }).unwrap()
-            }
-            Aggregation::Cardinality { .. } => serde_json::json!({"value": state.buckets.len()}),
-            Aggregation::Min { .. }
-            | Aggregation::Max { .. }
-            | Aggregation::Sum { .. }
-            | Aggregation::Avg { .. }
-            | Aggregation::ValueCount { .. }
-            | Aggregation::Percentiles { .. } => {
-                state.metric.render_for(agg).expect("metric variant")
-            }
-            Aggregation::Histogram { .. } | Aggregation::DateHistogram { .. } => {
-                finish_histogram(name, agg, &state)?
-            }
-            Aggregation::Composite { composite, .. } => {
-                let sources = aggregation_sources(agg);
-                let after: Option<Vec<String>> = composite.after.as_ref().map(|cursor| {
-                    sources
-                        .iter()
-                        .map(|(name, _)| cursor.get(name).cloned().unwrap_or_default())
-                        .collect()
-                });
-                let buckets: Vec<AggCompositeBucket> = state
-                    .buckets
-                    .into_iter()
-                    .filter(|(key, _)| after.as_ref().is_none_or(|after| key > after))
-                    .take(composite.size)
-                    .map(|(key, doc_count)| AggCompositeBucket {
-                        sub_aggregations: render_sub_aggregations(agg, state.sub.get(&key)),
-                        key: sources
-                            .iter()
-                            .map(|(name, _)| name.clone())
-                            .zip(key)
-                            .collect(),
-                        doc_count,
-                    })
-                    .collect();
-                let after_key = buckets.last().map(|b| b.key.clone());
-                serde_json::to_value(AggCompositeResult { buckets, after_key }).unwrap()
-            }
-        };
-        output.insert(name.clone(), value);
+        output.insert(name.clone(), finish_aggregation(name, agg, state)?);
     }
     // Preserve the historical named fields while retaining every arbitrary
     // aggregation name in the flattened `extra` map.
@@ -28514,6 +28695,63 @@ mod nested_attribute_tests {
     }
 
     #[test]
+    fn nested_and_reverse_nested_aggregations() {
+        // Over the `authors` elements of every document (#717): 7 elements,
+        // 3 of them named Bob, in 2 root documents (d1, d3).
+        let f = Fixture::new("nested-aggs");
+        let result = f.search(json!({"filter": {"match_all": {}}, "aggs": {"authors": {
+            "nested": {"path": "authors"},
+            "aggs": {
+                "names": {"terms": {"field": "authors.name"},
+                          "aggs": {"docs": {"reverse_nested": {}},
+                                   "orgs": {"cardinality": {"field": "authors.org"}}}},
+                "top": {"max": {"field": "authors.score"}},
+                "roots": {"reverse_nested": {}},
+            },
+        }}}));
+        let aggs = serde_json::to_value(result.aggregations.unwrap()).unwrap();
+        let authors = &aggs["authors"];
+        assert_eq!(authors["doc_count"], 7);
+        assert_eq!(authors["top"]["value"], 10.0);
+        assert_eq!(authors["roots"]["doc_count"], 4);
+        let buckets = authors["names"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets[0]["key"], "Bob");
+        assert_eq!(buckets[0]["doc_count"], 3);
+        assert_eq!(buckets[0]["docs"]["doc_count"], 2);
+        assert_eq!(buckets[0]["orgs"]["value"], 2);
+        assert_eq!(buckets.len(), 3);
+        // Scoped by the query: only d3's two Bob elements.
+        let result = f.search(
+            json!({"filter": {"ids": {"values": ["d3"]}}, "aggs": {"a": {
+                "nested": {"path": "authors"},
+                "aggs": {"names": {"terms": {"field": "authors.name"},
+                                   "aggs": {"docs": {"reverse_nested": {}}}}},
+            }}}),
+        );
+        let aggs = serde_json::to_value(result.aggregations.unwrap()).unwrap();
+        assert_eq!(aggs["a"]["doc_count"], 2);
+        assert_eq!(aggs["a"]["names"]["buckets"][0]["docs"]["doc_count"], 1);
+    }
+
+    #[test]
+    fn reverse_nested_outside_nested_is_refused() {
+        let parse = |v: serde_json::Value| serde_json::from_value::<SearchQuery>(v);
+        let q = parse(json!({"query_text": "", "aggs": {"r": {"reverse_nested": {}}}})).unwrap();
+        assert!(q.aggs["r"].validate("r").is_err());
+        let q = parse(
+            json!({"query_text": "", "aggs": {"t": {"terms": {"field": "x"},
+            "aggs": {"r": {"reverse_nested": {}}}}}}),
+        )
+        .unwrap();
+        assert!(q.aggs["t"].validate("t").is_err());
+        assert!(parse(
+            json!({"query_text": "", "aggs": {"n": {"nested": {"path": "a"},
+            "aggs": {"r": {"reverse_nested": {"path": "a"}}}}}})
+        )
+        .is_err());
+    }
+
+    #[test]
     fn nested_matches_within_one_element() {
         // The counterexample above under `nested` (#717): one author has
         // to hold both values.
@@ -29766,7 +30004,7 @@ mod metric_aggregation_tests {
         .unwrap();
         agg.validate("t").unwrap();
         let sub = &agg.sub_aggregations().unwrap()["c"];
-        let state = aggregate_matches(AggSource::Rows(&store), &wanted, &agg).unwrap();
+        let state = aggregate_matches(AggSource::Rows(&store), &wanted, &agg, None).unwrap();
         let value = |key: &str| {
             state.sub[&vec![key.to_string()]]["c"]
                 .render_for(sub)
@@ -29794,7 +30032,7 @@ mod metric_aggregation_tests {
             serde_json::json!({"percentiles": {"field": "n", "percents": [0, 50, 100]}}),
         )
         .unwrap();
-        let state = aggregate_matches(AggSource::Rows(&store), &wanted, &agg).unwrap();
+        let state = aggregate_matches(AggSource::Rows(&store), &wanted, &agg, None).unwrap();
         let out = state.metric.render_for(&agg).unwrap();
         assert_eq!(
             out,
