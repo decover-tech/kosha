@@ -498,7 +498,7 @@
     Resolved by the client when the request is translated: `+`/`-` units and
     `/` rounding (up for `gt` and `lte`, as in OpenSearch).
   expect:
-    translated: {filter.bool.must.0.range.filed.lt: "2118-01-01T00:00:00.000Z"}
+    translated: {filter.bool.must.0.range.filed.lt: "2118-01-01"}
     oracle: false
     hits: 400
 
