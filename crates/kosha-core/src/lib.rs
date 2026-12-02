@@ -901,10 +901,17 @@ pub struct SpanNear {
 pub struct SpanNot {
     pub include: Box<SpanQuery>,
     pub exclude: Box<SpanQuery>,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub pre: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub post: u32,
+    /// Positions before `include` that `exclude` may not reach; negative
+    /// lets it overlap `include`'s start by that many.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub pre: i32,
+    /// As `pre`, after `include`'s end.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub post: i32,
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

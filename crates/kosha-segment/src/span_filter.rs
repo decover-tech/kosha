@@ -30,8 +30,8 @@ enum Node<'a> {
     Not {
         include: Box<Node<'a>>,
         exclude: Box<Node<'a>>,
-        pre: u32,
-        post: u32,
+        pre: i32,
+        post: i32,
     },
     First {
         inner: Box<Node<'a>>,
@@ -269,9 +269,10 @@ impl Node<'_> {
                 for (doc, mut spans) in include.spans(candidates) {
                     if let Some(ex) = excluded.get(&doc) {
                         spans.retain(|&(start, end)| {
-                            let lo = start.saturating_sub(*pre);
-                            let hi = end.saturating_add(*post);
-                            !ex.iter().any(|&(s, e)| s < hi && e > lo)
+                            let lo = i64::from(start) - i64::from(*pre);
+                            let hi = i64::from(end) + i64::from(*post);
+                            !ex.iter()
+                                .any(|&(s, e)| i64::from(s) < hi && i64::from(e) > lo)
                         });
                     }
                     if !spans.is_empty() {
