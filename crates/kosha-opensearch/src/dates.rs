@@ -27,13 +27,15 @@ fn time_zone(zone: Option<&str>) -> Res<FixedOffset> {
     let re = RE.get_or_init(|| Regex::new(r"^([+-])(\d{2}):?(\d{2})$").unwrap());
     let Some(c) = re.captures(zone) else {
         return unsupported(format!(
-            "time_zone {zone:?} (only UTC offsets such as +05:30)"
+            "time_zone {} (only UTC offsets such as +05:30)",
+            crate::util::repr_str(zone)
         ));
     };
     let secs = c[2].parse::<i32>().unwrap() * 3600 + c[3].parse::<i32>().unwrap() * 60;
     let secs = if &c[1] == "+" { secs } else { -secs };
-    FixedOffset::east_opt(secs)
-        .ok_or_else(|| crate::Unsupported::new(format!("time_zone {zone:?}")))
+    FixedOffset::east_opt(secs).ok_or_else(|| {
+        crate::Unsupported::new(format!("time_zone {}", crate::util::repr_str(zone)))
+    })
 }
 
 fn parse_anchor(text: &str, tz: FixedOffset) -> Option<DateTime<FixedOffset>> {
@@ -153,7 +155,7 @@ pub fn date_bound(value: &Value, bound: &str, zone: Option<&str>) -> Res<String>
         let (text, math) = value.split_once("||").unwrap_or((value.as_str(), ""));
         let Some(anchor) = parse_anchor(text, tz) else {
             if is_math {
-                return unsupported(format!("date {text:?}"));
+                return unsupported(format!("date {}", crate::util::repr_str(text)));
             }
             return Ok(value.clone());
         };
@@ -165,7 +167,7 @@ pub fn date_bound(value: &Value, bound: &str, zone: Option<&str>) -> Res<String>
     };
     while !math.is_empty() {
         let Some(c) = date_math().captures(&math) else {
-            return unsupported(format!("date math {value:?}"));
+            return unsupported(format!("date math {}", crate::util::repr_str(value)));
         };
         let len = c[0].len();
         if let Some(unit) = c.get(4) {
