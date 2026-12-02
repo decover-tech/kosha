@@ -251,7 +251,10 @@ fn execute_update(
 pub(crate) fn get_task(id: &str, tenant: &str, state: &AppState) -> Done {
     let tasks = TASKS.lock().unwrap_or_else(|e| e.into_inner());
     match tasks.get(id).filter(|t| t.tenant == tenant) {
-        Some(t) if crate::addressable_namespace(state, tenant, &t.index) => {
+        Some(t)
+            if crate::addressable_namespace(state, tenant, &t.index)
+                && crate::authz::may_see_namespace(&t.index) =>
+        {
             Ok((200, t.status.clone()))
         }
         _ => Err(OsError {
