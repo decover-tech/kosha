@@ -728,10 +728,13 @@ type V1GetNamespaceSchemaResponse struct {
 
 // V1GetStatsResponse defines model for v1GetStatsResponse.
 type V1GetStatsResponse struct {
-	Branch             *V1BranchLineage `json:"branch,omitempty"`
-	Documents          *int64           `json:"documents,omitempty"`
-	LastRefreshAt      *int64           `json:"last_refresh_at,omitempty"`
-	ManifestLagSeconds *float64         `json:"manifest_lag_seconds,omitempty"`
+	Branch    *V1BranchLineage `json:"branch,omitempty"`
+	Documents *int64           `json:"documents,omitempty"`
+
+	// Ingest A writer pod's write-path figures for one namespace since it started (#785).
+	Ingest             *V1NamespaceIngestStats `json:"ingest,omitempty"`
+	LastRefreshAt      *int64                  `json:"last_refresh_at,omitempty"`
+	ManifestLagSeconds *float64                `json:"manifest_lag_seconds,omitempty"`
 
 	// ManifestVersion Same as `version`.
 	ManifestVersion *int64  `json:"manifest_version,omitempty"`
@@ -912,6 +915,24 @@ type V1NamespaceBranch struct {
 	// SharedSegments Segments still read from the parent's prefix.
 	SharedSegments *int64 `json:"shared_segments,omitempty"`
 	Version        *int64 `json:"version,omitempty"`
+}
+
+// V1NamespaceIngestStats A writer pod's write-path figures for one namespace since it started (#785).
+type V1NamespaceIngestStats struct {
+	FlushedDocuments *int64 `json:"flushed_documents,omitempty"`
+	FlushedSegments  *int64 `json:"flushed_segments,omitempty"`
+
+	// Flushes Flush passes that wrote segments, the segments and documents they wrote,
+	// and the last pass's time (before publication).
+	Flushes             *int64   `json:"flushes,omitempty"`
+	LastFlushMs         *float64 `json:"last_flush_ms,omitempty"`
+	LastPublishMs       *float64 `json:"last_publish_ms,omitempty"`
+	LastPublishSegments *int64   `json:"last_publish_segments,omitempty"`
+	MaxPublishMs        *float64 `json:"max_publish_ms,omitempty"`
+
+	// Publishes Manifest publications that committed: count, last and slowest time
+	// (upload + compare-and-swap), and the segments in the last one.
+	Publishes *int64 `json:"publishes,omitempty"`
 }
 
 // V1NamespaceSchema defines model for v1NamespaceSchema.

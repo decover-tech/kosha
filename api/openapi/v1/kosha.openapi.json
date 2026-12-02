@@ -968,6 +968,9 @@
             "format": "int64",
             "type": "integer"
           },
+          "ingest": {
+            "$ref": "#/components/schemas/v1NamespaceIngestStats"
+          },
           "last_refresh_at": {
             "format": "int64",
             "type": "integer"
@@ -1335,6 +1338,46 @@
             "type": "integer"
           },
           "version": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "v1NamespaceIngestStats": {
+        "description": "A writer pod's write-path figures for one namespace since it started (#785).",
+        "properties": {
+          "flushed_documents": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "flushed_segments": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "flushes": {
+            "description": "Flush passes that wrote segments, the segments and documents they wrote,\nand the last pass's time (before publication).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_flush_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "last_publish_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "last_publish_segments": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "max_publish_ms": {
+            "format": "double",
+            "type": "number"
+          },
+          "publishes": {
+            "description": "Manifest publications that committed: count, last and slowest time\n(upload + compare-and-swap), and the segments in the last one.",
             "format": "int64",
             "type": "integer"
           }
@@ -2024,7 +2067,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.4.1"
+    "version": "1.5.0"
   },
   "openapi": "3.0.3",
   "paths": {
