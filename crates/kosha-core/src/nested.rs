@@ -217,6 +217,18 @@ pub fn element_store(path: &str, element: &Value) -> FilterStore {
 /// `seq`: its leaves under their full dotted paths, and its object or
 /// array children as JSON text, so a deeper `nested` can walk them.
 pub fn append_element(store: &mut FilterStore, seq: u32, path: &str, element: &Value) {
+    append_element_keeping(store, seq, path, element, &|_| true);
+}
+
+/// [`append_element`], keeping as JSON text only the children whose full
+/// path `keep` accepts.
+fn append_element_keeping(
+    store: &mut FilterStore,
+    seq: u32,
+    path: &str,
+    element: &Value,
+    keep: &dyn Fn(&str) -> bool,
+) {
     let mut leaves = BTreeMap::new();
     collect_leaves(element, path, &mut leaves);
     for (p, values) in leaves {
@@ -237,10 +249,11 @@ pub fn append_element(store: &mut FilterStore, seq: u32, path: &str, element: &V
                 Value::Array(items) => items.iter().any(|i| i.is_object() || i.is_array()),
                 _ => false,
             };
-            if holds_objects {
+            let child_path = format!("{path}.{key}");
+            if holds_objects && keep(&child_path) {
                 store
                     .string_fields
-                    .entry(format!("{path}.{key}"))
+                    .entry(child_path)
                     .or_default()
                     .push((seq, child.to_string()));
             }
@@ -275,6 +288,15 @@ pub fn check_nested(
     if !has_pattern_clause(&nested.query) {
         return Ok(());
     }
+    // Children are kept as JSON only where an inner `nested` walks them,
+    // so an object (`{}`) never passes for text at a pattern's path.
+    let mut inner = Vec::new();
+    nested_paths(&nested.query, &mut inner);
+    let keep = |p: &str| {
+        inner
+            .iter()
+            .any(|n| *n == p || n.starts_with(&format!("{p}.")))
+    };
     let mut store = FilterStore::default();
     let mut seq = 0u32;
     for (rest, value) in containers {
@@ -284,11 +306,28 @@ pub fn check_nested(
         let mut elements = Vec::new();
         elements_at(&parsed, rest, &mut elements);
         for element in elements {
-            append_element(&mut store, seq, &nested.path, element);
+            append_element_keeping(&mut store, seq, &nested.path, element, &keep);
             seq += 1;
         }
     }
     crate::docset::check_filter(&nested.query, &store)
+}
+
+/// The paths of the `nested` clauses inside `clause`.
+fn nested_paths<'a>(clause: &'a FilterClause, out: &mut Vec<&'a str>) {
+    match clause {
+        FilterClause::Bool { bool: b } => b
+            .must
+            .iter()
+            .chain(&b.must_not)
+            .chain(&b.should)
+            .for_each(|c| nested_paths(c, out)),
+        FilterClause::Nested { nested } => {
+            out.push(&nested.path);
+            nested_paths(&nested.query, out);
+        }
+        _ => {}
+    }
 }
 
 /// Whether `clause` holds a `prefix` or `glob`, which `check_filter`
@@ -438,6 +477,8 @@ mod tests {
         assert!(check_nested(&nested, &[("", r#"[{"n": "12"}, {"n": 3}]"#)]).is_ok());
         assert!(check_nested(&nested, &[("", r#"[{"n": 3}, {"n": "12"}]"#)]).is_ok());
         assert!(container_matches(r#"[{"n": "12"}]"#, "", "a", &query));
+        // An object at the path is not text.
+        assert!(check_nested(&nested, &[("", r#"[{"n": {}}, {"n": 3}]"#)]).is_err());
     }
 
     fn cols(name: &str, json: &str) -> Vec<(String, NestedColumn)> {
