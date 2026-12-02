@@ -102,14 +102,13 @@ fn analyzer_chain(name: &str, analysis: &Value) -> Result<Map<String, Value>, Un
                 "analyzer '{name}' of type '{kind}'"
             )));
         };
-        if let Some(Value::Array(words)) = custom.get("stopwords") {
+        if let Some(setting) = custom.get("stopwords") {
             if !chain.contains(&json!("stop")) {
                 chain.push(json!("stop"));
             }
-            out.insert(
-                "stopwords".into(),
-                json!(words.iter().map(text).collect::<Vec<_>>()),
-            );
+            if let Some(words) = stopwords(setting, name)? {
+                out.insert("stopwords".into(), json!(words));
+            }
         }
         out.insert("analyzer".into(), Value::Array(chain));
         return Ok(out);
@@ -181,11 +180,10 @@ fn analyzer_chain(name: &str, analysis: &Value) -> Result<Map<String, Value>, Un
             "lowercase" => chain.push(json!("lowercase")),
             "stop" => {
                 chain.push(json!("stop"));
-                if let Some(Value::Array(words)) = spec.and_then(|s| s.get("stopwords")) {
-                    out.insert(
-                        "stopwords".into(),
-                        json!(words.iter().map(text).collect::<Vec<_>>()),
-                    );
+                if let Some(setting) = spec.and_then(|s| s.get("stopwords")) {
+                    if let Some(words) = stopwords(setting, &f)? {
+                        out.insert("stopwords".into(), json!(words));
+                    }
                 }
             }
             "porter_stem" => chain.push(json!("stem")),
@@ -197,6 +195,18 @@ fn analyzer_chain(name: &str, analysis: &Value) -> Result<Map<String, Value>, Un
     }
     out.insert("analyzer".into(), Value::Array(chain));
     Ok(out)
+}
+
+/// A `stopwords` setting as a word list; `None` for the English default.
+/// Named sets other than `_english_` and `_none_` are refused rather than
+/// replaced by English.
+fn stopwords(setting: &Value, name: &str) -> Result<Option<Vec<String>>, Unsupported> {
+    match setting {
+        Value::Array(words) => Ok(Some(words.iter().map(text).collect())),
+        Value::String(s) if s == "_english_" => Ok(None),
+        Value::String(s) if s == "_none_" => Ok(Some(Vec::new())),
+        other => Err(Unsupported::new(format!("stopwords {other} in '{name}'"))),
+    }
 }
 
 fn text(v: &Value) -> String {
@@ -508,5 +518,16 @@ mod tests {
         let settings = json!({"analysis": {"analyzer": {"a": {"tokenizer": "ngram"}}}});
         assert!(schema_from_mappings(Some(&mappings), Some(&settings)).is_err());
         assert_eq!(schema_from_mappings(None, None).unwrap(), None);
+        let stop = |words: Value| {
+            let settings = json!({"analysis": {
+                "analyzer": {"a": {"tokenizer": "standard", "filter": ["s"]}},
+                "filter": {"s": {"type": "stop", "stopwords": words}}}});
+            schema_from_mappings(Some(&mappings), Some(&settings))
+        };
+        assert!(stop(json!("_french_")).is_err());
+        let none = stop(json!("_none_")).unwrap().unwrap();
+        assert_eq!(none["fields"]["t"]["stopwords"], json!([]));
+        let english = stop(json!("_english_")).unwrap().unwrap();
+        assert!(english["fields"]["t"].get("stopwords").is_none());
     }
 }
