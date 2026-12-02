@@ -428,16 +428,16 @@ pub(crate) fn open(index: &str, tenant: &str, state: &AppState) -> Done {
     ))
 }
 
+/// `confirm` is the `confirm` query parameter as sent.
 pub(crate) fn delete(
     index: &str,
     params: &Map<String, Value>,
+    confirm: Option<&str>,
     tenant: &str,
     state: &AppState,
 ) -> Done {
     // `KOSHA_NAMESPACE_DELETE_CONFIRM`, as `DELETE /v1/namespaces/{ns}`.
-    if state.namespace_delete_needs_confirm()
-        && params.get("confirm").map(text).as_deref() != Some(index)
-    {
+    if state.namespace_delete_needs_confirm() && confirm != Some(index) {
         return Err(OsError {
             status: 400,
             kind: "illegal_argument_exception",

@@ -236,7 +236,13 @@ pub(crate) fn route(
             body_json(body).and_then(|b| indices::create(&index, &Value::Object(b), tenant, state)),
         ),
         Op::GetIndex => done(indices::get(&index, tenant, state)),
-        Op::DeleteIndex => done(indices::delete(&index, &params, tenant, state)),
+        Op::DeleteIndex => done(indices::delete(
+            &index,
+            &params,
+            raw_param(path, "confirm").as_deref(),
+            tenant,
+            state,
+        )),
         Op::GetMapping => done(indices::get_mapping(&index, tenant, state)),
         Op::PutMapping => done(indices::put_mapping(&index, tenant, state)),
         Op::GetSettings => done(indices::get_settings(&index, tenant, state)),
@@ -350,6 +356,26 @@ pub(crate) fn body_json(body: &[u8]) -> Result<Map<String, Value>, OsError> {
 }
 
 /// URL query parameters, as the values OpenSearch's body would carry.
+/// Query parameter `key` as sent, without [`query_params`]' typing (which
+/// reads `007` as `7`).
+fn raw_param(path: &str, key: &str) -> Option<String> {
+    let (_, query) = path.split_once('?')?;
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (crate::url_decode(k) == key).then(|| crate::url_decode(v))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn raw_param_keeps_the_text_as_sent() {
+    assert_eq!(
+        raw_param("/opensearch/007?confirm=007", "confirm").as_deref(),
+        Some("007")
+    );
+    assert_eq!(raw_param("/opensearch/7?x=1", "confirm"), None);
+}
+
 pub(crate) fn query_params(path: &str) -> Map<String, Value> {
     let mut out = Map::new();
     let Some((_, query)) = path.split_once('?') else {
