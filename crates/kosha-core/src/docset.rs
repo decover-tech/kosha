@@ -283,9 +283,9 @@ pub fn evaluate_filter(clause: &FilterClause, store: &FilterStore, doc_count: u3
         }
         // Answered from a segment's postings (`SegmentReader::evaluate_filter`),
         // never from a filter store; [`check_filter`] rejects them here.
-        FilterClause::ContainsTokens { .. } | FilterClause::ContainsTokenSequence { .. } => {
-            DocSet::empty(doc_count)
-        }
+        FilterClause::ContainsTokens { .. }
+        | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Spans { .. } => DocSet::empty(doc_count),
     }
 }
 
@@ -334,6 +334,7 @@ pub fn check_filter(clause: &FilterClause, store: &FilterStore) -> Result<(), St
         | FilterClause::GeoDistance { .. } => Ok(()),
         FilterClause::ContainsTokens { .. }
         | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Spans { .. }
         | FilterClause::Ids { .. } => Err(TOKEN_CLAUSE_NEEDS_POSTINGS.to_string()),
     }
 }
@@ -341,7 +342,7 @@ pub fn check_filter(clause: &FilterClause, store: &FilterStore) -> Result<(), St
 /// What [`check_filter`] reports for a token clause evaluated without a
 /// segment's postings (a bare filter store).
 pub const TOKEN_CLAUSE_NEEDS_POSTINGS: &str =
-    "`contains_tokens` / `contains_token_sequence` can only be evaluated against \
+    "`contains_tokens` / `contains_token_sequence` / `spans` can only be evaluated against \
      indexed segments";
 
 /// The error [`check_filter`] reports for a `prefix` on a numeric field,

@@ -496,7 +496,7 @@ def test_phrase_inside_a_bool_is_kept():
     [
         # Proximity.
         {"span_near": {"clauses": [], "slop": 3}},
-        {"intervals": {"content": {"match": {"query": "a b"}}}},
+        {"intervals": {"content": {"fuzzy": {"term": "a"}}}},
         {"script_score": {"query": {"match_all": {}}, "script": {"source": "1"}}},
     ],
 )

@@ -171,6 +171,46 @@
   expect:
     translated: {filter.bool.must.1.contains_token_sequence.field: body}
 
+- id: query.span_near
+  category: query
+  construct: span_near over span_term / span_multi (prefix, wildcard), nested
+  kinds: [span_near, span_term, span_multi]
+  outcome: supported
+  es_body: {query: {span_near: {clauses: [{span_term: {title: w0000}}, {span_near: {clauses: [{span_multi: {match: {prefix: {title: {value: w000}}}}}, {span_multi: {match: {wildcard: {title: {value: "w00?1"}}}}}], slop: 2, in_order: false}}], slop: 4, in_order: true}}}
+  note: >-
+    A `spans` filter evaluated on positions, Lucene's ordered / unordered
+    span near. Prefix and wildcard expand to at most 1024 terms per segment.
+  expect:
+    translated: {filter.spans.field: title, filter.spans.query.near.slop: 4, filter.spans.query.near.clauses.1.near.clauses.0.prefix.value: w000}
+    min_hits: 1
+    oracle: false
+
+- id: query.span_or
+  category: query
+  construct: span_or, span_not, span_first
+  kinds: [span_or, span_not, span_first]
+  outcome: supported
+  es_body: {query: {bool: {must: [{span_or: {clauses: [{span_term: {title: w0001}}, {span_term: {title: w0002}}]}}, {span_first: {match: {span_term: {title: w0000}}, end: 3}}], must_not: [{span_not: {include: {span_term: {title: w0003}}, exclude: {span_term: {title: w0004}}, dist: 1}}]}}}
+  note: The span queries in a bool, with BM25 of their terms as the score.
+  expect:
+    translated: {filter.bool.must.1.spans.query.first.end: 3, filter.bool.must_not.0.spans.query.not.pre: 1}
+    min_hits: 1
+    oracle: false
+
+- id: query.intervals
+  category: query
+  construct: intervals (all_of, any_of, match, prefix, wildcard)
+  kinds: [intervals]
+  outcome: supported
+  es_body: {query: {intervals: {title: {all_of: {ordered: true, max_gaps: 5, intervals: [{match: {query: w0000, max_gaps: 0}}, {any_of: {intervals: [{wildcard: {pattern: "W000?"}}, {prefix: {prefix: w001}}]}}]}}}}}
+  note: >-
+    `max_gaps` is the slop of a span near; no `filter`, `analyzer`,
+    `use_field` or `fuzzy` rules.
+  expect:
+    translated: {filter.spans.query.near.slop: 5, filter.spans.query.near.clauses.1.or.0.wildcard.value: "w000?"}
+    min_hits: 1
+    oracle: false
+
 - id: query.wildcard
   category: query
   construct: wildcard
@@ -388,7 +428,7 @@
   construct: script_score with another script, script, more_like_this, span_*, intervals
   outcome: rejected
   es_body: {query: {script_score: {query: {match_all: {}}, script: {source: "1"}}}}
-  note: No scripting, similarity or positional span queries.
+  note: No scripting or similarity queries.
 
 - id: query.geo_distance
   category: query

@@ -33,7 +33,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 
 | Area | Supported | Partial | Rejected |
 | --- | ---: | ---: | ---: |
-| [Query DSL](#query-dsl) | 17 | 6 | 8 |
+| [Query DSL](#query-dsl) | 20 | 6 | 8 |
 | [Filters (bool filter context)](#filters-bool-filter-context) | 13 | 1 | 2 |
 | [Aggregations](#aggregations) | 10 | 1 | 3 |
 | [Sort](#sort) | 2 | 2 | 0 |
@@ -56,6 +56,9 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | multi_match type phrase, phrase_prefix, bool_prefix | rejected (client) | Use `match_phrase` per field instead. | client | `query.multi_match.phrase_type` |
 | match_phrase (with slop) | supported | The same phrase in several fields (a bool should) searches any of them. | live | `query.match_phrase` |
 | two different phrases in one query | partial | Each phrase is a `contains_token_sequence` filter (with `slop`) analyzed by the field's analyzer. **Divergence:** A phrase inside a boolean tree scores as the BM25 of its terms, not of the phrase's frequency. | live | `query.match_phrase.two_phrases` |
+| span_near over span_term / span_multi (prefix, wildcard), nested | supported | A `spans` filter evaluated on positions, Lucene's ordered / unordered span near. Prefix and wildcard expand to at most 1024 terms per segment. | live | `query.span_near` |
+| span_or, span_not, span_first | supported | The span queries in a bool, with BM25 of their terms as the score. | live | `query.span_or` |
+| intervals (all_of, any_of, match, prefix, wildcard) | supported | `max_gaps` is the slop of a span near; no `filter`, `analyzer`, `use_field` or `fuzzy` rules. | live | `query.intervals` |
 | wildcard | partial | One wildcard per query, with `*` and `?`. **Divergence:** The field is not applied: the pattern matches terms of every Text field, and keyword fields are never matched (this case names the keyword `status` and matches body text). Case-insensitive unless the clause sets `case_insensitive: false`; Elasticsearch is case-sensitive by default. Known engine bug: the part of a pattern before its first `*` is not anchored, so `op*` also matches `co-op`. | live | `query.wildcard` |
 | knn (vector, k, num_candidates, filter) | supported | The filter runs inside the vector search, so a filtered search still returns up to k hits. | live | `query.knn` |
 | knn with query_text (server-side embedding) | supported | The server embeds the text with the model the namespace schema declares for the field (native embedding). *Not run live: needs an embedding model configured on the server.* | client | `query.knn.query_text` |
@@ -74,7 +77,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | ids, and term / terms on _id | supported | An `ids` filter on the document id, usable anywhere in a bool next to other clauses. | live | `query.ids` |
 | constant_score, dis_max, boosting | rejected (client) | Put the clause in a bool `filter` instead. | client | `query.constant_score` |
 | script_score with cosineSimilarity | partial | A kNN search on the field, filtered by the inner query. **Divergence:** Scores are Kosha's vector similarity, not the script's value, and the nearest `size + from` (at least 10) are returned rather than every hit. Any other script is refused. | live | `query.script_score.cosine` |
-| script_score with another script, script, more_like_this, span_*, intervals | rejected (client) | No scripting, similarity or positional span queries. | client | `query.script_score` |
+| script_score with another script, script, more_like_this, span_*, intervals | rejected (client) | No scripting or similarity queries. | client | `query.script_score` |
 | geo_distance, geo_bounding_box, geo_shape | rejected (client) | Not translated by the client, although the native /v1 filter has geo_distance; send a native body for geo search. | client | `query.geo_distance` |
 
 ## Filters (bool filter context)
