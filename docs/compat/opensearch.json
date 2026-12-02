@@ -4,7 +4,7 @@
   "generated_by": "scripts/conformance/dsl/run.py",
   "summary": {
     "query": {
-      "supported": 17,
+      "supported": 20,
       "partial": 6,
       "rejected": 8
     },
@@ -252,6 +252,162 @@
                 }
               }
             ]
+          }
+        }
+      }
+    },
+    {
+      "id": "query.span_near",
+      "category": "query",
+      "construct": "span_near over span_term / span_multi (prefix, wildcard), nested",
+      "outcome": "supported",
+      "note": "A `spans` filter evaluated on positions, Lucene's ordered / unordered span near. Prefix and wildcard expand to at most 1024 terms per segment.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "span_near": {
+            "clauses": [
+              {
+                "span_term": {
+                  "title": "w0000"
+                }
+              },
+              {
+                "span_near": {
+                  "clauses": [
+                    {
+                      "span_multi": {
+                        "match": {
+                          "prefix": {
+                            "title": {
+                              "value": "w000"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "span_multi": {
+                        "match": {
+                          "wildcard": {
+                            "title": {
+                              "value": "w00?1"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "slop": 2,
+                  "in_order": false
+                }
+              }
+            ],
+            "slop": 4,
+            "in_order": true
+          }
+        }
+      }
+    },
+    {
+      "id": "query.span_or",
+      "category": "query",
+      "construct": "span_or, span_not, span_first",
+      "outcome": "supported",
+      "note": "The span queries in a bool, with BM25 of their terms as the score.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "bool": {
+            "must": [
+              {
+                "span_or": {
+                  "clauses": [
+                    {
+                      "span_term": {
+                        "title": "w0001"
+                      }
+                    },
+                    {
+                      "span_term": {
+                        "title": "w0002"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "span_first": {
+                  "match": {
+                    "span_term": {
+                      "title": "w0000"
+                    }
+                  },
+                  "end": 3
+                }
+              }
+            ],
+            "must_not": [
+              {
+                "span_not": {
+                  "include": {
+                    "span_term": {
+                      "title": "w0003"
+                    }
+                  },
+                  "exclude": {
+                    "span_term": {
+                      "title": "w0004"
+                    }
+                  },
+                  "dist": 1
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "query.intervals",
+      "category": "query",
+      "construct": "intervals (all_of, any_of, match, prefix, wildcard)",
+      "outcome": "supported",
+      "note": "`max_gaps` is the slop of a span near; no `filter`, `analyzer`, `use_field` or `fuzzy` rules.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "intervals": {
+            "title": {
+              "all_of": {
+                "ordered": true,
+                "max_gaps": 5,
+                "intervals": [
+                  {
+                    "match": {
+                      "query": "w0000",
+                      "max_gaps": 0
+                    }
+                  },
+                  {
+                    "any_of": {
+                      "intervals": [
+                        {
+                          "wildcard": {
+                            "pattern": "W000?"
+                          }
+                        },
+                        {
+                          "prefix": {
+                            "prefix": "w001"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
           }
         }
       }
@@ -733,7 +889,7 @@
       "category": "query",
       "construct": "script_score with another script, script, more_like_this, span_*, intervals",
       "outcome": "rejected",
-      "note": "No scripting, similarity or positional span queries.",
+      "note": "No scripting or similarity queries.",
       "rejected_by": "client",
       "verified": "client",
       "es_body": {

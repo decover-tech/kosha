@@ -45,6 +45,7 @@ impl SegmentReader {
             FilterClause::ContainsTokenSequence {
                 contains_token_sequence,
             } => self.contains_token_sequence(contains_token_sequence),
+            FilterClause::Spans { spans } => self.spans_filter(spans),
             FilterClause::Ids { ids } => Ok(self.ids_filter(ids)),
             FilterClause::Bool { bool: b } if clause.has_token_clause() => self.token_bool(b),
             other => self.evaluate_plain_filter(other),
@@ -109,7 +110,7 @@ impl SegmentReader {
     /// The inverted-index key of `token` in `field` on this segment, or
     /// `None` when the segment has per-field indexes and no token in
     /// `field` at all (so nothing can match).
-    fn token_key(&self, field: &str, token: &str) -> Option<String> {
+    pub(crate) fn token_key(&self, field: &str, token: &str) -> Option<String> {
         if is_all_field(field) {
             return Some(token.to_string());
         }
@@ -132,7 +133,7 @@ impl SegmentReader {
     }
 
     /// Every dictionary key starting with `key_prefix`, in order.
-    fn keys_with_prefix(&self, key_prefix: &str) -> Result<Vec<String>, KoshaError> {
+    pub(crate) fn keys_with_prefix(&self, key_prefix: &str) -> Result<Vec<String>, KoshaError> {
         use kosha_core::fuzzy::SortedTerms;
         let dict = self.term_dictionary();
         let start = partition_point(&dict, 0, dict.term_count(), |t| t < key_prefix);
@@ -177,7 +178,7 @@ impl SegmentReader {
     /// A clause's tokens with their positions relative to the first: the
     /// literal `tokens` at 0, 1, 2, ..., or `text` run through the field's
     /// analyzer (a dropped stopword leaves a gap).
-    fn clause_tokens(
+    pub(crate) fn clause_tokens(
         &self,
         field: &str,
         tokens: &[String],
@@ -697,6 +698,92 @@ mod tests {
         assert_eq!(got(&reader, &seq("_all")), vec![1]);
         let all = clause(json!({"contains_tokens": {"field": "body", "tokens": ["new", "york"]}}));
         assert_eq!(got(&reader, &all), vec![0, 1]);
+    }
+
+    #[test]
+    fn spans_near_or_multi_not_first() {
+        let dir = temp_dir("spans");
+        let mut w = SegmentWriter::new(SegmentId("s".into()), dir.clone()).with_field_index(true);
+        for (id, text) in [
+            ("a", "the quick brown fox jumps"),
+            ("b", "fox the quick"),
+            ("c", "quick red dog and a brown fox"),
+            ("d", "quickly brown"),
+        ] {
+            w.add_document(DocumentId(id.into()), vec![Field::text("body", text)]);
+        }
+        w.add_document(
+            DocumentId("e".into()),
+            vec![Field::text("body", "quick"), Field::text("body", "fox")],
+        );
+        w.finalize(Bm25Params::default()).unwrap();
+        let reader = SegmentReader::open(dir).unwrap();
+        let spans = |q: serde_json::Value| {
+            got(
+                &reader,
+                &clause(json!({"spans": {"field": "body", "query": q}})),
+            )
+        };
+        let near = |slop: u32, in_order: bool| {
+            json!({"near": {"clauses": [{"term": "quick"}, {"term": "fox"}],
+                            "slop": slop, "in_order": in_order}})
+        };
+        assert_eq!(spans(near(1, true)), vec![0]);
+        assert_eq!(spans(near(1, false)), vec![0, 1]);
+        assert_eq!(spans(near(4, true)), vec![0]);
+        assert_eq!(spans(near(5, true)), vec![0, 2]);
+        // Never across two values.
+        assert_eq!(spans(near(10, false)), vec![0, 1, 2]);
+        assert_eq!(
+            spans(
+                json!({"near": {"clauses": [{"prefix": {"value": "quick"}}, {"term": "brown"}],
+                                  "slop": 0, "in_order": true}})
+            ),
+            vec![0, 3]
+        );
+        assert_eq!(
+            spans(
+                json!({"near": {"clauses": [{"wildcard": {"value": "q*y"}}, {"term": "brown"}],
+                                  "slop": 0, "in_order": true}})
+            ),
+            vec![3]
+        );
+        assert_eq!(
+            spans(json!({"or": [{"term": "dog"}, {"term": "jumps"}]})),
+            vec![0, 2]
+        );
+        // Nested: (quick near brown) near fox.
+        assert_eq!(
+            spans(json!({"near": {"clauses": [
+                {"near": {"clauses": [{"term": "quick"}, {"term": "brown"}], "slop": 0, "in_order": true}},
+                {"term": "fox"}], "slop": 0, "in_order": true}})),
+            vec![0]
+        );
+        assert_eq!(
+            spans(
+                json!({"not": {"include": {"term": "quick"}, "exclude": {"term": "the"}, "pre": 1}})
+            ),
+            vec![2, 4]
+        );
+        assert_eq!(
+            spans(json!({"first": {"query": {"term": "fox"}, "end": 1}})),
+            vec![1]
+        );
+        assert_eq!(
+            spans(json!({"match": {"text": "Quick FOX", "ordered": true, "slop": 1}})),
+            vec![0]
+        );
+        let limit = reader.evaluate_filter(&clause(json!({"spans": {"field": "body",
+            "query": {"prefix": {"value": "q", "max_expansions": 1}}}})));
+        assert!(limit.unwrap_err().to_string().contains("max_expansions"));
+        for bad in [
+            json!({"spans": {"field": "body", "query": {"near": {"clauses": []}}}}),
+            json!({"spans": {"field": "", "query": {"term": "a"}}}),
+            json!({"spans": {"field": "body", "query": {"term": ""}}}),
+            json!({"spans": {"field": "body", "query": {"span_near": {}}}}),
+        ] {
+            assert!(serde_json::from_value::<FilterClause>(bad).is_err());
+        }
     }
 
     #[test]
