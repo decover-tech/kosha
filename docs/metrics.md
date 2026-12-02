@@ -55,6 +55,17 @@ plus `+Inf`.
 | `kosha_index_documents_total` | counter | none | Documents accepted by index and replace requests on this pod (the ingest pod; a query pod forwards writes) |
 | `kosha_flush_total` | counter | none | Flush requests that succeeded. The idle-flush timer is not counted |
 | `kosha_writer_fenced_total` | counter | none | Namespaces this writer fenced itself from because another writer took its writer lease (`KOSHA_WRITER_LEASE`). Any increase means two writers contended for a namespace; this one now refuses its writes |
+| `kosha_write_stage_seconds` | histogram | `stage` | Time index requests (`/documents`, `/index`, bulk) spent in each stage of the write path (#785). `hydrate`: making every segment of the namespace's manifest local before the write; grows with the segment count. `lock_wait`: waiting for the namespace's write lock, held by other writes to it through their WAL append. `wal_append`: the WAL append until durable (an fsync, or an S3 PUT with `KOSHA_WAL_MODE=s3`), including waiting behind earlier groups. `flush`: a flush the write ran or joined because the buffer crossed `KOSHA_FLUSH_THRESHOLD`. `publish`: publishing the manifest afterwards. `total`: the whole write, for writes that succeeded. A slow write shows which stage grew |
+| `kosha_wal_group_persist_seconds` | histogram | none | Time to persist one WAL group commit: one S3 PUT with `KOSHA_WAL_MODE=s3`, else a local fsync |
+| `kosha_wal_groups_total` | counter | `outcome` | WAL group commits, `ok` or `failed` |
+| `kosha_wal_group_records_total` | counter | none | Records in WAL group commits that succeeded. Divided by `kosha_wal_groups_total{outcome="ok"}`, the mean number of writes sharing one PUT |
+| `kosha_wal_group_bytes_total` | counter | none | Encoded (compressed) bytes of WAL group commits that succeeded |
+| `kosha_flush_pass_seconds` | histogram | none | Time of one namespace flush pass that wrote segments, before publication. Includes the idle-flush timer's and the WAL indexer's passes |
+| `kosha_flushed_segments_total` | counter | none | Segments written by flush passes. Its rate against `kosha_flushed_documents_total` is the mean flushed segment size; a high segment rate with small segments is flush sprawl |
+| `kosha_flushed_documents_total` | counter | none | Documents written by flush passes |
+| `kosha_publish_phase_seconds` | histogram | `phase` | Manifest publications that committed, by phase. `upload`: uploading new segments and deletion vectors. `cas`: the control-store compare-and-swap. `total`: both. Grows with the segment count of the namespace |
+| `kosha_segments` | gauge | none | Live segments over every namespace this pod holds a manifest for, at scrape time |
+| `kosha_namespace_segments_max` | gauge | none | Live segments of this pod's namespace with the most. A steady climb during a load means compaction is not keeping up |
 
 ### Tenant limits
 
@@ -166,8 +177,9 @@ Present only on a pod with `KOSHA_BILLING=on` (#349).
 ## Namespace labels
 
 `KOSHA_METRICS_NAMESPACE_LABELS=on` adds a `namespace` label to
-`kosha_search_requests_total`, and to no other metric. The label value is the internal,
-tenant-qualified namespace name (`tenant/namespace`).
+`kosha_search_requests_total`, and exports `kosha_namespace_segments` (gauge, live segments
+of each namespace this pod holds a manifest for, #785). No other metric gets the label. The
+label value is the internal, tenant-qualified namespace name (`tenant/namespace`).
 
 The trade-off:
 

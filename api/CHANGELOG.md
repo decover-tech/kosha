@@ -7,7 +7,7 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
-## [1.5.0]
+## [1.6.0]
 
 Phase T OpenSearch application compatibility.
 
@@ -23,6 +23,15 @@ Phase T OpenSearch application compatibility.
 - The `spans` filter clause: positional span queries (`term`, `match`,
   `prefix`, `wildcard`, `near`, `or`, `not`, `first`) over a text field's
   positions, OpenSearch's `span_*` and `intervals` queries (#716).
+
+## [1.5.0]
+
+### Added
+
+- `ingest` on `GET /v1/namespaces/{namespace}/stats` (#785): on a writer pod,
+  the namespace's flush passes (count, segments and documents written, last
+  pass time) and manifest publications (count, last and slowest time,
+  segments in the last one) since the pod started.
 
 ## [1.4.1]
 
