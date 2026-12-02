@@ -47,7 +47,8 @@ struct ScriptSpec {
 }
 
 /// A document as `_source` JSON and the stored type of each field.
-type SourceDoc = (Map<String, Value>, HashMap<String, FieldType>);
+/// A document's `_source` and the stored fields it was read from.
+type SourceDoc = (Map<String, Value>, Vec<Field>);
 
 #[derive(Debug, Serialize)]
 struct UpdateItem {
@@ -67,7 +68,7 @@ struct UpdateResponse {
 }
 
 /// A stored document as `_source` JSON, with each field's stored type.
-fn fields_to_source(fields: &[Field]) -> SourceDoc {
+fn fields_to_source(fields: &[Field]) -> (Map<String, Value>, HashMap<String, FieldType>) {
     let mut source = Map::new();
     let mut types = HashMap::new();
     for f in fields {
@@ -99,9 +100,27 @@ fn fields_to_source(fields: &[Field]) -> SourceDoc {
     (source, types)
 }
 
-/// `_source` JSON back to fields, keeping a field's stored type where the
-/// new value still fits it, as the Python client types a new one.
-fn source_to_fields(source: &Map<String, Value>, types: &HashMap<String, FieldType>) -> Vec<Field> {
+/// `_source` JSON back to fields. A value the update left alone keeps its
+/// stored fields verbatim (repeated names, token vectors); a changed one is
+/// retyped by [`typed_fields`].
+fn source_to_fields(source: &Map<String, Value>, original: &[Field]) -> Vec<Field> {
+    let (before, types) = fields_to_source(original);
+    let mut out = Vec::with_capacity(source.len());
+    let mut changed = Map::new();
+    for (name, value) in source {
+        if before.get(name) == Some(value) {
+            out.extend(original.iter().filter(|f| f.name == *name).cloned());
+        } else {
+            changed.insert(name.clone(), value.clone());
+        }
+    }
+    out.extend(typed_fields(&changed, &types));
+    out
+}
+
+/// `_source` JSON to fields, keeping a field's stored type where the new
+/// value still fits it, as the Python client types a new one.
+fn typed_fields(source: &Map<String, Value>, types: &HashMap<String, FieldType>) -> Vec<Field> {
     let mut out = Vec::with_capacity(source.len());
     for (name, value) in source {
         let was = types.get(name).copied();
@@ -129,7 +148,10 @@ fn source_to_fields(source: &Map<String, Value>, types: &HashMap<String, FieldTy
                 n.to_string(),
             ),
             Value::Array(items) => (
-                if was == Some(FieldType::Vector) && items.iter().all(Value::is_number) {
+                if matches!(was, Some(FieldType::Vector) | None)
+                    && !items.is_empty()
+                    && items.iter().all(Value::is_number)
+                {
                     FieldType::Vector
                 } else {
                     FieldType::Keyword
@@ -270,7 +292,7 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
         let current = pending
             .get(id)
             .cloned()
-            .or_else(|| latest.get(id).map(|f| fields_to_source(f)));
+            .or_else(|| latest.get(id).map(|f| (fields_to_source(f).0, f.clone())));
         let (status, new_source, types) = match current {
             Some((source, types)) => {
                 let updated = match (&script, &request.doc) {
@@ -338,8 +360,8 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                     continue;
                 };
                 match created {
-                    Some(m) => ("created", Some(m), HashMap::new()),
-                    None => ("noop", None, HashMap::new()),
+                    Some(m) => ("created", Some(m), Vec::new()),
+                    None => ("noop", None, Vec::new()),
                 }
             }
         };
@@ -349,11 +371,12 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
         });
         if let Some(source) = new_source {
             documents.retain(|d| d.id != *id);
+            let fields = source_to_fields(&source, &types);
             documents.push(Document {
                 id: id.clone(),
-                fields: source_to_fields(&source, &types),
+                fields: fields.clone(),
             });
-            pending.insert(id.clone(), (source, types));
+            pending.insert(id.clone(), (source, fields));
         }
     }
     // A later noop on a repeated id does not undo an earlier update.
@@ -443,7 +466,7 @@ mod tests {
             Value::Object(source.clone()),
             json!({"title": "hello", "tags": ["a", "b"], "status": "open", "n": 3, "flag": true})
         );
-        let back = source_to_fields(&source, &types);
+        let back = typed_fields(&source, &types);
         let find = |n: &str| back.iter().find(|f| f.name == n).unwrap();
         assert_eq!(find("status").field_type, FieldType::Keyword);
         assert_eq!(find("tags").value, r#"["a","b"]"#);
@@ -461,5 +484,39 @@ mod tests {
             Value::Object(t),
             json!({"a": {"x": 1, "y": 3}, "b": 1, "c": 4})
         );
+    }
+
+    #[test]
+    fn unchanged_values_keep_their_stored_fields() {
+        let f = |name: &str, field_type, value: &str| Field {
+            name: name.into(),
+            field_type,
+            value: value.into(),
+        };
+        let original = vec![
+            f("color", FieldType::Keyword, "red"),
+            f("color", FieldType::Keyword, "blue"),
+            f("tokens", FieldType::Vector, "[[0.1,0.2],[0.3,0.4]]"),
+            f("n", FieldType::Integer, "1"),
+        ];
+        let (mut source, _) = fields_to_source(&original);
+        source.insert("n".into(), json!(2));
+        source.insert("embedding".into(), json!([0.5, 0.25]));
+        let back = source_to_fields(&source, &original);
+        let named = |n: &str| {
+            back.iter()
+                .filter(|x| x.name == n)
+                .map(|x| (x.field_type, x.value.clone()))
+                .collect::<Vec<_>>()
+        };
+        let pairs = |fs: &[Field]| {
+            fs.iter()
+                .map(|x| (x.field_type, x.value.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(named("color"), pairs(&original[..2]));
+        assert_eq!(named("tokens"), pairs(&original[2..3]));
+        assert_eq!(named("n")[0].1, "2");
+        assert_eq!(named("embedding")[0].0, FieldType::Vector);
     }
 }
