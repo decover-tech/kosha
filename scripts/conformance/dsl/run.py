@@ -822,60 +822,60 @@ def api_update(ctx: ApiContext) -> str:
 
 def api_delete_by_query(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "dbq")
-    ctx.client.bulk(
+    ctx.docs.bulk(
         body=[x for i in range(4) for x in ({"index": {"_id": "x%d" % i}}, {"title": "w %d" % i, "status": "open" if i < 3 else "closed"})],
         index=ns,
         refresh=True,
     )
-    out = ctx.client.delete_by_query(index=ns, body={"query": {"term": {"status": "open"}}})
+    out = ctx.docs.delete_by_query(index=ns, body={"query": {"term": {"status": "open"}}})
     _require(out["deleted"] == 3, "delete_by_query returned %s" % out)
-    _require(_count(ctx.client, ns) == 1, "documents left after delete_by_query")
+    _require(_count(ctx.docs, ns) == 1, "documents left after delete_by_query")
     try:
-        ctx.client.delete_by_query(index=ns, body={"query": {"match": {"title": "w"}}})
+        ctx.docs.delete_by_query(index=ns, body={"query": {"match": {"title": "w"}}})
         raise CaseFailed("a text query was not refused")
-    except KoshaRequestError as e:
+    except ctx.errors as e:
         _require(e.status_code == 400, "a text query answered %s" % e.status_code)
     return "filter queries delete; text queries refused"
 
 
 def api_update_by_query(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "ubq")
-    ctx.client.bulk(
+    ctx.docs.bulk(
         body=[x for i in range(3) for x in ({"index": {"_id": "y%d" % i}}, {"title": "t %d" % i, "status": "open"})],
         index=ns,
         refresh=True,
     )
-    out = ctx.client.update_by_query(
+    out = ctx.docs.update_by_query(
         index=ns,
         body={"query": {"term": {"status": "open"}}, "script": {"source": "ctx._source.status = 'closed'"}},
     )
     _require(out.get("updated") == 3, "update_by_query returned %s" % out)
-    task = ctx.client.update_by_query(
+    task = ctx.docs.update_by_query(
         index=ns,
         body={"query": {"term": {"status": "closed"}}, "script": {"source": "ctx._source.status = 'archived'"}},
         wait_for_completion=False,
     )["task"]
     deadline = time.time() + 30
-    status = ctx.client.tasks.get(task_id=task)
+    status = ctx.docs.tasks.get(task_id=task)
     while not status.get("completed") and time.time() < deadline:
         time.sleep(0.2)
-        status = ctx.client.tasks.get(task_id=task)
+        status = ctx.docs.tasks.get(task_id=task)
     _require(status.get("completed") and "error" not in status, "task ended as %s" % status)
-    out = ctx.client.update_by_query(
+    out = ctx.docs.update_by_query(
         index=ns,
         body={
             "query": {"term": {"status": "archived"}},
             "script": {"source": "if (ctx._source.title == params.t) { ctx._source.status = 'kept' } else { ctx.op = 'noop' }", "params": {"t": "t 1"}},
         },
     )
-    _require(out.get("updated") == 1 and out.get("noop") == 2, "a conditional update_by_query returned %s" % out)
+    _require(out.get("updated") == 1 and out.get("noops", out.get("noop")) == 2, "a conditional update_by_query returned %s" % out)
     try:
-        ctx.client.update_by_query(index=ns, body={"query": {"term": {"status": "archived"}}, "script": {"source": "ctx._source.getClass()"}})
+        ctx.docs.update_by_query(index=ns, body={"query": {"term": {"status": "archived"}}, "script": {"source": "ctx._source.getClass()"}})
         raise CaseFailed("an unsupported script was not refused")
-    except KoshaRequestError as e:
+    except ctx.errors as e:
         _require(e.status_code == 400, "an unsupported script answered %s" % e.status_code)
-    ctx.client.indices.refresh(ns)
-    _require(_count(ctx.client, ns, {"term": {"status": "archived"}}) == 2, "a refused script wrote")
+    ctx.docs.indices.refresh(index=ns)
+    _require(_count(ctx.docs, ns, {"term": {"status": "archived"}}) == 2, "a refused script wrote")
     return "scripts run on the server per document; noop counted; task polling; unsupported scripts refused, nothing written"
 
 

@@ -72,6 +72,10 @@ pub(crate) enum Op {
     Flush,
     Close,
     Open,
+    UpdateByQuery,
+    DeleteByQuery,
+    /// `GET /_tasks/{id}`.
+    Task,
 }
 
 impl Op {
@@ -86,6 +90,8 @@ impl Op {
                 | Op::Bulk
                 | Op::Refresh
                 | Op::Flush
+                | Op::UpdateByQuery
+                | Op::DeleteByQuery
         ) || self.admin()
     }
 
@@ -119,6 +125,10 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
         return (method == "GET").then(|| (Op::Info, String::new(), None));
     }
     let parts: Vec<&str> = rest.strip_prefix('/')?.split('/').collect();
+    if let ["_tasks", id] = parts.as_slice() {
+        return (method == "GET" && !id.is_empty())
+            .then(|| (Op::Task, String::new(), Some(crate::path_decode(id))));
+    }
     let (index, action, id) = match parts.as_slice() {
         [action] if action.starts_with('_') => ("", *action, None),
         [index] => (*index, "", None),
@@ -156,6 +166,8 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
         ("GET" | "POST", "_flush", false) => Op::Flush,
         ("POST", "_close", false) if !root => Op::Close,
         ("POST", "_open", false) if !root => Op::Open,
+        ("POST", "_update_by_query", false) if !root => Op::UpdateByQuery,
+        ("POST", "_delete_by_query", false) if !root => Op::DeleteByQuery,
         _ => return None,
     };
     if root && id.is_some() {
@@ -231,6 +243,13 @@ pub(crate) fn route(
             Ok((status, _)) => status,
             Err(e) => e.status,
         }),
+        Op::UpdateByQuery => done(body_json(body).and_then(|b| {
+            crate::opensearch_byquery::update_by_query(&index, &b, &params, tenant, state)
+        })),
+        Op::DeleteByQuery => done(body_json(body).and_then(|b| {
+            crate::opensearch_byquery::delete_by_query(&index, &b, &params, tenant, state)
+        })),
+        Op::Task => done(crate::opensearch_byquery::get_task(&id, tenant, state)),
         Op::IndexExists => head(indices::exists(&index, tenant, state)),
         Op::CreateIndex => done(
             body_json(body).and_then(|b| indices::create(&index, &Value::Object(b), tenant, state)),
@@ -458,7 +477,7 @@ const UNREAD_URL_PARAMS: [&str; 10] = [
     "docvalue_fields",
 ];
 
-fn refuse_url_query(params: &Map<String, Value>) -> Result<(), OsError> {
+pub(crate) fn refuse_url_query(params: &Map<String, Value>) -> Result<(), OsError> {
     match UNREAD_URL_PARAMS.iter().find(|p| params.contains_key(**p)) {
         Some(p) => Err(Unsupported::new(format!("the URL parameter '{p}'")).into()),
         None => Ok(()),
@@ -467,7 +486,7 @@ fn refuse_url_query(params: &Map<String, Value>) -> Result<(), OsError> {
 
 /// `body` with the index's mapping rules (keyword multi-fields,
 /// `path_hierarchy` fields) applied, as `KoshaClient` applies them.
-fn rewrite_for_mapping(
+pub(crate) fn rewrite_for_mapping(
     index: &str,
     body: &Map<String, Value>,
     tenant: &str,
@@ -692,6 +711,20 @@ mod tests {
 
     #[test]
     fn parses_routes() {
+        assert_eq!(
+            parse_full("POST", "/opensearch/docs/_update_by_query?refresh=true"),
+            Some((Op::UpdateByQuery, "docs".into(), None))
+        );
+        assert_eq!(
+            parse("POST", "/opensearch/docs/_delete_by_query"),
+            Some((Op::DeleteByQuery, "docs".into()))
+        );
+        assert_eq!(
+            parse_full("GET", "/opensearch/_tasks/kosha%3Aab"),
+            Some((Op::Task, String::new(), Some("kosha:ab".into())))
+        );
+        assert_eq!(parse("DELETE", "/opensearch/_tasks/kosha:ab"), None);
+        assert_eq!(parse("POST", "/opensearch/_update_by_query"), None);
         assert_eq!(
             parse("POST", "/opensearch/docs/_search?size=3"),
             Some((Op::Search, "docs".into()))

@@ -74,14 +74,14 @@ pub(crate) fn source_to_fields(source: &Map<String, Value>) -> Vec<Value> {
 }
 
 /// A 20-character id, as OpenSearch generates for `POST {index}/_doc`.
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     use base64::Engine;
     let mut bytes = [0u8; 15];
     aws_lc_rs::rand::fill(&mut bytes).expect("system randomness");
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn wants_refresh(params: &Map<String, Value>) -> bool {
+pub(crate) fn wants_refresh(params: &Map<String, Value>) -> bool {
     match params.get("refresh") {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => matches!(s.as_str(), "" | "true" | "wait_for"),
