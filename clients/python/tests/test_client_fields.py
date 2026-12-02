@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from kosha_client.transport import KoshaRequestError
 from kosha_client.client import IndexOps, KoshaClient
 
 # Stand-in for a real embedding: length must clear _MIN_VECTOR_DIM. Real
@@ -315,7 +316,8 @@ def test_update_by_query_supports_parameter_maps(monkeypatch):
     monkeypatch.setattr(
         client,
         "_request",
-        lambda method, path, body=None: requests.append((method, path, body)) or {},
+        lambda method, path, body=None: requests.append((method, path, body))
+        or {"updated": 1, "noop": 1, "created": 0, "not_found": 0},
     )
 
     response = client.update_by_query(
@@ -349,24 +351,12 @@ def test_update_by_query_supports_parameter_maps(monkeypatch):
         "version_conflicts": 0,
         "failures": [],
     }
-    assert requests[0][:2] == ("POST", "replace")
-    indexed = requests[0][2]["documents"]
-    by_id = {
-        doc["id"]: {field["name"]: field["value"] for field in doc["fields"]}
-        for doc in indexed
-    }
-    assert by_id["chunk-1"]["content"] == "hello"
-    assert by_id["chunk-1"]["publishedAt"] == "2026-07-30"
-    assert (
-        next(
-            field["field_type"]
-            for field in indexed[0]["fields"]
-            if field["name"] == "documentId"
-        )
-        == "Keyword"
-    )
-    assert by_id["chunk-2"]["content"] == "unchanged"
-    assert len(requests) == 1
+    # The script runs on the server (#719), once for every match.
+    ((method, path, sent),) = requests
+    assert (method, path) == ("POST", "update")
+    assert sent["ids"] == ["chunk-1", "chunk-2"]
+    assert sent["script"]["params"]["map_publishedAt"]["file-1"] == "2026-07-30"
+    assert "noop" in sent["script"]["source"]
 
 
 def test_async_update_by_query_exposes_completed_task(monkeypatch):
@@ -474,25 +464,84 @@ def test_bulk_update_routes_through_replace(monkeypatch):
         {"scripted_upsert": True, "script": {"source": "x"}, "upsert": {}},
     ],
 )
-def test_bulk_scripted_update_is_an_item_error_and_writes_nothing(monkeypatch, body):
-    # #724: script / upsert used to be stored as document fields.
+def test_bulk_scripted_update_runs_on_the_server(monkeypatch, body):
+    # #724: script / upsert used to be stored as document fields; #719 runs
+    # them on the server instead.
     client, requests = _recording_client(monkeypatch)
     response = client.bulk(
         body=[{"update": {"_index": "a", "_id": "u1"}}, body], refresh=True
     )
-    assert response["errors"] is True
+    assert response["errors"] is False
     (item,) = response["items"]
-    assert item["update"]["status"] == 400
-    assert item["update"]["_id"] == "u1"
-    reason = item["update"]["error"]["reason"]
-    assert all(key in reason for key in client._SCRIPTED_UPDATE_KEYS if key in body)
+    assert item["update"]["status"] == 200
     assert all(path not in ("index", "replace") for _, path, _ in requests)
+    ((_, _, sent),) = [r for r in requests if r[1] == "update"]
+    assert sent["ids"] == ["u1"]
+    assert all(k in sent for k in client._SCRIPTED_UPDATE_KEYS if k in body)
 
 
-def test_update_with_script_is_refused(monkeypatch):
+def test_bulk_scripted_update_error_is_an_item_error(monkeypatch):
+    client = KoshaClient(hosts=["http://localhost:9"], api_key="k")
+
+    def request(method, path, body=None):
+        if path == "update":
+            raise KoshaRequestError(400, "unsupported script (`try` is not supported)")
+        return {}
+
+    monkeypatch.setattr(client, "_request", request)
+    response = client.bulk(
+        body=[
+            {"update": {"_index": "a", "_id": "u1"}},
+            {"script": {"source": "try {} catch (e) {}"}},
+            {"index": {"_index": "a", "_id": "u2"}},
+            {"n": 1},
+        ]
+    )
+    assert response["errors"] is True
+    bad, good = response["items"]
+    assert bad["update"]["status"] == 400 and "try" in bad["update"]["error"]["reason"]
+    assert good["index"]["status"] == 201
+
+
+def test_update_with_script_runs_on_the_server(monkeypatch):
     client, requests = _recording_client(monkeypatch)
-    with pytest.raises(Exception, match="script"):
-        client.update(index="a", id="u1", body={"script": {"source": "x"}})
+    out = client.update(
+        index="a",
+        id="u1",
+        body={"script": "ctx._source.n += 1", "upsert": {"n": 0, "__type__x": "Keyword"}},
+    )
+    assert out["result"] == "updated"
+    ((method, path, sent),) = requests
+    assert (method, path) == ("POST", "update")
+    assert sent == {
+        "namespace": "a",
+        "ids": ["u1"],
+        "script": {"source": "ctx._source.n += 1"},
+        "upsert": {"n": 0},
+    }
+
+
+def test_update_of_a_missing_document_is_a_404(monkeypatch):
+    client = KoshaClient(hosts=["http://localhost:9"], api_key="k")
+    monkeypatch.setattr(
+        client,
+        "_request",
+        lambda method, path, body=None: {"results": [{"id": "u1", "status": "not_found"}]},
+    )
+    with pytest.raises(KoshaRequestError) as e:
+        client.update(index="a", id="u1", body={"script": {"source": "ctx._source.n = 1"}})
+    assert e.value.status_code == 404
+
+
+def test_update_refuses_stored_scripts_and_unknown_keys(monkeypatch):
+    client, requests = _recording_client(monkeypatch)
+    for body in (
+        {"script": {"id": "stored"}},
+        {"script": {"source": "x", "stored": 1}},
+        {"script": {"source": "x"}, "retry_on_conflict": 3},
+    ):
+        with pytest.raises(KoshaRequestError):
+            client.update(index="a", id="u1", body=body)
     assert requests == []
 
 
