@@ -148,6 +148,14 @@ fn write_result(index: &str, id: &str, result: &str) -> Value {
     })
 }
 
+fn status_of(result: &str) -> u16 {
+    if result == "created" {
+        201
+    } else {
+        200
+    }
+}
+
 fn conflict(id: &str) -> OsError {
     OsError {
         status: 409,
@@ -156,15 +164,25 @@ fn conflict(id: &str) -> OsError {
     }
 }
 
-/// Write `docs` (`(id, _source)`) to `index`; per document, whether it was
-/// written (`false`: a `create` whose id exists).
+/// Write `docs` (`(id, _source)`) to `index`; per document, its
+/// OpenSearch `result` (`created` / `updated`), or `None` for a `create`
+/// whose id exists.
 fn write_docs(
     index: &str,
     docs: &[(String, &Map<String, Value>)],
     create: bool,
     tenant: &str,
     state: &AppState,
-) -> Result<Vec<bool>, OsError> {
+) -> Result<Vec<Option<&'static str>>, OsError> {
+    let existing = if create {
+        HashMap::new()
+    } else {
+        let ids: Vec<String> = docs.iter().map(|(id, _)| id.clone()).collect();
+        lookup(index, &ids, Some(&json!(false)), tenant, state).or_else(|e| match e.status {
+            404 => Ok(HashMap::new()),
+            _ => Err(e),
+        })?
+    };
     let documents: Vec<Value> = docs
         .iter()
         .map(|(id, source)| json!({"id": id, "fields": source_to_fields(source)}))
@@ -188,7 +206,11 @@ fn write_docs(
         .collect();
     Ok(docs
         .iter()
-        .map(|(id, _)| !skipped.contains(id.as_str()))
+        .map(|(id, _)| match id.as_str() {
+            id if skipped.contains(id) => None,
+            id if existing.contains_key(id) => Some("updated"),
+            _ => Some("created"),
+        })
         .collect())
 }
 
@@ -207,13 +229,13 @@ pub(crate) fn index_doc(
         id.to_string()
     };
     let written = write_docs(index, &[(id.clone(), source)], create, tenant, state)?;
-    if !written[0] {
+    let Some(result) = written[0] else {
         return Err(conflict(&id));
-    }
+    };
     if wants_refresh(params) {
         flush(index, tenant, state)?;
     }
-    Ok((201, write_result(index, &id, "created")))
+    Ok((status_of(result), write_result(index, &id, result)))
 }
 
 pub(crate) fn delete_doc(
@@ -619,11 +641,12 @@ pub(crate) fn bulk(
                     .collect();
                 match write_docs(&a.index, &batch, a.op == "create", tenant, state) {
                     Ok(written) => {
-                        for ((id, _), ok) in batch.iter().zip(written) {
-                            items.push(if ok {
-                                bulk_item(a.op, 201, write_result(&a.index, id, "created"))
-                            } else {
-                                bulk_error(a.op, &a.index, id, &conflict(id))
+                        for ((id, _), result) in batch.iter().zip(written) {
+                            items.push(match result {
+                                Some(r) => {
+                                    bulk_item(a.op, status_of(r), write_result(&a.index, id, r))
+                                }
+                                None => bulk_error(a.op, &a.index, id, &conflict(id)),
                             });
                         }
                     }
