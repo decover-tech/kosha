@@ -6,6 +6,35 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.5.0] - 2026-12-02
+
+Follow-up to 0.4.0's bulk-load write path (#785). The HTTP API contract is
+unchanged (1.5.0).
+
+### Bulk-load write path
+
+- With flush workers running, a write no longer waits on a publication it did
+  not cause. A write whose namespace's manifest moved during the write
+  without the write flushing (a worker's flush landing meanwhile, or a segment
+  rewrite on an id collision) used to publish and wait on the namespace's
+  publication lock; in a local bulk-load bench such writes took 7.4 s. It now
+  queues the namespace for a worker and returns once its records are durable
+  in the WAL (#788).
+- At most one worker flushes a namespace at a time. A namespace queued again
+  during its flush waits for that flush, then gets one more pass, instead of
+  a second worker flushing and publishing it concurrently (#788).
+
+### Observability
+
+- `kosha_flush_queue_depth`: namespaces waiting for a background flush worker
+  (#788).
+- `scripts/bench/bulkload/` counts retried 409 write conflicts separately from
+  errors (#788).
+
+### Upgrading from 0.4.0
+
+- No migration and no new settings.
+
 ## [0.4.0] - 2026-12-02
 
 Ingest throughput and memory for bulk loads on an S3 WAL (#785): six PRs since
