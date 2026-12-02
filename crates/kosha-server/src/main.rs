@@ -9711,9 +9711,19 @@ fn index_into(
     // a failed publication surfaces as this write's error. With background
     // flush workers (#785) they flush and publish instead, and writes skip it
     // unless the namespace's last background pass failed.
-    let publish = manifest_changed
-        || (state.indexer.manifest_version(&ns).is_some()
-            && (!state.flush_queue.active() || state.flush_queue.failed(&ns)));
+    //
+    // With workers, a manifest version that moved during this write may be
+    // a worker's own flush committing meanwhile, not this write's change, so
+    // it is handed to them too (their pass publishes whatever is
+    // unpublished) rather than waited for here.
+    let publish = if state.flush_queue.active() {
+        if manifest_changed {
+            state.flush_queue.request(&ns);
+        }
+        state.flush_queue.failed(&ns)
+    } else {
+        manifest_changed || state.indexer.manifest_version(&ns).is_some()
+    };
     if publish {
         let publishing = Instant::now();
         let published = state.publish_namespace(&ns);
@@ -14748,16 +14758,22 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
-        // 1,200 documents cross the default 1,000-document threshold.
-        batch(0, 600);
-        batch(600, 600);
+        // The first write creates the namespace (a manifest change the
+        // workers publish); then 1,200 documents cross the default
+        // 1,000-document threshold.
+        batch(0, 1);
+        wait_until("the namespace's first publication", &|| {
+            publishes() >= 1 && state.flush_queue.idle()
+        });
+        batch(1, 600);
+        batch(601, 600);
         let published_docs = || {
             body_of(&handle_namespace_stats("docs", "acme", &state))["documents"]
                 .as_u64()
                 .unwrap_or(0)
         };
         wait_until("the background flush", &|| {
-            published_docs() == 1200
+            published_docs() == 1201
                 && state.indexer.unindexed_usage(&ns).0 == 0
                 && state.flush_queue.idle()
         });
@@ -14766,7 +14782,7 @@ mod tests {
 
         // A small write now neither flushes nor publishes.
         let before = publishes();
-        batch(1200, 1);
+        batch(1201, 1);
         assert_eq!(publishes(), before);
         assert_eq!(state.indexer.pending_doc_count(&ns), 1);
 
@@ -14776,7 +14792,7 @@ mod tests {
         state.indexer.flush_namespace(&ns).unwrap();
         assert_ne!(state.indexer.manifest_version(&ns), manifest);
         let before = publishes();
-        batch(1201, 1);
+        batch(1202, 1);
         assert_eq!(
             publishes(),
             before + 1,
