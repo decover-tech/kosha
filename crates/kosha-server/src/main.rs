@@ -2836,12 +2836,18 @@ impl AppState {
             std::thread::Builder::new()
                 .name(format!("kosha-flush-{worker}"))
                 .spawn(move || loop {
-                    let ns = state.flush_queue.pop();
-                    if let Err(error) = flush_and_publish_namespace(&state, &ns) {
+                    let (ns, pass) = state.flush_queue.pop();
+                    let outcome = match pass {
+                        bg_flush::Pass::Flush => flush_and_publish_namespace(&state, &ns),
+                        bg_flush::Pass::Publish => state
+                            .publish_namespace(&ns)
+                            .map_err(|e| publication_error("publication failed", &e)),
+                    };
+                    if let Err(error) = outcome {
                         // Still buffered and durable in the WAL: the next
-                        // write past the trigger or the idle-flush timer
-                        // retries it.
-                        eprintln!("background flush of namespace {} failed: {error}", ns.0);
+                        // write past the trigger, the next publication or
+                        // the idle-flush timer retries it.
+                        eprintln!("background {pass:?} of namespace {} failed: {error}", ns.0);
                     }
                     state.flush_queue.done(&ns);
                 })
@@ -3769,6 +3775,29 @@ impl AppState {
             let mut synced = self.synced_segments.lock().unwrap();
             for entry in &remote.segments {
                 synced.insert(synced_key(&remote, ns, &entry.segment_id));
+            }
+            drop(synced);
+            // A remote compaction that removed a segment carrying this
+            // writer's unpublished deletes: the rebase re-applies them by
+            // id to the compaction output, which it reads from local disk.
+            let reads = self.indexer.rebase_reads(ns, &remote);
+            if !reads.is_empty() {
+                let paths: Vec<PathBuf> = reads
+                    .iter()
+                    .map(|segment| remote.segment_dir(&self.data_dir, ns, segment))
+                    .collect();
+                // A segment still missing makes the rebase abort with a
+                // retryable conflict, as before.
+                let outcome = self.ensure_segments_local(&paths, true);
+                if !outcome.missing.is_empty() {
+                    eprintln!(
+                        "WARN: manifest rebase of namespace {}: could not hydrate {} of {} \
+                         remote segment(s)",
+                        ns.0,
+                        outcome.missing.len(),
+                        paths.len()
+                    );
+                }
             }
         }
         self.indexer.rebase_onto(ns, remote)
@@ -9738,9 +9767,9 @@ fn index_into(
         }
     }
 
+    let version_before = state.indexer.manifest_version(&ns);
     let (count, manifest_changed, flushed_here) = {
         let indexer = &state.indexer;
-        let version_before = indexer.manifest_version(&ns);
         let mut flushed_here = false;
         let (count, needs_flush) = match indexer.index_documents_deferred(ns.clone(), documents) {
             Ok(outcome) => outcome,
@@ -9782,18 +9811,23 @@ fn index_into(
     // A write that flushed nothing only publishes when no publication is
     // running: its records are already durable in the WAL (#785).
     //
+    //
     // With flush workers running, a manifest that moved during a write the
     // write did not flush itself moved because a worker's flush landed
     // meanwhile (that worker publishes it), or because the write rewrote a
-    // segment on an id collision. Either way a queued pass publishes it;
+    // segment on an id collision. A queued publish-only pass publishes it:
     // publishing here would queue the write on the publication lock behind
     // the worker, the stall #785 removed (seen in the bulk-load bench as
-    // 7.4 s writes).
+    // 7.4 s writes), and a flush pass would cut the buffer before its
+    // trigger. A namespace this write created still publishes here, as
+    // before: nothing else can be publishing it yet.
     let publishing = Instant::now();
-    let published = if flushed_here || (manifest_changed && !state.flush_queue.active()) {
+    let created = version_before.is_none() && manifest_changed;
+    let published = if flushed_here || created || (manifest_changed && !state.flush_queue.active())
+    {
         state.publish_namespace(&ns)
     } else if manifest_changed {
-        state.flush_queue.push(&ns);
+        state.flush_queue.push_publish(&ns);
         Ok(())
     } else if state.indexer.manifest_version(&ns).is_some() {
         state.publish_namespace_if_idle(&ns)
@@ -19028,6 +19062,13 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20), "never flushed");
             std::thread::sleep(Duration::from_millis(10));
         }
+        // A buffered write the rewrite below must not flush.
+        let buffered = Document {
+            id: DocumentId("buffered".into()),
+            fields: vec![Field::text("text", "hello")],
+        };
+        index_into(&state, &ns, vec![buffered]).unwrap();
+        assert_eq!(state.indexer.pending_doc_count(&ns), 1);
         let before = state.indexer.manifest_version(&ns);
 
         // Hold the publication lock, as a worker mid-publication would.
@@ -19067,6 +19108,42 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20), "never published");
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(
+            state.indexer.pending_doc_count(&ns),
+            1,
+            "the publication flushed the buffer before its trigger"
+        );
+    }
+
+    /// #788 regression (conformance `buffered` phase): with flush workers
+    /// running, the first write to a namespace creates its manifest. It is
+    /// published before the write answers, and a write below the flush
+    /// trigger stays buffered: no worker cuts it into a segment early.
+    #[test]
+    fn a_first_write_below_the_trigger_publishes_and_stays_buffered() {
+        let state = Arc::new(test_state());
+        state.spawn_flush_workers();
+        let ns = NamespaceId("fresh".into());
+        let docs: Vec<Document> = (0..3)
+            .map(|i| Document {
+                id: DocumentId(format!("d{i}")),
+                fields: vec![Field::text("text", "hello")],
+            })
+            .collect();
+        assert_eq!(index_into(&state, &ns, docs).unwrap(), 3);
+        assert!(
+            state
+                .controller
+                .lock()
+                .unwrap()
+                .manifest_cloned(&ns)
+                .is_some(),
+            "the new namespace is published before the write answers"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(state.flush_queue.idle());
+        assert_eq!(state.indexer.pending_doc_count(&ns), 3);
+        assert_eq!(published_segments(&state, "fresh"), 0);
     }
 
     /// #241: a buffer below `KOSHA_FLUSH_THRESHOLD` becomes visible once it
@@ -23637,6 +23714,122 @@ mod tests {
             &ingest,
         );
         assert_eq!(json_body(&found)["existing"], serde_json::json!(["a", "b"]));
+    }
+
+    /// The ingest writer replaces an id whose old copy is in a published
+    /// segment (an unpublished delete on it), and the indexer compacts that
+    /// segment away and publishes first. The ingest publish used to abort
+    /// its rebase ("remote removed segment ..., which has unpublished local
+    /// deletes") on every attempt: a 409 loop that survived restarts. It
+    /// must publish, re-applying the delete to the compaction output, with
+    /// the new version live and nothing resurrected.
+    #[test]
+    fn publish_rebases_unpublished_deletes_onto_a_remote_compaction() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ns = NamespaceId(tenant_namespace("test", "retarget"));
+        let ingest = test_state();
+        let compactor = test_state();
+        for state in [&ingest, &compactor] {
+            *state.controller.lock().unwrap() = Box::new(shared.clone());
+        }
+        let write = |id: &str, title: &str| {
+            ingest
+                .indexer
+                .index_documents(
+                    ns.clone(),
+                    vec![Document {
+                        id: DocumentId(id.into()),
+                        fields: vec![Field::keyword("id", id), Field::text("title", title)],
+                    }],
+                )
+                .unwrap();
+            ingest.indexer.flush_namespace(&ns).unwrap();
+        };
+        write("a", "original");
+        write("b", "original");
+        write("c", "original");
+        ingest.publish_namespace(&ns).unwrap();
+        let before = shared.manifest_cloned(&ns).unwrap();
+
+        // The indexer compacts the published segments and publishes.
+        for segment in &before.segments {
+            copy_dir(
+                &before.segment_dir(&ingest.data_dir, &ns, &segment.segment_id),
+                &before.segment_dir(&compactor.data_dir, &ns, &segment.segment_id),
+            );
+        }
+        compactor
+            .indexer
+            .restore_manifest(ns.clone(), before.clone());
+        assert!(
+            compactor
+                .indexer
+                .compact_namespace_with_options(&ns, kosha_write::CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        compactor.publish_namespace(&ns).unwrap();
+        let compacted = shared.manifest_cloned(&ns).unwrap();
+        assert!(segment_set(&before).is_disjoint(&segment_set(&compacted)));
+        // What S3 hydration does on a real ingest pod.
+        for segment in &compacted.segments {
+            copy_dir(
+                &compacted.segment_dir(&compactor.data_dir, &ns, &segment.segment_id),
+                &compacted.segment_dir(&ingest.data_dir, &ns, &segment.segment_id),
+            );
+        }
+
+        // Meanwhile ingest replaced "a" and deleted "c": unpublished deletes
+        // on segments the indexer just retired.
+        write("a", "rewritten");
+        let manifest = ingest.indexer.manifest_cloned(&ns).unwrap();
+        let c: kosha_core::FilterClause =
+            serde_json::from_value(serde_json::json!({"term": {"id": "c"}})).unwrap();
+        assert_eq!(
+            ingest.indexer.delete_by_query(&ns, &manifest, &c).unwrap(),
+            1
+        );
+
+        ingest
+            .publish_namespace(&ns)
+            .expect("the rebase re-applies the deletes instead of aborting");
+        let published = ingest.hydrated_remote_manifest(&ns).unwrap().unwrap();
+        assert!(published.version > compacted.version);
+        let live: u32 = published
+            .segments
+            .iter()
+            .map(|entry| {
+                entry.doc_count
+                    - published
+                        .tombstones
+                        .get(&entry.segment_id)
+                        .map_or(0, |ids| ids.len() as u32)
+            })
+            .sum();
+        assert_eq!(live, 2, "\"a\" (new) and \"b\": no resurrected rows");
+
+        let search = |q: &str| {
+            route(
+                &format!("GET /search?ns=retarget&q={q} HTTP/1.1\r\n"),
+                &HashMap::new(),
+                b"",
+                "test",
+                &ingest,
+            )
+        };
+        let original = search("original");
+        assert!(original.contains("\"b\""), "{original}");
+        assert!(
+            !original.contains("\"a\""),
+            "old \"a\" resurrected: {original}"
+        );
+        assert!(
+            !original.contains("\"c\""),
+            "deleted \"c\" resurrected: {original}"
+        );
+        let rewritten = search("rewritten");
+        assert!(rewritten.contains("\"a\""), "{rewritten}");
     }
 
     #[test]
