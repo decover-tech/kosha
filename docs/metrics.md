@@ -66,6 +66,7 @@ plus `+Inf`.
 | `kosha_publish_phase_seconds` | histogram | `phase` | Manifest publications that committed, by phase. `upload`: uploading new segments and deletion vectors. `cas`: the control-store compare-and-swap. `total`: both. Grows with the segment count of the namespace |
 | `kosha_segments` | gauge | none | Live segments over every namespace this pod holds a manifest for, at scrape time |
 | `kosha_namespace_segments_max` | gauge | none | Live segments of this pod's namespace with the most. A steady climb during a load means compaction is not keeping up |
+| `kosha_flush_queue_depth` | gauge | none | Namespaces whose write buffer filled and that wait for a background flush worker (`KOSHA_FLUSH_WORKERS`). Persistently above zero means the workers are behind; a namespace buffering twice its flush trigger is then flushed by the writing request itself |
 
 ### Tenant limits
 

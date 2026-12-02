@@ -381,6 +381,8 @@ pub(crate) struct Scrape {
     pub namespace_segments: Vec<(String, u64)>,
     /// Allocator and process memory (#785).
     pub memory: crate::memory::MemoryStats,
+    /// Namespaces waiting for a background flush worker (#785).
+    pub flush_queue_depth: u64,
 }
 
 /// Encodes the latest [`Scrape`]. Counters only move forward (`fetch_max`)
@@ -407,6 +409,7 @@ struct ScrapeCollector {
     namespace_segments: Mutex<Vec<(String, u64)>>,
     /// Export `kosha_namespace_segments` by namespace.
     namespace_labels: bool,
+    flush_queue_depth: AtomicU64,
 }
 
 impl ScrapeCollector {
@@ -419,6 +422,8 @@ impl ScrapeCollector {
         *self.memory.lock().unwrap_or_else(|e| e.into_inner()) = s.memory;
         self.queue_depth
             .store(s.search_queue_depth, Ordering::Relaxed);
+        self.flush_queue_depth
+            .store(s.flush_queue_depth, Ordering::Relaxed);
         self.nvme_bytes.store(s.nvme_cache_bytes, Ordering::Relaxed);
         self.segment_bytes
             .store(s.segment_cache_bytes, Ordering::Relaxed);
@@ -608,6 +613,11 @@ impl Collector for ScrapeCollector {
                 "kosha_namespace_segments_max",
                 "Live segments of the namespace with the most.",
                 segments.iter().map(|(_, n)| *n).max().unwrap_or(0),
+            ),
+            (
+                "kosha_flush_queue_depth",
+                "Namespaces waiting for a background flush worker.",
+                load(&self.flush_queue_depth),
             ),
             (
                 "kosha_process_resident_bytes",
@@ -1188,6 +1198,7 @@ pub(crate) mod tests {
                 process_resident: 500,
                 process_resident_anon: 450,
             },
+            flush_queue_depth: 2,
         });
         parse_exposition(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
     }

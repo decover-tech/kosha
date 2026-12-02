@@ -2843,6 +2843,7 @@ impl AppState {
                         // retries it.
                         eprintln!("background flush of namespace {} failed: {error}", ns.0);
                     }
+                    state.flush_queue.done(&ns);
                 })
                 .expect("failed to spawn flush worker thread");
         }
@@ -7927,6 +7928,7 @@ fn handle_metrics(state: &AppState, headers: &HashMap<String, String>) -> String
         span_writes: state.span_writes.stats(),
         namespace_segments: namespace_segment_counts(state),
         memory: memory::stats(),
+        flush_queue_depth: state.flush_queue.len() as u64,
     });
     format!(
         "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: {}\r\n\r\n{body}",
@@ -9736,9 +9738,10 @@ fn index_into(
         }
     }
 
-    let (count, manifest_changed) = {
+    let (count, manifest_changed, flushed_here) = {
         let indexer = &state.indexer;
         let version_before = indexer.manifest_version(&ns);
+        let mut flushed_here = false;
         let (count, needs_flush) = match indexer.index_documents_deferred(ns.clone(), documents) {
             Ok(outcome) => outcome,
             // A rejected document (e.g. a vector of the wrong dimension
@@ -9761,10 +9764,11 @@ fn index_into(
                 if let Err(e) = indexer.flush_for_write(&ns) {
                     return Err(write_error(state, &ns, "indexing error", &e));
                 }
+                flushed_here = true;
             }
         }
         let manifest_changed = indexer.manifest_version(&ns) != version_before;
-        (count, manifest_changed)
+        (count, manifest_changed, flushed_here)
     };
 
     // Ensure namespace is registered in the controller.
@@ -9777,9 +9781,20 @@ fn index_into(
     // write survives restarts (explicit flushes go through publish_namespace too).
     // A write that flushed nothing only publishes when no publication is
     // running: its records are already durable in the WAL (#785).
+    //
+    // With flush workers running, a manifest that moved during a write the
+    // write did not flush itself moved because a worker's flush landed
+    // meanwhile (that worker publishes it), or because the write rewrote a
+    // segment on an id collision. Either way a queued pass publishes it;
+    // publishing here would queue the write on the publication lock behind
+    // the worker, the stall #785 removed (seen in the bulk-load bench as
+    // 7.4 s writes).
     let publishing = Instant::now();
-    let published = if manifest_changed {
+    let published = if flushed_here || (manifest_changed && !state.flush_queue.active()) {
         state.publish_namespace(&ns)
+    } else if manifest_changed {
+        state.flush_queue.push(&ns);
+        Ok(())
     } else if state.indexer.manifest_version(&ns).is_some() {
         state.publish_namespace_if_idle(&ns)
     } else {
@@ -18983,6 +18998,75 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(published_segments(&state, "bg"), 1);
+    }
+
+    /// #785: with flush workers running, a write whose manifest moved
+    /// without it flushing (a segment rewrite on an id collision here; a
+    /// worker's flush landing mid-write in a bulk load) leaves the
+    /// publication to a worker instead of queueing on the namespace's
+    /// publication lock. In the bulk-load bench such writes took 7.4 s.
+    #[test]
+    fn a_write_does_not_wait_on_a_publication_it_did_not_cause() {
+        let docs = |n: usize| -> Vec<Document> {
+            (0..n)
+                .map(|i| Document {
+                    id: DocumentId(format!("d{i}")),
+                    fields: vec![Field::text("text", "hello")],
+                })
+                .collect()
+        };
+        let state = Arc::new(test_state());
+        let threshold = state.indexer.flush_triggers().0;
+        state.spawn_flush_workers();
+        let ns = NamespaceId("moved".into());
+        index_into(&state, &ns, docs(threshold)).unwrap();
+        let start = Instant::now();
+        while published_segments(&state, "moved") == 0
+            || state.indexer.pending_doc_count(&ns) > 0
+            || !state.flush_queue.idle()
+        {
+            assert!(start.elapsed() < Duration::from_secs(20), "never flushed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let before = state.indexer.manifest_version(&ns);
+
+        // Hold the publication lock, as a worker mid-publication would.
+        let lock = state.publication_lock(&ns);
+        let held = lock.lock().unwrap();
+        let writer = {
+            let (state, ns) = (Arc::clone(&state), ns.clone());
+            std::thread::spawn(move || index_into(&state, &ns, docs(1)))
+        };
+        let start = Instant::now();
+        while !writer.is_finished() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the write waited on the publication lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(writer.join().unwrap().unwrap(), 1);
+        assert_ne!(
+            state.indexer.manifest_version(&ns),
+            before,
+            "the overwrite rewrote a segment"
+        );
+        drop(held);
+
+        // A worker publishes the rewrite.
+        let start = Instant::now();
+        while state
+            .controller
+            .lock()
+            .unwrap()
+            .manifest_cloned(&ns)
+            .map(|m| m.version)
+            != state.indexer.manifest_version(&ns)
+            || !state.flush_queue.idle()
+        {
+            assert!(start.elapsed() < Duration::from_secs(20), "never published");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// #241: a buffer below `KOSHA_FLUSH_THRESHOLD` becomes visible once it

@@ -10,9 +10,11 @@
 //! buffered writes, #255). `KOSHA_FLUSH_WORKERS` threads drain the queue,
 //! each running the same flush-and-publish as the idle-flush timer.
 //!
-//! A namespace is queued at most once at a time; a flush takes everything
-//! buffered when it runs, so writes that arrive meanwhile ride it or queue
-//! the namespace again. Backpressure: a write that finds its namespace
+//! A namespace is queued at most once at a time, and at most one worker
+//! flushes it at a time: a namespace queued again while its flush runs
+//! waits for that flush to finish, then gets one more. A flush takes
+//! everything buffered when it runs, so writes that arrive meanwhile ride
+//! it or queue the namespace again. Backpressure: a write that finds its namespace
 //! already buffering [`BACKLOG_FACTOR`] times the flush trigger flushes
 //! synchronously, as before, so a loader that outruns the workers slows
 //! down instead of growing the buffer until `KOSHA_MAX_UNINDEXED_*` refuses
@@ -56,6 +58,8 @@ pub(crate) struct FlushQueue {
 struct Queued {
     order: VecDeque<NamespaceId>,
     members: HashSet<NamespaceId>,
+    /// Namespaces a worker is flushing now.
+    running: HashSet<NamespaceId>,
 }
 
 impl FlushQueue {
@@ -79,21 +83,39 @@ impl FlushQueue {
         }
     }
 
-    /// The next namespace to flush; blocks until there is one.
+    /// The oldest queued namespace no worker is flushing, claimed for the
+    /// caller; blocks until there is one. Pair with [`FlushQueue::done`].
     pub(crate) fn pop(&self) -> NamespaceId {
-        let mut queued = self
-            .ready
-            .wait_while(self.queue.lock().unwrap(), |q| q.order.is_empty())
-            .unwrap();
-        let namespace = queued.order.pop_front().expect("queue not empty");
-        queued.members.remove(&namespace);
-        namespace
+        let mut queued = self.queue.lock().unwrap();
+        loop {
+            let running = &queued.running;
+            if let Some(i) = queued.order.iter().position(|ns| !running.contains(ns)) {
+                let namespace = queued.order.remove(i).expect("index in range");
+                queued.members.remove(&namespace);
+                queued.running.insert(namespace.clone());
+                return namespace;
+            }
+            queued = self.ready.wait(queued).unwrap();
+        }
     }
 
-    /// Namespaces waiting.
-    #[cfg(test)]
+    /// The worker that popped `namespace` finished flushing it.
+    pub(crate) fn done(&self, namespace: &NamespaceId) {
+        self.queue.lock().unwrap().running.remove(namespace);
+        // A request for `namespace` made during the flush may be waiting.
+        self.ready.notify_all();
+    }
+
+    /// Namespaces waiting (`kosha_flush_queue_depth`).
     pub(crate) fn len(&self) -> usize {
         self.queue.lock().unwrap().order.len()
+    }
+
+    /// Tests: nothing queued and no flush running.
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> bool {
+        let queued = self.queue.lock().unwrap();
+        queued.order.is_empty() && queued.running.is_empty()
     }
 }
 
@@ -119,10 +141,35 @@ mod tests {
         queue.push(&a);
         assert_eq!(queue.len(), 2);
         assert_eq!(queue.pop(), a);
+        queue.done(&a);
         queue.push(&a);
         assert_eq!(queue.pop(), b);
         assert_eq!(queue.pop(), a);
         assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn a_namespace_queued_during_its_flush_waits_for_that_flush() {
+        let queue = std::sync::Arc::new(FlushQueue::default());
+        let (a, b) = (NamespaceId("t/a".into()), NamespaceId("t/b".into()));
+        queue.push(&a);
+        assert_eq!(queue.pop(), a);
+        // `a` is queued again while a worker still flushes it; another
+        // worker takes `b` and must not take `a` until `done`.
+        queue.push(&a);
+        queue.push(&b);
+        assert_eq!(queue.pop(), b);
+        let second = {
+            let queue = queue.clone();
+            std::thread::spawn(move || queue.pop())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!second.is_finished(), "took a namespace mid-flush");
+        queue.done(&a);
+        assert_eq!(second.join().unwrap(), a);
+        queue.done(&a);
+        queue.done(&b);
+        assert!(queue.idle());
     }
 
     #[test]
