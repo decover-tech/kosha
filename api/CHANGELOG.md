@@ -56,6 +56,9 @@ Phase T OpenSearch application compatibility.
   are answered `acknowledged: false` (not applied); open/close are no-ops.
   Creating, deleting and changing an index needs the admin scope, as
   `POST /v1/namespaces` does (#722).
+- `source_includes` / `source_excludes` entries may use `*` wildcards
+  (`meta.*`, `*_at`), as OpenSearch `_source` filters do; before, they matched
+  field names literally (#722).
 
 ## [1.4.1]
 

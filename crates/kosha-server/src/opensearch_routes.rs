@@ -203,6 +203,15 @@ pub(crate) fn route(
             )))
         }
         Op::Msearch => respond(200, &msearch(&index, body, tenant, state)),
+        Op::IndexDoc | Op::Create | Op::DeleteDoc | Op::Update
+            if unchecked_precondition(&params).is_some() =>
+        {
+            error_response(&bad_request(format!(
+                "unsupported by Kosha: [{}]; Kosha keeps no sequence numbers or versions to \
+                 check, so nothing was written",
+                unchecked_precondition(&params).unwrap_or_default()
+            )))
+        }
         Op::IndexDoc | Op::Create => done(body_json(body).and_then(|b| {
             let create = op == Op::Create || params.get("op_type") == Some(&json!("create"));
             docs::index_doc(&index, &id, &b, create, &params, tenant, state)
@@ -303,6 +312,22 @@ fn respond(status: u16, body: &Value) -> String {
     )
 }
 
+/// A `_doc` / `_mget` read with `refresh` flushes the index first, so it
+/// needs the write scope a `_refresh` does.
+pub(crate) fn read_flushes(op: Op, path: &str) -> bool {
+    matches!(op, Op::GetDoc | Op::Mget)
+        && crate::opensearch_docs::wants_refresh(&query_params(path))
+}
+
+/// An optimistic-concurrency parameter of a document write. Kosha keeps
+/// no sequence numbers or versions, so the write is refused rather than
+/// applied without its precondition.
+fn unchecked_precondition(params: &Map<String, Value>) -> Option<&'static str> {
+    ["if_seq_no", "if_primary_term", "version", "version_type"]
+        .into_iter()
+        .find(|k| params.contains_key(*k))
+}
+
 /// What `GET /` answers in OpenSearch; clients read `version.number`.
 fn info() -> Value {
     json!({
@@ -325,7 +350,7 @@ pub(crate) fn body_json(body: &[u8]) -> Result<Map<String, Value>, OsError> {
 }
 
 /// URL query parameters, as the values OpenSearch's body would carry.
-fn query_params(path: &str) -> Map<String, Value> {
+pub(crate) fn query_params(path: &str) -> Map<String, Value> {
     let mut out = Map::new();
     let Some((_, query)) = path.split_once('?') else {
         return out;

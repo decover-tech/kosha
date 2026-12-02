@@ -162,7 +162,7 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
             op => scoped(
                 if op.admin() {
                     Admin
-                } else if op.writes() {
+                } else if op.writes() || crate::opensearch_routes::read_flushes(op, path) {
                     Write
                 } else {
                     Read
@@ -365,6 +365,14 @@ mod tests {
         ("POST", "/opensearch/_flush", Scope::Write),
         ("POST", "/opensearch/docs/_close", Scope::Admin),
         ("POST", "/opensearch/docs/_open", Scope::Admin),
+        ("GET", "/opensearch/docs/_doc/d1?refresh=true", Scope::Write),
+        ("GET", "/opensearch/docs/_mget?refresh", Scope::Write),
+        ("GET", "/opensearch/docs/_doc/d1?refresh=false", Scope::Read),
+        (
+            "HEAD",
+            "/opensearch/docs/_doc/d1?refresh=true",
+            Scope::Write,
+        ),
         ("POST", "/v1/namespaces/docs/read", Scope::Read),
         ("POST", "/v1/namespaces/docs/exists", Scope::Read),
         ("GET", "/v1/namespaces/docs/schema", Scope::Read),
