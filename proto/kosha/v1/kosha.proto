@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.5.0"
+    version: "1.6.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -4342,6 +4342,40 @@ message GetStatsResponse {
   optional BranchLineage branch = 13;
   // With the dashboard on (#214).
   repeated google.protobuf.Struct recent_queries = 14;
+  // Writer pods (#785): this process's flush passes and manifest
+  // publications of the namespace since it started.
+  optional NamespaceIngestStats ingest = 15;
+}
+
+// A writer pod's write-path figures for one namespace since it started (#785).
+message NamespaceIngestStats {
+  // Flush passes that wrote segments, the segments and documents they wrote,
+  // and the last pass's time (before publication).
+  int64 flushes = 1 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+  int64 flushed_segments = 2 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+  int64 flushed_documents = 3 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+  double last_flush_ms = 4;
+  // Manifest publications that committed: count, last and slowest time
+  // (upload + compare-and-swap), and the segments in the last one.
+  int64 publishes = 5 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+  double last_publish_ms = 6;
+  double max_publish_ms = 7;
+  int64 last_publish_segments = 8 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
 }
 
 message ShardStats {
