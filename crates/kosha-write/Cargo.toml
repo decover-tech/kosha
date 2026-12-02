@@ -15,6 +15,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 crc32c = "0.6"
 uuid = { version = "1", features = ["v4"] }
+zstd = "0.13"
 # Named failpoints on the durability path (#257). The macros compile to
 # nothing unless the `failpoints` feature is on, and even then every point
 # is inert until a test configures it.
@@ -55,4 +56,8 @@ harness = false
 
 [[bench]]
 name = "s3_wal_ack"
+harness = false
+
+[[bench]]
+name = "ingest_throughput"
 harness = false

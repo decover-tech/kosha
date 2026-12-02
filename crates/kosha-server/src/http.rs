@@ -831,7 +831,7 @@ async fn answer(
     };
 
     let (parts, body) = request.into_parts();
-    let body = match tokio::time::timeout(
+    let raw_body = match tokio::time::timeout(
         config.io_timeout,
         Limited::new(body, config.max_body_bytes).collect(),
     )
@@ -857,6 +857,59 @@ async fn answer(
         }
     };
 
+    // Optional request body decompression (`Content-Encoding: zstd` or `gzip`,
+    // Phase V.1). Bounded by `config.max_body_bytes` so a compressed payload
+    // cannot expand past the server's body limit.
+    let content_encoding = parts
+        .headers
+        .get(hyper::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase());
+    let body = match content_encoding.as_deref() {
+        None | Some("") | Some("identity") => raw_body.to_vec(),
+        Some("zstd") => match decode_bounded_zstd(&raw_body, config.max_body_bytes) {
+            Ok(decoded) => decoded,
+            Err(DecodeBodyError::TooLarge) => {
+                return too_large(
+                    config.max_body_bytes as u64 + 1,
+                    config.max_body_bytes,
+                    request_id,
+                );
+            }
+            Err(DecodeBodyError::Invalid(msg)) => {
+                return Response::error_code_with_id(
+                    ErrorCode::InvalidArgument,
+                    &format!("invalid zstd request body: {msg}"),
+                    request_id,
+                );
+            }
+        },
+        Some("gzip") => match decode_bounded_gzip(&raw_body, config.max_body_bytes) {
+            Ok(decoded) => decoded,
+            Err(DecodeBodyError::TooLarge) => {
+                return too_large(
+                    config.max_body_bytes as u64 + 1,
+                    config.max_body_bytes,
+                    request_id,
+                );
+            }
+            Err(DecodeBodyError::Invalid(msg)) => {
+                return Response::error_code_with_id(
+                    ErrorCode::InvalidArgument,
+                    &format!("invalid gzip request body: {msg}"),
+                    request_id,
+                );
+            }
+        },
+        Some(other) => {
+            return Response::error_code_with_id(
+                ErrorCode::InvalidArgument,
+                &format!("unsupported content-encoding {other:?}; supported: zstd, gzip, identity"),
+                request_id,
+            );
+        }
+    };
+
     let mut headers = HashMap::with_capacity(parts.headers.len());
     for (name, value) in &parts.headers {
         headers.insert(
@@ -878,7 +931,7 @@ async fn answer(
             |pq| pq.as_str().to_string(),
         ),
         headers,
-        body: body.to_vec(),
+        body,
     };
     let handler = Arc::clone(&shared.handler);
     let job = tokio::task::spawn_blocking(move || {
@@ -892,6 +945,41 @@ async fn answer(
             Response::error_code_with_id(ErrorCode::Internal, "internal error", request_id)
         }
     }
+}
+
+#[derive(Debug)]
+enum DecodeBodyError {
+    TooLarge,
+    Invalid(String),
+}
+
+fn read_bounded(
+    mut reader: impl std::io::Read,
+    max_bytes: usize,
+) -> Result<Vec<u8>, DecodeBodyError> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let limit = max_bytes.saturating_add(1) as u64;
+    reader
+        .by_ref()
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| DecodeBodyError::Invalid(e.to_string()))?;
+    if out.len() > max_bytes {
+        return Err(DecodeBodyError::TooLarge);
+    }
+    Ok(out)
+}
+
+fn decode_bounded_zstd(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, DecodeBodyError> {
+    let decoder = zstd::stream::read::Decoder::new(raw)
+        .map_err(|e| DecodeBodyError::Invalid(e.to_string()))?;
+    read_bounded(decoder, max_bytes)
+}
+
+fn decode_bounded_gzip(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, DecodeBodyError> {
+    let decoder = flate2::read::GzDecoder::new(raw);
+    read_bounded(decoder, max_bytes)
 }
 
 fn too_large(len: u64, max: usize, request_id: &str) -> Response {
@@ -1591,5 +1679,30 @@ mod tests {
         // And a client that does not trust the server's CA never connects.
         let untrusting = client(None, &other.ca);
         assert!(status(&untrusting, "/v1/thing").is_err());
+    }
+
+    #[test]
+    fn decode_bounded_zstd_and_gzip_enforce_body_limit() {
+        use std::io::Write;
+
+        let payload = br#"{"documents":[{"id":"d1","fields":[{"name":"body","field_type":"Text","value":"hello compressed kosha"}]}]}"#;
+
+        let zstd_bytes = zstd::bulk::compress(payload, 1).unwrap();
+        let decoded = decode_bounded_zstd(&zstd_bytes, payload.len()).unwrap();
+        assert_eq!(decoded, payload);
+        assert!(matches!(
+            decode_bounded_zstd(&zstd_bytes, payload.len() - 1),
+            Err(DecodeBodyError::TooLarge)
+        ));
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(payload).unwrap();
+        let gzip_bytes = gz.finish().unwrap();
+        let decoded_gz = decode_bounded_gzip(&gzip_bytes, payload.len()).unwrap();
+        assert_eq!(decoded_gz, payload);
+        assert!(matches!(
+            decode_bounded_gzip(&gzip_bytes, payload.len() - 1),
+            Err(DecodeBodyError::TooLarge)
+        ));
     }
 }

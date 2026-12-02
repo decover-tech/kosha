@@ -785,10 +785,27 @@ pub fn handle_internal_unindexed(namespace: &str, query: &str, state: &AppState)
         }
     }
     let namespace = NamespaceId(namespace.to_string());
-    match state
-        .indexer
-        .unindexed_tail(&namespace, manifest_version, if_none_match.as_deref())
-    {
+    let first =
+        state
+            .indexer
+            .unindexed_tail(&namespace, manifest_version, if_none_match.as_deref());
+    // #756 / Phase V.1: if an indexer published a newer manifest ahead of this
+    // ingest pod (`requested > local`), rebase the write manifest on demand so
+    // strong reads succeed immediately instead of stalling 2 s and falling back
+    // to eventual consistency.
+    let result = match first {
+        Ok(Some(ref tail))
+            if tail.stale
+                && manifest_version.is_some_and(|wanted| wanted > tail.manifest_version) =>
+        {
+            let _ = state.refresh_write_manifest(&namespace);
+            state
+                .indexer
+                .unindexed_tail(&namespace, manifest_version, if_none_match.as_deref())
+        }
+        other => other,
+    };
+    match result {
         Ok(Some(tail)) => crate::json_ok(&tail),
         Ok(None) => crate::api_error(
             crate::ErrorCode::NotFound,

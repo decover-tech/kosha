@@ -49,7 +49,7 @@ every caller in the group. A lone writer never waits for the window.
 | Setting | Value | Source |
 | --- | --- | --- |
 | Group-commit window | 2 ms | `crates/kosha-write/src/wal.rs` (`GroupCommitConfig::default`), override `KOSHA_WAL_GROUP_COMMIT_MS` |
-| Group-commit size cut | 4 MiB | `crates/kosha-write/src/wal.rs` (`GroupCommitConfig::default`), override `KOSHA_WAL_GROUP_COMMIT_BYTES` |
+| Group-commit size cut | 16 MiB | `crates/kosha-write/src/wal.rs` (`GroupCommitConfig::default`), override `KOSHA_WAL_GROUP_COMMIT_BYTES` |
 | S3 WAL PUT timeout | 10 s | `crates/kosha-server/src/s3_wal.rs` (`timeout_from_env`), override `KOSHA_WAL_S3_TIMEOUT_MS` |
 
 Ack latency:
