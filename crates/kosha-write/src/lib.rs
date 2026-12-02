@@ -3,15 +3,18 @@ pub mod object_wal;
 pub mod wal;
 pub mod write_stats;
 
+#[cfg(test)]
+mod bulk_tests;
+
 pub use compaction::{
     needs_compaction, plan_merge_group, tombstone_heavy_segments, tombstone_ratio, CompactMode,
     CompactOptions, CompactResult, CompactionPolicy, MergePlan,
 };
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use kosha_core::gc::CommittedRefs;
@@ -26,6 +29,11 @@ use compaction::select_merge_inputs;
 #[derive(Clone)]
 struct NamespaceBuffer {
     documents: Vec<Document>,
+    /// Approximate bytes ([`approx_document_bytes`]) added to `documents`
+    /// since a flush last took them: the `KOSHA_FLUSH_BYTES` trigger
+    /// (#785). Not reduced when a buffered copy is replaced, so it may
+    /// overestimate, which only flushes a little early.
+    approx_bytes: u64,
     segment_counter: u64,
     segment_prefix: String,
     bm25_params: Bm25Params,
@@ -56,6 +64,14 @@ struct NamespaceState {
     /// Distinguishes "unknown namespace" from "empty namespace".
     known: bool,
     wal_sequence: u64,
+    /// LSNs of writes queued in the WAL whose documents are not in the
+    /// buffer yet (#785). `index_documents` releases `writes` while its
+    /// group commit is in flight, so concurrent writers share one PUT;
+    /// each then applies its documents in LSN order (lowest first, see
+    /// [`NamespaceHandle::applied`]), so the buffer agrees with what WAL
+    /// replay would rebuild. Anything else that takes `writes` waits for
+    /// this to drain first ([`Indexer::lock_writes`]).
+    inflight: BTreeSet<u64>,
     flushing_ids: HashSet<DocumentId>,
     /// The documents of the flush round in progress (#255): taken out of
     /// the buffer but not yet in a committed segment, so still part of the
@@ -261,6 +277,12 @@ pub fn approx_document_bytes(doc: &Document) -> u64 {
     (doc.id.0.len() + fields) as u64
 }
 
+/// Default `KOSHA_FLUSH_BYTES` (#785): a namespace buffer is flushed once
+/// it holds about this many bytes, whatever its document count, so a bulk
+/// load of large (vector) documents cuts bounded segments and bounds the
+/// buffer's memory.
+pub const DEFAULT_FLUSH_BYTES: u64 = 64 * 1024 * 1024;
+
 /// What [`Indexer::rebase_onto`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RebaseOutcome {
@@ -326,6 +348,7 @@ impl NamespaceState {
             id_index: None,
             known: false,
             wal_sequence: 0,
+            inflight: BTreeSet::new(),
             flushing_ids: HashSet::new(),
             flushing_docs: Vec::new(),
             tail_epoch: 0,
@@ -401,8 +424,14 @@ pub struct LocalNamespace {
 
 struct NamespaceHandle {
     mutation: Mutex<()>,
+    /// Orders writes to the namespace. `index_documents` holds it only to
+    /// validate a batch and queue its WAL record, not across the WAL
+    /// commit (#785); every other holder drains in-flight writes first.
     writes: Mutex<()>,
     state: Mutex<NamespaceState>,
+    /// Signalled (with `state`) whenever an LSN leaves
+    /// [`NamespaceState::inflight`].
+    applied: Condvar,
     /// At most one compaction in flight per namespace. Held across merge I/O
     /// while `state` is released (DESIGN.md §7.1).
     compact: Mutex<()>,
@@ -467,6 +496,27 @@ struct NamespaceHandle {
     vector_dims: Mutex<Option<HashMap<VectorDimKey, usize>>>,
 }
 
+/// An `index_documents` write queued in the WAL whose documents are not
+/// applied yet (#785): its LSN in [`NamespaceState::inflight`], removed (and
+/// the next writer woken) when this is dropped.
+struct InflightWrite<'a> {
+    handle: &'a NamespaceHandle,
+    lsn: u64,
+}
+
+impl Drop for InflightWrite<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .handle
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.inflight.remove(&self.lsn);
+        drop(state);
+        self.handle.applied.notify_all();
+    }
+}
+
 /// Bounded counting semaphore backing `NamespaceHandle::writer_slots`. Not a
 /// general-purpose primitive — small and specific to bounding concurrent
 /// `SegmentWriter`s for one namespace's flush round.
@@ -526,6 +576,10 @@ pub struct DeleteOutcome {
 pub struct Indexer {
     data_dir: PathBuf,
     flush_threshold: usize,
+    /// A write that leaves this many approximate bytes buffered (since the
+    /// last flush) triggers a flush, whatever the document count
+    /// (`KOSHA_FLUSH_BYTES`, #785). `0` disables the byte trigger.
+    flush_bytes: u64,
     bm25_params: Bm25Params,
     /// Write-Ahead Log for durability (single or striped across namespaces, Phase V.2)
     wal: crate::wal::StripedWalWriter,
@@ -639,6 +693,7 @@ impl Indexer {
         let idx = Self {
             data_dir,
             flush_threshold: 1000,
+            flush_bytes: DEFAULT_FLUSH_BYTES,
             bm25_params: Bm25Params::default(),
             wal,
             wal_enabled: true,
@@ -683,6 +738,11 @@ impl Indexer {
             &self.bm25_params,
         );
         buf.documents.retain(|doc| !deleted.contains(&doc.id));
+        buf.approx_bytes += record
+            .documents
+            .iter()
+            .map(approx_document_bytes)
+            .sum::<u64>();
         buf.documents.extend(record.documents.clone());
         buf.documents = dedupe_documents_last_wins(std::mem::take(&mut buf.documents));
     }
@@ -711,6 +771,29 @@ impl Indexer {
     pub fn with_flush_threshold(mut self, threshold: usize) -> Self {
         self.flush_threshold = threshold;
         self
+    }
+
+    /// Flush once a namespace buffers `bytes` approximate bytes, whatever
+    /// its document count (`KOSHA_FLUSH_BYTES`). `0` disables it.
+    pub fn with_flush_bytes(mut self, bytes: u64) -> Self {
+        self.flush_bytes = bytes;
+        self
+    }
+
+    /// Lock `writes` for anything other than an `index_documents` append,
+    /// after the appends already queued have landed in the buffer (#785).
+    /// Holding `writes` stops new ones from being queued, so this waits at
+    /// most one group commit.
+    fn lock_writes(handle: &NamespaceHandle) -> MutexGuard<'_, ()> {
+        let writes = handle.writes.lock().unwrap();
+        let state = handle.state.lock().unwrap();
+        drop(
+            handle
+                .applied
+                .wait_while(state, |state| !state.inflight.is_empty())
+                .unwrap(),
+        );
+        writes
     }
 
     /// Enable buffered upserts (Phase V.1): ID-colliding writes stay in the
@@ -760,6 +843,7 @@ impl Indexer {
                     mutation: Mutex::new(()),
                     writes: Mutex::new(()),
                     state: Mutex::new(NamespaceState::new()),
+                    applied: Condvar::new(),
                     compact: Mutex::new(()),
                     writer_slots: WriterSlots::new(self.max_concurrent_flush_writers),
                     flush_coord: Mutex::new(FlushCoord {
@@ -814,6 +898,7 @@ impl Indexer {
             };
             state.buffer = Some(NamespaceBuffer {
                 documents: Vec::new(),
+                approx_bytes: 0,
                 segment_counter: counter,
                 segment_prefix: format!(
                     "{}-{}",
@@ -850,7 +935,7 @@ impl Indexer {
     ) -> Result<DeleteOutcome, KoshaError> {
         filter.check_indexed(&manifest.analysis_config())?;
         let handle = self.ns_handle(namespace);
-        let _writes = handle.writes.lock().unwrap();
+        let _writes = Self::lock_writes(&handle);
         if self.needs_recovery_hydration(namespace) {
             self.flush_namespace(namespace)?;
         }
@@ -1404,8 +1489,18 @@ impl Indexer {
         }
 
         let ids: Vec<DocumentId> = documents.iter().map(|doc| doc.id.clone()).collect();
-        let id_set: HashSet<&DocumentId> = ids.iter().collect();
         let handle = self.ns_handle(&namespace);
+        let wal = self.wal.stripe_for(&namespace);
+        // Encode (and compress) the WAL record before taking any lock: it
+        // is the CPU-heavy part of an append, and concurrent writers to
+        // one namespace would otherwise take turns at it.
+        let (documents, encoded) = if self.wal_enabled {
+            let record = kosha_core::WalRecord::new(namespace.clone(), documents);
+            let encoded = wal.encode(&record);
+            (record.documents, Some(encoded))
+        } else {
+            (documents, None)
+        };
 
         let waited = Instant::now();
         let writes = handle.writes.lock().unwrap();
@@ -1417,73 +1512,125 @@ impl Indexer {
         self.check_vector_dims(&namespace, &handle, &documents)?;
         self.ensure_id_index(&namespace, &handle)?;
 
-        // `needs_flush` is decided under `state` but acted on after it's
-        // released — flush_namespace re-acquires state itself for its own
-        // (much shorter) phase 1. Calling the old synchronous
-        // flush_namespace_in from here would hold this lock across the
-        // segment-write I/O, exactly the contention issue #176 fixes.
-        let needs_flush = loop {
+        let mut state = loop {
             self.ensure_id_index(&namespace, &handle)?;
-            let mut state = handle.state.lock().unwrap();
-            if state.id_index.is_none() {
-                continue;
+            let state = handle.state.lock().unwrap();
+            if state.id_index.is_some() {
+                break state;
             }
-            let mut collides =
-                Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)?;
-            if collides && !self.buffered_upserts {
-                drop(state);
-                drop(writes);
-                return self.upsert_documents(namespace, documents, false);
-            }
-
-            if self.wal_enabled {
-                // The append (an fsync, or an S3 PUT in s3 mode) runs with
-                // the state lock released, so searches and flushes of this
-                // namespace never wait on it; `writes` still orders it
-                // against other writes here.
-                drop(state);
-                let appending = Instant::now();
-                let lsn = self.wal.append(&namespace, &documents)?;
-                self.observe_stage(&namespace, write_stats::WriteStage::WalAppend, appending);
-                state = handle.state.lock().unwrap();
-                state.wal_sequence = state.wal_sequence.max(lsn);
-                // A flush may have taken a buffered copy of one of these
-                // ids meanwhile. The record is durable (replay is
-                // last-write-wins), so either publish through the upsert path
-                // or mark buffered upserts pending for the next flush pass.
-                if Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)? {
-                    if !self.buffered_upserts {
-                        drop(state);
-                        drop(writes);
-                        return self.upsert_documents(namespace, documents, false);
-                    }
-                    collides = true;
-                }
-            }
-
-            if collides {
-                state.buffered_upserts_pending = true;
-            }
-            if let Some(buf) = state.buffer.as_mut() {
-                buf.documents.retain(|doc| !id_set.contains(&doc.id));
-            }
-            state.known = true;
-            state.tail_epoch += 1;
-            let flush_threshold = self.flush_threshold;
-            let buf = Self::buffer_mut_in(
-                &mut state,
-                namespace.clone(),
-                &self.data_dir,
-                &self.bm25_params,
-            );
-            buf.documents.extend(documents);
-            break buf.documents.len() >= flush_threshold;
         };
+        let collides = Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)?;
+        if collides && !self.buffered_upserts {
+            drop(state);
+            drop(writes);
+            return self.upsert_documents(namespace, documents, false);
+        }
+        let Some(encoded) = encoded else {
+            drop(writes);
+            let needs_flush = self.apply_indexed(&mut state, &namespace, documents, collides);
+            drop(state);
+            return self.finish_index(&namespace, needs_flush, count);
+        };
+
+        // Group commit (#785): take this write's place in the WAL order
+        // under `writes`, then release every lock while the commit (an
+        // fsync, or an S3 PUT in s3 mode) is in flight. Concurrent writers
+        // to this namespace, not just to others, then share one commit
+        // instead of paying a full round trip each in turn. The documents
+        // stay out of the buffer, invisible, until the record is durable,
+        // and writers apply in LSN order, so the buffer always matches
+        // what WAL replay would rebuild.
+        let lsn = wal.enqueue(encoded);
+        state.inflight.insert(lsn);
+        // Leaves `inflight` when dropped, on every path out (an error or a
+        // panic included), so a failed write never blocks later ones.
+        let inflight = InflightWrite {
+            handle: &handle,
+            lsn,
+        };
+        drop(state);
         drop(writes);
+        let appending = Instant::now();
+        let durable = wal.wait_durable(lsn);
+        self.observe_stage(&namespace, write_stats::WriteStage::WalAppend, appending);
+        let mut state = handle
+            .applied
+            .wait_while(handle.state.lock().unwrap(), |state| {
+                state.inflight.first() != Some(&lsn)
+            })
+            .unwrap();
+        let applied = durable.and_then(|_| {
+            state.wal_sequence = state.wal_sequence.max(lsn);
+            // A flush may have taken a buffered copy of one of these ids
+            // meanwhile. The record is durable (replay is last-write-wins),
+            // so either publish through the upsert path or mark buffered
+            // upserts pending for the next flush pass.
+            Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)
+        });
+        let mut documents = Some(documents);
+        let outcome = match applied {
+            Ok(true) if !self.buffered_upserts => Ok(None),
+            Ok(collides_now) => Ok(Some(self.apply_indexed(
+                &mut state,
+                &namespace,
+                documents.take().unwrap_or_default(),
+                collides || collides_now,
+            ))),
+            Err(error) => Err(error),
+        };
+        drop(state);
+        drop(inflight);
+        match (outcome?, documents) {
+            (Some(needs_flush), _) => self.finish_index(&namespace, needs_flush, count),
+            // Out of `inflight` first: the upsert path drains it.
+            (None, documents) => {
+                self.upsert_documents(namespace, documents.unwrap_or_default(), false)
+            }
+        }
+    }
+
+    /// Put an acknowledged batch into the namespace buffer; whether the
+    /// buffer is now due for a flush (`flush_threshold` documents or
+    /// `flush_bytes` bytes).
+    fn apply_indexed(
+        &self,
+        state: &mut NamespaceState,
+        namespace: &NamespaceId,
+        documents: Vec<Document>,
+        collides: bool,
+    ) -> bool {
+        if collides {
+            state.buffered_upserts_pending = true;
+        }
+        let id_set: HashSet<&DocumentId> = documents.iter().map(|doc| &doc.id).collect();
+        if let Some(buf) = state.buffer.as_mut() {
+            buf.documents.retain(|doc| !id_set.contains(&doc.id));
+        }
+        drop(id_set);
+        state.known = true;
+        state.tail_epoch += 1;
+        let added: u64 = documents.iter().map(approx_document_bytes).sum();
+        let buf = Self::buffer_mut_in(state, namespace.clone(), &self.data_dir, &self.bm25_params);
+        buf.documents.extend(documents);
+        buf.approx_bytes += added;
+        buf.documents.len() >= self.flush_threshold
+            || (self.flush_bytes > 0 && buf.approx_bytes >= self.flush_bytes)
+    }
+
+    /// `needs_flush` is decided under `state` but acted on after it's
+    /// released: flush_namespace re-acquires state itself for its own
+    /// (much shorter) phase 1. Holding it across the segment-write I/O is
+    /// exactly the contention issue #176 fixes.
+    fn finish_index(
+        &self,
+        namespace: &NamespaceId,
+        needs_flush: bool,
+        count: usize,
+    ) -> Result<usize, KoshaError> {
         if needs_flush {
             let flushing = Instant::now();
-            let flushed = self.flush_namespace(&namespace);
-            self.observe_stage(&namespace, write_stats::WriteStage::Flush, flushing);
+            let flushed = self.flush_namespace(namespace);
+            self.observe_stage(namespace, write_stats::WriteStage::Flush, flushing);
             flushed?;
         }
         Ok(count)
@@ -1601,7 +1748,7 @@ impl Indexer {
         let documents = dedupe_documents_last_wins(documents);
         let count = documents.len();
         let handle = self.ns_handle(&namespace);
-        let _writes = handle.writes.lock().unwrap();
+        let _writes = Self::lock_writes(&handle);
         Self::refuse_sharded_root(&handle, &namespace)?;
         // Recovery must be resolved before assigning a new operation order.
         if self.needs_recovery_hydration(&namespace) {
@@ -1857,7 +2004,7 @@ impl Indexer {
         records: &[(u64, kosha_core::WalRecord)],
     ) -> Result<bool, KoshaError> {
         let handle = self.ns_handle(namespace);
-        let _writes = handle.writes.lock().unwrap();
+        let _writes = Self::lock_writes(&handle);
         Self::refuse_sharded_root(&handle, namespace)?;
         let applied = {
             let mut state = handle.state.lock().unwrap();
@@ -2266,6 +2413,7 @@ impl Indexer {
         let n_chunks = (total / min_docs_per_writer).clamp(1, max_writers);
 
         let docs = dedupe_documents_last_wins(std::mem::take(&mut buf.documents));
+        buf.approx_bytes = 0;
         let bm25_params = buf.bm25_params.clone();
         let ns_prefix = &buf.segment_prefix;
 
@@ -2300,6 +2448,7 @@ impl Indexer {
                 return Ok(());
             }
             let docs = dedupe_documents_last_wins(std::mem::take(&mut buf.documents));
+            buf.approx_bytes = 0;
             let seg_id = SegmentId(format!(
                 "{}-{:06x}",
                 buf.segment_prefix, buf.segment_counter
@@ -2947,7 +3096,7 @@ impl Indexer {
         let handle = self.ns_handle(namespace);
         // The order every writer takes them: writes -> compact -> mutation
         // -> state.
-        let _writes = handle.writes.lock().unwrap();
+        let _writes = Self::lock_writes(&handle);
         let _compact = handle.compact.lock().unwrap();
         let _mutation = handle.mutation.lock().unwrap();
         let mut state = handle.state.lock().unwrap();
@@ -3228,7 +3377,7 @@ impl Indexer {
         let handle = self.ns_handle(namespace);
         // Same order every writer takes them: writes -> compact -> mutation
         // -> state.
-        let _writes = handle.writes.lock().unwrap();
+        let _writes = Self::lock_writes(&handle);
         let _compact = handle.compact.lock().unwrap();
         let _mutation = handle.mutation.lock().unwrap();
         let mut state = handle.state.lock().unwrap();
@@ -3267,7 +3416,7 @@ impl Indexer {
         while_locked: impl FnOnce(),
     ) -> Result<Option<usize>, KoshaError> {
         let handle = self.ns_handle(namespace);
-        let _writes = handle.writes.lock().unwrap();
+        let _writes = Self::lock_writes(&handle);
         let _compact = handle.compact.lock().unwrap();
         let _mutation = handle.mutation.lock().unwrap();
         {
@@ -3305,7 +3454,7 @@ impl Indexer {
         sweep: impl FnOnce(Option<LocalNamespace>) -> R,
     ) -> R {
         let handle = self.ns_handle(namespace);
-        let _writes = handle.writes.lock().unwrap();
+        let _writes = Self::lock_writes(&handle);
         let _compact = handle.compact.lock().unwrap();
         let _mutation = handle.mutation.lock().unwrap();
         let local = {
@@ -3337,7 +3486,7 @@ impl Indexer {
                 None => return false,
             }
         };
-        let _writes = handle.writes.lock().unwrap();
+        let _writes = Self::lock_writes(&handle);
         let _compact = handle.compact.lock().unwrap();
         let _mutation = handle.mutation.lock().unwrap();
         let mut state = handle.state.lock().unwrap();
@@ -3372,7 +3521,7 @@ impl Indexer {
             )));
         }
         let handle = self.ns_handle(namespace);
-        let _writes = handle.writes.lock().unwrap();
+        let _writes = Self::lock_writes(&handle);
         let _mutation = handle.mutation.lock().unwrap();
         let mut state = handle.state.lock().unwrap();
         match state.manifest.shards {
@@ -3470,6 +3619,14 @@ impl Indexer {
     pub fn manifest_cloned(&self, namespace: &NamespaceId) -> Option<Manifest> {
         self.publication_snapshot(namespace)
             .map(|(_, manifest)| manifest)
+    }
+
+    /// Segments in the namespace's local manifest, without cloning it.
+    pub fn segment_count(&self, namespace: &NamespaceId) -> Option<usize> {
+        let map = self.namespaces.lock().unwrap();
+        let handle = map.get(namespace)?;
+        let state = handle.state.lock().unwrap();
+        state.known.then_some(state.manifest.segments.len())
     }
 
     /// The namespace's manifest version, without cloning the manifest.

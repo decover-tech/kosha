@@ -1759,6 +1759,15 @@ impl AppState {
             .and_then(|v| v.parse().ok())
             .filter(|n| *n > 0)
             .unwrap_or(1000);
+        // `KOSHA_FLUSH_BYTES` (#785): approximate buffered bytes per
+        // namespace that also trigger that auto-flush, whatever the doc
+        // count, so a bulk load of large vector documents cuts bounded
+        // segments and bounds buffer memory while one of small documents
+        // can raise `KOSHA_FLUSH_THRESHOLD` freely. `0` disables it.
+        let flush_bytes: u64 = std::env::var("KOSHA_FLUSH_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(kosha_write::DEFAULT_FLUSH_BYTES);
         // `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS` / `KOSHA_MIN_DOCS_PER_FLUSH_WRITER`:
         // bound on how many `SegmentWriter`s a single flush round can run
         // concurrently for one namespace, and how much buffered backlog a
@@ -1882,15 +1891,15 @@ impl AppState {
         };
         let indexer_wal_poll =
             role::indexer_wal_poll_from(std::env::var("KOSHA_INDEXER_WAL_POLL_MS").ok().as_deref());
-        let effective_flush_threshold =
+        let (effective_flush_threshold, effective_flush_bytes) =
             if role == role::Role::Ingest && wal_indexing == role::WalIndexingMode::Indexer {
                 println!(
                     "WAL indexing: delegated to indexer pods (KOSHA_WAL_INDEXING=indexer); \
                  ingest appends to the WAL without local auto-flushes"
                 );
-                usize::MAX
+                (usize::MAX, 0)
             } else {
-                flush_threshold
+                (flush_threshold, flush_bytes)
             };
 
         let wal_stores = options.wal_store.map(|store| vec![store]).or_else(|| {
@@ -1916,6 +1925,7 @@ impl AppState {
         };
         let indexer = indexer
             .with_flush_threshold(effective_flush_threshold)
+            .with_flush_bytes(effective_flush_bytes)
             .with_max_concurrent_flush_writers(max_concurrent_flush_writers)
             .with_min_docs_per_flush_writer(min_docs_per_flush_writer)
             .with_buffered_upserts(buffered_upserts);
@@ -3855,6 +3865,27 @@ impl AppState {
         self.publish_namespace_with_fencing(ns, true, |manifest| {
             self.upload_manifest_segments(ns, manifest)
         })
+    }
+
+    /// [`Self::publish_namespace`], unless a publication of `ns` is already
+    /// running: then return at once (#785). For a write that did not change
+    /// the manifest itself. Its records are durable in the WAL, so nothing
+    /// waits on this publish, and whatever it would have published goes out
+    /// with the next one (the running one's successor, the next flush, or
+    /// the idle-flush timer). Concurrent writers to one namespace then stop
+    /// queueing behind a publication they have nothing to add to.
+    fn publish_namespace_if_idle(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
+        let lock = self.publication_lock(ns);
+        let idle = match lock.try_lock() {
+            Ok(_) => true,
+            Err(std::sync::TryLockError::WouldBlock) => false,
+            Err(std::sync::TryLockError::Poisoned(_)) => true,
+        };
+        if idle {
+            self.publish_namespace(ns)
+        } else {
+            Ok(())
+        }
     }
 
     /// Publish a compaction commit from `Role::Indexer` without taking or
@@ -9676,13 +9707,19 @@ fn index_into(
 
     // An auto-flush updated the segment list — publish manifest + S3 so the
     // write survives restarts (explicit flushes go through publish_namespace too).
-    if manifest_changed || state.indexer.manifest_cloned(&ns).is_some() {
-        let publishing = Instant::now();
-        let published = state.publish_namespace(&ns);
-        write_metrics.server_stage(ingest_stats::ServerStage::Publish, publishing.elapsed());
-        if let Err(e) = published {
-            return Err(publication_error("publication failed", &e));
-        }
+    // A write that flushed nothing only publishes when no publication is
+    // running: its records are already durable in the WAL (#785).
+    let publishing = Instant::now();
+    let published = if manifest_changed {
+        state.publish_namespace(&ns)
+    } else if state.indexer.manifest_version(&ns).is_some() {
+        state.publish_namespace_if_idle(&ns)
+    } else {
+        Ok(())
+    };
+    write_metrics.server_stage(ingest_stats::ServerStage::Publish, publishing.elapsed());
+    if let Err(e) = published {
+        return Err(publication_error("publication failed", &e));
     }
 
     write_metrics.server_stage(ingest_stats::ServerStage::Total, started.elapsed());

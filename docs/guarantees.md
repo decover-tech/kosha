@@ -42,9 +42,17 @@ are durable in the write-ahead log (WAL). What "durable" means depends on
 | `local` (the default) | process crash and pod restart on the same node and disk. The WAL file is fsynced, and so is its directory, before the ack | loss of the node's disk before the next flush uploads a segment to S3. The server says this at startup: "acked writes are not S3-durable until flushed" |
 | `s3` | loss of the node. Each group commit is a conditional PUT (`If-None-Match: *`) to `_wal/{writer_id}/` in the bucket, and the ack waits for it | nothing short of losing the bucket. A PUT that fails or times out fails the write (HTTP 500), and nothing in it is acked. The server will not start against a store that ignores conditional PUT |
 
-Concurrent writes share a commit. One leader collects the records that are
-waiting, writes them as one WAL file (or one PUT), syncs once, and then acks
-every caller in the group. A lone writer never waits for the window.
+Concurrent writes share a commit, including writes to the same namespace
+(#785). One leader collects the records that are waiting, writes them as one
+WAL file (or one PUT), syncs once, and then acks every caller in the group. A
+lone writer never waits for the window. A write takes its place in the WAL
+order under its namespace's write lock, then waits for the commit with no
+lock held. Its documents enter the write buffer, and become visible to
+searches, only after the commit succeeds, and in WAL order, so the buffer
+always holds what WAL replay would rebuild. If the commit fails, the write
+fails and nothing of it is buffered. Each WAL stripe (`KOSHA_WAL_STRIPES`)
+has one commit in flight at a time, so a write that arrives during a commit
+waits for it and then rides the next one.
 
 | Setting | Value | Source |
 | --- | --- | --- |
