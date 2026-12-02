@@ -24,6 +24,9 @@ use serde_json::Value;
 /// Steps (statements, loop iterations, calls) one execution may take.
 const STEP_BUDGET: u64 = 1_000_000;
 
+/// How deep a value may nest (a list that contains itself never ends).
+const MAX_DEPTH: usize = 64;
+
 /// The methods a script may call. Any other is refused at compile time.
 pub const METHODS: &[&str] = &[
     // String
@@ -156,6 +159,13 @@ fn from_json(v: &Value) -> Val {
 }
 
 fn to_json(v: &Val) -> Result<Value, String> {
+    to_json_at(v, 0)
+}
+
+fn to_json_at(v: &Val, depth: usize) -> Result<Value, String> {
+    if depth > MAX_DEPTH {
+        return Err(format!("a value nested deeper than {MAX_DEPTH} levels (a list or map that contains itself?) cannot be stored"));
+    }
     Ok(match v {
         Val::Null => Value::Null,
         Val::Bool(b) => Value::Bool(*b),
@@ -168,13 +178,13 @@ fn to_json(v: &Val) -> Result<Value, String> {
             l.borrow()
                 .items
                 .iter()
-                .map(to_json)
+                .map(|i| to_json_at(i, depth + 1))
                 .collect::<Result<_, _>>()?,
         ),
         Val::Map(m) => {
             let mut out = serde_json::Map::new();
             for (k, v) in m.borrow().iter() {
-                out.insert(k.clone(), to_json(v)?);
+                out.insert(k.clone(), to_json_at(v, depth + 1)?);
             }
             Value::Object(out)
         }
@@ -185,6 +195,13 @@ fn to_json(v: &Val) -> Result<Value, String> {
 }
 
 fn equal(a: &Val, b: &Val) -> bool {
+    equal_at(a, b, 0)
+}
+
+fn equal_at(a: &Val, b: &Val, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
     match (a, b) {
         (Val::Null, Val::Null) => true,
         (Val::Bool(x), Val::Bool(y)) => x == y,
@@ -195,17 +212,24 @@ fn equal(a: &Val, b: &Val) -> bool {
             let (x, y) = (x.borrow(), y.borrow());
             if x.set || y.set {
                 x.items.len() == y.items.len()
-                    && x.items.iter().all(|i| y.items.iter().any(|j| equal(i, j)))
+                    && x.items
+                        .iter()
+                        .all(|i| y.items.iter().any(|j| equal_at(i, j, depth + 1)))
             } else {
                 x.items.len() == y.items.len()
-                    && x.items.iter().zip(&y.items).all(|(i, j)| equal(i, j))
+                    && x.items
+                        .iter()
+                        .zip(&y.items)
+                        .all(|(i, j)| equal_at(i, j, depth + 1))
             }
         }
         (Val::Map(x), Val::Map(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
             x.len() == y.len()
-                && x.iter()
-                    .all(|(k, v)| y.iter().any(|(k2, v2)| k == k2 && equal(v, v2)))
+                && x.iter().all(|(k, v)| {
+                    y.iter()
+                        .any(|(k2, v2)| k == k2 && equal_at(v, v2, depth + 1))
+                })
         }
         _ => false,
     }
@@ -220,6 +244,13 @@ fn as_f64(v: &Val) -> Option<f64> {
 }
 
 fn display(v: &Val) -> String {
+    display_at(v, 0)
+}
+
+fn display_at(v: &Val, depth: usize) -> String {
+    if depth > MAX_DEPTH {
+        return "...".into();
+    }
     match v {
         Val::Null => "null".into(),
         Val::Bool(b) => b.to_string(),
@@ -232,7 +263,7 @@ fn display(v: &Val) -> String {
             l.borrow()
                 .items
                 .iter()
-                .map(display)
+                .map(|i| display_at(i, depth + 1))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -240,7 +271,7 @@ fn display(v: &Val) -> String {
             "{{{}}}",
             m.borrow()
                 .iter()
-                .map(|(k, v)| format!("{k}={}", display(v)))
+                .map(|(k, v)| format!("{k}={}", display_at(v, depth + 1)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -439,9 +470,13 @@ const CLASSES: &[&str] = &[
     "Objects",
 ];
 
+/// How deeply expressions and blocks may nest in a script.
+const MAX_PARSE_DEPTH: usize = 64;
+
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
 
 type PResult<T> = Result<T, String>;
@@ -541,6 +576,18 @@ impl Parser {
         matches!(self.peek_at(n), Some(Tok::Ident(_)))
     }
 
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(format!(
+                "the script nests deeper than {MAX_PARSE_DEPTH} levels"
+            ));
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
+
     fn block(&mut self) -> PResult<Vec<Stmt>> {
         if self.eat("{") {
             let mut out = Vec::new();
@@ -560,6 +607,10 @@ impl Parser {
     }
 
     fn statement(&mut self) -> PResult<Stmt> {
+        self.nested(Self::statement_at)
+    }
+
+    fn statement_at(&mut self) -> PResult<Stmt> {
         if self.is_ident("if") {
             self.pos += 1;
             self.expect("(")?;
@@ -713,6 +764,10 @@ impl Parser {
     }
 
     fn expr(&mut self) -> PResult<Expr> {
+        self.nested(Self::expr_at)
+    }
+
+    fn expr_at(&mut self) -> PResult<Expr> {
         // A single-parameter lambda: `x -> expr` or `(x) -> expr`.
         if let (Some(Tok::Ident(p)), Some(Tok::Op("->"))) = (self.peek().cloned(), self.peek_at(1))
         {
@@ -769,6 +824,10 @@ impl Parser {
     }
 
     fn unary(&mut self) -> PResult<Expr> {
+        self.nested(Self::unary_at)
+    }
+
+    fn unary_at(&mut self) -> PResult<Expr> {
         for op in ["!", "-", "+"] {
             if self.eat(op) {
                 return Ok(Expr::Unary(op, Box::new(self.unary()?)));
@@ -937,6 +996,7 @@ pub fn compile(source: &str) -> Result<Script, String> {
     let mut p = Parser {
         toks: lex(source)?,
         pos: 0,
+        depth: 0,
     };
     let mut body = Vec::new();
     while p.peek().is_some() {
@@ -1006,7 +1066,14 @@ impl Script {
 
 impl Exec {
     fn step(&mut self) -> RResult<()> {
-        self.steps += 1;
+        self.charge(1)
+    }
+
+    /// Charge `n` steps: work and allocation proportional to a collection's
+    /// size count against the budget, so a script cannot grow memory or
+    /// loop over large collections for free.
+    fn charge(&mut self, n: u64) -> RResult<()> {
+        self.steps = self.steps.saturating_add(n);
         if self.steps > STEP_BUDGET {
             return Err(format!(
                 "the script exceeded its budget of {STEP_BUDGET} steps"
@@ -1261,6 +1328,7 @@ impl Exec {
                     .iter()
                     .map(|a| self.eval(a))
                     .collect::<RResult<Vec<_>>>()?;
+                self.charge(args.iter().map(size).sum())?;
                 let set = class.ends_with("Set");
                 match (class.as_str(), args.as_slice()) {
                     ("HashMap" | "LinkedHashMap", []) => map(Vec::new()),
@@ -1288,7 +1356,9 @@ impl Exec {
             Expr::Binary(op, a, b) => {
                 let a = self.eval(a)?;
                 let b = self.eval(b)?;
-                binary(op, &a, &b)?
+                let out = binary(op, &a, &b)?;
+                self.charge(size(&a) + size(&b) + size(&out))?;
+                out
             }
             Expr::Ternary(c, a, b) => {
                 if self.truthy(c)? {
@@ -1308,7 +1378,17 @@ impl Exec {
                     .iter()
                     .map(|a| self.eval(a))
                     .collect::<RResult<Vec<_>>>()?;
-                self.call(recv, name, args)?
+                let constant =
+                    matches!(name.as_str(), "size" | "isEmpty" | "get" | "set" | "length")
+                        || (name == "add" && !matches!(&recv, Val::List(l) if l.borrow().set));
+                let mut cost = args.iter().map(size).sum::<u64>();
+                if !constant {
+                    cost += size(&recv);
+                }
+                self.charge(cost)?;
+                let out = self.call(recv, name, args)?;
+                self.charge(size(&out))?;
+                out
             }
         })
     }
@@ -1531,6 +1611,17 @@ impl Exec {
             },
             _ => return unsupported(&recv),
         })
+    }
+}
+
+/// The step cost of handling a value: a collection's length, a string's
+/// length in 16-byte units.
+fn size(v: &Val) -> u64 {
+    match v {
+        Val::List(l) => l.borrow().items.len() as u64,
+        Val::Map(m) => m.borrow().len() as u64,
+        Val::Str(s) => s.len() as u64 / 16,
+        _ => 0,
     }
 }
 
@@ -1841,5 +1932,44 @@ mod tests {
             .contains("budget"));
         assert!(run("ctx.op = 'bogus'", json!({}), json!({})).is_err());
         assert!(run("ctx._source.n = 1 / 0", json!({}), json!({})).is_err());
+    }
+    #[test]
+    fn a_list_that_contains_itself_is_an_error() {
+        let err = run(
+            "def a = []; a.add(a); ctx._source.x = a",
+            json!({}),
+            json!({}),
+        )
+        .unwrap_err();
+        assert!(err.contains("nested deeper"), "{err}");
+        assert!(run(
+            "def a = []; a.add(a); ctx._source.y = (a == a) + a.toString()",
+            json!({}),
+            json!({})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn deep_nesting_is_refused_at_compile_time() {
+        for src in [
+            "(".repeat(10_000),
+            "!".repeat(10_000) + "true",
+            "if (true) ".repeat(10_000) + "ctx.op = 'noop'",
+        ] {
+            let err = compile(&src).map(|_| ()).unwrap_err();
+            assert!(err.contains("nests deeper"), "{err}");
+        }
+    }
+    #[test]
+    fn growing_collections_and_strings_exhaust_the_budget() {
+        for src in [
+            "def a = [1]; for (int i = 0; i < 64; i++) { a.addAll(a) }",
+            "String s = 'x'; for (int i = 0; i < 64; i++) { s = s + s }",
+            "def a = []; for (int i = 0; i < 2000; i++) { a.add(i) } for (int i = 0; i < 2000; i++) { a.contains(-1) }",
+        ] {
+            let err = run(src, json!({}), json!({})).unwrap_err();
+            assert!(err.contains("budget"), "{src}: {err}");
+        }
     }
 }
