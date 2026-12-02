@@ -2533,8 +2533,7 @@ class KoshaClient:
         """Delete documents matching a filter query."""
         ns = self._resolve_ns(index)
         # Fresh mapping rules: a stale analyzer would widen the delete.
-        self.__dict__.get("_mapping_cache", {}).pop(ns, None)
-        query = self._with_mapping(ns, body or {}).get("query", {})
+        query = self._with_mapping(ns, body or {}, fresh=True).get("query", {})
         if not query:
             raise self._unsupported("delete_by_query without a query")
         # The whole query has to translate as a filter. A clause that cannot
@@ -2563,8 +2562,9 @@ class KoshaClient:
         ``client.tasks.get(task_id=...)``.
         """
         ns = self._resolve_ns(index)
-        # Fresh mapping rules: a stale analyzer would widen the update.
-        self.__dict__.get("_mapping_cache", {}).pop(ns, None)
+        # Fresh mapping rules (the searches below use them): a stale
+        # analyzer would widen the update.
+        self._with_mapping(ns, {}, fresh=True)
         request_body = body or {}
         if params.get("wait_for_completion", True) is False:
             task_id = f"kosha:{uuid.uuid4().hex}"
@@ -2762,12 +2762,15 @@ class KoshaClient:
 
     # ── Index exists / create ──────────────────────────────────────────────
 
-    def _with_mapping(self, ns: str, body: dict) -> dict:
+    def _with_mapping(self, ns: str, body: dict, fresh: bool = False) -> dict:
         """``body`` with the namespace mapping's multi-fields (``x.keyword``)
         renamed to their parent and term filters on ``path_hierarchy``
         fields turned into token matches. The schema is read once per
-        namespace and client."""
+        namespace and client; ``fresh`` reads it again and raises when it
+        cannot, as a delete or update must not run without the rules."""
         cache = self.__dict__.setdefault("_mapping_cache", {})
+        if fresh:
+            cache[ns] = IndexOps._mapping_rules(IndexOps(self)._namespace_schema(ns))
         if ns not in cache:
             try:
                 schema = IndexOps(self)._namespace_schema(ns)

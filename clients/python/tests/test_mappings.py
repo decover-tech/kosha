@@ -83,6 +83,17 @@ def test_delete_by_query_matches_path_terms_like_search(monkeypatch):
     assert sent[1]["filter"] == {"term": {"path": "/legal"}}
 
 
+def test_delete_by_query_refuses_to_run_without_the_mapping(monkeypatch):
+    def unreachable(self, ns):
+        raise KoshaRequestError(503, "unavailable")
+
+    monkeypatch.setattr(IndexOps, "_namespace_schema", unreachable)
+    client = KoshaClient(hosts="http://kosha.invalid")
+    monkeypatch.setattr(client, "_request", lambda *a, **kw: pytest.fail("delete was sent"))
+    with pytest.raises(KoshaRequestError):
+        client.delete_by_query(index="docs", body={"query": {"term": {"path": "/legal"}}})
+
+
 def test_term_values_are_never_renamed_as_fields():
     rules = {"aliases": {"title.keyword": "title"}, "paths": set()}
     for query in (
