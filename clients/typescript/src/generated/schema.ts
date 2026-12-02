@@ -540,6 +540,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/namespaces/{namespace}/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Update documents by id with a script or a partial document, run on the
+         *     server (#719): OpenSearch's `_update` with `script`, `upsert`,
+         *     `scripted_upsert` and `doc_as_upsert`. The script is a sandboxed
+         *     Painless subset; one outside it is refused (400) before anything is
+         *     read. All named documents are updated in one write: an error in any
+         *     writes none of them. A `ctx.op = 'noop'`, or an update that changes
+         *     nothing, leaves the stored document as it was.
+         */
+        post: operations["KoshaService_UpdateDocuments"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/usage": {
         parameters: {
             query?: never;
@@ -773,6 +798,18 @@ export interface components {
              */
             total_hits_cap?: number;
             wildcard?: components["schemas"]["v1WildcardQuery"];
+        };
+        KoshaServiceUpdateDocumentsBody: {
+            /** @description A partial document merged onto the stored one (objects merge by key). */
+            doc?: Record<string, unknown>;
+            /** @description Insert `doc` when an id is not stored. */
+            doc_as_upsert?: boolean;
+            ids: string[];
+            script?: components["schemas"]["v1UpdateScript"];
+            /** @description Run the script on `upsert` (or `{}`) when an id is not stored. */
+            scripted_upsert?: boolean;
+            /** @description The document to insert when an id is not stored. */
+            upsert?: Record<string, unknown>;
         };
         /**
          * @description `NullValue` is a singleton enumeration to represent the null value for the
@@ -1700,6 +1737,31 @@ export interface components {
             segments?: number;
             /** Format: int64 */
             shard?: number;
+        };
+        v1UpdateDocumentsResponse: {
+            /** Format: int64 */
+            created?: number;
+            namespace?: string;
+            /** Format: int64 */
+            noop?: number;
+            /** Format: int64 */
+            not_found?: number;
+            /** @description Each id, in request order. */
+            results?: components["schemas"]["v1UpdateItemResult"][];
+            /** Format: int64 */
+            updated?: number;
+        };
+        v1UpdateItemResult: {
+            id?: string;
+            /** @enum {string} */
+            status?: "updated" | "created" | "noop" | "not_found";
+        };
+        v1UpdateScript: {
+            /** @description Only `painless`. */
+            lang?: string;
+            params?: Record<string, unknown>;
+            /** @description Painless (the supported subset) source. */
+            source: string;
         };
         v1WhoAmIKey: {
             description?: string;
@@ -6914,6 +6976,168 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["v1GetStatsResponse"];
+                };
+            };
+            /** @description invalid_argument, invalid_query */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description payment_required (billing refuses the operation for the account's standing) */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description permission_denied and quota codes */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description not_found, namespace_not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description method_not_allowed; the `Allow` header lists the methods the path takes */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds */
+            408: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            409: {
+                headers: {
+                    /** @description Seconds to wait before retrying; sent with write_conflict only. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description payload_too_large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description overloaded and tenant rate limits; retry after `Retry-After` seconds */
+            429: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description internal */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds */
+            502: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description unavailable; retry after `Retry-After` seconds */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+        };
+    };
+    KoshaService_UpdateDocuments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                namespace: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KoshaServiceUpdateDocumentsBody"];
+            };
+        };
+        responses: {
+            /** @description A successful response. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1UpdateDocumentsResponse"];
                 };
             };
             /** @description invalid_argument, invalid_query */

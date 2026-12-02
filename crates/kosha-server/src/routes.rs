@@ -125,6 +125,12 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     public(
         "POST",
+        "/v1/namespaces/{namespace}/update",
+        "KoshaService_UpdateDocuments",
+        Write,
+    ),
+    public(
+        "POST",
         "/v1/namespaces/{namespace}/search",
         "KoshaService_Search",
         Search,
@@ -814,8 +820,11 @@ mod tests {
     #[test]
     fn every_route_is_pinned() {
         for route in ROUTES {
-            if route.operation_id == "KoshaService_ReplaceDocuments" {
-                continue; // new in #350
+            if matches!(
+                route.operation_id,
+                "KoshaService_ReplaceDocuments" | "KoshaService_UpdateDocuments"
+            ) {
+                continue; // new in #350 and #719
             }
             assert!(
                 PINNED

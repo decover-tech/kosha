@@ -735,6 +735,100 @@ service KoshaService {
     };
   }
 
+  // Update documents by id with a script or a partial document, run on the
+  // server (#719): OpenSearch's `_update` with `script`, `upsert`,
+  // `scripted_upsert` and `doc_as_upsert`. The script is a sandboxed
+  // Painless subset; one outside it is refused (400) before anything is
+  // read. All named documents are updated in one write: an error in any
+  // writes none of them. A `ctx.op = 'noop'`, or an update that changes
+  // nothing, leaves the stored document as it was.
+  rpc UpdateDocuments(UpdateDocumentsRequest) returns (UpdateDocumentsResponse) {
+    option (google.api.http) = {
+      post: "/v1/namespaces/{namespace}/update"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "doc_quota_exceeded"}, {string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "not_implemented"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "payment_required"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "tenant_write_rate_exceeded"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}, {string_value: "upstream_error"}, {string_value: "vector_dims_exceeded"}, {string_value: "write_conflict"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "stable"}
+      }
+    };
+  }
+
   // Search: BM25 lexical, kNN, or hybrid (RRF) retrieval with filters,
   // sorting, aggregations, highlighting, score modifiers and reranking.
   rpc Search(SearchRequest) returns (SearchResponse) {
@@ -3731,6 +3825,63 @@ message ReplaceDocumentsResponse {
   string namespace = 2;
   // A conditional write only (#729): each document, in request order.
   repeated WriteItemResult results = 3;
+}
+
+message UpdateScript {
+  // Painless (the supported subset) source.
+  string source = 1 [(google.api.field_behavior) = REQUIRED];
+  // Only `painless`.
+  string lang = 2;
+  google.protobuf.Struct params = 3;
+}
+
+message UpdateDocumentsRequest {
+  string namespace = 1;
+  repeated string ids = 2 [(google.api.field_behavior) = REQUIRED];
+  // Exactly one of `script` and `doc`.
+  UpdateScript script = 3;
+  // A partial document merged onto the stored one (objects merge by key).
+  google.protobuf.Struct doc = 4;
+  // The document to insert when an id is not stored.
+  google.protobuf.Struct upsert = 5;
+  // Run the script on `upsert` (or `{}`) when an id is not stored.
+  bool scripted_upsert = 6;
+  // Insert `doc` when an id is not stored.
+  bool doc_as_upsert = 7;
+}
+
+message UpdateItemResult {
+  string id = 1;
+  string status = 2 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    enum: [
+      "updated",
+      "created",
+      "noop",
+      "not_found"
+    ]
+  }];
+}
+
+message UpdateDocumentsResponse {
+  string namespace = 1;
+  int64 updated = 2 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+  int64 created = 3 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+  int64 noop = 4 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+  int64 not_found = 5 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
+    type: INTEGER
+    format: "int64"
+  }];
+  // Each id, in request order.
+  repeated UpdateItemResult results = 6;
 }
 
 message IndexDocumentsResponse {
