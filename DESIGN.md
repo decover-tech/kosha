@@ -462,9 +462,12 @@ Indexer
 - Across processes, the manifest CAS is the only coordination. A writer whose CAS loses
   (`ManifestConflict`) rebases its unpublished delta onto the committed manifest
   (`Indexer::rebase_onto`) and retries a bounded number of times. A compaction rebases only if
-  its inputs are still listed remotely with no new remote deletes. A remote compaction is accepted
-  only if it removed no segment with unpublished local deletes. Otherwise the publish fails with
-  409, and nothing is published that references a segment the remote manifest removed.
+  its inputs are still listed remotely with no new remote deletes. Unpublished local deletes on a
+  segment a remote compaction removed are re-applied by document id to the segments the remote
+  added (its output, hydrated first): an id is re-targeted only when none of its copies in the
+  removed segments is still live locally, so a newer local upsert survives and a later version the
+  compaction merged in is never deleted. Otherwise (e.g. the output cannot be read) the publish
+  fails with 409, and nothing is published that references a segment the remote manifest removed.
 
 **Merge memory (#242)**
 
