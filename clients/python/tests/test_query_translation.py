@@ -212,7 +212,7 @@ def test_prefix_composes_in_bool_and_query_context():
 @pytest.mark.parametrize(
     "clause",
     [
-        {"nested": {"path": "comments", "query": {"match_all": {}}}},
+        {"has_child": {"type": "comment", "query": {"match_all": {}}}},
         {"prefix": {"title": {"value": "ab", "fuzziness": 1}}},
         {"prefix": {"title": 12}},
         {"prefix": {"title": "ab", "path": "/a"}},
@@ -625,13 +625,13 @@ def test_knn_filter_that_cannot_be_expressed_refuses_the_search():
                     "contentEmbedding": {
                         "vector": [0.1] * 16,
                         "k": 5,
-                        "filter": {"nested": {"path": "comments", "query": {}}},
+                        "filter": {"has_child": {"type": "comment", "query": {}}},
                     }
                 }
             }
         }
     )
-    assert "nested" in message
+    assert "has_child" in message
 
 
 # ── Everything around the query ────────────────────────────────────────────
@@ -945,7 +945,7 @@ def test_delete_by_query_refuses_a_query_it_cannot_fully_express(monkeypatch):
                     "bool": {
                         "filter": [
                             scope_filter(),
-                            {"nested": {"path": "comments", "query": {}}},
+                            {"has_child": {"type": "comment", "query": {}}},
                         ]
                     }
                 }

@@ -207,8 +207,40 @@
     `max_gaps` is the slop of a span near; no `filter`, `analyzer`,
     `use_field` or `fuzzy` rules.
   expect:
-    translated: {filter.spans.query.near.slop: 5, filter.spans.query.near.clauses.1.or.0.wildcard.value: "w000?"}
+    translated: {filter.spans.query.near.slop: 5, filter.spans.query.near.clauses.1.or.0.wildcard.value: "W000?"}
     min_hits: 1
+    oracle: false
+
+- id: filter.nested
+  category: filter
+  construct: nested (path, inner bool/term/range/exists, score_mode)
+  kinds: [nested]
+  outcome: supported
+  es_body: {query: {nested: {path: contacts, score_mode: max, query: {bool: {must: [{term: {contacts.role: reviewer}}, {term: {contacts.owner: owner01}}]}}}}}
+  note: >-
+    One element of the array has to pass the whole inner query. The inner
+    query is a filter (term, terms, range, exists, prefix, bool); text
+    queries inside `nested`, `inner_hits` and per-element scores
+    (`score_mode`) are not supported. Each seeded doc n has contacts
+    [{lead, owner n%20}, {reviewer, owner (n+1)%20}]: 20 of 400 have a
+    reviewer owner01.
+  expect:
+    translated: {filter.nested.path: contacts}
+    hits: 20
+    oracle: false
+
+- id: query.object_flattened
+  category: query
+  construct: the same bool over an object array without nested
+  kinds: [bool, term]
+  outcome: supported
+  es_body: {query: {bool: {filter: [{term: {contacts.role: reviewer}}, {term: {contacts.owner: owner01}}]}}}
+  note: >-
+    Without `nested`, object arrays are flattened as in OpenSearch: the two
+    terms may match different elements, so the docs with owner01 as the
+    lead match too (40 hits, against 20 for filter.nested).
+  expect:
+    hits: 40
     oracle: false
 
 - id: query.wildcard
@@ -354,12 +386,14 @@
   expect:
     translated: {filter.term.status: closed, query_text: ""}
 
-- id: query.nested
+- id: query.has_child
   category: query
-  construct: nested, has_child, has_parent
+  construct: has_child, has_parent, nested with a text query inside
   outcome: rejected
   es_body: {query: {nested: {path: comments, query: {match: {comments.text: w0000}}}}}
-  note: Kosha has no nested documents; an object field's leaves are indexed under dotted paths instead.
+  note: >-
+    Kosha has no parent/child joins. A `nested` query holds filters only
+    (filter.nested); text inside an object array is not indexed per element.
 
 - id: query.query_string
   category: query
@@ -596,7 +630,7 @@
 
 - id: filter.unsupported
   category: filter
-  construct: nested, regexp, wildcard, script, geo_* as filters
+  construct: regexp, wildcard, script, geo_* as filters
   outcome: rejected
   es_body: {query: {bool: {filter: [{regexp: {status: "op.*"}}]}}}
   note: Refused, never dropped; dropping a filter would return documents the caller excluded.

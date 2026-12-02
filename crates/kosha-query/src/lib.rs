@@ -28432,6 +28432,43 @@ mod nested_attribute_tests {
     }
 
     #[test]
+    fn nested_matches_within_one_element() {
+        // The counterexample above under `nested` (#717): one author has
+        // to hold both values.
+        let f = Fixture::new("nested");
+        let nested = |path: &str, clauses: serde_json::Value| json!({"filter": {"nested": {"path": path, "query": {"bool": {"must": clauses}}}}});
+        let both = |name: &str, org: &str| {
+            nested(
+                "authors",
+                json!([{"term": {"authors.name": name}}, {"term": {"authors.org": org}}]),
+            )
+        };
+        assert!(f.ids(both("Ada", "beta")).is_empty());
+        assert_eq!(f.sorted_ids(both("Ada", "acme")), vec!["d1"]);
+        assert_eq!(f.sorted_ids(both("Bob", "acme")), vec!["d3"]);
+        assert_eq!(
+            f.sorted_ids(nested(
+                "authors",
+                json!([{"range": {"authors.score": {"gte": "4", "lte": "6"}}},
+                       {"term": {"authors.name": "Bob"}}])
+            )),
+            vec!["d3"]
+        );
+        assert_eq!(
+            f.sorted_ids(nested("author", json!([{"term": {"author.org": "beta"}}]))),
+            vec!["d2", "d3"]
+        );
+        // Under must_not: documents with no such element, including those
+        // without the field.
+        assert_eq!(
+            f.sorted_ids(json!({"filter": {"bool": {"must_not": [
+                both("Bob", "acme")["filter"].clone()
+            ]}}})),
+            vec!["d1", "d2", "d4", "d5"]
+        );
+    }
+
+    #[test]
     fn sort_on_dotted_paths_uses_min_ascending_and_max_descending() {
         let f = Fixture::new("sort");
         let sorted = |field: &str, order: &str| {

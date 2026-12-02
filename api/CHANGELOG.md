@@ -23,6 +23,9 @@ Phase T OpenSearch application compatibility.
 - The `spans` filter clause: positional span queries (`term`, `match`,
   `prefix`, `wildcard`, `near`, `or`, `not`, `first`) over a text field's
   positions, OpenSearch's `span_*` and `intervals` queries (#716).
+- The `nested` filter clause, `{"nested": {"path": ..., "query": ...}}`:
+  one element of the object array at `path` has to pass the whole inner
+  filter, OpenSearch's `nested` query (#717).
 
 ## [1.4.1]
 
