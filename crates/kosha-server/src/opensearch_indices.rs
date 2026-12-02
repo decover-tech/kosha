@@ -248,10 +248,14 @@ pub(crate) fn schema_from_mappings(
             "indexed": spec.get("index") != Some(&json!(false)),
             "stored": true,
         });
-        if let (Some("FIELD_TYPE_TEXT"), Some(analyzer)) = (
-            Some(field_type),
-            spec.get("analyzer").and_then(Value::as_str),
-        ) {
+        // `analysis.analyzer.default` applies to a text field naming none.
+        let analyzer = spec.get("analyzer").and_then(Value::as_str).or_else(|| {
+            analysis
+                .get("analyzer")
+                .and_then(|a| a.get("default"))
+                .map(|_| "default")
+        });
+        if let (Some("FIELD_TYPE_TEXT"), Some(analyzer)) = (Some(field_type), analyzer) {
             for (k, v) in analyzer_chain(analyzer, analysis)? {
                 field[k] = v;
             }
@@ -485,6 +489,17 @@ mod tests {
         );
         assert_eq!(props["author"], json!({"type": "keyword"}));
         assert_eq!(props["n"], json!({"type": "long"}));
+    }
+
+    #[test]
+    fn the_default_analyzer_applies_to_text_fields_naming_none() {
+        let mappings = json!({"properties": {"t": {"type": "text"}, "k": {"type": "keyword"}}});
+        let settings = json!({"analysis": {"analyzer": {"default": {"type": "whitespace"}}}});
+        let schema = schema_from_mappings(Some(&mappings), Some(&settings))
+            .unwrap()
+            .unwrap();
+        assert_eq!(schema["fields"]["t"]["analyzer"], json!(["whitespace"]));
+        assert!(schema["fields"]["k"].get("analyzer").is_none());
     }
 
     #[test]
