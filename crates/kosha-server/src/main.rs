@@ -43,6 +43,7 @@ mod authz;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
+mod opensearch_docs;
 mod opensearch_routes;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 mod console;
@@ -8458,6 +8459,7 @@ fn request_route_class(request_line: &str) -> routes::Class {
     {
         return match op {
             opensearch_routes::Op::Info => Read,
+            op if op.writes() => Write,
             _ => Search,
         };
     }

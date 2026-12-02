@@ -1,0 +1,760 @@
+//! OpenSearch-shaped document APIs (#722): `_doc`, `_create`, `_update`,
+//! `_mget`, `_bulk` and `_refresh`, run as the native `/v1` writes
+//! (`documents`, `update`, `delete`, `flush`) and searches. Documents are
+//! encoded as the Python client encodes them, so either can read what the
+//! other wrote.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde_json::{json, Map, Value};
+
+use crate::opensearch_routes::{bad_request, body_json, error_json, native, search, OsError};
+use crate::AppState;
+
+/// Below this length a numeric list is a tuple (`Keyword`), not an
+/// embedding, as in the Python client.
+const MIN_VECTOR_DIM: usize = 8;
+
+/// Ids per lookup search in `_mget`.
+const MGET_BATCH: usize = 500;
+
+type Done = Result<(u16, Value), OsError>;
+
+fn is_vector(v: &Value) -> bool {
+    v.as_array()
+        .is_some_and(|a| a.len() >= MIN_VECTOR_DIM && a.iter().all(Value::is_number))
+}
+
+fn is_token_bag(items: &[Value]) -> bool {
+    !items.is_empty()
+        && items.iter().all(is_vector)
+        && items
+            .iter()
+            .map(|t| t.as_array().map_or(0, Vec::len))
+            .collect::<HashSet<_>>()
+            .len()
+            == 1
+}
+
+/// Kosha fields for an OpenSearch `_source`, typed as the Python client's
+/// `_source_to_fields` types them.
+pub(crate) fn source_to_fields(source: &Map<String, Value>) -> Vec<Value> {
+    let mut out = Vec::with_capacity(source.len());
+    for (name, value) in source {
+        if name.starts_with("__type__") {
+            continue;
+        }
+        let declared = source
+            .get(&format!("__type__{name}"))
+            .and_then(Value::as_str);
+        let (field_type, text) = match value {
+            Value::Null => continue,
+            Value::String(s) => (
+                declared
+                    .filter(|t| matches!(*t, "Text" | "Keyword"))
+                    .unwrap_or("Text"),
+                s.clone(),
+            ),
+            Value::Bool(b) => ("Boolean", b.to_string()),
+            Value::Number(n) => ("Float", n.to_string()),
+            Value::Array(_) if is_vector(value) => ("Vector", value.to_string()),
+            Value::Array(items) if is_token_bag(items) => (
+                if declared == Some("Keyword") {
+                    "Keyword"
+                } else {
+                    "Vector"
+                },
+                value.to_string(),
+            ),
+            Value::Array(_) | Value::Object(_) => ("Keyword", value.to_string()),
+        };
+        out.push(json!({"name": name, "field_type": field_type, "value": text}));
+    }
+    out
+}
+
+/// A 20-character id, as OpenSearch generates for `POST {index}/_doc`.
+fn new_id() -> String {
+    use base64::Engine;
+    let mut bytes = [0u8; 15];
+    aws_lc_rs::rand::fill(&mut bytes).expect("system randomness");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn wants_refresh(params: &Map<String, Value>) -> bool {
+    match params.get("refresh") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => matches!(s.as_str(), "" | "true" | "wait_for"),
+        _ => false,
+    }
+}
+
+fn flush(index: &str, tenant: &str, state: &AppState) -> Result<(), OsError> {
+    match native(&crate::handle_flush_with_ns(index, tenant, b"{}", state)) {
+        Err(e) if e.status != 404 => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// `{index}/_refresh` flushes the index; `/_refresh` answers without
+/// flushing anything (a search already sees unflushed documents under the
+/// default `strong` consistency).
+pub(crate) fn refresh(index: &str, tenant: &str, state: &AppState) -> Done {
+    if !index.is_empty() {
+        flush(index, tenant, state)?;
+    }
+    Ok((
+        200,
+        json!({"_shards": {"total": 1, "successful": 1, "failed": 0}}),
+    ))
+}
+
+/// Whether the request may act on `index`, named in a `_bulk` or `_mget`
+/// item rather than the path (which `authz` already checked).
+fn check_index(index: &str, tenant: &str, state: &AppState) -> Result<(), OsError> {
+    if index.is_empty() {
+        return Err(OsError {
+            status: 400,
+            kind: "action_request_validation_exception",
+            reason: "Validation Failed: 1: index is missing;".into(),
+        });
+    }
+    if !crate::addressable_namespace(state, tenant, index) {
+        return Err(OsError {
+            status: 400,
+            kind: "invalid_index_name_exception",
+            reason: format!("Invalid index name [{index}]"),
+        });
+    }
+    if !crate::authz::may_see_namespace(index) {
+        return Err(OsError {
+            status: 403,
+            kind: "security_exception",
+            reason: format!("this API key is not allowed to access namespace '{index}'"),
+        });
+    }
+    Ok(())
+}
+
+fn write_result(index: &str, id: &str, result: &str) -> Value {
+    json!({
+        "_index": index,
+        "_id": id,
+        "_version": 1,
+        "result": result,
+        "_shards": {"total": 1, "successful": 1, "failed": 0},
+        "_seq_no": 0,
+        "_primary_term": 1,
+    })
+}
+
+fn conflict(id: &str) -> OsError {
+    OsError {
+        status: 409,
+        kind: "version_conflict_engine_exception",
+        reason: format!("[{id}]: version conflict, document already exists"),
+    }
+}
+
+/// Write `docs` (`(id, _source)`) to `index`; per document, whether it was
+/// written (`false`: a `create` whose id exists).
+fn write_docs(
+    index: &str,
+    docs: &[(String, &Map<String, Value>)],
+    create: bool,
+    tenant: &str,
+    state: &AppState,
+) -> Result<Vec<bool>, OsError> {
+    let documents: Vec<Value> = docs
+        .iter()
+        .map(|(id, source)| json!({"id": id, "fields": source_to_fields(source)}))
+        .collect();
+    let mut body = json!({"documents": documents});
+    if create {
+        body["condition"] = json!({"not_exists": true});
+    }
+    let response = native(&crate::handle_index_with_ns(
+        index,
+        tenant,
+        body.to_string().as_bytes(),
+        state,
+    ))?;
+    let skipped: HashSet<&str> = response["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["status"] == "skipped")
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    Ok(docs
+        .iter()
+        .map(|(id, _)| !skipped.contains(id.as_str()))
+        .collect())
+}
+
+pub(crate) fn index_doc(
+    index: &str,
+    id: &str,
+    source: &Map<String, Value>,
+    create: bool,
+    params: &Map<String, Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Done {
+    let id = if id.is_empty() {
+        new_id()
+    } else {
+        id.to_string()
+    };
+    let written = write_docs(index, &[(id.clone(), source)], create, tenant, state)?;
+    if !written[0] {
+        return Err(conflict(&id));
+    }
+    if wants_refresh(params) {
+        flush(index, tenant, state)?;
+    }
+    Ok((201, write_result(index, &id, "created")))
+}
+
+pub(crate) fn delete_doc(
+    index: &str,
+    id: &str,
+    params: &Map<String, Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Done {
+    let deleted = delete_one(index, id, tenant, state)?;
+    if wants_refresh(params) {
+        flush(index, tenant, state)?;
+    }
+    let result = write_result(index, id, if deleted { "deleted" } else { "not_found" });
+    Ok((if deleted { 200 } else { 404 }, result))
+}
+
+fn delete_one(index: &str, id: &str, tenant: &str, state: &AppState) -> Result<bool, OsError> {
+    let body = json!({"filter": {"ids": {"values": [id]}}});
+    match native(&crate::handle_delete_with_ns(
+        index,
+        tenant,
+        body.to_string().as_bytes(),
+        state,
+    )) {
+        Ok(v) => Ok(v["deleted"].as_u64().unwrap_or(0) > 0),
+        Err(e) if e.status == 404 => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// `_update/{id}` and bulk `update`: the native `update` (#719) on one id.
+/// The status and `result` of the update.
+fn update_one(
+    index: &str,
+    id: &str,
+    body: Map<String, Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Result<(u16, &'static str), OsError> {
+    let mut request = Map::new();
+    request.insert("ids".into(), json!([id]));
+    for (key, value) in body {
+        let value = match (key.as_str(), value) {
+            ("script", Value::String(source)) => json!({"source": source}),
+            ("script" | "doc" | "upsert" | "scripted_upsert" | "doc_as_upsert", v) => v,
+            // Kosha always skips a write that changes nothing.
+            ("detect_noop", Value::Bool(true)) => continue,
+            (other, _) => {
+                return Err(bad_request(format!(
+                    "unsupported by Kosha: [{other}] in an update; nothing was written"
+                )))
+            }
+        };
+        request.insert(key, value);
+    }
+    let response = native(&crate::scripted_update::handle_update_with_ns(
+        index,
+        tenant,
+        Value::Object(request).to_string().as_bytes(),
+        state,
+    ));
+    let status = match response {
+        Ok(v) => v
+            .pointer("/results/0/status")
+            .and_then(Value::as_str)
+            .map(String::from),
+        // No document was ever written to the index.
+        Err(e) if e.status == 404 => None,
+        Err(e) => return Err(e),
+    };
+    match status.as_deref() {
+        Some("updated") => Ok((200, "updated")),
+        Some("created") => Ok((201, "created")),
+        Some("noop") => Ok((200, "noop")),
+        _ => Err(OsError {
+            status: 404,
+            kind: "document_missing_exception",
+            reason: format!("[{id}]: document missing"),
+        }),
+    }
+}
+
+pub(crate) fn update_doc(
+    index: &str,
+    id: &str,
+    body: Map<String, Value>,
+    params: &Map<String, Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Done {
+    let (status, result) = update_one(index, id, body, tenant, state)?;
+    if wants_refresh(params) {
+        flush(index, tenant, state)?;
+    }
+    Ok((status, write_result(index, id, result)))
+}
+
+/// The `_source` filter of a `_doc` / `_mget` request's query parameters.
+fn source_spec(params: &Map<String, Value>) -> Option<Value> {
+    let list = |v: &Value| match v {
+        Value::String(s) => json!(s.split(',').filter(|x| !x.is_empty()).collect::<Vec<_>>()),
+        other => other.clone(),
+    };
+    let includes = params.get("_source_includes").map(list);
+    let excludes = params.get("_source_excludes").map(list);
+    if includes.is_some() || excludes.is_some() {
+        let mut spec = Map::new();
+        if let Some(i) = includes {
+            spec.insert("includes".into(), i);
+        }
+        if let Some(e) = excludes {
+            spec.insert("excludes".into(), e);
+        }
+        return Some(Value::Object(spec));
+    }
+    params.get("_source").map(|v| match v {
+        Value::Bool(_) => v.clone(),
+        _ => list(v),
+    })
+}
+
+/// The hits for `ids` in `index`, by id: an `ids` search, so it sees what
+/// search sees.
+fn lookup(
+    index: &str,
+    ids: &[String],
+    source: Option<&Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Result<HashMap<String, Value>, OsError> {
+    let mut found = HashMap::new();
+    for chunk in ids.chunks(MGET_BATCH) {
+        let mut body = Map::new();
+        body.insert("query".into(), json!({"ids": {"values": chunk}}));
+        body.insert("size".into(), json!(chunk.len()));
+        if let Some(s) = source {
+            body.insert("_source".into(), s.clone());
+        }
+        let response = search(index, &body, &Map::new(), tenant, state)?;
+        for hit in response["hits"]["hits"].as_array().into_iter().flatten() {
+            if let Some(id) = hit["_id"].as_str() {
+                found.insert(id.to_string(), hit.clone());
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn get_result(index: &str, id: &str, hit: Option<&Value>) -> Value {
+    let Some(hit) = hit else {
+        return json!({"_index": index, "_id": id, "found": false});
+    };
+    let mut doc = json!({
+        "_index": index, "_id": id, "_version": 1, "_seq_no": 0, "_primary_term": 1,
+        "found": true,
+    });
+    if let Some(source) = hit.get("_source") {
+        doc["_source"] = source.clone();
+    }
+    doc
+}
+
+pub(crate) fn get_doc(
+    index: &str,
+    id: &str,
+    params: &Map<String, Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Done {
+    if wants_refresh(params) {
+        flush(index, tenant, state)?;
+    }
+    let source = source_spec(params);
+    let found = lookup(index, &[id.to_string()], source.as_ref(), tenant, state)?;
+    let hit = found.get(id);
+    Ok((
+        if hit.is_some() { 200 } else { 404 },
+        get_result(index, id, hit),
+    ))
+}
+
+pub(crate) fn mget(
+    default_index: &str,
+    body: &Map<String, Value>,
+    params: &Map<String, Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Done {
+    let default_source = source_spec(params);
+    let id_of = |v: &Value| match v {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    // (index, id, _source filter) per requested doc, in request order.
+    let mut wanted: Vec<(String, String, Option<Value>)> = Vec::new();
+    match (body.get("docs"), body.get("ids")) {
+        (Some(Value::Array(docs)), None) => {
+            for doc in docs {
+                let id = doc
+                    .get("_id")
+                    .and_then(id_of)
+                    .ok_or_else(|| bad_request("Validation Failed: 1: id is missing for doc 0;"))?;
+                let index = doc
+                    .get("_index")
+                    .and_then(Value::as_str)
+                    .unwrap_or(default_index)
+                    .to_string();
+                let source = doc
+                    .get("_source")
+                    .cloned()
+                    .or_else(|| default_source.clone());
+                wanted.push((index, id, source));
+            }
+        }
+        (None, Some(Value::Array(ids))) => {
+            for v in ids {
+                let id = id_of(v).ok_or_else(|| bad_request("ids must be non-empty strings"))?;
+                wanted.push((default_index.to_string(), id, default_source.clone()));
+            }
+        }
+        _ => {
+            return Err(bad_request(
+                "Validation Failed: 1: no documents to get; give `docs` or `ids`",
+            ))
+        }
+    }
+    if params.get("refresh").is_some_and(|_| wants_refresh(params)) {
+        for index in wanted.iter().map(|w| &w.0).collect::<HashSet<_>>() {
+            if check_index(index, tenant, state).is_ok() {
+                flush(index, tenant, state)?;
+            }
+        }
+    }
+    // One search per (index, _source filter).
+    let mut groups: BTreeMap<(String, String), (Option<Value>, Vec<String>)> = BTreeMap::new();
+    for (index, id, source) in &wanted {
+        let key = (
+            index.clone(),
+            source.as_ref().map_or(String::new(), Value::to_string),
+        );
+        groups
+            .entry(key)
+            .or_insert_with(|| (source.clone(), Vec::new()))
+            .1
+            .push(id.clone());
+    }
+    let mut results = HashMap::new();
+    for ((index, key), (source, ids)) in groups {
+        let found = check_index(&index, tenant, state)
+            .and_then(|()| lookup(&index, &ids, source.as_ref(), tenant, state));
+        results.insert((index, key), found);
+    }
+    let docs: Vec<Value> = wanted
+        .iter()
+        .map(|(index, id, source)| {
+            let key = (
+                index.clone(),
+                source.as_ref().map_or(String::new(), Value::to_string),
+            );
+            match &results[&key] {
+                Ok(found) => get_result(index, id, found.get(id)),
+                Err(e) => json!({"_index": index, "_id": id, "error": error_json(e)["error"]}),
+            }
+        })
+        .collect();
+    Ok((200, json!({"docs": docs})))
+}
+
+/// One parsed `_bulk` action.
+struct Action {
+    op: &'static str,
+    index: String,
+    id: String,
+    source: Map<String, Value>,
+}
+
+fn parse_bulk(default_index: &str, body: &[u8]) -> Result<Vec<Action>, OsError> {
+    let text = std::str::from_utf8(body).map_err(|_| bad_request("_bulk body is not UTF-8"))?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let mut actions = Vec::new();
+    while let Some(line) = lines.next() {
+        let header = body_json(line.as_bytes())?;
+        let (op, meta) = match header.iter().next() {
+            Some((op, Value::Object(meta))) if header.len() == 1 => (op.as_str(), meta),
+            _ => {
+                return Err(bad_request(format!(
+                    "Malformed action/metadata line [{}], expected one of [index, create, update, delete]",
+                    actions.len() + 1
+                )))
+            }
+        };
+        let op = match op {
+            "index" => "index",
+            "create" => "create",
+            "update" => "update",
+            "delete" => "delete",
+            other => {
+                return Err(bad_request(format!(
+                    "Malformed action/metadata line [{}], expected one of [index, create, update, delete] but found [{other}]",
+                    actions.len() + 1
+                )))
+            }
+        };
+        if let Some(key) = meta.keys().find(|k| {
+            !matches!(
+                k.as_str(),
+                "_index" | "_id" | "retry_on_conflict" | "routing"
+            )
+        }) {
+            return Err(bad_request(format!(
+                "unsupported by Kosha: [{key}] in a bulk {op} action; nothing was written"
+            )));
+        }
+        let index = meta
+            .get("_index")
+            .and_then(Value::as_str)
+            .unwrap_or(default_index)
+            .to_string();
+        let id = match meta.get("_id") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        };
+        if id.is_empty() && matches!(op, "update" | "delete") {
+            return Err(bad_request(format!(
+                "Validation Failed: 1: id is missing for {op};"
+            )));
+        }
+        let source = if op == "delete" {
+            Map::new()
+        } else {
+            let line = lines.next().ok_or_else(|| {
+                bad_request(format!(
+                    "The bulk request must be terminated by a newline [\\n] after the {op} source"
+                ))
+            })?;
+            body_json(line.as_bytes())?
+        };
+        actions.push(Action {
+            op,
+            index,
+            id,
+            source,
+        });
+    }
+    Ok(actions)
+}
+
+fn bulk_item(op: &str, status: u16, body: Value) -> Value {
+    let mut body = body;
+    body["status"] = json!(status);
+    json!({ op: body })
+}
+
+fn bulk_error(op: &str, index: &str, id: &str, e: &OsError) -> Value {
+    bulk_item(
+        op,
+        e.status,
+        json!({"_index": index, "_id": id, "error": error_json(e)["error"]}),
+    )
+}
+
+/// `_bulk`: actions run in request order; consecutive `index` (or
+/// `create`) actions on one index are written together, all or nothing.
+pub(crate) fn bulk(
+    default_index: &str,
+    body: &[u8],
+    params: &Map<String, Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Done {
+    let started = std::time::Instant::now();
+    let mut actions = parse_bulk(default_index, body)?;
+    for a in &mut actions {
+        if a.id.is_empty() {
+            a.id = new_id();
+        }
+    }
+    let mut items: Vec<Value> = Vec::with_capacity(actions.len());
+    let mut touched: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < actions.len() {
+        let a = &actions[i];
+        if let Err(e) = check_index(&a.index, tenant, state) {
+            items.push(bulk_error(a.op, &a.index, &a.id, &e));
+            i += 1;
+            continue;
+        }
+        if !touched.contains(&a.index.as_str()) {
+            touched.push(&a.index);
+        }
+        match a.op {
+            "index" | "create" => {
+                let run = actions[i..]
+                    .iter()
+                    .take_while(|b| b.op == a.op && b.index == a.index)
+                    .count();
+                let batch: Vec<(String, &Map<String, Value>)> = actions[i..i + run]
+                    .iter()
+                    .map(|b| (b.id.clone(), &b.source))
+                    .collect();
+                match write_docs(&a.index, &batch, a.op == "create", tenant, state) {
+                    Ok(written) => {
+                        for ((id, _), ok) in batch.iter().zip(written) {
+                            items.push(if ok {
+                                bulk_item(a.op, 201, write_result(&a.index, id, "created"))
+                            } else {
+                                bulk_error(a.op, &a.index, id, &conflict(id))
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        for (id, _) in &batch {
+                            items.push(bulk_error(a.op, &a.index, id, &e));
+                        }
+                    }
+                }
+                i += run;
+                continue;
+            }
+            "update" => items.push(
+                match update_one(&a.index, &a.id, a.source.clone(), tenant, state) {
+                    Ok((status, result)) => {
+                        bulk_item("update", status, write_result(&a.index, &a.id, result))
+                    }
+                    Err(e) => bulk_error("update", &a.index, &a.id, &e),
+                },
+            ),
+            _ => items.push(match delete_one(&a.index, &a.id, tenant, state) {
+                Ok(true) => bulk_item("delete", 200, write_result(&a.index, &a.id, "deleted")),
+                Ok(false) => bulk_item("delete", 404, write_result(&a.index, &a.id, "not_found")),
+                Err(e) => bulk_error("delete", &a.index, &a.id, &e),
+            }),
+        }
+        i += 1;
+    }
+    if wants_refresh(params) {
+        for index in touched {
+            flush(index, tenant, state)?;
+        }
+    }
+    let errors = items.iter().any(|item| {
+        item.as_object()
+            .and_then(|o| o.values().next())
+            .is_some_and(|v| v.get("error").is_some())
+    });
+    Ok((
+        200,
+        json!({"took": started.elapsed().as_millis() as u64, "errors": errors, "items": items}),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_are_typed_like_the_python_client() {
+        let source = json!({
+            "title": "hello", "status": "open", "__type__status": "Keyword",
+            "n": 3, "flag": true, "tags": ["a", "b"], "point": [1, 2],
+            "emb": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], "author": {"name": "x"},
+            "gone": null,
+        });
+        let fields = source_to_fields(source.as_object().unwrap());
+        let types: Vec<(&str, &str)> = fields
+            .iter()
+            .map(|f| {
+                (
+                    f["name"].as_str().unwrap(),
+                    f["field_type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            types,
+            [
+                ("author", "Keyword"),
+                ("emb", "Vector"),
+                ("flag", "Boolean"),
+                ("n", "Float"),
+                ("point", "Keyword"),
+                ("status", "Keyword"),
+                ("tags", "Keyword"),
+                ("title", "Text"),
+            ]
+        );
+    }
+
+    #[test]
+    fn bulk_bodies_parse_in_order() {
+        let body = concat!(
+            "{\"index\":{\"_index\":\"a\",\"_id\":\"1\"}}\n{\"x\":1}\n",
+            "{\"delete\":{\"_id\":\"2\"}}\n",
+            "{\"update\":{\"_id\":\"3\"}}\n{\"doc\":{\"y\":2}}\n",
+            "{\"create\":{}}\n{\"z\":3}\n",
+        );
+        let actions = parse_bulk("d", body.as_bytes()).unwrap();
+        let shape: Vec<(&str, &str, &str)> = actions
+            .iter()
+            .map(|a| (a.op, a.index.as_str(), a.id.as_str()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("index", "a", "1"),
+                ("delete", "d", "2"),
+                ("update", "d", "3"),
+                ("create", "d", "")
+            ]
+        );
+        assert!(parse_bulk("d", b"{\"upsert\":{}}\n{}\n").is_err());
+        assert!(parse_bulk("d", b"{\"index\":{\"_id\":\"1\"}}\n").is_err());
+        assert!(parse_bulk("d", b"{\"index\":{\"pipeline\":\"p\"}}\n{}\n").is_err());
+        assert!(parse_bulk("d", b"{\"update\":{}}\n{}\n").is_err());
+    }
+
+    #[test]
+    fn source_filters_come_from_query_parameters() {
+        let p = |v: Value| v.as_object().unwrap().clone();
+        assert_eq!(source_spec(&p(json!({}))), None);
+        assert_eq!(
+            source_spec(&p(json!({"_source": false}))),
+            Some(json!(false))
+        );
+        assert_eq!(
+            source_spec(&p(json!({"_source": "a,b"}))),
+            Some(json!(["a", "b"]))
+        );
+        assert_eq!(
+            source_spec(&p(json!({"_source_excludes": "c"}))),
+            Some(json!({"excludes": ["c"]}))
+        );
+    }
+
+    #[test]
+    fn generated_ids_are_twenty_characters() {
+        let (a, b) = (new_id(), new_id());
+        assert_eq!(a.len(), 20);
+        assert_ne!(a, b);
+    }
+}

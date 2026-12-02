@@ -15,7 +15,7 @@ pub(crate) const PREFIX: &str = "/opensearch";
 
 /// The routes this module serves, for `authz`'s dispatch tests.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const ROUTES: [(&str, &str); 7] = [
+pub(crate) const ROUTES: [(&str, &str); 25] = [
     ("GET", "/opensearch"),
     ("GET", "/opensearch/docs/_search"),
     ("POST", "/opensearch/docs/_search"),
@@ -23,6 +23,24 @@ pub(crate) const ROUTES: [(&str, &str); 7] = [
     ("POST", "/opensearch/docs/_count"),
     ("POST", "/opensearch/docs/_msearch"),
     ("GET", "/opensearch/docs/_msearch"),
+    ("POST", "/opensearch/docs/_doc"),
+    ("PUT", "/opensearch/docs/_doc/d1"),
+    ("POST", "/opensearch/docs/_doc/d1"),
+    ("GET", "/opensearch/docs/_doc/d1"),
+    ("DELETE", "/opensearch/docs/_doc/d1"),
+    ("PUT", "/opensearch/docs/_create/d1"),
+    ("POST", "/opensearch/docs/_create/d1"),
+    ("POST", "/opensearch/docs/_update/d1"),
+    ("GET", "/opensearch/docs/_mget"),
+    ("POST", "/opensearch/docs/_mget"),
+    ("POST", "/opensearch/_mget"),
+    ("POST", "/opensearch/docs/_bulk"),
+    ("PUT", "/opensearch/docs/_bulk"),
+    ("POST", "/opensearch/_bulk"),
+    ("POST", "/opensearch/docs/_refresh"),
+    ("GET", "/opensearch/docs/_refresh"),
+    ("POST", "/opensearch/_refresh"),
+    ("GET", "/opensearch/_refresh"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,26 +49,73 @@ pub(crate) enum Op {
     Search,
     Count,
     Msearch,
+    /// `PUT|POST {index}/_doc/{id}`, `POST {index}/_doc`.
+    IndexDoc,
+    /// `PUT|POST {index}/_create/{id}`.
+    Create,
+    GetDoc,
+    DeleteDoc,
+    Update,
+    Mget,
+    Bulk,
+    Refresh,
+}
+
+impl Op {
+    /// Whether the op changes documents (forwarded to the ingest pod).
+    pub(crate) fn writes(self) -> bool {
+        matches!(
+            self,
+            Op::IndexDoc | Op::Create | Op::DeleteDoc | Op::Update | Op::Bulk | Op::Refresh
+        )
+    }
 }
 
 /// `(op, index)` of an OpenSearch-shaped request; `None` for any other.
+/// `index` is empty for the cluster-level forms (`/_bulk`, `/_mget`, ...).
 pub(crate) fn parse(method: &str, path: &str) -> Option<(Op, String)> {
+    parse_full(method, path).map(|(op, index, _)| (op, index))
+}
+
+/// [`parse`], plus the document id of the `_doc`, `_create` and `_update`
+/// forms.
+pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option<String>)> {
     let bare = path.split('?').next().unwrap_or(path);
     let rest = bare.strip_prefix(PREFIX)?;
     if rest.is_empty() || rest == "/" {
-        return (method == "GET").then(|| (Op::Info, String::new()));
+        return (method == "GET").then(|| (Op::Info, String::new(), None));
     }
-    let (index, action) = rest.strip_prefix('/')?.split_once('/')?;
-    if index.is_empty() || index.starts_with('_') || index.contains(['*', ',']) {
-        return None;
-    }
-    let op = match (method, action) {
-        ("GET" | "POST", "_search") => Op::Search,
-        ("GET" | "POST", "_count") => Op::Count,
-        ("GET" | "POST", "_msearch") => Op::Msearch,
+    let parts: Vec<&str> = rest.strip_prefix('/')?.split('/').collect();
+    let (index, action, id) = match parts.as_slice() {
+        [action] if action.starts_with('_') => ("", *action, None),
+        [index, action] => (*index, *action, None),
+        [index, action, id] if !id.is_empty() => (*index, *action, Some(*id)),
         _ => return None,
     };
-    Some((op, crate::path_decode(index)))
+    if index.starts_with('_') || index.contains(['*', ',']) || (index.is_empty() && parts.len() > 1)
+    {
+        return None;
+    }
+    let root = index.is_empty();
+    let op = match (method, action, id.is_some()) {
+        ("GET" | "POST", "_search", false) if !root => Op::Search,
+        ("GET" | "POST", "_count", false) if !root => Op::Count,
+        ("GET" | "POST", "_msearch", false) if !root => Op::Msearch,
+        ("POST", "_doc", false) if !root => Op::IndexDoc,
+        ("PUT" | "POST", "_doc", true) => Op::IndexDoc,
+        ("GET", "_doc", true) => Op::GetDoc,
+        ("DELETE", "_doc", true) => Op::DeleteDoc,
+        ("PUT" | "POST", "_create", true) => Op::Create,
+        ("POST", "_update", true) => Op::Update,
+        ("GET" | "POST", "_mget", false) => Op::Mget,
+        ("PUT" | "POST", "_bulk", false) => Op::Bulk,
+        ("GET" | "POST", "_refresh", false) => Op::Refresh,
+        _ => return None,
+    };
+    if root && id.is_some() {
+        return None;
+    }
+    Some((op, crate::path_decode(index), id.map(crate::path_decode)))
 }
 
 /// Answer an OpenSearch-shaped request; `None` when it is not one.
@@ -61,8 +126,14 @@ pub(crate) fn route(
     state: &AppState,
 ) -> Option<String> {
     let (method, path) = crate::parse_method_and_path(request_line)?;
-    let (op, index) = parse(method, path)?;
+    let (op, index, id) = parse_full(method, path)?;
     let params = query_params(path);
+    let id = id.unwrap_or_default();
+    let done = |r: Result<(u16, Value), OsError>| match r {
+        Ok((status, v)) => respond(status, &v),
+        Err(e) => error_response(&e),
+    };
+    use crate::opensearch_docs as docs;
     Some(match op {
         Op::Info => respond(200, &info()),
         Op::Search => match body_json(body) {
@@ -79,15 +150,29 @@ pub(crate) fn route(
             }
         }
         Op::Msearch => respond(200, &msearch(&index, body, tenant, state)),
+        Op::IndexDoc | Op::Create => done(body_json(body).and_then(|b| {
+            let create = op == Op::Create || params.get("op_type") == Some(&json!("create"));
+            docs::index_doc(&index, &id, &b, create, &params, tenant, state)
+        })),
+        Op::GetDoc => done(docs::get_doc(&index, &id, &params, tenant, state)),
+        Op::DeleteDoc => done(docs::delete_doc(&index, &id, &params, tenant, state)),
+        Op::Update => done(
+            body_json(body).and_then(|b| docs::update_doc(&index, &id, b, &params, tenant, state)),
+        ),
+        Op::Mget => {
+            done(body_json(body).and_then(|b| docs::mget(&index, &b, &params, tenant, state)))
+        }
+        Op::Bulk => done(docs::bulk(&index, body, &params, tenant, state)),
+        Op::Refresh => done(docs::refresh(&index, tenant, state)),
     })
 }
 
 /// An OpenSearch-shaped error: status, type and reason.
 #[derive(Debug, Clone)]
 pub(crate) struct OsError {
-    status: u16,
-    kind: &'static str,
-    reason: String,
+    pub(crate) status: u16,
+    pub(crate) kind: &'static str,
+    pub(crate) reason: String,
 }
 
 impl From<Unsupported> for OsError {
@@ -100,7 +185,7 @@ impl From<Unsupported> for OsError {
     }
 }
 
-fn bad_request(reason: impl Into<String>) -> OsError {
+pub(crate) fn bad_request(reason: impl Into<String>) -> OsError {
     OsError {
         status: 400,
         kind: "parsing_exception",
@@ -108,7 +193,7 @@ fn bad_request(reason: impl Into<String>) -> OsError {
     }
 }
 
-fn error_json(e: &OsError) -> Value {
+pub(crate) fn error_json(e: &OsError) -> Value {
     let cause = json!({"type": e.kind, "reason": e.reason});
     json!({"error": {"root_cause": [cause.clone()], "type": e.kind, "reason": e.reason}, "status": e.status})
 }
@@ -121,9 +206,11 @@ fn respond(status: u16, body: &Value) -> String {
     let text = body.to_string();
     let reason = match status {
         200 => "OK",
+        201 => "Created",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         429 => "Too Many Requests",
         _ if status >= 500 => "Internal Server Error",
         _ => "Error",
@@ -144,7 +231,7 @@ fn info() -> Value {
     })
 }
 
-fn body_json(body: &[u8]) -> Result<Map<String, Value>, OsError> {
+pub(crate) fn body_json(body: &[u8]) -> Result<Map<String, Value>, OsError> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(Map::new());
     }
@@ -186,16 +273,23 @@ fn native_search(
     state: &AppState,
 ) -> Result<Value, OsError> {
     let response = handle_search_post_with_ns(index, tenant, request.to_string().as_bytes(), state);
+    match native(&response) {
+        // An index nothing has been written to yet has no documents.
+        Err(e) if e.status == 404 => Ok(json!({"results": [], "total_hits": 0})),
+        r => r,
+    }
+}
+
+/// The JSON body of a native `/v1` response, or its error as an
+/// OpenSearch error.
+pub(crate) fn native(response: &str) -> Result<Value, OsError> {
     let status: u16 = response
         .get(9..12)
         .and_then(|s| s.parse().ok())
         .unwrap_or(500);
-    let body = response_body_json(&response);
+    let body = response_body_json(response);
     if status == 200 {
         return Ok(body);
-    }
-    if status == 404 {
-        return Ok(json!({"results": [], "total_hits": 0}));
     }
     let reason = body
         .pointer("/error/message")
@@ -206,10 +300,13 @@ fn native_search(
                 .map(String::from)
                 .unwrap_or_else(|| v.to_string())
         })
-        .unwrap_or_else(|| format!("search failed with status {status}"));
+        .unwrap_or_else(|| format!("request failed with status {status}"));
     let kind = match status {
         400 => "illegal_argument_exception",
         403 => "security_exception",
+        404 => "index_not_found_exception",
+        409 => "version_conflict_engine_exception",
+        413 => "content_too_long_exception",
         429 => "rejected_execution_exception",
         _ => "exception",
     };
@@ -407,6 +504,31 @@ mod tests {
             parse("GET", "/opensearch/"),
             Some((Op::Info, String::new()))
         );
+        assert_eq!(
+            parse_full("PUT", "/opensearch/docs/_doc/a%2Fb?refresh=true"),
+            Some((Op::IndexDoc, "docs".into(), Some("a/b".into())))
+        );
+        assert_eq!(
+            parse_full("POST", "/opensearch/docs/_doc"),
+            Some((Op::IndexDoc, "docs".into(), None))
+        );
+        assert_eq!(
+            parse("GET", "/opensearch/docs/_doc/1"),
+            Some((Op::GetDoc, "docs".into()))
+        );
+        assert_eq!(
+            parse("POST", "/opensearch/_bulk"),
+            Some((Op::Bulk, String::new()))
+        );
+        assert_eq!(
+            parse("POST", "/opensearch/_mget"),
+            Some((Op::Mget, String::new()))
+        );
+        assert_eq!(parse("POST", "/opensearch/_update/1"), None);
+        assert_eq!(parse("POST", "/opensearch/_search"), None);
+        assert_eq!(parse("GET", "/opensearch/docs/_doc"), None);
+        assert_eq!(parse("POST", "/opensearch/docs/_update"), None);
+        assert_eq!(parse("POST", "/opensearch/docs/_doc/1/x"), None);
         assert_eq!(parse("DELETE", "/opensearch/docs/_search"), None);
         assert_eq!(parse("POST", "/opensearch/a*/_search"), None);
         assert_eq!(parse("POST", "/opensearch/_all/_search"), None);
