@@ -6,6 +6,57 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.4.0] - 2026-12-02
+
+Ingest throughput and memory for bulk loads on an S3 WAL (#785): six PRs since
+0.3.0. The HTTP API contract is 1.5.0 (additive: an `ingest` block in
+`GET /v1/namespaces/{ns}/stats`).
+
+### Bulk-load write path
+
+- Flush and manifest publication moved off the write request onto background
+  workers (`KOSHA_FLUSH_WORKERS`, default 4). A write returns once its record
+  is durable in the WAL, so concurrent writers to one namespace no longer queue
+  behind each other's publications. A namespace holding twice its flush
+  trigger is still flushed by the write, as backpressure (#790).
+- Concurrent writes to one namespace share S3 WAL PUTs, and a flush now also
+  triggers on buffered bytes (`KOSHA_FLUSH_BYTES`, default 64 MiB), so
+  large-vector and small text documents both cut sensibly sized segments (#790).
+- `docs/configuration.md` gains recommended settings for bulk loads on an S3
+  WAL (#790).
+
+### Ingest memory
+
+- The server now uses jemalloc with background purging. Under sustained
+  multi-threaded writes, glibc malloc kept freed request and flush buffers in
+  per-thread arenas and never returned them, so ingest memory grew with write
+  volume and stayed high when idle. A local reproduction went from 1,465 MiB
+  to about 150–210 MiB idle. Tune with `_RJEM_MALLOC_CONF` (#789).
+
+### Observability
+
+- Write-path metrics: `kosha_write_stage_seconds{stage}` (hydrate, lock_wait,
+  wal_append, flush, publish, total), WAL group size and PUT time, flush and
+  publication timings, and `kosha_segments` / `kosha_namespace_segments_max`
+  (per namespace with `KOSHA_METRICS_NAMESPACE_LABELS=on`) (#786).
+- Memory: `kosha_process_resident_bytes`, `kosha_process_resident_anon_bytes`
+  and `kosha_allocator_bytes{state}` (#789).
+- `scripts/bench/bulkload/` reproduces a production-shaped backfill (#786).
+
+### Deploy
+
+- `k8s/prod` keeps the ingest flush settings (5,000 docs / 5 s) and the
+  indexer HPA floor of 4 (#791).
+- `k8s/4pc` overlay for a client cluster's backend cell and a gated, manual
+  `deploy-4pc` job (#783, #784).
+
+### Upgrading from 0.3.0
+
+- No migration. Flushes now run on `KOSHA_FLUSH_WORKERS` background threads by
+  default; set it to `0` for the old flush-on-write behaviour.
+- Expect a lower resident set on writer pods: memory freed by the server now
+  goes back to the OS.
+
 ## [0.3.0] - 2026-11-30
 
 42 PRs since 0.2.0: the hosted SaaS cell (getkosha.dev) with self-service
