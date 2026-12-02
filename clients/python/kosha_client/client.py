@@ -266,7 +266,7 @@ class KoshaClient:
         rerank the top hits with an external model; see ``rerank_spec``.
         """
         ns = self._resolve_ns(index)
-        body = body or {}
+        body = self._with_mapping(ns, body or {})
         # Extra HTTP headers, as in opensearch-py; `X-Request-Id` is echoed
         # on the server's log lines for this request.
         headers = params.pop("headers", None)
@@ -637,6 +637,15 @@ class KoshaClient:
             if kind == "term":
                 value = [value.get("value") if isinstance(value, dict) else value]
             return {"ids": {"values": [cls._scalar(v) for v in cls._as_list(value)]}}
+
+        if kind == "term" and len(spec or {}) == 1:
+            ((field, value),) = spec.items()
+            if isinstance(value, dict) and value.get("_kosha_tokens"):
+                # A term on a path_hierarchy field (see
+                # ``IndexOps._rewrite_fields``): the path's own prefix tokens.
+                return {
+                    "contains_tokens": {"field": field, "text": str(value["value"]), "mode": "all"}
+                }
 
         if kind == "term":
             out = {}
@@ -2749,6 +2758,23 @@ class KoshaClient:
 
     # ── Index exists / create ──────────────────────────────────────────────
 
+    def _with_mapping(self, ns: str, body: dict) -> dict:
+        """``body`` with the namespace mapping's multi-fields (``x.keyword``)
+        renamed to their parent and term filters on ``path_hierarchy``
+        fields turned into token matches. The schema is read once per
+        namespace and client."""
+        cache = self.__dict__.setdefault("_mapping_cache", {})
+        if ns not in cache:
+            try:
+                schema = IndexOps(self)._namespace_schema(ns)
+            except KoshaRequestError:
+                schema = {}
+            cache[ns] = IndexOps._mapping_rules(schema)
+        rules = cache[ns]
+        if not rules["aliases"] and not rules["paths"]:
+            return body
+        return IndexOps._rewrite_fields(body, rules)
+
     @property
     def indices(self) -> "IndexOps":
         """Return an object that mimics ``opensearchpy.client.IndicesClient``."""
@@ -2950,16 +2976,93 @@ class IndexOps:
             ignore = (ignore,)
         return {int(code) for code in ignore}
 
+    _BUILTIN_ANALYZERS = {
+        "standard": ["standard"],
+        "whitespace": ["whitespace"],
+        "keyword": ["keyword"],
+        "english": ["standard", "stop", "stem"],
+    }
+    _TOKENIZERS = ("standard", "whitespace", "keyword", "path_hierarchy")
+    _STEMMER_LANGUAGES = ("english", "porter", "light_english", "minimal_english")
+
     @classmethod
-    def _schema_from_mappings(cls, mappings: Any) -> dict | None:
+    def _analyzer_chain(cls, name: str, analysis: Any) -> dict:
+        """A mapping's ``analyzer`` name as a ``FieldSchema`` ``analyzer``
+        chain (and ``stopwords``), resolving ``settings.analysis`` custom
+        analyzers. A name that is neither is passed through for the server
+        to validate; a custom analyzer using anything Kosha has no
+        equivalent for raises."""
+        analysis = analysis if isinstance(analysis, dict) else {}
+        custom = (analysis.get("analyzer") or {}).get(name)
+        if custom is None:
+            return {"analyzer": list(cls._BUILTIN_ANALYZERS.get(name, [name]))}
+        if not isinstance(custom, dict):
+            raise KoshaClient._unsupported(f"analyzer {name!r}")
+        kind = custom.get("type", "custom")
+        if kind != "custom":
+            unknown = set(custom) - {"type", "stopwords"}
+            if kind not in cls._BUILTIN_ANALYZERS or unknown:
+                raise KoshaClient._unsupported(f"analyzer {name!r} of type {kind!r}")
+            chain = list(cls._BUILTIN_ANALYZERS[kind])
+            words = custom.get("stopwords")
+            if isinstance(words, list):
+                if "stop" not in chain:
+                    chain.append("stop")
+                return {"analyzer": chain, "stopwords": [str(w) for w in words]}
+            return {"analyzer": chain}
+        unknown = set(custom) - {"type", "tokenizer", "filter"}
+        if unknown:
+            raise KoshaClient._unsupported(f"analyzer {name!r} option(s) {sorted(unknown)}")
+        tokenizer = custom.get("tokenizer", "standard")
+        spec = (analysis.get("tokenizer") or {}).get(tokenizer)
+        if isinstance(spec, dict):
+            options = set(spec) - {"type"}
+            if spec.get("type") == "path_hierarchy" and spec.get("delimiter", "/") == "/":
+                options -= {"delimiter"}
+            if options:
+                raise KoshaClient._unsupported(
+                    f"tokenizer {tokenizer!r} option(s) {sorted(options)}"
+                )
+            tokenizer = spec.get("type")
+        if tokenizer not in cls._TOKENIZERS:
+            raise KoshaClient._unsupported(f"tokenizer {tokenizer!r}")
+        chain, out = [tokenizer], {}
+        filters = custom.get("filter", [])
+        for f in [filters] if isinstance(filters, str) else filters:
+            spec = (analysis.get("filter") or {}).get(f)
+            kind = spec.get("type") if isinstance(spec, dict) else f
+            if kind == "lowercase":
+                chain.append("lowercase")
+            elif kind == "stop":
+                chain.append("stop")
+                words = spec.get("stopwords") if isinstance(spec, dict) else None
+                if isinstance(words, list):
+                    out["stopwords"] = [str(w) for w in words]
+            elif kind == "porter_stem" or (
+                kind in ("stemmer", "snowball")
+                and str((spec or {}).get("language", (spec or {}).get("name", "english"))).lower()
+                in cls._STEMMER_LANGUAGES
+            ):
+                chain.append("stem")
+            else:
+                raise KoshaClient._unsupported(f"token filter {f!r}")
+        return {"analyzer": chain, **out}
+
+    @classmethod
+    def _schema_from_mappings(cls, mappings: Any, settings: Any = None) -> dict | None:
         """``NamespaceSchema`` for the plain fields of an ES ``mappings``.
 
         Each top-level property with a type Kosha has (see
         ``_FIELD_TYPES_FROM_ES``) becomes a ``FieldSchema``: ``index: false``
-        maps to ``indexed: false``, a text field's ``analyzer`` is passed
-        through. Object/nested properties, multi-fields and unknown types
-        are skipped. ``None`` when nothing translates.
+        maps to ``indexed: false``, a text field's ``analyzer`` becomes its
+        chain (see ``_analyzer_chain``). A ``keyword`` multi-field
+        (``fields: {keyword: {type: keyword}}``) is declared as
+        ``name.keyword``: searches read it from its parent's exact values.
+        Object/nested properties, other multi-fields and unknown types are
+        skipped. ``None`` when nothing translates.
         """
+        settings = settings if isinstance(settings, dict) else {}
+        analysis = settings.get("analysis") or (settings.get("index") or {}).get("analysis")
         if not isinstance(mappings, dict):
             return None
         properties = mappings.get("properties")
@@ -2985,9 +3088,73 @@ class IndexOps:
             }
             analyzer = spec.get("analyzer")
             if field_type == "FIELD_TYPE_TEXT" and isinstance(analyzer, str):
-                field["analyzer"] = [analyzer]
+                field.update(cls._analyzer_chain(analyzer, analysis))
             fields[name] = field
+            subs = spec.get("fields")
+            for sub, sub_spec in (subs if isinstance(subs, dict) else {}).items():
+                if isinstance(sub_spec, dict) and sub_spec.get("type") == "keyword":
+                    fields[f"{name}.{sub}"] = {
+                        "type": "FIELD_TYPE_KEYWORD",
+                        "indexed": True,
+                        "stored": True,
+                    }
+                else:
+                    logger.info(
+                        "IndexOps.create: multi-field %r of %r has no Kosha "
+                        "equivalent; left out of the schema",
+                        sub,
+                        name,
+                    )
         return {"fields": fields} if fields else None
+
+    @classmethod
+    def _mapping_rules(cls, schema: Any) -> dict:
+        """What searches must rewrite for a stored schema: ``aliases`` maps
+        each keyword multi-field (``x.keyword``, declared next to ``x``) to
+        its parent, ``paths`` holds the ``path_hierarchy`` fields."""
+        fields = schema.get("fields") if isinstance(schema, dict) else None
+        fields = fields if isinstance(fields, dict) else {}
+        aliases: dict[str, str] = {}
+        paths: set[str] = set()
+        for name, field in fields.items():
+            if not isinstance(field, dict):
+                continue
+            base, dot, _ = name.rpartition(".")
+            if dot and base in fields and cls._es_field_type(field) == "keyword":
+                aliases[name] = base
+            if (field.get("analyzer") or [None])[0] == "path_hierarchy":
+                paths.add(name)
+        return {"aliases": aliases, "paths": paths}
+
+    _FIELD_NAME_KEYS = ("field", "fields", "default_field", "sort")
+
+    @classmethod
+    def _rewrite_fields(cls, node: Any, rules: dict, key: str | None = None) -> Any:
+        aliases, paths = rules["aliases"], rules["paths"]
+        if isinstance(node, list):
+            return [cls._rewrite_fields(n, rules, key) for n in node]
+        if isinstance(node, str):
+            return aliases.get(node, node) if key in cls._FIELD_NAME_KEYS else node
+        if not isinstance(node, dict):
+            return node
+        if len(node) == 1:
+            ((kind, spec),) = node.items()
+            if kind in ("term", "terms") and isinstance(spec, dict):
+                hit = [f for f in spec if f in paths]
+                if hit:
+                    # A path_hierarchy field indexes every prefix of the
+                    # path: a path matches as all of its own prefixes.
+                    field, value = hit[0], spec[hit[0]]
+                    if isinstance(value, dict):
+                        value = value.get("value")
+                    values = value if kind == "terms" else [value]
+                    if not isinstance(values, list):
+                        raise KoshaClient._unsupported(f"terms on {field!r} without a list")
+                    should = [
+                        {"term": {field: {"value": v, "_kosha_tokens": True}}} for v in values
+                    ]
+                    return should[0] if kind == "term" else {"bool": {"should": should}}
+        return {aliases.get(k, k): cls._rewrite_fields(v, rules, k) for k, v in node.items()}
 
     def create(self, index: str, body: dict | None = None, **params: Any) -> dict:
         """Create the namespace (``POST /v1/namespaces``).
@@ -3001,7 +3168,10 @@ class IndexOps:
         """
         ns = self._client._resolve_ns(index)
         request: dict[str, Any] = {"namespace": ns}
-        schema = self._schema_from_mappings((body or {}).get("mappings"))
+        schema = self._schema_from_mappings(
+            (body or {}).get("mappings"), (body or {}).get("settings")
+        )
+        self._client.__dict__.get("_mapping_cache", {}).pop(ns, None)
         if schema is not None:
             request["schema"] = schema
         if (body or {}).get("settings"):
@@ -3058,8 +3228,15 @@ class IndexOps:
         return {"acknowledged": False}
 
     def put_settings(self, index: str, body: dict, **params: Any) -> dict:
-        native.compat_unsupported("indices.put_settings is not applied: Kosha has no index settings")
-        return {"acknowledged": False}
+        """Accepted as a no-op: Kosha has no shards, replicas, refresh
+        interval or kNN settings to change. Analysis changes are not."""
+        body = body or {}
+        if "analysis" in body or "analysis" in (body.get("index") or {}):
+            native.compat_unsupported(
+                "indices.put_settings analysis is not applied: set analyzers at create"
+            )
+            return {"acknowledged": False}
+        return {"acknowledged": True}
 
     def refresh(self, index: str | None = None, **params: Any) -> dict:
         """Make every write to ``index`` searchable now (one ``/flush``)."""
@@ -3152,8 +3329,17 @@ class IndexOps:
         if not isinstance(fields, dict):
             return properties
         for name, field in fields.items():
-            es_type = self._es_field_type(field if isinstance(field, dict) else {})
-            properties[name] = {"type": es_type} if es_type else {}
+            field = field if isinstance(field, dict) else {}
+            es_type = self._es_field_type(field)
+            entry: dict[str, Any] = {"type": es_type} if es_type else {}
+            chain = field.get("analyzer") or []
+            named = [k for k, v in self._BUILTIN_ANALYZERS.items() if v == chain]
+            if es_type == "text" and chain and chain != ["standard"]:
+                entry["analyzer"] = named[0] if named else chain[0]
+            properties[name] = entry
+        for alias, base in self._mapping_rules({"fields": fields})["aliases"].items():
+            sub = properties.pop(alias)
+            properties[base].setdefault("fields", {})[alias[len(base) + 1 :]] = sub
         return properties
 
     def get(self, index: str, **params: Any) -> dict:
@@ -3199,9 +3385,15 @@ class IndexOps:
         return {"_shards": {"total": 1, "successful": 1, "failed": 0}}
 
     def close(self, index: str, **params: Any) -> dict:
-        native.compat_unsupported(f"indices.close({index!r}) is not applied: Kosha has no closed indices")
+        """A no-op: a Kosha namespace has nothing to close, and it stays
+        searchable. Answered as OpenSearch does, for callers that close and
+        reopen around settings changes."""
         return {
-            "acknowledged": False,
-            "shards_acknowledged": False,
-            "indices": {index: {"closed": False}},
+            "acknowledged": True,
+            "shards_acknowledged": True,
+            "indices": {name: {"closed": True} for name in self._index_names(index)},
         }
+
+    def open(self, index: str, **params: Any) -> dict:
+        """A no-op, the counterpart of ``close``."""
+        return {"acknowledged": True, "shards_acknowledged": True}

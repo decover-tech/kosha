@@ -1,0 +1,67 @@
+"""Multi-fields, custom analyzers and path_hierarchy in mappings (#721)."""
+
+import pytest
+
+from kosha_client import KoshaClient
+from kosha_client.client import IndexOps
+from kosha_client.transport import KoshaRequestError
+
+SETTINGS = {
+    "analysis": {
+        "analyzer": {
+            "folders": {"type": "custom", "tokenizer": "path_hierarchy", "filter": ["lowercase"]},
+            "plain": {"type": "custom", "tokenizer": "whitespace", "filter": ["lowercase", "porter_stem"]},
+        }
+    }
+}
+MAPPINGS = {
+    "properties": {
+        "title": {"type": "text", "fields": {"keyword": {"type": "keyword"}}},
+        "path": {"type": "text", "analyzer": "folders"},
+        "body": {"type": "text", "analyzer": "plain"},
+    }
+}
+
+
+def test_create_declares_keyword_multi_fields_and_resolves_custom_analyzers():
+    fields = IndexOps._schema_from_mappings(MAPPINGS, SETTINGS)["fields"]
+    assert fields["title.keyword"]["type"] == "FIELD_TYPE_KEYWORD"
+    assert fields["path"]["analyzer"] == ["path_hierarchy", "lowercase"]
+    assert fields["body"]["analyzer"] == ["whitespace", "lowercase", "stem"]
+
+
+def test_unknown_custom_analyzer_parts_are_refused():
+    bad = {"analysis": {"analyzer": {"folders": {"tokenizer": "ngram"}}}}
+    with pytest.raises(KoshaRequestError):
+        IndexOps._schema_from_mappings(MAPPINGS, bad)
+
+
+def test_keyword_sub_field_is_searched_on_its_parent_and_path_terms_match_prefix_tokens():
+    schema = IndexOps._schema_from_mappings(MAPPINGS, SETTINGS)
+    rules = IndexOps._mapping_rules(schema)
+    assert rules == {"aliases": {"title.keyword": "title"}, "paths": {"path"}}
+    body = {
+        "query": {"bool": {"filter": [
+            {"term": {"title.keyword": "Data Breach"}},
+            {"term": {"path": "/legal/contracts"}},
+        ]}},
+        "sort": [{"title.keyword": "asc"}],
+        "aggs": {"t": {"terms": {"field": "title.keyword"}}},
+    }
+    rewritten = IndexOps._rewrite_fields(body, rules)
+    assert rewritten["sort"] == [{"title": "asc"}]
+    assert rewritten["aggs"]["t"]["terms"]["field"] == "title"
+    shape, _ = KoshaClient._translate_search(rewritten)
+    text = str(shape["filter"])
+    assert "{'term': {'title': 'Data Breach'}}" in text, text
+    assert "{'contains_tokens': {'field': 'path', 'text': '/legal/contracts', 'mode': 'all'}}" in text, text
+
+
+def test_get_mapping_returns_multi_fields_and_analyzers(monkeypatch):
+    schema = IndexOps._schema_from_mappings(MAPPINGS, SETTINGS)
+    client = KoshaClient("http://x", namespace="ns")
+    monkeypatch.setattr(IndexOps, "_namespace_schema", lambda self, ns: schema)
+    props = client.indices.get_mapping(index="docs")["docs"]["mappings"]["properties"]
+    assert props["title"] == {"type": "text", "fields": {"keyword": {"type": "keyword"}}}
+    assert props["path"]["analyzer"] == "path_hierarchy"
+    assert "title.keyword" not in props

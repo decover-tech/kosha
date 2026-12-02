@@ -34,7 +34,7 @@
       "rejected": 0
     },
     "index_api": {
-      "supported": 10,
+      "supported": 11,
       "partial": 8,
       "rejected": 2
     }
@@ -2170,8 +2170,8 @@
       "category": "index_api",
       "construct": "indices.create (with mappings)",
       "outcome": "partial",
-      "note": "Creates the namespace (`POST /v1/namespaces`); plain mapping types become the namespace schema.",
-      "divergence": "`settings` are ignored (no shards, replicas or refresh interval), and object, nested and multi-field mappings are left out of the schema. A text field's `analyzer` is passed through, and the server refuses a name it does not have (language analyzers, custom analyzers) with a 400.",
+      "note": "Creates the namespace (`POST /v1/namespaces`); plain mapping types become the namespace schema. A `keyword` multi-field (`fields: {keyword: {type: keyword}}`) is declared as `name.keyword`, and `field.keyword` in term, terms, sort and aggregations reads the parent's exact values. Custom analyzers in `settings.analysis` (standard, whitespace, keyword and `path_hierarchy` tokenizers; lowercase, stop and English stemming filters) and `english` become the field's analyzer chain; a term filter on a `path_hierarchy` field matches the path and everything below it.",
+      "divergence": "Other `settings` are ignored (no shards, replicas or refresh interval), and object, nested and non-keyword multi-field mappings are left out of the schema. An analyzer, tokenizer or token filter Kosha has no equivalent for is refused with a 400.",
       "verified": "live",
       "api": "indices.create"
     },
@@ -2189,7 +2189,7 @@
       "category": "index_api",
       "construct": "indices.get_mapping, indices.get",
       "outcome": "supported",
-      "note": "The schema's fields with ES types; a namespace without a schema has empty properties. Fields are never guessed.",
+      "note": "The schema's fields with ES types, keyword multi-fields under their parent's `fields` and non-default analyzers by name (a custom analyzer by its tokenizer, e.g. `path_hierarchy`); a namespace without a schema has empty properties. Fields are never guessed.",
       "verified": "live",
       "api": "indices.get_mapping"
     },
@@ -2206,7 +2206,7 @@
     {
       "id": "api.indices.put_mapping",
       "category": "index_api",
-      "construct": "indices.put_mapping, indices.put_settings",
+      "construct": "indices.put_mapping",
       "outcome": "partial",
       "note": "Not applied; warns (`KoshaCompatibilityWarning`) and returns `acknowledged: false`, or raises under `KOSHA_COMPAT_STRICT=1`.",
       "divergence": "The schema is unchanged. Set the schema when creating the namespace.",
@@ -2225,12 +2225,21 @@
     {
       "id": "api.indices.flush",
       "category": "index_api",
-      "construct": "indices.flush, indices.close",
-      "outcome": "partial",
-      "note": "`flush` persists buffered writes (one `/flush`); `close` is not applied: it warns and returns `acknowledged: false`.",
-      "divergence": "Kosha has no closed indices; use `indices.refresh` to make writes searchable.",
+      "construct": "indices.flush",
+      "outcome": "supported",
+      "note": "`flush` persists buffered writes (one `/flush`).",
       "verified": "live",
       "api": "indices.flush"
+    },
+    {
+      "id": "api.indices.open_close",
+      "category": "index_api",
+      "construct": "indices.open, indices.close, indices.put_settings",
+      "outcome": "partial",
+      "note": "Acknowledged no-ops, as apps call them around kNN re-initialisation. `put_settings` with `analysis` warns and returns `acknowledged: false`.",
+      "divergence": "A closed namespace stays searchable; Kosha has no shard, replica, refresh or kNN settings to change. Set analyzers at create.",
+      "verified": "live",
+      "api": "indices.close"
     },
     {
       "id": "api.indices.delete",

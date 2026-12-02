@@ -56,6 +56,10 @@ pub enum TokenizerKind {
     Whitespace,
     /// The whole value is one token, untouched.
     Keyword,
+    /// Every `/`-delimited prefix of the value, all at position 0
+    /// (`/a/b/c` → `/a`, `/a/b`, `/a/b/c`): Lucene's `path_hierarchy`.
+    #[serde(rename = "path_hierarchy")]
+    PathHierarchy,
 }
 
 /// One token filter, applied in order after the tokenizer.
@@ -134,6 +138,11 @@ impl AnalyzerSpec {
                 version: 0,
                 filters: vec![TokenFilterSpec::Lowercase],
             },
+            Some("path_hierarchy") => Self {
+                tokenizer: TokenizerKind::PathHierarchy,
+                version: 0,
+                filters: Vec::new(),
+            },
             // Whitespace split, case and punctuation preserved.
             Some("whitespace") => Self {
                 tokenizer: TokenizerKind::Whitespace,
@@ -143,7 +152,7 @@ impl AnalyzerSpec {
             Some(other) => {
                 return Err(format!(
                     "unknown analyzer {other:?}; expected one of standard, standard@1, \
-                     standard@2, keyword, lowercase, whitespace"
+                     standard@2, keyword, lowercase, whitespace, path_hierarchy"
                 ))
             }
         };
