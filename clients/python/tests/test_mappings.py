@@ -79,6 +79,20 @@ def test_delete_by_query_matches_path_terms_like_search(monkeypatch):
     ]}}
 
 
+def test_term_values_are_never_renamed_as_fields():
+    rules = {"aliases": {"title.keyword": "title"}, "paths": set()}
+    for query in (
+        {"term": {"field": "title.keyword"}},
+        {"terms": {"field": ["title.keyword"]}},
+        {"match": {"field": {"query": "title.keyword"}}},
+    ):
+        assert IndexOps._rewrite_fields(query, rules) == query
+    assert IndexOps._rewrite_fields({"term": {"title.keyword": "x"}}, rules) == {"term": {"title": "x"}}
+    assert IndexOps._rewrite_fields({"exists": {"field": "title.keyword"}}, rules) == {
+        "exists": {"field": "title"}
+    }
+
+
 def test_get_mapping_returns_multi_fields_and_analyzers(monkeypatch):
     schema = IndexOps._schema_from_mappings(MAPPINGS, SETTINGS)
     client = KoshaClient("http://x", namespace="ns")

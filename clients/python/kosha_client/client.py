@@ -3127,6 +3127,9 @@ class IndexOps:
         return {"aliases": aliases, "paths": paths}
 
     _FIELD_NAME_KEYS = ("field", "fields", "default_field", "sort")
+    _FIELD_KEYED_KINDS = (
+        "term", "terms", "range", "prefix", "wildcard", "fuzzy", "regexp", "match", "match_phrase",
+    )
 
     @classmethod
     def _rewrite_fields(cls, node: Any, rules: dict, key: str | None = None) -> Any:
@@ -3156,6 +3159,13 @@ class IndexOps:
                         {"term": {field: {"value": v, "_kosha_tokens": True}}} for v in values
                     ]
                     return should[0] if kind == "term" else {"bool": {"should": should}}
+            # A query leaf's keys are field names and its values literals;
+            # the `terms` / `range` aggregations name theirs in `field`.
+            agg = kind in ("terms", "range") and isinstance(spec, dict) and isinstance(
+                spec.get("field"), str
+            )
+            if kind in cls._FIELD_KEYED_KINDS and isinstance(spec, dict) and not agg:
+                return {kind: {aliases.get(f, f): v for f, v in spec.items()}}
         return {aliases.get(k, k): cls._rewrite_fields(v, rules, k) for k, v in node.items()}
 
     def create(self, index: str, body: dict | None = None, **params: Any) -> dict:
