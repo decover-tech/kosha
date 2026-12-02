@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
-use crate::opensearch_routes::{bad_request, body_json, error_json, native, search, OsError};
+use crate::opensearch_routes::{bad_request, body_json, error_json, native, search_with, OsError};
 use crate::AppState;
 
 /// Below this length a numeric list is a tuple (`Keyword`), not an
@@ -358,8 +358,8 @@ fn source_spec(params: &Map<String, Value>) -> Option<Value> {
     })
 }
 
-/// The hits for `ids` in `index`, by id: an `ids` search, so it sees what
-/// search sees.
+/// The hits for `ids` in `index`, by id: an `ids` search at `strong`
+/// consistency, so it sees every acknowledged write.
 fn lookup(
     index: &str,
     ids: &[String],
@@ -375,7 +375,7 @@ fn lookup(
         if let Some(s) = source {
             body.insert("_source".into(), s.clone());
         }
-        let response = search(index, &body, &Map::new(), tenant, state)?;
+        let response = search_with(index, &body, &Map::new(), true, tenant, state)?;
         for hit in response["hits"]["hits"].as_array().into_iter().flatten() {
             if let Some(id) = hit["_id"].as_str() {
                 found.insert(id.to_string(), hit.clone());

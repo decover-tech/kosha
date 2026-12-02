@@ -396,6 +396,20 @@ pub(crate) fn search(
     tenant: &str,
     state: &AppState,
 ) -> Result<Value, OsError> {
+    search_with(index, body, params, false, tenant, state)
+}
+
+/// [`search`]; `realtime` searches at `strong` consistency whatever the
+/// server default, so acknowledged but unflushed documents are found, as
+/// an OpenSearch document GET finds them.
+pub(crate) fn search_with(
+    index: &str,
+    body: &Map<String, Value>,
+    params: &Map<String, Value>,
+    realtime: bool,
+    tenant: &str,
+    state: &AppState,
+) -> Result<Value, OsError> {
     let started = std::time::Instant::now();
     refuse_url_query(params)?;
     // A multi-field the mapping rewrites (`title.keyword` → `title`) is
@@ -407,7 +421,10 @@ pub(crate) fn search(
         .map(str::to_string);
     let rewritten = rewrite_for_mapping(index, body, tenant, state)?;
     let body = &rewritten;
-    let (request, mut context) = translate_search(body, params)?;
+    let (mut request, mut context) = translate_search(body, params)?;
+    if realtime {
+        request.insert("consistency".into(), json!("strong"));
+    }
     if context.collapse_field.is_some() {
         context.collapse_field = requested_collapse;
     }
