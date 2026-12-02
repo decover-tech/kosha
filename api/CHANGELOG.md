@@ -7,6 +7,13 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.4.1]
+
+### Added
+
+- `honours_indexed` on `NamespaceSchema` (#727): the marker 1.4.0 servers
+  already return on schemas they set, now declared in the contract.
+
 ## [1.4.0]
 
 Phase U turbopuffer query primitives.
