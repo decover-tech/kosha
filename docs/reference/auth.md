@@ -349,10 +349,12 @@ the same checksummed v3 frames as the local WAL, created with a conditional
   `wal_checkpoint`; objects at or below it are deleted after the publication
   is acknowledged, as local files are.
 - **Latency trade-off.** An acknowledgement now waits for an S3 PUT instead of
-  an fsync. Writes to one namespace are serialized, so a single namespace
-  writer gets one PUT round trip per write; concurrent writes to different
-  namespaces share a PUT. Groups are written one at a time, so throughput is
-  bounded by one PUT stream. `cargo bench -p kosha-write --bench s3_wal_ack`
+  an fsync. Concurrent writes share a PUT, whether they go to one namespace
+  or to several (#785; before that, writes to one namespace took turns at a
+  full PUT each). Groups are written one at a time per WAL stripe, so a
+  write arriving during a PUT waits for it and then rides the next one;
+  `KOSHA_WAL_STRIPES` adds parallel PUT streams across namespaces. See
+  "Bulk loads on an S3 WAL" in [configuration.md](../configuration.md). `cargo bench -p kosha-write --bench s3_wal_ack`
   (500 kB writes, simulated PUT of 25 ms + 100 MB/s; not real S3):
 
   | writers | window ms | writes/s | MB/s | p50 ms | p99 ms | PUTs/write |

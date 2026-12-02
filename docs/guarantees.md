@@ -42,9 +42,17 @@ are durable in the write-ahead log (WAL). What "durable" means depends on
 | `local` (the default) | process crash and pod restart on the same node and disk. The WAL file is fsynced, and so is its directory, before the ack | loss of the node's disk before the next flush uploads a segment to S3. The server says this at startup: "acked writes are not S3-durable until flushed" |
 | `s3` | loss of the node. Each group commit is a conditional PUT (`If-None-Match: *`) to `_wal/{writer_id}/` in the bucket, and the ack waits for it | nothing short of losing the bucket. A PUT that fails or times out fails the write (HTTP 500), and nothing in it is acked. The server will not start against a store that ignores conditional PUT |
 
-Concurrent writes share a commit. One leader collects the records that are
-waiting, writes them as one WAL file (or one PUT), syncs once, and then acks
-every caller in the group. A lone writer never waits for the window.
+Concurrent writes share a commit, including writes to the same namespace
+(#785). One leader collects the records that are waiting, writes them as one
+WAL file (or one PUT), syncs once, and then acks every caller in the group. A
+lone writer never waits for the window. A write takes its place in the WAL
+order under its namespace's write lock, then waits for the commit with no
+lock held. Its documents enter the write buffer, and become visible to
+searches, only after the commit succeeds, and in WAL order, so the buffer
+always holds what WAL replay would rebuild. If the commit fails, the write
+fails and nothing of it is buffered. Each WAL stripe (`KOSHA_WAL_STRIPES`)
+has one commit in flight at a time, so a write that arrives during a commit
+waits for it and then rides the next one.
 
 | Setting | Value | Source |
 | --- | --- | --- |
@@ -122,14 +130,13 @@ write for up to one poll interval; use `strong` to read your own writes.
 | Read | Visible after |
 | --- | --- |
 | `strong` (the default) | the write's acknowledgement. The tail scan sees it immediately |
-| `eventual`, same pod | the next flush, plus the time to build the segment. A flush is triggered by the idle-flush timer, by the size threshold below, by a delete-by-query on the namespace (it flushes the buffer and publishes), or by an explicit flush |
+| `eventual`, same pod | the next flush, plus the time to build the segment. A flush is triggered by the idle-flush timer, by the size thresholds below (run by a background flush worker, #785), by a delete-by-query on the namespace (it flushes the buffer and publishes), or by an explicit flush |
 | `eventual`, another query pod | the next flush, plus up to one manifest poll interval |
 
 | Setting | Value | Source |
 | --- | --- | --- |
 | Idle flush | 1000 ms | `crates/kosha-server/src/main.rs` (`DEFAULT_FLUSH_MAX_AGE_MS`), override `KOSHA_FLUSH_MAX_AGE_MS` (`0` disables the timer) |
-| Size flush | 1000 docs per namespace | `crates/kosha-server/src/main.rs` (`flush_threshold`), override `KOSHA_FLUSH_THRESHOLD` |
-| Size flush runs on | `KOSHA_FLUSH_WORKERS` (4) background threads; the write that fills the buffer is acknowledged without waiting for it (#785). `KOSHA_BACKGROUND_FLUSH=off`: on the write's own thread, which then waits for the flush and publish | `crates/kosha-server/src/flush_queue.rs` |
+| Size flush | 1000 docs or 64 MiB per namespace, whichever comes first | `crates/kosha-server/src/main.rs` (`flush_threshold`, `flush_bytes`), override `KOSHA_FLUSH_THRESHOLD`, `KOSHA_FLUSH_BYTES` |
 | Idle flush check | every 250 ms (a quarter of the idle flush, at least 50 ms) | `crates/kosha-server/src/main.rs` (`idle_flush_tick`), follows `KOSHA_FLUSH_MAX_AGE_MS` |
 
 The idle timer measures a namespace's age from its oldest pending document.

@@ -379,6 +379,8 @@ pub(crate) struct Scrape {
     pub span_writes: crate::span_writes::SpanWriteStats,
     /// Live segments of each namespace this pod holds a manifest for (#785).
     pub namespace_segments: Vec<(String, u64)>,
+    /// Allocator and process memory (#785).
+    pub memory: crate::memory::MemoryStats,
     /// Namespaces waiting for a background flush worker (#785).
     pub flush_queue_depth: u64,
 }
@@ -397,6 +399,7 @@ struct ScrapeCollector {
     span_dropped_bytes: AtomicU64,
     span_queued_bytes: AtomicU64,
     span_held_bytes: AtomicU64,
+    memory: Mutex<crate::memory::MemoryStats>,
     cache_tenants: Mutex<Vec<CacheTenantSample>>,
     /// Bytes, evictions, hits and misses of each of [`DECODED_CACHES`].
     decoded_caches: [[AtomicU64; 4]; 2],
@@ -416,6 +419,7 @@ impl ScrapeCollector {
             .namespace_segments
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = s.namespace_segments.clone();
+        *self.memory.lock().unwrap_or_else(|e| e.into_inner()) = s.memory;
         self.queue_depth
             .store(s.search_queue_depth, Ordering::Relaxed);
         self.flush_queue_depth
@@ -593,6 +597,7 @@ impl Collector for ScrapeCollector {
             gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
         }
 
+        let memory = *self.memory.lock().unwrap_or_else(|e| e.into_inner());
         let segments = self
             .namespace_segments
             .lock()
@@ -614,6 +619,17 @@ impl Collector for ScrapeCollector {
                 "Namespaces waiting for a background flush worker.",
                 load(&self.flush_queue_depth),
             ),
+            (
+                "kosha_process_resident_bytes",
+                "Resident set size of the server process (VmRSS; Linux only, else 0).",
+                memory.process_resident,
+            ),
+            (
+                "kosha_process_resident_anon_bytes",
+                "Anonymous part of the resident set (RssAnon: heap and stacks, not file \
+                 mappings; Linux only, else 0).",
+                memory.process_resident_anon,
+            ),
         ] {
             let gauge = ConstGauge::new(value);
             gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
@@ -633,6 +649,22 @@ impl Collector for ScrapeCollector {
                     *n,
                 )?;
             }
+        }
+        let mut family = encoder.encode_descriptor(
+            "kosha_allocator_bytes",
+            "Heap allocator figures: allocated (live allocations), active (pages holding \
+             them), resident (allocator memory in RAM, including freed pages not yet \
+             returned to the OS) and retained (returned to the OS, still mapped).",
+            None,
+            MetricType::Gauge,
+        )?;
+        for (state, value) in [
+            ("allocated", memory.allocated),
+            ("active", memory.active),
+            ("resident", memory.allocator_resident),
+            ("retained", memory.retained),
+        ] {
+            encode_value(&mut family, &[("state", state)], MetricType::Gauge, value)?;
         }
         Ok(())
     }
@@ -1158,6 +1190,14 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             namespace_segments: vec![("t/a".into(), 3), ("t/b".into(), 7)],
+            memory: crate::memory::MemoryStats {
+                allocated: 100,
+                active: 200,
+                allocator_resident: 300,
+                retained: 400,
+                process_resident: 500,
+                process_resident_anon: 450,
+            },
             flush_queue_depth: 2,
         });
         parse_exposition(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
@@ -1325,6 +1365,9 @@ pub(crate) mod tests {
             "kosha_span_write_queue_bytes",
             "kosha_span_held_bytes",
             "kosha_tenant_rejections_total",
+            "kosha_process_resident_bytes",
+            "kosha_process_resident_anon_bytes",
+            "kosha_allocator_bytes",
         ] {
             assert!(names.contains(name), "{name} missing from {names:?}");
         }
@@ -1351,6 +1394,26 @@ pub(crate) mod tests {
             Some(4096.0)
         );
         assert_eq!(value(&samples, "kosha_span_held_bytes", &[]), Some(1024.0));
+        assert_eq!(
+            value(&samples, "kosha_process_resident_bytes", &[]),
+            Some(500.0)
+        );
+        assert_eq!(
+            value(&samples, "kosha_process_resident_anon_bytes", &[]),
+            Some(450.0)
+        );
+        for (state, expected) in [
+            ("allocated", 100.0),
+            ("active", 200.0),
+            ("resident", 300.0),
+            ("retained", 400.0),
+        ] {
+            assert_eq!(
+                value(&samples, "kosha_allocator_bytes", &[("state", state)]),
+                Some(expected),
+                "{state}"
+            );
+        }
         assert_eq!(
             value(&samples, "kosha_cache_bytes", &[("cache", "nvme")]),
             Some(4096.0)
