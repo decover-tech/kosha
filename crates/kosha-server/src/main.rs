@@ -7851,7 +7851,18 @@ fn serve_tenant_request(
         }
         if is_search_route(request_line) {
             let queries = admitted_query_count(request_line, body);
-            match state.tenant_limits.admit_queries(tenant, queries) {
+            // `_mget` runs its searches one after another, in one slot.
+            let mget = parse_method_and_path(request_line).is_some_and(|(method, path)| {
+                matches!(
+                    opensearch_routes::parse(method, path),
+                    Some((opensearch_routes::Op::Mget, _))
+                )
+            });
+            let slots = if mget { 1 } else { queries };
+            match state
+                .tenant_limits
+                .admit_query_slots(tenant, queries, slots)
+            {
                 Ok(slot) => _query_slot = Some(slot),
                 Err(rejection) => return tenant_rejection(state, tenant, &rejection),
             }

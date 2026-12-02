@@ -5623,7 +5623,7 @@ impl SearchQuery {
             }
         }
         if let Some(ref mut excludes) = first.source_excludes {
-            excludes.retain(|f| f != &rerank.field);
+            excludes.retain(|f| !field_pattern_matches(f, &rerank.field));
         }
         Some(first)
     }
@@ -8128,6 +8128,12 @@ mod rerank_spec {
         // The field is fetched for the reranker even when the caller's
         // source filter drops it.
         assert_eq!(first.source_includes.unwrap(), vec!["title", "body"]);
+        assert_eq!(first.source_excludes.unwrap(), vec!["emb"]);
+        let wildcard = query(
+            r#"{"query_text": "breach", "source_excludes": ["bo*", "emb"],
+                "rerank": {"provider": "cohere", "field": "body"}}"#,
+        );
+        let first = wildcard.first_stage_query().unwrap();
         assert_eq!(first.source_excludes.unwrap(), vec!["emb"]);
         assert!(query(r#"{"query_text": "x"}"#)
             .first_stage_query()
