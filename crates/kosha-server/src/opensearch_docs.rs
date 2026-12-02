@@ -89,6 +89,17 @@ pub(crate) fn wants_refresh(params: &Map<String, Value>) -> bool {
     }
 }
 
+/// GET and `_mget` read unflushed writes unless `realtime=false`; a
+/// `refresh` makes them visible either way.
+fn realtime(params: &Map<String, Value>) -> bool {
+    let off = match params.get("realtime") {
+        Some(Value::Bool(b)) => !*b,
+        Some(Value::String(s)) => s == "false",
+        _ => false,
+    };
+    !off || wants_refresh(params)
+}
+
 fn flush(index: &str, tenant: &str, state: &AppState) -> Result<(), OsError> {
     match native(&crate::handle_flush_with_ns(index, tenant, b"{}", state)) {
         Err(e) if e.status != 404 => Err(e),
@@ -178,9 +189,11 @@ fn write_docs(
         HashMap::new()
     } else {
         let ids: Vec<String> = docs.iter().map(|(id, _)| id.clone()).collect();
-        lookup(index, &ids, Some(&json!(false)), tenant, state).or_else(|e| match e.status {
-            404 => Ok(HashMap::new()),
-            _ => Err(e),
+        lookup(index, &ids, Some(&json!(false)), true, tenant, state).or_else(|e| {
+            match e.status {
+                404 => Ok(HashMap::new()),
+                _ => Err(e),
+            }
         })?
     };
     let documents: Vec<Value> = docs
@@ -364,6 +377,7 @@ fn lookup(
     index: &str,
     ids: &[String],
     source: Option<&Value>,
+    realtime: bool,
     tenant: &str,
     state: &AppState,
 ) -> Result<HashMap<String, Value>, OsError> {
@@ -375,7 +389,7 @@ fn lookup(
         if let Some(s) = source {
             body.insert("_source".into(), s.clone());
         }
-        let response = search_with(index, &body, &Map::new(), true, tenant, state)?;
+        let response = search_with(index, &body, &Map::new(), realtime, tenant, state)?;
         for hit in response["hits"]["hits"].as_array().into_iter().flatten() {
             if let Some(id) = hit["_id"].as_str() {
                 found.insert(id.to_string(), hit.clone());
@@ -406,10 +420,17 @@ pub(crate) fn get_doc(
     tenant: &str,
     state: &AppState,
 ) -> Done {
-    // `refresh` needs no flush: the lookup runs at `strong` consistency,
-    // which already sees unflushed writes.
+    // `refresh` needs no flush: a realtime lookup runs at `strong`
+    // consistency, which already sees unflushed writes.
     let source = source_spec(params);
-    let found = lookup(index, &[id.to_string()], source.as_ref(), tenant, state)?;
+    let found = lookup(
+        index,
+        &[id.to_string()],
+        source.as_ref(),
+        realtime(params),
+        tenant,
+        state,
+    )?;
     let hit = found.get(id);
     Ok((
         if hit.is_some() { 200 } else { 404 },
@@ -523,8 +544,16 @@ pub(crate) fn mget(
     let groups = mget_groups(&wanted);
     let mut results = HashMap::new();
     for ((index, key), (source, ids)) in groups {
-        let found = check_index(&index, tenant, state)
-            .and_then(|()| lookup(&index, &ids, source.as_ref(), tenant, state));
+        let found = check_index(&index, tenant, state).and_then(|()| {
+            lookup(
+                &index,
+                &ids,
+                source.as_ref(),
+                realtime(params),
+                tenant,
+                state,
+            )
+        });
         results.insert((index, key), found);
     }
     let docs: Vec<Value> = wanted
