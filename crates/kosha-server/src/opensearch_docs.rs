@@ -81,7 +81,7 @@ fn new_id() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub(crate) fn wants_refresh(params: &Map<String, Value>) -> bool {
+fn wants_refresh(params: &Map<String, Value>) -> bool {
     match params.get("refresh") {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) => matches!(s.as_str(), "" | "true" | "wait_for"),
@@ -406,9 +406,8 @@ pub(crate) fn get_doc(
     tenant: &str,
     state: &AppState,
 ) -> Done {
-    if wants_refresh(params) {
-        flush(index, tenant, state)?;
-    }
+    // `refresh` needs no flush: the lookup runs at `strong` consistency,
+    // which already sees unflushed writes.
     let source = source_spec(params);
     let found = lookup(index, &[id.to_string()], source.as_ref(), tenant, state)?;
     let hit = found.get(id);
@@ -520,13 +519,6 @@ pub(crate) fn mget(
              at most {} searches",
             crate::MAX_MSEARCH_QUERIES
         )));
-    }
-    if params.get("refresh").is_some_and(|_| wants_refresh(params)) {
-        for index in wanted.iter().map(|w| &w.0).collect::<HashSet<_>>() {
-            if check_index(index, tenant, state).is_ok() {
-                flush(index, tenant, state)?;
-            }
-        }
     }
     let groups = mget_groups(&wanted);
     let mut results = HashMap::new();

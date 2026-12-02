@@ -160,11 +160,7 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
             // index of each item themselves.
             crate::opensearch_routes::Op::Info => scoped(Read, Target::Filtered),
             op => scoped(
-                if op.writes() || crate::opensearch_routes::read_flushes(op, path) {
-                    Write
-                } else {
-                    Read
-                },
+                if op.writes() { Write } else { Read },
                 if index.is_empty() {
                     Target::Filtered
                 } else {
@@ -350,8 +346,8 @@ mod tests {
         ("GET", "/opensearch/docs/_refresh", Scope::Write),
         ("POST", "/opensearch/_refresh", Scope::Write),
         ("GET", "/opensearch/_refresh", Scope::Write),
-        ("GET", "/opensearch/docs/_doc/d1?refresh=true", Scope::Write),
-        ("GET", "/opensearch/docs/_mget?refresh", Scope::Write),
+        ("GET", "/opensearch/docs/_doc/d1?refresh=true", Scope::Read),
+        ("GET", "/opensearch/docs/_mget?refresh", Scope::Read),
         ("GET", "/opensearch/docs/_doc/d1?refresh=false", Scope::Read),
         ("POST", "/v1/namespaces/docs/read", Scope::Read),
         ("POST", "/v1/namespaces/docs/exists", Scope::Read),
