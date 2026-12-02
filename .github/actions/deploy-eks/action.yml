@@ -53,7 +53,7 @@ inputs:
     required: false
     default: ""
   overlay:
-    description: "Kustomize overlay to apply (stage | prod | saas). Blank = stage for staging, prod for production. saas targets the public cell and must not share the kosha namespace with prod (the Decover backend cell)."
+    description: "Kustomize overlay to apply (stage | prod | saas | 4pc). 4pc is a client cluster's Decover backend cell, namespace kosha, built on prod. Blank = stage for staging, prod for production. saas targets the public cell and must not share the kosha namespace with prod (the Decover backend cell)."
     required: false
     default: ""
   stripe_api_key:
@@ -154,7 +154,7 @@ runs:
           default_tag=""
         fi
         case "$overlay" in
-          stage|prod|saas)
+          stage|prod|saas|4pc)
             echo "overlay=${overlay}" >> "$GITHUB_OUTPUT"
             echo "k8s_dir=k8s/${overlay}" >> "$GITHUB_OUTPUT"
             # Must match the overlay's `namespace:`. The generated patches
@@ -167,7 +167,7 @@ runs:
             fi
             ;;
           *)
-            echo "::error::unknown overlay '${overlay}' — expected stage, prod, or saas."
+            echo "::error::unknown overlay '${overlay}' — expected stage, prod, saas or 4pc."
             exit 1
             ;;
         esac
