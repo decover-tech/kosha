@@ -107,6 +107,11 @@ impl Analyzer {
         out
     }
 
+    /// Whether the chain lower-cases its tokens.
+    pub fn lowercases(&self) -> bool {
+        self.filters.iter().any(|f| matches!(f, Filter::Lowercase))
+    }
+
     pub fn analyze(&self, text: &str) -> Vec<String> {
         self.analyze_with_positions(text)
             .into_iter()

@@ -941,6 +941,10 @@ pub struct SpanMatch {
 #[serde(deny_unknown_fields)]
 pub struct SpanMultiTerm {
     pub value: String,
+    /// Lower-case `value` first when the field's analyzer lower-cases,
+    /// as OpenSearch's intervals `prefix` and `wildcard` do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub normalize: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_expansions: Option<usize>,
 }
