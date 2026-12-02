@@ -488,9 +488,9 @@ class ApiContext:
 
 def _fresh(ctx: ApiContext, name: str, mappings: Optional[Dict] = None) -> str:
     ns = ctx.ns(name)
-    ctx.client.indices.delete(ns, ignore_unavailable=True)
+    ctx.docs.indices.delete(index=ns, ignore_unavailable=True)
     body = {"mappings": mappings} if mappings else None
-    ctx.client.indices.create(ns, body=body)
+    ctx.docs.indices.create(index=ns, body=body)
     return ns
 
 
@@ -506,10 +506,10 @@ MAPPINGS = {
 
 def api_indices_create(ctx: ApiContext) -> str:
     ns = ctx.ns("create")
-    ctx.client.indices.delete(ns, ignore_unavailable=True)
-    out = ctx.client.indices.create(ns, body={"settings": {"number_of_shards": 3}, "mappings": MAPPINGS})
+    ctx.docs.indices.delete(index=ns, ignore_unavailable=True)
+    out = ctx.docs.indices.create(index=ns, body={"settings": {"number_of_shards": 3}, "mappings": MAPPINGS})
     _require(out.get("acknowledged") is True, "create returned %s" % out)
-    props = ctx.client.indices.get_mapping(ns)[ns]["mappings"]["properties"]
+    props = ctx.docs.indices.get_mapping(index=ns)[ns]["mappings"]["properties"]
     want = {
         "title": {"type": "text"},
         "status": {"type": "keyword"},
@@ -518,39 +518,41 @@ def api_indices_create(ctx: ApiContext) -> str:
     }
     _require(props == want, "mapping after create is %s, want %s (the object field as keyword JSON)" % (props, want))
     try:
-        ctx.client.indices.create(ns)
+        ctx.docs.indices.create(index=ns)
         raise CaseFailed("creating an existing index did not fail")
-    except KoshaRequestError as e:
-        _require(e.status_code == 409, "creating an existing index answered %s" % e.status_code)
+    except ctx.errors as e:
+        # OpenSearch answers 400 resource_already_exists_exception.
+        want = 400 if ctx.http else 409
+        _require(e.status_code == want, "creating an existing index answered %s" % e.status_code)
     bad = ctx.ns("create-analyzer")
     try:
-        ctx.client.indices.create(bad, body={"mappings": {"properties": {"t": {"type": "text", "analyzer": "french"}}}})
+        ctx.docs.indices.create(index=bad, body={"mappings": {"properties": {"t": {"type": "text", "analyzer": "french"}}}})
         raise CaseFailed("an analyzer Kosha does not have was accepted; update the case")
-    except KoshaRequestError as e:
+    except ctx.errors as e:
         _require(e.status_code == 400, "an unknown analyzer answered %s" % e.status_code)
     return "schema from mappings; object field and settings left out; 409 on re-create; unknown analyzer 400"
 
 
 def api_indices_exists(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "exists")
-    _require(ctx.client.indices.exists(ns) is True, "exists is not True for a created index")
-    _require(ctx.client.indices.exists(ctx.ns("never-created")) is False, "exists is not False for a missing index")
+    _require(ctx.docs.indices.exists(index=ns) is True, "exists is not True for a created index")
+    _require(ctx.docs.indices.exists(index=ctx.ns("never-created")) is False, "exists is not False for a missing index")
     return "True / False"
 
 
 def api_indices_get_mapping(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "mapping", MAPPINGS)
-    got = ctx.client.indices.get(ns)[ns]["mappings"]["properties"]
+    got = ctx.docs.indices.get(index=ns)[ns]["mappings"]["properties"]
     _require(got.get("status") == {"type": "keyword"}, "indices.get mapping is %s" % got)
     bare = _fresh(ctx, "mapping-bare")
-    props = ctx.client.indices.get_mapping(bare)[bare]["mappings"]["properties"]
+    props = ctx.docs.indices.get_mapping(index=bare)[bare]["mappings"]["properties"]
     _require(props == {}, "a namespace without a schema has properties %s" % props)
     return "round trip; empty without a schema"
 
 
 def api_indices_get_settings(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "settings")
-    got = ctx.client.indices.get_settings(ns)
+    got = ctx.docs.indices.get_settings(index=ns)
     _require(got == {ns: {"settings": {"index": {"provided_name": ns}}}}, "get_settings returned %s" % got)
     return "index name only"
 
@@ -583,7 +585,7 @@ def api_indices_refresh(ctx: ApiContext) -> str:
 
 def api_indices_flush(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "flush")
-    out = ctx.client.indices.flush(ns)
+    out = ctx.docs.indices.flush(index=ns)
     _require(out["_shards"]["failed"] == 0, "flush returned %s" % out)
     return "flush persists buffered writes"
 
@@ -602,48 +604,48 @@ MULTI_FIELD_MAPPINGS = {
 
 def api_indices_close(ctx: ApiContext) -> str:
     ns = ctx.ns("open-close")
-    ctx.client.indices.delete(ns, ignore_unavailable=True)
-    ctx.client.indices.create(ns, body={"settings": MULTI_FIELD_SETTINGS, "mappings": MULTI_FIELD_MAPPINGS})
-    props = ctx.client.indices.get_mapping(ns)[ns]["mappings"]["properties"]
+    ctx.docs.indices.delete(index=ns, ignore_unavailable=True)
+    ctx.docs.indices.create(index=ns, body={"settings": MULTI_FIELD_SETTINGS, "mappings": MULTI_FIELD_MAPPINGS})
+    props = ctx.docs.indices.get_mapping(index=ns)[ns]["mappings"]["properties"]
     _require(props["title"].get("fields") == {"keyword": {"type": "keyword"}}, "multi-field lost: %s" % props)
     _require(props["path"].get("analyzer") == "path_hierarchy", "analyzer lost: %s" % props)
     for i, (title, path) in enumerate(
         [("Data Breach", "/Legal/Contracts/2024"), ("data breach", "/legal/hr"), ("Data Breach", "/finance"), ("Audit", "/legal")]
     ):
-        ctx.client.index(index=ns, id=str(i), body={"title": title, "path": path, "n": i})
-    ctx.client.indices.refresh(ns)
+        ctx.docs.index(index=ns, id=str(i), body={"title": title, "path": path, "n": i})
+    ctx.docs.indices.refresh(index=ns)
 
     def ids(body: Dict) -> List[str]:
-        return [h["_id"] for h in ctx.client.search(index=ns, body={"size": 10, **body})["hits"]["hits"]]
+        return [h["_id"] for h in ctx.docs.search(index=ns, body={"size": 10, **body})["hits"]["hits"]]
 
     _require(sorted(ids({"query": {"term": {"title.keyword": "Data Breach"}}})) == ["0", "2"], "term on .keyword")
     _require(sorted(ids({"query": {"terms": {"title.keyword": ["Audit", "data breach"]}}})) == ["1", "3"], "terms on .keyword")
     _require(ids({"sort": [{"title.keyword": "asc"}, {"n": "asc"}]}) == ["3", "0", "2", "1"], "sort on .keyword")
-    aggs = ctx.client.search(index=ns, body={"size": 0, "aggs": {"t": {"terms": {"field": "title.keyword"}}}})
+    aggs = ctx.docs.search(index=ns, body={"size": 0, "aggs": {"t": {"terms": {"field": "title.keyword"}}}})
     buckets = {b["key"]: b["doc_count"] for b in aggs["aggregations"]["t"]["buckets"]}
     _require(buckets == {"Data Breach": 2, "data breach": 1, "Audit": 1}, "terms agg on .keyword: %s" % buckets)
     _require(sorted(ids({"query": {"term": {"path": "/legal"}}})) == ["0", "1", "3"], "path_hierarchy prefix")
     _require(ids({"query": {"term": {"path": "/legal/contracts"}}}) == ["0"], "path_hierarchy prefix")
     with warnings.catch_warnings():
         warnings.simplefilter("error", KoshaCompatibilityWarning)
-        closed = ctx.client.indices.close(ns)
-        opened = ctx.client.indices.open(ns)
-        settings = ctx.client.indices.put_settings(ns, body={"index": {"knn": True, "refresh_interval": "1s"}})
+        closed = ctx.docs.indices.close(index=ns)
+        opened = ctx.docs.indices.open(index=ns)
+        settings = ctx.docs.indices.put_settings(index=ns, body={"index": {"knn": True, "refresh_interval": "1s"}})
     _require(closed.get("acknowledged") and opened.get("acknowledged") and settings.get("acknowledged"), "not acknowledged")
-    _require(ctx.client.indices.exists(ns) and ids({}), "close changed the index")
+    _require(ctx.docs.indices.exists(index=ns) and ids({}), "close changed the index")
     return "multi-field and path_hierarchy round-trip; open/close/put_settings acknowledged no-ops"
 
 
 def api_indices_delete(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "delete")
-    _require(ctx.client.indices.delete(ns) == {"acknowledged": True}, "delete not acknowledged")
-    _require(ctx.client.indices.exists(ns) is False, "index still exists after delete")
+    _require(ctx.docs.indices.delete(index=ns) == {"acknowledged": True}, "delete not acknowledged")
+    _require(ctx.docs.indices.exists(index=ns) is False, "index still exists after delete")
     try:
-        ctx.client.indices.delete(ns)
+        ctx.docs.indices.delete(index=ns)
         raise CaseFailed("deleting a missing index did not fail")
-    except KoshaRequestError as e:
+    except ctx.errors as e:
         _require(e.status_code == 404, "deleting a missing index answered %s" % e.status_code)
-    ctx.client.indices.delete(ns, ignore_unavailable=True)
+    ctx.docs.indices.delete(index=ns, ignore_unavailable=True)
     return "deleted; 404 when missing unless ignore_unavailable"
 
 

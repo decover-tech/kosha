@@ -44,6 +44,7 @@ mod branching;
 mod cache_reads;
 mod compaction_sched;
 mod opensearch_docs;
+mod opensearch_indices;
 mod opensearch_routes;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 mod console;

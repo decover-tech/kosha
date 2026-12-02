@@ -60,6 +60,18 @@ pub(crate) enum Op {
     Mget,
     Bulk,
     Refresh,
+    DocExists,
+    CreateIndex,
+    IndexExists,
+    GetIndex,
+    DeleteIndex,
+    GetMapping,
+    PutMapping,
+    GetSettings,
+    PutSettings,
+    Flush,
+    Close,
+    Open,
 }
 
 impl Op {
@@ -67,7 +79,27 @@ impl Op {
     pub(crate) fn writes(self) -> bool {
         matches!(
             self,
-            Op::IndexDoc | Op::Create | Op::DeleteDoc | Op::Update | Op::Bulk | Op::Refresh
+            Op::IndexDoc
+                | Op::Create
+                | Op::DeleteDoc
+                | Op::Update
+                | Op::Bulk
+                | Op::Refresh
+                | Op::Flush
+        ) || self.admin()
+    }
+
+    /// Index lifecycle and mapping changes, admin-scoped like
+    /// `POST /v1/namespaces` and `DELETE /v1/namespaces/{ns}`.
+    pub(crate) fn admin(self) -> bool {
+        matches!(
+            self,
+            Op::CreateIndex
+                | Op::DeleteIndex
+                | Op::PutMapping
+                | Op::PutSettings
+                | Op::Close
+                | Op::Open
         )
     }
 }
@@ -89,6 +121,7 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
     let parts: Vec<&str> = rest.strip_prefix('/')?.split('/').collect();
     let (index, action, id) = match parts.as_slice() {
         [action] if action.starts_with('_') => ("", *action, None),
+        [index] => (*index, "", None),
         [index, action] => (*index, *action, None),
         [index, action, id] if !id.is_empty() => (*index, *action, Some(*id)),
         _ => return None,
@@ -111,6 +144,18 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
         ("GET" | "POST", "_mget", false) => Op::Mget,
         ("PUT" | "POST", "_bulk", false) => Op::Bulk,
         ("GET" | "POST", "_refresh", false) => Op::Refresh,
+        ("HEAD", "_doc", true) => Op::DocExists,
+        ("PUT", "", false) if !root => Op::CreateIndex,
+        ("HEAD", "", false) if !root => Op::IndexExists,
+        ("GET", "", false) if !root => Op::GetIndex,
+        ("DELETE", "", false) if !root => Op::DeleteIndex,
+        ("GET", "_mapping", false) if !root => Op::GetMapping,
+        ("PUT" | "POST", "_mapping", false) if !root => Op::PutMapping,
+        ("GET", "_settings", false) if !root => Op::GetSettings,
+        ("PUT", "_settings", false) if !root => Op::PutSettings,
+        ("GET" | "POST", "_flush", false) => Op::Flush,
+        ("POST", "_close", false) if !root => Op::Close,
+        ("POST", "_open", false) if !root => Op::Open,
         _ => return None,
     };
     if root && id.is_some() {
@@ -135,6 +180,7 @@ pub(crate) fn route(
         Err(e) => error_response(&e),
     };
     use crate::opensearch_docs as docs;
+    use crate::opensearch_indices as indices;
     Some(match op {
         Op::Info => respond(200, &info()),
         Op::Search => match body_json(body) {
@@ -171,6 +217,26 @@ pub(crate) fn route(
         }
         Op::Bulk => done(docs::bulk(&index, body, &params, tenant, state)),
         Op::Refresh => done(docs::refresh(&index, tenant, state)),
+        Op::Flush => done(docs::refresh(&index, tenant, state)),
+        Op::DocExists => head(match docs::get_doc(&index, &id, &params, tenant, state) {
+            Ok((status, _)) => status,
+            Err(e) => e.status,
+        }),
+        Op::IndexExists => head(indices::exists(&index, tenant, state)),
+        Op::CreateIndex => done(
+            body_json(body).and_then(|b| indices::create(&index, &Value::Object(b), tenant, state)),
+        ),
+        Op::GetIndex => done(indices::get(&index, tenant, state)),
+        Op::DeleteIndex => done(indices::delete(&index, &params, tenant, state)),
+        Op::GetMapping => done(indices::get_mapping(&index, tenant, state)),
+        Op::PutMapping => done(indices::put_mapping(&index, tenant, state)),
+        Op::GetSettings => done(indices::get_settings(&index, tenant, state)),
+        Op::PutSettings => done(
+            body_json(body)
+                .and_then(|b| indices::put_settings(&index, &Value::Object(b), tenant, state)),
+        ),
+        Op::Close => done(indices::close(&index, tenant, state)),
+        Op::Open => done(indices::open(&index, tenant, state)),
     })
 }
 
@@ -207,6 +273,15 @@ pub(crate) fn error_json(e: &OsError) -> Value {
 
 fn error_response(e: &OsError) -> String {
     respond(e.status, &error_json(e))
+}
+
+/// A `HEAD` answer: the status, no body.
+fn head(status: u16) -> String {
+    let reason = if status == 200 { "OK" } else { "Not Found" };
+    let status = if status == 200 { 200 } else { 404 };
+    format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-length: 0\r\ncontent-type: application/json\r\n\r\n"
+    )
 }
 
 fn respond(status: u16, body: &Value) -> String {
