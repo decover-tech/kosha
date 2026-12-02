@@ -1651,11 +1651,19 @@ class KoshaClient:
         """One ``top_hits`` result: the search's query (narrowed to a bucket
         by ``term``) with the aggregation's size, sort and ``_source``."""
         page = {"size": spec.get("size", 3), **{k: v for k, v in spec.items() if k != "size"}}
+        if query is not None:
+            # Planned with the aggregation's sort, not the search's: a
+            # field-sorted search drops the scoring a score-ranked page needs.
+            page["query"] = query
         shape, context = self._translate_search(page)
-        sub = {k: v for k, v in base.items() if k not in self._TOP_HITS_DROPPED}
-        sub.update(
-            {k: shape[k] for k in ("max_results", "from", "sort", "source_includes", "source_excludes") if k in shape}
-        )
+        if query is not None:
+            sub = {k: v for k, v in base.items() if k in ("namespace", "consistency")}
+            sub.update({k: v for k, v in shape.items() if k != "aggs"})
+        else:
+            sub = {k: v for k, v in base.items() if k not in self._TOP_HITS_DROPPED}
+            sub.update(
+                {k: shape[k] for k in ("max_results", "from", "sort", "source_includes", "source_excludes") if k in shape}
+            )
         sub["exact_total_hits"] = True
         if term is not None:
             sub["filter"] = {"bool": {"must": [sub["filter"], term]}} if "filter" in sub else term
