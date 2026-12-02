@@ -972,6 +972,18 @@ impl Indexer {
                 }
             }
         }
+        // Acknowledged documents a background flush is turning into a
+        // segment: no longer in the buffer, not yet in the manifest.
+        for doc in state
+            .flushing_docs
+            .iter()
+            .rev()
+            .flat_map(|c| c.iter().rev())
+        {
+            if wanted.contains(&doc.id) && !found.contains_key(&doc.id) {
+                found.insert(doc.id.clone(), doc.fields.clone());
+            }
+        }
         if found.len() == wanted.len() {
             return Ok(found);
         }

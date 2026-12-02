@@ -682,6 +682,7 @@ impl SegmentWriter {
         // `(field index, where it was buffered)`; `None` for an empty
         // vector, which is never buffered.
         let mut needs_json: Vec<(usize, Option<VectorRef>)> = Vec::new();
+        let mut store_only_vectors: Vec<(usize, Vec<f32>)> = Vec::new();
         // Position of the next `Text` value's first token (#249): each
         // value starts `position_gap` past the previous one's last token,
         // so no phrase spans two values. Always 0 without a field index.
@@ -692,6 +693,13 @@ impl SegmentWriter {
 
         for (index, field) in fields.iter().enumerate() {
             if !self.unindexed_fields.is_empty() && self.is_store_only(&field.name) {
+                // A vector handed over apart from its (blanked) value, as
+                // compaction does, is kept inline: nothing indexes it.
+                if field.field_type == FieldType::Vector && field.value.is_empty() {
+                    if let Some((_, vec)) = vectors.iter_mut().find(|(i, _)| *i == index) {
+                        store_only_vectors.push((index, std::mem::take(vec)));
+                    }
+                }
                 continue;
             }
             if field.field_type == FieldType::Text {
@@ -896,6 +904,14 @@ impl SegmentWriter {
         }
         for index in moved_to_sidecar {
             fields[index].value.clear();
+        }
+        for (index, vector) in store_only_vectors {
+            match serde_json::to_string(&vector) {
+                Ok(json) => fields[index].value = json,
+                Err(e) => {
+                    self.io_error.get_or_insert(e.into());
+                }
+            }
         }
         for (index, location) in needs_json {
             let vector = location.map_or(&[][..], |location| self.buffered_vector(location));
@@ -17727,6 +17743,36 @@ mod bounded_build_tests {
         };
         assert_eq!(value("secret").as_deref(), Some("hidden"));
         assert_eq!(value("rank").as_deref(), Some("7"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Compaction hands vectors over apart from their blanked values; a
+    /// store-only vector field keeps its value inline instead of losing it.
+    #[test]
+    fn store_only_vector_supplied_apart_is_kept_inline() {
+        let analysis = AnalysisConfig {
+            unindexed: ["emb".to_string()].into(),
+            ..AnalysisConfig::default()
+        };
+        let dir = scratch("store-only-vector");
+        let mut writer = SegmentWriter::new(SegmentId("store-only-vector".into()), dir.clone())
+            .with_field_index(true)
+            .with_analysis(&analysis);
+        let mut blank = Field::vector("emb", Vec::new());
+        blank.value.clear();
+        writer.add_document_with_vectors(
+            DocumentId("0".into()),
+            vec![Field::text("body", "words"), blank],
+            vec![(1, vec![0.5, 0.25])],
+        );
+        writer.finalize(Bm25Params::default()).unwrap();
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        let record = reader.doc_record_full(0).unwrap().unwrap();
+        let emb = record.fields.iter().find(|f| f.name == "emb").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<f32>>(&emb.value).unwrap(),
+            vec![0.5, 0.25]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

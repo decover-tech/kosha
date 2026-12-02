@@ -199,6 +199,16 @@ pub struct NamespaceSchema {
     /// ranks documents matching more terms higher).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_operator: Option<crate::QueryOperator>,
+    /// Set on schemas written by a server that honours `indexed: false`
+    /// (#727). Schemas stored earlier carry `indexed: false` as the proto
+    /// default on every field that left it out, and those fields were
+    /// indexed regardless, so without this marker `indexed` is ignored.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub honours_indexed: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -296,6 +306,16 @@ impl NamespaceSchema {
 
     /// Resolve every analyzer name now, so a bad schema is rejected when
     /// it is set rather than when a segment is written.
+    /// Whether `name` is a store-only field (`indexed: false` on a schema
+    /// that [honours it](Self::honours_indexed)).
+    pub fn store_only(&self, name: &str) -> bool {
+        self.honours_indexed
+            && self
+                .fields
+                .get(name)
+                .is_some_and(|f| f.indexed == Some(false))
+    }
+
     pub fn resolve(&self) -> Result<AnalysisConfig, String> {
         self.validate_embeddings()?;
         let default =
@@ -317,7 +337,7 @@ impl NamespaceSchema {
         let unindexed = self
             .fields
             .iter()
-            .filter(|(_, field)| field.indexed == Some(false))
+            .filter(|(name, _)| self.store_only(name))
             .map(|(name, _)| name.clone())
             .collect();
         Ok(AnalysisConfig {
@@ -360,7 +380,16 @@ impl AnalysisConfig {
     /// Whether values of `name` are indexed. A `x.keyword` / `x.raw` view
     /// of a store-only `x` is store-only too.
     pub fn is_indexed(&self, name: &str) -> bool {
-        !self.unindexed.contains(name) && !self.unindexed.contains(crate::base_field_name(name))
+        if self.unindexed.is_empty() {
+            return true;
+        }
+        let base = crate::base_field_name(name);
+        !self.unindexed.contains(name)
+            && !self.unindexed.contains(base)
+            // A dotted path inside a store-only nested container (#206).
+            && !base
+                .match_indices('.')
+                .any(|(at, _)| self.unindexed.contains(&base[..at]))
     }
 
     /// The chain for a `Text` field called `name`.
@@ -416,6 +445,19 @@ pub fn segment_query_chains(analysis: Option<&SegmentAnalysis>) -> Vec<AnalyzerS
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paths_inside_a_store_only_container_are_store_only() {
+        let config = AnalysisConfig {
+            unindexed: ["metadata".to_string()].into(),
+            ..AnalysisConfig::default()
+        };
+        assert!(!config.is_indexed("metadata"));
+        assert!(!config.is_indexed("metadata.key"));
+        assert!(!config.is_indexed("metadata.a.b.keyword"));
+        assert!(config.is_indexed("metadatax.key"));
+        assert!(config.is_indexed("body"));
+    }
+
     use super::*;
 
     fn names(v: &[&str]) -> Vec<String> {

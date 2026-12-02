@@ -5690,9 +5690,15 @@ impl WriteCondition {
         let (Some(old), Some(new)) = (value(existing), value(new)) else {
             return false;
         };
-        let order = match (old.trim().parse::<f64>(), new.trim().parse::<f64>()) {
-            (Ok(a), Ok(b)) => a.partial_cmp(&b),
-            _ => Some(old.cmp(&new)),
+        // Integers exactly (nanosecond versions do not fit an f64's 53
+        // bits), then other numbers, then text.
+        let (a, b) = (old.trim(), new.trim());
+        let order = match (a.parse::<i128>(), b.parse::<i128>()) {
+            (Ok(a), Ok(b)) => Some(a.cmp(&b)),
+            _ => match (a.parse::<f64>(), b.parse::<f64>()) {
+                (Ok(a), Ok(b)) => a.partial_cmp(&b),
+                _ => Some(old.cmp(&new)),
+            },
         };
         use std::cmp::Ordering::{Equal, Less};
         matches!(
@@ -6186,6 +6192,26 @@ mod filter_clause_parsing {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conditions_compare_large_integer_versions_exactly() {
+        let lt = WriteCondition {
+            field: Some("v".into()),
+            op: Some(ConditionOp::Lt),
+            reference: None,
+            not_exists: false,
+        };
+        let eq = WriteCondition {
+            op: Some(ConditionOp::Eq),
+            ..lt.clone()
+        };
+        let old = [Field::integer("v", 1_700_000_000_000_000_000)];
+        let newer = [Field::integer("v", 1_700_000_000_000_000_001)];
+        assert!(lt.holds(Some(&old), &newer));
+        assert!(!lt.holds(Some(&newer), &old));
+        assert!(!eq.holds(Some(&old), &newer));
+        assert!(eq.holds(Some(&old), &old));
+    }
+
     use super::*;
 
     fn highlight(json: serde_json::Value) -> Result<HighlightConfig, String> {
