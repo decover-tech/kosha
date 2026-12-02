@@ -184,6 +184,10 @@ patches:
         name: kosha-indexer
         namespace: kosha
       spec:
+        # k8s/prod raises the indexer floor to 4 for its bulk backfill (#791);
+        # this cell allows at most 2, and an HPA whose minReplicas exceeds
+        # maxReplicas is rejected (it failed the v0.4.0 deploy-4pc job).
+        minReplicas: 1
         maxReplicas: 2
   # The client cluster's infrastructure creates the namespace (infra
   # terraform/envs/aws/4pumps/kosha), and the deploy role may edit only inside
