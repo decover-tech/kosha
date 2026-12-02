@@ -208,6 +208,29 @@ pub fn evaluate_filter_columns(
             set
         }
         FilterClause::MatchAll { .. } => DocSet::full(doc_count),
+        FilterClause::Nested { nested } => {
+            // Each distinct container value is parsed and tested once; its
+            // documents come from the term's bitmap.
+            let mut set = DocSet::empty(doc_count);
+            for (container, rest) in kosha_core::nested::container_splits(&nested.path) {
+                let Some(column) = source.column(container, FilterColumnKind::String)? else {
+                    continue;
+                };
+                if let FilterColumn::String(c) = &*column {
+                    for ord in 0..c.term_count() as u32 {
+                        if kosha_core::nested::container_matches(
+                            c.term(ord),
+                            rest,
+                            &nested.path,
+                            &nested.query,
+                        ) {
+                            c.for_each_doc(ord, |doc| set.insert(doc));
+                        }
+                    }
+                }
+            }
+            set
+        }
         // `SegmentReader::evaluate_filter` answers these from postings and
         // never hands them to the column evaluator.
         FilterClause::ContainsTokens { .. }

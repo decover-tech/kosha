@@ -796,6 +796,11 @@ pub enum FilterClause {
     Spans {
         spans: SpansFilter,
     },
+    /// One element of an array of objects passes a clause (#717). See
+    /// [`NestedFilter`].
+    Nested {
+        nested: NestedFilter,
+    },
 }
 
 /// Whether a [`ContainsTokensFilter`] needs every token or any one of them.
@@ -904,6 +909,27 @@ fn is_zero_u32(v: &u32) -> bool {
 pub struct SpansFilter {
     pub field: String,
     pub query: SpanQuery,
+}
+
+/// Body of a `nested` clause: some one element of the objects at `path`
+/// passes `query` on its own, as OpenSearch's `nested` query requires
+/// (#717). `query` names the element's leaves by their full dotted path.
+///
+/// ```json
+/// {"nested": {"path": "numbers", "query": {"bool": {"must": [
+///     {"term": {"numbers.prefix": "415"}},
+///     {"range": {"numbers.start": {"lte": 2000}}},
+///     {"range": {"numbers.end": {"gte": 2000}}}]}}}}
+/// ```
+///
+/// `path` is a nested container field (see [`crate::nested`]) or a path
+/// inside one. `query` is evaluated against each element's leaves, so
+/// text, `ids` and `spans` clauses (which read postings) are refused.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NestedFilter {
+    pub path: String,
+    pub query: Box<FilterClause>,
 }
 
 /// Most terms a `prefix` / `wildcard` span expands to in one segment when
@@ -1187,6 +1213,14 @@ impl FilterClause {
                 for clause in bool.must.iter().chain(&bool.must_not).chain(&bool.should) {
                     clause.for_each_field(f);
                 }
+            }
+            // The container column, under whichever prefix of the path
+            // names it, and the element leaves the query reads.
+            Self::Nested { nested } => {
+                for (container, _) in crate::nested::container_splits(&nested.path) {
+                    f(container);
+                }
+                nested.query.for_each_field(f);
             }
         }
     }
@@ -1846,6 +1880,7 @@ const FILTER_CLAUSE_KEYS: [&str; 13] = [
     "contains_tokens",
     "contains_token_sequence",
     "spans",
+    "nested",
 ];
 
 /// Deserialized by dispatching on the clause's single key rather than with
@@ -1988,6 +2023,20 @@ impl<'de> Deserialize<'de> for FilterClause {
                 }
                 body.query.check().map_err(D::Error::custom)?;
                 Ok(FilterClause::Spans { spans: body })
+            }
+            "nested" => {
+                let body: NestedFilter = body(inner)?;
+                if body.path.is_empty() || body.path.contains('\0') {
+                    return Err(D::Error::custom("`nested` needs a non-empty `path`"));
+                }
+                if body.query.has_token_clause() {
+                    return Err(D::Error::custom(
+                        "a `nested` query is matched against each element's values, so it \
+                         cannot hold `contains_tokens`, `contains_token_sequence`, `spans` or \
+                         `ids`",
+                    ));
+                }
+                Ok(FilterClause::Nested { nested: body })
             }
             other => {
                 let hint = match other {
@@ -4253,7 +4302,8 @@ fn segment_filter_may_match(
         | FilterClause::Regex { .. }
         | FilterClause::ContainsTokens { .. }
         | FilterClause::ContainsTokenSequence { .. }
-        | FilterClause::Spans { .. } => true,
+        | FilterClause::Spans { .. }
+        | FilterClause::Nested { .. } => true,
     }
 }
 

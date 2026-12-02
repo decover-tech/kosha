@@ -38,7 +38,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::{Aggregation, FilterClause, SearchQuery};
+use crate::{Aggregation, FilterClause, FilterStore, SearchQuery};
 
 /// The values one dotted path holds in one document, ready for a filter
 /// column. See the module docs for the encoding.
@@ -168,6 +168,87 @@ pub fn leaf_strings(container: &Value, path: &str) -> Vec<String> {
         .collect()
 }
 
+// ─── Same-element matching (`nested`, #717) ────────────────────────────────
+
+/// The ways `path` splits into a container field and a path inside it,
+/// longest container first: `a.b.c` → (`a.b.c`, ``), (`a.b`, `c`), (`a`, `b.c`).
+pub fn container_splits(path: &str) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::once((path, "")).chain(
+        path.rmatch_indices('.')
+            .map(move |(i, _)| (&path[..i], &path[i + 1..])),
+    )
+}
+
+/// The objects at `rest` inside a container value (the value's own
+/// objects when `rest` is empty). Arrays at any level are walked, and a
+/// key may itself hold a dot.
+pub fn elements_at<'a>(value: &'a Value, rest: &str, out: &mut Vec<&'a Value>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|i| elements_at(i, rest, out)),
+        Value::Object(_) if rest.is_empty() => out.push(value),
+        Value::Object(map) => {
+            for (key, child) in map {
+                if rest == key {
+                    elements_at(child, "", out);
+                } else if let Some(r) = rest
+                    .strip_prefix(key.as_str())
+                    .and_then(|r| r.strip_prefix('.'))
+                {
+                    elements_at(child, r, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A one-document filter store (doc 0) of one element's values under
+/// `path`, encoded as the segment writer encodes a container's leaves, so
+/// a clause reads an element exactly as it reads the flattened columns.
+/// An inner array of objects is also kept whole, as a container column of
+/// its own, for a `nested` inside a `nested`.
+pub fn element_store(path: &str, element: &Value) -> FilterStore {
+    let mut leaves = BTreeMap::new();
+    collect_leaves(element, path, &mut leaves);
+    let mut store = FilterStore::default();
+    for (p, values) in leaves {
+        match encode_column(&values) {
+            NestedColumn::Text(t) => store.string_fields.entry(p).or_default().push((0, t)),
+            NestedColumn::Numbers(ns) => store
+                .float_fields
+                .entry(p)
+                .or_default()
+                .extend(ns.into_iter().map(|n| (0, n))),
+        }
+    }
+    if let Value::Object(map) = element {
+        for (key, child) in map {
+            if child.is_object() || child.is_array() {
+                store
+                    .string_fields
+                    .entry(format!("{path}.{key}"))
+                    .or_default()
+                    .push((0, child.to_string()));
+            }
+        }
+    }
+    store
+}
+
+/// Whether a container holding `value` has an element at `rest` (relative
+/// to the container) that passes `query`. `path` is the full nested path
+/// the query's fields are under.
+pub fn container_matches(value: &str, rest: &str, path: &str, query: &FilterClause) -> bool {
+    let Some(parsed) = parse_container(value) else {
+        return false;
+    };
+    let mut elements = Vec::new();
+    elements_at(&parsed, rest, &mut elements);
+    elements
+        .into_iter()
+        .any(|e| crate::docset::evaluate_filter(query, &element_store(path, e), 1).contains(0))
+}
+
 // ─── Field references in a query ──────────────────────────────────────────
 
 fn filter_paths<'a>(clause: &'a FilterClause, out: &mut Vec<&'a str>) {
@@ -187,6 +268,10 @@ fn filter_paths<'a>(clause: &'a FilterClause, out: &mut Vec<&'a str>) {
             contains_token_sequence,
         } => out.push(&contains_token_sequence.field),
         FilterClause::Spans { spans } => out.push(&spans.field),
+        FilterClause::Nested { nested } => {
+            out.push(&nested.path);
+            filter_paths(&nested.query, out);
+        }
         FilterClause::MatchAll { .. } | FilterClause::Ids { .. } => {}
         FilterClause::Bool { bool: b } => {
             for c in b.must.iter().chain(&b.should).chain(&b.must_not) {

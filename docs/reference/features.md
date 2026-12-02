@@ -321,9 +321,23 @@ array, and the link between leaves of the same element is lost. With the
 | `authors.name = Ada AND authors.org = beta` | **yes** | `authors.org` is `[acme, beta]`; no author is both Ada and at beta, but the paths are matched independently |
 | `authors.name = Cy` | no | no element has that name |
 
-True nested queries, where each array element is matched as a unit, are not
-supported. If you need "same element" matching, index each element as its
-own document, or combine the two values into one leaf (`"name_org": "Ada|beta"`).
+For "same element" matching, wrap the filter in a `nested` clause (#717):
+it matches a document when one element of the objects at `path` passes the
+whole inner filter on its own, as OpenSearch's `nested` query does.
+
+```json
+{"nested": {"path": "authors", "query": {"bool": {"must": [
+   {"term": {"authors.name": "Ada"}}, {"term": {"authors.org": "beta"}}]}}}}
+```
+
+does not match the `authors` value above. `path` may lead through objects
+and arrays (`case.parties`), and a `nested` clause may hold another one for
+a deeper path. The inner filter can use the columnar clauses (`term`,
+`terms`, `range`, `exists`, `prefix`, `glob`, `bool`, `match_all`, and
+`nested`); `contains_tokens`, `contains_token_sequence`, `spans` and `ids`
+inside it are a 400, since text is not indexed per element. The clause is
+evaluated from each container's stored JSON and is cached per segment, but
+bloom filters cannot skip segments for it.
 
 - Each leaf is indexed under its full path. Objects inside arrays, and arrays
   inside arrays, are flattened into the same path. `null`, `{}` and `[]` do
