@@ -822,7 +822,7 @@
       "v1FieldSchema": {
         "properties": {
           "analyzer": {
-            "description": "Analyzer, then token filters. Analyzers: \"standard\" (legacy tokenizer),\n\"standard@2\" (Unicode UAX #29), \"keyword\", \"lowercase\", \"whitespace\".\nFilters: \"lowercase\", \"stop\", \"stem\" (English Snowball). Empty =\n\"standard\".",
+            "description": "Analyzer, then token filters. Analyzers: \"standard\" (legacy tokenizer),\n\"standard@2\" (Unicode UAX #29), \"keyword\", \"lowercase\", \"whitespace\", \"path_hierarchy\".\nFilters: \"lowercase\", \"stop\", \"stem\" (English Snowball). Empty =\n\"standard\".",
             "items": {
               "type": "string"
             },
