@@ -432,7 +432,13 @@ pub fn translate_search(
     let null = Value::Null;
     let query = body.get("query").unwrap_or(&null);
     let sort = extract_sort(body)?;
-    let score_ranked = sort.is_empty() || sort == [json!({"_score": {"order": "desc"}})];
+    // `_id` after `_score` only breaks ties (scroll and point in time add it).
+    let score_ranked = sort.is_empty()
+        || (sort[0] == json!({"_score": {"order": "desc"}})
+            && sort[1..].iter().all(|s| {
+                s.as_object()
+                    .is_some_and(|m| m.len() == 1 && m.contains_key("_id"))
+            }));
     let top_knn = body.get("knn").filter(|k| crate::util::truthy(k));
     let (mut plan, tree) = plan_or_tree(query, score_ranked && top_knn.is_none())?;
     if let Some(k) = top_knn {
