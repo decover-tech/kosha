@@ -2532,6 +2532,8 @@ class KoshaClient:
     ) -> dict:
         """Delete documents matching a filter query."""
         ns = self._resolve_ns(index)
+        # Fresh mapping rules: a stale analyzer would widen the delete.
+        self.__dict__.get("_mapping_cache", {}).pop(ns, None)
         query = self._with_mapping(ns, body or {}).get("query", {})
         if not query:
             raise self._unsupported("delete_by_query without a query")
@@ -2561,6 +2563,8 @@ class KoshaClient:
         ``client.tasks.get(task_id=...)``.
         """
         ns = self._resolve_ns(index)
+        # Fresh mapping rules: a stale analyzer would widen the update.
+        self.__dict__.get("_mapping_cache", {}).pop(ns, None)
         request_body = body or {}
         if params.get("wait_for_completion", True) is False:
             task_id = f"kosha:{uuid.uuid4().hex}"
