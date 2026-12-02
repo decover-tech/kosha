@@ -203,7 +203,7 @@ impl ErrorCode {
                 "A precondition does not hold, e.g. deleting a namespace that is not a branch."
             }
             Self::WriteConflict => {
-                "A concurrent writer published first. Retrying the identical request is safe."
+                "A concurrent writer published first (`details.reason`: segment_retired when a compaction replaced a segment the write read). Retrying the identical request is safe."
             }
             Self::LegacyRouteDisabled => {
                 "An unversioned legacy route that is off for this tenant. `details.replacement` names the /v1 route."

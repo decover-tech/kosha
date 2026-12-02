@@ -1424,6 +1424,34 @@ fn rebase_backoff(attempt: u32) -> Duration {
     Duration::from_millis(base_ms + u64::from(nanos) % base_ms)
 }
 
+/// HTTP response for a write that failed in the indexer (#753). A segment
+/// missing from disk and storage means a compactor in another process
+/// retired it after this writer last loaded the manifest: the writer
+/// rebases onto the newest publication and answers a retryable
+/// `write_conflict`, so the identical retry runs against segments that
+/// exist. Writes are id-keyed and last-write-wins, so a retry of a batch
+/// that partly landed (its WAL record is durable) converges. Anything else
+/// is a server error.
+fn write_error(state: &AppState, ns: &NamespaceId, context: &str, error: &KoshaError) -> String {
+    if let KoshaError::SegmentNotFound(segment) = error {
+        if state.ingest_host.is_none() {
+            if let Err(e) = state.refresh_write_manifest(ns) {
+                eprintln!(
+                    "WARN: {context}: rebase after retired segment {} failed: {e}",
+                    segment.0
+                );
+            }
+        }
+        return ApiError::new(ErrorCode::WriteConflict, format!("{context}: {error}"))
+            .redact(format!(
+                "{context}: a compaction replaced a segment this write read; retry"
+            ))
+            .detail("reason", "segment_retired")
+            .into_raw();
+    }
+    api_error(ErrorCode::Internal, &format!("{context}: {error}"))
+}
+
 /// HTTP response for a failed manifest publication: a conflict another
 /// writer caused (and a rebase could not resolve) is a 409 the client can
 /// retry; anything else is a server error.
@@ -9509,12 +9537,7 @@ fn index_into(
             Err(KoshaError::InvalidQuery(message)) => {
                 return Err(api_error(ErrorCode::InvalidArgument, &message))
             }
-            Err(e) => {
-                return Err(api_error(
-                    ErrorCode::Internal,
-                    &format!("indexing error: {e}"),
-                ))
-            }
+            Err(e) => return Err(write_error(state, &ns, "indexing error", &e)),
         };
         // index_documents auto-flushes when the buffer hits the threshold
         // (or rewrites on id collision), which mutates the manifest —
@@ -9655,7 +9678,7 @@ fn apply_condition(
         let found = state
             .indexer
             .latest_fields(&target, &ids)
-            .map_err(|e| api_error(ErrorCode::Internal, &format!("condition lookup: {e}")))?;
+            .map_err(|e| write_error(state, &target, "condition lookup", &e))?;
         latest.extend(found);
     }
     let mut results = Vec::with_capacity(documents.len());
@@ -9813,12 +9836,7 @@ fn replace_into(
             Err(KoshaError::InvalidQuery(message)) => {
                 return Err(api_error(ErrorCode::InvalidArgument, &message))
             }
-            Err(error) => {
-                return Err(api_error(
-                    ErrorCode::Internal,
-                    &format!("replacement error: {error}"),
-                ))
-            }
+            Err(error) => return Err(write_error(state, &namespace, "replacement error", &error)),
         }
     };
     {
@@ -23046,6 +23064,71 @@ mod tests {
         let body = json_body(&response);
         assert_eq!(body["existing"], serde_json::json!(["a", "b", "buffered"]));
         assert_eq!(body["missing"], serde_json::json!(["missing"]));
+    }
+
+    /// #753: an upsert of ids a compactor in another process has just
+    /// moved into a new segment fails while this writer's manifest still
+    /// names the retired one. It must answer a retryable conflict and
+    /// rebase, so the identical retry lands, never an opaque 500.
+    #[test]
+    fn upsert_over_a_remotely_retired_segment_is_a_retryable_conflict() {
+        let shared = shared_store();
+        let ns = NamespaceId("test/retired".into());
+        let ingest = test_state();
+        let compactor = test_state();
+        for state in [&ingest, &compactor] {
+            *state.controller.lock().unwrap() = Box::new(shared.clone());
+        }
+        write_and_flush(&compactor, &ns, "a");
+        write_and_flush(&compactor, &ns, "b");
+        compactor.publish_namespace(&ns).unwrap();
+        let before = shared.manifest_cloned(&ns).unwrap();
+        ingest.indexer.restore_manifest(ns.clone(), before.clone());
+        assert!(
+            compactor
+                .indexer
+                .compact_namespace_with_options(&ns, kosha_write::CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        compactor.publish_namespace(&ns).unwrap();
+        let after = shared.manifest_cloned(&ns).unwrap();
+        assert!(segment_set(&before).is_disjoint(&segment_set(&after)));
+        for segment in &after.segments {
+            copy_dir(
+                &after.segment_dir(&compactor.data_dir, &ns, &segment.segment_id),
+                &after.segment_dir(&ingest.data_dir, &ns, &segment.segment_id),
+            );
+        }
+
+        let body = br#"{"documents":[{"id":"a","fields":[
+            {"name":"title","field_type":"Text","value":"rewritten"},
+            {"name":"v","field_type":"Integer","value":"2"}]}]}"#;
+        let send = || {
+            route(
+                "POST /v1/namespaces/retired/documents HTTP/1.1\r\n",
+                &HashMap::new(),
+                body,
+                "test",
+                &ingest,
+            )
+        };
+        let first = send();
+        assert!(first.starts_with("HTTP/1.1 409"), "{first}");
+        let err = json_body(&first);
+        assert_eq!(err["code"], "write_conflict", "{first}");
+        assert_eq!(err["retryable"], true, "{first}");
+        assert_eq!(err["details"]["reason"], "segment_retired", "{first}");
+        let retry = send();
+        assert!(retry.starts_with("HTTP/1.1 200"), "{retry}");
+        let found = route(
+            "POST /v1/namespaces/retired/exists HTTP/1.1\r\n",
+            &HashMap::new(),
+            br#"{"ids":["a","b"]}"#,
+            "test",
+            &ingest,
+        );
+        assert_eq!(json_body(&found)["existing"], serde_json::json!(["a", "b"]));
     }
 
     #[test]
