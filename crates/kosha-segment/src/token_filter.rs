@@ -331,32 +331,62 @@ fn sequence_at(start: u32, rest: &[&[u32]], offsets: &[u32], slop: u32) -> bool 
                 .is_some_and(|want| positions.contains(&want))
         });
     }
-    let mut used = vec![start];
-    assign(start, rest, offsets, u64::from(slop), &mut used)
-}
-
-/// Whether the remaining query tokens can each take a distinct occurrence,
-/// not one already `used`, within a total displacement of `budget`.
-fn assign(start: u32, rest: &[&[u32]], offsets: &[u32], budget: u64, used: &mut Vec<u32>) -> bool {
-    let (Some((positions, rest)), Some((&offset, offsets))) =
-        (rest.split_first(), offsets.split_first())
-    else {
-        return true;
-    };
-    let want = i64::from(start) + i64::from(offset);
-    for &p in positions.iter() {
-        let cost = (i64::from(p) - want).unsigned_abs();
-        if cost > budget || used.contains(&p) {
+    // A token's slots must take distinct occurrences, and different tokens
+    // never share one, so each token is matched on its own. For one token
+    // the cheapest assignment keeps slot order (a 1-D matching).
+    let mut cost: u64 = 0;
+    let mut done = vec![false; rest.len()];
+    for i in 0..rest.len() {
+        if done[i] {
             continue;
         }
-        used.push(p);
-        let fits = assign(start, rest, offsets, budget - cost, used);
-        used.pop();
-        if fits {
-            return true;
+        let mut wants = Vec::new();
+        for j in i..rest.len() {
+            if !done[j] && (std::ptr::eq(rest[j], rest[i]) || rest[j] == rest[i]) {
+                done[j] = true;
+                wants.push(i64::from(start) + i64::from(offsets[j]));
+            }
+        }
+        let (lo, hi) = (
+            wants[0] - i64::from(slop),
+            wants[wants.len() - 1] + i64::from(slop),
+        );
+        let mut positions: Vec<i64> = rest[i]
+            .iter()
+            .filter(|&&p| p != start)
+            .map(|&p| i64::from(p))
+            .filter(|p| (lo..=hi).contains(p))
+            .collect();
+        positions.sort_unstable();
+        let Some(c) = ordered_match_cost(&wants, &positions) else {
+            return false;
+        };
+        cost = cost.saturating_add(c);
+        if cost > u64::from(slop) {
+            return false;
         }
     }
-    false
+    true
+}
+
+/// The least total displacement matching each of `wants` (ascending) to a
+/// distinct one of `positions` (ascending), in order; `None` when there
+/// are fewer positions than wants.
+fn ordered_match_cost(wants: &[i64], positions: &[i64]) -> Option<u64> {
+    let m = positions.len();
+    if m < wants.len() {
+        return None;
+    }
+    let mut prev = vec![0u64; m + 1];
+    for (i, &w) in wants.iter().enumerate() {
+        let mut cur = vec![u64::MAX; m + 1];
+        for j in (i + 1)..=m {
+            let take = prev[j - 1].saturating_add((positions[j - 1] - w).unsigned_abs());
+            cur[j] = cur[j - 1].min(take);
+        }
+        prev = cur;
+    }
+    Some(prev[m])
 }
 
 fn insert_postings(set: &mut DocSet, len: u32, postings: &[kosha_core::Posting]) {
@@ -684,6 +714,33 @@ mod tests {
             "field": "body", "text": "go go go", "slop": 1
         }}));
         assert_eq!(got(&reader, &phrase), vec![1]);
+    }
+
+    #[test]
+    fn sloppy_phrase_with_more_repeats_than_the_text_returns_quickly() {
+        let dir = temp_dir("repeat-many");
+        let mut w = SegmentWriter::new(SegmentId("s".into()), dir.clone()).with_field_index(true);
+        w.add_document(
+            DocumentId("a".into()),
+            vec![Field::text("body", ["go"; 14].join(" "))],
+        );
+        w.add_document(
+            DocumentId("b".into()),
+            vec![Field::text("body", "go x go y go")],
+        );
+        w.finalize(Bm25Params::default()).unwrap();
+        let reader = SegmentReader::open(dir).unwrap();
+        let text = ["go"; 15].join(" ");
+        let many = clause(json!({"contains_token_sequence": {
+            "field": "body", "text": text, "slop": 100
+        }}));
+        let t = std::time::Instant::now();
+        assert!(got(&reader, &many).is_empty());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        let three = clause(json!({"contains_token_sequence": {
+            "field": "body", "text": "go go go", "slop": 3
+        }}));
+        assert_eq!(got(&reader, &three), vec![0, 1]);
     }
 
     #[test]
