@@ -646,6 +646,8 @@ pub struct Text {
     pub text: String,
     pub operator: String,
     pub fields: Vec<String>,
+    /// `multi_match` `cross_fields`: the terms may be spread over the fields.
+    pub cross_fields: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -685,6 +687,7 @@ pub fn text_leaf(clause: &Value) -> Res<Option<Leaf>> {
                 text,
                 operator,
                 fields: vec![field_spec(field, &boost)?],
+                cross_fields: false,
             })))
         }
         "multi_match" => {
@@ -705,6 +708,7 @@ pub fn text_leaf(clause: &Value) -> Res<Option<Leaf>> {
                 text: py_str(spec.get("query").unwrap_or(&json!(""))),
                 operator: py_str(spec.get("operator").unwrap_or(&json!("or"))).to_lowercase(),
                 fields,
+                cross_fields: kind_of.as_str() == Some("cross_fields"),
             })))
         }
         "match_phrase" => {
@@ -803,6 +807,7 @@ fn merge_text(payloads: Vec<Text>) -> Res<Vec<Text>> {
                 text,
                 operator,
                 fields: merge_fields(&groups)?,
+                cross_fields: false,
             })
         })
         .collect()
@@ -949,7 +954,18 @@ fn leaf_filter(leaf: &Leaf) -> Res<Value> {
             if names.is_empty() {
                 names.push("_all".into());
             }
-            dedup(names)
+            let names = dedup(names);
+            // A filter per field needs every term in that one field.
+            if t.cross_fields
+                && t.operator == "and"
+                && names.len() > 1
+                && t.text.split_whitespace().count() > 1
+            {
+                return unsupported(
+                    "multi_match cross_fields with operator and inside a boolean text query",
+                );
+            }
+            names
                 .into_iter()
                 .map(|name| json!({"contains_tokens": {"field": name, "text": t.text, "mode": mode}}))
                 .collect()
@@ -1301,5 +1317,18 @@ mod tests {
         let filter = to_filter(&clause).unwrap();
         assert_eq!(filter["bool"]["minimum_should_match"], json!(2));
         assert_eq!(filter["bool"]["should"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn cross_fields_and_is_not_a_per_field_filter() {
+        let mm = |kind: &str| {
+            text_leaf(&json!({"multi_match": {
+                "query": "a b", "fields": ["t", "u"], "type": kind, "operator": "and",
+            }}))
+            .unwrap()
+            .unwrap()
+        };
+        assert!(leaf_filter(&mm("cross_fields")).is_err());
+        assert!(leaf_filter(&mm("best_fields")).is_ok());
     }
 }
