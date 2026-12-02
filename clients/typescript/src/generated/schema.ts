@@ -1148,6 +1148,7 @@ export interface components {
             branch?: components["schemas"]["v1BranchLineage"];
             /** Format: int64 */
             documents?: number;
+            ingest?: components["schemas"]["v1NamespaceIngestStats"];
             /** Format: int64 */
             last_refresh_at?: number;
             /** Format: double */
@@ -1328,6 +1329,33 @@ export interface components {
             shared_segments?: number;
             /** Format: int64 */
             version?: number;
+        };
+        /** @description A writer pod's write-path figures for one namespace since it started (#785). */
+        v1NamespaceIngestStats: {
+            /** Format: int64 */
+            flushed_documents?: number;
+            /** Format: int64 */
+            flushed_segments?: number;
+            /**
+             * Format: int64
+             * @description Flush passes that wrote segments, the segments and documents they wrote,
+             *     and the last pass's time (before publication).
+             */
+            flushes?: number;
+            /** Format: double */
+            last_flush_ms?: number;
+            /** Format: double */
+            last_publish_ms?: number;
+            /** Format: int64 */
+            last_publish_segments?: number;
+            /** Format: double */
+            max_publish_ms?: number;
+            /**
+             * Format: int64
+             * @description Manifest publications that committed: count, last and slowest time
+             *     (upload + compare-and-swap), and the segments in the last one.
+             */
+            publishes?: number;
         };
         v1NamespaceSchema: {
             /** @description Analyzer for Text fields not listed in `fields`. Empty = "standard". */

@@ -377,6 +377,8 @@ pub(crate) struct Scrape {
     pub decoded_caches: [kosha_segment::PostingsCacheStats; 2],
     /// The background span writer's totals (`span_writes`).
     pub span_writes: crate::span_writes::SpanWriteStats,
+    /// Live segments of each namespace this pod holds a manifest for (#785).
+    pub namespace_segments: Vec<(String, u64)>,
 }
 
 /// Encodes the latest [`Scrape`]. Counters only move forward (`fetch_max`)
@@ -398,11 +400,19 @@ struct ScrapeCollector {
     decoded_caches: [[AtomicU64; 4]; 2],
     /// Label the `kosha_cache_*` families by tenant (#342).
     tenant_labels: bool,
+    /// Per-namespace segment counts (#785).
+    namespace_segments: Mutex<Vec<(String, u64)>>,
+    /// Export `kosha_namespace_segments` by namespace.
+    namespace_labels: bool,
 }
 
 impl ScrapeCollector {
     fn store(&self, s: &Scrape) {
         *self.cache_tenants.lock().unwrap_or_else(|e| e.into_inner()) = s.cache_tenants.clone();
+        *self
+            .namespace_segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = s.namespace_segments.clone();
         self.queue_depth
             .store(s.search_queue_depth, Ordering::Relaxed);
         self.nvme_bytes.store(s.nvme_cache_bytes, Ordering::Relaxed);
@@ -577,6 +587,43 @@ impl Collector for ScrapeCollector {
             let gauge = ConstGauge::new(load(value));
             gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
         }
+
+        let segments = self
+            .namespace_segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for (name, help, value) in [
+            (
+                "kosha_segments",
+                "Live segments over every namespace this pod holds a manifest for.",
+                segments.iter().map(|(_, n)| n).sum::<u64>(),
+            ),
+            (
+                "kosha_namespace_segments_max",
+                "Live segments of the namespace with the most.",
+                segments.iter().map(|(_, n)| *n).max().unwrap_or(0),
+            ),
+        ] {
+            let gauge = ConstGauge::new(value);
+            gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
+        }
+        if self.namespace_labels {
+            let mut family = encoder.encode_descriptor(
+                "kosha_namespace_segments",
+                "Live segments of each namespace.",
+                None,
+                MetricType::Gauge,
+            )?;
+            for (namespace, n) in &segments {
+                encode_value(
+                    &mut family,
+                    &[("namespace", namespace.as_str())],
+                    MetricType::Gauge,
+                    *n,
+                )?;
+            }
+        }
         Ok(())
     }
 }
@@ -624,6 +671,8 @@ pub(crate) struct Metrics {
     tenant_rejections: Family<Labels, Counter>,
     tenant_rejection_reasons: [Counter; crate::tenant_limits::RejectReason::ALL.len()],
     legacy_requests: Family<Labels, Counter>,
+    /// The write path's series (#785).
+    pub(crate) write: crate::ingest_stats::WriteMetrics,
 }
 
 impl Default for Metrics {
@@ -778,8 +827,11 @@ impl Metrics {
             legacy_requests.clone(),
         );
 
+        let write = crate::ingest_stats::WriteMetrics::register(&mut registry);
+
         let scrape = Arc::new(ScrapeCollector {
             tenant_labels: config.tenant_labels,
+            namespace_labels: config.namespace_labels,
             ..ScrapeCollector::default()
         });
         registry.register_collector(Box::new(Arc::clone(&scrape)));
@@ -807,6 +859,7 @@ impl Metrics {
             tenant_rejections,
             tenant_rejection_reasons,
             legacy_requests,
+            write,
         }
     }
 
@@ -1094,6 +1147,7 @@ pub(crate) mod tests {
                 held_bytes: 1024,
                 ..Default::default()
             },
+            namespace_segments: vec![("t/a".into(), 3), ("t/b".into(), 7)],
         });
         parse_exposition(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
     }
@@ -1399,8 +1453,28 @@ pub(crate) mod tests {
             .all(|s| s.labels.contains_key("namespace")));
         assert!(samples
             .iter()
-            .filter(|s| !s.name.starts_with("kosha_search_requests"))
+            .filter(|s| !s.name.starts_with("kosha_search_requests")
+                && s.name != "kosha_namespace_segments")
             .all(|s| !s.labels.contains_key("namespace")));
+        assert_eq!(
+            value(
+                &samples,
+                "kosha_namespace_segments",
+                &[("namespace", "t/b")]
+            ),
+            Some(7.0)
+        );
+    }
+
+    #[test]
+    fn segment_gauges_sum_and_max_without_namespace_labels() {
+        let samples = rendered(&Metrics::default());
+        assert_eq!(value(&samples, "kosha_segments", &[]), Some(10.0));
+        assert_eq!(
+            value(&samples, "kosha_namespace_segments_max", &[]),
+            Some(7.0)
+        );
+        assert!(samples.iter().all(|s| s.name != "kosha_namespace_segments"));
     }
 
     #[test]
