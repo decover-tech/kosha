@@ -43,12 +43,17 @@ spec:
               value: "50000"
             - name: KOSHA_FLUSH_MAX_AGE_MS
               value: "30000"
+          # Sized for an i4i.2xlarge (8 vCPU, 64 GiB) ingest node. Ingest
+          # keeps an in-memory id index per namespace (~200-280 B per
+          # document); a ~62M-document namespace did not fit in 28Gi (#785).
+          # The node also runs the SaaS cell's ingest pod, so this leaves it
+          # room.
           resources:
             requests:
-              cpu: "1"
-              memory: "16Gi"
+              cpu: "2"
+              memory: "32Gi"
               ephemeral-storage: "5Gi"
             limits:
-              cpu: "4"
-              memory: "28Gi"
+              cpu: "6"
+              memory: "48Gi"
               ephemeral-storage: "50Gi"
