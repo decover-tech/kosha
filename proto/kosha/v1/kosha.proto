@@ -3333,6 +3333,8 @@ message NamespaceSchema {
   // predates that, and its `indexed` flags are ignored. Clients may send
   // it back; it has no effect on a request.
   bool honours_indexed = 5;
+  // Refuse writes and deletes with 403 while reads keep working (#823).
+  bool read_only = 6;
 }
 
 message FieldSchema {

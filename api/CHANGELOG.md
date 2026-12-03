@@ -20,6 +20,8 @@ Sections: Added, Changed, Deprecated, Removed.
   standard base64 string of little-endian `f32`s instead of a JSON array.
   Bad base64, a length that is not a multiple of 4 bytes, and NaN/Inf are
   rejected with 400.
+- `NamespaceSchema.read_only` (#823): while set, writes and deletes to the
+  namespace return 403 `PERMISSION_DENIED`; searches and reads still work.
 
 ## [1.5.0]
 

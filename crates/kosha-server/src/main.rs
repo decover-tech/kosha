@@ -9681,6 +9681,21 @@ fn route_to_shards(
 /// written one after another: a failure part-way leaves earlier shards
 /// written, which a client retry of the whole (idempotent, id-keyed) batch
 /// repairs. Returns how many documents were written.
+/// The 403 for a write to a namespace whose schema sets `read_only` (#823).
+fn read_only_rejection(state: &AppState, ns: &NamespaceId) -> Option<String> {
+    let manifest = state.indexer.manifest_shared(ns)?;
+    manifest
+        .schema
+        .as_ref()
+        .is_some_and(|schema| schema.read_only)
+        .then(|| {
+            api_error(
+                ErrorCode::PermissionDenied,
+                &format!("namespace {:?} is read-only", ns.0),
+            )
+        })
+}
+
 fn write_routed(
     state: &AppState,
     ns: &NamespaceId,
@@ -9688,6 +9703,9 @@ fn write_routed(
     replace: bool,
     skip_backpressure: bool,
 ) -> Result<usize, String> {
+    if let Some(response) = read_only_rejection(state, ns) {
+        return Err(response);
+    }
     let write = if replace {
         replace_into
     } else {
@@ -10400,6 +10418,9 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
         Some(n) => NamespaceId(n.to_string()),
         None => return api_error(ErrorCode::InvalidArgument, "missing 'namespace'"),
     };
+    if let Some(response) = read_only_rejection(state, &ns) {
+        return response;
+    }
 
     // Extract filter from body — supports ES-style "query" field.
     let filter_val = body_val.get("filter").or_else(|| body_val.get("query"));
@@ -26464,6 +26485,46 @@ mod tests {
         );
         flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
         assert!(ryw_index(&state, ns, vec![ryw_doc("c", "three", "x")]).starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn read_only_namespace_refuses_writes_but_serves_reads() {
+        let state = test_state();
+        let ns = "tenant/frozen";
+        assert!(ryw_index(&state, ns, vec![ryw_doc("a", "one", "x")]).starts_with("HTTP/1.1 200"));
+        let set = |read_only: bool| {
+            handle_put_schema_with_ns(
+                "frozen",
+                "tenant",
+                serde_json::json!({ "read_only": read_only })
+                    .to_string()
+                    .as_bytes(),
+                &state,
+            )
+        };
+        let put = set(true);
+        assert!(put.starts_with("HTTP/1.1 200"), "{put}");
+        let schema = handle_get_schema_with_ns("frozen", "tenant", &state);
+        assert!(schema.contains(r#""read_only":true"#), "{schema}");
+        let refused = ryw_index(&state, ns, vec![ryw_doc("b", "two", "x")]);
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        assert!(refused.contains("read-only"), "{refused}");
+        let replace = serde_json::to_vec(&IndexRequest {
+            condition: None,
+            namespace: NamespaceId(ns.into()),
+            documents: vec![ryw_doc("a", "patched", "x")],
+            disable_backpressure: true,
+        })
+        .unwrap();
+        assert!(handle_replace(&replace, &state).starts_with("HTTP/1.1 403"));
+        let delete = serde_json::json!({ "namespace": ns, "filter": { "match_all": {} } });
+        let refused = handle_delete(delete.to_string().as_bytes(), &state);
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        assert!(handle_get_schema_with_ns("frozen", "tenant", &state).starts_with("HTTP/1.1 200"));
+        let put = set(false);
+        assert!(put.starts_with("HTTP/1.1 200"), "{put}");
+        assert!(ryw_index(&state, ns, vec![ryw_doc("b", "two", "x")]).starts_with("HTTP/1.1 200"));
     }
 
     #[test]

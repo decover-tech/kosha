@@ -1350,6 +1350,8 @@ export interface components {
              *     it back; it has no effect on a request.
              */
             honours_indexed?: boolean;
+            /** @description Refuse writes and deletes with 403 while reads keep working (#823). */
+            read_only?: boolean;
         };
         v1PutNamespaceSchemaResponse: {
             /** @description False when the stored schema was already identical. */

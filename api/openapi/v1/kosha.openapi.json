@@ -1425,6 +1425,10 @@
           "honours_indexed": {
             "description": "Set by the server on schemas set from API 1.4.0: their fields'\n`indexed: false` makes a field store-only. A stored schema without it\npredates that, and its `indexed` flags are ignored. Clients may send\nit back; it has no effect on a request.",
             "type": "boolean"
+          },
+          "read_only": {
+            "description": "Refuse writes and deletes with 403 while reads keep working (#823).",
+            "type": "boolean"
           }
         },
         "type": "object"

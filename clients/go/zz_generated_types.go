@@ -962,6 +962,9 @@ type V1NamespaceSchema struct {
 	// predates that, and its `indexed` flags are ignored. Clients may send
 	// it back; it has no effect on a request.
 	HonoursIndexed *bool `json:"honours_indexed,omitempty"`
+
+	// ReadOnly Refuse writes and deletes with 403 while reads keep working (#823).
+	ReadOnly *bool `json:"read_only,omitempty"`
 }
 
 // V1NamespaceSchemaDefaultOperator How query_text terms combine when a search names no `operator`:

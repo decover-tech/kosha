@@ -219,6 +219,10 @@ pub struct NamespaceSchema {
     /// indexed regardless, so without this marker `indexed` is ignored.
     #[serde(default, skip_serializing_if = "is_false")]
     pub honours_indexed: bool,
+    /// Kosha extension (#823): refuse writes and deletes with 403 while
+    /// reads keep working, e.g. to freeze a namespace during a migration.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
 }
 
 fn is_false(b: &bool) -> bool {

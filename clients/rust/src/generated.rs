@@ -878,6 +878,9 @@ pub struct V1NamespaceSchema {
     /// it back; it has no effect on a request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub honours_indexed: Option<bool>,
+    /// Refuse writes and deletes with 403 while reads keep working (#823).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
