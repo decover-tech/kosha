@@ -200,14 +200,21 @@ impl PublicationLag {
         entry.since = still_behind.then(|| entry.since.map_or(snapshot_at, |s| s.max(snapshot_at)));
     }
 
-    /// `segments` segments of `ns` were uploaded in `elapsed`.
+    /// `segments` segments of `ns` were uploaded in `elapsed`. The cached
+    /// unsynced count is dropped: uploads lower it without moving the
+    /// manifest version, and while writes are refused nothing else moves
+    /// the version either, so a stale count would keep refusing them after
+    /// the uploads caught up.
     #[cfg_attr(not(feature = "s3"), allow(dead_code))]
     pub(crate) fn record_upload(&self, ns: &NamespaceId, segments: usize, elapsed: Duration) {
         if segments == 0 {
             return;
         }
         let rate = segments as f64 / elapsed.as_secs_f64().max(1e-3);
-        self.lock().entry(ns.clone()).or_default().rate = Some(rate);
+        let mut entries = self.lock();
+        let entry = entries.entry(ns.clone()).or_default();
+        entry.rate = Some(rate);
+        entry.counted = None;
     }
 
     /// Segments/s of `ns`'s latest upload batch, if any was measured.
@@ -375,6 +382,11 @@ mod tests {
         assert_eq!(lag.unsynced(&a, 4, || 8), 8);
         lag.record_upload(&a, 10, Duration::from_secs(2));
         assert_eq!(lag.rate(&a), Some(5.0));
+        assert_eq!(
+            lag.unsynced(&a, 4, || 3),
+            3,
+            "an upload drops the cached count"
+        );
         lag.record_upload(&a, 0, Duration::from_secs(2));
         assert_eq!(lag.rate(&a), Some(5.0), "an empty batch measures nothing");
         lag.forget(&a);
