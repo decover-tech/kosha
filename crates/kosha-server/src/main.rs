@@ -11778,11 +11778,99 @@ fn handle_index_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppS
         Ok(v) => v,
         Err(_) => body_val_fallback(body),
     };
+    let body_val = match columns_to_documents(body_val) {
+        Ok(v) => v,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
     let modified_body = match scope_body_to_namespace(body_val, &scoped_ns) {
         Ok(b) => b,
         Err(resp) => return resp,
     };
     handle_index(&modified_body, state)
+}
+
+/// Column-oriented upserts (G04, #811): `{"columns": {"id": [..], "f":
+/// [..]}, "types": {"f": "Text"}}` is rewritten to the equivalent
+/// `documents` rows, so everything after parsing is the row path. A `null`
+/// cell leaves that field out of its document. A body without `columns`
+/// is returned unchanged.
+fn columns_to_documents(mut body: serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    let Some(obj) = body.as_object_mut() else {
+        return Ok(body);
+    };
+    let Some(columns) = obj.remove("columns") else {
+        return Ok(body);
+    };
+    if obj.contains_key("documents") {
+        return Err("give either `documents` or `columns`, not both".into());
+    }
+    let types = obj.remove("types").unwrap_or(Value::Null);
+    let Value::Object(columns) = columns else {
+        return Err("`columns` must be an object of field name to value array".into());
+    };
+    let types = match types {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(types) => types,
+        _ => return Err("`types` must be an object of field name to type".into()),
+    };
+    let Some(Value::Array(ids)) = columns.get("id") else {
+        return Err("`columns` must have an `id` array".into());
+    };
+    let rows = ids.len();
+    let mut seen = std::collections::HashSet::with_capacity(rows);
+    for id in ids {
+        match id.as_str() {
+            Some(id) if !id.is_empty() => {
+                if !seen.insert(id) {
+                    return Err(format!("duplicate id {id:?} in `columns`"));
+                }
+            }
+            _ => return Err("every `columns.id` must be a non-empty string".into()),
+        }
+    }
+    let mut fields = Vec::new();
+    for (name, values) in &columns {
+        if name == "id" {
+            continue;
+        }
+        let Value::Array(values) = values else {
+            return Err(format!("column {name:?} must be an array"));
+        };
+        if values.len() != rows {
+            return Err(format!(
+                "column {name:?} has {} values, `id` has {rows}",
+                values.len()
+            ));
+        }
+        let Some(field_type) = types.get(name).and_then(Value::as_str) else {
+            return Err(format!("column {name:?} needs a type in `types`"));
+        };
+        fields.push((name, field_type, values));
+    }
+    if let Some(name) = types.keys().find(|name| !columns.contains_key(*name)) {
+        return Err(format!("`types` names {name:?}, which is not a column"));
+    }
+    let documents: Vec<Value> = (0..rows)
+        .map(|row| {
+            let fields: Vec<Value> = fields
+                .iter()
+                .filter_map(|(name, field_type, values)| {
+                    let value = match &values[row] {
+                        Value::Null => return None,
+                        Value::String(v) => v.clone(),
+                        other => other.to_string(),
+                    };
+                    Some(
+                        serde_json::json!({"name": name, "field_type": field_type, "value": value}),
+                    )
+                })
+                .collect();
+            serde_json::json!({"id": ids[row], "fields": fields})
+        })
+        .collect();
+    obj.insert("documents".into(), Value::Array(documents));
+    Ok(body)
 }
 
 /// `POST /v1/namespaces/{ns}/replace` (#350): the `/v1` form of legacy
@@ -25832,6 +25920,94 @@ mod tests {
             Ok(serde_json::from_str(body).unwrap())
         }));
         (ingest, query)
+    }
+
+    #[test]
+    fn columnar_upsert_transposes_to_rows() {
+        let columnar = serde_json::json!({
+            "columns": {
+                "id": ["a", "b"],
+                "title": ["hello", null],
+                "year": [2020, 2021],
+                "emb": [[0.5, 1.0], [1.0, 0.5]]
+            },
+            "types": {"title": "Text", "year": "Integer", "emb": "Vector"},
+            "condition": {"not_exists": true}
+        });
+        let rows = columns_to_documents(columnar).unwrap();
+        assert_eq!(
+            rows,
+            serde_json::json!({
+                "condition": {"not_exists": true},
+                "documents": [
+                    {"id": "a", "fields": [
+                        {"name": "emb", "field_type": "Vector", "value": "[0.5,1.0]"},
+                        {"name": "title", "field_type": "Text", "value": "hello"},
+                        {"name": "year", "field_type": "Integer", "value": "2020"}
+                    ]},
+                    {"id": "b", "fields": [
+                        {"name": "emb", "field_type": "Vector", "value": "[1.0,0.5]"},
+                        {"name": "year", "field_type": "Integer", "value": "2021"}
+                    ]}
+                ]
+            })
+        );
+        // Row bodies pass through untouched.
+        let row = serde_json::json!({"documents": []});
+        assert_eq!(columns_to_documents(row.clone()).unwrap(), row);
+        for (bad, why) in [
+            (
+                serde_json::json!({"columns": {"id": ["a"], "t": ["x", "y"]}, "types": {"t": "Text"}}),
+                "has 2 values",
+            ),
+            (
+                serde_json::json!({"columns": {"id": ["a", "a"]}}),
+                "duplicate id",
+            ),
+            (
+                serde_json::json!({"columns": {"id": ["a"], "t": ["x"]}}),
+                "needs a type",
+            ),
+            (
+                serde_json::json!({"columns": {"t": ["x"]}, "types": {"t": "Text"}}),
+                "`id` array",
+            ),
+            (
+                serde_json::json!({"columns": {"id": [1]}}),
+                "non-empty string",
+            ),
+            (
+                serde_json::json!({"columns": {"id": ["a"]}, "types": {"t": "Text"}}),
+                "not a column",
+            ),
+            (
+                serde_json::json!({"columns": {"id": ["a"]}, "documents": []}),
+                "not both",
+            ),
+            (
+                serde_json::json!({"columns": {"id": ["a"], "t": "x"}, "types": {"t": "Text"}}),
+                "must be an array",
+            ),
+        ] {
+            let err = columns_to_documents(bad.clone()).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn columnar_upsert_indexes_like_rows() {
+        let state = test_state();
+        let columnar = serde_json::json!({
+            "columns": {"id": ["a", "b"], "text": ["hello world", "goodbye"]},
+            "types": {"text": "Text"}
+        });
+        let response = handle_index_with_ns("cols", "t", columnar.to_string().as_bytes(), &state);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("\"indexed_count\":2"), "{response}");
+        let bad =
+            serde_json::json!({"columns": {"id": ["a"], "text": []}, "types": {"text": "Text"}});
+        let response = handle_index_with_ns("cols", "t", bad.to_string().as_bytes(), &state);
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
     }
 
     fn ryw_doc(id: &str, text: &str, status: &str) -> Document {

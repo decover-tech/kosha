@@ -177,11 +177,22 @@ type KoshaServiceFlushBody = map[string]interface{}
 
 // KoshaServiceIndexDocumentsBody defines model for KoshaServiceIndexDocumentsBody.
 type KoshaServiceIndexDocumentsBody struct {
+	// Columns Column-oriented form (#811), instead of `documents`: field name to an
+	// array with one value per document, aligned by index. `id` is required
+	// and holds unique, non-empty string ids; a `null` value leaves that
+	// field out of its document. Equivalent to the same rows in `documents`.
+	Columns *map[string]interface{} `json:"columns,omitempty"`
+
 	// Condition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
 	// stored document's `field` with the incoming one's (`stored op new`), or
 	// `{"not_exists": true}` requires that no live document has the id.
 	Condition *V1WriteCondition `json:"condition,omitempty"`
-	Documents []V1Document      `json:"documents"`
+
+	// Documents The documents, one per row. Required unless `columns` is given.
+	Documents *[]V1Document `json:"documents,omitempty"`
+
+	// Types The field type of every non-`id` column in `columns`.
+	Types *map[string]string `json:"types,omitempty"`
 }
 
 // KoshaServiceMultiSearchBody defines model for KoshaServiceMultiSearchBody.

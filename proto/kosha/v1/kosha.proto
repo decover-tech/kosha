@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.5.0"
+    version: "1.6.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -3673,10 +3673,18 @@ message Document {
 
 message IndexDocumentsRequest {
   string namespace = 1;
-  repeated Document documents = 2 [(google.api.field_behavior) = REQUIRED];
+  // The documents, one per row. Required unless `columns` is given.
+  repeated Document documents = 2;
   // Write each document only when this holds against its latest version
   // (#729); the others are skipped and reported in `results`.
   WriteCondition condition = 3;
+  // Column-oriented form (#811), instead of `documents`: field name to an
+  // array with one value per document, aligned by index. `id` is required
+  // and holds unique, non-empty string ids; a `null` value leaves that
+  // field out of its document. Equivalent to the same rows in `documents`.
+  google.protobuf.Struct columns = 4;
+  // The field type of every non-`id` column in `columns`.
+  map<string, string> types = 5;
 }
 
 // A conditional write (#729): `{"field", "op", "ref": "new"}` compares the

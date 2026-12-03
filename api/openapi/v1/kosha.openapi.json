@@ -45,19 +45,28 @@
       },
       "KoshaServiceIndexDocumentsBody": {
         "properties": {
+          "columns": {
+            "description": "Column-oriented form (#811), instead of `documents`: field name to an\narray with one value per document, aligned by index. `id` is required\nand holds unique, non-empty string ids; a `null` value leaves that\nfield out of its document. Equivalent to the same rows in `documents`.",
+            "type": "object"
+          },
           "condition": {
             "$ref": "#/components/schemas/v1WriteCondition"
           },
           "documents": {
+            "description": "The documents, one per row. Required unless `columns` is given.",
             "items": {
               "$ref": "#/components/schemas/v1Document"
             },
             "type": "array"
+          },
+          "types": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The field type of every non-`id` column in `columns`.",
+            "type": "object"
           }
         },
-        "required": [
-          "documents"
-        ],
         "type": "object"
       },
       "KoshaServiceMultiSearchBody": {
@@ -2067,7 +2076,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.5.0"
+    "version": "1.6.0"
   },
   "openapi": "3.0.3",
   "paths": {

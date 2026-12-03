@@ -7,6 +7,20 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.6.0]
+
+### Added
+
+- Column-oriented upserts on `POST /v1/namespaces/{namespace}/documents`
+  (#811): `columns` (field name to a value array, with a required `id`
+  column) and `types` (field name to type) instead of `documents`. The
+  rows written are the same as sending them in `documents`.
+
+### Changed
+
+- `documents` on `IndexDocumentsRequest` is no longer required; it is
+  required unless `columns` is given.
+
 ## [1.5.0]
 
 ### Added

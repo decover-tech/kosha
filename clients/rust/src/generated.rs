@@ -31,9 +31,20 @@ pub struct KoshaServiceFlushBody {}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceIndexDocumentsBody {
+    /// Column-oriented form (#811), instead of `documents`: field name to an
+    /// array with one value per document, aligned by index. `id` is required
+    /// and holds unique, non-empty string ids; a `null` value leaves that
+    /// field out of its document. Equivalent to the same rows in `documents`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<V1WriteCondition>,
-    pub documents: Vec<V1Document>,
+    /// The documents, one per row. Required unless `columns` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documents: Option<Vec<V1Document>>,
+    /// The field type of every non-`id` column in `columns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub types: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

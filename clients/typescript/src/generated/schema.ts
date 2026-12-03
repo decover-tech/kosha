@@ -597,8 +597,20 @@ export interface components {
         };
         KoshaServiceFlushBody: Record<string, unknown>;
         KoshaServiceIndexDocumentsBody: {
+            /**
+             * @description Column-oriented form (#811), instead of `documents`: field name to an
+             *     array with one value per document, aligned by index. `id` is required
+             *     and holds unique, non-empty string ids; a `null` value leaves that
+             *     field out of its document. Equivalent to the same rows in `documents`.
+             */
+            columns?: Record<string, unknown>;
             condition?: components["schemas"]["v1WriteCondition"];
-            documents: components["schemas"]["v1Document"][];
+            /** @description The documents, one per row. Required unless `columns` is given. */
+            documents?: components["schemas"]["v1Document"][];
+            /** @description The field type of every non-`id` column in `columns`. */
+            types?: {
+                [key: string]: string;
+            };
         };
         KoshaServiceMultiSearchBody: {
             /**
