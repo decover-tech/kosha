@@ -4258,6 +4258,9 @@ impl KnnQuery {
                     .into(),
             );
         }
+        if self.exact && self.is_late_interaction() {
+            return Err("knn.exact is not supported with late_interaction scoring".into());
+        }
         if !self.is_late_interaction() {
             // `vector` used to be a required field; it may be omitted now
             // only because `vectors` can stand in for it.
@@ -7740,6 +7743,7 @@ mod knn_query_text {
             r#"{"field": "e", "query_text": "  "}"#,
             r#"{"field": "e", "query_text": "x", "scoring": "late_interaction"}"#,
             r#"{"field": "e"}"#,
+            r#"{"field": "e", "vectors": [[1.0]], "scoring": "late_interaction", "exact": true}"#,
         ] {
             assert!(knn(bad).validate().is_err(), "{bad}");
         }
