@@ -158,9 +158,10 @@ pub(crate) fn ascii_fold(token: &str) -> String {
             out.push(c);
             continue;
         }
-        // A decomposed accent (`e` + U+0301) folds like its precomposed
-        // form (`é`).
-        if is_combining_mark(c) {
+        // A decomposed accent on a Latin letter (`e` + U+0301) folds like
+        // its precomposed form (`é`); marks on other scripts (Devanagari
+        // vowel signs) are part of the word and stay.
+        if is_combining_mark(c) && out.chars().last().is_some_and(|p| p.is_ascii_alphabetic()) {
             continue;
         }
         let mapped = match c {
@@ -409,7 +410,11 @@ mod tests {
     fn asciifolding_drops_decomposed_accents() {
         assert_eq!(ascii_fold("cafe\u{301}"), "cafe");
         assert_eq!(ascii_fold("Mu\u{308}ller"), "Muller");
-        assert_eq!(ascii_fold("\u{3b1}\u{301}"), "\u{3b1}");
+        assert_eq!(ascii_fold("\u{3b1}\u{301}"), "\u{3b1}\u{301}");
+        assert_eq!(ascii_fold("o\u{301}\u{323}"), "o");
+        // Devanagari vowel signs are combining marks but not accents.
+        assert_ne!(ascii_fold("दिन"), ascii_fold("दीन"));
+        assert_eq!(ascii_fold("दिन"), "दिन");
     }
 
     #[test]
