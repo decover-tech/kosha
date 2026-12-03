@@ -598,6 +598,8 @@ export interface components {
         KoshaServiceFlushBody: Record<string, unknown>;
         KoshaServiceIndexDocumentsBody: {
             condition?: components["schemas"]["v1WriteCondition"];
+            /** @description eventual consistency. Body-size and storage limits still apply. */
+            disable_backpressure?: boolean;
             documents: components["schemas"]["v1Document"][];
         };
         KoshaServiceMultiSearchBody: {
@@ -649,6 +651,8 @@ export interface components {
         };
         KoshaServiceReplaceDocumentsBody: {
             condition?: components["schemas"]["v1WriteCondition"];
+            /** @description eventual consistency. Body-size and storage limits still apply. */
+            disable_backpressure?: boolean;
             /** @description Full or partial documents, matched by `id`. */
             documents: components["schemas"]["v1Document"][];
         };

@@ -48,6 +48,10 @@
           "condition": {
             "$ref": "#/components/schemas/v1WriteCondition"
           },
+          "disable_backpressure": {
+            "description": "eventual consistency. Body-size and storage limits still apply.",
+            "type": "boolean"
+          },
           "documents": {
             "items": {
               "$ref": "#/components/schemas/v1Document"
@@ -145,6 +149,10 @@
         "properties": {
           "condition": {
             "$ref": "#/components/schemas/v1WriteCondition"
+          },
+          "disable_backpressure": {
+            "description": "eventual consistency. Body-size and storage limits still apply.",
+            "type": "boolean"
           },
           "documents": {
             "description": "Full or partial documents, matched by `id`.",
@@ -2067,7 +2075,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.5.0"
+    "version": "1.6.0"
   },
   "openapi": "3.0.3",
   "paths": {

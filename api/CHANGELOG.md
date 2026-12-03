@@ -7,6 +7,14 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.6.0]
+
+### Added
+
+- `disable_backpressure` on `IndexDocumentsRequest` and
+  `ReplaceDocumentsRequest` (#819): skips the unindexed-backlog 429 for
+  bulk loaders that accept eventual consistency.
+
 ## [1.5.0]
 
 ### Added

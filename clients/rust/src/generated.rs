@@ -33,6 +33,9 @@ pub struct KoshaServiceFlushBody {}
 pub struct KoshaServiceIndexDocumentsBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<V1WriteCondition>,
+    /// eventual consistency. Body-size and storage limits still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_backpressure: Option<bool>,
     pub documents: Vec<V1Document>,
 }
 
@@ -85,6 +88,9 @@ pub struct KoshaServiceReadDocumentBody {
 pub struct KoshaServiceReplaceDocumentsBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<V1WriteCondition>,
+    /// eventual consistency. Body-size and storage limits still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_backpressure: Option<bool>,
     /// Full or partial documents, matched by `id`.
     pub documents: Vec<V1Document>,
 }

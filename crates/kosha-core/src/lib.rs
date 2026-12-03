@@ -5601,6 +5601,10 @@ pub struct IndexRequest {
     /// version of it (#729); failing documents are skipped and reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<WriteCondition>,
+    /// Skip the unindexed-backlog 429 (#819) for bulk loaders that accept
+    /// eventual consistency; body-size and storage limits still apply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_backpressure: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexResponse {

@@ -205,6 +205,7 @@ fn run(state: &AppState, op: Op) {
     let response = match op {
         Op::Index(docs) => {
             let body = serde_json::to_vec(&IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: ns,
                 documents: docs

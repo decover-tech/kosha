@@ -9426,6 +9426,7 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
         Ok(r) => r,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
     };
+    let skip_backpressure = request.disable_backpressure;
     // A GeoPoint that is not a point would be stored but never indexed, so
     // `geo_distance` and geo decays could never see it: refuse it (#212).
     for doc in &request.documents {
@@ -9483,7 +9484,7 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
         .usage
         .as_ref()
         .map_or(0, |_| usage::documents_vector_dimensions(&documents));
-    match write_routed(state, &ns, documents, false) {
+    match write_routed(state, &ns, documents, false, skip_backpressure) {
         Ok(count) => {
             state.metrics.record_indexed(count as u64);
             if let Some(meter) = state.usage.as_ref() {
@@ -9665,33 +9666,39 @@ fn write_routed(
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
     replace: bool,
+    skip_backpressure: bool,
 ) -> Result<usize, String> {
-    let write = if replace { replace_into } else { index_into };
+    let write = if replace {
+        replace_into
+    } else {
+        index_into_with
+    };
     if let Some((tenant, limits)) = write_limits(state, ns) {
         if let Some(max) = limits.bytes_per_namespace {
             return state.tenant_limits.with_storage_admission(&tenant, || {
                 check_namespace_storage(state, ns, &tenant, max, &documents, replace)?;
-                write_to_shards(state, ns, documents, write)
+                write_to_shards(state, ns, documents, write, skip_backpressure)
             });
         }
     }
-    write_to_shards(state, ns, documents, write)
+    write_to_shards(state, ns, documents, write, skip_backpressure)
 }
 
 fn write_to_shards(
     state: &AppState,
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
-    write: fn(&AppState, &NamespaceId, Vec<kosha_core::Document>) -> Result<usize, String>,
+    write: fn(&AppState, &NamespaceId, Vec<kosha_core::Document>, bool) -> Result<usize, String>,
+    skip_backpressure: bool,
 ) -> Result<usize, String> {
     let Some(shards) = state.indexer.shard_count(ns) else {
-        return write(state, ns, documents);
+        return write(state, ns, documents, skip_backpressure);
     };
     let routed = route_to_shards(ns, shards, documents);
     if routed.len() <= 1 {
         let mut total = 0;
         for (shard, docs) in routed {
-            total += write(state, &shard, docs)?;
+            total += write(state, &shard, docs, skip_backpressure)?;
         }
         return Ok(total);
     }
@@ -9699,7 +9706,7 @@ fn write_to_shards(
     let results: Vec<Result<usize, String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = routed
             .into_iter()
-            .map(|(shard, docs)| scope.spawn(move || write(state, &shard, docs)))
+            .map(|(shard, docs)| scope.spawn(move || write(state, &shard, docs, skip_backpressure)))
             .collect();
         handles
             .into_iter()
@@ -9713,12 +9720,22 @@ fn write_to_shards(
     Ok(total)
 }
 
-/// `POST /index` for one (unsharded or shard) namespace. `Err` carries a
-/// ready-to-send error response.
+#[cfg(test)]
 fn index_into(
     state: &AppState,
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
+) -> Result<usize, String> {
+    index_into_with(state, ns, documents, false)
+}
+
+/// `POST /index` for one (unsharded or shard) namespace. `Err` carries a
+/// ready-to-send error response.
+fn index_into_with(
+    state: &AppState,
+    ns: &NamespaceId,
+    documents: Vec<kosha_core::Document>,
+    skip_backpressure: bool,
 ) -> Result<usize, String> {
     let started = Instant::now();
     let write_metrics = state.ingest_stats.metrics();
@@ -9727,7 +9744,10 @@ fn index_into(
     state.ensure_writable(&ns)?;
     // Unindexed backlog at its cap (#255): refuse before buffering more.
     // Per written namespace, so a sharded namespace caps each shard.
-    if let Some(response) = state.unindexed_backpressure(&ns) {
+    if let Some(response) = state
+        .unindexed_backpressure(&ns)
+        .filter(|_| !skip_backpressure)
+    {
         return Err(response);
     }
 
@@ -10073,6 +10093,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     };
     let namespace = request.namespace;
     let mut documents = request.documents;
+    let skip_backpressure = request.disable_backpressure;
     let conditional_mu = request
         .condition
         .as_ref()
@@ -10110,7 +10131,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
         .usage
         .as_ref()
         .map_or(0, |_| usage::documents_vector_dimensions(&documents));
-    match write_routed(state, &namespace, documents, true) {
+    match write_routed(state, &namespace, documents, true, skip_backpressure) {
         Ok(count) => {
             state.metrics.record_indexed(count as u64);
             if let Some(meter) = state.usage.as_ref() {
@@ -10132,10 +10153,14 @@ fn replace_into(
     state: &AppState,
     namespace: &NamespaceId,
     documents: Vec<kosha_core::Document>,
+    skip_backpressure: bool,
 ) -> Result<usize, String> {
     let namespace = namespace.clone();
     state.ensure_writable(&namespace)?;
-    if let Some(response) = state.unindexed_backpressure(&namespace) {
+    if let Some(response) = state
+        .unindexed_backpressure(&namespace)
+        .filter(|_| !skip_backpressure)
+    {
         return Err(response);
     }
 
@@ -15748,6 +15773,7 @@ mod tests {
 
     fn index_body(ns: &str, ids: &[&str]) -> Vec<u8> {
         serde_json::to_vec(&IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId(ns.into()),
             documents: ids
@@ -15822,6 +15848,7 @@ mod tests {
         let filler = "lorem ipsum dolor sit amet ".repeat(300); // ~8 KB per row
         let body = |batch: usize| {
             serde_json::to_vec(&IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: NamespaceId("t/ns".into()),
                 documents: (0..500)
@@ -17278,6 +17305,7 @@ mod tests {
         };
         let index = |docs: Vec<Document>| {
             let body = serde_json::to_vec(&kosha_core::IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: ns.clone(),
                 documents: docs,
@@ -20734,6 +20762,7 @@ mod tests {
             })
             .collect();
         let body = serde_json::to_vec(&kosha_core::IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: ns.clone(),
             documents: docs,
@@ -23230,6 +23259,7 @@ mod tests {
         let _legacy = auth::override_legacy_policy(true, "");
         let state = test_state();
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId("test-ns".into()),
             documents: vec![Document {
@@ -23255,6 +23285,7 @@ mod tests {
         let state = test_state();
         let ns = NamespaceId("exists-ns".into());
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: ns.clone(),
             documents: vec![Document {
@@ -23311,6 +23342,7 @@ mod tests {
             ],
         };
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId("pages-ns".into()),
             documents: vec![
@@ -23357,6 +23389,7 @@ mod tests {
 
         // The same file also stored whole: the path is ambiguous again.
         let whole = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId("pages-ns".into()),
             documents: vec![Document {
@@ -23499,6 +23532,7 @@ mod tests {
         let state = test_state();
         let body_text = "alpha\nbeta\ngamma\x0cdelta\nepsilon\n";
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId("read-ns".into()),
             documents: vec![
@@ -23843,6 +23877,7 @@ mod tests {
         // production (each flush call appends exactly one segment).
         for i in 0..3 {
             let req = IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: ns.clone(),
                 documents: vec![Document {
@@ -23919,6 +23954,7 @@ mod tests {
         let ns = NamespaceId(tenant_namespace("test", "gc-ns"));
         for i in 0..3 {
             let req = IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: NamespaceId("gc-ns".into()),
                 documents: vec![Document {
@@ -24039,6 +24075,7 @@ mod tests {
         // The writer rebases onto the pruned version on its next publish,
         // and every document is still searchable.
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId("gc-ns".into()),
             documents: vec![Document {
@@ -24083,6 +24120,7 @@ mod tests {
         let ns = NamespaceId(tenant_namespace("test", "lgc-ns"));
         for i in 0..2 {
             let req = IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: NamespaceId("lgc-ns".into()),
                 documents: vec![Document {
@@ -24172,6 +24210,7 @@ mod tests {
         let _legacy = auth::override_legacy_policy(true, "");
         for i in 0..n {
             let req = IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: NamespaceId(name.into()),
                 documents: vec![Document {
@@ -24792,6 +24831,7 @@ mod tests {
         let state = test_state();
         let namespace = NamespaceId("test-replace".into());
         let initial = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: namespace.clone(),
             documents: vec![Document {
@@ -24809,6 +24849,7 @@ mod tests {
         state.indexer.flush_namespace(&namespace).unwrap();
 
         let replacement = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace,
             documents: vec![Document {
@@ -24851,6 +24892,7 @@ mod tests {
 
         // Index a document.
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId(ns.into()),
             documents: vec![
@@ -25176,6 +25218,7 @@ mod tests {
         let ns = "test-ns-persist";
 
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId(ns.into()),
             documents: vec![Document {
@@ -25226,6 +25269,7 @@ mod tests {
             })
             .collect();
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId(ns.into()),
             documents: docs,
@@ -25843,6 +25887,7 @@ mod tests {
 
     fn ryw_index(state: &AppState, ns: &str, docs: Vec<Document>) -> String {
         let body = serde_json::to_vec(&IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId(ns.into()),
             documents: docs,
@@ -26333,6 +26378,7 @@ mod tests {
             "{refused}"
         );
         let replace = serde_json::to_vec(&IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId(ns.into()),
             documents: vec![ryw_doc("a", "patched", "x")],
@@ -26360,6 +26406,41 @@ mod tests {
             max_docs: None,
         };
         assert!(ryw_index(&state, ns, vec![ryw_doc("d", "four", "x")]).starts_with("HTTP/1.1 429"));
+    }
+
+    /// #819: `disable_backpressure` lets a bulk loader write past the
+    /// unindexed cap; writes without it are still refused.
+    #[test]
+    fn disable_backpressure_skips_the_unindexed_cap() {
+        let mut state = test_state();
+        state.unindexed_cap = unindexed::UnindexedCap {
+            max_bytes: 0,
+            max_docs: Some(1),
+        };
+        let ns = "tenant/bulk-cap";
+        let body = |documents: Vec<kosha_core::Document>, disable_backpressure: bool| {
+            serde_json::to_vec(&IndexRequest {
+                condition: None,
+                namespace: NamespaceId(ns.into()),
+                documents,
+                disable_backpressure,
+            })
+            .unwrap()
+        };
+        assert!(ryw_index(&state, ns, vec![ryw_doc("a", "one", "x")]).starts_with("HTTP/1.1 200"));
+        assert!(ryw_index(&state, ns, vec![ryw_doc("b", "two", "x")]).starts_with("HTTP/1.1 429"));
+        let ok = handle_index(&body(vec![ryw_doc("b", "two", "x")], true), &state);
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let ok = handle_replace(&body(vec![ryw_doc("a", "patched", "x")], true), &state);
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let refused = handle_index(&body(vec![ryw_doc("c", "three", "x")], false), &state);
+        assert!(refused.starts_with("HTTP/1.1 429"), "{refused}");
+        assert!(
+            handle_replace(&body(vec![ryw_doc("a", "again", "x")], false), &state)
+                .starts_with("HTTP/1.1 429")
+        );
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        assert!(ryw_index(&state, ns, vec![ryw_doc("c", "three", "x")]).starts_with("HTTP/1.1 200"));
     }
 
     /// #255 acceptance: `search_after` pages and capped `total_hits` stay

@@ -181,7 +181,10 @@ type KoshaServiceIndexDocumentsBody struct {
 	// stored document's `field` with the incoming one's (`stored op new`), or
 	// `{"not_exists": true}` requires that no live document has the id.
 	Condition *V1WriteCondition `json:"condition,omitempty"`
-	Documents []V1Document      `json:"documents"`
+
+	// DisableBackpressure eventual consistency. Body-size and storage limits still apply.
+	DisableBackpressure *bool        `json:"disable_backpressure,omitempty"`
+	Documents           []V1Document `json:"documents"`
 }
 
 // KoshaServiceMultiSearchBody defines model for KoshaServiceMultiSearchBody.
@@ -241,6 +244,9 @@ type KoshaServiceReplaceDocumentsBody struct {
 	// stored document's `field` with the incoming one's (`stored op new`), or
 	// `{"not_exists": true}` requires that no live document has the id.
 	Condition *V1WriteCondition `json:"condition,omitempty"`
+
+	// DisableBackpressure eventual consistency. Body-size and storage limits still apply.
+	DisableBackpressure *bool `json:"disable_backpressure,omitempty"`
 
 	// Documents Full or partial documents, matched by `id`.
 	Documents []V1Document `json:"documents"`
