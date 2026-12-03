@@ -8674,10 +8674,26 @@ fn forward_to_ingest(
         if k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("content-length")
             || k.eq_ignore_ascii_case("x-request-id")
+            || k.eq_ignore_ascii_case("x-forwarded-for")
         {
             continue;
         }
         req = req.header(k, v);
+    }
+    // The client's address, for ingest's IP allowlist check (#812): it
+    // believes this hop when the query pods are in KOSHA_TRUSTED_PROXIES.
+    let forwarded_for = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for"))
+        .map(|(_, v)| v.as_str());
+    if let Some(peer) = headers.get(http::PEER_IP_HEADER) {
+        let chain = match forwarded_for {
+            Some(prior) if !prior.trim().is_empty() => format!("{prior}, {peer}"),
+            _ => peer.clone(),
+        };
+        req = req.header("x-forwarded-for", chain);
+    } else if let Some(prior) = forwarded_for {
+        req = req.header("x-forwarded-for", prior);
     }
     req = req.header("x-request-id", api_error::current_request_id());
     if !body.is_empty() {
