@@ -29,6 +29,36 @@ patches:
                 env:
                   - name: KOSHA_WAL_WRITER_ID
                     value: 4pc-ingest
+  # Cache caps for the ingest and indexer disks (both 100Gi). Unset,
+  # KOSHA_CACHE_MAX_BYTES leaves the cache unbounded: during the OpenSearch
+  # copy the ingest cache filled its volume and writes failed with "No space
+  # left on device". 70 GiB leaves headroom for segment builds in flight.
+  - target:
+      kind: Deployment
+      name: kosha(-indexer)?
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KOSHA_CACHE_MAX_BYTES
+          value: "75161927680"
+  # Boot verifies every segment's S3 objects one segment at a time (~70 ms
+  # each), so the ingest pod's time to ready grows with segment count: about
+  # 13.9K segments took 16 min during the copy, past base's 10-min startup
+  # budget, and the pod was killed mid-restore. Give this cell 30 min.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kosha
+        namespace: kosha
+      spec:
+        template:
+          spec:
+            containers:
+              - name: kosha
+                startupProbe:
+                  failureThreshold: 180
   # Disks. Prod's ingest cache is a hostPath on the node's NVMe instance store,
   # which the prod node user data creates mode 1777; these r6i nodes have
   # neither, so the kubelet would create it root-owned and Kosha (uid 10001)
@@ -148,8 +178,13 @@ patches:
                     value: "8589934592"
                   - name: KOSHA_CACHE_MAX_BYTES
                     value: "42949672960"
+                  # 12 GiB, not 3: the largest 4PC matter (~149K long
+                  # paragraphs, 7 segments) needs more than 3 GiB to hydrate,
+                  # and the limit sheds before any fetch, so a cold namespace
+                  # over it never warms and every search on it (even a Count)
+                  # 429s. Bounded by the 40 GiB cache on the 50Gi volume.
                   - name: KOSHA_HYDRATE_REQUEST_MAX_BYTES
-                    value: "3221225472"
+                    value: "12884901888"
                   - name: KOSHA_WARMUP_BUDGET_BYTES
                     value: "6G"
                 resources:
