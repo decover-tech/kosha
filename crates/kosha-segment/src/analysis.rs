@@ -158,6 +158,11 @@ pub(crate) fn ascii_fold(token: &str) -> String {
             out.push(c);
             continue;
         }
+        // A decomposed accent (`e` + U+0301) folds like its precomposed
+        // form (`é`).
+        if is_combining_mark(c) {
+            continue;
+        }
         let mapped = match c {
             'ß' => "ss",
             'ẞ' => "SS",
@@ -398,6 +403,13 @@ mod tests {
 
     fn tokens(names: &[&str], text: &str) -> Vec<String> {
         Analyzer::new(&spec(names)).analyze(text)
+    }
+
+    #[test]
+    fn asciifolding_drops_decomposed_accents() {
+        assert_eq!(ascii_fold("cafe\u{301}"), "cafe");
+        assert_eq!(ascii_fold("Mu\u{308}ller"), "Muller");
+        assert_eq!(ascii_fold("\u{3b1}\u{301}"), "\u{3b1}");
     }
 
     #[test]
