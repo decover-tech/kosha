@@ -23844,6 +23844,37 @@ mod tests {
         assert_eq!(tail["documents"][0]["id"], "buffered", "{response}");
     }
 
+    /// A search on the ingest hydrated the adopted compaction output partly
+    /// (scoring files only, the footer taken from the manifest): the
+    /// directory exists but the id index cannot be read from it. The build
+    /// must still fetch it rather than fail on the missing footer.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn unindexed_tail_fetches_a_partly_hydrated_remote_compaction() {
+        let name = "test/adopt-partial";
+        let ns = NamespaceId(name.into());
+        let (ingest, bucket, after) = ingest_behind_a_remote_compaction(name);
+        for segment in &after.segments {
+            let local = after.segment_dir(&ingest.data_dir, &ns, &segment.segment_id);
+            let key = local.strip_prefix(&ingest.data_dir).unwrap();
+            fs::create_dir_all(&local).unwrap();
+            for file in ["inverted.idx", "doc_store.offsets"] {
+                let object = bucket.root.join(key).join(file);
+                if object.exists() {
+                    fs::copy(object, local.join(file)).unwrap();
+                }
+            }
+            assert!(!local.join("footer.json").exists());
+        }
+        let response = unindexed::handle_internal_unindexed(
+            name,
+            &format!("manifest_version={}", after.version),
+            &ingest,
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(json_body(&response)["documents"][0]["id"], "buffered");
+    }
+
     /// Staging 12-03: an insert of new ids answered `409 write_conflict`
     /// ("a compaction replaced a segment this write read") naming the
     /// compaction output. The write's hydration check ran while its id index

@@ -498,6 +498,11 @@ struct NamespaceHandle {
     /// vector column and a late-interaction bag field (#205, whose
     /// dimension is its tokens') are tracked apart.
     vector_dims: Mutex<Option<HashMap<VectorDimKey, usize>>>,
+    /// One [`Indexer::ensure_id_index`] build at a time: a build holds the
+    /// namespace's every flushed id (~70-95 B per document version), and
+    /// concurrent callers that find the index missing would each build
+    /// their own. Taken before `state`, never while holding it.
+    id_index_build: Mutex<()>,
 }
 
 /// An `index_documents` write queued in the WAL whose documents are not
@@ -872,6 +877,7 @@ impl Indexer {
                     }),
                     flush_done: Condvar::new(),
                     vector_dims: Mutex::new(None),
+                    id_index_build: Mutex::new(()),
                 })
             })
             .clone()
@@ -1351,17 +1357,32 @@ impl Indexer {
         Ok(())
     }
 
-    /// Have the segment fetcher make `segments` local when any is not on
-    /// disk. A manifest adopted from elsewhere names segments this pod never
-    /// wrote; the writer reads them without the server's hydration
-    /// (#785 skips it once the id index is built, and a rebase drops the
-    /// index after that check). One still missing afterwards is
-    /// `SegmentNotFound`, as before. Runs without the state lock.
+    /// Whether `dir` holds what an id index build reads: the footer and a
+    /// doc-store index (`doc_store.offsets`, or `doc_store.bin` to derive it
+    /// from); see `SegmentReader::open_with_options`. A search can leave a
+    /// segment directory with neither footer nor `doc_store.bin` (it takes
+    /// the footer from the manifest), so existence alone does not tell.
+    fn id_index_files_present(dir: &Path) -> bool {
+        dir.join("footer.json").is_file()
+            && (dir.join("doc_store.offsets").is_file()
+                || dir.join(kosha_segment::DOC_STORE_FILE).is_file())
+    }
+
+    /// Have the segment fetcher make `segments` local when any lacks what
+    /// the id index reads. A manifest adopted from elsewhere names segments
+    /// this pod never wrote, or only partly hydrated for a search; the
+    /// writer reads them without the server's hydration (#785 skips it once
+    /// the id index is built, and a rebase drops the index after that
+    /// check). One still missing afterwards is `SegmentNotFound`, as before.
+    /// Runs without the state lock.
     fn fetch_missing_segments(&self, segments: &[(SegmentId, PathBuf)]) -> Result<(), KoshaError> {
         let Some(fetcher) = self.segment_fetcher.get() else {
             return Ok(());
         };
-        if segments.iter().all(|(_, dir)| dir.exists()) {
+        if segments
+            .iter()
+            .all(|(_, dir)| Self::id_index_files_present(dir))
+        {
             return Ok(());
         }
         let dirs: Vec<PathBuf> = segments.iter().map(|(_, dir)| dir.clone()).collect();
@@ -1402,6 +1423,8 @@ impl Indexer {
         namespace: &NamespaceId,
         handle: &NamespaceHandle,
     ) -> Result<(), KoshaError> {
+        // A caller that waited here finds the index the holder built.
+        let _build = handle.id_index_build.lock().unwrap();
         'rebuild: loop {
             let segments = {
                 let state = handle.state.lock().unwrap();
@@ -5291,9 +5314,11 @@ mod tests {
     }
 
     /// A manifest adopted from elsewhere names segments this pod never
-    /// wrote. Each id index build (an existence check, a write, the
-    /// unindexed tail) asks the segment fetcher for them, and one it cannot
-    /// fetch is `SegmentNotFound`, as with no fetcher.
+    /// wrote, or only partly hydrated for a search. Each id index build (an
+    /// existence check, a write, the unindexed tail) asks the segment
+    /// fetcher for them, concurrent builds of one namespace fetch and build
+    /// once, and a segment the fetcher cannot supply is `SegmentNotFound`,
+    /// as with no fetcher.
     #[test]
     fn an_id_index_build_fetches_segments_that_are_not_local() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5301,13 +5326,16 @@ mod tests {
             stash: PathBuf,
             serving: AtomicBool,
             calls: AtomicUsize,
+            delay: Mutex<Duration>,
         }
         impl SegmentFetcher for Fetcher {
             fn fetch(&self, dirs: &[PathBuf]) -> Vec<PathBuf> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(*self.delay.lock().unwrap());
                 for dir in dirs {
                     let stashed = self.stash.join(dir.file_name().unwrap());
-                    if self.serving.load(Ordering::SeqCst) && !dir.exists() {
+                    if self.serving.load(Ordering::SeqCst) && stashed.exists() {
+                        let _ = std::fs::remove_dir_all(dir);
                         std::fs::rename(stashed, dir).unwrap();
                     }
                 }
@@ -5342,6 +5370,7 @@ mod tests {
             stash: stash.clone(),
             serving: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
+            delay: Mutex::new(Duration::ZERO),
         });
 
         adopt_remote();
@@ -5377,6 +5406,34 @@ mod tests {
         let tail = idx.unindexed_tail(&ns, None, None).unwrap().unwrap();
         assert_eq!(tail.documents.len(), 1);
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 4);
+
+        // A search hydrated the segment partly: the directory exists, with
+        // the scoring files but no footer.json or doc_store.bin.
+        adopt_remote();
+        let stashed = stash.join(segment_dir.file_name().unwrap());
+        std::fs::create_dir_all(&segment_dir).unwrap();
+        for file in ["inverted.idx", "doc_store.offsets"] {
+            if stashed.join(file).exists() {
+                std::fs::copy(stashed.join(file), segment_dir.join(file)).unwrap();
+            }
+        }
+        assert!(!Indexer::id_index_files_present(&segment_dir));
+        let found = idx.existing_ids(&ns, &ids(&["a", "b"])).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 5);
+
+        // Concurrent callers that find the index missing: one fetch, one
+        // build; the others wait for it.
+        adopt_remote();
+        *fetcher.delay.lock().unwrap() = Duration::from_millis(200);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    assert_eq!(idx.existing_ids(&ns, &ids(&["a", "b"])).unwrap().len(), 2);
+                });
+            }
+        });
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
