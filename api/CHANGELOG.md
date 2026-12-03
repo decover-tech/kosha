@@ -20,6 +20,10 @@ Sections: Added, Changed, Deprecated, Removed.
   "force": bool}`. A tenant-key request from outside its tenant's list or
   its key's list gets 403 with the new error code `ip_not_allowed`. An
   empty list allows every address.
+- `regex` filter clause (#813): `{"regex": {"path": "^src/.*\\.rs$"}}` or
+  `{"regex": {"path": {"value": "..", "case_insensitive": true}}}`. Rust
+  `regex` syntax, unanchored; look-around, backreferences and patterns over
+  1024 bytes are a 400.
 
 ### Changed
 

@@ -28730,6 +28730,86 @@ mod prefix_filter_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #813: `regex` over the same two-segment corpus agrees with the
+    /// equivalent `glob` on lexical, filter-only, `bool` and `knn.filter`
+    /// paths, and is a query error on a numeric field.
+    #[test]
+    fn regex_filters_agree_with_equivalent_globs_across_segments() {
+        let (dir, ns, manifest) = corpus("regex");
+        let searcher = Searcher::new(dir.clone());
+        for (regex, glob) in [
+            (
+                r#"{"regex": {"path": "^/matters/2026/[^/]*$"}}"#,
+                r#"{"glob": {"path": "/matters/2026/*"}}"#,
+            ),
+            (
+                r#"{"regex": {"path": "^/matters/[^/]*/[a-l]$"}}"#,
+                r#"{"glob": {"path": "/matters/*/[a-l]"}}"#,
+            ),
+            (
+                r#"{"regex": {"path": {"value": "^/MATTERS/2026/(a|c)$", "case_insensitive": true}}}"#,
+                r#"{"glob": {"path": {"value": "/MATTERS/2026/{a,c}", "case_insensitive": true}}}"#,
+            ),
+            (
+                r#"{"regex": {"path": "^/x$"}}"#,
+                r#"{"glob": {"path": "/x"}}"#,
+            ),
+            (
+                r#"{"bool": {"must": [{"regex": {"path": "^/matters/"}},
+                                      {"range": {"page": {"gte": "3"}}}]}}"#,
+                r#"{"bool": {"must": [{"glob": {"path": "/matters/**"}},
+                                      {"range": {"page": {"gte": "3"}}}]}}"#,
+            ),
+            (
+                r#"{"bool": {"must_not": [{"regex": {"path": "^/matters/"}}]}}"#,
+                r#"{"bool": {"must_not": [{"glob": {"path": "/matters/**"}}]}}"#,
+            ),
+        ] {
+            for text in ["contract", ""] {
+                let want = ids(&searcher, &ns, &manifest, &query(text, glob));
+                assert!(!want.is_empty(), "{glob}");
+                assert_eq!(
+                    ids(&searcher, &ns, &manifest, &query(text, regex)),
+                    want,
+                    "{regex} query_text={text:?}"
+                );
+            }
+        }
+        let knn = |filter: &str| {
+            let mut q = query("", r#"{"match_all": {}}"#);
+            q.filter = None;
+            q.knn = Some(KnnQuery {
+                query_text: None,
+                embedding_model: None,
+                field: "contentEmbedding".into(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                k: 8,
+                num_candidates: 8,
+                filter: Some(serde_json::from_str(filter).unwrap()),
+                scoring: None,
+                vectors: None,
+            });
+            ids(&searcher, &ns, &manifest, &q)
+        };
+        assert_eq!(
+            knn(r#"{"regex": {"path": "^/matters/2026/.$"}}"#),
+            knn(r#"{"glob": {"path": "/matters/2026/?"}}"#)
+        );
+        let err = searcher
+            .search(
+                &ns,
+                &manifest,
+                &query("contract", r#"{"regex": {"page": "1"}}"#),
+                None,
+            )
+            .expect_err("regex on a numeric field");
+        assert!(
+            matches!(&err, KoshaError::InvalidQuery(msg) if msg.contains("numeric field")),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #585: `glob` over the same two-segment corpus, on lexical,
     /// filter-only, `bool` and `knn.filter` paths.
     #[test]
