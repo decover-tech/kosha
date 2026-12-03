@@ -109,6 +109,12 @@ fn trusted_proxies() -> &'static [Cidr] {
 }
 
 /// The request's client address (see the module docs).
+/// The client address under this pod's `KOSHA_TRUSTED_PROXIES`, which a
+/// forward to ingest passes on as its only `X-Forwarded-For` hop.
+pub(crate) fn forwarded_client(headers: &HashMap<String, String>) -> Option<IpAddr> {
+    client_ip(headers, trusted_proxies())
+}
+
 pub(crate) fn client_ip(headers: &HashMap<String, String>, trusted: &[Cidr]) -> Option<IpAddr> {
     let peer: IpAddr = headers.get(PEER_IP_HEADER)?.trim().parse().ok()?;
     let is_trusted = |ip: IpAddr| trusted.iter().any(|c| c.contains(ip));
