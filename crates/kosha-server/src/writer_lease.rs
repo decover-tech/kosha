@@ -197,9 +197,6 @@ impl WriterLeases {
         self.held.lock().unwrap().contains_key(ns)
     }
 
-    /// The token this process last held for `ns`, if any (even if locally
-    /// expired). Used during publication to detect a silent takeover + release
-    /// by another holder while this process was paused (#254).
     /// Whether writes to `ns` may go ahead under a lease this process
     /// already holds and that has not expired: always with leases off.
     /// Takes nothing and asks no store.
@@ -214,6 +211,9 @@ impl WriterLeases {
                 .is_some_and(|held| held.valid_until > Instant::now())
     }
 
+    /// The token this process last held for `ns`, if any (even if locally
+    /// expired). Used during publication to detect a silent takeover + release
+    /// by another holder while this process was paused (#254).
     pub(crate) fn held_token(&self, ns: &NamespaceId) -> Option<u64> {
         self.held.lock().unwrap().get(ns).map(|h| h.token)
     }

@@ -464,24 +464,43 @@ impl AppState {
             );
         }
         let name = backpressure_name(namespace);
+        let failure = self.publication_lag.last_error(namespace);
+        let failing = failure
+            .as_ref()
+            .map(|f| format!("; its last publication failed: {}", f.public))
+            .unwrap_or_default();
         self.publication_refusals.record(now, || {
             format!(
-                "namespace {} (manifest version {local}, published {published}): {why}",
-                namespace.0
+                "namespace {} (manifest version {local}, published {published}): {why}{}",
+                namespace.0,
+                failure
+                    .as_ref()
+                    .map(|f| format!("; last publication error: {}", f.detail))
+                    .unwrap_or_default()
             )
         });
-        let response = crate::ApiError::new(
+        let public = format!(
+            "write backpressure: namespace '{name}' is not published fast enough: {why}, over \
+             the bound (KOSHA_MAX_PUBLICATION_LAG_MS={}){failing}; retry after \
+             {BACKPRESSURE_RETRY_AFTER_SECS}s with backoff",
+            bound.as_millis()
+        );
+        let mut response = crate::ApiError::new(
             crate::ErrorCode::Overloaded,
-            format!(
-                "write backpressure: namespace '{name}' is not published fast enough: {why}, \
-                 over the bound (KOSHA_MAX_PUBLICATION_LAG_MS={}); retry after \
-                 {BACKPRESSURE_RETRY_AFTER_SECS}s with backoff",
-                bound.as_millis()
-            ),
-        )
-        .detail("reason", "publication_backlog")
-        .retry_after(Duration::from_secs(BACKPRESSURE_RETRY_AFTER_SECS))
-        .into_raw();
+            match &failure {
+                Some(f) => format!("{public} (last publication error: {})", f.detail),
+                None => public.clone(),
+            },
+        );
+        if let Some(f) = &failure {
+            response = response
+                .redact(public)
+                .detail("last_publication_error", f.public);
+        }
+        let response = response
+            .detail("reason", "publication_backlog")
+            .retry_after(Duration::from_secs(BACKPRESSURE_RETRY_AFTER_SECS))
+            .into_raw();
         Some(response)
     }
 

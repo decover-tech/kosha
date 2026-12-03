@@ -467,6 +467,9 @@ impl AppState {
         }
         #[cfg(feature = "s3")]
         if let Some(ref s3) = self.s3_storage {
+            // No segment upload under the prefix lands after the erasure
+            // below, even one running ahead of the publication lock.
+            let _erasing = self.upload_gate.erase(&ns.0);
             match s3.list_objects_remote(&format!("{}/", ns.0)) {
                 Ok(objects) => {
                     out.kept += objects.iter().filter(|o| refs.holds_file(&o.path)).count()

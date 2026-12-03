@@ -139,6 +139,35 @@ struct Entry {
     counted: Option<(u64, usize)>,
     /// Segments per second of the namespace's latest upload batch.
     rate: Option<f64>,
+    /// Why the latest publication failed, while no later one committed.
+    last_error: Option<PublicationFailure>,
+}
+
+/// A failed publication, as a refused write reports it: `public` names the
+/// kind of failure without internal detail; `detail` is the error itself,
+/// for the server log.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PublicationFailure {
+    pub public: &'static str,
+    pub detail: String,
+}
+
+impl PublicationFailure {
+    pub(crate) fn of(error: &kosha_core::KoshaError) -> Self {
+        use kosha_core::KoshaError;
+        let public = match error {
+            KoshaError::ManifestConflict { .. } => "a concurrent manifest commit conflicted",
+            KoshaError::Fenced { .. } => "another writer holds the namespace's lease",
+            KoshaError::ControlPlane(_) | KoshaError::ManifestCommitNotAttempted(_) => {
+                "the control store could not be reached"
+            }
+            _ => "uploading or preparing its segments failed",
+        };
+        Self {
+            public,
+            detail: error.to_string(),
+        }
+    }
 }
 
 /// Per-namespace publication lag on a writer. One small entry per
@@ -198,6 +227,7 @@ impl PublicationLag {
         let mut entries = self.lock();
         let entry = entries.entry(ns.clone()).or_default();
         entry.since = still_behind.then(|| entry.since.map_or(snapshot_at, |s| s.max(snapshot_at)));
+        entry.last_error = None;
     }
 
     /// `segments` segments of `ns` were uploaded in `elapsed`. The cached
@@ -240,6 +270,16 @@ impl PublicationLag {
         let n = count();
         self.lock().entry(ns.clone()).or_default().counted = Some((version, n));
         n
+    }
+
+    /// A publication of `ns` failed with `error`; kept until one commits.
+    pub(crate) fn failed(&self, ns: &NamespaceId, error: &kosha_core::KoshaError) {
+        self.lock().entry(ns.clone()).or_default().last_error = Some(PublicationFailure::of(error));
+    }
+
+    /// The failure of `ns`'s latest publication, if none committed since.
+    pub(crate) fn last_error(&self, ns: &NamespaceId) -> Option<PublicationFailure> {
+        self.lock().get(ns).and_then(|e| e.last_error.clone())
     }
 
     pub(crate) fn forget(&self, ns: &NamespaceId) {
@@ -368,7 +408,15 @@ mod tests {
         lag.published(&a, t1, true);
         let t2 = t0 + Duration::from_secs(7);
         assert_eq!(lag.observe(&a, true, t2), Some(Duration::from_secs(2)));
+        lag.failed(
+            &a,
+            &kosha_core::KoshaError::ControlPlane("connection refused".into()),
+        );
+        let failure = lag.last_error(&a).unwrap();
+        assert_eq!(failure.public, "the control store could not be reached");
+        assert!(failure.detail.contains("connection refused"));
         lag.published(&a, t2, false);
+        assert_eq!(lag.last_error(&a), None, "a commit clears the failure");
         assert_eq!(lag.observe(&a, false, t2), None);
         assert_eq!(lag.observe(&a, true, t2), Some(Duration::ZERO));
     }

@@ -22,8 +22,9 @@ pub(super) const NS: &str = "offsets-fallback";
 /// ListObjectsV2 returns the matching keys in pages of at most 1,000, like S3
 /// (`continuation-token` is the index of the next key). PutObject stores
 /// the body (plain or `aws-chunked`) and records the key; a key matching
-/// [`FakeS3::hold_puts`] waits until it is cleared. Nothing else is
-/// implemented.
+/// [`FakeS3::hold_puts`] waits until it is cleared. ListObjectVersions
+/// (one `null` version per object), ListMultipartUploads (always empty) and
+/// DeleteObjects serve prefix erasure. Nothing else is implemented.
 pub(super) struct FakeS3 {
     endpoint: String,
     /// `{root}/{key}` is the object `key`.
@@ -139,6 +140,31 @@ fn decode_aws_chunked(body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A request body: `content-length` bytes, `aws-chunked` framing removed,
+/// after answering `Expect: 100-continue`.
+fn read_body(
+    stream: &mut std::net::TcpStream,
+    reader: &mut BufReader<std::net::TcpStream>,
+    headers: &HashMap<String, String>,
+) -> std::io::Result<Vec<u8>> {
+    if headers
+        .get("expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+    {
+        write!(stream, "HTTP/1.1 100 Continue\r\n\r\n")?;
+    }
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    std::io::Read::read_exact(reader, &mut body)?;
+    if headers.contains_key("x-amz-decoded-content-length") {
+        body = decode_aws_chunked(&body);
+    }
+    Ok(body)
+}
+
 fn serve_one(
     mut stream: std::net::TcpStream,
     root: &Path,
@@ -242,22 +268,80 @@ fn serve_one(
         );
     }
 
+    let query_has = |name: &str| {
+        query
+            .split('&')
+            .any(|kv| kv == name || kv.starts_with(&format!("{name}=")))
+    };
+    let list_prefix = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("prefix="))
+        .unwrap_or("")
+        .replace("%2F", "/");
+    if method == "GET" && query_has("versions") {
+        let mut versions = String::new();
+        for entry in walk(root) {
+            let key = entry
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if key.starts_with(&list_prefix) {
+                let size = fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
+                versions.push_str(&format!(
+                    "<Version><Key>{key}</Key><VersionId>null</VersionId>\
+                     <IsLatest>true</IsLatest><Size>{size}</Size></Version>"
+                ));
+            }
+        }
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult><Name>{BUCKET}</Name>\
+             <Prefix>{list_prefix}</Prefix><IsTruncated>false</IsTruncated>{versions}\
+             </ListVersionsResult>"
+        );
+        return respond(
+            &mut stream,
+            "200 OK",
+            "application/xml",
+            body.as_bytes(),
+            true,
+        );
+    }
+    if method == "GET" && query_has("uploads") {
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListMultipartUploadsResult>\
+             <Bucket>{BUCKET}</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"
+        );
+        return respond(
+            &mut stream,
+            "200 OK",
+            "application/xml",
+            body.as_bytes(),
+            true,
+        );
+    }
+    if method == "POST" && query_has("delete") {
+        let body = read_body(&mut stream, &mut reader, &headers)?;
+        let text = String::from_utf8_lossy(&body);
+        let mut deleted = String::new();
+        for part in text.split("<Key>").skip(1) {
+            let key = part.split("</Key>").next().unwrap_or("");
+            let _ = fs::remove_file(root.join(key));
+            deleted.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+        }
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult>{deleted}</DeleteResult>"
+        );
+        return respond(
+            &mut stream,
+            "200 OK",
+            "application/xml",
+            body.as_bytes(),
+            true,
+        );
+    }
     if method == "PUT" {
-        if headers
-            .get("expect")
-            .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
-        {
-            write!(stream, "HTTP/1.1 100 Continue\r\n\r\n")?;
-        }
-        let len: usize = headers
-            .get("content-length")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let mut body = vec![0u8; len];
-        std::io::Read::read_exact(&mut reader, &mut body)?;
-        if headers.contains_key("x-amz-decoded-content-length") {
-            body = decode_aws_chunked(&body);
-        }
+        let body = read_body(&mut stream, &mut reader, &headers)?;
         {
             let mut held = hold.0.lock().unwrap();
             while held.as_deref().is_some_and(|p| path.contains(p)) {

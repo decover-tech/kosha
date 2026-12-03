@@ -209,3 +209,75 @@ fn a_failed_upload_ahead_is_retried_by_the_publication() {
     assert_eq!(committed.segments.len(), 2);
     assert_committed_once_after_files(&s3, &committed);
 }
+
+/// Every file under `dir`.
+fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(files_under(&path));
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Review of #831: a namespace deleted while a publication of it uploads
+/// ahead of the publication lock. The delete holds that lock but the
+/// upload does not, so before the upload gate the in-flight PUTs landed
+/// after the delete erased the prefix, leaving objects (`doc_store.bin`,
+/// `_COMMIT`, ...) under a namespace whose deletion record said
+/// reclaimed. The erasure must wait for the upload, and nothing may be
+/// left once both finish.
+#[test]
+fn no_segment_object_lands_under_a_namespace_after_its_delete() {
+    let (state, s3, ns) = writer_with_backlog(2);
+    let held = state.indexer.manifest_cloned(&ns).unwrap().segments[1]
+        .segment_id
+        .0
+        .clone();
+    s3.hold_puts(&format!("{held}/"));
+    let publisher = {
+        let (state, ns) = (Arc::clone(&state), ns.clone());
+        std::thread::spawn(move || state.publish_namespace(&ns))
+    };
+    // Segment 0 lands; segment 1's files are in flight, held by the bucket.
+    let start = Instant::now();
+    while unsynced(&state, &ns) > 1 {
+        assert!(start.elapsed() < Duration::from_secs(20), "uploads stalled");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let deleter = {
+        let (state, ns) = (Arc::clone(&state), ns.clone());
+        std::thread::spawn(move || {
+            state
+                .delete_namespace_recorded(&ns, None)
+                .map(|deleted| deleted.storage_reclaimed)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(1500));
+    let returned_mid_upload = deleter.is_finished();
+    s3.release_puts();
+    // The publication may fail or find the namespace gone; either is fine.
+    let _ = publisher.join().unwrap();
+    let reclaimed = deleter.join().unwrap();
+    let left = files_under(&s3.root.join(NS));
+    assert!(
+        !returned_mid_upload,
+        "the delete erased {NS}/ while a segment upload under it was in flight"
+    );
+    assert_eq!(
+        reclaimed,
+        Ok(true),
+        "the deletion did not report its storage reclaimed"
+    );
+    assert!(
+        left.is_empty(),
+        "objects left under deleted {NS}/: {left:?}"
+    );
+}
