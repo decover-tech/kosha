@@ -708,11 +708,16 @@ impl Semaphore {
             permits = self.cv.wait_timeout(permits, wait).unwrap().0;
             if let (Some(at), Some(t0)) = (warn_at, started) {
                 if *permits == 0 && Instant::now() >= at {
-                    eprintln!(
-                        "WARN: hydration slot wait: phase={phase} still waiting after {}ms \
-                         (KOSHA_MAX_CONCURRENT_HYDRATIONS){}",
-                        t0.elapsed().as_millis(),
-                        request_id()
+                    // Written with the permit lock held: a failed write
+                    // must not panic and poison it.
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr(),
+                        format_args!(
+                            "WARN: hydration slot wait: phase={phase} still waiting after {}ms \
+                         (KOSHA_MAX_CONCURRENT_HYDRATIONS){}\n",
+                            t0.elapsed().as_millis(),
+                            request_id()
+                        ),
                     );
                     warn_at = Some(at + SLOW_HYDRATION_WAIT);
                 }
