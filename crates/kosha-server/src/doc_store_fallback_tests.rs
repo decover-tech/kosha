@@ -19,8 +19,9 @@ pub(super) const NS: &str = "offsets-fallback";
 
 /// Path-style S3 that serves GetObject / HeadObject from a directory, 404s
 /// (`NoSuchKey`) anything absent, and records every key it was asked for.
-/// ListObjectsV2 returns the matching keys. Nothing else is implemented:
-/// the search path needs nothing else.
+/// ListObjectsV2 returns the matching keys in pages of at most 1,000, like S3
+/// (`continuation-token` is the index of the next key). Nothing else is
+/// implemented: the search path needs nothing else.
 pub(super) struct FakeS3 {
     endpoint: String,
     /// `{root}/{key}` is the object `key`.
@@ -115,24 +116,44 @@ fn serve_one(
             .find_map(|kv| kv.strip_prefix("prefix="))
             .unwrap_or("")
             .replace("%2F", "/");
+        let start: usize = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("continuation-token="))
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(0);
+        let mut keys: Vec<(String, u64)> = walk(root)
+            .into_iter()
+            .filter_map(|entry| {
+                let key = entry
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                key.starts_with(&prefix).then(|| {
+                    let size = fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
+                    (key, size)
+                })
+            })
+            .collect();
+        keys.sort();
+        const PAGE: usize = 1000;
+        let end = (start + PAGE).min(keys.len());
         let mut contents = String::new();
-        for entry in walk(root) {
-            let key = entry
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
-            if key.starts_with(&prefix) {
-                let size = fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
-                contents.push_str(&format!(
-                    "<Contents><Key>{key}</Key><Size>{size}</Size></Contents>"
-                ));
-            }
+        for (key, size) in keys.get(start..end).unwrap_or(&[]) {
+            contents.push_str(&format!(
+                "<Contents><Key>{key}</Key><Size>{size}</Size></Contents>"
+            ));
         }
+        let truncated = end < keys.len();
+        let next = if truncated {
+            format!("<NextContinuationToken>{end}</NextContinuationToken>")
+        } else {
+            String::new()
+        };
         let body = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>\
-             <Name>{BUCKET}</Name><Prefix>{prefix}</Prefix><IsTruncated>false</IsTruncated>\
-             {contents}</ListBucketResult>"
+             <Name>{BUCKET}</Name><Prefix>{prefix}</Prefix><IsTruncated>{truncated}</IsTruncated>\
+             {next}{contents}</ListBucketResult>"
         );
         return respond(
             &mut stream,
@@ -509,4 +530,44 @@ fn locally_cached_rejected_sidecar_is_repaired_by_hydration() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(hit_ids(&body), expected_ids("alpha", 6));
     assert!(seg.join("doc_store.bin").exists());
+}
+
+/// A segment can hold more than 1,000 files (one `deletes-*.roaring` per upsert
+/// batch that tombstones its rows). Listing it must follow ListObjectsV2's
+/// continuation tokens: a single page dropped every file past the first
+/// 1,000, and hydration then never loaded the segment.
+#[test]
+fn list_remote_with_sizes_follows_continuation_pages() {
+    let root = temp_dir("s3-many-files");
+    let seg = root.join("acme/ns/seg-1");
+    fs::create_dir_all(&seg).unwrap();
+    for i in 0..1100 {
+        fs::write(seg.join(format!("deletes-{i:05}.roaring")), b"x").unwrap();
+    }
+    fs::write(seg.join("_COMMIT"), b"{}").unwrap();
+    let s3 = FakeS3::start(root);
+    let cfg = s3_storage::S3Config {
+        bucket: BUCKET.into(),
+        prefix: String::new(),
+        endpoint: Some(s3.endpoint.clone()),
+        force_path_style: true,
+        access_key: Some("test".into()),
+        secret_key: Some("test".into()),
+        region: Some("us-east-1".into()),
+        sse: Default::default(),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let storage = rt
+        .block_on(s3_storage::S3Storage::new(
+            temp_dir("s3-many-files-cache"),
+            cfg,
+        ))
+        .unwrap();
+    let listed = storage.list_remote_with_sizes("acme/ns/seg-1").unwrap();
+    assert_eq!(listed.len(), 1101, "every file across pages");
+    assert!(listed.iter().any(|(f, _)| f == "deletes-01099.roaring"));
+    assert!(listed.iter().any(|(f, _)| f == "_COMMIT"));
 }
