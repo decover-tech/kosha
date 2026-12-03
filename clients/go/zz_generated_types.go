@@ -224,6 +224,11 @@ type KoshaServiceMultiSearchBody struct {
 // KoshaServiceMultiSearchBodyConsistency As SearchRequest.consistency, for every query of the batch.
 type KoshaServiceMultiSearchBodyConsistency string
 
+// KoshaServicePutNamespaceMetadataBody defines model for KoshaServicePutNamespaceMetadataBody.
+type KoshaServicePutNamespaceMetadataBody struct {
+	Pinning *V1NamespacePinning `json:"pinning,omitempty"`
+}
+
 // KoshaServicePutShardsBody defines model for KoshaServicePutShardsBody.
 type KoshaServicePutShardsBody struct {
 	// Shards 1 to 256.
@@ -756,6 +761,12 @@ type V1GetExportResponse struct {
 	Body *map[string]interface{} `json:"body,omitempty"`
 }
 
+// V1GetNamespaceMetadataResponse defines model for v1GetNamespaceMetadataResponse.
+type V1GetNamespaceMetadataResponse struct {
+	Namespace *string             `json:"namespace,omitempty"`
+	Pinning   *V1NamespacePinning `json:"pinning,omitempty"`
+}
+
 // V1GetNamespaceSchemaResponse defines model for v1GetNamespaceSchemaResponse.
 type V1GetNamespaceSchemaResponse struct {
 	Namespace *string            `json:"namespace,omitempty"`
@@ -981,6 +992,16 @@ type V1NamespaceIngestStats struct {
 	Publishes *int64 `json:"publishes,omitempty"`
 }
 
+// V1NamespacePinning defines model for v1NamespacePinning.
+type V1NamespacePinning struct {
+	// Pool "pinned" when this deployment runs a pinned query pool
+	// (`KOSHA_PINNED_POOL_URL`), "unconfigured" otherwise. Output only.
+	Pool *string `json:"pool,omitempty"`
+
+	// Replicas Dedicated query replicas, 1 to 16. 0 unpins.
+	Replicas *int64 `json:"replicas,omitempty"`
+}
+
 // V1NamespaceSchema defines model for v1NamespaceSchema.
 type V1NamespaceSchema struct {
 	// DefaultAnalyzer Analyzer for Text fields not listed in `fields`. Empty = "standard".
@@ -1009,6 +1030,12 @@ type V1NamespaceSchema struct {
 // natural-language questions; documents matching more terms still rank
 // higher).
 type V1NamespaceSchemaDefaultOperator string
+
+// V1PutNamespaceMetadataResponse defines model for v1PutNamespaceMetadataResponse.
+type V1PutNamespaceMetadataResponse struct {
+	Namespace *string             `json:"namespace,omitempty"`
+	Pinning   *V1NamespacePinning `json:"pinning,omitempty"`
+}
 
 // V1PutNamespaceSchemaResponse defines model for v1PutNamespaceSchemaResponse.
 type V1PutNamespaceSchemaResponse struct {
@@ -1487,6 +1514,9 @@ type KoshaServiceFlushJSONRequestBody = KoshaServiceFlushBody
 
 // KoshaServiceHintCacheWarmJSONRequestBody defines body for KoshaServiceHintCacheWarm for application/json ContentType.
 type KoshaServiceHintCacheWarmJSONRequestBody = KoshaServiceHintCacheWarmBody
+
+// KoshaServicePutNamespaceMetadataJSONRequestBody defines body for KoshaServicePutNamespaceMetadata for application/json ContentType.
+type KoshaServicePutNamespaceMetadataJSONRequestBody = KoshaServicePutNamespaceMetadataBody
 
 // KoshaServiceMultiSearchJSONRequestBody defines body for KoshaServiceMultiSearch for application/json ContentType.
 type KoshaServiceMultiSearchJSONRequestBody = KoshaServiceMultiSearchBody

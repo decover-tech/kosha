@@ -75,6 +75,12 @@ pub struct KoshaServiceMultiSearchBody {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KoshaServicePutNamespaceMetadataBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<V1NamespacePinning>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServicePutShardsBody {
     /// 1 to 256.
     pub shards: i64,
@@ -633,6 +639,14 @@ pub struct V1GetExportResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1GetNamespaceMetadataResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<V1NamespacePinning>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1GetNamespaceSchemaResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
@@ -903,6 +917,17 @@ pub struct V1NamespaceIngestStats {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1NamespacePinning {
+    /// "pinned" when this deployment runs a pinned query pool
+    /// (`KOSHA_PINNED_POOL_URL`), "unconfigured" otherwise. Output only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// Dedicated query replicas, 1 to 16. 0 unpins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1NamespaceSchema {
     /// Analyzer for Text fields not listed in `fields`. Empty = "standard".
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -925,6 +950,14 @@ pub struct V1NamespaceSchema {
     /// it back; it has no effect on a request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub honours_indexed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1PutNamespaceMetadataResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<V1NamespacePinning>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

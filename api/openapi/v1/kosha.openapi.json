@@ -122,6 +122,14 @@
         ],
         "type": "object"
       },
+      "KoshaServicePutNamespaceMetadataBody": {
+        "properties": {
+          "pinning": {
+            "$ref": "#/components/schemas/v1NamespacePinning"
+          }
+        },
+        "type": "object"
+      },
       "KoshaServicePutShardsBody": {
         "properties": {
           "shards": {
@@ -1007,6 +1015,17 @@
         },
         "type": "object"
       },
+      "v1GetNamespaceMetadataResponse": {
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "pinning": {
+            "$ref": "#/components/schemas/v1NamespacePinning"
+          }
+        },
+        "type": "object"
+      },
       "v1GetNamespaceSchemaResponse": {
         "properties": {
           "namespace": {
@@ -1456,6 +1475,21 @@
         },
         "type": "object"
       },
+      "v1NamespacePinning": {
+        "properties": {
+          "pool": {
+            "description": "\"pinned\" when this deployment runs a pinned query pool\n(`KOSHA_PINNED_POOL_URL`), \"unconfigured\" otherwise. Output only.",
+            "readOnly": true,
+            "type": "string"
+          },
+          "replicas": {
+            "description": "Dedicated query replicas, 1 to 16. 0 unpins.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "v1NamespaceSchema": {
         "properties": {
           "default_analyzer": {
@@ -1489,6 +1523,17 @@
           "honours_indexed": {
             "description": "Set by the server on schemas set from API 1.4.0: their fields'\n`indexed: false` makes a field store-only. A stored schema without it\npredates that, and its `indexed` flags are ignored. Clients may send\nit back; it has no effect on a request.",
             "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "v1PutNamespaceMetadataResponse": {
+        "properties": {
+          "namespace": {
+            "type": "string"
+          },
+          "pinning": {
+            "$ref": "#/components/schemas/v1NamespacePinning"
           }
         },
         "type": "object"
@@ -8378,6 +8423,469 @@
           }
         },
         "summary": "Hint that a namespace is about to be queried (turbopuffer's\n`hint_cache_warm`, #770). The pod that receives it starts a background\nwarm pass for the namespace and answers at once; a repeat within\n`KOSHA_WARM_HINT_TTL_SECS` (default 60) starts no second pass and at\nmost two passes run per pod. 404 for an unknown namespace.",
+        "tags": [
+          "KoshaService"
+        ],
+        "x-kosha-error-codes": [
+          "internal",
+          "invalid_argument",
+          "method_not_allowed",
+          "namespace_not_found",
+          "overloaded",
+          "payload_too_large",
+          "permission_denied",
+          "request_timeout",
+          "tenant_concurrency_exceeded",
+          "tenant_qps_exceeded",
+          "tenant_queue_full",
+          "unauthenticated",
+          "unavailable"
+        ],
+        "x-stability-level": "stable"
+      }
+    },
+    "/v1/namespaces/{namespace}/metadata": {
+      "get": {
+        "operationId": "KoshaService_GetNamespaceMetadata",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1GetNamespaceMetadataResponse"
+                }
+              }
+            },
+            "description": "A successful response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "invalid_argument, invalid_query"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unauthenticated"
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payment_required (billing refuses the operation for the account's standing)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "permission_denied and quota codes"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_found, namespace_not_found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "method_not_allowed; the `Allow` header lists the methods the path takes"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying; sent with write_conflict only.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payload_too_large"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "overloaded and tenant rate limits; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "internal"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unavailable; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Namespace metadata (G31, #808): the namespace's pinning.",
+        "tags": [
+          "KoshaService"
+        ],
+        "x-kosha-error-codes": [
+          "internal",
+          "invalid_argument",
+          "method_not_allowed",
+          "namespace_not_found",
+          "overloaded",
+          "payload_too_large",
+          "permission_denied",
+          "request_timeout",
+          "tenant_concurrency_exceeded",
+          "tenant_qps_exceeded",
+          "tenant_queue_full",
+          "unauthenticated",
+          "unavailable"
+        ],
+        "x-stability-level": "stable"
+      },
+      "post": {
+        "operationId": "KoshaService_PutNamespaceMetadata",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KoshaServicePutNamespaceMetadataBody"
+              }
+            }
+          },
+          "required": true,
+          "x-originalParamName": "body"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1PutNamespaceMetadataResponse"
+                }
+              }
+            },
+            "description": "A successful response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "invalid_argument, invalid_query"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unauthenticated"
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payment_required (billing refuses the operation for the account's standing)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "permission_denied and quota codes"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_found, namespace_not_found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "method_not_allowed; the `Allow` header lists the methods the path takes"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying; sent with write_conflict only.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payload_too_large"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "overloaded and tenant rate limits; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "internal"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unavailable; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Pin the namespace to `replicas` dedicated query replicas that keep it\nfully warm (G31, #808). `replicas: 0` or `\"pinning\": null` unpins.\nRequires an admin key.",
         "tags": [
           "KoshaService"
         ],

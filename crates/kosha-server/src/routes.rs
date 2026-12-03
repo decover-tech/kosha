@@ -714,6 +714,8 @@ mod tests {
         ),
         ("POST /v1/namespaces/docs/schema HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/schema HTTP/1.1", false, false),
+        ("POST /v1/namespaces/docs/metadata HTTP/1.1", true, false),
+        ("GET /v1/namespaces/docs/metadata HTTP/1.1", false, false),
         ("POST /v1/namespaces/docs/shards HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/branch HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/branches HTTP/1.1", false, false),

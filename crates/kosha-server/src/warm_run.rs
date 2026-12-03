@@ -578,6 +578,19 @@ impl AppState {
                 out.push((NamespaceId(ns.clone()), Source::Explicit));
             }
         }
+        // A pinned-pool pod (G31, #808) keeps every pinned namespace warm,
+        // ahead of the usage-ranked ones.
+        if self.pinned_pool {
+            for ns in self.indexer.namespaces() {
+                let pinned = self
+                    .indexer
+                    .manifest_shared(&ns)
+                    .is_some_and(|m| m.schema.as_ref().is_some_and(|s| s.pinning.is_some()));
+                if pinned && seen.insert(ns.0.clone()) {
+                    out.push((ns, Source::Explicit));
+                }
+            }
+        }
         if self.warming.cfg.usage {
             let limits = &self.warming.cfg.limits;
             for n in self

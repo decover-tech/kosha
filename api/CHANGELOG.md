@@ -21,6 +21,11 @@ Sections: Added, Changed, Deprecated, Removed.
   index against an exact search, over sampled or given query vectors.
 - `knn.exact` (#805): score every document the filters let through exactly
   instead of probing the vector index.
+- `GET`/`POST /v1/namespaces/{namespace}/metadata` (#808): namespace
+  pinning, `{"pinning": {"replicas": N}}` (1 to 16; `0` or `null`
+  unpins, admin key). A shared-pool query pod forwards searches of a
+  pinned namespace to the pinned pool (`KOSHA_PINNED_POOL_URL`) and serves
+  them itself when that pool is unreachable.
 - `SparseVector` document fields and `sparse_knn` search (#806): exact
   dot-product search over `{"indices": [..], "values": [..]}` vectors,
   with an optional `filter`.

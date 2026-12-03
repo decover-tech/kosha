@@ -8700,6 +8700,7 @@ fn forward_pinned_search(
     let response = forward_to_ingest(client, url, request_line, &headers, body);
     if response.starts_with("HTTP/1.1 503") && response.contains("ingest_unreachable") {
         PINNED_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.metrics.record_pinned_fallback();
         eprintln!(
             "WARN: pinned pool {url} unreachable; serving {} on the shared pool",
             ns.0
@@ -12773,6 +12774,12 @@ fn handle_namespace_stats(namespace: &str, tenant: &str, state: &AppState) -> St
         "version": manifest.version,
         "manifest_version": manifest.version,
     });
+    if let Some(manifest) = state
+        .indexer
+        .manifest_shared(&NamespaceId(tenant_namespace(tenant, namespace)))
+    {
+        body["pinning"] = pinning_json(manifest.schema.as_ref().and_then(|s| s.pinning), state);
+    }
     // This pod's flush and publish figures, when it writes the namespace (#785).
     if let Some(ingest) = state.ingest_stats.namespace(&root_id) {
         body["ingest"] = serde_json::json!(ingest);
@@ -18371,6 +18378,95 @@ mod tests {
             canonical["fields"]["sv"]["type"],
             "FIELD_TYPE_SPARSE_VECTOR"
         );
+    }
+
+    #[test]
+    fn namespace_pinning_metadata() {
+        // G31 (#808): pin, read back, keep across a schema write, refuse
+        // bad input, route searches to the pinned pool, unpin.
+        let mut state = test_state();
+        let body = serde_json::json!({"namespace": "t1/pinns", "documents": [{"id": "a", "fields": [
+            {"name": "t", "field_type": "Text", "value": "hello"}
+        ]}]});
+        assert!(handle_index(body.to_string().as_bytes(), &state).starts_with("HTTP/1.1 200"));
+        let ns = NamespaceId("t1/pinns".into());
+        state.indexer.flush_namespace(&ns).unwrap();
+        state.publish_namespace(&ns).unwrap();
+        let json = |resp: &str| -> serde_json::Value {
+            serde_json::from_str(&resp[resp.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+        };
+        let put = |state: &AppState, b: serde_json::Value| {
+            handle_put_metadata_with_ns("pinns", "t1", b.to_string().as_bytes(), state)
+        };
+        let resp = put(&state, serde_json::json!({"pinning": {"replicas": 3}}));
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert_eq!(json(&resp)["pinning"]["replicas"], 3);
+        assert_eq!(json(&resp)["pinning"]["pool"], "unconfigured");
+        let got = handle_get_metadata_with_ns("pinns", "t1", &state);
+        assert_eq!(json(&got)["pinning"]["replicas"], 3);
+        let schema = handle_put_schema_with_ns("pinns", "t1", br#"{"fields": {}}"#, &state);
+        assert!(schema.starts_with("HTTP/1.1 200"), "{schema}");
+        let got = handle_get_metadata_with_ns("pinns", "t1", &state);
+        assert_eq!(
+            json(&got)["pinning"]["replicas"],
+            3,
+            "a schema write keeps pinning"
+        );
+        for bad in [
+            serde_json::json!({"pinning": {"replicas": 17}}),
+            serde_json::json!({"pinning": {"replicas": "two"}}),
+            serde_json::json!({"pinning": {"replicas": 2, "zone": "a"}}),
+            serde_json::json!({"replicas": 2}),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ] {
+            let resp = put(&state, bad.clone());
+            assert!(resp.starts_with("HTTP/1.1 400"), "{bad}: {resp}");
+        }
+        let missing =
+            handle_put_metadata_with_ns("nope", "t1", br#"{"pinning": {"replicas": 1}}"#, &state);
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+
+        // Routing: a pinned namespace's search goes to the pool; an
+        // unreachable pool falls back to serving it here.
+        assert_eq!(
+            search_namespace("POST /v1/namespaces/pinns/search HTTP/1.1"),
+            Some("pinns")
+        );
+        assert_eq!(
+            search_namespace("POST /v1/namespaces/pinns/msearch?x=1 HTTP/1.1"),
+            Some("pinns")
+        );
+        assert_eq!(
+            search_namespace("POST /v1/namespaces/pinns/documents HTTP/1.1"),
+            None
+        );
+        assert_eq!(
+            search_namespace("GET /v1/namespaces/pinns/search HTTP/1.1"),
+            None
+        );
+        let line = "POST /v1/namespaces/pinns/search HTTP/1.1";
+        let headers = HashMap::new();
+        assert!(forward_pinned_search(&state, "t1", line, &headers, b"{}").is_none());
+        state.pinned_pool_url = Some("http://127.0.0.1:9".into());
+        state.write_http_client = Some(reqwest::blocking::Client::new());
+        let before = PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(forward_pinned_search(&state, "t1", line, &headers, b"{}").is_none());
+        assert!(PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed) > before);
+        let hop = HashMap::from([(PINNED_HOP_HEADER.to_string(), "1".to_string())]);
+        let before = PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(forward_pinned_search(&state, "t1", line, &hop, b"{}").is_none());
+        assert_eq!(
+            PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "an already-forwarded search is never forwarded again"
+        );
+
+        let resp = put(&state, serde_json::json!({"pinning": null}));
+        assert!(json(&resp)["pinning"].is_null(), "{resp}");
+        let resp = put(&state, serde_json::json!({"pinning": {"replicas": 0}}));
+        assert!(json(&resp)["pinning"].is_null(), "{resp}");
+        assert!(forward_pinned_search(&state, "t1", line, &headers, b"{}").is_none());
     }
 
     #[test]

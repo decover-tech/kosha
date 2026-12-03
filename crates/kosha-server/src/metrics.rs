@@ -703,6 +703,7 @@ pub(crate) struct Metrics {
     phase_score: AtomicHistogram,
     queue_rejections: Counter,
     recall_samples: Counter,
+    pinned_fallbacks: Counter,
     recall_found: Counter,
     recall_expected: Counter,
     index_documents: Counter,
@@ -784,6 +785,11 @@ impl Metrics {
             &mut registry,
             "kosha_knn_recall_samples",
             "kNN searches re-run exactly in the background to measure recall (KOSHA_RECALL_SAMPLE_RATE)",
+        );
+        let pinned_fallbacks = counter(
+            &mut registry,
+            "kosha_pinned_fallback",
+            "Searches of a pinned namespace served by the shared pool because the pinned pool was unreachable",
         );
         let recall_found = counter(
             &mut registry,
@@ -909,6 +915,7 @@ impl Metrics {
             phase_score,
             queue_rejections,
             recall_samples,
+            pinned_fallbacks,
             recall_found,
             recall_expected,
             index_documents,
@@ -956,6 +963,10 @@ impl Metrics {
 
     /// One sampled recall check: the indexed search returned `found` of
     /// the exact top `expected`.
+    pub(crate) fn record_pinned_fallback(&self) {
+        self.pinned_fallbacks.inc();
+    }
+
     pub(crate) fn record_recall_sample(&self, found: usize, expected: usize) {
         self.recall_samples.inc();
         self.recall_found.inc_by(found as u64);

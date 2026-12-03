@@ -1,0 +1,13 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kosha-query
+  namespace: kosha
+spec:
+  template:
+    spec:
+      containers:
+        - name: kosha
+          env:
+            - name: KOSHA_PINNED_POOL_URL
+              value: http://kosha-query-pinned-service.$(POD_NAMESPACE).svc.cluster.local:8080

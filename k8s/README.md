@@ -90,6 +90,22 @@ One extra internal network hop per write (client → query pod → ingest pod
 cross-repo config change. Writes aren't the CPU bottleneck here — search
 scoring is — so this is cheap.
 
+## Namespace pinning (dedicated query pool)
+
+`POST /v1/namespaces/{ns}/metadata {"pinning": {"replicas": N}}` (admin
+key, N 1 to 16; `0` or `null` unpins) marks a namespace pinned (#808). The
+opt-in component `components/pinned-pool` adds the `kosha-query-pinned`
+Deployment (`KOSHA_QUERY_POOL=pinned`, no HPA) and its internal Service, and
+sets `KOSHA_PINNED_POOL_URL` on the shared `kosha-query` pods:
+
+- Pinned-pool pods warm every pinned namespace ahead of usage-ranked ones.
+- Shared pods forward a pinned namespace's `search`/`msearch` to the pinned
+  pool. When it is unreachable they serve the search themselves and count it
+  in `kosha_pinned_fallback_total`.
+- Usage snapshots bill `pinned_bytes` = `stored_bytes` x replicas per hour.
+
+Size the pinned Deployment to the largest `pinning.replicas` in use.
+
 ## Contract with the infra / deploy environment
 
 | Field | In this repo | Provided at deploy time |

@@ -1,0 +1,20 @@
+# Opt-in component: namespace pinning (G31, #808).
+#
+# Adds a dedicated query Deployment (kosha-query-pinned,
+# KOSHA_QUERY_POOL=pinned) that keeps every namespace pinned with
+# `POST /v1/namespaces/{ns}/metadata {"pinning": {"replicas": N}}` warm, and
+# points the shared query pods at it (KOSHA_PINNED_POOL_URL). A shared pod
+# forwards a pinned namespace's searches there and serves them itself when
+# the pinned pool is unreachable. Include it from an overlay:
+#
+#   components:
+#     - ../components/pinned-pool
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - deployment-query-pinned.yaml
+  - service-query-pinned.yaml
+
+patches:
+  - path: pinned-pool-url-patch.yaml
