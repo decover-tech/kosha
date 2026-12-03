@@ -9102,7 +9102,8 @@ impl Searcher {
                     segment_dir: &seg_dir,
                     reader: &reader,
                     doc_seqs: candidates.iter().collect(),
-                    vectors: false,
+                    // `doc_record_full` also reads the dense-vector sidecar.
+                    vectors: true,
                 }]);
             }
             for seq in candidates.iter() {
