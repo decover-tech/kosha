@@ -149,6 +149,7 @@ fn query(vector: Vec<f32>, k: usize, num_candidates: usize, field: &str) -> Sear
         }),
         scoring: None,
         vectors: None,
+        exact: false,
     });
     q
 }

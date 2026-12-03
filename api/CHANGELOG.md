@@ -17,6 +17,10 @@ Sections: Added, Changed, Deprecated, Removed.
   unknown namespace.
 - Language analyzers and `stem_<language>` / `stop_<language>` filters for
   18 Snowball languages (#804).
+- `POST /v1/namespaces/{namespace}/_debug/recall` (#805): kNN recall of the
+  index against an exact search, over sampled or given query vectors.
+- `knn.exact` (#805): score every document the filters let through exactly
+  instead of probing the vector index.
 
 ## [1.5.0]
 

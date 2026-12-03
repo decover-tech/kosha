@@ -173,6 +173,12 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     public(
         "POST",
+        "/v1/namespaces/{namespace}/_debug/recall",
+        "KoshaService_DebugRecall",
+        Read,
+    ),
+    public(
+        "POST",
         "/v1/namespaces/{namespace}/schema",
         "KoshaService_PutNamespaceSchema",
         Write,
@@ -686,6 +692,11 @@ mod tests {
         ("GET /v1/namespaces/docs/stats HTTP/1.1", false, false),
         (
             "POST /v1/namespaces/docs/hint_cache_warm HTTP/1.1",
+            false,
+            false,
+        ),
+        (
+            "POST /v1/namespaces/docs/_debug/recall HTTP/1.1",
             false,
             false,
         ),

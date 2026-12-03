@@ -700,6 +700,7 @@ fn searches_are_identical_with_the_i8_stage_on_and_off() {
                             filter: None,
                             vectors: None,
                             scoring: None,
+                            exact: false,
                         };
                         let mut deleted = None;
                         match shape {

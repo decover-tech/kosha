@@ -10450,6 +10450,21 @@ impl SegmentReader {
         Ok(dv)
     }
 
+    /// `doc_seq`'s stored `field` vector from the vector sidecar: a query
+    /// vector for a recall check (#805). `None` when the segment stores
+    /// vectors inline or the document has none for `field`.
+    pub fn stored_vector(&self, field: &str, doc_seq: u32) -> Result<Option<Vec<f32>>, KoshaError> {
+        if !self.footer.doc_vectors || doc_seq >= self.doc_count() {
+            return Ok(None);
+        }
+        let dv = self.doc_vectors()?;
+        Ok(dv
+            .vectors_for(doc_seq)?
+            .into_iter()
+            .find(|(name, _)| *name == field)
+            .map(|(_, vector)| vector))
+    }
+
     /// The sidecar header if it is available locally (whole file or cached
     /// header span), without failing when it is not. `None` for segments
     /// that store vectors inline.

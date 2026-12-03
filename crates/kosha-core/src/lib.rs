@@ -4195,6 +4195,11 @@ pub struct KnnQuery {
     /// contributes no kNN hits and is counted in `knn_degraded_segments`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_model: Option<String>,
+    /// Score every document the filters let through exactly instead of
+    /// probing the ANN index: the ground truth `_debug/recall` (#805)
+    /// compares against. Costs a full scan of the vector column.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
 }
 
 /// `knn.scoring`.

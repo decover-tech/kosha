@@ -154,6 +154,12 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         return scoped(Read, Target::Path(ns));
     }
     if let Some(rest) = bare.strip_prefix("/v1/namespaces/") {
+        if let Some(ns) = rest.strip_suffix("/_debug/recall") {
+            return match method {
+                "POST" => scoped(Read, Target::Path(crate::path_decode(ns))),
+                _ => Requirement::Unknown,
+            };
+        }
         let Some((ns, action)) = rest.rsplit_once('/') else {
             // The bare `/v1/namespaces/{ns}`.
             return match method {
@@ -311,6 +317,7 @@ mod tests {
         ("GET", "/v1/namespaces/docs/branches", Scope::Read),
         ("GET", "/v1/namespaces/docs/stats", Scope::Read),
         ("POST", "/v1/namespaces/docs/hint_cache_warm", Scope::Read),
+        ("POST", "/v1/namespaces/docs/_debug/recall", Scope::Read),
         ("GET", "/v1/namespaces", Scope::Read),
         ("GET", "/v1/whoami", Scope::Read),
         ("GET", "/v1/embedding-models", Scope::Read),

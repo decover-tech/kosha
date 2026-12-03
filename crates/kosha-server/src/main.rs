@@ -12032,11 +12032,107 @@ fn handle_search_post_with_ns(
 ) -> String {
     // Observed here rather than through `handle_search_post`, so a body
     // rejected before it reaches the search is still counted.
-    query_pool::run_search(|| {
+    let response = query_pool::run_search(|| {
         observe_search(state, |obs| {
             search_post_with_ns(namespace, tenant, body, state, obs)
         })
+    });
+    maybe_sample_recall(namespace, tenant, body, &response, state);
+    response
+}
+
+/// `KOSHA_RECALL_SAMPLE_RATE` (0..=1, default 0): the share of kNN searches
+/// re-run exactly in the background to feed the `kosha_knn_recall_*`
+/// metrics (#805).
+fn recall_sample_rate() -> f64 {
+    static RATE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| {
+        std::env::var("KOSHA_RECALL_SAMPLE_RATE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|r| r.is_finite())
+            .map_or(0.0, |r| r.clamp(0.0, 1.0))
     })
+}
+
+/// Whether the `n`th (0-based) search is sampled at `rate`: evenly spaced,
+/// so a rate of 0.1 samples every tenth search.
+fn recall_sample_due(rate: f64, n: u64) -> bool {
+    rate > 0.0 && ((n + 1) as f64 * rate).floor() > (n as f64 * rate).floor()
+}
+
+/// The `results[].doc_id`s of a 200 search response, else `None`.
+fn response_doc_ids(response: &str) -> Option<Vec<String>> {
+    if !response.starts_with("HTTP/1.1 200") {
+        return None;
+    }
+    Some(
+        response_body_json(response)["results"]
+            .as_array()?
+            .iter()
+            .filter_map(|hit| hit["doc_id"].as_str().map(str::to_string))
+            .collect(),
+    )
+}
+
+/// Live recall sampling: re-run a sampled indexed kNN search exactly on a
+/// background thread (one at a time) and record how much of the exact top
+/// k it returned. Pure-kNN bodies only, so `results` are the neighbours.
+fn maybe_sample_recall(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    response: &str,
+    state: &AppState,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    let rate = recall_sample_rate();
+    if rate == 0.0 {
+        return;
+    }
+    let Ok(mut query) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return;
+    };
+    let pure_knn = query["knn"].is_object()
+        && query["knn"]["exact"].as_bool() != Some(true)
+        && query["query_text"].as_str().is_none_or(str::is_empty);
+    if !pure_knn || !recall_sample_due(rate, SEEN.fetch_add(1, Ordering::Relaxed)) {
+        return;
+    }
+    let Some(ann) = response_doc_ids(response) else {
+        return;
+    };
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(state) = state.self_ref.upgrade() else {
+        RUNNING.store(false, Ordering::Release);
+        return;
+    };
+    query["knn"]["exact"] = true.into();
+    let (namespace, tenant) = (namespace.to_string(), tenant.to_string());
+    let spawned = std::thread::Builder::new()
+        .name("kosha-recall-sample".into())
+        .spawn(move || {
+            let exact = handle_search_post_with_ns(
+                &namespace,
+                &tenant,
+                query.to_string().as_bytes(),
+                &state,
+            );
+            if let Some(exact) = response_doc_ids(&exact) {
+                if let Some(recall) = recall_at(&ann, &exact) {
+                    let found = (recall * exact.len() as f64).round() as usize;
+                    state.metrics.record_recall_sample(found, exact.len());
+                }
+            }
+            RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        RUNNING.store(false, Ordering::Release);
+    }
 }
 
 /// Most search bodies one batch search carries (#730).
@@ -12185,6 +12281,140 @@ fn handle_flush_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppS
 
 /// `POST /v1/namespaces/{ns}/hint_cache_warm` (#770): start warming the
 /// namespace on this pod in the background and answer at once.
+/// Most queries one `_debug/recall` call runs (each twice: indexed and
+/// exact).
+const MAX_RECALL_QUERIES: usize = 100;
+
+/// `POST /v1/namespaces/{ns}/_debug/recall` (turbopuffer's recall API,
+/// #805): runs `num` kNN queries through the index and again exactly
+/// (`knn.exact`), and reports how much of the exact top `top_k` the index
+/// returned. Query vectors are `queries`, else stored vectors sampled
+/// evenly across the namespace's segments.
+fn handle_debug_recall(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecallRequest {
+        field: String,
+        #[serde(default = "default_recall_num")]
+        num: usize,
+        #[serde(default = "default_recall_top_k")]
+        top_k: usize,
+        #[serde(default)]
+        num_candidates: Option<usize>,
+        #[serde(default)]
+        filter: Option<serde_json::Value>,
+        #[serde(default)]
+        queries: Option<Vec<Vec<f32>>>,
+    }
+    fn default_recall_num() -> usize {
+        20
+    }
+    fn default_recall_top_k() -> usize {
+        10
+    }
+    let req: RecallRequest = match serde_json::from_slice(body) {
+        Ok(req) => req,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid body: {e}")),
+    };
+    if req.num == 0 || req.num > MAX_RECALL_QUERIES {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            &format!("num must be 1..={MAX_RECALL_QUERIES}"),
+        );
+    }
+    if req.top_k == 0 {
+        return api_error(ErrorCode::InvalidArgument, "top_k must be at least 1");
+    }
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    let queries = match req.queries {
+        Some(queries) if queries.len() > MAX_RECALL_QUERIES => {
+            return api_error(
+                ErrorCode::InvalidArgument,
+                &format!("at most {MAX_RECALL_QUERIES} queries"),
+            );
+        }
+        Some(queries) => queries,
+        None => {
+            if state.ingest_host.is_some() {
+                let _ = state.refresh_query_namespace(&ns, false);
+            }
+            let Some(manifest) = state.indexer.manifest_shared(&ns) else {
+                return api_error(ErrorCode::NamespaceNotFound, "namespace not found");
+            };
+            state
+                .searcher
+                .sample_vectors(&ns, &manifest, &req.field, req.num)
+        }
+    };
+    if queries.is_empty() {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            &format!(
+                "no stored `{}` vectors to sample on this pod; pass `queries`",
+                req.field
+            ),
+        );
+    }
+    let run = |vector: &[f32], exact: bool| -> Result<Vec<String>, String> {
+        let mut knn = serde_json::json!({
+            "field": req.field,
+            "vector": vector,
+            "k": req.top_k,
+            "exact": exact,
+        });
+        if let Some(n) = req.num_candidates {
+            knn["num_candidates"] = n.into();
+        }
+        if let Some(filter) = &req.filter {
+            knn["filter"] = filter.clone();
+        }
+        let query = serde_json::json!({ "query_text": "", "knn": knn, "size": req.top_k });
+        let response =
+            handle_search_post_with_ns(namespace, tenant, query.to_string().as_bytes(), state);
+        if !response.starts_with("HTTP/1.1 200") {
+            return Err(response);
+        }
+        Ok(response_body_json(&response)["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|hit| hit["doc_id"].as_str().map(str::to_string))
+            .collect())
+    };
+    let (mut recall_sum, mut measured) = (0.0f64, 0usize);
+    let (mut ann_total, mut exact_total) = (0usize, 0usize);
+    for vector in &queries {
+        let (ann, exact) = match (run(vector, false), run(vector, true)) {
+            (Ok(ann), Ok(exact)) => (ann, exact),
+            (Err(response), _) | (_, Err(response)) => return response,
+        };
+        ann_total += ann.len();
+        exact_total += exact.len();
+        if let Some(recall) = recall_at(&ann, &exact) {
+            recall_sum += recall;
+            measured += 1;
+        }
+    }
+    let n = queries.len() as f64;
+    json_ok(&serde_json::json!({
+        "avg_recall": if measured == 0 { 1.0 } else { recall_sum / measured as f64 },
+        "avg_ann_count": ann_total as f64 / n,
+        "avg_exhaustive_count": exact_total as f64 / n,
+        "queries": queries.len(),
+    }))
+}
+
+/// The share of `exact` that `ann` found; `None` when `exact` is empty
+/// (nothing to find, so no recall to measure).
+fn recall_at(ann: &[String], exact: &[String]) -> Option<f64> {
+    if exact.is_empty() {
+        return None;
+    }
+    let found: std::collections::HashSet<&String> = ann.iter().collect();
+    let hits = exact.iter().filter(|id| found.contains(id)).count();
+    Some(hits as f64 / exact.len() as f64)
+}
+
 fn handle_hint_cache_warm(namespace: &str, tenant: &str, state: &AppState) -> String {
     let ns = NamespaceId(tenant_namespace(tenant, namespace));
     let status = match state.hint_cache_warm(&ns) {
@@ -17911,6 +18141,95 @@ mod tests {
             let resp = handle_search_post(body.as_bytes(), &state);
             assert!(resp.starts_with("HTTP/1.1 400"), "{bad}: {resp}");
         }
+    }
+
+    /// `_debug/recall` (#805) scores the index against `knn.exact`: an
+    /// exact run is the oracle, so its own recall is 1 and its count is
+    /// `top_k`; bad bodies are 400s and unknown namespaces 404s.
+    #[test]
+    fn debug_recall_compares_index_with_exact() {
+        let state = test_state();
+        let ns = NamespaceId("test/recallns".into());
+        let docs = (0..300u32)
+            .map(|i| {
+                let x = i as f32;
+                Document {
+                    id: DocumentId(format!("d{i}")),
+                    fields: vec![Field::vector(
+                        "emb",
+                        vec![x.sin(), x.cos(), (x * 0.37).sin(), (x * 0.11).cos()],
+                    )],
+                }
+            })
+            .collect();
+        state.indexer.index_documents(ns.clone(), docs).unwrap();
+        state.indexer.flush_namespace(&ns).unwrap();
+        state.publish_namespace(&ns).unwrap();
+        let post = |body: &str| handle_debug_recall("recallns", "test", body.as_bytes(), &state);
+        let ok = |body: &str| -> serde_json::Value {
+            let response = post(body);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            response_body_json(&response)
+        };
+
+        let given = ok(r#"{"field":"emb","top_k":5,"queries":[[1,0,0,1],[0,1,1,0]]}"#);
+        assert_eq!(given["queries"], 2);
+        assert_eq!(given["avg_exhaustive_count"], 5.0);
+        let recall = given["avg_recall"].as_f64().unwrap();
+        assert!((0.0..=1.0).contains(&recall), "{given}");
+
+        let sampled = ok(r#"{"field":"emb","num":7,"top_k":10,"num_candidates":300}"#);
+        assert_eq!(sampled["queries"], 7, "{sampled}");
+        assert_eq!(sampled["avg_exhaustive_count"], 10.0);
+
+        let filtered = ok(r#"{"field":"emb","top_k":10,"queries":[[1,0,0,1]],
+            "filter":{"term":{"_id":"d3"}}}"#);
+        assert!(
+            filtered["avg_exhaustive_count"].as_f64().unwrap() <= 1.0,
+            "{filtered}"
+        );
+
+        for bad in [
+            r#"{"field":"emb","num":0}"#,
+            r#"{"field":"emb","num":101}"#,
+            r#"{"field":"emb","top_k":0}"#,
+            r#"{"field":"emb","bogus":1}"#,
+            r#"{"field":"nope"}"#,
+        ] {
+            assert!(
+                post(bad).starts_with("HTTP/1.1 400"),
+                "{bad}: {}",
+                post(bad)
+            );
+        }
+        let routed = route(
+            "POST /v1/namespaces/recallns/_debug/recall HTTP/1.1\r\n",
+            &HashMap::new(),
+            br#"{"field":"emb","num":3}"#,
+            "test",
+            &state,
+        );
+        assert!(routed.starts_with("HTTP/1.1 200"), "{routed}");
+        let missing = handle_debug_recall("nope", "test", br#"{"field":"emb"}"#, &state);
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    #[test]
+    fn recall_sampling_is_evenly_spaced() {
+        let sampled = |rate: f64| (0..100).filter(|&n| recall_sample_due(rate, n)).count();
+        assert_eq!(sampled(0.0), 0);
+        assert_eq!(sampled(1.0), 100);
+        assert_eq!(sampled(0.1), 10);
+        assert!(recall_sample_due(0.5, 1) && !recall_sample_due(0.5, 0));
+    }
+
+    #[test]
+    fn recall_at_counts_the_exact_ids_found() {
+        let ids = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(recall_at(&ids(&["a", "b"]), &ids(&["a", "b"])), Some(1.0));
+        assert_eq!(recall_at(&ids(&["c"]), &ids(&["a", "b"])), Some(0.0));
+        assert_eq!(recall_at(&ids(&["b", "c"]), &ids(&["a", "b"])), Some(0.5));
+        assert_eq!(recall_at(&ids(&["a"]), &ids(&[])), None);
     }
 
     #[test]
@@ -25632,6 +25951,7 @@ mod tests {
                 filter: None,
                 vectors: None,
                 scoring: None,
+                exact: false,
             });
             q
         };

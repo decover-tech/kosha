@@ -13,6 +13,37 @@
         ],
         "type": "object"
       },
+      "KoshaServiceDebugRecallBody": {
+        "properties": {
+          "field": {
+            "description": "The vector field to measure.",
+            "type": "string"
+          },
+          "filter": {
+            "description": "A kNN pre-filter applied to both runs.",
+            "type": "object"
+          },
+          "num": {
+            "description": "Queries to run, 1..=100 (default 20); ignored when `queries` is set.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "num_candidates": {
+            "description": "The indexed run's candidate budget (default: the search default).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "queries": {
+            "description": "Explicit query vectors, an array of float arrays (at most 100)."
+          },
+          "top_k": {
+            "description": "Neighbours per query (default 10).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "KoshaServiceDeleteByQueryBody": {
         "properties": {
           "filter": {
@@ -512,6 +543,28 @@
           "body": {
             "description": "The JSON response body.",
             "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "v1DebugRecallResponse": {
+        "properties": {
+          "avg_ann_count": {
+            "format": "double",
+            "type": "number"
+          },
+          "avg_exhaustive_count": {
+            "format": "double",
+            "type": "number"
+          },
+          "avg_recall": {
+            "description": "Mean share of each exact top `top_k` the index returned (1 when no\nquery had any exact result).",
+            "format": "double",
+            "type": "number"
+          },
+          "queries": {
+            "format": "int64",
+            "type": "integer"
           }
         },
         "type": "object"
@@ -1108,6 +1161,10 @@
       },
       "v1KnnQuery": {
         "properties": {
+          "exact": {
+            "description": "Score every document the filters let through exactly instead of\nprobing the index: the ground truth `_debug/recall` compares with.",
+            "type": "boolean"
+          },
           "field": {
             "type": "string"
           },
@@ -4972,6 +5029,244 @@
           "unauthenticated",
           "unavailable",
           "write_conflict"
+        ],
+        "x-stability-level": "stable"
+      }
+    },
+    "/v1/namespaces/{namespace}/_debug/recall": {
+      "post": {
+        "operationId": "KoshaService_DebugRecall",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KoshaServiceDebugRecallBody"
+              }
+            }
+          },
+          "required": true,
+          "x-originalParamName": "body"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1DebugRecallResponse"
+                }
+              }
+            },
+            "description": "A successful response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "invalid_argument, invalid_query"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unauthenticated"
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payment_required (billing refuses the operation for the account's standing)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "permission_denied and quota codes"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_found, namespace_not_found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "method_not_allowed; the `Allow` header lists the methods the path takes"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying; sent with write_conflict only.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payload_too_large"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "overloaded and tenant rate limits; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "internal"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unavailable; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Measure kNN recall (turbopuffer's recall API, #805): run `num` queries\nthrough the index and again exactly (`knn.exact`), and report the share\nof the exact top `top_k` the index returned. Query vectors are\n`queries`, else stored vectors sampled across the namespace's segments.",
+        "tags": [
+          "KoshaService"
+        ],
+        "x-kosha-error-codes": [
+          "internal",
+          "invalid_argument",
+          "method_not_allowed",
+          "namespace_not_found",
+          "overloaded",
+          "payload_too_large",
+          "permission_denied",
+          "request_timeout",
+          "tenant_concurrency_exceeded",
+          "tenant_qps_exceeded",
+          "tenant_queue_full",
+          "unauthenticated",
+          "unavailable"
         ],
         "x-stability-level": "stable"
       }

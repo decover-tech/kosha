@@ -6019,6 +6019,11 @@ impl Searcher {
         let mut exact_segments = HashSet::new();
         let (mut exact_count, mut ann_count) = (0usize, 0usize);
         for info in per_segment.iter().filter(|info| info.probeable) {
+            if knn.exact {
+                exact_segments.insert(info.segment_id.clone());
+                exact_count += 1;
+                continue;
+            }
             let Some((passing, doc_count)) = info.passing else {
                 ann_count += 1;
                 continue;
@@ -9010,6 +9015,48 @@ impl Searcher {
                 corrupt_index: knn_segment_corrupt,
             }),
         }))
+    }
+
+    /// Up to `n` stored `field` vectors spread evenly over `manifest`'s
+    /// segments: query vectors for a recall check (#805). Segments whose
+    /// vectors are not readable locally contribute none.
+    pub fn sample_vectors(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        field: &str,
+        n: usize,
+    ) -> Vec<Vec<f32>> {
+        let mut out = Vec::new();
+        if n == 0 || manifest.segments.is_empty() {
+            return out;
+        }
+        let per_segment = n.div_ceil(manifest.segments.len());
+        for entry in &manifest.segments {
+            let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+            let Ok(reader) = self.open_segment(
+                &namespace.0,
+                &entry.segment_id.0,
+                seg_dir,
+                false,
+                None,
+                None,
+                None,
+            ) else {
+                continue;
+            };
+            let docs = reader.doc_count() as usize;
+            let step = (docs / per_segment).max(1);
+            for seq in (0..docs).step_by(step) {
+                if out.len() == n {
+                    return out;
+                }
+                if let Ok(Some(vector)) = reader.stored_vector(field, seq as u32) {
+                    out.push(vector);
+                }
+            }
+        }
+        out
     }
 
     pub fn search(
@@ -14358,6 +14405,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
 
         let (r, stats) = searcher
@@ -14632,6 +14680,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &q, None).unwrap();
         assert_eq!(r.results.len(), 5);
@@ -14699,6 +14748,7 @@ mod tests {
                 filter: None,
                 vectors: None,
                 scoring: None,
+                exact: false,
             });
             let (r, stats) = searcher
                 .search_with_stats(&ns, &manifest, &q, None)
@@ -15002,6 +15052,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
 
         // A kNN query now walks the segments TWICE: once in the zero-I/O
@@ -16023,6 +16074,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let bm25_q = mk_query("alpha", 10);
 
@@ -16393,6 +16445,7 @@ mod tests {
             filter: Some(filter(breach)),
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &query, None).unwrap();
         assert_eq!(r.results.len(), 2);
@@ -16419,6 +16472,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &query, None).unwrap();
         assert_eq!(r.results.len(), 3);
@@ -17024,6 +17078,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let (result, stats) = searcher
             .search_with_stats(&ns, &manifest, &q, None)
@@ -17173,6 +17228,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &q, None).unwrap();
         assert_eq!(r.total_hits, 1);
@@ -17235,6 +17291,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let searcher = |deadline| Searcher::new(dir.clone()).with_search_deadline(deadline);
 
@@ -17332,6 +17389,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &q, None).unwrap();
         assert_eq!(r.results.len(), 5);
@@ -17510,6 +17568,7 @@ mod tests {
                 filter: None,
                 vectors: None,
                 scoring: None,
+                exact: false,
             });
             q
         };
@@ -17636,6 +17695,7 @@ mod tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         q
     }
@@ -18219,6 +18279,7 @@ mod tests {
                 filter: None,
                 scoring: None,
                 vectors: None,
+                exact: false,
             });
             let r = searcher.search(&ns, &manifest, &q, None).unwrap();
             let got: Vec<String> = r.results.iter().map(|h| h.doc_id.0.clone()).collect();
@@ -18339,6 +18400,7 @@ mod tests {
                 filter: None,
                 scoring: None,
                 vectors: None,
+                exact: false,
             });
             let r = searcher.search(&ns, &manifest, &q, None).unwrap();
             let got: Vec<String> = r.results.iter().map(|h| h.doc_id.0.clone()).collect();
@@ -18548,6 +18610,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let (r, stats) = searcher
             .search_with_stats(&ns, &manifest, &q, None)
@@ -18628,6 +18691,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
 
         // First call: vector.idx is present, opens and hydrates normally,
@@ -18710,6 +18774,7 @@ mod tests {
     fn mk_knn_circle_query(k: usize, filter: Option<kosha_core::FilterClause>) -> SearchQuery {
         let mut q = mk_query("", k);
         q.knn = Some(kosha_core::KnnQuery {
+            exact: false,
             query_text: None,
             embedding_model: None,
             field: "contentEmbedding".into(),
@@ -24348,6 +24413,7 @@ mod rrf_tests {
             serde_json::from_value(serde_json::json!({"query_text": text, "max_results": max}))
                 .unwrap();
         q.knn = Some(KnnQuery {
+            exact: false,
             query_text: None,
             embedding_model: None,
             field: "emb".into(),
@@ -25018,6 +25084,7 @@ mod rrf_tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         };
         println!(
             "{} docs in {SEGMENTS} segments, {QUERIES} queries, 10 relevant each",
@@ -26286,6 +26353,7 @@ mod field_tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         let result = run(&root, &manifest, &q);
         let lexical: Vec<&str> = result
@@ -26493,6 +26561,7 @@ mod limit_per_tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         })
     }
 
@@ -27395,6 +27464,7 @@ mod rank_by_tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         };
         let functions = json!([
             {"field_value": {"field": "votes", "modifier": "log1p"}, "weight": 2},
@@ -28703,6 +28773,7 @@ mod prefix_filter_tests {
             filter: Some(serde_json::from_str(IN_2026).unwrap()),
             scoring: None,
             vectors: None,
+            exact: false,
         });
         assert_eq!(
             ids(&searcher, &ns, &manifest, &q),
@@ -28785,6 +28856,7 @@ mod prefix_filter_tests {
             filter: Some(serde_json::from_str(r#"{"glob": {"path": "/matters/2026/?"}}"#).unwrap()),
             scoring: None,
             vectors: None,
+            exact: false,
         });
         assert_eq!(
             ids(&searcher, &ns, &manifest, &q),
@@ -30693,6 +30765,7 @@ mod vector_column_tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         q
     }
@@ -31190,6 +31263,7 @@ mod filtered_knn_tests {
             filter,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         q
     }
@@ -32219,6 +32293,7 @@ mod knn_rabitq_depth_tests {
             }),
             scoring: None,
             vectors: None,
+            exact: false,
         });
         q
     }

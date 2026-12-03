@@ -237,6 +237,7 @@ pub fn build_search_query(
                 filter,
                 vectors: None,
                 scoring: None,
+                exact: false,
             })
         }
         // clap's `requires` makes these unreachable from the command line.

@@ -12,6 +12,28 @@ pub struct KoshaServiceBranchNamespaceBody {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KoshaServiceDebugRecallBody {
+    /// The vector field to measure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// A kNN pre-filter applied to both runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<serde_json::Value>,
+    /// Queries to run, 1..=100 (default 20); ignored when `queries` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num: Option<i64>,
+    /// The indexed run's candidate budget (default: the search default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_candidates: Option<i64>,
+    /// Explicit query vectors, an array of float arrays (at most 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queries: Option<serde_json::Value>,
+    /// Neighbours per query (default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceDeleteByQueryBody {
     /// Kosha-native filter (term/terms/range/bool/exists/geo_distance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +337,20 @@ pub struct V1CreateTenantApiKeyResponse {
     /// The JSON response body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1DebugRecallResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_ann_count: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_exhaustive_count: Option<f64>,
+    /// Mean share of each exact top `top_k` the index returned (1 when no
+    /// query had any exact result).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_recall: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queries: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -694,6 +730,10 @@ pub struct V1IndexDocumentsResponse {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1KnnQuery {
+    /// Score every document the filters let through exactly instead of
+    /// probing the index: the ground truth `_debug/recall` compares with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
     pub field: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<serde_json::Value>,

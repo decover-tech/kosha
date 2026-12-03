@@ -158,6 +158,27 @@ type KoshaServiceBranchNamespaceBody struct {
 	Name string `json:"name"`
 }
 
+// KoshaServiceDebugRecallBody defines model for KoshaServiceDebugRecallBody.
+type KoshaServiceDebugRecallBody struct {
+	// Field The vector field to measure.
+	Field *string `json:"field,omitempty"`
+
+	// Filter A kNN pre-filter applied to both runs.
+	Filter *map[string]interface{} `json:"filter,omitempty"`
+
+	// Num Queries to run, 1..=100 (default 20); ignored when `queries` is set.
+	Num *int64 `json:"num,omitempty"`
+
+	// NumCandidates The indexed run's candidate budget (default: the search default).
+	NumCandidates *int64 `json:"num_candidates,omitempty"`
+
+	// Queries Explicit query vectors, an array of float arrays (at most 100).
+	Queries interface{} `json:"queries,omitempty"`
+
+	// TopK Neighbours per query (default 10).
+	TopK *int64 `json:"top_k,omitempty"`
+}
+
 // KoshaServiceDeleteByQueryBody defines model for KoshaServiceDeleteByQueryBody.
 type KoshaServiceDeleteByQueryBody struct {
 	// Filter Kosha-native filter (term/terms/range/bool/exists/geo_distance).
@@ -453,6 +474,17 @@ type V1CreateNamespaceResponse struct {
 type V1CreateTenantApiKeyResponse struct {
 	// Body The JSON response body.
 	Body *map[string]interface{} `json:"body,omitempty"`
+}
+
+// V1DebugRecallResponse defines model for v1DebugRecallResponse.
+type V1DebugRecallResponse struct {
+	AvgAnnCount        *float64 `json:"avg_ann_count,omitempty"`
+	AvgExhaustiveCount *float64 `json:"avg_exhaustive_count,omitempty"`
+
+	// AvgRecall Mean share of each exact top `top_k` the index returned (1 when no
+	// query had any exact result).
+	AvgRecall *float64 `json:"avg_recall,omitempty"`
+	Queries   *int64   `json:"queries,omitempty"`
 }
 
 // V1DeleteBranchResponse defines model for v1DeleteBranchResponse.
@@ -805,6 +837,9 @@ type V1IndexDocumentsResponse struct {
 
 // V1KnnQuery defines model for v1KnnQuery.
 type V1KnnQuery struct {
+	// Exact Score every document the filters let through exactly instead of
+	// probing the index: the ground truth `_debug/recall` compares with.
+	Exact  *bool                   `json:"exact,omitempty"`
 	Field  string                  `json:"field"`
 	Filter *map[string]interface{} `json:"filter,omitempty"`
 
@@ -1410,6 +1445,9 @@ type KoshaServiceHandleStripeWebhookJSONRequestBody = KoshaServiceHandleStripeWe
 
 // KoshaServiceCreateNamespaceJSONRequestBody defines body for KoshaServiceCreateNamespace for application/json ContentType.
 type KoshaServiceCreateNamespaceJSONRequestBody = V1CreateNamespaceRequest
+
+// KoshaServiceDebugRecallJSONRequestBody defines body for KoshaServiceDebugRecall for application/json ContentType.
+type KoshaServiceDebugRecallJSONRequestBody = KoshaServiceDebugRecallBody
 
 // KoshaServiceBranchNamespaceJSONRequestBody defines body for KoshaServiceBranchNamespace for application/json ContentType.
 type KoshaServiceBranchNamespaceJSONRequestBody = KoshaServiceBranchNamespaceBody

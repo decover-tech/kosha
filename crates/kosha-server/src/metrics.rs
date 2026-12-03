@@ -702,6 +702,9 @@ pub(crate) struct Metrics {
     phase_hydrate: AtomicHistogram,
     phase_score: AtomicHistogram,
     queue_rejections: Counter,
+    recall_samples: Counter,
+    recall_found: Counter,
+    recall_expected: Counter,
     index_documents: Counter,
     flushes: Counter,
     writer_fenced: Counter,
@@ -776,6 +779,21 @@ impl Metrics {
             &mut registry,
             "kosha_search_queue_rejections",
             "Searches the scoring queue shed, because it was full or the wait timed out",
+        );
+        let recall_samples = counter(
+            &mut registry,
+            "kosha_knn_recall_samples",
+            "kNN searches re-run exactly in the background to measure recall (KOSHA_RECALL_SAMPLE_RATE)",
+        );
+        let recall_found = counter(
+            &mut registry,
+            "kosha_knn_recall_found",
+            "Exact top-k neighbours the sampled indexed searches also returned",
+        );
+        let recall_expected = counter(
+            &mut registry,
+            "kosha_knn_recall_expected",
+            "Exact top-k neighbours of the sampled searches; found / expected is the recall",
         );
         let index_documents = counter(
             &mut registry,
@@ -890,6 +908,9 @@ impl Metrics {
             phase_hydrate,
             phase_score,
             queue_rejections,
+            recall_samples,
+            recall_found,
+            recall_expected,
             index_documents,
             flushes,
             writer_fenced,
@@ -931,6 +952,14 @@ impl Metrics {
         } else {
             self.tenant_rejection_reasons[reason as usize].inc();
         }
+    }
+
+    /// One sampled recall check: the indexed search returned `found` of
+    /// the exact top `expected`.
+    pub(crate) fn record_recall_sample(&self, found: usize, expected: usize) {
+        self.recall_samples.inc();
+        self.recall_found.inc_by(found as u64);
+        self.recall_expected.inc_by(expected as u64);
     }
 
     /// Record one finished search request. `namespace` is consulted only

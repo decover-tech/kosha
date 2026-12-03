@@ -228,6 +228,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/namespaces/{namespace}/_debug/recall": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Measure kNN recall (turbopuffer's recall API, #805): run `num` queries
+         *     through the index and again exactly (`knn.exact`), and report the share
+         *     of the exact top `top_k` the index returned. Query vectors are
+         *     `queries`, else stored vectors sampled across the namespace's segments.
+         */
+        post: operations["KoshaService_DebugRecall"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/namespaces/{namespace}/branch": {
         parameters: {
             query?: never;
@@ -609,6 +631,29 @@ export interface components {
             /** @description The new branch. */
             name: string;
         };
+        KoshaServiceDebugRecallBody: {
+            /** @description The vector field to measure. */
+            field?: string;
+            /** @description A kNN pre-filter applied to both runs. */
+            filter?: Record<string, unknown>;
+            /**
+             * Format: int64
+             * @description Queries to run, 1..=100 (default 20); ignored when `queries` is set.
+             */
+            num?: number;
+            /**
+             * Format: int64
+             * @description The indexed run's candidate budget (default: the search default).
+             */
+            num_candidates?: number;
+            /** @description Explicit query vectors, an array of float arrays (at most 100). */
+            queries?: unknown;
+            /**
+             * Format: int64
+             * @description Neighbours per query (default 10).
+             */
+            top_k?: number;
+        };
         KoshaServiceDeleteByQueryBody: {
             /** @description Kosha-native filter (term/terms/range/bool/exists/geo_distance). */
             filter?: Record<string, unknown>;
@@ -882,6 +927,20 @@ export interface components {
         v1CreateTenantApiKeyResponse: {
             /** @description The JSON response body. */
             body?: Record<string, unknown>;
+        };
+        v1DebugRecallResponse: {
+            /** Format: double */
+            avg_ann_count?: number;
+            /** Format: double */
+            avg_exhaustive_count?: number;
+            /**
+             * Format: double
+             * @description Mean share of each exact top `top_k` the index returned (1 when no
+             *     query had any exact result).
+             */
+            avg_recall?: number;
+            /** Format: int64 */
+            queries?: number;
         };
         v1DeleteBranchResponse: {
             deleted?: string;
@@ -1207,6 +1266,11 @@ export interface components {
             results?: components["schemas"]["v1WriteItemResult"][];
         };
         v1KnnQuery: {
+            /**
+             * @description Score every document the filters let through exactly instead of
+             *     probing the index: the ground truth `_debug/recall` compares with.
+             */
+            exact?: boolean;
             field: string;
             filter?: Record<string, unknown>;
             /**
@@ -3682,6 +3746,168 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["v1DeleteNamespaceResponse"];
+                };
+            };
+            /** @description invalid_argument, invalid_query */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description payment_required (billing refuses the operation for the account's standing) */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description permission_denied and quota codes */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description not_found, namespace_not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description method_not_allowed; the `Allow` header lists the methods the path takes */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds */
+            408: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            409: {
+                headers: {
+                    /** @description Seconds to wait before retrying; sent with write_conflict only. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description payload_too_large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description overloaded and tenant rate limits; retry after `Retry-After` seconds */
+            429: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description internal */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds */
+            502: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description unavailable; retry after `Retry-After` seconds */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+        };
+    };
+    KoshaService_DebugRecall: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                namespace: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KoshaServiceDebugRecallBody"];
+            };
+        };
+        responses: {
+            /** @description A successful response. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1DebugRecallResponse"];
                 };
             };
             /** @description invalid_argument, invalid_query */

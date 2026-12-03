@@ -1361,6 +1361,96 @@ service KoshaService {
       }
     };
   }
+  // Measure kNN recall (turbopuffer's recall API, #805): run `num` queries
+  // through the index and again exactly (`knn.exact`), and report the share
+  // of the exact top `top_k` the index returned. Query vectors are
+  // `queries`, else stored vectors sampled across the namespace's segments.
+  rpc DebugRecall(DebugRecallRequest) returns (DebugRecallResponse) {
+    option (google.api.http) = {
+      post: "/v1/namespaces/{namespace}/_debug/recall"
+      body: "*"
+    };
+    option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_operation) = {
+      responses: {
+        key: "429"
+        value: {
+          description: "overloaded and tenant rate limits; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "503"
+        value: {
+          description: "unavailable; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "408"
+        value: {
+          description: "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "409"
+        value: {
+          description: "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying; sent with write_conflict only."
+            }
+          }
+        }
+      }
+      responses: {
+        key: "502"
+        value: {
+          description: "upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds"
+          schema: {json_schema: {ref: ".kosha.v1.ErrorResponse"}}
+          headers: {
+            key: "Retry-After"
+            value: {
+              type: "integer"
+              description: "Seconds to wait before retrying."
+            }
+          }
+        }
+      }
+      extensions: {
+        key: "x-kosha-error-codes"
+        value: {list_value: {values: [{string_value: "internal"}, {string_value: "invalid_argument"}, {string_value: "method_not_allowed"}, {string_value: "namespace_not_found"}, {string_value: "overloaded"}, {string_value: "payload_too_large"}, {string_value: "permission_denied"}, {string_value: "request_timeout"}, {string_value: "tenant_concurrency_exceeded"}, {string_value: "tenant_qps_exceeded"}, {string_value: "tenant_queue_full"}, {string_value: "unauthenticated"}, {string_value: "unavailable"}]}}
+      }
+      extensions: {
+        key: "x-stability-level"
+        value: {string_value: "stable"}
+      }
+    };
+  }
 
   // One namespace's statistics.
   rpc GetStats(GetStatsRequest) returns (GetStatsResponse) {
@@ -4124,6 +4214,9 @@ message KnnQuery {
   }];
   // Text the server embeds into `vector`.
   optional string query_text = 8;
+  // Score every document the filters let through exactly instead of
+  // probing the index: the ground truth `_debug/recall` compares with.
+  optional bool exact = 9;
 }
 
 message SearchResponse {
@@ -4240,6 +4333,33 @@ message HintCacheWarmResponse {
   // "accepted": a warm pass started. "already_hinted": one started within
   // the hint TTL. "busy": the pod's hint passes are all running; retry.
   string status = 1;
+}
+
+// ─── Recall ─────────────────────────────────────────────────────────────────
+
+message DebugRecallRequest {
+  string namespace = 1;
+  // The vector field to measure.
+  string field = 2;
+  // Queries to run, 1..=100 (default 20); ignored when `queries` is set.
+  optional uint32 num = 3;
+  // Neighbours per query (default 10).
+  optional uint32 top_k = 4;
+  // The indexed run's candidate budget (default: the search default).
+  optional uint32 num_candidates = 5;
+  // A kNN pre-filter applied to both runs.
+  optional google.protobuf.Struct filter = 6;
+  // Explicit query vectors, an array of float arrays (at most 100).
+  google.protobuf.Value queries = 7;
+}
+
+message DebugRecallResponse {
+  // Mean share of each exact top `top_k` the index returned (1 when no
+  // query had any exact result).
+  double avg_recall = 1;
+  double avg_ann_count = 2;
+  double avg_exhaustive_count = 3;
+  uint32 queries = 4;
 }
 
 // ─── Stats ──────────────────────────────────────────────────────────────────
