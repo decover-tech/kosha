@@ -6,6 +6,27 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.5.2] - 2026-12-02
+
+Fix for segments that could not be loaded once they held more than 1,000
+files. The HTTP API contract is unchanged (1.5.0).
+
+### Storage
+
+- S3 file listings now follow ListObjectsV2 continuation tokens. A segment
+  collects one deletion generation (`deletes-*.roaring`) per upsert batch that
+  tombstones its rows. Past 1,000 files the rest of the listing was dropped,
+  and every write and search on the namespace failed with `503
+  hydration_failed` ("could not load N segment(s) from storage") (#802).
+
+### Deploy
+
+- `k8s/4pc`: cache and hydration limits (#826).
+
+### Upgrading from 0.5.1
+
+- No migration.
+
 ## [0.5.1] - 2026-12-02
 
 Ingest memory and cold starts for large namespaces (#785). The HTTP API
