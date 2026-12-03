@@ -2636,9 +2636,18 @@ impl AppState {
     fn new_shared(data_dir: PathBuf) -> Arc<Self> {
         Arc::new_cyclic(|weak| {
             let mut state = Self::new(data_dir);
-            state.self_ref = weak.clone();
+            state.wire_self_ref(weak);
             state
         })
+    }
+
+    /// Point `self_ref` at the `Arc` this state is being built into, and
+    /// let the writer fetch segments through this state's hydration.
+    fn wire_self_ref(&mut self, weak: &Weak<AppState>) {
+        self.self_ref = weak.clone();
+        #[cfg(feature = "s3")]
+        self.indexer
+            .set_segment_fetcher(Arc::new(WriteSegmentFetcher(weak.clone())));
     }
 
     /// [`Self::new_shared`] with the role `main` already resolved.
@@ -2651,7 +2660,7 @@ impl AppState {
                     ..Default::default()
                 },
             );
-            state.self_ref = weak.clone();
+            state.wire_self_ref(weak);
             state
         })
     }
@@ -13822,6 +13831,39 @@ fn hydration_error_response(outcome: &HydrationOutcome) -> Option<String> {
     None
 }
 
+/// The writer's [`kosha_write::SegmentFetcher`]: the write path's
+/// full-segment hydration, for segments an id index build finds missing
+/// after a manifest adoption. Without the vector index files: the id index
+/// reads document ids only, and no write reads them (see
+/// `ensure_segments_local`); a search that needs them fetches them.
+#[cfg(feature = "s3")]
+struct WriteSegmentFetcher(Weak<AppState>);
+
+#[cfg(feature = "s3")]
+impl kosha_write::SegmentFetcher for WriteSegmentFetcher {
+    fn fetch(&self, dirs: &[PathBuf]) -> Vec<PathBuf> {
+        let Some(state) = self.0.upgrade() else {
+            return dirs.to_vec();
+        };
+        let outcome = state.ensure_segments_local(dirs, false);
+        if outcome.missing.is_empty() {
+            return Vec::new();
+        }
+        eprintln!(
+            "WARN: id index build: could not hydrate {} of {} segment(s): {}{}",
+            outcome.missing.len(),
+            dirs.len(),
+            outcome.missing.join(", "),
+            request_id()
+        );
+        outcome
+            .missing
+            .iter()
+            .map(|segment| state.data_dir.join(segment))
+            .collect()
+    }
+}
+
 /// The 429 a hydration shed produces. Shared by the pre-scoring check and
 /// the post-scoring one: page materialization fetches doc stores through the
 /// same request accountant (`ensure_doc_store`), so a request can also cross
@@ -23714,6 +23756,163 @@ mod tests {
             &ingest,
         );
         assert_eq!(json_body(&found)["existing"], serde_json::json!(["a", "b"]));
+    }
+
+    /// An ingest pod whose segments are local, with a buffered write, and an
+    /// indexer that has compacted those segments into one and published it.
+    /// The compaction output is in the bucket only, as on staging. Returns
+    /// the ingest (behind the `Arc` `main` uses) and the published manifest.
+    #[cfg(feature = "s3")]
+    fn ingest_behind_a_remote_compaction(
+        name: &str,
+    ) -> (
+        Arc<AppState>,
+        crate::doc_store_fallback_tests::FakeS3,
+        kosha_core::Manifest,
+    ) {
+        use crate::doc_store_fallback_tests::{cold_node, temp_dir, FakeS3};
+        let shared = shared_store();
+        let ns = NamespaceId(name.into());
+        let compactor = test_state();
+        *compactor.controller.lock().unwrap() = Box::new(shared.clone());
+        write_and_flush(&compactor, &ns, "a");
+        write_and_flush(&compactor, &ns, "b");
+        compactor.publish_namespace(&ns).unwrap();
+        let before = shared.manifest_cloned(&ns).unwrap();
+
+        let bucket = FakeS3::start(temp_dir("adopt-bucket"));
+        let ingest = Arc::new_cyclic(|weak| {
+            let mut state = cold_node(&bucket, name, before.clone());
+            *state.controller.lock().unwrap() = Box::new(shared.clone());
+            state.wire_self_ref(weak);
+            state
+        });
+        // The ingest wrote these segments itself, so they are local.
+        for segment in &before.segments {
+            copy_dir(
+                &before.segment_dir(&compactor.data_dir, &ns, &segment.segment_id),
+                &before.segment_dir(&ingest.data_dir, &ns, &segment.segment_id),
+            );
+        }
+        index_one(&ingest, name, "buffered");
+        assert!(ingest
+            .indexer
+            .existing_ids(&ns, &[DocumentId("a".into())])
+            .is_ok());
+
+        assert!(
+            compactor
+                .indexer
+                .compact_namespace_with_options(&ns, kosha_write::CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        compactor.publish_namespace(&ns).unwrap();
+        let after = shared.manifest_cloned(&ns).unwrap();
+        assert!(segment_set(&before).is_disjoint(&segment_set(&after)));
+        // Upload: the compaction output exists in the bucket only.
+        for segment in &after.segments {
+            let dir = after.segment_dir(&compactor.data_dir, &ns, &segment.segment_id);
+            let key = dir.strip_prefix(&compactor.data_dir).unwrap();
+            copy_dir(&dir, &bucket.root.join(key));
+            assert!(!after
+                .segment_dir(&ingest.data_dir, &ns, &segment.segment_id)
+                .exists());
+        }
+        (ingest, bucket, after)
+    }
+
+    /// Staging 12-03: a strong read asked the ingest for a manifest version an
+    /// indexer compaction had published. The ingest rebased onto it (which
+    /// drops its id index), then rebuilt the index from local disk, where the
+    /// compaction output never was: `500 unindexed tail error: segment not
+    /// found: …-compact-…`, a 503 on the query pod. The id index build must
+    /// fetch the segment, as the write path does.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn unindexed_tail_fetches_an_adopted_remote_compaction() {
+        let name = "test/adopt-tail";
+        let (ingest, _bucket, after) = ingest_behind_a_remote_compaction(name);
+        let response = unindexed::handle_internal_unindexed(
+            name,
+            &format!("manifest_version={}", after.version),
+            &ingest,
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let tail = json_body(&response);
+        assert_eq!(tail["manifest_version"], after.version, "{response}");
+        assert_eq!(tail["documents"][0]["id"], "buffered", "{response}");
+    }
+
+    /// A search on the ingest hydrated the adopted compaction output partly
+    /// (scoring files only, the footer taken from the manifest): the
+    /// directory exists but the id index cannot be read from it. The build
+    /// must still fetch it rather than fail on the missing footer.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn unindexed_tail_fetches_a_partly_hydrated_remote_compaction() {
+        let name = "test/adopt-partial";
+        let ns = NamespaceId(name.into());
+        let (ingest, bucket, after) = ingest_behind_a_remote_compaction(name);
+        for segment in &after.segments {
+            let local = after.segment_dir(&ingest.data_dir, &ns, &segment.segment_id);
+            let key = local.strip_prefix(&ingest.data_dir).unwrap();
+            fs::create_dir_all(&local).unwrap();
+            for file in ["inverted.idx", "doc_store.offsets"] {
+                let object = bucket.root.join(key).join(file);
+                if object.exists() {
+                    fs::copy(object, local.join(file)).unwrap();
+                }
+            }
+            assert!(!local.join("footer.json").exists());
+        }
+        let response = unindexed::handle_internal_unindexed(
+            name,
+            &format!("manifest_version={}", after.version),
+            &ingest,
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(json_body(&response)["documents"][0]["id"], "buffered");
+    }
+
+    /// Staging 12-03: an insert of new ids answered `409 write_conflict`
+    /// ("a compaction replaced a segment this write read") naming the
+    /// compaction output. The write's hydration check ran while its id index
+    /// was built; a rebase onto an indexer's compaction then dropped the
+    /// index before the write rebuilt it from local disk. The writer call
+    /// below is that interleaving: the check already passed, the rebase has
+    /// landed. Writes, existence checks and the tail must all succeed.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_write_after_a_rebase_onto_a_remote_compaction_fetches_it() {
+        let name = "test/adopt-write";
+        let ns = NamespaceId(name.into());
+        let (ingest, _bucket, after) = ingest_behind_a_remote_compaction(name);
+        ingest.refresh_write_manifest(&ns).unwrap();
+        assert_eq!(ingest.indexer.published_version(&ns), Some(after.version));
+
+        let doc = Document {
+            id: DocumentId("new".into()),
+            fields: vec![Field::text("text", "hello")],
+        };
+        let (count, _) = ingest
+            .indexer
+            .index_documents_deferred(ns.clone(), vec![doc])
+            .expect("an insert of a new id after an adopted compaction");
+        assert_eq!(count, 1);
+        let ids: Vec<DocumentId> = ["a", "b", "buffered", "new", "missing"]
+            .iter()
+            .map(|id| DocumentId((*id).into()))
+            .collect();
+        let mut found: Vec<String> = ingest
+            .indexer
+            .existing_ids(&ns, &ids)
+            .unwrap()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        found.sort();
+        assert_eq!(found, ["a", "b", "buffered", "new"]);
     }
 
     /// The ingest writer replaces an id whose old copy is in a published
