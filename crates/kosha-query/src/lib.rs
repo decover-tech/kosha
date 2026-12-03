@@ -9060,11 +9060,14 @@ impl Searcher {
             };
             let docs = reader.doc_count() as usize;
             let step = (docs / per_segment).max(1);
-            for seq in (0..docs).step_by(step).take(per_segment) {
+            for start in (0..docs).step_by(step).take(per_segment) {
                 if out.len() == n {
                     return out;
                 }
-                if let Ok(Some(vector)) = reader.stored_vector(field, seq as u32) {
+                // The first document of each stride that has the field.
+                if let Some(vector) = (start..(start + step).min(docs))
+                    .find_map(|seq| reader.stored_vector(field, seq as u32).ok().flatten())
+                {
                     out.push(vector);
                 }
             }
