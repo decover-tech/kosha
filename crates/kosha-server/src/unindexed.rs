@@ -353,6 +353,19 @@ pub fn remove_stale_tail_segments(data_dir: &Path) {
     walk(data_dir, 3);
 }
 
+/// The namespace as a backpressure message names it: without its tenant
+/// prefix (ADR-350 §b).
+fn backpressure_name(namespace: &NamespaceId) -> &str {
+    match kosha_core::tenancy::tenant_of_namespace(&namespace.0) {
+        kosha_core::tenancy::LEGACY_TENANT => namespace.0.as_str(),
+        _ => namespace
+            .0
+            .trim_start_matches('/')
+            .split_once('/')
+            .map_or(namespace.0.as_str(), |(_, rest)| rest),
+    }
+}
+
 /// Percent-encode one path segment (namespaces contain `/`).
 pub(crate) fn encode_path_segment(raw: &str) -> String {
     raw.bytes()
@@ -386,22 +399,15 @@ impl AppState {
     }
 
     /// 429 for a write to a namespace whose unindexed backlog is at the cap
-    /// (#255), with a `retry-after` hint. `None` when the write may proceed.
+    /// (#255), or whose publication is too far behind
+    /// ([`Self::publication_backpressure`]), with a `retry-after` hint.
+    /// `None` when the write may proceed.
     pub fn unindexed_backpressure(&self, namespace: &NamespaceId) -> Option<String> {
         let (docs, bytes) = self.indexer.unindexed_usage(namespace);
         if !self.unindexed_cap.exceeded(docs, bytes) {
-            return None;
+            return self.publication_backpressure(namespace);
         }
-        // The message names the namespace without its tenant prefix (ADR-350
-        // §b); `Retry-After` comes from the retry hint, once.
-        let name = match kosha_core::tenancy::tenant_of_namespace(&namespace.0) {
-            kosha_core::tenancy::LEGACY_TENANT => namespace.0.as_str(),
-            _ => namespace
-                .0
-                .trim_start_matches('/')
-                .split_once('/')
-                .map_or(namespace.0.as_str(), |(_, rest)| rest),
-        };
+        let name = backpressure_name(namespace);
         let response = crate::ApiError::new(
             crate::ErrorCode::Overloaded,
             format!(
@@ -419,6 +425,79 @@ impl AppState {
         .retry_after(Duration::from_secs(BACKPRESSURE_RETRY_AFTER_SECS))
         .into_raw();
         Some(response)
+    }
+
+    /// 429 for a write to a namespace whose publication trails this
+    /// writer's acknowledged writes by more than
+    /// `KOSHA_MAX_PUBLICATION_LAG_MS` ([`crate::publish_lag`]), the same
+    /// retryable answer as the unindexed cap. Acknowledging more would only
+    /// lengthen the gap: in the 12-03 publish wedge every write was
+    /// acknowledged while query pods stayed 26 min behind. A refused
+    /// namespace is queued for publication, so it catches up whatever else
+    /// happens. `None` when the write may proceed.
+    ///
+    /// Cost when caught up: two version reads and one map lookup. Behind,
+    /// the not-yet-uploaded segments are counted once per manifest version.
+    fn publication_backpressure(&self, namespace: &NamespaceId) -> Option<String> {
+        let bound = self.publication_lag.bound()?;
+        let (Some(published), Some(local)) = (
+            self.indexer.published_version(namespace),
+            self.indexer.manifest_version(namespace),
+        ) else {
+            return None;
+        };
+        let behind = local > published;
+        let now = std::time::Instant::now();
+        let age = self.publication_lag.observe(namespace, behind, now);
+        if !behind {
+            return None;
+        }
+        let unsynced = self.unsynced_segments(namespace, local);
+        let rate = self.publication_lag.rate(namespace);
+        let why = crate::publish_lag::over_limit(Some(bound), age, unsynced, rate)?;
+        if self.flush_queue.active() {
+            self.flush_queue.push_publish(namespace);
+        } else if let Err(error) = self.try_publish_namespace(namespace) {
+            eprintln!(
+                "WARN: publication of namespace {} after a lag refusal failed: {error}",
+                namespace.0
+            );
+        }
+        let name = backpressure_name(namespace);
+        self.publication_refusals.record(now, || {
+            format!(
+                "namespace {} (manifest version {local}, published {published}): {why}",
+                namespace.0
+            )
+        });
+        let response = crate::ApiError::new(
+            crate::ErrorCode::Overloaded,
+            format!(
+                "write backpressure: namespace '{name}' is not published fast enough: {why}, \
+                 over the bound (KOSHA_MAX_PUBLICATION_LAG_MS={}); retry after \
+                 {BACKPRESSURE_RETRY_AFTER_SECS}s with backoff",
+                bound.as_millis()
+            ),
+        )
+        .detail("reason", "publication_backlog")
+        .retry_after(Duration::from_secs(BACKPRESSURE_RETRY_AFTER_SECS))
+        .into_raw();
+        Some(response)
+    }
+
+    /// Segments of `namespace`'s local manifest (at `version`) not yet
+    /// durable in S3; `0` without S3, where publishing uploads nothing.
+    fn unsynced_segments(&self, namespace: &NamespaceId, version: u64) -> usize {
+        #[cfg(feature = "s3")]
+        if self.s3_storage.is_some() {
+            return self.publication_lag.unsynced(namespace, version, || {
+                self.indexer
+                    .manifest_shared(namespace)
+                    .map_or(0, |manifest| self.count_unsynced(namespace, &manifest))
+            });
+        }
+        let _ = (namespace, version);
+        0
     }
 
     /// The manifest (and, under `Strong`, the unindexed tail) a search of
@@ -595,6 +674,14 @@ impl AppState {
         let Some(base) = self.indexer.manifest_shared(namespace) else {
             return Ok(None);
         };
+        self.consistency_fallbacks
+            .record(std::time::Instant::now(), || {
+                format!(
+                    "namespace {}: the writer is at manifest version {writer}, this node at \
+                 {local}",
+                    namespace.0
+                )
+            });
         let mut view = plain(base);
         view.fallback = Some(format!(
             "eventual: the writer of '{}' is at manifest version {writer} and this node \
