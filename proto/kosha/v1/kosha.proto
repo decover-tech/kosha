@@ -3521,7 +3521,7 @@ message FieldSchema {
   // The field type. Accepted spellings: the canonical "FIELD_TYPE_TEXT"
   // form the server returns, the bare name in any case ("text",
   // "Keyword"), or the enum number. Types: TEXT, KEYWORD, INTEGER, FLOAT,
-  // DATE, BOOLEAN, VECTOR, GEO_POINT.
+  // DATE, BOOLEAN, VECTOR, GEO_POINT, SPARSE_VECTOR.
   string type = 1;
   // Alias of `type`.
   string field_type = 6;
@@ -4109,6 +4109,10 @@ message SearchRequest {
   // With the dashboard on (#214): add the phase breakdown `timings` to the
   // response.
   optional bool timings = 30;
+  // Exact sparse-vector search (G07): the `k` documents whose sparse
+  // `field` has the highest dot product with the query vector. Cannot be
+  // combined with `knn` or `query_text`.
+  optional SparseKnnQuery sparse_knn = 31;
 }
 
 message Bm25Params {
@@ -4190,6 +4194,18 @@ message MatchPhraseQuery {
   uint32 slop = 3;
   // Several fields, any one of them (overrides field when non-empty).
   repeated string fields = 4;
+}
+
+message SparseKnnQuery {
+  // A SparseVector field.
+  string field = 1;
+  // Dimension ids, parallel to `values`; no repeats.
+  repeated uint32 indices = 2;
+  repeated float values = 3;
+  // Results to return, 1..=10000 (default 10).
+  optional uint32 k = 4;
+  // Only documents matching this filter are scored.
+  google.protobuf.Struct filter = 5;
 }
 
 message KnnQuery {

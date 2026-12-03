@@ -201,6 +201,8 @@ pub struct KoshaServiceSearchBody {
     /// Return only these stored fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_includes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_knn: Option<V1SparseKnnQuery>,
     /// With the dashboard on (#214): add the phase breakdown `timings` to the
     /// response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -564,7 +566,7 @@ pub struct V1FieldSchema {
     /// The field type. Accepted spellings: the canonical "FIELD_TYPE_TEXT"
     /// form the server returns, the bare name in any case ("text",
     /// "Keyword"), or the enum number. Types: TEXT, KEYWORD, INTEGER, FLOAT,
-    /// DATE, BOOLEAN, VECTOR, GEO_POINT.
+    /// DATE, BOOLEAN, VECTOR, GEO_POINT, SPARSE_VECTOR.
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub r#type: Option<String>,
 }
@@ -1193,6 +1195,8 @@ pub struct V1SearchRequest {
     /// Return only these stored fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_includes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_knn: Option<V1SparseKnnQuery>,
     /// With the dashboard on (#214): add the phase breakdown `timings` to the
     /// response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1254,6 +1258,24 @@ pub struct V1ShardStats {
     pub segments: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shard: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1SparseKnnQuery {
+    /// A SparseVector field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Only documents matching this filter are scored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<serde_json::Value>,
+    /// Dimension ids, parallel to `values`; no repeats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indices: Option<Vec<i64>>,
+    /// Results to return, 1..=10000 (default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<f64>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

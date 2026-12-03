@@ -814,6 +814,7 @@ export interface components {
             source_excludes?: string[];
             /** @description Return only these stored fields. */
             source_includes?: string[];
+            sparse_knn?: components["schemas"]["v1SparseKnnQuery"];
             /**
              * @description With the dashboard on (#214): add the phase breakdown `timings` to the
              *     response.
@@ -1139,7 +1140,7 @@ export interface components {
              * @description The field type. Accepted spellings: the canonical "FIELD_TYPE_TEXT"
              *     form the server returns, the bare name in any case ("text",
              *     "Keyword"), or the enum number. Types: TEXT, KEYWORD, INTEGER, FLOAT,
-             *     DATE, BOOLEAN, VECTOR, GEO_POINT.
+             *     DATE, BOOLEAN, VECTOR, GEO_POINT, SPARSE_VECTOR.
              */
             type?: string;
         };
@@ -1692,6 +1693,7 @@ export interface components {
             source_excludes?: string[];
             /** @description Return only these stored fields. */
             source_includes?: string[];
+            sparse_knn?: components["schemas"]["v1SparseKnnQuery"];
             /**
              * @description With the dashboard on (#214): add the phase breakdown `timings` to the
              *     response.
@@ -1757,6 +1759,20 @@ export interface components {
             segments?: number;
             /** Format: int64 */
             shard?: number;
+        };
+        v1SparseKnnQuery: {
+            /** @description A SparseVector field. */
+            field?: string;
+            /** @description Only documents matching this filter are scored. */
+            filter?: Record<string, unknown>;
+            /** @description Dimension ids, parallel to `values`; no repeats. */
+            indices?: number[];
+            /**
+             * Format: int64
+             * @description Results to return, 1..=10000 (default 10).
+             */
+            k?: number;
+            values?: number[];
         };
         v1WhoAmIKey: {
             description?: string;

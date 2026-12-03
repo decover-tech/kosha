@@ -2177,6 +2177,21 @@ mod tests {
     }
 
     #[test]
+    fn sparse_vectors_replay_with_their_type() {
+        let mut record = record("ns", "s");
+        let value = r#"{"indices":[3,7],"values":[1.0,2.0]}"#;
+        record.documents[0].fields = vec![Field {
+            name: "sv".into(),
+            field_type: FieldType::SparseVector,
+            value: value.into(),
+        }];
+        let decoded = decode_record(&encode_record(&record)).unwrap();
+        let field = &decoded.documents[0].fields[0];
+        assert_eq!(field.field_type, FieldType::SparseVector);
+        assert_eq!(field.value, value);
+    }
+
+    #[test]
     fn geo_points_replay_with_their_type() {
         // #212 GeoPoint fields go through the v3 binary record as strings.
         let mut record = record("ns", "g");

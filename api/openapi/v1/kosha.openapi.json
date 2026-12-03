@@ -325,6 +325,9 @@
             },
             "type": "array"
           },
+          "sparse_knn": {
+            "$ref": "#/components/schemas/v1SparseKnnQuery"
+          },
           "timings": {
             "description": "With the dashboard on (#214): add the phase breakdown `timings` to the\nresponse.",
             "type": "boolean"
@@ -908,7 +911,7 @@
             "type": "boolean"
           },
           "type": {
-            "description": "The field type. Accepted spellings: the canonical \"FIELD_TYPE_TEXT\"\nform the server returns, the bare name in any case (\"text\",\n\"Keyword\"), or the enum number. Types: TEXT, KEYWORD, INTEGER, FLOAT,\nDATE, BOOLEAN, VECTOR, GEO_POINT.",
+            "description": "The field type. Accepted spellings: the canonical \"FIELD_TYPE_TEXT\"\nform the server returns, the bare name in any case (\"text\",\n\"Keyword\"), or the enum number. Types: TEXT, KEYWORD, INTEGER, FLOAT,\nDATE, BOOLEAN, VECTOR, GEO_POINT, SPARSE_VECTOR.",
             "type": "string"
           }
         },
@@ -1899,6 +1902,9 @@
             },
             "type": "array"
           },
+          "sparse_knn": {
+            "$ref": "#/components/schemas/v1SparseKnnQuery"
+          },
           "timings": {
             "description": "With the dashboard on (#214): add the phase breakdown `timings` to the\nresponse.",
             "type": "boolean"
@@ -2000,6 +2006,39 @@
           "shard": {
             "format": "int64",
             "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "v1SparseKnnQuery": {
+        "properties": {
+          "field": {
+            "description": "A SparseVector field.",
+            "type": "string"
+          },
+          "filter": {
+            "description": "Only documents matching this filter are scored.",
+            "type": "object"
+          },
+          "indices": {
+            "description": "Dimension ids, parallel to `values`; no repeats.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "k": {
+            "description": "Results to return, 1..=10000 (default 10).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "values": {
+            "items": {
+              "format": "float",
+              "type": "number"
+            },
+            "type": "array"
           }
         },
         "type": "object"

@@ -21,6 +21,9 @@ Sections: Added, Changed, Deprecated, Removed.
   index against an exact search, over sampled or given query vectors.
 - `knn.exact` (#805): score every document the filters let through exactly
   instead of probing the vector index.
+- `SparseVector` document fields and `sparse_knn` search (#806): exact
+  dot-product search over `{"indices": [..], "values": [..]}` vectors,
+  with an optional `filter`.
 
 ## [1.5.0]
 

@@ -348,7 +348,8 @@ type KoshaServiceSearchBody struct {
 	SourceExcludes *[]string `json:"source_excludes,omitempty"`
 
 	// SourceIncludes Return only these stored fields.
-	SourceIncludes *[]string `json:"source_includes,omitempty"`
+	SourceIncludes *[]string         `json:"source_includes,omitempty"`
+	SparseKnn      *V1SparseKnnQuery `json:"sparse_knn,omitempty"`
 
 	// Timings With the dashboard on (#214): add the phase breakdown `timings` to the
 	// response.
@@ -698,7 +699,7 @@ type V1FieldSchema struct {
 	// Type The field type. Accepted spellings: the canonical "FIELD_TYPE_TEXT"
 	// form the server returns, the bare name in any case ("text",
 	// "Keyword"), or the enum number. Types: TEXT, KEYWORD, INTEGER, FLOAT,
-	// DATE, BOOLEAN, VECTOR, GEO_POINT.
+	// DATE, BOOLEAN, VECTOR, GEO_POINT, SPARSE_VECTOR.
 	Type *string `json:"type,omitempty"`
 }
 
@@ -1238,7 +1239,8 @@ type V1SearchRequest struct {
 	SourceExcludes *[]string `json:"source_excludes,omitempty"`
 
 	// SourceIncludes Return only these stored fields.
-	SourceIncludes *[]string `json:"source_includes,omitempty"`
+	SourceIncludes *[]string         `json:"source_includes,omitempty"`
+	SparseKnn      *V1SparseKnnQuery `json:"sparse_knn,omitempty"`
 
 	// Timings With the dashboard on (#214): add the phase breakdown `timings` to the
 	// response.
@@ -1312,6 +1314,22 @@ type V1ShardStats struct {
 	ManifestVersion *int64 `json:"manifest_version,omitempty"`
 	Segments        *int64 `json:"segments,omitempty"`
 	Shard           *int64 `json:"shard,omitempty"`
+}
+
+// V1SparseKnnQuery defines model for v1SparseKnnQuery.
+type V1SparseKnnQuery struct {
+	// Field A SparseVector field.
+	Field *string `json:"field,omitempty"`
+
+	// Filter Only documents matching this filter are scored.
+	Filter *map[string]interface{} `json:"filter,omitempty"`
+
+	// Indices Dimension ids, parallel to `values`; no repeats.
+	Indices *[]int64 `json:"indices,omitempty"`
+
+	// K Results to return, 1..=10000 (default 10).
+	K      *int64     `json:"k,omitempty"`
+	Values *[]float32 `json:"values,omitempty"`
 }
 
 // V1WhoAmIKey defines model for v1WhoAmIKey.

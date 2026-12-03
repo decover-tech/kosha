@@ -9443,6 +9443,21 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
                     ),
                 );
             }
+            if field.field_type == kosha_core::FieldType::SparseVector {
+                let parsed = serde_json::from_str::<kosha_core::SparseVector>(&field.value)
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| v.validate());
+                if let Err(e) = parsed {
+                    return api_error(
+                        ErrorCode::InvalidArgument,
+                        &format!(
+                            "document {:?}: SparseVector field {:?} must be \
+                             {{\"indices\": [..], \"values\": [..]}}: {e}",
+                            doc.id.0, field.name
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -18081,6 +18096,70 @@ mod tests {
             let resp = post(bad);
             assert!(resp.starts_with("HTTP/1.1 400"), "{bad}: {resp}");
         }
+    }
+
+    #[test]
+    fn sparse_knn_over_http() {
+        let state = test_state();
+        let index = |docs: serde_json::Value| {
+            let body = serde_json::json!({"namespace": "sparsens", "documents": docs});
+            handle_index(body.to_string().as_bytes(), &state)
+        };
+        for bad in [
+            r#"{"indices":[1,2],"values":[1.0]}"#,
+            r#"{"indices":[1,1],"values":[1.0,2.0]}"#,
+            "not json",
+        ] {
+            let resp = index(serde_json::json!([{"id": "x", "fields": [
+                {"name": "sv", "field_type": "SparseVector", "value": bad}
+            ]}]));
+            assert!(resp.starts_with("HTTP/1.1 400"), "{bad}: {resp}");
+        }
+        let ok = index(serde_json::json!([
+            {"id": "a", "fields": [
+                {"name": "kind", "field_type": "Keyword", "value": "x"},
+                {"name": "sv", "field_type": "SparseVector", "value": r#"{"indices":[3,7],"values":[1.0,2.0]}"#}
+            ]},
+            {"id": "b", "fields": [
+                {"name": "kind", "field_type": "Keyword", "value": "y"},
+                {"name": "sv", "field_type": "SparseVector", "value": r#"{"indices":[7],"values":[5.0]}"#}
+            ]},
+            {"id": "c", "fields": [
+                {"name": "kind", "field_type": "Keyword", "value": "x"},
+                {"name": "sv", "field_type": "SparseVector", "value": r#"{"indices":[11],"values":[9.0]}"#}
+            ]}
+        ]));
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let ns = NamespaceId("sparsens".into());
+        state.indexer.flush_namespace(&ns).unwrap();
+        state.publish_namespace(&ns).unwrap();
+        let search = |sparse: serde_json::Value| -> (String, serde_json::Value) {
+            let body = serde_json::json!({"namespace": "sparsens", "query_text": "", "sparse_knn": sparse});
+            let resp = handle_search_post(body.to_string().as_bytes(), &state);
+            let json = serde_json::from_str(&resp[resp.find("\r\n\r\n").unwrap() + 4..])
+                .unwrap_or_default();
+            (resp, json)
+        };
+        let ids = |v: &serde_json::Value| -> Vec<String> {
+            v["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["doc_id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (resp, all) =
+            search(serde_json::json!({"field": "sv", "indices": [3, 7], "values": [1.0, 1.0]}));
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert_eq!(ids(&all), ["b", "a"]);
+        assert_eq!(all["results"][0]["score"], 5.0);
+        let (_, filtered) = search(serde_json::json!({
+            "field": "sv", "indices": [3, 7], "values": [1.0, 1.0],
+            "filter": {"term": {"kind": "x"}}
+        }));
+        assert_eq!(ids(&filtered), ["a"]);
+        let (resp, _) = search(serde_json::json!({"field": "sv", "indices": [3], "values": []}));
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
     }
 
     #[test]
