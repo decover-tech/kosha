@@ -89,6 +89,7 @@ mod org_admin;
 #[cfg(all(test, feature = "s3"))]
 mod posting_presence_tests;
 mod posting_spans;
+mod private_network;
 mod public_url;
 mod query_pool;
 mod rerank;
@@ -7393,6 +7394,7 @@ fn main() {
     // Load keys and fail closed before anything else, so a misconfigured
     // pod exits instead of serving unauthenticated traffic.
     auth::init_global();
+    private_network::global();
     // Freed memory goes back to the OS while idle, not only on the next
     // allocation (#785).
     println!("{}", memory::enable_background_purge());
@@ -7639,10 +7641,20 @@ fn dispatch_request(state: &AppState, request: http::Request) -> http::Response 
     // ── API key authentication ──────────────────────────────────────────
     // Per proto/kosha/v1/kosha.proto: Authorization: Bearer <key> or X-Api-Key.
     let RequestCaller {
-        authentication,
+        mut authentication,
         tenant_key,
         acting_for,
     } = request_caller(state, &headers, &mut request_line, &body);
+    // Private-only organizations (#807): a tenant credential from outside
+    // the PrivateLink / PSC subnets is refused. Admin credentials, used
+    // from inside the cluster, are not subject to it.
+    if acting_for.is_none() {
+        if let Ok(tenant) = &authentication {
+            if let Err(denied) = private_network::global().check(tenant, &headers) {
+                authentication = Err(denied);
+            }
+        }
+    }
     // The key's grant, for the handlers that narrow their answer to it
     // (namespace listing, `/v1/api-keys`): `authz::current_principal`.
     let response = authz::with_principal(tenant_key, || {

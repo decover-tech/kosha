@@ -106,6 +106,28 @@ sets `KOSHA_PINNED_POOL_URL` on the shared `kosha-query` pods:
 
 Size the pinned Deployment to the largest `pinning.replicas` in use.
 
+## Private networking (PrivateLink / PSC)
+
+The opt-in component `components/private-link` (#807) adds internal load
+balancers for private customer endpoints: `kosha-private-aws` (internal NLB,
+fronted by an AWS VPC endpoint service) and `kosha-private-gcp` plus the
+`kosha-psc` ServiceAttachment (GCP Private Service Connect). Keep only the
+cloud you run on. Then set on the query pods:
+
+- `KOSHA_PRIVATE_NETWORK_CIDRS`: the NLB subnets (AWS) or the PSC NAT subnet
+  (GCP). Requests from these addresses count as private.
+- `KOSHA_PRIVATE_ONLY_TENANTS`: tenants that may only call through the
+  private endpoint. Their tenant keys get 403 `permission_denied` from any
+  other address. Admin credentials are not restricted.
+- `KOSHA_PRIVATE_CLIENT_IP_HEADER` (optional): use this header's first entry
+  instead of the TCP peer, only behind an in-VPC proxy that overwrites it.
+
+The pod refuses to start if a CIDR does not parse, or if private-only tenants
+are set with no CIDRs. Done by hand, outside this repo: create the endpoint
+service on the NLB and allow each customer's AWS principal, or accept each
+consumer project on the service attachment, then give the customer the
+service name to create their endpoint.
+
 ## Contract with the infra / deploy environment
 
 | Field | In this repo | Provided at deploy time |

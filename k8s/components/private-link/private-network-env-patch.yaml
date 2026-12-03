@@ -1,0 +1,15 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kosha-query
+  namespace: kosha
+spec:
+  template:
+    spec:
+      containers:
+        - name: kosha
+          env:
+            - name: KOSHA_PRIVATE_NETWORK_CIDRS
+              value: REPLACE_WITH_PRIVATE_SUBNET_CIDRS
+            - name: KOSHA_PRIVATE_ONLY_TENANTS
+              value: ""
