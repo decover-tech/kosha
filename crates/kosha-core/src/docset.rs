@@ -1220,7 +1220,8 @@ mod glob_tests {
             ("^abc?d", "ab"),
             ("^ab*", "a"),
             ("^ab{2}", "a"),
-            ("^ab+", "ab"),
+            ("^ab+", "a"),
+            ("^abc+*d$", "ab"),
             ("^a\\.b", "a"),
             ("src/", ""),
             ("^a|^b", ""),
@@ -1229,7 +1230,7 @@ mod glob_tests {
             let r = crate::GlobFilter::regex("p", pattern, false).unwrap();
             assert_eq!(r.literal_prefix(), prefix, "{pattern}");
             // Every match starts with the prefix.
-            for v in ["src/x", "abd", "abbd", "ad", "a", "a.b", "b"] {
+            for v in ["src/x", "abd", "abbd", "abcd", "ad", "a", "a.b", "b"] {
                 if r.is_match(v) {
                     assert!(v.starts_with(prefix), "{pattern} matched {v}");
                 }

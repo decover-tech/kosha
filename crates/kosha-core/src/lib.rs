@@ -1311,12 +1311,13 @@ fn regex_literal_prefix(pattern: &str) -> String {
     let mut prefix = String::new();
     for c in rest.chars() {
         match c {
-            // The character before an optional quantifier may be absent.
-            '?' | '*' | '{' => {
+            // The character before a quantifier may be absent (`c+*`,
+            // `c{0}`), so it is not part of the prefix.
+            '?' | '*' | '{' | '+' => {
                 prefix.pop();
                 break;
             }
-            '.' | '^' | '$' | '+' | '(' | ')' | '[' | ']' | '}' | '|' | '\\' => break,
+            '.' | '^' | '$' | '(' | ')' | '[' | ']' | '}' | '|' | '\\' => break,
             c => prefix.push(c),
         }
     }
