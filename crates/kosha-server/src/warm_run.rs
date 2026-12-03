@@ -964,11 +964,13 @@ impl AppState {
     /// [`MAX_HINT_PASSES`] at a time.
     pub(crate) fn hint_cache_warm(&self, ns: &NamespaceId) -> HintOutcome {
         use std::sync::atomic::Ordering;
-        let exists = self.indexer.manifest_shared(ns).is_some()
-            || matches!(
-                self.controller.lock().unwrap().manifest_version(ns),
-                Ok(Some(_))
-            );
+        // A query pod's cached manifest can outlive the namespace, so only
+        // the ingest pod trusts its own.
+        let exists = matches!(
+            self.controller.lock().unwrap().manifest_version(ns),
+            Ok(Some(_))
+        ) || (self.ingest_host.is_none()
+            && self.indexer.manifest_shared(ns).is_some());
         if !exists {
             return HintOutcome::NotFound;
         }
@@ -1008,32 +1010,40 @@ impl AppState {
     /// namespace, within what is left of the warm budget. Batches take
     /// hydration permits one at a time, so live queries interleave with it.
     pub(crate) fn run_warm_hint(&self, storage: &dyn WarmStorage, ns: &NamespaceId) -> WarmReport {
-        if self.ingest_host.is_some() {
-            if let Err(e) = self.refresh_query_namespace(ns, false) {
-                eprintln!(
-                    "warn: warmup[hint]: '{}' manifest refresh failed: {e}",
-                    ns.0
-                );
-            }
-            // A sharded namespace's segments live in its shards.
-            if let Some(shards) = self.indexer.shard_count(ns) {
-                for shard in kosha_core::sharding::shard_namespaces(ns, shards) {
-                    if let Err(e) = self.refresh_query_namespace(&shard, false) {
-                        eprintln!(
-                            "warn: warmup[hint]: '{}' manifest refresh failed: {e}",
-                            shard.0
-                        );
-                    }
+        // A sharded namespace's segments live in its shards.
+        let refresh = |n: &NamespaceId| {
+            if self.ingest_host.is_some() {
+                if let Err(e) = self.refresh_query_namespace(n, false) {
+                    eprintln!("warn: warmup[hint]: '{}' manifest refresh failed: {e}", n.0);
                 }
             }
+        };
+        refresh(ns);
+        let mut scope = vec![ns.clone()];
+        if let Some(shards) = self.indexer.shard_count(ns) {
+            for shard in kosha_core::sharding::shard_namespaces(ns, shards) {
+                refresh(&shard);
+                scope.push(shard);
+            }
         }
-        // The pass re-plans (and re-charges) this namespace's warm files, so
-        // only the other namespaces' bytes count against it.
+        // Segments a compaction replaced give their bytes back; the pass
+        // re-plans (and re-charges) the live ones, so only other
+        // namespaces' bytes count against it.
+        for n in &scope {
+            if let Some(manifest) = self.indexer.manifest_shared(n) {
+                let live = manifest
+                    .segments
+                    .iter()
+                    .map(|e| e.segment_id.0.clone())
+                    .collect();
+                self.warming.ledger.retain_segments(&n.0, &live);
+            }
+        }
         let available = self
             .warming
             .cfg
             .budget_bytes
-            .map(|b| b.saturating_sub(self.warming.ledger.total_excluding(&ns.0)));
+            .map(|b| b.saturating_sub(self.warming.ledger.total_excluding(&scope)));
         let spec = WarmSpec {
             ns: ns.clone(),
             source: Source::Explicit,

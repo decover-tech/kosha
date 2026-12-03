@@ -12192,7 +12192,7 @@ fn handle_hint_cache_warm(namespace: &str, tenant: &str, state: &AppState) -> St
         warm_run::HintOutcome::AlreadyHinted => "already_hinted",
         warm_run::HintOutcome::Busy => "busy",
         warm_run::HintOutcome::NotFound => {
-            return api_error(ErrorCode::NotFound, "namespace not found");
+            return api_error(ErrorCode::NamespaceNotFound, "namespace not found");
         }
     };
     json_ok(&serde_json::json!({ "status": status }))
