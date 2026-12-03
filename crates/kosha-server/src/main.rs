@@ -1439,17 +1439,31 @@ fn segments_needing_sync<'a>(
         .collect()
 }
 
-/// The error of an upload refused because a namespace, branch or tenant
-/// prefix was erased after its manifest snapshot was taken
-/// ([`upload_gate::UploadGate`]); the next publication retries from a
-/// fresh snapshot.
+/// The error of an upload refused because the namespace's own prefix (or
+/// its tenant's) was erased after its manifest snapshot was taken
+/// ([`upload_gate::UploadGate`]): a delete of it won the race. A conflict,
+/// so callers answer the retryable 409; a retry finds the namespace gone or
+/// its new incarnation.
 #[cfg(feature = "s3")]
-fn erased_during_upload(ns: &NamespaceId) -> KoshaError {
-    KoshaError::NotFound(format!(
-        "storage under namespace {} was erased while its publication was preparing; retry",
+fn erased_during_upload(ns: &NamespaceId, manifest: &kosha_core::Manifest) -> KoshaError {
+    eprintln!(
+        "WARN: publication of namespace {} not uploaded: its storage prefix was erased (a \
+         delete of it or its tenant) after the publication took its snapshot",
         ns.0
-    ))
+    );
+    KoshaError::ManifestConflict {
+        namespace: ns.clone(),
+        expected: manifest.version,
+        actual: None,
+    }
 }
+
+/// What [`AppState::upload_manifest_segments`] takes from before the
+/// snapshot it uploads: an upload-gate ticket with S3, nothing without.
+#[cfg(feature = "s3")]
+type UploadTicket<'a> = upload_gate::Ticket<'a>;
+#[cfg(not(feature = "s3"))]
+type UploadTicket<'a> = std::marker::PhantomData<&'a ()>;
 
 /// `synced_segments` key: the segment's *home* namespace and id, so a
 /// branch and its parent share one durability record per object (#208).
@@ -4110,13 +4124,18 @@ impl AppState {
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             }
         };
-        // Read under the lock, before the snapshot the upload uses.
+        // Taken under the lock, before the snapshot the upload uses. A
+        // delete of this namespace cannot interleave (it holds this lock),
+        // but a tenant delete erases the tenant's prefix after its listed
+        // namespaces, and one known only to this writer is not listed.
         #[cfg(feature = "s3")]
-        let epoch = self.upload_gate.epoch();
+        let ticket = self.upload_gate.ticket();
+        #[cfg(feature = "s3")]
+        let ticket = &ticket;
         #[cfg(not(feature = "s3"))]
-        let epoch = 0;
+        let ticket = &std::marker::PhantomData;
         let outcome = self.publish_locked(ns, fenced, ahead, |manifest| {
-            self.upload_manifest_segments(ns, manifest, epoch)
+            self.upload_manifest_segments(ns, manifest, ticket)
         });
         if let Err(error) = &outcome {
             self.publication_lag.failed(ns, error);
@@ -4165,23 +4184,23 @@ impl AppState {
         0
     }
 
-    /// `epoch`: [`upload_gate::UploadGate::epoch`] read before `manifest`
-    /// was snapshotted.
+    /// `ticket`: [`upload_gate::UploadGate::ticket`] taken before
+    /// `manifest` was snapshotted.
     fn upload_manifest_segments(
         &self,
         ns: &NamespaceId,
         manifest: &kosha_core::Manifest,
-        epoch: u64,
+        ticket: &UploadTicket<'_>,
     ) -> Result<(), KoshaError> {
         #[cfg(feature = "s3")]
         if self.s3_storage.is_some() {
-            self.sync_manifest_to_s3(ns, manifest, epoch)?;
+            self.sync_manifest_to_s3(ns, manifest, ticket)?;
         }
         // The crash-point harness's in-memory bucket, when one is
         // installed on this thread; never compiled into a server.
         #[cfg(all(test, feature = "failpoints"))]
         crash_points_tests::upload_hook(&self.data_dir, ns, manifest)?;
-        let _ = (ns, manifest, epoch);
+        let _ = (ns, manifest, ticket);
         Ok(())
     }
 
@@ -4473,13 +4492,13 @@ impl AppState {
         &self,
         ns: &NamespaceId,
         manifest: &kosha_core::Manifest,
-        epoch: u64,
+        ticket: &upload_gate::Ticket<'_>,
     ) -> Result<(), KoshaError> {
         let Some(ref s3) = self.s3_storage else {
             return Ok(());
         };
-        let Some(_upload) = self.upload_gate.begin(ns, epoch) else {
-            return Err(erased_during_upload(ns));
+        let Some(_upload) = self.upload_gate.begin(ns, ticket) else {
+            return Err(erased_during_upload(ns, manifest));
         };
         self.upload_unsynced_segments(ns, manifest, true)?;
         // Deletion-vector generations of this snapshot (Phase V.1): each
@@ -4653,7 +4672,7 @@ impl AppState {
             }
             let mut last_round = usize::MAX;
             loop {
-                let epoch = self.upload_gate.epoch();
+                let ticket = self.upload_gate.ticket();
                 let Some(manifest) = self.indexer.manifest_shared(ns) else {
                     return;
                 };
@@ -4663,7 +4682,7 @@ impl AppState {
                 }
                 // A storage erasure since the snapshot: the publication,
                 // with a fresh snapshot, uploads what is still there.
-                let Some(_upload) = self.upload_gate.begin(ns, epoch) else {
+                let Some(_upload) = self.upload_gate.begin(ns, &ticket) else {
                     return;
                 };
                 if let Err(error) = self.upload_unsynced_segments(ns, &manifest, false) {

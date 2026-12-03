@@ -281,3 +281,68 @@ fn no_segment_object_lands_under_a_namespace_after_its_delete() {
         "objects left under deleted {NS}/: {left:?}"
     );
 }
+
+/// Review of #831 (823fde44): deleting an unrelated namespace while a
+/// publication of [`NS`] sits between taking its upload ticket (before its
+/// snapshot) and uploading must not fail that publication. With one
+/// process-wide epoch it failed, as a non-retryable 500, and a tenant
+/// delete (one erasure per namespace) could fail long publications
+/// repeatedly. Only an erasure covering the namespace's own prefix refuses
+/// its upload. The window is opened directly (ticket, real delete, upload)
+/// rather than with a failpoint, which the crash-point harness arms
+/// concurrently.
+#[test]
+fn deleting_another_namespace_does_not_fail_a_publication() {
+    let (state, s3, ns) = writer_with_backlog(1);
+    let other = NamespaceId("unrelated".into());
+    state.ensure_writable(&other).unwrap();
+    let doc = Document {
+        id: DocumentId("x".into()),
+        fields: vec![Field::text("text", "x")],
+    };
+    state
+        .indexer
+        .index_documents(other.clone(), vec![doc])
+        .unwrap();
+    state.indexer.flush_namespace(&other).unwrap();
+    state.publish_namespace(&other).unwrap();
+
+    let ticket = state.upload_gate.ticket();
+    let manifest = state.indexer.manifest_cloned(&ns).unwrap();
+    let deleted = state.delete_namespace_recorded(&other, None).unwrap();
+    assert!(deleted.storage_reclaimed);
+    state
+        .sync_manifest_to_s3(&ns, &manifest, &ticket)
+        .expect("an unrelated delete refused this namespace's upload");
+    drop(ticket);
+    state.publish_namespace(&ns).unwrap();
+    let committed = state
+        .controller
+        .lock()
+        .unwrap()
+        .manifest_cloned(&ns)
+        .unwrap();
+    assert_eq!(committed.segments.len(), 1);
+    assert_committed_once_after_files(&s3, &committed);
+}
+
+/// The refusal that remains, an erasure of the namespace's own prefix after
+/// its publication's snapshot, is a conflict the caller may retry (409), not
+/// a server error.
+#[test]
+fn an_upload_refused_for_its_own_erased_prefix_is_a_retryable_conflict() {
+    let (state, _s3, ns) = writer_with_backlog(1);
+    let ticket = state.upload_gate.ticket();
+    let manifest = state.indexer.manifest_cloned(&ns).unwrap();
+    drop(state.upload_gate.erase(NS));
+    let error = state
+        .sync_manifest_to_s3(&ns, &manifest, &ticket)
+        .unwrap_err();
+    assert!(
+        matches!(error, KoshaError::ManifestConflict { .. }),
+        "{error:?}"
+    );
+    let response = publication_error("publication failed", &error);
+    assert!(response.starts_with("HTTP/1.1 409"), "{response}");
+    assert!(response.contains("\"retryable\":true"), "{response}");
+}
