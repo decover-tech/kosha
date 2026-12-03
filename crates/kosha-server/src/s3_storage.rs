@@ -1775,6 +1775,9 @@ impl S3Storage {
         prefix: &str,
         selected: &impl Fn(&str) -> bool,
     ) -> Result<Vec<aws_sdk_s3::types::ObjectIdentifier>, KoshaError> {
+        if self.gcs {
+            return self.gcs_erasure_page(prefix, selected).await;
+        }
         let mut markers = (None, None);
         loop {
             let page = self
@@ -1836,6 +1839,51 @@ impl S3Storage {
                 ));
             }
             markers = next;
+        }
+    }
+
+    /// GCS: its XML API does not answer S3's version listing, so erasure
+    /// lists live objects. A bucket with Object Versioning keeps
+    /// noncurrent generations until its own lifecycle rules remove them.
+    async fn gcs_erasure_page(
+        &self,
+        prefix: &str,
+        selected: &impl Fn(&str) -> bool,
+    ) -> Result<Vec<aws_sdk_s3::types::ObjectIdentifier>, KoshaError> {
+        let mut token: Option<String> = None;
+        loop {
+            let page = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.bucket)
+                .prefix(prefix)
+                .set_continuation_token(token.clone())
+                .send()
+                .await
+                .map_err(|e| {
+                    KoshaError::NotFound(format!(
+                        "S3 list_objects_v2: {}",
+                        log_s3_error("list_objects_v2", prefix, &e)
+                    ))
+                })?;
+            let mut matches = Vec::new();
+            for key in page.contents().iter().filter_map(|o| o.key()) {
+                if key.starts_with(prefix) && selected(key) {
+                    matches.push(
+                        aws_sdk_s3::types::ObjectIdentifier::builder()
+                            .key(key)
+                            .build()
+                            .map_err(|e| KoshaError::NotFound(format!("S3 delete batch: {e}")))?,
+                    );
+                }
+            }
+            if !matches.is_empty() || !page.is_truncated().unwrap_or_default() {
+                return Ok(matches);
+            }
+            match page.next_continuation_token() {
+                Some(next) if Some(next) != token.as_deref() => token = Some(next.to_owned()),
+                _ => return Err(KoshaError::NotFound("S3 listing did not advance".into())),
+            }
         }
     }
 
