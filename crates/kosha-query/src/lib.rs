@@ -13556,6 +13556,7 @@ mod tests {
 
     fn mk_query(text: &str, max: usize) -> SearchQuery {
         SearchQuery {
+            sparse_knn: None,
             query_text: text.into(),
             max_results: max,
             from: 0,
@@ -17159,6 +17160,7 @@ mod tests {
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
+            sparse_knn: None,
             query_text: "".into(),
             max_results: 10,
             from: 0,
@@ -21104,6 +21106,7 @@ mod tests {
                 &ns,
                 &manifest,
                 &SearchQuery {
+                    sparse_knn: None,
                     query_text: "shared".into(),
                     max_results: 2,
                     from: 0,
@@ -21220,6 +21223,7 @@ mod tests {
                 &ns,
                 &manifest,
                 &SearchQuery {
+                    sparse_knn: None,
                     query_text: "shared".into(),
                     max_results: 10,
                     from: 0,
@@ -21311,6 +21315,7 @@ mod tests {
                 &ns,
                 &manifest,
                 &SearchQuery {
+                    sparse_knn: None,
                     query_text: "shared".into(),
                     max_results: 2,
                     from: 0,
@@ -21352,6 +21357,7 @@ mod tests {
                 &ns,
                 &manifest,
                 &SearchQuery {
+                    sparse_knn: None,
                     query_text: "shared".into(),
                     max_results: 2,
                     from: 0,
@@ -21653,6 +21659,7 @@ mod tests {
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
+            sparse_knn: None,
             query_text: "shared".into(),
             max_results: 10,
             from: 0,
@@ -21755,6 +21762,7 @@ mod tests {
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
+            sparse_knn: None,
             query_text: "contract".into(),
             max_results: 5,
             from: 0,
@@ -21844,6 +21852,7 @@ mod tests {
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
+            sparse_knn: None,
             query_text: "shared".into(),
             max_results: 10,
             from: 0,
@@ -28669,6 +28678,7 @@ mod prefix_filter_tests {
 
     fn query(text: &str, filter: &str) -> SearchQuery {
         SearchQuery {
+            sparse_knn: None,
             query_text: text.into(),
             max_results: 100,
             from: 0,

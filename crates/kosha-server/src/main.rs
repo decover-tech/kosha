@@ -7317,6 +7317,7 @@ fn redact_database_url(url: &str) -> String {
 #[cfg(any(feature = "s3", test))]
 fn warmup_probe_query() -> kosha_core::SearchQuery {
     kosha_core::SearchQuery {
+        sparse_knn: None,
         query_text: String::new(),
         max_results: 0,
         bm25_params: Default::default(),
@@ -11444,6 +11445,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     };
 
     let query = SearchQuery {
+        sparse_knn: None,
         query_text,
         max_results,
         bm25_params,
@@ -22541,6 +22543,7 @@ mod tests {
             shards: None,
         };
         let base_query = kosha_core::SearchQuery {
+            sparse_knn: None,
             query_text: String::new(),
             max_results: 10,
             bm25_params: Default::default(),
@@ -22880,6 +22883,7 @@ mod tests {
             shards: None,
         };
         let base_query = kosha_core::SearchQuery {
+            sparse_knn: None,
             query_text: String::new(),
             max_results: 10,
             bm25_params: Default::default(),
@@ -25942,6 +25946,7 @@ mod tests {
     #[test]
     fn knn_cache_keys_digest_vectors_and_distinguish_them() {
         let base = kosha_core::SearchQuery {
+            sparse_knn: None,
             query_text: String::new(),
             max_results: 10,
             bm25_params: Default::default(),

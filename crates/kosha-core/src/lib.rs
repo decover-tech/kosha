@@ -474,6 +474,9 @@ pub enum FieldType {
     /// copied into the filter columns as the canonical `"lat,lon"` text,
     /// where `geo_distance` filters and geo decays read it.
     GeoPoint,
+    /// A sparse vector (G07, #806): `{"indices": [u32..], "values":
+    /// [f32..]}`, searched exactly by dot product with `sparse_knn`.
+    SparseVector,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4158,6 +4161,83 @@ impl Manifest {
     }
 }
 
+// ─── Sparse kNN query ─────────────────────────────────────────────────────
+
+/// A sparse vector: parallel `indices` (dimension ids) and `values`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SparseVector {
+    pub indices: Vec<u32>,
+    pub values: Vec<f32>,
+}
+
+impl SparseVector {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.indices.len() != self.values.len() {
+            return Err(format!(
+                "sparse vector has {} indices and {} values",
+                self.indices.len(),
+                self.values.len()
+            ));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.indices.len());
+        if let Some(dup) = self.indices.iter().find(|i| !seen.insert(**i)) {
+            return Err(format!("sparse vector repeats index {dup}"));
+        }
+        if self.values.iter().any(|v| !v.is_finite()) {
+            return Err("sparse vector values must be finite".into());
+        }
+        Ok(())
+    }
+
+    /// Dot product with `other`.
+    pub fn dot(&self, other: &SparseVector) -> f64 {
+        let lookup: std::collections::HashMap<u32, f32> = other
+            .indices
+            .iter()
+            .copied()
+            .zip(other.values.iter().copied())
+            .collect();
+        self.indices
+            .iter()
+            .zip(&self.values)
+            .filter_map(|(i, v)| lookup.get(i).map(|w| f64::from(*v) * f64::from(*w)))
+            .sum()
+    }
+}
+
+/// `sparse_knn` (G07, #806): the `k` documents whose `field` sparse vector
+/// has the highest dot product with `vector`, scored exactly. Only
+/// documents sharing a dimension with the query are candidates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SparseKnnQuery {
+    pub field: String,
+    #[serde(flatten)]
+    pub vector: SparseVector,
+    #[serde(default = "default_sparse_k")]
+    pub k: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<FilterClause>,
+}
+
+fn default_sparse_k() -> usize {
+    10
+}
+
+impl SparseKnnQuery {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.field.is_empty() {
+            return Err("sparse_knn.field is required".into());
+        }
+        if self.vector.indices.is_empty() {
+            return Err("sparse_knn needs at least one index".into());
+        }
+        if self.k == 0 || self.k > 10_000 {
+            return Err("sparse_knn.k must be in 1..=10000".into());
+        }
+        self.vector.validate()
+    }
+}
+
 // ─── kNN query ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4338,6 +4418,8 @@ pub struct SearchQuery {
     pub match_phrase: Option<MatchPhraseQuery>,
     #[serde(default)]
     pub knn: Option<KnnQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_knn: Option<SparseKnnQuery>,
     /// `None` (default) defers to the engine-wide `KOSHA_EXACT_TOTAL_HITS`
     /// setting (itself `false` unless set) — `total_hits` is capped at
     /// `total_hits_cap` and reported with `relation: "gte"` once exceeded,
@@ -4890,6 +4972,14 @@ impl SearchQuery {
         self.bm25_params
             .validate()
             .map_err(KoshaError::InvalidQuery)?;
+        if let Some(sparse) = &self.sparse_knn {
+            sparse.validate().map_err(KoshaError::InvalidQuery)?;
+            if self.knn.is_some() || !self.query_text.trim().is_empty() {
+                return Err(KoshaError::InvalidQuery(
+                    "sparse_knn cannot be combined with knn or query_text".into(),
+                ));
+            }
+        }
         if let Some(rrf) = self.multi_rrf() {
             self.validate_multi_rrf(rrf)?;
         }

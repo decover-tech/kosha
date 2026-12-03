@@ -1612,6 +1612,7 @@ fn field_type_code(field_type: FieldType) -> u8 {
         FieldType::Boolean => 5,
         FieldType::Vector => 6,
         FieldType::GeoPoint => 7,
+        FieldType::SparseVector => 8,
     }
 }
 
@@ -1625,6 +1626,7 @@ fn field_type_from_code(code: u8) -> Result<FieldType, KoshaError> {
         5 => FieldType::Boolean,
         6 => FieldType::Vector,
         7 => FieldType::GeoPoint,
+        8 => FieldType::SparseVector,
         _ => return Err(invalid("unknown WAL field type")),
     })
 }

@@ -787,6 +787,21 @@ impl SegmentWriter {
                             .push((doc_seq, kosha_core::rank::canonical_geo(lat, lon)));
                     }
                 }
+                FieldType::SparseVector => {
+                    // Each non-zero dimension is a filter term, so
+                    // `sparse_knn` finds its candidates with a terms
+                    // filter; scoring reads the stored vector.
+                    if let Ok(sparse) =
+                        serde_json::from_str::<kosha_core::SparseVector>(&field.value)
+                    {
+                        let column = self.filter_string.entry(field.name.clone()).or_default();
+                        for (index, value) in sparse.indices.iter().zip(&sparse.values) {
+                            if *value != 0.0 {
+                                column.push((doc_seq, index.to_string()));
+                            }
+                        }
+                    }
+                }
                 FieldType::Integer => {
                     if let Ok(v) = field.value.parse::<i64>() {
                         self.filter_integer
@@ -14286,6 +14301,7 @@ fn parse_one_doc_record(cursor: &mut &[u8], doc_seq: u32) -> Result<DocRecord, K
             5 => FieldType::Boolean,
             6 => FieldType::Vector,
             7 => FieldType::GeoPoint,
+            8 => FieldType::SparseVector,
             _ => FieldType::Text,
         };
         let val_len = u64_of(cursor);

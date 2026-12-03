@@ -206,6 +206,7 @@ fn run(work: &std::path::Path, label: &str, version: u32, segs: usize, docs: usi
 
 fn bench_query() -> SearchQuery {
     SearchQuery {
+        sparse_knn: None,
         query_text: "the".into(),
         max_results: 10,
         from: 0,

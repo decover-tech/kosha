@@ -177,6 +177,7 @@ fn build_corpus(
 
 fn mk_query(text: &str, knn: Option<KnnQuery>) -> SearchQuery {
     SearchQuery {
+        sparse_knn: None,
         query_text: text.into(),
         max_results: 10,
         from: 0,

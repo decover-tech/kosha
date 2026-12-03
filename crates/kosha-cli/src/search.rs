@@ -272,6 +272,7 @@ pub fn build_search_query(
     };
 
     Ok(SearchQuery {
+        sparse_knn: None,
         query_text,
         max_results,
         from,
