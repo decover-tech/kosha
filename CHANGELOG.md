@@ -6,6 +6,30 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.5.3] - 2026-12-03
+
+Fixes for writes to a namespace that indexer pods are compacting. The HTTP API
+contract is unchanged (1.5.0).
+
+### Ingest
+
+- When a writer adopts a manifest that an indexer compacted, its id index no
+  longer fails on segments it doesn't hold locally (`409`/`500 segment not
+  found: …-compact-…`) (#830).
+- The id index catches up from each new segment's id files only
+  (`footer.json`, `doc_store.offsets`, `_COMMIT`), not the whole segment.
+  The fetch happens outside the namespace's write lock, and the index is
+  updated incrementally: merged-away segments are dropped and only new ones
+  are read. Previously, writes to a busy namespace queued behind a
+  full-segment download after every compaction, tens of seconds each (#832).
+- New `id_index` stage in `kosha_write_stage_seconds`: the time a write spends
+  catching the id index up (#832).
+
+### Upgrading from 0.5.2
+
+- No migration. A segment without `doc_store.offsets` falls back to a full
+  download, as before.
+
 ## [0.5.2] - 2026-12-02
 
 Fix for segments that could not be loaded once they held more than 1,000
