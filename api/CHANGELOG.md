@@ -14,6 +14,8 @@ Sections: Added, Changed, Deprecated, Removed.
 - `disable_backpressure` on `IndexDocumentsRequest` and
   `ReplaceDocumentsRequest` (#819): skips the unindexed-backlog 429 for
   bulk loaders that accept eventual consistency.
+- `max_token_length:N` analyzer filter (#820): drops tokens longer than
+  `N` characters (1 to 65535); a dropped token keeps its position.
 
 ## [1.5.0]
 
