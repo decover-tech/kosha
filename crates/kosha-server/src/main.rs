@@ -8676,6 +8676,9 @@ fn forward_pinned_search(
     headers: &HashMap<String, String>,
     body: &[u8],
 ) -> Option<String> {
+    if state.pinned_pool {
+        return None;
+    }
     let url = state.pinned_pool_url.as_deref()?;
     let client = state.write_http_client.as_ref()?;
     if headers
@@ -9104,7 +9107,7 @@ fn bare_namespace(request_line: &str, method: &str) -> Option<String> {
 
 /// Canonical schema field type names (`FieldSchema.type` in
 /// `proto/kosha/v1/kosha.proto`), by their historical enum number.
-const SCHEMA_FIELD_TYPES: [&str; 8] = [
+const SCHEMA_FIELD_TYPES: [&str; 10] = [
     "FIELD_TYPE_UNSPECIFIED",
     "FIELD_TYPE_TEXT",
     "FIELD_TYPE_KEYWORD",
@@ -9113,6 +9116,8 @@ const SCHEMA_FIELD_TYPES: [&str; 8] = [
     "FIELD_TYPE_DATE",
     "FIELD_TYPE_BOOLEAN",
     "FIELD_TYPE_VECTOR",
+    "FIELD_TYPE_GEO_POINT",
+    "FIELD_TYPE_SPARSE_VECTOR",
 ];
 
 fn parse_schema_field_type(value: &serde_json::Value) -> Option<&'static str> {
@@ -9496,6 +9501,45 @@ fn handle_delete_namespace(name: &str, tenant: &str, state: &AppState) -> String
     }
 }
 
+/// Refuse a GeoPoint or SparseVector value that would be stored but never
+/// indexed (#212, G07): `/documents` and `/replace` both check it.
+fn check_field_values(documents: &[kosha_core::Document]) -> Result<(), String> {
+    // A GeoPoint that is not a point would be stored but never indexed, so
+    // `geo_distance` and geo decays could never see it: refuse it (#212).
+    for doc in documents {
+        for field in &doc.fields {
+            if field.field_type == kosha_core::FieldType::GeoPoint
+                && kosha_core::rank::parse_geo_str(&field.value).is_none()
+            {
+                return Err(api_error(
+                    ErrorCode::InvalidArgument,
+                    &format!(
+                        "document {:?}: GeoPoint field {:?} must be \"lat,lon\", \
+                         {{\"lat\": .., \"lon\": ..}} or [lon, lat] within range, got {:?}",
+                        doc.id.0, field.name, field.value
+                    ),
+                ));
+            }
+            if field.field_type == kosha_core::FieldType::SparseVector {
+                let parsed = serde_json::from_str::<kosha_core::SparseVector>(&field.value)
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| v.validate());
+                if let Err(e) = parsed {
+                    return Err(api_error(
+                        ErrorCode::InvalidArgument,
+                        &format!(
+                            "document {:?}: SparseVector field {:?} must be \
+                             {{\"indices\": [..], \"values\": [..]}}: {e}",
+                            doc.id.0, field.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // ─── POST /index ────────────────────────────────────────────────────────────
 
 fn handle_index(body: &[u8], state: &AppState) -> String {
@@ -9503,38 +9547,8 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
         Ok(r) => r,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
     };
-    // A GeoPoint that is not a point would be stored but never indexed, so
-    // `geo_distance` and geo decays could never see it: refuse it (#212).
-    for doc in &request.documents {
-        for field in &doc.fields {
-            if field.field_type == kosha_core::FieldType::GeoPoint
-                && kosha_core::rank::parse_geo_str(&field.value).is_none()
-            {
-                return api_error(
-                    ErrorCode::InvalidArgument,
-                    &format!(
-                        "document {:?}: GeoPoint field {:?} must be \"lat,lon\", \
-                         {{\"lat\": .., \"lon\": ..}} or [lon, lat] within range, got {:?}",
-                        doc.id.0, field.name, field.value
-                    ),
-                );
-            }
-            if field.field_type == kosha_core::FieldType::SparseVector {
-                let parsed = serde_json::from_str::<kosha_core::SparseVector>(&field.value)
-                    .map_err(|e| e.to_string())
-                    .and_then(|v| v.validate());
-                if let Err(e) = parsed {
-                    return api_error(
-                        ErrorCode::InvalidArgument,
-                        &format!(
-                            "document {:?}: SparseVector field {:?} must be \
-                             {{\"indices\": [..], \"values\": [..]}}: {e}",
-                            doc.id.0, field.name
-                        ),
-                    );
-                }
-            }
-        }
+    if let Err(response) = check_field_values(&request.documents) {
+        return response;
     }
 
     let ns = request.namespace;
@@ -10163,6 +10177,9 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
             )
         }
     };
+    if let Err(response) = check_field_values(&request.documents) {
+        return response;
+    }
     let namespace = request.namespace;
     let mut documents = request.documents;
     let conditional_mu = request
@@ -18337,6 +18354,23 @@ mod tests {
         assert_eq!(ids(&filtered), ["a"]);
         let (resp, _) = search(serde_json::json!({"field": "sv", "indices": [3], "values": []}));
         assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        // `/replace` validates sparse values like `/documents`: a bad one
+        // must not overwrite the stored vector.
+        let replace = serde_json::json!({"namespace": "sparsens", "documents": [{"id": "a", "fields": [
+            {"name": "sv", "field_type": "SparseVector", "value": "{\"indices\":[3]}"}
+        ]}]});
+        let resp = handle_replace(replace.to_string().as_bytes(), &state);
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        let (_, again) =
+            search(serde_json::json!({"field": "sv", "indices": [3, 7], "values": [1.0, 1.0]}));
+        assert_eq!(ids(&again), ["b", "a"]);
+        // A namespace schema may declare the field type.
+        let schema = serde_json::json!({"fields": {"sv": {"type": "FIELD_TYPE_SPARSE_VECTOR"}}});
+        let canonical = parse_namespace_schema(&schema).unwrap();
+        assert_eq!(
+            canonical["fields"]["sv"]["type"],
+            "FIELD_TYPE_SPARSE_VECTOR"
+        );
     }
 
     #[test]

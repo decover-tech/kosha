@@ -9037,6 +9037,7 @@ impl Searcher {
         tombstones: Option<
             &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
+        doc_store_hydrator: DocStoreHydrator<'_>,
     ) -> Result<SearchResult, KoshaError> {
         let hydrated;
         let manifest = if tombstones.is_none()
@@ -9063,13 +9064,23 @@ impl Searcher {
                 sparse.vector.indices.iter().map(u32::to_string).collect(),
             )]),
         };
+        // Only the best `keep` candidates are retained (pruned whenever the
+        // buffer doubles), so a dimension matching most of the corpus does
+        // not hold every candidate's stored fields.
+        let keep = sparse.k.min(query.from.saturating_add(query.max_results));
+        let by_score = |a: &ScoredDocument, b: &ScoredDocument| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.doc_id.0.cmp(&b.doc_id.0))
+        };
         let mut scored: Vec<ScoredDocument> = Vec::new();
+        let mut total_hits = 0usize;
         for entry in &manifest.segments {
             let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
             let reader = self.open_segment(
                 &namespace.0,
                 &entry.segment_id.0,
-                seg_dir,
+                seg_dir.clone(),
                 false,
                 None,
                 None,
@@ -9084,6 +9095,15 @@ impl Searcher {
             }
             if let Some(dead) = tombstones.get(&entry.segment_id) {
                 candidates.remove_all(dead);
+            }
+            // A cold replica fetches the candidates' doc-store spans first.
+            if let Some(hydrate) = doc_store_hydrator {
+                hydrate(&[PageSegment {
+                    segment_dir: &seg_dir,
+                    reader: &reader,
+                    doc_seqs: candidates.iter().collect(),
+                    vectors: false,
+                }]);
             }
             for seq in candidates.iter() {
                 let Some(record) = reader.doc_record_full(seq)? else {
@@ -9107,14 +9127,14 @@ impl Searcher {
                     fused_score: None,
                     rerank_score: None,
                 });
+                total_hits += 1;
+                if scored.len() >= keep.max(1) * 2 {
+                    scored.sort_by(by_score);
+                    scored.truncate(keep);
+                }
             }
         }
-        let total_hits = scored.len();
-        scored.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.doc_id.0.cmp(&b.doc_id.0))
-        });
+        scored.sort_by(by_score);
         let results = scored
             .into_iter()
             .take(sparse.k)
@@ -9341,7 +9361,14 @@ impl Searcher {
         query.check_indexed(&manifest.analysis_config())?;
         if let Some(sparse) = &query.sparse_knn {
             return self
-                .search_sparse(namespace, manifest, query, sparse, tombstones)
+                .search_sparse(
+                    namespace,
+                    manifest,
+                    query,
+                    sparse,
+                    tombstones,
+                    doc_store_hydrator,
+                )
                 .map(|result| (result, SearchPhaseStats::default()));
         }
         if query.rerank.is_some() {
@@ -13917,6 +13944,29 @@ mod tests {
             sparse_query(serde_json::json!({"field": "terms", "indices": [1], "values": [1.0]}));
         query.query_text = "apple".into();
         assert!(searcher.search(&ns, &manifest, &query, None).is_err());
+        // Result controls the exact sparse path does not apply are refused
+        // rather than ignored.
+        for extra in [
+            serde_json::json!({"search_after": ["1.0", "a"]}),
+            serde_json::json!({"sort": [{"year": {"order": "desc"}}]}),
+            serde_json::json!({"aggs": {"k": {"terms": {"field": "kind"}}}}),
+        ] {
+            let mut body = serde_json::json!({
+                "query_text": "",
+                "sparse_knn": {"field": "terms", "indices": [1], "values": [1.0]},
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let query: SearchQuery = serde_json::from_value(body).unwrap();
+            assert!(
+                matches!(
+                    searcher.search(&ns, &manifest, &query, None),
+                    Err(KoshaError::InvalidQuery(_))
+                ),
+                "{extra}"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -25570,6 +25620,7 @@ mod analyzer_tests {
     fn schema(default: &[&str], fields: &[(&str, &[&str])]) -> NamespaceSchema {
         NamespaceSchema {
             honours_indexed: false,
+            pinning: None,
             fields: fields
                 .iter()
                 .map(|(name, analyzer)| {
@@ -26421,6 +26472,7 @@ mod field_tests {
         let root = temp_root("analyzers");
         let schema = NamespaceSchema {
             honours_indexed: false,
+            pinning: None,
             fields: [(
                 "title".to_string(),
                 FieldSchema {
@@ -26476,6 +26528,7 @@ mod field_tests {
         let root = temp_root("keyword-punctuation");
         let config = NamespaceSchema {
             honours_indexed: false,
+            pinning: None,
             default_analyzer: vec!["keyword".into()],
             ..Default::default()
         }
@@ -26514,6 +26567,7 @@ mod field_tests {
         let root = temp_root("boosted-all-keyword");
         let config = NamespaceSchema {
             honours_indexed: false,
+            pinning: None,
             fields: [(
                 "title".into(),
                 FieldSchema {
@@ -28357,6 +28411,7 @@ mod fuzzy_tests {
         let mut manifest = empty_manifest();
         let stem: AnalysisConfig = NamespaceSchema {
             honours_indexed: false,
+            pinning: None,
             fields: Default::default(),
             default_analyzer: vec!["standard@2".into(), "stem".into()],
             default_stopwords: None,

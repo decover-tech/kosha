@@ -4979,6 +4979,20 @@ impl SearchQuery {
                     "sparse_knn cannot be combined with knn or query_text".into(),
                 ));
             }
+            let unsupported = [
+                ("search_after", self.search_after.is_some()),
+                ("sort", !self.sort.is_empty()),
+                ("aggs", !self.aggs.is_empty()),
+                ("highlight", self.highlight.is_some()),
+                ("collapse", self.collapse.is_some()),
+                ("limit_per", self.limit_per.is_some()),
+                ("rank_by", self.score_modifiers().is_some()),
+            ];
+            if let Some((name, _)) = unsupported.iter().find(|(_, set)| *set) {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "sparse_knn does not support {name}; page with from/max_results"
+                )));
+            }
         }
         if let Some(rrf) = self.multi_rrf() {
             self.validate_multi_rrf(rrf)?;
@@ -5412,6 +5426,7 @@ impl SearchQuery {
                 .composite_rank()
                 .is_some_and(|c| c.filter_clauses().next().is_some())
             || self.knn.as_ref().is_some_and(|k| k.filter.is_some())
+            || self.sparse_knn.is_some()
             || !self.aggs.is_empty()
             || self.sort.iter().any(|spec| {
                 spec.fields
@@ -5441,6 +5456,13 @@ impl SearchQuery {
         }
         if let Some(filter) = self.knn.as_ref().and_then(|k| k.filter.as_ref()) {
             filter.for_each_field(&mut add);
+        }
+        // `sparse_knn` finds its candidates in the field's dimension terms.
+        if let Some(sparse) = &self.sparse_knn {
+            add(&sparse.field);
+            if let Some(filter) = &sparse.filter {
+                filter.for_each_field(&mut add);
+            }
         }
         if let Some(composite) = self.composite_rank() {
             for (filter, _) in composite.filter_clauses() {
