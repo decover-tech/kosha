@@ -411,8 +411,9 @@ export interface paths {
         /**
          * Hint that a namespace is about to be queried (turbopuffer's
          *     `hint_cache_warm`, #770). The pod that receives it starts a background
-         *     warm pass for the namespace and answers 202 at once; a repeat within
-         *     `KOSHA_WARM_HINT_TTL_SECS` (default 60) starts no second pass.
+         *     warm pass for the namespace and answers at once; a repeat within
+         *     `KOSHA_WARM_HINT_TTL_SECS` (default 60) starts no second pass and at
+         *     most two passes run per pod. 404 for an unknown namespace.
          */
         post: operations["KoshaService_HintCacheWarm"];
         delete?: never;
@@ -1194,7 +1195,7 @@ export interface components {
         v1HintCacheWarmResponse: {
             /**
              * @description "accepted": a warm pass started. "already_hinted": one started within
-             *     the hint TTL.
+             *     the hint TTL. "busy": the pod's hint passes are all running; retry.
              */
             status?: string;
         };

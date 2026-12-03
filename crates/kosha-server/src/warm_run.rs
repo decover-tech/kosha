@@ -40,6 +40,21 @@ pub(crate) struct Warming {
     pub hints: Mutex<HashMap<String, Instant>>,
     /// `KOSHA_WARM_HINT_TTL_SECS` (default 60).
     pub hint_ttl: Duration,
+    /// Hint passes running now, at most [`MAX_HINT_PASSES`].
+    pub hint_passes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Concurrent warm-hint passes per pod; a hint beyond it is answered
+/// `busy` and starts nothing.
+pub(crate) const MAX_HINT_PASSES: usize = 2;
+
+/// What [`AppState::hint_cache_warm`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HintOutcome {
+    Accepted,
+    AlreadyHinted,
+    Busy,
+    NotFound,
 }
 
 impl Warming {
@@ -55,6 +70,7 @@ impl Warming {
             observed: Mutex::new(HashMap::new()),
             hints: Mutex::new(HashMap::new()),
             hint_ttl: Duration::from_secs(60),
+            hint_passes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -943,25 +959,49 @@ impl AppState {
         true
     }
 
-    /// Accept a warm hint: start a background [`Self::run_warm_hint`]
-    /// unless `ns` was hinted within the TTL. Returns whether it started.
-    pub(crate) fn hint_cache_warm(&self, ns: &NamespaceId) -> bool {
+    /// Accept a warm hint: start a background [`Self::run_warm_hint`] for
+    /// an existing namespace not hinted within the TTL, at most
+    /// [`MAX_HINT_PASSES`] at a time.
+    pub(crate) fn hint_cache_warm(&self, ns: &NamespaceId) -> HintOutcome {
+        use std::sync::atomic::Ordering;
+        let exists = self.indexer.manifest_shared(ns).is_some()
+            || matches!(
+                self.controller.lock().unwrap().manifest_version(ns),
+                Ok(Some(_))
+            );
+        if !exists {
+            return HintOutcome::NotFound;
+        }
+        let passes = self.warming.hint_passes.clone();
+        if passes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < MAX_HINT_PASSES).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return HintOutcome::Busy;
+        }
         if !self.claim_warm_hint(ns) {
-            return false;
+            passes.fetch_sub(1, Ordering::SeqCst);
+            return HintOutcome::AlreadyHinted;
         }
         let Some(state) = self.self_ref.upgrade() else {
-            return false;
+            passes.fetch_sub(1, Ordering::SeqCst);
+            return HintOutcome::Busy;
         };
         let ns = ns.clone();
+        let release = passes.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("kosha-warm-hint".into())
             .spawn(move || {
                 state.run_warm_hint(&*state, &ns);
+                release.fetch_sub(1, Ordering::SeqCst);
             })
         {
+            passes.fetch_sub(1, Ordering::SeqCst);
             eprintln!("warn: warmup[hint]: could not start: {e}");
         }
-        true
+        HintOutcome::Accepted
     }
 
     /// One hinted namespace's warm pass: the boot pass's plan for a single
@@ -975,12 +1015,25 @@ impl AppState {
                     ns.0
                 );
             }
+            // A sharded namespace's segments live in its shards.
+            if let Some(shards) = self.indexer.shard_count(ns) {
+                for shard in kosha_core::sharding::shard_namespaces(ns, shards) {
+                    if let Err(e) = self.refresh_query_namespace(&shard, false) {
+                        eprintln!(
+                            "warn: warmup[hint]: '{}' manifest refresh failed: {e}",
+                            shard.0
+                        );
+                    }
+                }
+            }
         }
+        // The pass re-plans (and re-charges) this namespace's warm files, so
+        // only the other namespaces' bytes count against it.
         let available = self
             .warming
             .cfg
             .budget_bytes
-            .map(|b| b.saturating_sub(self.warming.ledger.total()));
+            .map(|b| b.saturating_sub(self.warming.ledger.total_excluding(&ns.0)));
         let spec = WarmSpec {
             ns: ns.clone(),
             source: Source::Explicit,

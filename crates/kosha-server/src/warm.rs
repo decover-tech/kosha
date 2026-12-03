@@ -1046,6 +1046,18 @@ impl WarmLedger {
         self.items.lock().unwrap().values().sum()
     }
 
+    /// [`Self::total`] without `namespace`'s entries: what a pass that
+    /// re-plans the whole namespace (re-charging what it keeps) competes with.
+    pub fn total_excluding(&self, namespace: &str) -> u64 {
+        self.items
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((ns, _, _), _)| ns != namespace)
+            .map(|(_, bytes)| bytes)
+            .sum()
+    }
+
     pub fn len(&self) -> usize {
         self.items.lock().unwrap().len()
     }

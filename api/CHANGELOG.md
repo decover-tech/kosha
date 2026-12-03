@@ -12,8 +12,9 @@ Sections: Added, Changed, Deprecated, Removed.
 ### Added
 
 - `POST /v1/namespaces/{namespace}/hint_cache_warm` (#770): start warming a
-  namespace before its first query; answers 202 with `status` `accepted` or
-  `already_hinted`.
+  namespace before its first query; answers with `status` `accepted`,
+  `already_hinted` or `busy` (at most two passes per pod), or 404 for an
+  unknown namespace.
 - Language analyzers and `stem_<language>` / `stop_<language>` filters for
   18 Snowball languages (#804).
 

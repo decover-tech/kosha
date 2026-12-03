@@ -676,7 +676,7 @@ pub struct V1HealthCheckResponse {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1HintCacheWarmResponse {
     /// "accepted": a warm pass started. "already_hinted": one started within
-    /// the hint TTL.
+    /// the hint TTL. "busy": the pod's hint passes are all running; retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
 }

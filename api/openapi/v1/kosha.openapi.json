@@ -1081,7 +1081,7 @@
       "v1HintCacheWarmResponse": {
         "properties": {
           "status": {
-            "description": "\"accepted\": a warm pass started. \"already_hinted\": one started within\nthe hint TTL.",
+            "description": "\"accepted\": a warm pass started. \"already_hinted\": one started within\nthe hint TTL. \"busy\": the pod's hint passes are all running; retry.",
             "type": "string"
           }
         },
@@ -8043,7 +8043,7 @@
             }
           }
         },
-        "summary": "Hint that a namespace is about to be queried (turbopuffer's\n`hint_cache_warm`, #770). The pod that receives it starts a background\nwarm pass for the namespace and answers 202 at once; a repeat within\n`KOSHA_WARM_HINT_TTL_SECS` (default 60) starts no second pass.",
+        "summary": "Hint that a namespace is about to be queried (turbopuffer's\n`hint_cache_warm`, #770). The pod that receives it starts a background\nwarm pass for the namespace and answers at once; a repeat within\n`KOSHA_WARM_HINT_TTL_SECS` (default 60) starts no second pass and at\nmost two passes run per pod. 404 for an unknown namespace.",
         "tags": [
           "KoshaService"
         ],

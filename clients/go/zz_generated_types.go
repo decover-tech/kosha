@@ -790,7 +790,7 @@ type V1HealthCheckResponse struct {
 // V1HintCacheWarmResponse defines model for v1HintCacheWarmResponse.
 type V1HintCacheWarmResponse struct {
 	// Status "accepted": a warm pass started. "already_hinted": one started within
-	// the hint TTL.
+	// the hint TTL. "busy": the pod's hint passes are all running; retry.
 	Status *string `json:"status,omitempty"`
 }
 

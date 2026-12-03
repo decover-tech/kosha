@@ -12187,12 +12187,15 @@ fn handle_flush_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppS
 /// namespace on this pod in the background and answer at once.
 fn handle_hint_cache_warm(namespace: &str, tenant: &str, state: &AppState) -> String {
     let ns = NamespaceId(tenant_namespace(tenant, namespace));
-    let status = if state.hint_cache_warm(&ns) {
-        "accepted"
-    } else {
-        "already_hinted"
+    let status = match state.hint_cache_warm(&ns) {
+        warm_run::HintOutcome::Accepted => "accepted",
+        warm_run::HintOutcome::AlreadyHinted => "already_hinted",
+        warm_run::HintOutcome::Busy => "busy",
+        warm_run::HintOutcome::NotFound => {
+            return api_error(ErrorCode::NotFound, "namespace not found");
+        }
     };
-    json_accepted(&serde_json::json!({ "status": status }))
+    json_ok(&serde_json::json!({ "status": status }))
 }
 
 fn handle_delete_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
@@ -26613,8 +26616,16 @@ mod tests {
             "test",
             &query,
         );
-        assert!(response.starts_with("HTTP/1.1 202 Accepted"), "{response}");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.contains("already_hinted"), "{response}");
+        let missing = route(
+            "POST /v1/namespaces/nope/hint_cache_warm HTTP/1.1\r\n",
+            &HashMap::new(),
+            b"",
+            "test",
+            &query,
+        );
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
     }
 
     /// A hint is claimable again once its TTL passes, and a hint for a
@@ -26631,6 +26642,7 @@ mod tests {
             MirrorStorage::new(&scratch_dir("ingest"), &query.data_dir, &scratch_dir("ws"));
         let report = query.run_warm_hint(&storage, &ns);
         assert!(report.warmed.is_empty());
+        assert_eq!(query.hint_cache_warm(&ns), warm_run::HintOutcome::NotFound);
         assert!(
             report.errors.iter().any(|e| e.contains("test/nope")),
             "{:?}",
