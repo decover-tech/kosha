@@ -106,8 +106,8 @@ impl NativeNamespace {
         opts: Option<&CallOptions>,
     ) -> Result<IndexDocumentsResponse> {
         let body = IndexDocumentsBody {
-            condition: None,
-            documents: docs,
+            documents: Some(docs),
+            ..Default::default()
         };
         self.do_request(Method::POST, "documents", Some(&body), opts)
             .await
