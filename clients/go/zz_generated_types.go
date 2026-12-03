@@ -175,6 +175,9 @@ type KoshaServiceExistsBody struct {
 // KoshaServiceFlushBody defines model for KoshaServiceFlushBody.
 type KoshaServiceFlushBody = map[string]interface{}
 
+// KoshaServiceHintCacheWarmBody defines model for KoshaServiceHintCacheWarmBody.
+type KoshaServiceHintCacheWarmBody = map[string]interface{}
+
 // KoshaServiceIndexDocumentsBody defines model for KoshaServiceIndexDocumentsBody.
 type KoshaServiceIndexDocumentsBody struct {
 	// Condition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
@@ -781,6 +784,13 @@ type V1HandleStripeWebhookResponse struct {
 // V1HealthCheckResponse defines model for v1HealthCheckResponse.
 type V1HealthCheckResponse struct {
 	// Status "ok".
+	Status *string `json:"status,omitempty"`
+}
+
+// V1HintCacheWarmResponse defines model for v1HintCacheWarmResponse.
+type V1HintCacheWarmResponse struct {
+	// Status "accepted": a warm pass started. "already_hinted": one started within
+	// the hint TTL.
 	Status *string `json:"status,omitempty"`
 }
 
@@ -1418,6 +1428,9 @@ type KoshaServiceCreateExportJSONRequestBody = KoshaServiceCreateExportJSONBody
 
 // KoshaServiceFlushJSONRequestBody defines body for KoshaServiceFlush for application/json ContentType.
 type KoshaServiceFlushJSONRequestBody = KoshaServiceFlushBody
+
+// KoshaServiceHintCacheWarmJSONRequestBody defines body for KoshaServiceHintCacheWarm for application/json ContentType.
+type KoshaServiceHintCacheWarmJSONRequestBody = KoshaServiceHintCacheWarmBody
 
 // KoshaServiceMultiSearchJSONRequestBody defines body for KoshaServiceMultiSearch for application/json ContentType.
 type KoshaServiceMultiSearchJSONRequestBody = KoshaServiceMultiSearchBody

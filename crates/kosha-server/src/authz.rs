@@ -163,7 +163,7 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         };
         let ns = crate::path_decode(ns);
         let scope = match (method, action) {
-            ("POST", "search" | "msearch" | "read" | "exists") => Read,
+            ("POST", "search" | "msearch" | "read" | "exists" | "hint_cache_warm") => Read,
             ("GET", "schema" | "branches" | "stats") => Read,
             ("POST", "documents" | "replace" | "flush" | "delete") => Write,
             ("POST", "schema" | "shards") => Admin,
@@ -310,6 +310,7 @@ mod tests {
         ("GET", "/v1/namespaces/docs/schema", Scope::Read),
         ("GET", "/v1/namespaces/docs/branches", Scope::Read),
         ("GET", "/v1/namespaces/docs/stats", Scope::Read),
+        ("POST", "/v1/namespaces/docs/hint_cache_warm", Scope::Read),
         ("GET", "/v1/namespaces", Scope::Read),
         ("GET", "/v1/whoami", Scope::Read),
         ("GET", "/v1/embedding-models", Scope::Read),

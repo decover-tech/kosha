@@ -167,6 +167,12 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     public(
         "POST",
+        "/v1/namespaces/{namespace}/hint_cache_warm",
+        "KoshaService_HintCacheWarm",
+        Read,
+    ),
+    public(
+        "POST",
         "/v1/namespaces/{namespace}/schema",
         "KoshaService_PutNamespaceSchema",
         Write,
@@ -678,6 +684,11 @@ mod tests {
         ("POST /v1/namespaces/docs/flush HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/delete HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/stats HTTP/1.1", false, false),
+        (
+            "POST /v1/namespaces/docs/hint_cache_warm HTTP/1.1",
+            false,
+            false,
+        ),
         ("POST /v1/namespaces/docs/schema HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/schema HTTP/1.1", false, false),
         ("POST /v1/namespaces/docs/shards HTTP/1.1", true, false),

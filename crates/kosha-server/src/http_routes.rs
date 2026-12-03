@@ -335,6 +335,10 @@ pub(super) fn route_inner(
         return handle_search_post_with_ns(&ns, tenant, body, state);
     }
 
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/hint_cache_warm") {
+        return crate::handle_hint_cache_warm(&ns, tenant, state);
+    }
+
     if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/flush") {
         return handle_flush_with_ns(&ns, tenant, body, state);
     }

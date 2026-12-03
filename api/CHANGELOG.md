@@ -7,6 +7,16 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.6.0]
+
+### Added
+
+- `POST /v1/namespaces/{namespace}/hint_cache_warm` (#770): start warming a
+  namespace before its first query; answers 202 with `status` `accepted` or
+  `already_hinted`.
+- Language analyzers and `stem_<language>` / `stop_<language>` filters for
+  18 Snowball languages (#804).
+
 ## [1.5.0]
 
 ### Added

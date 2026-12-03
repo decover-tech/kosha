@@ -493,9 +493,18 @@ mod tests {
         assert!(AnalyzerSpec::resolve(&["standard".into(), "stop_tamil".into()], None).is_err());
         assert!(AnalyzerSpec::resolve(&["standard".into(), "stem_klingon".into()], None).is_err());
         assert!(AnalyzerSpec::resolve(&["klingon".into()], None).is_err());
+        // `str::to_lowercase` turns a word-final `Σ` into `ς`; the list holds both.
+        assert_eq!(tokens(&["greek"], "ΤΗΣ σπίτια").len(), 1);
+        // A footer naming a language this build lacks stems as English.
+        let fallback = rust_stemmers::Stemmer::create(stem_algorithm("klingon"));
+        assert_eq!(fallback.stem("running"), "run");
         // A custom list makes `stop_<language>` valid for any stemmer language.
         let custom = ["ன".to_string()];
         assert!(AnalyzerSpec::resolve(&["tamil".into()], Some(&custom)).is_ok());
+        // ...and replaces a built-in one.
+        let own = ["chat".to_string()];
+        let french = Analyzer::new(&AnalyzerSpec::resolve(&["french".into()], Some(&own)).unwrap());
+        assert_eq!(french.analyze("le chat"), ["le"]);
     }
 
     #[test]

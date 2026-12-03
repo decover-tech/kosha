@@ -30,6 +30,9 @@ pub struct KoshaServiceExistsBody {
 pub struct KoshaServiceFlushBody {}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KoshaServiceHintCacheWarmBody {}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceIndexDocumentsBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<V1WriteCondition>,
@@ -666,6 +669,14 @@ pub struct V1HandleStripeWebhookResponse {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1HealthCheckResponse {
     /// "ok".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1HintCacheWarmResponse {
+    /// "accepted": a warm pass started. "already_hinted": one started within
+    /// the hint TTL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
 }

@@ -35,6 +35,11 @@ pub(crate) struct Warming {
     /// (#232) installs new versions on its own schedule and would hide the
     /// segments they added.
     pub observed: Mutex<HashMap<String, Arc<kosha_core::Manifest>>>,
+    /// When each namespace was last hinted (#770); a repeat within
+    /// `hint_ttl` starts no second pass.
+    pub hints: Mutex<HashMap<String, Instant>>,
+    /// `KOSHA_WARM_HINT_TTL_SECS` (default 60).
+    pub hint_ttl: Duration,
 }
 
 impl Warming {
@@ -48,11 +53,20 @@ impl Warming {
             persist: Mutex::new(PersistStatus::default()),
             boot_namespaces: Mutex::new(Vec::new()),
             observed: Mutex::new(HashMap::new()),
+            hints: Mutex::new(HashMap::new()),
+            hint_ttl: Duration::from_secs(60),
         }
     }
 
     pub fn from_env() -> Self {
-        Self::new(WarmConfig::from_env(), AccessConfig::from_env())
+        let mut warming = Self::new(WarmConfig::from_env(), AccessConfig::from_env());
+        if let Some(secs) = std::env::var("KOSHA_WARM_HINT_TTL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            warming.hint_ttl = Duration::from_secs(secs);
+        }
+        warming
     }
 }
 
@@ -913,6 +927,72 @@ impl AppState {
             kept.pop_front();
         }
         Some(report)
+    }
+
+    /// Record a warm hint for `ns` (#770): `false` when one was already
+    /// taken within the hint TTL.
+    pub(crate) fn claim_warm_hint(&self, ns: &NamespaceId) -> bool {
+        let ttl = self.warming.hint_ttl;
+        let now = Instant::now();
+        let mut hints = self.warming.hints.lock().unwrap();
+        hints.retain(|_, at| now.duration_since(*at) < ttl);
+        if hints.contains_key(&ns.0) {
+            return false;
+        }
+        hints.insert(ns.0.clone(), now);
+        true
+    }
+
+    /// Accept a warm hint: start a background [`Self::run_warm_hint`]
+    /// unless `ns` was hinted within the TTL. Returns whether it started.
+    pub(crate) fn hint_cache_warm(&self, ns: &NamespaceId) -> bool {
+        if !self.claim_warm_hint(ns) {
+            return false;
+        }
+        let Some(state) = self.self_ref.upgrade() else {
+            return false;
+        };
+        let ns = ns.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("kosha-warm-hint".into())
+            .spawn(move || {
+                state.run_warm_hint(&*state, &ns);
+            })
+        {
+            eprintln!("warn: warmup[hint]: could not start: {e}");
+        }
+        true
+    }
+
+    /// One hinted namespace's warm pass: the boot pass's plan for a single
+    /// namespace, within what is left of the warm budget. Batches take
+    /// hydration permits one at a time, so live queries interleave with it.
+    pub(crate) fn run_warm_hint(&self, storage: &dyn WarmStorage, ns: &NamespaceId) -> WarmReport {
+        if self.ingest_host.is_some() {
+            if let Err(e) = self.refresh_query_namespace(ns, false) {
+                eprintln!(
+                    "warn: warmup[hint]: '{}' manifest refresh failed: {e}",
+                    ns.0
+                );
+            }
+        }
+        let available = self
+            .warming
+            .cfg
+            .budget_bytes
+            .map(|b| b.saturating_sub(self.warming.ledger.total()));
+        let spec = WarmSpec {
+            ns: ns.clone(),
+            source: Source::Explicit,
+            only: None,
+        };
+        let report = self.run_warm_pass(storage, "hint", vec![spec], available);
+        let mut kept = self.warming.rewarms.lock().unwrap();
+        kept.push_back(report.clone());
+        while kept.len() > REWARM_REPORTS_KEPT {
+            kept.pop_front();
+        }
+        report
     }
 
     /// Write the role's warm set. Skipped while nothing is hot, so a pod

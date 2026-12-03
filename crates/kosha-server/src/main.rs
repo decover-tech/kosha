@@ -12183,6 +12183,18 @@ fn handle_flush_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppS
     handle_flush(&modified_body, state)
 }
 
+/// `POST /v1/namespaces/{ns}/hint_cache_warm` (#770): start warming the
+/// namespace on this pod in the background and answer at once.
+fn handle_hint_cache_warm(namespace: &str, tenant: &str, state: &AppState) -> String {
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    let status = if state.hint_cache_warm(&ns) {
+        "accepted"
+    } else {
+        "already_hinted"
+    };
+    json_accepted(&serde_json::json!({ "status": status }))
+}
+
 fn handle_delete_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
     let scoped_ns = tenant_namespace(tenant, namespace);
     let body_val: serde_json::Value = match serde_json::from_slice(body) {
@@ -26572,6 +26584,58 @@ mod tests {
             .iter()
             .map(|e| e.segment_id.0.clone())
             .collect()
+    }
+
+    /// A warm hint (#770) makes a namespace this replica never served local,
+    /// and a repeat within the TTL answers 202 without a second pass.
+    #[test]
+    fn warm_hint_makes_a_cold_namespace_local() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["cold"]);
+        let ns = seed_segments(&ingest, "cold", 2);
+        let query = warm_query_replica(&shared);
+        let storage = MirrorStorage::new(&ingest.data_dir, &query.data_dir, &scratch_dir("ws"));
+        let report = query.run_warm_hint(&storage, &ns);
+        assert_eq!(report.trigger, "hint");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!report.warmed.is_empty());
+        for segment in stored_segments(&shared, &ns) {
+            assert!(query.data_dir.join(&ns.0).join(&segment).exists());
+        }
+
+        assert!(query.claim_warm_hint(&ns));
+        assert!(!query.claim_warm_hint(&ns), "within the TTL");
+        let response = route(
+            "POST /v1/namespaces/cold/hint_cache_warm HTTP/1.1\r\n",
+            &HashMap::new(),
+            b"",
+            "test",
+            &query,
+        );
+        assert!(response.starts_with("HTTP/1.1 202 Accepted"), "{response}");
+        assert!(response.contains("already_hinted"), "{response}");
+    }
+
+    /// A hint is claimable again once its TTL passes, and a hint for a
+    /// namespace that does not exist warms nothing and reports why.
+    #[test]
+    fn warm_hint_ttl_and_unknown_namespace() {
+        let shared = shared_store();
+        let mut query = warm_query_replica(&shared);
+        query.warming.hint_ttl = Duration::ZERO;
+        let ns = NamespaceId("test/nope".into());
+        assert!(query.claim_warm_hint(&ns));
+        assert!(query.claim_warm_hint(&ns), "TTL elapsed");
+        let storage =
+            MirrorStorage::new(&scratch_dir("ingest"), &query.data_dir, &scratch_dir("ws"));
+        let report = query.run_warm_hint(&storage, &ns);
+        assert!(report.warmed.is_empty());
+        assert!(
+            report.errors.iter().any(|e| e.contains("test/nope")),
+            "{:?}",
+            report.errors
+        );
     }
 
     /// Acceptance (a): after a compaction publishes, the re-warm poll on a
