@@ -9132,7 +9132,7 @@ fn bare_namespace(request_line: &str, method: &str) -> Option<String> {
 
 /// Canonical schema field type names (`FieldSchema.type` in
 /// `proto/kosha/v1/kosha.proto`), by their historical enum number.
-const SCHEMA_FIELD_TYPES: [&str; 10] = [
+const SCHEMA_FIELD_TYPES: [&str; 9] = [
     "FIELD_TYPE_UNSPECIFIED",
     "FIELD_TYPE_TEXT",
     "FIELD_TYPE_KEYWORD",
@@ -9141,7 +9141,6 @@ const SCHEMA_FIELD_TYPES: [&str; 10] = [
     "FIELD_TYPE_DATE",
     "FIELD_TYPE_BOOLEAN",
     "FIELD_TYPE_VECTOR",
-    "FIELD_TYPE_GEO_POINT",
     "FIELD_TYPE_SPARSE_VECTOR",
 ];
 

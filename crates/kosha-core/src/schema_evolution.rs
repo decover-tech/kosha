@@ -43,7 +43,7 @@ use serde::Serialize;
 use crate::analysis::{EmbeddingSpec, FieldSchema, NamespaceSchema};
 
 /// Proto `FieldType` names (`proto/kosha/v1/kosha.proto`), by enum number.
-pub const FIELD_TYPE_NAMES: [&str; 10] = [
+pub const FIELD_TYPE_NAMES: [&str; 9] = [
     "FIELD_TYPE_UNSPECIFIED",
     "FIELD_TYPE_TEXT",
     "FIELD_TYPE_KEYWORD",
@@ -52,7 +52,6 @@ pub const FIELD_TYPE_NAMES: [&str; 10] = [
     "FIELD_TYPE_DATE",
     "FIELD_TYPE_BOOLEAN",
     "FIELD_TYPE_VECTOR",
-    "FIELD_TYPE_GEO_POINT",
     "FIELD_TYPE_SPARSE_VECTOR",
 ];
 
