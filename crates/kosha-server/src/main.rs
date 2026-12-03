@@ -12116,12 +12116,18 @@ fn maybe_sample_recall(
     let spawned = std::thread::Builder::new()
         .name("kosha-recall-sample".into())
         .spawn(move || {
-            let exact = handle_search_post_with_ns(
-                &namespace,
-                &tenant,
-                query.to_string().as_bytes(),
-                &state,
-            );
+            // Not through `observe_search`: the replay is not a tenant query
+            // and is neither metered nor counted in the search metrics.
+            let body = query.to_string();
+            let exact = query_pool::run_search(|| {
+                search_post_with_ns(
+                    &namespace,
+                    &tenant,
+                    body.as_bytes(),
+                    &state,
+                    &SearchObservation::default(),
+                )
+            });
             if let Some(exact) = response_doc_ids(&exact) {
                 if let Some(recall) = recall_at(&ann, &exact) {
                     let found = (recall * exact.len() as f64).round() as usize;
@@ -12316,7 +12322,7 @@ fn handle_debug_recall(namespace: &str, tenant: &str, body: &[u8], state: &AppSt
         Ok(req) => req,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid body: {e}")),
     };
-    if req.num == 0 || req.num > MAX_RECALL_QUERIES {
+    if req.queries.is_none() && (req.num == 0 || req.num > MAX_RECALL_QUERIES) {
         return api_error(
             ErrorCode::InvalidArgument,
             &format!("num must be 1..={MAX_RECALL_QUERIES}"),
@@ -12335,15 +12341,34 @@ fn handle_debug_recall(namespace: &str, tenant: &str, body: &[u8], state: &AppSt
         }
         Some(queries) => queries,
         None => {
-            if state.ingest_host.is_some() {
-                let _ = state.refresh_query_namespace(&ns, false);
+            // A sharded namespace's vectors live in its shards.
+            let mut scope = vec![ns.clone()];
+            if let Some(shards) = state.indexer.shard_count(&ns) {
+                scope.extend(kosha_core::sharding::shard_namespaces(&ns, shards));
             }
-            let Some(manifest) = state.indexer.manifest_shared(&ns) else {
+            let manifests: Vec<_> = scope
+                .into_iter()
+                .filter_map(|n| {
+                    if state.ingest_host.is_some() {
+                        let _ = state.refresh_query_namespace(&n, false);
+                    }
+                    state.indexer.manifest_shared(&n).map(|m| (n, m))
+                })
+                .collect();
+            if manifests.is_empty() {
                 return api_error(ErrorCode::NamespaceNotFound, "namespace not found");
-            };
-            state
-                .searcher
-                .sample_vectors(&ns, &manifest, &req.field, req.num)
+            }
+            let per_namespace = req.num.div_ceil(manifests.len());
+            let mut sampled: Vec<Vec<f32>> = manifests
+                .iter()
+                .flat_map(|(n, manifest)| {
+                    state
+                        .searcher
+                        .sample_vectors(n, manifest, &req.field, per_namespace)
+                })
+                .collect();
+            sampled.truncate(req.num);
+            sampled
         }
     };
     if queries.is_empty() {
@@ -12368,7 +12393,7 @@ fn handle_debug_recall(namespace: &str, tenant: &str, body: &[u8], state: &AppSt
         if let Some(filter) = &req.filter {
             knn["filter"] = filter.clone();
         }
-        let query = serde_json::json!({ "query_text": "", "knn": knn, "size": req.top_k });
+        let query = serde_json::json!({ "query_text": "", "knn": knn, "max_results": req.top_k });
         let response =
             handle_search_post_with_ns(namespace, tenant, query.to_string().as_bytes(), state);
         if !response.starts_with("HTTP/1.1 200") {
@@ -18177,6 +18202,11 @@ mod tests {
         assert_eq!(given["avg_exhaustive_count"], 5.0);
         let recall = given["avg_recall"].as_f64().unwrap();
         assert!((0.0..=1.0).contains(&recall), "{given}");
+
+        // Past the default page size of 10, and `num` is unused with `queries`.
+        let wide = ok(r#"{"field":"emb","num":0,"top_k":25,"queries":[[1,0,0,1]]}"#);
+        assert_eq!(wide["avg_exhaustive_count"], 25.0, "{wide}");
+        assert_eq!(wide["avg_ann_count"], 25.0, "{wide}");
 
         let sampled = ok(r#"{"field":"emb","num":7,"top_k":10,"num_candidates":300}"#);
         assert_eq!(sampled["queries"], 7, "{sampled}");
