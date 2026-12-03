@@ -26,8 +26,8 @@ pub mod nested;
 pub mod sharding;
 pub mod tenancy;
 pub use analysis::{
-    AnalysisConfig, AnalyzerSpec, EmbeddingSpec, FieldSchema, NamespaceSchema, SegmentAnalysis,
-    TokenFilterSpec, TokenizerKind,
+    AnalysisConfig, AnalyzerSpec, EmbeddingSpec, FieldSchema, NamespaceSchema, Pinning,
+    SegmentAnalysis, TokenFilterSpec, TokenizerKind, MAX_PINNED_REPLICAS,
 };
 pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};

@@ -297,6 +297,18 @@ pub struct NamespaceSchema {
     /// indexed regardless, so without this marker `indexed` is ignored.
     #[serde(default, skip_serializing_if = "is_false")]
     pub honours_indexed: bool,
+    /// Namespace pinning (G31, #808): dedicated query replicas that keep
+    /// the namespace fully warm. `None` = served by the shared pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<Pinning>,
+}
+
+/// Most pinned replicas one namespace may reserve.
+pub const MAX_PINNED_REPLICAS: u32 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pinning {
+    pub replicas: u32,
 }
 
 fn is_false(b: &bool) -> bool {

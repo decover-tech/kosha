@@ -569,6 +569,13 @@ struct AppState {
     /// instead of executed locally — see `is_ingest_path`/`forward_to_ingest`.
     /// `None` on the ingest pod itself, which never forwards.
     ingest_host: Option<String>,
+    /// `KOSHA_PINNED_POOL_URL` (G31, #808): the pinned query pool's
+    /// service. A shared-pool query pod forwards searches of a pinned
+    /// namespace there, and serves them itself when it is unreachable.
+    pinned_pool_url: Option<String>,
+    /// `KOSHA_QUERY_POOL=pinned`: this pod is in the pinned pool; it keeps
+    /// every pinned namespace warm and never forwards.
+    pinned_pool: bool,
     /// Built once, lazily, only when `ingest_host` is set — no cost on the
     /// ingest pod. Bounded timeout, no built-in retry: a failed forward
     /// (e.g. the ingest pod mid-`Recreate` restart) fails fast and relies on
@@ -2196,6 +2203,10 @@ impl AppState {
             .ok()
             .filter(|h| !h.is_empty() && role == role::Role::Query);
         let query_role = role == role::Role::Query;
+        let pinned_pool = std::env::var("KOSHA_QUERY_POOL").is_ok_and(|v| v.trim() == "pinned");
+        let pinned_pool_url = std::env::var("KOSHA_PINNED_POOL_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty() && query_role && !pinned_pool);
 
         // ── Writer lease (#254) ───────────────────────────────────────────
         let lease_ttl = options.writer_lease_ttl.unwrap_or_else(|| {
@@ -2606,6 +2617,8 @@ impl AppState {
             warmup_hydrate_segment_cache,
             warming: warm_run::Warming::from_env(),
             ingest_host,
+            pinned_pool_url,
+            pinned_pool,
             write_http_client,
             manifest_follow: manifest_follow::ManifestFollow::new(
                 manifest_follow::refresh_interval_from_env(),
@@ -7764,6 +7777,10 @@ fn dispatch_authenticated(
         .as_ref()
         .ok()
         .and_then(|tenant| billing::gate(state, tenant, request_line));
+    let pinned_response = match (&authentication, billing_refusal.is_none()) {
+        (Ok(tenant), true) => forward_pinned_search(state, tenant, request_line, headers, body),
+        _ => None,
+    };
     let response = match (
         &authentication,
         &state.ingest_host,
@@ -7772,6 +7789,9 @@ fn dispatch_authenticated(
         (Err(resp), _, _) => http::Response::from_raw(resp.clone()),
         (Ok(_), _, _) if billing_refusal.is_some() => {
             http::Response::from_raw(billing_refusal.unwrap_or_default())
+        }
+        (Ok(_), _, _) if pinned_response.is_some() => {
+            http::Response::from_raw(pinned_response.unwrap_or_default())
         }
         // An indexer (#254) serves only the compaction admin API.
         (Ok(_), _, _)
@@ -8630,6 +8650,62 @@ fn legacy_route(request_line: &str) -> Option<(&str, &'static str)> {
 /// request may have reached the ingest pod, `details.outcome` is
 /// `"unknown"` and `retryable` is false: the write may have been applied,
 /// so only a client that knows the operation is idempotent replays it.
+/// Searches a shared-pool pod served itself because the pinned pool was
+/// unreachable (G31, #808).
+static PINNED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const PINNED_HOP_HEADER: &str = "x-kosha-pinned-hop";
+
+/// The namespace of a `POST /v1/namespaces/{ns}/search|msearch` request.
+fn search_namespace(request_line: &str) -> Option<&str> {
+    let (method, path) = parse_method_and_path(request_line)?;
+    let rest = path.strip_prefix("/v1/namespaces/")?;
+    let rest = rest.split('?').next()?;
+    let (ns, action) = rest.split_once('/')?;
+    (method == "POST" && matches!(action, "search" | "msearch") && !ns.is_empty()).then_some(ns)
+}
+
+/// G31 (#808): on a shared-pool query pod, a search of a pinned namespace
+/// goes to the pinned pool (`KOSHA_PINNED_POOL_URL`). `None` = serve it
+/// here: not pinned, already forwarded once, or the pool is unreachable
+/// (counted in `kosha_pinned_fallback_total`).
+fn forward_pinned_search(
+    state: &AppState,
+    tenant: &str,
+    request_line: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> Option<String> {
+    let url = state.pinned_pool_url.as_deref()?;
+    let client = state.write_http_client.as_ref()?;
+    if headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(PINNED_HOP_HEADER))
+    {
+        return None;
+    }
+    let ns = NamespaceId(tenant_namespace(tenant, search_namespace(request_line)?));
+    let pinned = state
+        .indexer
+        .manifest_shared(&ns)
+        .is_some_and(|m| m.schema.as_ref().is_some_and(|s| s.pinning.is_some()));
+    if !pinned {
+        return None;
+    }
+    let mut headers = headers.clone();
+    headers.insert(PINNED_HOP_HEADER.into(), "1".into());
+    let response = forward_to_ingest(client, url, request_line, &headers, body);
+    if response.starts_with("HTTP/1.1 503") && response.contains("ingest_unreachable") {
+        PINNED_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "WARN: pinned pool {url} unreachable; serving {} on the shared pool",
+            ns.0
+        );
+        return None;
+    }
+    Some(response)
+}
+
 fn forward_to_ingest(
     client: &reqwest::blocking::Client,
     ingest_host: &str,
@@ -11851,6 +11927,13 @@ fn handle_put_schema_with_ns(
         Ok(schema) => schema,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}")),
     };
+    // Pinning is set through `/metadata`; a schema write keeps it.
+    if schema.pinning.is_none() {
+        schema.pinning = state
+            .indexer
+            .manifest_shared(&ns)
+            .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning));
+    }
     upgrade_indexed_flags(&mut schema, state.indexer.manifest_shared(&ns).as_deref());
     if let Err(e) = schema.validate_embeddings() {
         return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}"));
@@ -12025,6 +12108,100 @@ fn handle_put_shards_with_ns(
 }
 
 /// `GET /v1/namespaces/{ns}/schema` — the namespace schema, `{}` if none.
+/// The namespace's pinning (G31, #808) as `/metadata` reports it.
+fn pinning_json(pinning: Option<kosha_core::Pinning>, state: &AppState) -> serde_json::Value {
+    match pinning {
+        Some(p) => serde_json::json!({
+            "replicas": p.replicas,
+            "pool": if state.pinned_pool_url.is_some() { "pinned" } else { "unconfigured" },
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+/// `GET /v1/namespaces/{ns}/metadata` (G31, #808).
+fn handle_get_metadata_with_ns(namespace: &str, tenant: &str, state: &AppState) -> String {
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    if let Err(e) = state.ensure_query_manifest_fresh(&ns, Some(Duration::ZERO)) {
+        return search_error_response(&e);
+    }
+    match state.indexer.manifest_shared(&ns) {
+        Some(manifest) => json_ok(&serde_json::json!({
+            "namespace": namespace,
+            "pinning": pinning_json(manifest.schema.as_ref().and_then(|s| s.pinning), state),
+        })),
+        None => namespace_not_found(&ns.0),
+    }
+}
+
+/// `POST /v1/namespaces/{ns}/metadata` with `{"pinning": {"replicas": N}}`
+/// (G31, #808): reserve `N` dedicated query replicas for the namespace.
+/// `N = 0` or `"pinning": null` unpins.
+fn handle_put_metadata_with_ns(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    state: &AppState,
+) -> String {
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    let value: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return api_error(ErrorCode::InvalidArgument, "invalid JSON"),
+    };
+    let pinning = match parse_pinning(&value) {
+        Ok(pinning) => pinning,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+    let Some(manifest) = state.indexer.manifest_shared(&ns) else {
+        return namespace_not_found(&ns.0);
+    };
+    let mut schema = manifest.schema.clone().unwrap_or_default();
+    if schema.pinning != pinning {
+        schema.pinning = pinning;
+        match state.indexer.set_schema(&ns, schema) {
+            Ok(true) => {
+                if let Err(e) = state.publish_namespace(&ns) {
+                    return api_error(ErrorCode::Internal, &format!("publication failed: {e}"));
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return api_error(ErrorCode::Internal, &format!("metadata update failed: {e}"))
+            }
+        }
+    }
+    json_ok(&serde_json::json!({
+        "namespace": namespace,
+        "pinning": pinning_json(pinning, state),
+    }))
+}
+
+fn parse_pinning(body: &serde_json::Value) -> Result<Option<kosha_core::Pinning>, String> {
+    let Some(obj) = body.as_object() else {
+        return Err("body must be an object".into());
+    };
+    if let Some(key) = obj.keys().find(|k| k.as_str() != "pinning") {
+        return Err(format!("unknown metadata key {key:?}; supported: pinning"));
+    }
+    let replicas = match obj.get("pinning") {
+        None => return Err("`pinning` is required".into()),
+        Some(serde_json::Value::Null) => 0,
+        Some(p) => match p.get("replicas").and_then(serde_json::Value::as_u64) {
+            Some(n) if p.as_object().is_some_and(|o| o.len() == 1) => n,
+            _ => return Err("`pinning` must be {\"replicas\": N} or null".into()),
+        },
+    };
+    if replicas > u64::from(kosha_core::MAX_PINNED_REPLICAS) {
+        return Err(format!(
+            "pinning.replicas must be at most {}",
+            kosha_core::MAX_PINNED_REPLICAS
+        ));
+    }
+    Ok((replicas > 0).then_some(kosha_core::Pinning {
+        replicas: replicas as u32,
+    }))
+}
+
 fn handle_get_schema_with_ns(namespace: &str, tenant: &str, state: &AppState) -> String {
     let ns = NamespaceId(tenant_namespace(tenant, namespace));
     // An admin read: always confirm against the control store on a query

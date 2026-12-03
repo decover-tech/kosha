@@ -170,9 +170,9 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         let ns = crate::path_decode(ns);
         let scope = match (method, action) {
             ("POST", "search" | "msearch" | "read" | "exists" | "hint_cache_warm") => Read,
-            ("GET", "schema" | "branches" | "stats") => Read,
+            ("GET", "schema" | "branches" | "stats" | "metadata") => Read,
             ("POST", "documents" | "replace" | "flush" | "delete") => Write,
-            ("POST", "schema" | "shards") => Admin,
+            ("POST", "schema" | "shards" | "metadata") => Admin,
             ("DELETE", "branch") => Admin,
             ("POST", "branch") => return scoped(Admin, Target::PathAndBody(ns, "name")),
             _ => return Requirement::Unknown,

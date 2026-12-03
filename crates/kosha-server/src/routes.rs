@@ -191,6 +191,18 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     public(
         "POST",
+        "/v1/namespaces/{namespace}/metadata",
+        "KoshaService_PutNamespaceMetadata",
+        Write,
+    ),
+    public(
+        "GET",
+        "/v1/namespaces/{namespace}/metadata",
+        "KoshaService_GetNamespaceMetadata",
+        Read,
+    ),
+    public(
+        "POST",
         "/v1/namespaces/{namespace}/shards",
         "KoshaService_PutShards",
         Write,
