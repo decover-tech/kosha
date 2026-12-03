@@ -8385,6 +8385,14 @@ impl Searcher {
             } else {
                 knn.k
             };
+            // Euclidean (#815): a wider cosine shortlist, rescored exactly
+            // below and cut back to `keep_k`.
+            let keep_k = fetch_k;
+            let fetch_k = if knn.is_euclidean() {
+                fetch_k.max(knn.num_candidates).max(knn.k.saturating_mul(4))
+            } else {
+                fetch_k
+            };
             // `knn.num_candidates` is a WHOLE-QUERY probe budget, not a
             // per-segment one. When the query layer managed to compute a
             // global cutoff, probe only centroids inside it; the union
@@ -8731,12 +8739,30 @@ impl Searcher {
                     Vec::new()
                 }
             };
+            let knn_results = if knn.is_euclidean() && !knn_results.is_empty() {
+                let seqs: Vec<u32> = knn_results.iter().map(|&(doc_seq, _)| doc_seq).collect();
+                let exact = reader.knn_exact_scores_fetching_with(
+                    &knn.field,
+                    &knn.vector,
+                    &seqs,
+                    vector_fetch,
+                    true,
+                );
+                if exact.unavailable > 0 {
+                    knn_segment_degraded = true;
+                }
+                let mut scored = exact.scores;
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                scored
+            } else {
+                knn_results
+            };
             let knn_results = late_results
                 .unwrap_or(knn_results)
                 .into_iter()
                 // Filters and tombstones were applied inside the probe.
                 .filter(|(doc_seq, _)| reader.doc_meta(*doc_seq).is_some())
-                .take(fetch_k);
+                .take(keep_k);
             if rrf.is_some() {
                 // Hybrid: fused by rank across the namespace, never here.
                 // Merging per segment is what issue #250 was about: a
@@ -30917,6 +30943,45 @@ mod vector_column_tests {
                 Some((id.clone(), serde_json::from_str(&f.value).unwrap()))
             })
             .collect()
+    }
+
+    /// #815: `scoring: euclidean_squared` ranks by distance on the raw
+    /// vectors, where cosine ties vectors of one direction.
+    #[test]
+    fn euclidean_knn_ranks_by_raw_distance() {
+        let dir = temp_dir("euclidean");
+        let ns = NamespaceId("ns".into());
+        let docs: Vec<(String, Vec<Field>)> = [
+            ("near", vec![1.0, 0.0]),
+            ("far", vec![10.0, 0.0]),
+            ("tilted", vec![0.9, 0.1]),
+        ]
+        .into_iter()
+        .map(|(id, v)| {
+            (
+                id.to_string(),
+                vec![Field::text("body", id.to_string()), Field::vector("emb", v)],
+            )
+        })
+        .collect();
+        write_segment(&dir.join("ns"), "s1", &docs);
+        let manifest = manifest(&[("s1", 3)]);
+        let searcher = Searcher::new(dir.clone());
+        for k in [1, 3] {
+            let mut q = knn_query("emb", vec![1.0, 0.0], k);
+            q.knn.as_mut().unwrap().scoring = Some(kosha_core::KnnScoring::EuclideanSquared);
+            let r = searcher.search(&ns, &manifest, &q, None).unwrap();
+            let ids: Vec<&str> = r.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+            assert_eq!(ids, ["near", "tilted", "far"][..k]);
+            // A kNN-only hit's score is `(similarity + 1) * 10`, with
+            // similarity `1 / (1 + d²)` here.
+            assert!((r.results[0].score as f64 - 20.0).abs() < 1e-4);
+            if k == 3 {
+                let far = (1.0 / 82.0 + 1.0) * 10.0;
+                assert!((r.results[2].score as f64 - far).abs() < 1e-4);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

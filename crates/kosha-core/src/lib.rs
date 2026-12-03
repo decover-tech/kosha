@@ -4326,14 +4326,23 @@ pub enum KnnScoring {
     /// of token vectors, and the score is the sum over query tokens of the
     /// best cosine similarity against any of the document's tokens.
     LateInteraction,
+    /// Squared Euclidean distance on the raw vectors (#815): candidates
+    /// come from the cosine index and are rescored exactly from
+    /// `doc_vectors.bin`, `_score = 1 / (1 + d²)`.
+    EuclideanSquared,
 }
 
 impl KnnQuery {
+    /// Whether this query is ranked by Euclidean distance (#815).
+    pub fn is_euclidean(&self) -> bool {
+        self.scoring == Some(KnnScoring::EuclideanSquared)
+    }
+
     /// Whether this query is scored with late interaction (MaxSim).
     pub fn is_late_interaction(&self) -> bool {
         match self.scoring {
             Some(KnnScoring::LateInteraction) => true,
-            Some(KnnScoring::Cosine) => false,
+            Some(KnnScoring::Cosine | KnnScoring::EuclideanSquared) => false,
             None => self.vectors.is_some(),
         }
     }
@@ -4366,7 +4375,11 @@ impl KnnQuery {
         if self.vectors.is_some() && !self.vector.is_empty() {
             return Err("knn takes either vector or vectors, not both".into());
         }
-        if self.scoring == Some(KnnScoring::Cosine) && self.vectors.is_some() {
+        if matches!(
+            self.scoring,
+            Some(KnnScoring::Cosine | KnnScoring::EuclideanSquared)
+        ) && self.vectors.is_some()
+        {
             return Err(
                 "knn.vectors is a bag of token vectors and needs scoring \"late_interaction\""
                     .into(),
@@ -7895,5 +7908,25 @@ mod multi_rrf_validation {
         .validate()
         .unwrap_err();
         assert!(err.to_string().contains("queries[0]"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod euclidean_knn_tests {
+    use super::*;
+
+    #[test]
+    fn euclidean_scoring_parses_and_validates() {
+        let q: KnnQuery = serde_json::from_value(serde_json::json!({
+            "field": "v", "vector": [1.0, 0.0], "k": 3, "scoring": "euclidean_squared"
+        }))
+        .unwrap();
+        assert!(q.is_euclidean() && !q.is_late_interaction());
+        assert!(q.validate().is_ok());
+        let bag: KnnQuery = serde_json::from_value(serde_json::json!({
+            "field": "v", "vectors": [[1.0]], "scoring": "euclidean_squared"
+        }))
+        .unwrap();
+        assert!(bag.validate().is_err());
     }
 }

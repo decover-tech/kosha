@@ -1127,10 +1127,11 @@
             "type": "string"
           },
           "scoring": {
-            "description": "\"cosine\" (default) or \"late_interaction\".",
+            "description": "\"cosine\" (default), \"late_interaction\" or \"euclidean_squared\".",
             "enum": [
               "cosine",
-              "late_interaction"
+              "late_interaction",
+              "euclidean_squared"
             ],
             "type": "string"
           },

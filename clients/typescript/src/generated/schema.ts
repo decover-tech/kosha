@@ -1203,10 +1203,10 @@ export interface components {
             /** @description Text the server embeds into `vector`. */
             query_text?: string;
             /**
-             * @description "cosine" (default) or "late_interaction".
+             * @description "cosine" (default), "late_interaction" or "euclidean_squared".
              * @enum {string}
              */
-            scoring?: "cosine" | "late_interaction";
+            scoring?: "cosine" | "late_interaction" | "euclidean_squared";
             /**
              * @description The query vector. Omit it and set `query_text` to have the server
              *     embed the text with the field's schema model (#209).

@@ -4031,11 +4031,12 @@ message KnnQuery {
   // Late-interaction (multi-vector) query vectors: an array of arrays of
   // numbers.
   google.protobuf.Value vectors = 6;
-  // "cosine" (default) or "late_interaction".
+  // "cosine" (default), "late_interaction" or "euclidean_squared".
   optional string scoring = 7 [(grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
     enum: [
       "cosine",
-      "late_interaction"
+      "late_interaction",
+      "euclidean_squared"
     ]
   }];
   // Text the server embeds into `vector`.

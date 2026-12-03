@@ -26,6 +26,9 @@ Sections: Added, Changed, Deprecated, Removed.
   1024 bytes are a 400.
 - `cjk` analyzer (#814): bigrams Chinese, Japanese and Korean text; other
   scripts split like `standard@2`.
+- `knn.scoring: "euclidean_squared"` (#815): kNN ranked by squared
+  Euclidean distance on the raw vectors, similarity `1 / (1 + d²)`;
+  candidates from the cosine index, rescored exactly.
 
 ### Changed
 
