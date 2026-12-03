@@ -5203,6 +5203,9 @@ impl Searcher {
         let Some(knn) = &query.knn else {
             return HashSet::new();
         };
+        if knn.exact {
+            return HashSet::new();
+        }
         // Centroid routing picks segments by distance alone; a filter can put
         // its only passing documents anywhere.
         if knn.is_late_interaction() || knn.filter.is_some() || query.filter.is_some() {
@@ -9031,8 +9034,18 @@ impl Searcher {
         if n == 0 || manifest.segments.is_empty() {
             return out;
         }
-        let per_segment = n.div_ceil(manifest.segments.len());
-        for entry in &manifest.segments {
+        // Spread the quota over every segment, a stride of them when there
+        // are more segments than samples.
+        let segments = manifest.segments.len();
+        let picked: Vec<_> = if segments > n {
+            (0..n)
+                .map(|i| &manifest.segments[i * segments / n])
+                .collect()
+        } else {
+            manifest.segments.iter().collect()
+        };
+        let per_segment = n.div_ceil(picked.len());
+        for entry in picked {
             let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
             let Ok(reader) = self.open_segment(
                 &namespace.0,
@@ -9047,7 +9060,7 @@ impl Searcher {
             };
             let docs = reader.doc_count() as usize;
             let step = (docs / per_segment).max(1);
-            for seq in (0..docs).step_by(step) {
+            for seq in (0..docs).step_by(step).take(per_segment) {
                 if out.len() == n {
                     return out;
                 }
