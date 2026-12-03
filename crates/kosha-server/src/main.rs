@@ -11794,6 +11794,11 @@ fn handle_index_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppS
 /// `documents` rows, so everything after parsing is the row path. A `null`
 /// cell leaves that field out of its document. A body without `columns`
 /// is returned unchanged.
+/// Upper bound on the row form of a columnar upsert (see
+/// [`columns_to_documents`]).
+const COLUMNAR_EXPANDED_MAX_BYTES: usize = 64 << 20;
+const COLUMNAR_CELL_OVERHEAD: usize = 48;
+
 fn columns_to_documents(mut body: serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
     let Some(obj) = body.as_object_mut() else {
@@ -11850,6 +11855,26 @@ fn columns_to_documents(mut body: serde_json::Value) -> Result<serde_json::Value
     }
     if let Some(name) = types.keys().find(|name| !columns.contains_key(*name)) {
         return Err(format!("`types` names {name:?}, which is not a column"));
+    }
+    // Each cell becomes an object repeating its column's name and type, so
+    // a body under the request limit could expand many times over; bound
+    // the rows before building them.
+    let expanded: usize = fields
+        .iter()
+        .map(|(name, field_type, values)| {
+            let overhead = name.len() + field_type.len() + COLUMNAR_CELL_OVERHEAD;
+            values
+                .iter()
+                .filter(|v| !v.is_null())
+                .map(|v| overhead + v.as_str().map_or(16, str::len))
+                .sum::<usize>()
+        })
+        .sum();
+    if expanded > COLUMNAR_EXPANDED_MAX_BYTES {
+        return Err(format!(
+            "`columns` expands to about {expanded} bytes of documents, over the \
+             {COLUMNAR_EXPANDED_MAX_BYTES}-byte limit; split the request"
+        ));
     }
     let documents: Vec<Value> = (0..rows)
         .map(|row| {
@@ -25920,6 +25945,21 @@ mod tests {
             Ok(serde_json::from_str(body).unwrap())
         }));
         (ingest, query)
+    }
+
+    #[test]
+    fn columnar_upsert_bounds_expansion() {
+        let rows = 70_000;
+        let name = "n".repeat(1_000);
+        let body = serde_json::json!({
+            "columns": {
+                "id": (0..rows).map(|i| i.to_string()).collect::<Vec<_>>(),
+                name.clone(): vec![0; rows],
+            },
+            "types": {name: "Integer"},
+        });
+        let err = columns_to_documents(body).unwrap_err();
+        assert!(err.contains("split the request"), "{err}");
     }
 
     #[test]
