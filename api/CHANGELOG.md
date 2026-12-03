@@ -31,8 +31,8 @@ Sections: Added, Changed, Deprecated, Removed.
 - Non-string ids and `Uuid` fields (#825): a document `id` may be a
   non-negative integer, stored as its decimal string (`1` and `"1"` are the
   same document). `field_type: "Uuid"` values are validated and stored as
-  canonical lowercase hyphenated `Keyword`s, so `term` filters match any
-  input form. `uint` and `bytes` types are not implemented yet.
+  canonical lowercase hyphenated `Keyword`s; `term`/`terms` filters must
+  use that canonical form. `uint` and `bytes` types are not implemented yet.
 
 ## [1.5.0]
 

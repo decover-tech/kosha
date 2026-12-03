@@ -529,8 +529,8 @@ pub enum FieldType {
     /// where `geo_distance` filters and geo decays read it.
     GeoPoint,
     /// A UUID (#825). Accepted on writes only: canonicalized to lowercase
-    /// hyphenated form and stored as a `Keyword`, so `term`/`terms`
-    /// filters match it whatever case or hyphenation the client sends.
+    /// hyphenated form and stored as a `Keyword`. Filters compare it as a
+    /// keyword, so `term`/`terms` must use that canonical form.
     Uuid,
 }
 
