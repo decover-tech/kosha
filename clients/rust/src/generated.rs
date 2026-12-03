@@ -706,7 +706,7 @@ pub struct V1KnnQuery {
     /// Text the server embeds into `vector`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_text: Option<String>,
-    /// "cosine" (default) or "late_interaction".
+    /// "cosine" (default), "late_interaction" or "euclidean_squared".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoring: Option<String>,
     /// The query vector. Omit it and set `query_text` to have the server
@@ -1342,6 +1342,7 @@ pub const V1_FIELD_FIELD_TYPE_VECTOR: &str = "Vector";
 pub const V1_FIELD_FIELD_TYPE_GEO_POINT: &str = "GeoPoint";
 pub const V1_KNN_QUERY_SCORING_COSINE: &str = "cosine";
 pub const V1_KNN_QUERY_SCORING_LATE_INTERACTION: &str = "late_interaction";
+pub const V1_KNN_QUERY_SCORING_EUCLIDEAN_SQUARED: &str = "euclidean_squared";
 pub const V1_NAMESPACE_SCHEMA_DEFAULT_OPERATOR_AND: &str = "and";
 pub const V1_NAMESPACE_SCHEMA_DEFAULT_OPERATOR_OR: &str = "or";
 pub const V1_SEARCH_REQUEST_CONSISTENCY_STRONG: &str = "strong";

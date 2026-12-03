@@ -98,8 +98,9 @@ const (
 
 // Defines values for V1KnnQueryScoring.
 const (
-	V1KnnQueryScoringCosine          V1KnnQueryScoring = "cosine"
-	V1KnnQueryScoringLateInteraction V1KnnQueryScoring = "late_interaction"
+	V1KnnQueryScoringCosine           V1KnnQueryScoring = "cosine"
+	V1KnnQueryScoringEuclideanSquared V1KnnQueryScoring = "euclidean_squared"
+	V1KnnQueryScoringLateInteraction  V1KnnQueryScoring = "late_interaction"
 )
 
 // Defines values for V1NamespaceSchemaDefaultOperator.
@@ -819,7 +820,7 @@ type V1KnnQuery struct {
 	// QueryText Text the server embeds into `vector`.
 	QueryText *string `json:"query_text,omitempty"`
 
-	// Scoring "cosine" (default) or "late_interaction".
+	// Scoring "cosine" (default), "late_interaction" or "euclidean_squared".
 	Scoring *V1KnnQueryScoring `json:"scoring,omitempty"`
 
 	// Vector The query vector. Omit it and set `query_text` to have the server
@@ -831,7 +832,7 @@ type V1KnnQuery struct {
 	Vectors interface{} `json:"vectors,omitempty"`
 }
 
-// V1KnnQueryScoring "cosine" (default) or "late_interaction".
+// V1KnnQueryScoring "cosine" (default), "late_interaction" or "euclidean_squared".
 type V1KnnQueryScoring string
 
 // V1LimitPer defines model for v1LimitPer.
