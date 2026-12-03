@@ -339,7 +339,11 @@ fn cjk_tokens(text: &str) -> Vec<String> {
                 run_end = at + len;
             } else {
                 flush(&mut run, &mut out);
-                out.push(piece.to_string());
+                // A UAX #29 mid-word mark (`서울’Jazz`) is left at the cut.
+                let piece = piece.trim_matches(|c: char| !c.is_alphanumeric());
+                if !piece.is_empty() {
+                    out.push(piece.to_string());
+                }
             }
             at += len;
             rest = tail;
@@ -560,6 +564,7 @@ mod tests {
             ["naïve", "café", "東京"]
         );
         assert_eq!(tokens(&["cjk"], "時々"), ["時々"]);
+        assert_eq!(tokens(&["cjk"], "서울’Jazz"), ["서울", "jazz"]);
         let analyzer = Analyzer::new(&spec(&["cjk"]));
         let doc = analyzer.analyze_with_positions("私は東京都に住む");
         assert!(doc.windows(2).all(|w| w[1].1 == w[0].1 + 1), "{doc:?}");
