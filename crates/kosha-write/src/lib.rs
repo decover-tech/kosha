@@ -1,4 +1,5 @@
 pub mod compaction;
+mod id_index;
 pub mod object_wal;
 pub mod wal;
 pub mod write_stats;
@@ -25,6 +26,7 @@ use kosha_core::{
 use kosha_segment::SegmentWriter;
 
 use compaction::select_merge_inputs;
+use id_index::IdIndex;
 
 #[derive(Clone)]
 struct NamespaceBuffer {
@@ -59,7 +61,9 @@ struct NamespaceState {
     tombstones: HashMap<SegmentId, HashSet<u32>>,
     /// Lazy map of doc_id → flushed (segment, seq) locations.
     /// Built on first `/exists` call; invalidated across replace/compact/restore.
-    id_index: Option<HashMap<DocumentId, Vec<(SegmentId, u32)>>>,
+    /// Shared (`Arc`) so a state snapshot does not copy it: it holds every
+    /// flushed id of the namespace (#785).
+    id_index: Option<Arc<IdIndex>>,
     /// True once a manifest has been created or restored for this namespace.
     /// Distinguishes "unknown namespace" from "empty namespace".
     known: bool,
@@ -1072,14 +1076,11 @@ impl Indexer {
                 if found.contains(id) {
                     continue;
                 }
-                let Some(locs) = index.get(id) else {
-                    continue;
-                };
-                let alive = locs.iter().any(|(seg, seq)| {
+                let alive = index.get(id).any(|(seg, seq)| {
                     !state
                         .tombstones
                         .get(seg)
-                        .is_some_and(|set| set.contains(seq))
+                        .is_some_and(|set| set.contains(&seq))
                 });
                 if alive {
                     found.insert(id.clone());
@@ -1189,7 +1190,7 @@ impl Indexer {
                         Vec::new(),
                     )
                 });
-                entry.1.push((id.clone(), *seq));
+                entry.1.push((id.clone(), seq));
             }
         }
 
@@ -1243,6 +1244,88 @@ impl Indexer {
         Ok(found)
     }
 
+    /// The `(segment, dir)` pairs an id index over `state` must cover, in
+    /// manifest order (empty for an unknown namespace).
+    fn id_index_segments(
+        state: &NamespaceState,
+        namespace: &NamespaceId,
+        data_dir: &Path,
+    ) -> Vec<(SegmentId, PathBuf)> {
+        if !state.known {
+            return Vec::new();
+        }
+        state
+            .manifest
+            .segments
+            .iter()
+            .map(|entry| {
+                (
+                    entry.segment_id.clone(),
+                    state
+                        .manifest
+                        .segment_dir(data_dir, namespace, &entry.segment_id),
+                )
+            })
+            .collect()
+    }
+
+    /// Add `segments`' flushed ids to `index`, in manifest order. Segments
+    /// are read on a few threads at a time (a cold namespace can have
+    /// hundreds), then inserted in order so each id's newest location stays
+    /// last.
+    fn index_segments(
+        index: &mut IdIndex,
+        segments: &[(SegmentId, PathBuf)],
+    ) -> Result<(), KoshaError> {
+        type SegmentIds = Vec<(Box<str>, u32)>;
+        fn read(dir: &Path, id: &SegmentId) -> Result<SegmentIds, KoshaError> {
+            if !dir.exists() {
+                return Err(KoshaError::SegmentNotFound(id.clone()));
+            }
+            let reader = kosha_segment::SegmentReader::open_with_options(dir.to_path_buf(), false)?;
+            Ok(reader
+                .iter_doc_meta()
+                .map(|meta| (Box::<str>::from(meta.doc_id), meta.doc_seq))
+                .collect())
+        }
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        // Bounded batches: each holds its segments' ids twice (read, then
+        // inserted) only until the batch is folded in.
+        for batch in segments.chunks(threads * 4) {
+            let read_batch: Vec<Result<SegmentIds, KoshaError>> = if batch.len() == 1 {
+                vec![read(&batch[0].1, &batch[0].0)]
+            } else {
+                std::thread::scope(|scope| {
+                    let per = batch.len().div_ceil(threads);
+                    let handles: Vec<_> = batch
+                        .chunks(per)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                chunk
+                                    .iter()
+                                    .map(|(id, dir)| read(dir, id))
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().expect("id index reader thread panicked"))
+                        .collect()
+                })
+            };
+            for ((segment, _), ids) in batch.iter().zip(read_batch) {
+                let ids = ids?;
+                index.reserve(ids.len());
+                index.push_segment(segment, ids.iter().map(|(id, seq)| (&**id, *seq)));
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_id_index_in(
         state: &mut NamespaceState,
         namespace: &NamespaceId,
@@ -1251,46 +1334,64 @@ impl Indexer {
         if state.id_index.is_some() {
             return Ok(());
         }
-        let mut index: HashMap<DocumentId, Vec<(SegmentId, u32)>> = HashMap::new();
-        if state.known {
-            for entry in &state.manifest.segments {
-                let seg_dir = state
-                    .manifest
-                    .segment_dir(data_dir, namespace, &entry.segment_id);
-                if !seg_dir.exists() {
-                    return Err(KoshaError::SegmentNotFound(entry.segment_id.clone()));
-                }
-                let reader = kosha_segment::SegmentReader::open_with_options(seg_dir, false)?;
-                for meta in reader.iter_doc_meta() {
-                    index
-                        .entry(DocumentId(meta.doc_id.to_owned()))
-                        .or_default()
-                        .push((entry.segment_id.clone(), meta.doc_seq));
-                }
-            }
-        }
-        state.id_index = Some(index);
+        let mut index = IdIndex::new();
+        Self::index_segments(
+            &mut index,
+            &Self::id_index_segments(state, namespace, data_dir),
+        )?;
+        state.id_index = Some(Arc::new(index));
         Ok(())
     }
 
+    /// Build the namespace's id index without holding its state lock.
+    ///
+    /// A cold namespace with hundreds of segments takes a while to index, and
+    /// flushes keep adding segments meanwhile. Rather than starting over
+    /// whenever the manifest moved (which could repeat indefinitely under a
+    /// steady write load), index just the segments that appeared since; a
+    /// rebuild is needed only when one the index covers went away (a
+    /// compaction or replace swapped it out).
     fn ensure_id_index(
         &self,
         namespace: &NamespaceId,
         handle: &NamespaceHandle,
     ) -> Result<(), KoshaError> {
-        loop {
-            let mut snapshot = {
+        'rebuild: loop {
+            let segments = {
                 let state = handle.state.lock().unwrap();
                 if state.id_index.is_some() {
                     return Ok(());
                 }
-                state.clone()
+                Self::id_index_segments(&state, namespace, &self.data_dir)
             };
-            Self::ensure_id_index_in(&mut snapshot, namespace, &self.data_dir)?;
-            let mut state = handle.state.lock().unwrap();
-            if state.manifest.version == snapshot.manifest.version {
-                state.id_index = snapshot.id_index;
-                return Ok(());
+            let mut covered: HashSet<SegmentId> = HashSet::with_capacity(segments.len());
+            let mut index = IdIndex::new();
+            Self::index_segments(&mut index, &segments)?;
+            covered.extend(segments.into_iter().map(|(id, _)| id));
+            loop {
+                let missing = {
+                    let mut state = handle.state.lock().unwrap();
+                    if state.id_index.is_some() {
+                        return Ok(());
+                    }
+                    let current = Self::id_index_segments(&state, namespace, &self.data_dir);
+                    let current_ids: HashSet<&SegmentId> =
+                        current.iter().map(|(id, _)| id).collect();
+                    if covered.iter().any(|id| !current_ids.contains(id)) {
+                        continue 'rebuild;
+                    }
+                    let missing: Vec<(SegmentId, PathBuf)> = current
+                        .into_iter()
+                        .filter(|(id, _)| !covered.contains(id))
+                        .collect();
+                    if missing.is_empty() {
+                        state.id_index = Some(Arc::new(index));
+                        return Ok(());
+                    }
+                    missing
+                };
+                Self::index_segments(&mut index, &missing)?;
+                covered.extend(missing.into_iter().map(|(id, _)| id));
             }
         }
     }
@@ -1299,11 +1400,12 @@ impl Indexer {
         let Some(index) = state.id_index.as_mut() else {
             return;
         };
+        // Copy-on-write: only copies when a snapshot holds the same index at
+        // this moment, which is what every snapshot used to pay.
+        let index = Arc::make_mut(index);
+        index.reserve(docs.len());
         for (seq, doc) in docs.iter().enumerate() {
-            index
-                .entry(doc.id.clone())
-                .or_default()
-                .push((seg_id.clone(), seq as u32));
+            index.push(&doc.id.0, seg_id, seq as u32);
         }
     }
 
@@ -1713,18 +1815,16 @@ impl Indexer {
     fn live_upsert_locations<'a>(
         snapshot: &'a NamespaceState,
         id: &DocumentId,
-    ) -> impl DoubleEndedIterator<Item = &'a (SegmentId, u32)> {
+    ) -> impl DoubleEndedIterator<Item = (&'a SegmentId, u32)> {
         snapshot
             .id_index
             .as_ref()
             .unwrap()
             .get(id)
-            .into_iter()
-            .flatten()
             .filter(|(seg, seq)| {
                 !snapshot
                     .tombstones
-                    .get(seg)
+                    .get(*seg)
                     .is_some_and(|ids| ids.contains(seq))
             })
     }
@@ -1734,7 +1834,7 @@ impl Indexer {
         namespace: &NamespaceId,
         snapshot: &NamespaceState,
         doc: &mut Document,
-        latest: Option<&(SegmentId, u32)>,
+        latest: Option<(&SegmentId, u32)>,
     ) -> Result<(), KoshaError> {
         let buffered = snapshot
             .buffer
@@ -1748,7 +1848,7 @@ impl Indexer {
                 .segment_dir(&self.data_dir, namespace, seg);
             let reader = kosha_segment::SegmentReader::open_with_options(path, false)?;
             reader
-                .doc_record_full(*seq)?
+                .doc_record_full(seq)?
                 .ok_or_else(|| KoshaError::NotFound("replacement document missing".into()))?
                 .fields
         } else {
@@ -1801,9 +1901,17 @@ impl Indexer {
         let mut replacements = Vec::with_capacity(count);
         for mut doc in documents {
             let from = locations.len();
-            locations.extend(Self::live_upsert_locations(&snapshot, &doc.id).cloned());
+            locations.extend(
+                Self::live_upsert_locations(&snapshot, &doc.id)
+                    .map(|(seg, seq)| (seg.clone(), seq)),
+            );
             if merge {
-                self.merge_replacement(&namespace, &snapshot, &mut doc, locations[from..].last())?;
+                self.merge_replacement(
+                    &namespace,
+                    &snapshot,
+                    &mut doc,
+                    locations[from..].last().map(|(seg, seq)| (seg, *seq)),
+                )?;
             }
             replacements.push(doc);
         }
@@ -1885,9 +1993,9 @@ impl Indexer {
         }
         let mut changes: HashMap<SegmentId, HashSet<u32>> = HashMap::new();
         for id in ids {
-            if let Some(locs) = snapshot.id_index.as_ref().and_then(|index| index.get(&id)) {
-                for (segment, seq) in locs {
-                    changes.entry(segment.clone()).or_default().insert(*seq);
+            if let Some(index) = snapshot.id_index.as_ref() {
+                for (segment, seq) in index.get(&id) {
+                    changes.entry(segment.clone()).or_default().insert(seq);
                 }
             }
         }
@@ -1927,13 +2035,11 @@ impl Indexer {
             return Ok(false);
         };
         Ok(ids.iter().any(|id| {
-            index.get(id).is_some_and(|locs| {
-                locs.iter().any(|(seg, seq)| {
-                    !state
-                        .tombstones
-                        .get(seg)
-                        .is_some_and(|set| set.contains(seq))
-                })
+            index.get(id).any(|(seg, seq)| {
+                !state
+                    .tombstones
+                    .get(seg)
+                    .is_some_and(|set| set.contains(&seq))
             })
         }))
     }
@@ -2202,18 +2308,16 @@ impl Indexer {
                 Self::ensure_id_index_in(&mut state, namespace, &self.data_dir)?;
                 if let Some(index) = state.id_index.as_ref() {
                     for id in &state.flushing_ids {
-                        if let Some(locs) = index.get(id) {
-                            for (seg, seq) in locs {
-                                let dead = state
-                                    .tombstones
-                                    .get(seg)
-                                    .is_some_and(|set| set.contains(seq));
-                                if !dead {
-                                    upsert_tombstones
-                                        .entry(seg.clone())
-                                        .or_default()
-                                        .insert(*seq);
-                                }
+                        for (seg, seq) in index.get(id) {
+                            let dead = state
+                                .tombstones
+                                .get(seg)
+                                .is_some_and(|set| set.contains(&seq));
+                            if !dead {
+                                upsert_tombstones
+                                    .entry(seg.clone())
+                                    .or_default()
+                                    .insert(seq);
                             }
                         }
                     }
@@ -3921,13 +4025,13 @@ impl Indexer {
                         .collect();
                     let mut masked: HashMap<SegmentId, Vec<u32>> = HashMap::new();
                     for id in upserted.iter().copied().chain(deleted_ids.iter()) {
-                        for (segment, seq) in index.get(id).into_iter().flatten() {
+                        for (segment, seq) in index.get(id) {
                             let dead = state
                                 .tombstones
                                 .get(segment)
-                                .is_some_and(|set| set.contains(seq));
+                                .is_some_and(|set| set.contains(&seq));
                             if listed.contains(segment) && !dead {
-                                masked.entry(segment.clone()).or_default().push(*seq);
+                                masked.entry(segment.clone()).or_default().push(seq);
                             }
                         }
                     }
