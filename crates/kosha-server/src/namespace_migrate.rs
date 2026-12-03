@@ -633,6 +633,7 @@ mod s3_objects {
         fn delete(&self, paths: &[String]) -> Result<usize, String> {
             use aws_sdk_s3::types::{Delete, ObjectIdentifier};
             let client = self.s3.client().clone();
+            let gcs = self.s3.is_gcs();
             let bucket = self.s3.bucket().to_owned();
             let keys: Vec<String> = paths.iter().map(|p| self.s3.s3_key(p)).collect();
             self.rt.block_on(async move {
@@ -648,22 +649,9 @@ mod s3_objects {
                         .quiet(true)
                         .build()
                         .map_err(|e| format!("delete batch: {e}"))?;
-                    let out = client
-                        .delete_objects()
-                        .bucket(&bucket)
-                        .delete(delete)
-                        .send()
+                    let out = crate::s3_storage::send_delete(&client, &bucket, delete, gcs)
                         .await
-                        .map_err(|e| {
-                            format!(
-                                "delete_objects: {}",
-                                crate::s3_storage::log_s3_error(
-                                    "delete_objects",
-                                    batch.first().map_or("-", String::as_str),
-                                    &e
-                                )
-                            )
-                        })?;
+                        .map_err(|e| format!("delete_objects: {}", e))?;
                     if let Some(err) = out.errors().first() {
                         return Err(format!(
                             "delete_objects: {} of {} failed, first {}: {}",

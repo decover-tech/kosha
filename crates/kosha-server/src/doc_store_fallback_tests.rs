@@ -247,6 +247,7 @@ fn cold_query_node(s3: &FakeS3, manifest: kosha_core::Manifest) -> AppState {
 pub(super) fn cold_node(s3: &FakeS3, ns: &str, manifest: kosha_core::Manifest) -> AppState {
     let mut state = AppState::new(temp_dir("query"));
     let cfg = s3_storage::S3Config {
+        gcs: false,
         bucket: BUCKET.into(),
         prefix: String::new(),
         endpoint: Some(s3.endpoint.clone()),
