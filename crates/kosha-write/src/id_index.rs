@@ -1,0 +1,194 @@
+//! Compact map of document id → flushed `(segment, doc_seq)` locations.
+//!
+//! A writer pod keeps one per namespace it writes, to tell an upsert of an
+//! id it already flushed from a plain append (DESIGN.md §7.1). It holds
+//! every flushed id of the namespace, so its size follows the corpus, not
+//! the write rate: a bulk load of a ~62M-document namespace has to fit it
+//! next to everything else on the ingest pod (#785).
+//!
+//! The previous `HashMap<DocumentId, Vec<(SegmentId, u32)>>` cost about
+//! 200–280 bytes per document: an owned `String` key, a one-element `Vec`
+//! per id, and a fresh copy of the segment id `String` in every location.
+//! This keeps the same semantics in roughly a third of that:
+//!
+//! - segment ids are interned once per segment and locations refer to them
+//!   by a `u32` ordinal;
+//! - keys are `Box<str>` (no spare capacity);
+//! - the common single location is stored inline, and only ids flushed more
+//!   than once (upserts) spill to a heap slice.
+//!
+//! [`IdIndex`] is cheap to share: the namespace state holds it in an `Arc`,
+//! so cloning a state for a snapshot no longer copies the whole index.
+
+use std::collections::HashMap;
+
+use kosha_core::{DocumentId, SegmentId};
+
+/// A `(segment ordinal, doc_seq)` location.
+type Loc = (u32, u32);
+
+/// One id's flushed locations, oldest first.
+#[derive(Clone, Debug)]
+// `Box<Vec>` keeps the enum at 16 bytes (a bare `Vec` or `Box<[_]>` makes it
+// 24 or 32): it is stored once per document, and only upserted ids spill.
+#[allow(clippy::box_collection)]
+enum Locs {
+    One(u32, u32),
+    Many(Box<Vec<Loc>>),
+}
+
+impl Locs {
+    fn push(&mut self, seg: u32, seq: u32) {
+        match self {
+            Locs::One(s0, q0) => {
+                *self = Locs::Many(Box::new(vec![(*s0, *q0), (seg, seq)]));
+            }
+            Locs::Many(v) => v.push((seg, seq)),
+        }
+    }
+}
+
+/// Document id → flushed `(segment, doc_seq)` locations of one namespace.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct IdIndex {
+    segments: Vec<SegmentId>,
+    ordinals: HashMap<SegmentId, u32>,
+    map: HashMap<Box<str>, Locs>,
+}
+
+impl IdIndex {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of distinct ids.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn ordinal(&mut self, segment: &SegmentId) -> u32 {
+        if let Some(&ord) = self.ordinals.get(segment) {
+            return ord;
+        }
+        let ord = u32::try_from(self.segments.len()).expect("fewer than 2^32 segments");
+        self.segments.push(segment.clone());
+        self.ordinals.insert(segment.clone(), ord);
+        ord
+    }
+
+    /// Reserve room for about `additional` more ids.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+    }
+
+    /// Record that `id` was flushed to `segment` at `seq` (newest last).
+    pub(crate) fn push(&mut self, id: &str, segment: &SegmentId, seq: u32) {
+        let seg = self.ordinal(segment);
+        match self.map.get_mut(id) {
+            Some(locs) => locs.push(seg, seq),
+            None => {
+                self.map.insert(id.into(), Locs::One(seg, seq));
+            }
+        }
+    }
+
+    /// Record a whole segment's ids, in doc_seq order.
+    pub(crate) fn push_segment<'a>(
+        &mut self,
+        segment: &SegmentId,
+        ids: impl IntoIterator<Item = (&'a str, u32)>,
+    ) {
+        let seg = self.ordinal(segment);
+        for (id, seq) in ids {
+            match self.map.get_mut(id) {
+                Some(locs) => locs.push(seg, seq),
+                None => {
+                    self.map.insert(id.into(), Locs::One(seg, seq));
+                }
+            }
+        }
+    }
+
+    /// `id`'s flushed locations, oldest first. Empty when it was never
+    /// flushed (or the index predates the flush).
+    pub(crate) fn get<'a>(
+        &'a self,
+        id: &DocumentId,
+    ) -> impl DoubleEndedIterator<Item = (&'a SegmentId, u32)> + 'a {
+        let (one, many): (Option<Loc>, &'a [Loc]) = match self.map.get(id.0.as_str()) {
+            None => (None, &[]),
+            Some(Locs::One(seg, seq)) => (Some((*seg, *seq)), &[]),
+            Some(Locs::Many(v)) => (None, v.as_slice()),
+        };
+        one.into_iter()
+            .chain(many.iter().copied())
+            .map(move |(seg, seq)| (&self.segments[seg as usize], seq))
+    }
+
+    /// Whether `id` has any flushed location.
+    #[cfg(test)]
+    pub(crate) fn contains(&self, id: &DocumentId) -> bool {
+        self.map.contains_key(id.0.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(s: &str) -> SegmentId {
+        SegmentId(s.into())
+    }
+
+    fn doc(s: &str) -> DocumentId {
+        DocumentId(s.into())
+    }
+
+    #[test]
+    fn single_and_repeated_locations_keep_flush_order() {
+        let mut index = IdIndex::new();
+        index.push("a", &seg("s1"), 0);
+        index.push("b", &seg("s1"), 1);
+        index.push("a", &seg("s2"), 7);
+        index.push("a", &seg("s3"), 2);
+
+        let a: Vec<_> = index
+            .get(&doc("a"))
+            .map(|(s, q)| (s.0.clone(), q))
+            .collect();
+        assert_eq!(
+            a,
+            vec![("s1".into(), 0), ("s2".into(), 7), ("s3".into(), 2)]
+        );
+        let b: Vec<_> = index
+            .get(&doc("b"))
+            .map(|(s, q)| (s.0.clone(), q))
+            .collect();
+        assert_eq!(b, vec![("s1".into(), 1)]);
+        assert_eq!(index.get(&doc("missing")).count(), 0);
+        assert_eq!(index.len(), 2);
+        assert!(index.contains(&doc("a")) && !index.contains(&doc("missing")));
+    }
+
+    #[test]
+    fn newest_location_is_last_from_both_ends() {
+        let mut index = IdIndex::new();
+        index.push_segment(&seg("s1"), [("x", 3), ("y", 4)]);
+        index.push_segment(&seg("s2"), [("x", 0)]);
+        let newest = index.get(&doc("x")).next_back().unwrap();
+        assert_eq!((newest.0 .0.as_str(), newest.1), ("s2", 0));
+        let newest_y = index.get(&doc("y")).next_back().unwrap();
+        assert_eq!((newest_y.0 .0.as_str(), newest_y.1), ("s1", 4));
+    }
+
+    #[test]
+    fn segment_ids_are_interned_once() {
+        let mut index = IdIndex::new();
+        for i in 0..1000u32 {
+            index.push(&format!("id-{i}"), &seg("only"), i);
+        }
+        assert_eq!(index.segments.len(), 1);
+        assert_eq!(std::mem::size_of::<Locs>(), 16);
+    }
+}
