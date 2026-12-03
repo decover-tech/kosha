@@ -16,6 +16,10 @@ Sections: Added, Changed, Deprecated, Removed.
   bulk loaders that accept eventual consistency.
 - `max_token_length:N` analyzer filter (#820): drops tokens longer than
   `N` characters (1 to 65535); a dropped token keeps its position.
+- Base64 vectors (#822): a `vector` field value or a `knn.vector` may be a
+  standard base64 string of little-endian `f32`s instead of a JSON array.
+  Bad base64, a length that is not a multiple of 4 bytes, and NaN/Inf are
+  rejected with 400.
 
 ## [1.5.0]
 

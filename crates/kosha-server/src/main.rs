@@ -9421,11 +9421,31 @@ fn handle_delete_namespace(name: &str, tenant: &str, state: &AppState) -> String
 
 // ─── POST /index ────────────────────────────────────────────────────────────
 
+/// Base64 vector values (#822) become JSON arrays before anything reads them.
+fn normalize_base64_vectors(documents: &mut [kosha_core::Document]) -> Result<(), String> {
+    for doc in documents {
+        for field in &mut doc.fields {
+            if field.field_type == kosha_core::FieldType::Vector {
+                kosha_core::normalize_vector_value(&mut field.value).map_err(|e| {
+                    format!(
+                        "document {:?}: vector field {:?}: {e}",
+                        doc.id.0, field.name
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn handle_index(body: &[u8], state: &AppState) -> String {
-    let request: IndexRequest = match serde_json::from_slice(body) {
+    let mut request: IndexRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
     };
+    if let Err(e) = normalize_base64_vectors(&mut request.documents) {
+        return api_error(ErrorCode::InvalidArgument, &e);
+    }
     let skip_backpressure = request.disable_backpressure;
     // A GeoPoint that is not a point would be stored but never indexed, so
     // `geo_distance` and geo decays could never see it: refuse it (#212).
@@ -10093,6 +10113,9 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     };
     let namespace = request.namespace;
     let mut documents = request.documents;
+    if let Err(e) = normalize_base64_vectors(&mut documents) {
+        return api_error(ErrorCode::InvalidArgument, &e);
+    }
     let skip_backpressure = request.disable_backpressure;
     let conditional_mu = request
         .condition
@@ -26441,6 +26464,47 @@ mod tests {
         );
         flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
         assert!(ryw_index(&state, ns, vec![ryw_doc("c", "three", "x")]).starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn base64_vector_fields_are_accepted_and_validated() {
+        let state = test_state();
+        let ns = "tenant/b64";
+        let body = |value: String| {
+            let mut doc = ryw_doc("a", "one", "x");
+            doc.fields.push(kosha_core::Field {
+                name: "emb".into(),
+                field_type: kosha_core::FieldType::Vector,
+                value,
+            });
+            serde_json::to_vec(&IndexRequest {
+                condition: None,
+                namespace: NamespaceId(ns.into()),
+                documents: vec![doc],
+                disable_backpressure: false,
+            })
+            .unwrap()
+        };
+        let ok = handle_index(&body(kosha_core::encode_base64_vector(&[1.0, 0.0])), &state);
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let ok = handle_replace(&body(kosha_core::encode_base64_vector(&[0.0, 1.0])), &state);
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        for bad in [
+            "!!".to_string(),
+            "AAA=".to_string(),
+            kosha_core::encode_base64_vector(&[f32::NAN]),
+        ] {
+            let refused = handle_index(&body(bad.clone()), &state);
+            assert!(refused.starts_with("HTTP/1.1 400"), "{bad}: {refused}");
+            assert!(refused.contains("emb"), "{refused}");
+        }
+        let mut docs = vec![kosha_core::Document {
+            fields: vec![kosha_core::Field::vector("emb", vec![])],
+            ..ryw_doc("z", "z", "x")
+        }];
+        docs[0].fields[0].value = kosha_core::encode_base64_vector(&[0.5, 2.0]);
+        normalize_base64_vectors(&mut docs).unwrap();
+        assert_eq!(docs[0].fields[0].value, "[0.5,2.0]");
     }
 
     /// #255 acceptance: `search_after` pages and capped `total_hits` stay

@@ -4164,7 +4164,7 @@ pub struct KnnQuery {
     pub field: String,
     /// The query vector for single-vector kNN. Empty (and omitted) for a
     /// late-interaction query that sends `vectors` instead.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vector")]
     pub vector: Vec<f32>,
     #[serde(default = "default_knn_k")]
     pub k: usize,
@@ -4276,6 +4276,66 @@ impl KnnQuery {
         Ok(())
     }
 }
+/// Decodes a base64 vector (#822): standard-alphabet base64 of
+/// little-endian `f32`s. Rejects a length that is not a multiple of 4
+/// bytes and NaN or infinite components.
+pub fn decode_base64_vector(encoded: &str) -> Result<Vec<f32>, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|e| format!("invalid base64 vector: {e}"))?;
+    if bytes.len() % 4 != 0 {
+        return Err(format!(
+            "base64 vector is {} bytes; expected a multiple of 4 (little-endian f32)",
+            bytes.len()
+        ));
+    }
+    let vector: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    if vector.iter().any(|x| !x.is_finite()) {
+        return Err("base64 vector has a NaN or infinite component".into());
+    }
+    Ok(vector)
+}
+
+/// Encodes a vector as base64 little-endian `f32`s (#822).
+pub fn encode_base64_vector(vector: &[f32]) -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Rewrites a base64 `vector` field value to the JSON array form stored
+/// everywhere else; an array value is left untouched.
+pub fn normalize_vector_value(value: &mut String) -> Result<(), String> {
+    if value.trim_start().starts_with('[') {
+        return Ok(());
+    }
+    let vector = decode_base64_vector(value)?;
+    *value = serde_json::to_string(&vector).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn deserialize_vector<'de, D>(deserializer: D) -> Result<Vec<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Floats(Vec<f32>),
+        Base64(String),
+    }
+    match Wire::deserialize(deserializer)? {
+        Wire::Floats(v) => Ok(v),
+        Wire::Base64(s) => decode_base64_vector(&s).map_err(serde::de::Error::custom),
+    }
+}
+
 fn default_knn_k() -> usize {
     10
 }
@@ -7779,5 +7839,53 @@ mod multi_rrf_validation {
         .validate()
         .unwrap_err();
         assert!(err.to_string().contains("queries[0]"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod base64_vector_tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_little_endian_f32() {
+        let v = vec![1.0f32, -0.5, 3.25];
+        let encoded = encode_base64_vector(&v);
+        assert_eq!(encoded, "AACAPwAAAL8AAFBA");
+        assert_eq!(decode_base64_vector(&encoded).unwrap(), v);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(decode_base64_vector("not base64!")
+            .unwrap_err()
+            .contains("invalid base64"));
+        assert!(decode_base64_vector("AAA=")
+            .unwrap_err()
+            .contains("multiple of 4"));
+        let nan = encode_base64_vector(&[f32::NAN]);
+        assert!(decode_base64_vector(&nan).unwrap_err().contains("NaN"));
+        let inf = encode_base64_vector(&[f32::INFINITY]);
+        assert!(decode_base64_vector(&inf).is_err());
+    }
+
+    #[test]
+    fn normalizes_field_values() {
+        let mut value = encode_base64_vector(&[0.5, 2.0]);
+        normalize_vector_value(&mut value).unwrap();
+        assert_eq!(value, "[0.5,2.0]");
+        let mut array = "[1, 2]".to_string();
+        normalize_vector_value(&mut array).unwrap();
+        assert_eq!(array, "[1, 2]");
+    }
+
+    #[test]
+    fn knn_query_accepts_either_form() {
+        let b64 = encode_base64_vector(&[1.0, 0.0]);
+        let q: KnnQuery =
+            serde_json::from_str(&format!(r#"{{"field":"v","vector":"{b64}"}}"#)).unwrap();
+        assert_eq!(q.vector, [1.0, 0.0]);
+        let q: KnnQuery = serde_json::from_str(r#"{"field":"v","vector":[1.0,0.0]}"#).unwrap();
+        assert_eq!(q.vector, [1.0, 0.0]);
+        assert!(serde_json::from_str::<KnnQuery>(r#"{"field":"v","vector":"AAA="}"#).is_err());
     }
 }
