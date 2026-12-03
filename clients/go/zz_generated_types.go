@@ -269,6 +269,11 @@ type KoshaServiceSearchBody struct {
 	// ExactTotalHits Count every match instead of stopping at `total_hits_cap`.
 	ExactTotalHits *bool `json:"exact_total_hits,omitempty"`
 
+	// Explain Add the planner's decisions as `plan` to the response (#821): WAND vs
+	// exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+	// unchanged, and the answer is never served from the result cache.
+	Explain *bool `json:"explain,omitempty"`
+
 	// Fields Restrict query_text to these Text fields, each optionally boosted:
 	// ["title^2", "content"]. Empty = every Text field; "_all" names that
 	// explicitly.
@@ -1140,6 +1145,11 @@ type V1SearchRequest struct {
 	// ExactTotalHits Count every match instead of stopping at `total_hits_cap`.
 	ExactTotalHits *bool `json:"exact_total_hits,omitempty"`
 
+	// Explain Add the planner's decisions as `plan` to the response (#821): WAND vs
+	// exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+	// unchanged, and the answer is never served from the result cache.
+	Explain *bool `json:"explain,omitempty"`
+
 	// Fields Restrict query_text to these Text fields, each optionally boosted:
 	// ["title^2", "content"]. Empty = every Text field; "_all" names that
 	// explicitly.
@@ -1249,6 +1259,9 @@ type V1SearchResponse struct {
 
 	// KnnMode Filtered kNN: "ann", "exact" or "mixed".
 	KnnMode *V1SearchResponseKnnMode `json:"knn_mode,omitempty"`
+
+	// Plan `"explain": true` requests (#821).
+	Plan *map[string]interface{} `json:"plan,omitempty"`
 
 	// RerankDegraded Reranked requests only: true when the provider timed out or failed and
 	// results are in first-stage order.

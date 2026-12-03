@@ -194,6 +194,10 @@
             "description": "Count every match instead of stopping at `total_hits_cap`.",
             "type": "boolean"
           },
+          "explain": {
+            "description": "Add the planner's decisions as `plan` to the response (#821): WAND vs\nexhaustive BM25, kNN mode and cutoff, segments pruned. Results are\nunchanged, and the answer is never served from the result cache.",
+            "type": "boolean"
+          },
           "fields": {
             "description": "Restrict query_text to these Text fields, each optionally boosted:\n[\"title^2\", \"content\"]. Empty = every Text field; \"_all\" names that\nexplicitly.",
             "items": {
@@ -1734,6 +1738,10 @@
             "description": "Count every match instead of stopping at `total_hits_cap`.",
             "type": "boolean"
           },
+          "explain": {
+            "description": "Add the planner's decisions as `plan` to the response (#821): WAND vs\nexhaustive BM25, kNN mode and cutoff, segments pruned. Results are\nunchanged, and the answer is never served from the result cache.",
+            "type": "boolean"
+          },
           "fields": {
             "description": "Restrict query_text to these Text fields, each optionally boosted:\n[\"title^2\", \"content\"]. Empty = every Text field; \"_all\" names that\nexplicitly.",
             "items": {
@@ -1893,6 +1901,10 @@
               "mixed"
             ],
             "type": "string"
+          },
+          "plan": {
+            "description": "`\"explain\": true` requests (#821).",
+            "type": "object"
           },
           "rerank_degraded": {
             "description": "Reranked requests only: true when the provider timed out or failed and\nresults are in first-stage order.",

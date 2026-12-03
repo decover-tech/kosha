@@ -3933,6 +3933,10 @@ message SearchRequest {
   // With the dashboard on (#214): add the phase breakdown `timings` to the
   // response.
   optional bool timings = 30;
+  // Add the planner's decisions as `plan` to the response (#821): WAND vs
+  // exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+  // unchanged, and the answer is never served from the result cache.
+  optional bool explain = 31;
 }
 
 message Bm25Params {
@@ -4084,6 +4088,8 @@ message SearchResponse {
   optional string consistency_fallback = 11;
   // `"timings": true` requests with the dashboard on (#214).
   google.protobuf.Struct timings = 12;
+  // `"explain": true` requests (#821).
+  google.protobuf.Struct plan = 13;
 }
 
 message MultiSearchRequest {

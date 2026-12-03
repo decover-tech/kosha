@@ -114,6 +114,11 @@ pub struct KoshaServiceSearchBody {
     /// Count every match instead of stopping at `total_hits_cap`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_total_hits: Option<bool>,
+    /// Add the planner's decisions as `plan` to the response (#821): WAND vs
+    /// exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+    /// unchanged, and the answer is never served from the result cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain: Option<bool>,
     /// Restrict query_text to these Text fields, each optionally boosted:
     /// ["title^2", "content"]. Empty = every Text field; "_all" names that
     /// explicitly.
@@ -1081,6 +1086,11 @@ pub struct V1SearchRequest {
     /// Count every match instead of stopping at `total_hits_cap`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_total_hits: Option<bool>,
+    /// Add the planner's decisions as `plan` to the response (#821): WAND vs
+    /// exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+    /// unchanged, and the answer is never served from the result cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain: Option<bool>,
     /// Restrict query_text to these Text fields, each optionally boosted:
     /// ["title^2", "content"]. Empty = every Text field; "_all" names that
     /// explicitly.
@@ -1184,6 +1194,9 @@ pub struct V1SearchResponse {
     /// Filtered kNN: "ann", "exact" or "mixed".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knn_mode: Option<String>,
+    /// `"explain": true` requests (#821).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<serde_json::Value>,
     /// Reranked requests only: true when the provider timed out or failed and
     /// results are in first-stage order.
     #[serde(default, skip_serializing_if = "Option::is_none")]

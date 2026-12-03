@@ -22,6 +22,9 @@ Sections: Added, Changed, Deprecated, Removed.
   rejected with 400.
 - `NamespaceSchema.read_only` (#823): while set, writes and deletes to the
   namespace return 403 `PERMISSION_DENIED`; searches and reads still work.
+- `explain` on search (#821): `"explain": true` adds `plan` to the
+  response (retrieval kind, WAND vs exhaustive BM25, kNN mode/cutoff and
+  segment counts, range-pruned segments). Hits are unchanged.
 
 ## [1.5.0]
 

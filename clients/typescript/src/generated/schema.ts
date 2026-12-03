@@ -677,6 +677,12 @@ export interface components {
             /** @description Count every match instead of stopping at `total_hits_cap`. */
             exact_total_hits?: boolean;
             /**
+             * @description Add the planner's decisions as `plan` to the response (#821): WAND vs
+             *     exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+             *     unchanged, and the answer is never served from the result cache.
+             */
+            explain?: boolean;
+            /**
              * @description Restrict query_text to these Text fields, each optionally boosted:
              *     ["title^2", "content"]. Empty = every Text field; "_all" names that
              *     explicitly.
@@ -1530,6 +1536,12 @@ export interface components {
             /** @description Count every match instead of stopping at `total_hits_cap`. */
             exact_total_hits?: boolean;
             /**
+             * @description Add the planner's decisions as `plan` to the response (#821): WAND vs
+             *     exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+             *     unchanged, and the answer is never served from the result cache.
+             */
+            explain?: boolean;
+            /**
              * @description Restrict query_text to these Text fields, each optionally boosted:
              *     ["title^2", "content"]. Empty = every Text field; "_all" names that
              *     explicitly.
@@ -1642,6 +1654,8 @@ export interface components {
              * @enum {string}
              */
             knn_mode?: "ann" | "exact" | "mixed";
+            /** @description `"explain": true` requests (#821). */
+            plan?: Record<string, unknown>;
             /**
              * @description Reranked requests only: true when the provider timed out or failed and
              *     results are in first-stage order.

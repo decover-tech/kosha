@@ -10657,6 +10657,8 @@ fn search_post_in(
     // the dashboard is on (#214). Otherwise ignored, like any unknown key.
     let want_timings = state.dashboard.enabled()
         && body_val.get("timings") == Some(&serde_json::Value::Bool(true));
+    // `"explain": true` adds the planner's decisions as `plan` (#821).
+    let want_plan = body_val.get("explain") == Some(&serde_json::Value::Bool(true));
 
     let ns = match body_val.get("namespace").and_then(|v| v.as_str()) {
         Some(n) => NamespaceId(n.to_string()),
@@ -10793,6 +10795,7 @@ fn search_post_in(
     // A search that included unindexed writes (#255) answers for more than
     // `manifest.version`, so it neither reads nor fills the cache.
     let cache_key = if result_cache_budget() > 0
+        && !want_plan
         && !query.no_cache.unwrap_or(false)
         && !time_dependent
         && query.multi_rrf().is_none()
@@ -11189,6 +11192,16 @@ fn search_post_in(
                 state.result_cache.lock().unwrap().insert(key, &resp);
             }
             log_timing(result.total_hits, result.knn_degraded_segments);
+            if want_plan {
+                let mut body = response_body_json(&resp);
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("plan".into(), search_plan(&query, &result, &phases));
+                }
+                if want_timings {
+                    return with_search_timings(body, &timings);
+                }
+                return json_ok(&body);
+            }
             if want_timings {
                 return with_search_timings(response_body_json(&resp), &timings);
             }
@@ -11234,6 +11247,55 @@ fn response_body_json(response: &str) -> serde_json::Value {
 
 /// A search response with `timings` added (#214). Built per request, after
 /// the result cache stored the plain response.
+/// The planner's decisions for `"explain": true` (#821), read from the
+/// phase stats the slow-query log uses, so explaining changes no result.
+fn search_plan(
+    query: &kosha_core::SearchQuery,
+    result: &kosha_core::SearchResult,
+    phases: &kosha_query::SearchPhaseStats,
+) -> serde_json::Value {
+    let text = !query.query_text.trim().is_empty()
+        || query.match_phrase.is_some()
+        || query.wildcard.is_some()
+        || query.fuzzy.is_some();
+    let knn = query.knn.is_some();
+    let retrieval = match (text, knn) {
+        (true, true) => "hybrid",
+        (false, true) => "knn",
+        (true, false) => "bm25",
+        (false, false) => "filter",
+    };
+    let wand = phases.wand_docs_scored > 0 || phases.wand_segments_skipped > 0;
+    serde_json::json!({
+        "retrieval": retrieval,
+        "bm25": text.then(|| serde_json::json!({
+            "strategy": if wand { "wand" } else { "exhaustive" },
+            "wand_docs_scored": phases.wand_docs_scored,
+            "wand_segments_skipped": phases.wand_segments_skipped,
+            "wand_global_threshold": phases.wand_global_threshold,
+            "stats": match phases.bm25_stats {
+                kosha_query::Bm25StatsUsed::Namespace => "namespace",
+                kosha_query::Bm25StatsUsed::Segment => "segment",
+                kosha_query::Bm25StatsUsed::SegmentFallback => "segment_fallback",
+            },
+        })),
+        "knn": knn.then(|| serde_json::json!({
+            "mode": phases.knn_mode.map(|mode| mode.as_str()),
+            "cutoff_rule": phases.knn_cutoff_rule.map(|rule| rule.as_str()),
+            "segments_probed": phases.knn_segments_probed,
+            "segments_pruned": phases.knn_segments_pruned,
+            "postings_probed": phases.knn_postings_probed,
+            "exact_vectors": phases.knn_exact_vectors,
+            "filtered_candidates": phases.knn_filtered_candidates,
+        })),
+        "filter": query.filter.is_some().then(|| serde_json::json!({
+            "segments_pruned_by_range": phases.segments_pruned_by_range,
+        })),
+        "segments_opened": phases.open_cold + phases.open_cached,
+        "unindexed_docs_scored": result.exhaustive_search_count,
+    })
+}
+
 fn with_search_timings(mut body: serde_json::Value, timings: &dashboard::SearchTimings) -> String {
     if let Some(obj) = body.as_object_mut() {
         obj.insert("timings".into(), serde_json::json!(timings));
@@ -26485,6 +26547,38 @@ mod tests {
         );
         flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
         assert!(ryw_index(&state, ns, vec![ryw_doc("c", "three", "x")]).starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn explain_adds_a_plan_without_changing_hits() {
+        let state = test_state();
+        let ns = "tenant/explain";
+        ryw_index(
+            &state,
+            ns,
+            vec![ryw_doc("a", "alpha beta", "x"), ryw_doc("b", "alpha", "y")],
+        );
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        let search = |explain: bool| {
+            let body = serde_json::json!({
+                "namespace": ns,
+                "query_text": "alpha",
+                "filter": { "term": { "status": "x" } },
+                "explain": explain,
+            });
+            response_body_json(&handle_search_post(body.to_string().as_bytes(), &state))
+        };
+        let plain = search(false);
+        let explained = search(true);
+        assert!(plain.get("plan").is_none(), "{plain}");
+        assert_eq!(plain["results"], explained["results"]);
+        let plan = &explained["plan"];
+        assert_eq!(plan["retrieval"], "bm25", "{explained}");
+        assert!(plan["bm25"]["strategy"].is_string(), "{plan}");
+        assert!(plan["filter"].is_object(), "{plan}");
+        assert!(plan["knn"].is_null(), "{plan}");
+        // A repeat explain is never answered from the result cache without a plan.
+        assert!(search(true)["plan"].is_object());
     }
 
     #[test]
