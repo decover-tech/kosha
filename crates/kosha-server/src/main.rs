@@ -11384,8 +11384,15 @@ fn search_plan(
         || query.match_phrase.is_some()
         || query.wildcard.is_some()
         || query.fuzzy.is_some();
-    let knn = query.knn.is_some();
+    // `rank`/`rank_by`/multi-retriever RRF run their own lexical and vector
+    // retrievers, so report both sections for them.
+    let rrf = query.multi_rrf().is_some();
+    let composite = rrf || query.rank.is_some() || query.rank_by.is_some();
+    let knn = query.knn.is_some() || composite;
+    let text = text || composite;
     let retrieval = match (text, knn) {
+        _ if rrf => "rrf",
+        _ if composite => "rank_by",
         (true, true) => "hybrid",
         (false, true) => "knn",
         (true, false) => "bm25",
