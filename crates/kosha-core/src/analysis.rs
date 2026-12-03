@@ -56,6 +56,11 @@ pub enum TokenizerKind {
     Whitespace,
     /// The whole value is one token, untouched.
     Keyword,
+    /// UAX #29 words, with each run of Han, Hiragana, Katakana or Hangul
+    /// split into overlapping bigrams (a lone character is a unigram), like
+    /// Lucene's `CJKBigramFilter` (#814). Dictionary-free, so it needs no
+    /// per-language data.
+    Cjk,
 }
 
 /// One token filter, applied in order after the tokenizer.
@@ -113,7 +118,7 @@ impl AnalyzerSpec {
 
     /// Resolve a schema `analyzer` list: the first name picks the analyzer
     /// (`standard`, `standard@1`, `standard@2`, `keyword`, `lowercase`,
-    /// `whitespace`), every later name appends a filter (`lowercase`,
+    /// `whitespace`, `cjk`), every later name appends a filter (`lowercase`,
     /// `asciifolding`, `stop`, `stem`). An empty list is `standard`. `stopwords`, when
     /// given, replaces the built-in English list for `stop`.
     pub fn resolve(names: &[String], stopwords: Option<&[String]>) -> Result<Self, String> {
@@ -135,6 +140,12 @@ impl AnalyzerSpec {
                 version: 0,
                 filters: vec![TokenFilterSpec::Lowercase],
             },
+            // CJK bigrams, other scripts as `standard@2` words; lowercased.
+            Some("cjk") => Self {
+                tokenizer: TokenizerKind::Cjk,
+                version: 0,
+                filters: vec![TokenFilterSpec::Lowercase],
+            },
             // Whitespace split, case and punctuation preserved.
             Some("whitespace") => Self {
                 tokenizer: TokenizerKind::Whitespace,
@@ -144,7 +155,7 @@ impl AnalyzerSpec {
             Some(other) => {
                 return Err(format!(
                     "unknown analyzer {other:?}; expected one of standard, standard@1, \
-                     standard@2, keyword, lowercase, whitespace"
+                     standard@2, keyword, lowercase, whitespace, cjk"
                 ))
             }
         };

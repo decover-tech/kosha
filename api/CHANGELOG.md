@@ -24,6 +24,8 @@ Sections: Added, Changed, Deprecated, Removed.
   `{"regex": {"path": {"value": "..", "case_insensitive": true}}}`. Rust
   `regex` syntax, unanchored; look-around, backreferences and patterns over
   1024 bytes are a 400.
+- `cjk` analyzer (#814): bigrams Chinese, Japanese and Korean text; other
+  scripts split like `standard@2`.
 
 ### Changed
 

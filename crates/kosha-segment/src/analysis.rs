@@ -95,6 +95,11 @@ impl Analyzer {
                     emit(text, 0);
                 }
             }
+            TokenizerKind::Cjk => {
+                for (position, token) in cjk_tokens(text).iter().enumerate() {
+                    emit(token, position as u32);
+                }
+            }
         }
         out
     }
@@ -282,6 +287,52 @@ where
 }
 
 /// The reference implementation [`unicode_words`] must agree with.
+/// Han, Hiragana, Katakana and Hangul: the scripts `cjk` bigrams.
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x11FF       // Hangul Jamo
+        | 0x3040..=0x30FF     // Hiragana, Katakana
+        | 0x3130..=0x318F     // Hangul compatibility Jamo
+        | 0x31F0..=0x31FF     // Katakana phonetic extensions
+        | 0x3400..=0x4DBF     // CJK extension A
+        | 0x4E00..=0x9FFF     // CJK unified ideographs
+        | 0xAC00..=0xD7AF     // Hangul syllables
+        | 0xF900..=0xFAFF     // CJK compatibility ideographs
+        | 0xFF66..=0xFF9F     // Halfwidth Katakana
+        | 0x20000..=0x3134F) // CJK extensions B-G
+}
+
+/// The `cjk` tokenizer: UAX #29 words, except that each run of adjacent
+/// CJK words becomes overlapping character bigrams (a one-character run
+/// stays a unigram).
+fn cjk_tokens(text: &str) -> Vec<String> {
+    fn flush(run: &mut Vec<char>, out: &mut Vec<String>) {
+        match run.len() {
+            0 => {}
+            1 => out.push(run[0].to_string()),
+            _ => out.extend(run.windows(2).map(|w| w.iter().collect())),
+        }
+        run.clear();
+    }
+    let mut out = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+    let mut run_end = 0;
+    for (start, word) in text.unicode_word_indices() {
+        if word.chars().all(is_cjk) {
+            if start != run_end {
+                flush(&mut run, &mut out);
+            }
+            run.extend(word.chars());
+            run_end = start + word.len();
+        } else {
+            flush(&mut run, &mut out);
+            out.push(word.to_string());
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
 #[cfg(test)]
 fn unicode_words_reference(text: &str) -> impl Iterator<Item = &str> {
     text.unicode_words().flat_map(split_interior_separators)
@@ -468,6 +519,35 @@ mod tests {
         assert_eq!(tokens(&["standard"], "hello,world"), ["hello,world"]);
         assert_eq!(tokens(&["standard"], "foo(bar)"), ["foo(bar"]);
         assert_eq!(tokens(&["standard"], "naïve.café"), ["naïve.café"]);
+    }
+
+    #[test]
+    fn cjk_bigrams_runs_and_keeps_other_scripts_as_words() {
+        assert_eq!(
+            tokens(&["cjk"], "東京都に住んでいる"),
+            ["東京", "京都", "都に", "に住", "住ん", "んで", "でい", "いる"]
+        );
+        assert_eq!(
+            tokens(&["cjk"], "Kosha 検索エンジン v2!"),
+            ["kosha", "検索", "索エ", "エン", "ンジ", "ジン", "v2"]
+        );
+        assert_eq!(tokens(&["cjk"], "猫 and 犬"), ["猫", "and", "犬"]);
+        assert_eq!(
+            tokens(&["cjk"], "안녕하세요"),
+            ["안녕", "녕하", "하세", "세요"]
+        );
+        assert_eq!(tokens(&["cjk"], "我爱北京"), ["我爱", "爱北", "北京"]);
+        assert!(tokens(&["cjk"], "").is_empty());
+        let analyzer = Analyzer::new(&spec(&["cjk"]));
+        let doc = analyzer.analyze_with_positions("私は東京都に住む");
+        assert!(doc.windows(2).all(|w| w[1].1 == w[0].1 + 1), "{doc:?}");
+        // A phrase is its bigrams at consecutive positions.
+        let phrase = analyzer.analyze("東京都");
+        assert_eq!(phrase, ["東京", "京都"]);
+        let at = doc.iter().position(|(t, _)| t == "東京").unwrap();
+        assert_eq!(doc[at + 1].0, "京都");
+        // No single-character term, so one character does not match a word.
+        assert!(!doc.iter().any(|(t, _)| t == "京"));
     }
 
     #[test]

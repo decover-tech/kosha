@@ -26112,6 +26112,59 @@ mod field_tests {
         );
     }
 
+    /// #814: a `cjk` field matches multi-character words by their bigrams,
+    /// a phrase by the bigrams in order, and not on one shared character.
+    #[test]
+    fn cjk_fields_match_bigrams_and_phrases() {
+        let root = temp_root("cjk");
+        let config = NamespaceSchema {
+            honours_indexed: false,
+            default_analyzer: vec!["cjk".into()],
+            ..Default::default()
+        }
+        .resolve()
+        .unwrap();
+        let mut manifest = empty_manifest();
+        add_segment(
+            &root,
+            &mut manifest,
+            Seg {
+                name: "s1",
+                field_index: true,
+                config: Some(&config),
+            },
+            vec![
+                doc("tokyo", "東京都に住む", "Kosha 検索"),
+                doc("kyoto", "京都の寺", "검색 엔진"),
+            ],
+        );
+        assert_eq!(
+            hits(&root, &manifest, &query("東京", &["title"])),
+            ["tokyo"]
+        );
+        assert_eq!(
+            hits(&root, &manifest, &query("の寺", &["title"])),
+            ["kyoto"]
+        );
+        // A run is indexed as bigrams only, so one character inside it is
+        // not a term.
+        assert!(hits(&root, &manifest, &query("東", &["title"])).is_empty());
+        assert!(hits(&root, &manifest, &query("寺", &["title"])).is_empty());
+        assert_eq!(
+            hits(&root, &manifest, &phrase("東京都", "title", 0)),
+            ["tokyo"]
+        );
+        assert!(hits(&root, &manifest, &phrase("都京", "title", 0)).is_empty());
+        assert_eq!(
+            hits(&root, &manifest, &query("kosha", &["content"])),
+            ["tokyo"]
+        );
+        assert_eq!(
+            hits(&root, &manifest, &query("검색", &["content"])),
+            ["kyoto"]
+        );
+    }
+
     #[test]
     fn field_query_keeps_restrictions_for_punctuation_only_keywords() {
         let root = temp_root("keyword-punctuation");
