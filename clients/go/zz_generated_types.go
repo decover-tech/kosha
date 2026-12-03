@@ -92,6 +92,7 @@ const (
 	V1FieldFieldTypeInteger  V1FieldFieldType = "Integer"
 	V1FieldFieldTypeKeyword  V1FieldFieldType = "Keyword"
 	V1FieldFieldTypeText     V1FieldFieldType = "Text"
+	V1FieldFieldTypeUuid     V1FieldFieldType = "Uuid"
 	V1FieldFieldTypeVector   V1FieldFieldType = "Vector"
 )
 
@@ -635,7 +636,8 @@ type V1Field struct {
 	// FieldType The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
 	// "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
 	// "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-	// [lon, lat]).
+	// [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
+	// a "Keyword").
 	FieldType V1FieldFieldType `json:"field_type"`
 	Name      string           `json:"name"`
 
@@ -646,7 +648,8 @@ type V1Field struct {
 // V1FieldFieldType The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
 // "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
 // "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-// [lon, lat]).
+// [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
+// a "Keyword").
 type V1FieldFieldType string
 
 // V1FieldSchema defines model for v1FieldSchema.

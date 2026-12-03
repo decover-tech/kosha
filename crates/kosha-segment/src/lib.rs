@@ -765,7 +765,7 @@ impl SegmentWriter {
                 }
             }
             match field.field_type {
-                FieldType::Keyword | FieldType::Boolean | FieldType::Date => {
+                FieldType::Keyword | FieldType::Uuid | FieldType::Boolean | FieldType::Date => {
                     self.filter_string
                         .entry(field.name.clone())
                         .or_default()

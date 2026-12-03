@@ -3646,7 +3646,8 @@ message Field {
   // The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
   // "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
   // "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-  // [lon, lat]).
+  // [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
+  // a "Keyword").
   string field_type = 2 [
     (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
@@ -3658,7 +3659,8 @@ message Field {
         "Date",
         "Boolean",
         "Vector",
-        "GeoPoint"
+        "GeoPoint",
+        "Uuid"
       ]
     }
   ];

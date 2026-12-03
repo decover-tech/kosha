@@ -1605,7 +1605,8 @@ const VALUE_F32: u8 = 1;
 fn field_type_code(field_type: FieldType) -> u8 {
     match field_type {
         FieldType::Text => 0,
-        FieldType::Keyword => 1,
+        // Normalized to `Keyword` at ingest; recorded as one regardless.
+        FieldType::Keyword | FieldType::Uuid => 1,
         FieldType::Integer => 2,
         FieldType::Float => 3,
         FieldType::Date => 4,

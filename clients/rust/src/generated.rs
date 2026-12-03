@@ -504,7 +504,8 @@ pub struct V1Field {
     /// The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
     /// "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
     /// "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-    /// [lon, lat]).
+    /// [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
+    /// a "Keyword").
     pub field_type: String,
     pub name: String,
     /// Every value is sent as a string.
@@ -1364,6 +1365,7 @@ pub const V1_FIELD_FIELD_TYPE_DATE: &str = "Date";
 pub const V1_FIELD_FIELD_TYPE_BOOLEAN: &str = "Boolean";
 pub const V1_FIELD_FIELD_TYPE_VECTOR: &str = "Vector";
 pub const V1_FIELD_FIELD_TYPE_GEO_POINT: &str = "GeoPoint";
+pub const V1_FIELD_FIELD_TYPE_UUID: &str = "Uuid";
 pub const V1_KNN_QUERY_SCORING_COSINE: &str = "cosine";
 pub const V1_KNN_QUERY_SCORING_LATE_INTERACTION: &str = "late_interaction";
 pub const V1_NAMESPACE_SCHEMA_DEFAULT_OPERATOR_AND: &str = "and";

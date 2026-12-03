@@ -807,7 +807,7 @@
       "v1Field": {
         "properties": {
           "field_type": {
-            "description": "The value's type, PascalCase: \"Text\", \"Keyword\", \"Integer\", \"Float\",\n\"Date\", \"Boolean\", \"Vector\" (value: a JSON array of numbers), or\n\"GeoPoint\" (value: \"lat,lon\", {\"lat\": .., \"lon\": ..} or GeoJSON\n[lon, lat]).",
+            "description": "The value's type, PascalCase: \"Text\", \"Keyword\", \"Integer\", \"Float\",\n\"Date\", \"Boolean\", \"Vector\" (value: a JSON array of numbers), or\n\"GeoPoint\" (value: \"lat,lon\", {\"lat\": .., \"lon\": ..} or GeoJSON\n[lon, lat]), or, on writes, \"Uuid\" (#825: canonicalized and stored as\na \"Keyword\").",
             "enum": [
               "Text",
               "Keyword",
@@ -816,7 +816,8 @@
               "Date",
               "Boolean",
               "Vector",
-              "GeoPoint"
+              "GeoPoint",
+              "Uuid"
             ],
             "type": "string"
           },

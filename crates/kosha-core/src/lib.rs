@@ -454,8 +454,63 @@ pub fn initial_manifest_version(retired: Option<u64>) -> u64 {
 pub struct NamespaceId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SegmentId(pub String);
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// A document id. On the wire it may also be a non-negative integer
+/// (#825), stored as its decimal string, so `1` and `"1"` are the same
+/// document.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct DocumentId(pub String);
+
+impl<'de> Deserialize<'de> for DocumentId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = DocumentId;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string or non-negative integer document id")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<DocumentId, E> {
+                Ok(DocumentId(v.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<DocumentId, E> {
+                Ok(DocumentId(v))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<DocumentId, E> {
+                Ok(DocumentId(v.to_string()))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<DocumentId, E> {
+                u64::try_from(v)
+                    .map(|v| DocumentId(v.to_string()))
+                    .map_err(|_| E::custom("a numeric document id must be non-negative"))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Canonical form of a UUID field value (#825): lowercase, hyphenated.
+/// Accepts any case, with or without hyphens or surrounding braces.
+pub fn canonical_uuid(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|v| v.strip_suffix('}'))
+        .unwrap_or(trimmed);
+    let hex: String = inner.chars().filter(|c| *c != '-').collect();
+    let hyphens_ok = !inner.contains('-')
+        || inner.len() == 36 && [8, 13, 18, 23].iter().all(|&i| inner.as_bytes()[i] == b'-');
+    if hex.len() != 32 || !hyphens_ok || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex = hex.to_ascii_lowercase();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
 
 // ─── Document model ────────────────────────────────────────────────────────
 
@@ -473,6 +528,10 @@ pub enum FieldType {
     /// copied into the filter columns as the canonical `"lat,lon"` text,
     /// where `geo_distance` filters and geo decays read it.
     GeoPoint,
+    /// A UUID (#825). Accepted on writes only: canonicalized to lowercase
+    /// hyphenated form and stored as a `Keyword`, so `term`/`terms`
+    /// filters match it whatever case or hyphenation the client sends.
+    Uuid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -7887,5 +7946,40 @@ mod base64_vector_tests {
         let q: KnnQuery = serde_json::from_str(r#"{"field":"v","vector":[1.0,0.0]}"#).unwrap();
         assert_eq!(q.vector, [1.0, 0.0]);
         assert!(serde_json::from_str::<KnnQuery>(r#"{"field":"v","vector":"AAA="}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod id_and_uuid_tests {
+    use super::*;
+
+    #[test]
+    fn document_ids_accept_non_negative_integers() {
+        let id = |json: &str| serde_json::from_str::<DocumentId>(json);
+        assert_eq!(id(r#""doc-1""#).unwrap().0, "doc-1");
+        assert_eq!(id("1").unwrap(), id(r#""1""#).unwrap());
+        assert_eq!(id("18446744073709551615").unwrap().0, u64::MAX.to_string());
+        assert!(id("-1").is_err());
+        assert!(id("1.5").is_err());
+        assert_eq!(serde_json::to_string(&id("7").unwrap()).unwrap(), r#""7""#);
+    }
+
+    #[test]
+    fn uuids_canonicalize() {
+        let want = Some("123e4567-e89b-12d3-a456-426614174000".to_string());
+        assert_eq!(canonical_uuid("123E4567-E89B-12D3-A456-426614174000"), want);
+        assert_eq!(canonical_uuid("123e4567e89b12d3a456426614174000"), want);
+        assert_eq!(
+            canonical_uuid("{123e4567-e89b-12d3-a456-426614174000}"),
+            want
+        );
+        for bad in [
+            "",
+            "123e4567",
+            "123e4567-e89b-12d3-a456-42661417400g",
+            "123e-4567e89b-12d3-a456-426614174000",
+        ] {
+            assert_eq!(canonical_uuid(bad), None, "{bad}");
+        }
     }
 }

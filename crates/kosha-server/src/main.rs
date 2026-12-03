@@ -9421,10 +9421,20 @@ fn handle_delete_namespace(name: &str, tenant: &str, state: &AppState) -> String
 
 // ─── POST /index ────────────────────────────────────────────────────────────
 
-/// Base64 vector values (#822) become JSON arrays before anything reads them.
+/// Base64 vector values (#822) become JSON arrays, and UUID fields (#825)
+/// canonical `Keyword`s, before anything reads them.
 fn normalize_base64_vectors(documents: &mut [kosha_core::Document]) -> Result<(), String> {
     for doc in documents {
         for field in &mut doc.fields {
+            if field.field_type == kosha_core::FieldType::Uuid {
+                field.value = kosha_core::canonical_uuid(&field.value).ok_or_else(|| {
+                    format!(
+                        "document {:?}: uuid field {:?}: {:?} is not a UUID",
+                        doc.id.0, field.name, field.value
+                    )
+                })?;
+                field.field_type = kosha_core::FieldType::Keyword;
+            }
             if field.field_type == kosha_core::FieldType::Vector {
                 kosha_core::normalize_vector_value(&mut field.value).map_err(|e| {
                     format!(
@@ -26659,6 +26669,58 @@ mod tests {
         );
         flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
         assert!(ryw_index(&state, ns, vec![ryw_doc("c", "three", "x")]).starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn numeric_ids_and_uuid_fields_are_canonicalized() {
+        let state = test_state();
+        let ns = "tenant/ids";
+        let index = |id: serde_json::Value, uuid: &str| {
+            let body = serde_json::json!({
+                "namespace": ns,
+                "documents": [{ "id": id, "fields": [
+                    { "name": "text", "field_type": "Text", "value": "alpha" },
+                    { "name": "owner", "field_type": "Uuid", "value": uuid },
+                ]}],
+            });
+            handle_index(body.to_string().as_bytes(), &state)
+        };
+        let ok = index(serde_json::json!(1), "123E4567E89B12D3A456426614174000");
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let big = index(
+            serde_json::json!(u64::MAX),
+            "{123e4567-e89b-12d3-a456-426614174001}",
+        );
+        assert!(big.starts_with("HTTP/1.1 200"), "{big}");
+        // `"1"` is the same document as `1`: this overwrites it.
+        assert!(index(
+            serde_json::json!("1"),
+            "123e4567-e89b-12d3-a456-426614174000"
+        )
+        .starts_with("HTTP/1.1 200"));
+        let bad = index(serde_json::json!(2), "not-a-uuid");
+        assert!(
+            bad.starts_with("HTTP/1.1 400") && bad.contains("owner"),
+            "{bad}"
+        );
+        assert!(
+            index(serde_json::json!(-1), "123e4567e89b12d3a456426614174000")
+                .starts_with("HTTP/1.1 400")
+        );
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        let search = |owner: &str| {
+            let body = serde_json::json!({
+                "namespace": ns,
+                "query_text": "alpha",
+                "filter": { "term": { "owner": owner } },
+            });
+            response_body_json(&handle_search_post(body.to_string().as_bytes(), &state))
+        };
+        let hits = search("123e4567-e89b-12d3-a456-426614174000");
+        assert_eq!(hits["results"].as_array().unwrap().len(), 1, "{hits}");
+        assert_eq!(hits["results"][0]["doc_id"], "1", "{hits}");
+        let hits = search("123e4567-e89b-12d3-a456-426614174001");
+        assert_eq!(hits["results"][0]["doc_id"], u64::MAX.to_string(), "{hits}");
     }
 
     #[test]

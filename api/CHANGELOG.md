@@ -28,6 +28,11 @@ Sections: Added, Changed, Deprecated, Removed.
 - `compute` on search (#824): up to 256 named `vector_dist` values
   (cosine distance or `euclidean_squared`) evaluated on the returned page
   and returned per hit as `computed`.
+- Non-string ids and `Uuid` fields (#825): a document `id` may be a
+  non-negative integer, stored as its decimal string (`1` and `"1"` are the
+  same document). `field_type: "Uuid"` values are validated and stored as
+  canonical lowercase hyphenated `Keyword`s, so `term` filters match any
+  input form. `uint` and `bytes` types are not implemented yet.
 
 ## [1.5.0]
 
