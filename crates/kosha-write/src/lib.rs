@@ -2668,19 +2668,35 @@ impl Indexer {
         after_plan: impl FnOnce(),
     ) -> Result<CompactResult, KoshaError> {
         let vector_index = opts.vector_index;
-        self.compact_with_selector(
-            namespace,
-            |manifest, seg_dir| {
-                select_merge_inputs(
-                    manifest,
-                    &opts,
-                    |seg_id| seg_dir(seg_id).exists(),
-                    |seg_id| segment_dir_bytes(&seg_dir(seg_id)),
-                )
-            },
-            vector_index,
-            after_plan,
-        )
+        let select = |manifest: &Manifest, seg_dir: &dyn Fn(&SegmentId) -> PathBuf| {
+            select_merge_inputs(
+                manifest,
+                &opts,
+                |seg_id| seg_dir(seg_id).exists(),
+                |seg_id| segment_dir_bytes(&seg_dir(seg_id)),
+            )
+        };
+        let first = self.compact_with_selector(namespace, select, vector_index, after_plan)?;
+        // Segments with no live document are planned as a group of their
+        // own (see `select_merge_inputs`); the live group follows in the
+        // same call, as a pass without them would have merged it.
+        if !first.merged || first.output.is_some() {
+            return Ok(first);
+        }
+        let live = self.compact_with_selector(namespace, select, vector_index, || {})?;
+        if !live.merged {
+            return Ok(first);
+        }
+        let mut merged_inputs = first.merged_inputs;
+        merged_inputs.extend(live.merged_inputs);
+        Ok(CompactResult {
+            merged: true,
+            segments_before: first.segments_before,
+            segments_after: live.segments_after,
+            segments_merged: first.segments_merged + live.segments_merged,
+            merged_inputs,
+            output: live.output,
+        })
     }
 
     /// Merge exactly the segments of a plan made beforehand with
@@ -2715,15 +2731,20 @@ impl Indexer {
                     })
                     .cloned()
                     .collect();
-                // Two or more, or one tombstone-heavy segment (#464), or
-                // one with no live document.
-                let any_dead = inputs
-                    .iter()
-                    .any(|e| is_fully_deleted(e, manifest.tombstones.get(&e.segment_id)));
-                (inputs.len() >= 2
-                    || any_dead
-                    || compaction::is_tombstone_rewrite(manifest, &self.compaction_policy, &inputs))
-                .then_some(MergePlan { inputs })
+                let (dead, mut live): (Vec<ManifestEntry>, Vec<ManifestEntry>) = inputs
+                    .into_iter()
+                    .partition(|e| is_fully_deleted(e, manifest.tombstones.get(&e.segment_id)));
+                // Live inputs: two or more, or one tombstone-heavy segment
+                // (#464); a lone other one is not rewritten for nothing.
+                // Inputs with no live document are always dropped.
+                if live.len() < 2
+                    && !compaction::is_tombstone_rewrite(manifest, &self.compaction_policy, &live)
+                {
+                    live.clear();
+                }
+                let mut inputs = dead;
+                inputs.extend(live);
+                (!inputs.is_empty()).then_some(MergePlan { inputs })
             },
             None,
             || {},
@@ -8121,13 +8142,21 @@ mod tests {
         let opts = CompactOptions::tiered(CompactionPolicy::default());
         let plan = plan_merge_group(&before, &opts, |_| Some(1)).expect("plan");
         assert_eq!(plan.input_ids(), vec![dead.segment_id.clone()]);
-        let result = idx.compact_planned(&ns, &plan).unwrap();
+        // A plan that also lists one live input (its partner failed to
+        // hydrate) drops the dead one and does not rewrite the live one.
+        let mixed = MergePlan {
+            inputs: before.segments.clone(),
+        };
+        let result = idx.compact_planned(&ns, &mixed).unwrap();
         let after = idx.manifest_cloned(&ns).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(result.merged, "{result:?}");
+        assert_eq!(result.merged_inputs, vec![dead.segment_id.clone()]);
         assert_eq!(result.output, None);
-        assert_eq!(after.segments.len(), 1);
-        assert_ne!(after.segments[0].segment_id, dead.segment_id);
+        let ids = |m: &Manifest| -> Vec<SegmentId> {
+            m.segments.iter().map(|e| e.segment_id.clone()).collect()
+        };
+        assert_eq!(ids(&after), ids(&before)[1..].to_vec());
     }
 
     #[test]

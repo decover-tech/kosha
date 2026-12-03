@@ -13218,6 +13218,9 @@ fn compaction_pass_with(
         else {
             break;
         };
+        // A group of segments with no live document only drops them: it
+        // reads nothing, and a tiered pass goes on to its live group.
+        let drops_only = plan.drops_only(&manifest);
         // A branch's inherited inputs live under their home namespace's
         // prefix (#208). An input with no live document is dropped without
         // being read, so it is not hydrated.
@@ -13233,7 +13236,9 @@ fn compaction_pass_with(
         // `ensure_segments_local`). Compaction rewrites segments, so it
         // must preserve vectors.
         let local_before = group_bytes(&paths);
-        storage.hydrate(&paths);
+        if !paths.is_empty() {
+            storage.hydrate(&paths);
+        }
         let local_inputs = group_bytes(&paths);
         outcome.bytes_hydrated += local_inputs.saturating_sub(local_before);
         for path in &paths {
@@ -13295,7 +13300,9 @@ fn compaction_pass_with(
             .unwrap_or(0);
         on_group(&outcome);
 
-        if opts.mode != kosha_write::CompactMode::Full || opts.policy.max_merged_segment_bytes == 0
+        if !drops_only
+            && (opts.mode != kosha_write::CompactMode::Full
+                || opts.policy.max_merged_segment_bytes == 0)
         {
             break;
         }

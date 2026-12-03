@@ -250,6 +250,12 @@ impl MergePlan {
     pub fn input_ids(&self) -> Vec<SegmentId> {
         self.inputs.iter().map(|e| e.segment_id.clone()).collect()
     }
+
+    /// Whether every input is fully deleted in `manifest`: the merge only
+    /// drops them (see [`select_merge_inputs`]).
+    pub fn drops_only(&self, manifest: &Manifest) -> bool {
+        !self.inputs.is_empty() && self.inputs.iter().all(|e| fully_deleted(manifest, e))
+    }
 }
 
 /// Count segments that would be eligible as tiered merge inputs.
@@ -278,13 +284,16 @@ pub fn needs_compaction(manifest: &Manifest, policy: &CompactionPolicy) -> bool 
 /// "too big to group" — the segment is conservatively left unmerged rather
 /// than risking an over-cap output.
 ///
-/// Fully deleted segments ([`is_fully_deleted`]) are in every plan, in
-/// either mode, whatever their size and whether or not they are local:
-/// merging them reads nothing and writes nothing, so they are dropped
-/// outside the caps, and a plan may consist of them alone. Without this an
-/// update-heavy namespace keeps every superseded segment: a group of them
-/// merged to nothing and published nothing, and the next pass picked the
-/// same smallest-first group again.
+/// Fully deleted segments ([`is_fully_deleted`]) come first, as a group
+/// of their own, in either mode, whatever their size and whether or not
+/// they are local: dropping them reads nothing and writes nothing, so the
+/// caps do not apply. They are never planned together with live segments:
+/// a live input overwritten during the merge makes the publish's rebase
+/// abort, and the drop would be lost with it, whereas a fully deleted
+/// segment cannot gain deletes. Once none is left, the live segments are
+/// selected as before. Without this an update-heavy namespace keeps every
+/// superseded segment: a group of them merged to nothing and published
+/// nothing, and the next pass picked the same smallest-first group again.
 pub fn select_merge_inputs<F, G>(
     manifest: &Manifest,
     opts: &CompactOptions,
@@ -304,13 +313,10 @@ where
             candidates.push(entry.clone());
         }
     }
-    let live = select_live_inputs(manifest, opts, candidates, segment_bytes);
-    if dead.is_empty() {
-        return live;
+    if !dead.is_empty() {
+        return Some(MergePlan { inputs: dead });
     }
-    let mut inputs = dead;
-    inputs.extend(live.into_iter().flat_map(|plan| plan.inputs));
-    Some(MergePlan { inputs })
+    select_live_inputs(manifest, opts, candidates, segment_bytes)
 }
 
 /// [`select_merge_inputs`] over the segments that still hold a live
@@ -501,9 +507,9 @@ mod tests {
         assert!(!plan.inputs.iter().any(|e| e.segment_id.0 == "huge"));
     }
 
-    /// 4b: fully deleted segments join every plan outside the caps (doc
-    /// tier, segment count, bytes) and need no local copy, while the live
-    /// segments are selected exactly as before.
+    /// 4b: fully deleted segments form a group of their own, planned first,
+    /// outside the caps (doc tier, segment count, bytes) and with no local
+    /// copy; once none is left the live segments are selected as before.
     #[test]
     fn fully_deleted_segments_join_every_plan_outside_the_caps() {
         let mut m = manifest(vec![
@@ -532,23 +538,25 @@ mod tests {
         let sizes = |id: &SegmentId| Some(if id.0 == "dead-big" { 10_000 } else { 40 });
 
         let tiered = CompactOptions::tiered(policy.clone());
-        let plan = select_merge_inputs(&m, &tiered, local, sizes).expect("plan");
-        assert_eq!(
-            ids(plan),
-            vec!["dead-big", "dead-remote", "half-dead", "live-a"],
-            "dead first, then the unchanged tiered group (count 2, 80 of 100 bytes)"
-        );
         let full = CompactOptions {
             mode: CompactMode::Full,
             policy: policy.clone(),
             vector_index: None,
         };
-        let plan = select_merge_inputs(&m, &full, local, sizes).expect("plan");
-        assert_eq!(
-            ids(plan),
-            vec!["dead-big", "dead-remote", "half-dead", "live-a"]
-        );
+        for opts in [&tiered, &full] {
+            let plan = select_merge_inputs(&m, opts, local, sizes).expect("plan");
+            assert!(plan.drops_only(&m));
+            assert_eq!(ids(plan), vec!["dead-big", "dead-remote"]);
+        }
         assert!(needs_compaction(&m, &policy));
+        // With the dead ones gone: the unchanged tiered group (count 2,
+        // 80 of 100 bytes) and the full smallest-first group.
+        m.segments.retain(|e| !e.segment_id.0.starts_with("dead-"));
+        for opts in [&tiered, &full] {
+            let plan = select_merge_inputs(&m, opts, local, sizes).expect("plan");
+            assert!(!plan.drops_only(&m));
+            assert_eq!(ids(plan), vec!["half-dead", "live-a"]);
+        }
 
         // Only dead segments: a plan of them alone, even a single one.
         let mut lone = manifest(vec![entry("dead", 1), entry("huge", 80_000)]);
