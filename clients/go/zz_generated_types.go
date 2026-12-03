@@ -260,6 +260,11 @@ type KoshaServiceSearchBody struct {
 	Bm25Params *V1Bm25Params                      `json:"bm25_params,omitempty"`
 	Collapse   *V1CollapseSpec                    `json:"collapse,omitempty"`
 
+	// Compute Per-hit computed values on the returned page (#824), at most 256:
+	// `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+	// metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+	Compute *map[string]interface{} `json:"compute,omitempty"`
+
 	// Consistency Read-your-writes (#255): "strong" also scans the namespace's
 	// acknowledged-but-unindexed writes; "eventual" searches indexed segments
 	// only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself
@@ -1104,8 +1109,11 @@ type V1SchemaChange struct {
 
 // V1ScoredDocument defines model for v1ScoredDocument.
 type V1ScoredDocument struct {
-	DocId  *string    `json:"doc_id,omitempty"`
-	Fields *[]V1Field `json:"fields,omitempty"`
+	// Computed The request's `compute` values for this hit (#824); null when the hit
+	// has no vector of that name and width.
+	Computed *map[string]interface{} `json:"computed,omitempty"`
+	DocId    *string                 `json:"doc_id,omitempty"`
+	Fields   *[]V1Field              `json:"fields,omitempty"`
 
 	// FusedScore Reranked requests only: the first-stage (fused) score, and the
 	// provider's score (= score; unset when the rerank degraded).
@@ -1135,6 +1143,11 @@ type V1SearchRequest struct {
 	Aggs       *map[string]map[string]interface{} `json:"aggs,omitempty"`
 	Bm25Params *V1Bm25Params                      `json:"bm25_params,omitempty"`
 	Collapse   *V1CollapseSpec                    `json:"collapse,omitempty"`
+
+	// Compute Per-hit computed values on the returned page (#824), at most 256:
+	// `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+	// metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+	Compute *map[string]interface{} `json:"compute,omitempty"`
 
 	// Consistency Read-your-writes (#255): "strong" also scans the namespace's
 	// acknowledged-but-unindexed writes; "eventual" searches indexed segments

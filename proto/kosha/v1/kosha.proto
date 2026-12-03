@@ -3937,6 +3937,10 @@ message SearchRequest {
   // exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
   // unchanged, and the answer is never served from the result cache.
   optional bool explain = 31;
+  // Per-hit computed values on the returned page (#824), at most 256:
+  // `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+  // metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+  google.protobuf.Struct compute = 32;
 }
 
 message Bm25Params {
@@ -4137,6 +4141,9 @@ message ScoredDocument {
   // provider's score (= score; unset when the rerank degraded).
   optional double fused_score = 7;
   optional double rerank_score = 8;
+  // The request's `compute` values for this hit (#824); null when the hit
+  // has no vector of that name and width.
+  google.protobuf.Struct computed = 9;
 }
 
 // 1-based ranks in each retriever's namespace-wide list; unset when the hit

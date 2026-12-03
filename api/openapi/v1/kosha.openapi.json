@@ -182,6 +182,10 @@
           "collapse": {
             "$ref": "#/components/schemas/v1CollapseSpec"
           },
+          "compute": {
+            "description": "Per-hit computed values on the returned page (#824), at most 256:\n`{\"name\": {\"vector_dist\": {\"field\", \"vector\", \"metric\"}}}` where\nmetric is `cosine` (default, 1 - cos) or `euclidean_squared`.",
+            "type": "object"
+          },
           "consistency": {
             "description": "Read-your-writes (#255): \"strong\" also scans the namespace's\nacknowledged-but-unindexed writes; \"eventual\" searches indexed segments\nonly. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself\nstrong).",
             "enum": [
@@ -1670,6 +1674,10 @@
       },
       "v1ScoredDocument": {
         "properties": {
+          "computed": {
+            "description": "The request's `compute` values for this hit (#824); null when the hit\nhas no vector of that name and width.",
+            "type": "object"
+          },
           "doc_id": {
             "type": "string"
           },
@@ -1725,6 +1733,10 @@
           },
           "collapse": {
             "$ref": "#/components/schemas/v1CollapseSpec"
+          },
+          "compute": {
+            "description": "Per-hit computed values on the returned page (#824), at most 256:\n`{\"name\": {\"vector_dist\": {\"field\", \"vector\", \"metric\"}}}` where\nmetric is `cosine` (default, 1 - cos) or `euclidean_squared`.",
+            "type": "object"
           },
           "consistency": {
             "description": "Read-your-writes (#255): \"strong\" also scans the namespace's\nacknowledged-but-unindexed writes; \"eventual\" searches indexed segments\nonly. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself\nstrong).",

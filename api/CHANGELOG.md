@@ -25,6 +25,9 @@ Sections: Added, Changed, Deprecated, Removed.
 - `explain` on search (#821): `"explain": true` adds `plan` to the
   response (retrieval kind, WAND vs exhaustive BM25, kNN mode/cutoff and
   segment counts, range-pruned segments). Hits are unchanged.
+- `compute` on search (#824): up to 256 named `vector_dist` values
+  (cosine distance or `euclidean_squared`) evaluated on the returned page
+  and returned per hit as `computed`.
 
 ## [1.5.0]
 

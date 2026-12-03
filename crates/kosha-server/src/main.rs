@@ -10659,6 +10659,10 @@ fn search_post_in(
         && body_val.get("timings") == Some(&serde_json::Value::Bool(true));
     // `"explain": true` adds the planner's decisions as `plan` (#821).
     let want_plan = body_val.get("explain") == Some(&serde_json::Value::Bool(true));
+    let compute = match parse_compute(body_val.get("compute")) {
+        Ok(compute) => compute,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
 
     let ns = match body_val.get("namespace").and_then(|v| v.as_str()) {
         Some(n) => NamespaceId(n.to_string()),
@@ -10796,6 +10800,7 @@ fn search_post_in(
     // `manifest.version`, so it neither reads nor fills the cache.
     let cache_key = if result_cache_budget() > 0
         && !want_plan
+        && compute.is_empty()
         && !query.no_cache.unwrap_or(false)
         && !time_dependent
         && query.multi_rrf().is_none()
@@ -11192,10 +11197,17 @@ fn search_post_in(
                 state.result_cache.lock().unwrap().insert(key, &resp);
             }
             log_timing(result.total_hits, result.knn_degraded_segments);
-            if want_plan {
+            if want_plan || !compute.is_empty() {
                 let mut body = response_body_json(&resp);
-                if let Some(obj) = body.as_object_mut() {
+                if let Some(obj) = body.as_object_mut().filter(|_| want_plan) {
                     obj.insert("plan".into(), search_plan(&query, &result, &phases));
+                }
+                if let Some(hits) = body.get_mut("results").and_then(|v| v.as_array_mut()) {
+                    for (json, hit) in hits.iter_mut().zip(&result.results) {
+                        if let Some(obj) = json.as_object_mut().filter(|_| !compute.is_empty()) {
+                            obj.insert("computed".into(), computed_values(&compute, hit));
+                        }
+                    }
                 }
                 if want_timings {
                     return with_search_timings(body, &timings);
@@ -11247,6 +11259,106 @@ fn response_body_json(response: &str) -> serde_json::Value {
 
 /// A search response with `timings` added (#214). Built per request, after
 /// the result cache stored the plain response.
+/// Most `compute` entries one search may ask for (#824).
+const MAX_COMPUTE: usize = 256;
+
+/// One `compute` entry (#824): a distance from `vector` to each returned
+/// hit's `field`, evaluated on the returned page only.
+#[derive(Debug)]
+struct ComputeSpec {
+    name: String,
+    field: String,
+    vector: Vec<f32>,
+    euclidean: bool,
+}
+
+fn parse_compute(value: Option<&serde_json::Value>) -> Result<Vec<ComputeSpec>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let map = value
+        .as_object()
+        .ok_or("`compute` must be an object mapping names to specs")?;
+    if map.len() > MAX_COMPUTE {
+        return Err(format!(
+            "`compute` has {} entries; the limit is {MAX_COMPUTE}",
+            map.len()
+        ));
+    }
+    map.iter()
+        .map(|(name, spec)| {
+            let fail = |e: &str| format!("compute {name:?}: {e}");
+            let inner = spec
+                .get("vector_dist")
+                .ok_or_else(|| fail("expected {\"vector_dist\": {\"field\", \"vector\"}}"))?;
+            let field = inner
+                .get("field")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| fail("missing \"field\""))?;
+            let vector = match inner.get("vector") {
+                Some(serde_json::Value::String(b64)) => kosha_core::decode_base64_vector(b64),
+                Some(v) => serde_json::from_value::<Vec<f32>>(v.clone()).map_err(|e| e.to_string()),
+                None => Err("missing \"vector\"".to_string()),
+            }
+            .map_err(|e| fail(&e))?;
+            if vector.is_empty() || vector.iter().any(|x| !x.is_finite()) {
+                return Err(fail("\"vector\" must be non-empty and finite"));
+            }
+            let euclidean = match inner.get("metric").and_then(|v| v.as_str()) {
+                None | Some("cosine") => false,
+                Some("euclidean_squared") => true,
+                Some(other) => {
+                    return Err(fail(&format!(
+                        "unknown metric {other:?}; expected cosine or euclidean_squared"
+                    )))
+                }
+            };
+            Ok(ComputeSpec {
+                name: name.clone(),
+                field: field.to_string(),
+                vector,
+                euclidean,
+            })
+        })
+        .collect()
+}
+
+/// `{name: distance}` for one hit: cosine distance (`1 - cos`) or squared
+/// Euclidean distance; `null` when the hit has no such vector of that width.
+fn computed_values(specs: &[ComputeSpec], hit: &kosha_core::ScoredDocument) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for spec in specs {
+        let distance = hit
+            .fields
+            .iter()
+            .find(|f| f.name == spec.field && f.field_type == kosha_core::FieldType::Vector)
+            .and_then(|f| serde_json::from_str::<Vec<f32>>(&f.value).ok())
+            .filter(|v| v.len() == spec.vector.len())
+            .map(|v| {
+                let pairs = spec
+                    .vector
+                    .iter()
+                    .zip(&v)
+                    .map(|(a, b)| (f64::from(*a), f64::from(*b)));
+                if spec.euclidean {
+                    pairs.map(|(a, b)| (a - b) * (a - b)).sum::<f64>()
+                } else {
+                    let (dot, na, nb) = pairs.fold((0.0, 0.0, 0.0), |(d, x, y), (a, b)| {
+                        (d + a * b, x + a * a, y + b * b)
+                    });
+                    let norm = (na * nb).sqrt();
+                    if norm == 0.0 {
+                        1.0
+                    } else {
+                        1.0 - dot / norm
+                    }
+                }
+            });
+        out.insert(spec.name.clone(), serde_json::json!(distance));
+    }
+    serde_json::Value::Object(out)
+}
+
 /// The planner's decisions for `"explain": true` (#821), read from the
 /// phase stats the slow-query log uses, so explaining changes no result.
 fn search_plan(
@@ -26547,6 +26659,70 @@ mod tests {
         );
         flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
         assert!(ryw_index(&state, ns, vec![ryw_doc("c", "three", "x")]).starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn compute_adds_vector_distances_to_returned_hits() {
+        let state = test_state();
+        let ns = "tenant/compute";
+        let doc = |id: &str, v: Vec<f32>| {
+            let mut doc = ryw_doc(id, "alpha", "x");
+            doc.fields.push(Field::vector("emb", v));
+            doc
+        };
+        ryw_index(
+            &state,
+            ns,
+            vec![doc("a", vec![1.0, 0.0]), doc("b", vec![0.0, 2.0])],
+        );
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        let search = |compute: serde_json::Value| {
+            let body =
+                serde_json::json!({ "namespace": ns, "query_text": "alpha", "compute": compute });
+            handle_search_post(body.to_string().as_bytes(), &state)
+        };
+        let resp = search(serde_json::json!({
+            "cos": { "vector_dist": { "field": "emb", "vector": [1.0, 0.0] } },
+            "l2": { "vector_dist": { "field": "emb", "vector": [1.0, 0.0], "metric": "euclidean_squared" } },
+            "missing": { "vector_dist": { "field": "nope", "vector": [1.0, 0.0] } },
+        }));
+        let body = response_body_json(&resp);
+        let hits = body["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{body}");
+        for hit in hits {
+            let computed = &hit["computed"];
+            let (cos, l2) = match hit["doc_id"].as_str().unwrap() {
+                "a" => (0.0, 0.0),
+                _ => (1.0, 5.0),
+            };
+            assert!(
+                (computed["cos"].as_f64().unwrap() - cos).abs() < 1e-6,
+                "{hit}"
+            );
+            assert!(
+                (computed["l2"].as_f64().unwrap() - l2).abs() < 1e-6,
+                "{hit}"
+            );
+            assert!(computed["missing"].is_null(), "{hit}");
+        }
+        let plain = response_body_json(&search(serde_json::Value::Null));
+        assert!(plain["results"][0].get("computed").is_none(), "{plain}");
+        let too_many: serde_json::Map<String, serde_json::Value> = (0..=MAX_COMPUTE)
+            .map(|i| {
+                (
+                    format!("c{i}"),
+                    serde_json::json!({ "vector_dist": { "field": "emb", "vector": [1.0] } }),
+                )
+            })
+            .collect();
+        assert!(search(serde_json::Value::Object(too_many)).starts_with("HTTP/1.1 400"));
+        let bad = search(
+            serde_json::json!({ "x": { "vector_dist": { "field": "emb", "vector": [1.0], "metric": "manhattan" } } }),
+        );
+        assert!(
+            bad.starts_with("HTTP/1.1 400") && bad.contains("manhattan"),
+            "{bad}"
+        );
     }
 
     #[test]

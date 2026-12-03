@@ -105,6 +105,11 @@ pub struct KoshaServiceSearchBody {
     pub bm25_params: Option<V1Bm25Params>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collapse: Option<V1CollapseSpec>,
+    /// Per-hit computed values on the returned page (#824), at most 256:
+    /// `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+    /// metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<serde_json::Value>,
     /// Read-your-writes (#255): "strong" also scans the namespace's
     /// acknowledged-but-unindexed writes; "eventual" searches indexed segments
     /// only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself
@@ -1042,6 +1047,10 @@ pub struct V1SchemaChange {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1ScoredDocument {
+    /// The request's `compute` values for this hit (#824); null when the hit
+    /// has no vector of that name and width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computed: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1077,6 +1086,11 @@ pub struct V1SearchRequest {
     pub bm25_params: Option<V1Bm25Params>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collapse: Option<V1CollapseSpec>,
+    /// Per-hit computed values on the returned page (#824), at most 256:
+    /// `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+    /// metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<serde_json::Value>,
     /// Read-your-writes (#255): "strong" also scans the namespace's
     /// acknowledged-but-unindexed writes; "eventual" searches indexed segments
     /// only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself

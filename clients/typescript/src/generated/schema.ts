@@ -667,6 +667,12 @@ export interface components {
             bm25_params?: components["schemas"]["v1Bm25Params"];
             collapse?: components["schemas"]["v1CollapseSpec"];
             /**
+             * @description Per-hit computed values on the returned page (#824), at most 256:
+             *     `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+             *     metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+             */
+            compute?: Record<string, unknown>;
+            /**
              * @description Read-your-writes (#255): "strong" also scans the namespace's
              *     acknowledged-but-unindexed writes; "eventual" searches indexed segments
              *     only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself
@@ -1488,6 +1494,11 @@ export interface components {
             field?: string;
         };
         v1ScoredDocument: {
+            /**
+             * @description The request's `compute` values for this hit (#824); null when the hit
+             *     has no vector of that name and width.
+             */
+            computed?: Record<string, unknown>;
             doc_id?: string;
             fields?: components["schemas"]["v1Field"][];
             /**
@@ -1525,6 +1536,12 @@ export interface components {
             };
             bm25_params?: components["schemas"]["v1Bm25Params"];
             collapse?: components["schemas"]["v1CollapseSpec"];
+            /**
+             * @description Per-hit computed values on the returned page (#824), at most 256:
+             *     `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+             *     metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+             */
+            compute?: Record<string, unknown>;
             /**
              * @description Read-your-writes (#255): "strong" also scans the namespace's
              *     acknowledged-but-unindexed writes; "eventual" searches indexed segments
