@@ -573,6 +573,16 @@ pub struct DeleteOutcome {
     pub segments_pruned: usize,
 }
 
+/// Makes segment directories local before the writer reads them: the
+/// server's object-storage hydration, on a pod whose segments live there.
+/// A manifest this writer adopts from elsewhere (a rebase onto an indexer's
+/// compaction, a followed or restored manifest) names segments that were
+/// never on this pod's disk.
+pub trait SegmentFetcher: Send + Sync {
+    /// Make `dirs` complete on local disk; returns those still missing.
+    fn fetch(&self, dirs: &[PathBuf]) -> Vec<PathBuf>;
+}
+
 /// Thread-safe indexer with per-namespace isolation (DESIGN.md §7.1).
 ///
 /// Request handlers share one `Indexer` without a process-wide mutex: each
@@ -626,6 +636,9 @@ pub struct Indexer {
     buffered_upserts: bool,
     /// Receives write-path timings (#785); unset in tests and tools.
     observer: write_stats::ObserverSlot,
+    /// Fetches segments an id index build finds missing; unset when
+    /// segments are local-only.
+    segment_fetcher: std::sync::OnceLock<Arc<dyn SegmentFetcher>>,
 }
 
 impl Indexer {
@@ -713,6 +726,7 @@ impl Indexer {
             doc_reorder_compaction_max_docs: kosha_segment::reorder::compaction_max_docs_from_env(),
             buffered_upserts: false,
             observer: write_stats::ObserverSlot::default(),
+            segment_fetcher: std::sync::OnceLock::new(),
         };
 
         // Recover un-flushed documents from WAL on startup.
@@ -1056,7 +1070,7 @@ impl Indexer {
         }
         let wanted: HashSet<&DocumentId> = ids.iter().collect();
         let handle = self.ns_handle(namespace);
-        let mut state = handle.state.lock().unwrap();
+        let state = handle.state.lock().unwrap();
 
         if let Some(buf) = state.buffer.as_ref() {
             for doc in &buf.documents {
@@ -1070,7 +1084,13 @@ impl Indexer {
             return Ok(found);
         }
 
-        Self::ensure_id_index_in(&mut state, namespace, &self.data_dir)?;
+        if state.id_index.is_none() {
+            // Build it (fetching what is not local) without the state lock,
+            // then look again.
+            drop(state);
+            self.ensure_id_index(namespace, &handle)?;
+            return self.existing_ids(namespace, ids);
+        }
         if let Some(index) = state.id_index.as_ref() {
             for id in ids {
                 if found.contains(id) {
@@ -1128,7 +1148,7 @@ impl Indexer {
         // then release the lock before opening any segment on disk.
         let mut by_segment: HashMap<SegmentId, (PathBuf, Vec<(DocumentId, u32)>)> = HashMap::new();
         {
-            let mut state = handle.state.lock().unwrap();
+            let state = handle.state.lock().unwrap();
             if let Some(buf) = state.buffer.as_ref() {
                 for doc in buf.documents.iter().rev() {
                     if wanted.contains(&doc.id) && !found.contains_key(&doc.id) {
@@ -1172,7 +1192,12 @@ impl Indexer {
             if found.len() == wanted.len() {
                 return Ok(found);
             }
-            Self::ensure_id_index_in(&mut state, namespace, &self.data_dir)?;
+            if state.id_index.is_none() {
+                // As in `existing_ids`.
+                drop(state);
+                self.ensure_id_index(namespace, &handle)?;
+                return self.latest_fields_for(namespace, ids, needed_field);
+            }
             let mut seen = HashSet::new();
             for id in ids {
                 if found.contains_key(id)
@@ -1326,6 +1351,27 @@ impl Indexer {
         Ok(())
     }
 
+    /// Have the segment fetcher make `segments` local when any is not on
+    /// disk. A manifest adopted from elsewhere names segments this pod never
+    /// wrote; the writer reads them without the server's hydration
+    /// (#785 skips it once the id index is built, and a rebase drops the
+    /// index after that check). One still missing afterwards is
+    /// `SegmentNotFound`, as before. Runs without the state lock.
+    fn fetch_missing_segments(&self, segments: &[(SegmentId, PathBuf)]) -> Result<(), KoshaError> {
+        let Some(fetcher) = self.segment_fetcher.get() else {
+            return Ok(());
+        };
+        if segments.iter().all(|(_, dir)| dir.exists()) {
+            return Ok(());
+        }
+        let dirs: Vec<PathBuf> = segments.iter().map(|(_, dir)| dir.clone()).collect();
+        let missing = fetcher.fetch(&dirs);
+        match segments.iter().find(|(_, dir)| missing.contains(dir)) {
+            Some((segment, _)) => Err(KoshaError::SegmentNotFound(segment.clone())),
+            None => Ok(()),
+        }
+    }
+
     fn ensure_id_index_in(
         state: &mut NamespaceState,
         namespace: &NamespaceId,
@@ -1366,6 +1412,7 @@ impl Indexer {
             };
             let mut covered: HashSet<SegmentId> = HashSet::with_capacity(segments.len());
             let mut index = IdIndex::new();
+            self.fetch_missing_segments(&segments)?;
             Self::index_segments(&mut index, &segments)?;
             covered.extend(segments.into_iter().map(|(id, _)| id));
             loop {
@@ -1390,6 +1437,7 @@ impl Indexer {
                     }
                     missing
                 };
+                self.fetch_missing_segments(&missing)?;
                 Self::index_segments(&mut index, &missing)?;
                 covered.extend(missing.into_iter().map(|(id, _)| id));
             }
@@ -1568,6 +1616,12 @@ impl Indexer {
         self.observer.set(observer);
     }
 
+    /// Fetch segments an id index build needs from `fetcher` from now on.
+    /// Set at most once; a second call is ignored.
+    pub fn set_segment_fetcher(&self, fetcher: Arc<dyn SegmentFetcher>) {
+        let _ = self.segment_fetcher.set(fetcher);
+    }
+
     fn observe_stage(
         &self,
         namespace: &NamespaceId,
@@ -1683,12 +1737,22 @@ impl Indexer {
         let appending = Instant::now();
         let durable = wal.wait_durable(lsn);
         self.observe_stage(&namespace, write_stats::WriteStage::WalAppend, appending);
-        let mut state = handle
-            .applied
-            .wait_while(handle.state.lock().unwrap(), |state| {
-                state.inflight.first() != Some(&lsn)
-            })
-            .unwrap();
+        // A rebase while the commit was in flight drops the id index: build
+        // it (fetching what is not local) without the state lock. This
+        // write keeps its turn meanwhile; later ones wait for its `inflight`.
+        let mut state = loop {
+            let state = handle
+                .applied
+                .wait_while(handle.state.lock().unwrap(), |state| {
+                    state.inflight.first() != Some(&lsn)
+                })
+                .unwrap();
+            if durable.is_err() || state.id_index.is_some() {
+                break state;
+            }
+            drop(state);
+            self.ensure_id_index(&namespace, &handle)?;
+        };
         let applied = durable.and_then(|_| {
             state.wal_sequence = state.wal_sequence.max(lsn);
             // A flush may have taken a buffered copy of one of these ids
@@ -5223,6 +5287,96 @@ mod tests {
         idx.set_write_observer(Arc::new(Seen::default()));
         idx.index_documents(ns.clone(), vec![doc("e")]).unwrap();
         assert_eq!(seen.groups.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A manifest adopted from elsewhere names segments this pod never
+    /// wrote. Each id index build (an existence check, a write, the
+    /// unindexed tail) asks the segment fetcher for them, and one it cannot
+    /// fetch is `SegmentNotFound`, as with no fetcher.
+    #[test]
+    fn an_id_index_build_fetches_segments_that_are_not_local() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct Fetcher {
+            stash: PathBuf,
+            serving: AtomicBool,
+            calls: AtomicUsize,
+        }
+        impl SegmentFetcher for Fetcher {
+            fn fetch(&self, dirs: &[PathBuf]) -> Vec<PathBuf> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                for dir in dirs {
+                    let stashed = self.stash.join(dir.file_name().unwrap());
+                    if self.serving.load(Ordering::SeqCst) && !dir.exists() {
+                        std::fs::rename(stashed, dir).unwrap();
+                    }
+                }
+                dirs.iter().filter(|dir| !dir.exists()).cloned().collect()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("kosha-fetch-{}", uuid::Uuid::new_v4()));
+        let stash = dir.join("stash");
+        std::fs::create_dir_all(&stash).unwrap();
+        let idx = Indexer::new(dir.join("data"));
+        let ns = NamespaceId("t/fetch".into());
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", id)],
+        };
+        let ids = |list: &[&str]| -> Vec<DocumentId> {
+            list.iter().map(|id| DocumentId((*id).into())).collect()
+        };
+        idx.index_documents(ns.clone(), vec![doc("a"), doc("b")])
+            .unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        let manifest = idx.manifest_cloned(&ns).unwrap();
+        let segment = manifest.segments[0].segment_id.clone();
+        let segment_dir = manifest.segment_dir(&dir.join("data"), &ns, &segment);
+        // Adopt the manifest (dropping the id index) with its segment remote.
+        let adopt_remote = || {
+            idx.restore_manifest(ns.clone(), manifest.clone());
+            std::fs::rename(&segment_dir, stash.join(segment_dir.file_name().unwrap())).unwrap();
+        };
+        let fetcher = Arc::new(Fetcher {
+            stash: stash.clone(),
+            serving: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        });
+
+        adopt_remote();
+        assert!(matches!(
+            idx.existing_ids(&ns, &ids(&["a"])),
+            Err(KoshaError::SegmentNotFound(ref s)) if *s == segment
+        ));
+        idx.set_segment_fetcher(fetcher.clone());
+        assert!(matches!(
+            idx.existing_ids(&ns, &ids(&["a"])),
+            Err(KoshaError::SegmentNotFound(ref s)) if *s == segment
+        ));
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+
+        fetcher.serving.store(true, Ordering::SeqCst);
+        let found = idx.existing_ids(&ns, &ids(&["a", "b", "x"])).unwrap();
+        assert_eq!(found, ids(&["a", "b"]).into_iter().collect());
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+        // Built and local: no more fetches.
+        idx.existing_ids(&ns, &ids(&["a"])).unwrap();
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+
+        adopt_remote();
+        assert_eq!(
+            idx.index_documents_deferred(ns.clone(), vec![doc("c")])
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 3);
+
+        adopt_remote();
+        let tail = idx.unindexed_tail(&ns, None, None).unwrap().unwrap();
+        assert_eq!(tail.documents.len(), 1);
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
