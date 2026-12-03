@@ -322,7 +322,8 @@ fn cjk_tokens(text: &str) -> Vec<String> {
     // `standard@2` words, each cut further where it switches between CJK
     // and other characters (`서울2026` is `서울` then `2026`).
     for word in unicode_words(text) {
-        let mut at = word.as_ptr() as usize - base;
+        let word_start = word.as_ptr() as usize - base;
+        let mut at = word_start;
         let mut rest = word;
         while let Some(first) = rest.chars().next() {
             let cjk = is_cjk(first);
@@ -339,8 +340,16 @@ fn cjk_tokens(text: &str) -> Vec<String> {
                 run_end = at + len;
             } else {
                 flush(&mut run, &mut out);
-                // A UAX #29 mid-word mark (`서울’Jazz`) is left at the cut.
-                let piece = piece.trim_matches(|c: char| !c.is_alphanumeric());
+                // A UAX #29 mid-word mark (`서울’Jazz`) is left at a CJK
+                // cut; the word's own edges (`_status`) are kept.
+                let mark = |c: char| !c.is_alphanumeric();
+                let mut piece = piece;
+                if at != word_start {
+                    piece = piece.trim_start_matches(mark);
+                }
+                if !tail.is_empty() {
+                    piece = piece.trim_end_matches(mark);
+                }
                 if !piece.is_empty() {
                     out.push(piece.to_string());
                 }
@@ -565,6 +574,7 @@ mod tests {
         );
         assert_eq!(tokens(&["cjk"], "時々"), ["時々"]);
         assert_eq!(tokens(&["cjk"], "서울’Jazz"), ["서울", "jazz"]);
+        assert_eq!(tokens(&["cjk"], "_status status"), ["_status", "status"]);
         let analyzer = Analyzer::new(&spec(&["cjk"]));
         let doc = analyzer.analyze_with_positions("私は東京都に住む");
         assert!(doc.windows(2).all(|w| w[1].1 == w[0].1 + 1), "{doc:?}");
