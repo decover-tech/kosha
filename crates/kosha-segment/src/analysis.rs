@@ -291,6 +291,7 @@ where
 fn is_cjk(c: char) -> bool {
     matches!(c as u32,
         0x1100..=0x11FF       // Hangul Jamo
+        | 0x3005..=0x3007     // 々 〆 〇
         | 0x3040..=0x30FF     // Hiragana, Katakana
         | 0x3130..=0x318F     // Hangul compatibility Jamo
         | 0x31F0..=0x31FF     // Katakana phonetic extensions
@@ -317,16 +318,31 @@ fn cjk_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut run: Vec<char> = Vec::new();
     let mut run_end = 0;
-    for (start, word) in text.unicode_word_indices() {
-        if word.chars().all(is_cjk) {
-            if start != run_end {
+    let base = text.as_ptr() as usize;
+    // `standard@2` words, each cut further where it switches between CJK
+    // and other characters (`서울2026` is `서울` then `2026`).
+    for word in unicode_words(text) {
+        let mut at = word.as_ptr() as usize - base;
+        let mut rest = word;
+        while let Some(first) = rest.chars().next() {
+            let cjk = is_cjk(first);
+            let len = rest
+                .char_indices()
+                .find(|&(_, c)| is_cjk(c) != cjk)
+                .map_or(rest.len(), |(i, _)| i);
+            let (piece, tail) = rest.split_at(len);
+            if cjk {
+                if at != run_end {
+                    flush(&mut run, &mut out);
+                }
+                run.extend(piece.chars());
+                run_end = at + len;
+            } else {
                 flush(&mut run, &mut out);
+                out.push(piece.to_string());
             }
-            run.extend(word.chars());
-            run_end = start + word.len();
-        } else {
-            flush(&mut run, &mut out);
-            out.push(word.to_string());
+            at += len;
+            rest = tail;
         }
     }
     flush(&mut run, &mut out);
@@ -538,6 +554,12 @@ mod tests {
         );
         assert_eq!(tokens(&["cjk"], "我爱北京"), ["我爱", "爱北", "北京"]);
         assert!(tokens(&["cjk"], "").is_empty());
+        assert_eq!(tokens(&["cjk"], "서울2026"), ["서울", "2026"]);
+        assert_eq!(
+            tokens(&["cjk"], "naïve.café 東京"),
+            ["naïve", "café", "東京"]
+        );
+        assert_eq!(tokens(&["cjk"], "時々"), ["時々"]);
         let analyzer = Analyzer::new(&spec(&["cjk"]));
         let doc = analyzer.analyze_with_positions("私は東京都に住む");
         assert!(doc.windows(2).all(|w| w[1].1 == w[0].1 + 1), "{doc:?}");
