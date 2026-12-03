@@ -22,6 +22,7 @@ enum Filter {
     Lowercase,
     Stop(HashSet<String>),
     Stem(rust_stemmers::Stemmer),
+    AsciiFolding,
 }
 
 impl std::fmt::Debug for Analyzer {
@@ -39,6 +40,7 @@ impl Analyzer {
             .iter()
             .map(|filter| match filter {
                 TokenFilterSpec::Lowercase => Filter::Lowercase,
+                TokenFilterSpec::AsciiFolding => Filter::AsciiFolding,
                 TokenFilterSpec::Stop { words } => Filter::Stop(words.iter().cloned().collect()),
                 // `AnalyzerSpec::resolve` only produces `english`; a footer
                 // naming anything else came from a newer binary, and
@@ -130,6 +132,11 @@ impl Analyzer {
                         token = Cow::Owned(stemmed);
                     }
                 }
+                Filter::AsciiFolding => {
+                    if !token.is_ascii() {
+                        token = Cow::Owned(ascii_fold(&token));
+                    }
+                }
             }
             if token.is_empty() {
                 return None;
@@ -137,6 +144,65 @@ impl Analyzer {
         }
         Some(token.into_owned())
     }
+}
+
+/// `asciifolding`: letters that don't decompose to ASCII get an explicit
+/// mapping; everything else is NFKD-decomposed with its combining marks
+/// dropped, kept only when that leaves ASCII (so Greek, Cyrillic and CJK
+/// letters are unchanged, as in Lucene).
+pub(crate) fn ascii_fold(token: &str) -> String {
+    use unicode_normalization::char::{decompose_compatible, is_combining_mark};
+    let mut out = String::with_capacity(token.len());
+    for c in token.chars() {
+        if c.is_ascii() {
+            out.push(c);
+            continue;
+        }
+        let mapped = match c {
+            'ß' => "ss",
+            'ẞ' => "SS",
+            'æ' | 'ǽ' | 'ǣ' => "ae",
+            'Æ' | 'Ǽ' | 'Ǣ' => "AE",
+            'œ' => "oe",
+            'Œ' => "OE",
+            'ø' | 'ǿ' => "o",
+            'Ø' | 'Ǿ' => "O",
+            'đ' | 'ð' => "d",
+            'Đ' | 'Ð' => "D",
+            'ł' => "l",
+            'Ł' => "L",
+            'þ' => "th",
+            'Þ' => "TH",
+            'ı' => "i",
+            'ħ' => "h",
+            'Ħ' => "H",
+            'ŧ' => "t",
+            'Ŧ' => "T",
+            'ŋ' => "n",
+            'Ŋ' => "N",
+            'ĸ' => "q",
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' => "'",
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' => "\"",
+            '\u{2010}'..='\u{2015}' => "-",
+            _ => "",
+        };
+        if !mapped.is_empty() {
+            out.push_str(mapped);
+            continue;
+        }
+        let mut base = String::new();
+        decompose_compatible(c, |d| {
+            if !is_combining_mark(d) {
+                base.push(d);
+            }
+        });
+        if !base.is_empty() && base.is_ascii() {
+            out.push_str(&base);
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Legacy (`standard@1`) words: whitespace split, ASCII punctuation
@@ -332,6 +398,35 @@ mod tests {
 
     fn tokens(names: &[&str], text: &str) -> Vec<String> {
         Analyzer::new(&spec(names)).analyze(text)
+    }
+
+    #[test]
+    fn asciifolding_folds_to_ascii() {
+        let chain = ["standard@2", "lowercase", "asciifolding"];
+        assert_eq!(
+            tokens(
+                &chain,
+                "Café Müller naïve Ångström Straße Æon ﬁle Øresund Łódź"
+            ),
+            ["cafe", "muller", "naive", "angstrom", "strasse", "aeon", "file", "oresund", "lodz"]
+        );
+        // Plain ASCII and letters with no ASCII form are unchanged.
+        assert_eq!(tokens(&chain, "plain words"), ["plain", "words"]);
+        assert_eq!(
+            tokens(&chain, "ελληνικά 東京 москва"),
+            ["ελληνικά", "東", "京", "москва"]
+        );
+        assert_eq!(ascii_fold("ＡＢＣ"), "ABC");
+        // Positions are the tokenizer's, so phrases still line up.
+        let positions = Analyzer::new(&spec(&chain)).analyze_with_positions("le café noir");
+        assert_eq!(
+            positions,
+            [("le".into(), 0), ("cafe".into(), 1), ("noir".into(), 2)]
+        );
+        // Index-time and query-time analysis agree.
+        assert_eq!(tokens(&chain, "CAFÉ"), tokens(&chain, "cafe"));
+        // Without the filter, accents are kept (existing chains unchanged).
+        assert_eq!(tokens(&["standard@2"], "café"), ["café"]);
     }
 
     /// The #221 table.

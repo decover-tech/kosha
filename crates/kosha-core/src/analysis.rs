@@ -70,6 +70,10 @@ pub enum TokenFilterSpec {
     Stop { words: Vec<String> },
     /// Snowball stemmer (`rust-stemmers`). Only `english` exists today.
     Stem { language: String },
+    /// Fold letters with diacritics and ligatures to their ASCII form
+    /// (`café` to `cafe`, `straße` to `strasse`), like Lucene's
+    /// `ASCIIFoldingFilter`. Characters with no ASCII form are kept.
+    AsciiFolding,
 }
 
 /// A fully resolved analysis chain: everything needed to reproduce a
@@ -110,7 +114,7 @@ impl AnalyzerSpec {
     /// Resolve a schema `analyzer` list: the first name picks the analyzer
     /// (`standard`, `standard@1`, `standard@2`, `keyword`, `lowercase`,
     /// `whitespace`), every later name appends a filter (`lowercase`,
-    /// `stop`, `stem`). An empty list is `standard`. `stopwords`, when
+    /// `asciifolding`, `stop`, `stem`). An empty list is `standard`. `stopwords`, when
     /// given, replaces the built-in English list for `stop`.
     pub fn resolve(names: &[String], stopwords: Option<&[String]>) -> Result<Self, String> {
         // Proto `repeated` fields cannot be absent, only empty.
@@ -147,6 +151,7 @@ impl AnalyzerSpec {
         for name in names {
             let filter = match name {
                 "lowercase" => TokenFilterSpec::Lowercase,
+                "asciifolding" => TokenFilterSpec::AsciiFolding,
                 "stop" => TokenFilterSpec::Stop {
                     words: match stopwords {
                         Some(words) => words.to_vec(),
@@ -158,7 +163,7 @@ impl AnalyzerSpec {
                 },
                 other => {
                     return Err(format!(
-                        "unknown token filter {other:?}; expected lowercase, stop or stem"
+                        "unknown token filter {other:?}; expected lowercase, asciifolding, stop or stem"
                     ))
                 }
             };
@@ -544,6 +549,21 @@ mod tests {
             let schema: NamespaceSchema = serde_json::from_str(&json).unwrap();
             assert!(schema.resolve().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn asciifolding_resolves_and_round_trips() {
+        let names: Vec<String> = ["standard@2", "lowercase", "asciifolding", "stop"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let spec = AnalyzerSpec::resolve(&names, None).unwrap();
+        assert!(spec.filters.contains(&TokenFilterSpec::AsciiFolding));
+        let json = serde_json::to_string(&spec).unwrap();
+        assert!(json.contains(r#"{"type":"asciifolding"}"#), "{json}");
+        assert_eq!(serde_json::from_str::<AnalyzerSpec>(&json).unwrap(), spec);
+        let err = AnalyzerSpec::resolve(&["standard".into(), "ascii".into()], None).unwrap_err();
+        assert!(err.contains("asciifolding"), "{err}");
     }
 
     #[test]
