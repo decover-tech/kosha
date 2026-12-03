@@ -34,6 +34,72 @@ pub const ENGLISH_STOPWORDS: &[&str] = &[
     "they", "this", "to", "was", "will", "with",
 ];
 
+/// Languages the `stem_<language>` filter (and the `<language>` analyzer
+/// shorthand) accepts: every Snowball stemmer `rust-stemmers` ships.
+pub const STEM_LANGUAGES: &[&str] = &[
+    "arabic",
+    "danish",
+    "dutch",
+    "english",
+    "finnish",
+    "french",
+    "german",
+    "greek",
+    "hungarian",
+    "italian",
+    "norwegian",
+    "portuguese",
+    "romanian",
+    "russian",
+    "spanish",
+    "swedish",
+    "tamil",
+    "turkish",
+];
+
+/// The built-in stopword list for `language`, or `None` for a language
+/// without one (`tamil`) or an unknown name.
+pub fn stopwords_for(language: &str) -> Option<&'static [&'static str]> {
+    use crate::stopwords as sw;
+    Some(match language {
+        "english" => ENGLISH_STOPWORDS,
+        "arabic" => sw::ARABIC,
+        "danish" => sw::DANISH,
+        "dutch" => sw::DUTCH,
+        "finnish" => sw::FINNISH,
+        "french" => sw::FRENCH,
+        "german" => sw::GERMAN,
+        "greek" => sw::GREEK,
+        "hungarian" => sw::HUNGARIAN,
+        "italian" => sw::ITALIAN,
+        "norwegian" => sw::NORWEGIAN,
+        "portuguese" => sw::PORTUGUESE,
+        "romanian" => sw::ROMANIAN,
+        "russian" => sw::RUSSIAN,
+        "spanish" => sw::SPANISH,
+        "swedish" => sw::SWEDISH,
+        "turkish" => sw::TURKISH,
+        _ => return None,
+    })
+}
+
+fn stop_filter(language: &str, custom: Option<&[String]>) -> TokenFilterSpec {
+    TokenFilterSpec::Stop {
+        words: match custom {
+            Some(words) => words.to_vec(),
+            None => stopwords_for(language)
+                .unwrap_or_default()
+                .iter()
+                .map(|w| w.to_string())
+                .collect(),
+        },
+    }
+}
+
+fn stem_language(name: &str) -> Option<&'static str> {
+    STEM_LANGUAGES.iter().copied().find(|l| *l == name)
+}
+
 /// The legacy `standard` tokenizer: split on whitespace, trim ASCII
 /// punctuation from each word's edges. Every segment written before
 /// analyzers were versioned used it.
@@ -68,7 +134,7 @@ pub enum TokenFilterSpec {
     /// a phrase query keeps the gap (Lucene's position-increment
     /// semantics) and a phrase spanning a removed stopword still matches.
     Stop { words: Vec<String> },
-    /// Snowball stemmer (`rust-stemmers`). Only `english` exists today.
+    /// Snowball stemmer (`rust-stemmers`), one of [`STEM_LANGUAGES`].
     Stem { language: String },
 }
 
@@ -109,9 +175,11 @@ impl AnalyzerSpec {
 
     /// Resolve a schema `analyzer` list: the first name picks the analyzer
     /// (`standard`, `standard@1`, `standard@2`, `keyword`, `lowercase`,
-    /// `whitespace`), every later name appends a filter (`lowercase`,
-    /// `stop`, `stem`). An empty list is `standard`. `stopwords`, when
-    /// given, replaces the built-in English list for `stop`.
+    /// `whitespace`, or a language from [`STEM_LANGUAGES`]: `standard@2`,
+    /// `lowercase`, that language's stopwords and stemmer), every later
+    /// name appends a filter (`lowercase`, `stop`, `stem`,
+    /// `stop_<language>`, `stem_<language>`). An empty list is `standard`.
+    /// `stopwords`, when given, replaces the built-in list for `stop`.
     pub fn resolve(names: &[String], stopwords: Option<&[String]>) -> Result<Self, String> {
         // Proto `repeated` fields cannot be absent, only empty.
         let stopwords = stopwords.filter(|words| !words.is_empty());
@@ -137,30 +205,54 @@ impl AnalyzerSpec {
                 version: 0,
                 filters: Vec::new(),
             },
+            // Elasticsearch's language analyzers: Unicode words, lowercase,
+            // the language's stopwords (where one ships), its stemmer.
+            Some(name) if stem_language(name).is_some() => {
+                let mut spec = Self::standard(STANDARD_TOKENIZER_V2);
+                if stopwords.is_some() || stopwords_for(name).is_some() {
+                    spec.filters.push(stop_filter(name, stopwords));
+                }
+                spec.filters.push(TokenFilterSpec::Stem {
+                    language: name.into(),
+                });
+                spec
+            }
             Some(other) => {
                 return Err(format!(
                     "unknown analyzer {other:?}; expected one of standard, standard@1, \
-                     standard@2, keyword, lowercase, whitespace"
+                     standard@2, keyword, lowercase, whitespace, or a language ({})",
+                    STEM_LANGUAGES.join(", ")
                 ))
             }
         };
         for name in names {
             let filter = match name {
                 "lowercase" => TokenFilterSpec::Lowercase,
-                "stop" => TokenFilterSpec::Stop {
-                    words: match stopwords {
-                        Some(words) => words.to_vec(),
-                        None => ENGLISH_STOPWORDS.iter().map(|w| w.to_string()).collect(),
-                    },
-                },
-                "stem" | "stem_english" => TokenFilterSpec::Stem {
+                "stop" => stop_filter("english", stopwords),
+                "stem" => TokenFilterSpec::Stem {
                     language: "english".into(),
                 },
-                other => {
-                    return Err(format!(
-                        "unknown token filter {other:?}; expected lowercase, stop or stem"
-                    ))
-                }
+                other => match other.split_once('_') {
+                    Some(("stem", language)) if stem_language(language).is_some() => {
+                        TokenFilterSpec::Stem {
+                            language: language.into(),
+                        }
+                    }
+                    Some(("stop", language))
+                        if stem_language(language).is_some()
+                            && (stopwords.is_some() || stopwords_for(language).is_some()) =>
+                    {
+                        stop_filter(language, stopwords)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "unknown token filter {other:?}; expected lowercase, stop, stem, \
+                             stem_<language> or stop_<language> (languages: {}; no built-in \
+                             stopword list for tamil)",
+                            STEM_LANGUAGES.join(", ")
+                        ))
+                    }
+                },
             };
             spec.filters.push(filter);
         }

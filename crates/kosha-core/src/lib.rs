@@ -8,6 +8,7 @@ pub mod fuzzy;
 pub mod gc;
 pub mod rank;
 pub mod schema_evolution;
+pub mod stopwords;
 use std::collections::HashMap;
 use std::sync::Arc;
 
