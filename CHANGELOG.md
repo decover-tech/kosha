@@ -6,6 +6,35 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.5.1] - 2026-12-02
+
+Ingest memory and cold starts for large namespaces (#785). The HTTP API
+contract is unchanged (1.5.0).
+
+### Ingest
+
+- The per-namespace document-id index is 3.5-3.8x smaller: each segment id is
+  stored once and referred to by number, and the common single-location case
+  is kept inline (~77-91 bytes per id, was ~300). A 62M-document namespace
+  needs ~5 GB instead of ~18 GB (#800).
+- Write paths that clone a namespace's write state no longer copy the whole id
+  index while holding the namespace's locks; it is shared (#800).
+- After a restart, building a namespace's id index no longer starts over
+  whenever a new segment is published meanwhile. It adds the new segments and
+  rebuilds only if a covered segment was removed, and reads segments on up to
+  8 threads. Busy namespaces with hundreds of segments could stall for minutes
+  before (#800).
+
+### Deploy
+
+- `k8s/prod`: ingest flushes at 50,000 documents / 30 s (#798), and is sized
+  for a 64 GiB node: requests 2 CPU / 32Gi, limits 6 CPU / 48Gi (#799).
+
+### Upgrading from 0.5.0
+
+- No migration. `k8s/prod` now requests 32Gi for ingest, so the ingest node
+  needs 64 GiB (e.g. `i4i.2xlarge`).
+
 ## [0.5.0] - 2026-12-02
 
 Follow-ups to 0.4.0's bulk-load write path (#785), and a fix for writers
