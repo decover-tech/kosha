@@ -9,6 +9,9 @@
 #
 #   components:
 #     - ../components/pinned-pool
+#
+# With internal TLS, list this component before ../components/internal-tls
+# so its HTTPS probe and ingest-host patches reach kosha-query-pinned.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 

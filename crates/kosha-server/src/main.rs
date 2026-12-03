@@ -2206,7 +2206,8 @@ impl AppState {
         let pinned_pool = std::env::var("KOSHA_QUERY_POOL").is_ok_and(|v| v.trim() == "pinned");
         let pinned_pool_url = std::env::var("KOSHA_PINNED_POOL_URL")
             .ok()
-            .filter(|u| !u.trim().is_empty() && query_role && !pinned_pool);
+            .filter(|u| !u.trim().is_empty() && query_role && !pinned_pool)
+            .map(|u| pinned_pool_url_with_scheme(u.trim(), internal_tls::global().peer_scheme()));
 
         // ── Writer lease (#254) ───────────────────────────────────────────
         let lease_ttl = options.writer_lease_ttl.unwrap_or_else(|| {
@@ -8657,6 +8658,17 @@ static PINNED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 const PINNED_HOP_HEADER: &str = "x-kosha-pinned-hop";
 
 /// The namespace of a `POST /v1/namespaces/{ns}/search|msearch` request.
+/// `KOSHA_PINNED_POOL_URL` without a scheme (the k8s component's
+/// `host:port`) takes the pod's internal scheme, so the same manifest works
+/// with and without internal TLS.
+fn pinned_pool_url_with_scheme(url: &str, scheme: &str) -> String {
+    if url.contains("://") {
+        url.to_string()
+    } else {
+        format!("{scheme}://{url}")
+    }
+}
+
 fn search_namespace(request_line: &str) -> Option<&str> {
     let (method, path) = parse_method_and_path(request_line)?;
     let rest = path.strip_prefix("/v1/namespaces/")?;
@@ -18449,6 +18461,14 @@ mod tests {
         let headers = HashMap::new();
         assert!(forward_pinned_search(&state, "t1", line, &headers, b"{}").is_none());
         state.pinned_pool_url = Some("http://127.0.0.1:9".into());
+        assert_eq!(
+            pinned_pool_url_with_scheme("kosha-query-pinned-service:8080", "https"),
+            "https://kosha-query-pinned-service:8080"
+        );
+        assert_eq!(
+            pinned_pool_url_with_scheme("http://h:1", "https"),
+            "http://h:1"
+        );
         state.write_http_client = Some(reqwest::blocking::Client::new());
         let before = PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
         assert!(forward_pinned_search(&state, "t1", line, &headers, b"{}").is_none());

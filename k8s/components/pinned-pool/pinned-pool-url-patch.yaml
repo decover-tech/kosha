@@ -10,4 +10,4 @@ spec:
         - name: kosha
           env:
             - name: KOSHA_PINNED_POOL_URL
-              value: http://kosha-query-pinned-service.$(POD_NAMESPACE).svc.cluster.local:8080
+              value: kosha-query-pinned-service:8080
