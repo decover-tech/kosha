@@ -15,7 +15,7 @@ pub use compaction::{
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use kosha_core::gc::CommittedRefs;
@@ -64,6 +64,17 @@ struct NamespaceState {
     /// Shared (`Arc`) so a state snapshot does not copy it: it holds every
     /// flushed id of the namespace (#785).
     id_index: Option<Arc<IdIndex>>,
+    /// The last id index, set aside when a manifest change (a compaction,
+    /// an adopted remote manifest, a restore) made it stale. The next build
+    /// starts from it: it drops the segments the manifest no longer lists
+    /// and reads the ids of only the segments it has not seen, instead of
+    /// re-reading every segment of the namespace. `None` while `id_index`
+    /// is set, and on a namespace never indexed (a cold build).
+    id_index_base: Option<Arc<IdIndex>>,
+    /// True while [`Indexer::ensure_id_index`] holds a set-aside index out
+    /// of `id_index_base` to catch it up, so [`Indexer::append_ready`]
+    /// still sees one.
+    id_index_catching_up: bool,
     /// True once a manifest has been created or restored for this namespace.
     /// Distinguishes "unknown namespace" from "empty namespace".
     known: bool,
@@ -350,6 +361,8 @@ impl NamespaceState {
             pending_bases: Vec::new(),
             tombstones: HashMap::new(),
             id_index: None,
+            id_index_base: None,
+            id_index_catching_up: false,
             known: false,
             wal_sequence: 0,
             inflight: BTreeSet::new(),
@@ -498,11 +511,29 @@ struct NamespaceHandle {
     /// vector column and a late-interaction bag field (#205, whose
     /// dimension is its tokens') are tracked apart.
     vector_dims: Mutex<Option<HashMap<VectorDimKey, usize>>>,
-    /// One [`Indexer::ensure_id_index`] build at a time: a build holds the
-    /// namespace's every flushed id (~70-95 B per document version), and
-    /// concurrent callers that find the index missing would each build
-    /// their own. Taken before `state`, never while holding it.
+    /// One id index build at a time per namespace ([`Indexer::ensure_id_index`]):
+    /// callers that find the index missing share one fetch and one build,
+    /// and the build owns [`NamespaceState::id_index_base`] while it runs.
+    /// Taken before `state`, never while holding it; it takes no other
+    /// namespace lock.
     id_index_build: Mutex<()>,
+}
+
+/// Makes the files [`kosha_segment::segment_doc_ids`] reads
+/// ([`kosha_segment::DOC_ID_FILES`]) local for segments whose files live in
+/// remote storage, before an id index build reads them. The server installs
+/// one ([`Indexer::set_doc_id_fetcher`]); without one, segments must already
+/// be local. Called with no namespace lock held.
+pub trait DocIdFetcher: Send + Sync {
+    /// Fetch what `segment_dirs` lack to read their document ids. A
+    /// segment with no `doc_store.offsets` (older segments) needs its doc
+    /// store instead; a fetcher may fetch that, or leave the segment for
+    /// the build to report missing.
+    fn fetch_doc_ids(
+        &self,
+        namespace: &NamespaceId,
+        segment_dirs: &[PathBuf],
+    ) -> Result<(), KoshaError>;
 }
 
 /// An `index_documents` write queued in the WAL whose documents are not
@@ -578,16 +609,6 @@ pub struct DeleteOutcome {
     pub segments_pruned: usize,
 }
 
-/// Makes segment directories local before the writer reads them: the
-/// server's object-storage hydration, on a pod whose segments live there.
-/// A manifest this writer adopts from elsewhere (a rebase onto an indexer's
-/// compaction, a followed or restored manifest) names segments that were
-/// never on this pod's disk.
-pub trait SegmentFetcher: Send + Sync {
-    /// Make `dirs` complete on local disk; returns those still missing.
-    fn fetch(&self, dirs: &[PathBuf]) -> Vec<PathBuf>;
-}
-
 /// Thread-safe indexer with per-namespace isolation (DESIGN.md §7.1).
 ///
 /// Request handlers share one `Indexer` without a process-wide mutex: each
@@ -641,9 +662,9 @@ pub struct Indexer {
     buffered_upserts: bool,
     /// Receives write-path timings (#785); unset in tests and tools.
     observer: write_stats::ObserverSlot,
-    /// Fetches segments an id index build finds missing; unset when
-    /// segments are local-only.
-    segment_fetcher: std::sync::OnceLock<Arc<dyn SegmentFetcher>>,
+    /// Fetches the id files of remote segments for id index builds; unset
+    /// when every segment is local (tests, tools, local storage).
+    doc_id_fetcher: OnceLock<Arc<dyn DocIdFetcher>>,
 }
 
 impl Indexer {
@@ -731,7 +752,7 @@ impl Indexer {
             doc_reorder_compaction_max_docs: kosha_segment::reorder::compaction_max_docs_from_env(),
             buffered_upserts: false,
             observer: write_stats::ObserverSlot::default(),
-            segment_fetcher: std::sync::OnceLock::new(),
+            doc_id_fetcher: OnceLock::new(),
         };
 
         // Recover un-flushed documents from WAL on startup.
@@ -1150,6 +1171,7 @@ impl Indexer {
         let wanted: HashSet<&DocumentId> = ids.iter().collect();
         let handle = self.ns_handle(namespace);
 
+        self.ensure_id_index(namespace, &handle)?;
         // Phase 1: check buffered writes and snapshot flushed locations under `handle.state`,
         // then release the lock before opening any segment on disk.
         let mut by_segment: HashMap<SegmentId, (PathBuf, Vec<(DocumentId, u32)>)> = HashMap::new();
@@ -1303,21 +1325,18 @@ impl Indexer {
     /// Add `segments`' flushed ids to `index`, in manifest order. Segments
     /// are read on a few threads at a time (a cold namespace can have
     /// hundreds), then inserted in order so each id's newest location stays
-    /// last.
+    /// last. Each segment's ids come from its `doc_store.offsets`
+    /// ([`kosha_segment::segment_doc_ids`]), not a full segment open.
     fn index_segments(
         index: &mut IdIndex,
         segments: &[(SegmentId, PathBuf)],
     ) -> Result<(), KoshaError> {
         type SegmentIds = Vec<(Box<str>, u32)>;
         fn read(dir: &Path, id: &SegmentId) -> Result<SegmentIds, KoshaError> {
-            if !dir.exists() {
+            if !dir.join("footer.json").is_file() {
                 return Err(KoshaError::SegmentNotFound(id.clone()));
             }
-            let reader = kosha_segment::SegmentReader::open_with_options(dir.to_path_buf(), false)?;
-            Ok(reader
-                .iter_doc_meta()
-                .map(|meta| (Box::<str>::from(meta.doc_id), meta.doc_seq))
-                .collect())
+            kosha_segment::segment_doc_ids(dir)
         }
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1357,42 +1376,39 @@ impl Indexer {
         Ok(())
     }
 
-    /// Whether `dir` holds what an id index build reads: the footer and a
-    /// doc-store index (`doc_store.offsets`, or `doc_store.bin` to derive it
-    /// from); see `SegmentReader::open_with_options`. A search can leave a
-    /// segment directory with neither footer nor `doc_store.bin` (it takes
-    /// the footer from the manifest), so existence alone does not tell.
-    fn id_index_files_present(dir: &Path) -> bool {
-        dir.join("footer.json").is_file()
-            && (dir.join("doc_store.offsets").is_file()
-                || dir.join(kosha_segment::DOC_STORE_FILE).is_file())
+    /// Whether `index` holds exactly the ids of `segments`.
+    fn id_index_matches(index: &IdIndex, segments: &[(SegmentId, PathBuf)]) -> bool {
+        index.covered().count() == segments.len() && segments.iter().all(|(id, _)| index.covers(id))
     }
 
-    /// Have the segment fetcher make `segments` local when any lacks what
-    /// the id index reads. A manifest adopted from elsewhere names segments
-    /// this pod never wrote, or only partly hydrated for a search; the
-    /// writer reads them without the server's hydration (#785 skips it once
-    /// the id index is built, and a rebase drops the index after that
-    /// check). One still missing afterwards is `SegmentNotFound`, as before.
-    /// Runs without the state lock.
-    fn fetch_missing_segments(&self, segments: &[(SegmentId, PathBuf)]) -> Result<(), KoshaError> {
-        let Some(fetcher) = self.segment_fetcher.get() else {
-            return Ok(());
-        };
-        if segments
+    /// Drop from `index` the segments not in `segments`; return the ones of
+    /// `segments` it does not hold yet, in manifest order.
+    fn id_index_gap(
+        index: &mut IdIndex,
+        segments: &[(SegmentId, PathBuf)],
+    ) -> Vec<(SegmentId, PathBuf)> {
+        let current: HashSet<&SegmentId> = segments.iter().map(|(id, _)| id).collect();
+        index.retain_segments(|segment| current.contains(segment));
+        segments
             .iter()
-            .all(|(_, dir)| Self::id_index_files_present(dir))
-        {
-            return Ok(());
-        }
-        let dirs: Vec<PathBuf> = segments.iter().map(|(_, dir)| dir.clone()).collect();
-        let missing = fetcher.fetch(&dirs);
-        match segments.iter().find(|(_, dir)| missing.contains(dir)) {
-            Some((segment, _)) => Err(KoshaError::SegmentNotFound(segment.clone())),
-            None => Ok(()),
+            .filter(|(id, _)| !index.covers(id))
+            .cloned()
+            .collect()
+    }
+
+    /// Set the namespace's id index aside after a manifest change that may
+    /// have removed or added segments, for the next build to start from
+    /// ([`NamespaceState::id_index_base`]).
+    fn set_id_index_aside(state: &mut NamespaceState) {
+        if let Some(index) = state.id_index.take() {
+            state.id_index_base = Some(index);
         }
     }
 
+    /// Build the id index under the state lock the caller holds, from local
+    /// segment files only. For callers that cannot release the lock; the
+    /// write path uses [`Self::ensure_id_index`], which fetches and reads
+    /// without it.
     fn ensure_id_index_in(
         state: &mut NamespaceState,
         namespace: &NamespaceId,
@@ -1401,70 +1417,128 @@ impl Indexer {
         if state.id_index.is_some() {
             return Ok(());
         }
-        let mut index = IdIndex::new();
-        Self::index_segments(
-            &mut index,
-            &Self::id_index_segments(state, namespace, data_dir),
-        )?;
-        state.id_index = Some(Arc::new(index));
-        Ok(())
+        let mut index = state
+            .id_index_base
+            .take()
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default();
+        let segments = Self::id_index_segments(state, namespace, data_dir);
+        let missing = Self::id_index_gap(&mut index, &segments);
+        match Self::index_segments(&mut index, &missing) {
+            Ok(()) => {
+                state.id_index = Some(Arc::new(index));
+                Ok(())
+            }
+            Err(error) => {
+                // What it holds is still exact for the segments it covers.
+                state.id_index_base = Some(Arc::new(index));
+                Err(error)
+            }
+        }
     }
 
-    /// Build the namespace's id index without holding its state lock.
+    /// Bring the namespace's id index up to date without holding any lock a
+    /// write waits on.
     ///
-    /// A cold namespace with hundreds of segments takes a while to index, and
-    /// flushes keep adding segments meanwhile. Rather than starting over
-    /// whenever the manifest moved (which could repeat indefinitely under a
-    /// steady write load), index just the segments that appeared since; a
-    /// rebuild is needed only when one the index covers went away (a
-    /// compaction or replace swapped it out).
+    /// Starts from the index a manifest change set aside (or from nothing,
+    /// on a cold namespace), drops the segments the manifest no longer
+    /// lists, and adds the ids of the segments it does not hold yet: after
+    /// an adopted compaction that is the one merged segment, whose id file
+    /// ([`kosha_segment::DOC_ID_FILES`]) is fetched through the installed
+    /// [`DocIdFetcher`] when it is not local. All of that runs with `state`
+    /// released; only installing the result takes it, after checking the
+    /// manifest still lists exactly the segments the index holds. Segments
+    /// that appeared meanwhile (flushes keep landing) are absorbed in
+    /// another round, and segments removed meanwhile (a compaction or
+    /// replace swapped them out) are dropped from it, which is what a full
+    /// rebuild would produce without re-reading every other segment.
+    ///
+    /// Returns whether it had anything to do (the index was not current).
     fn ensure_id_index(
         &self,
         namespace: &NamespaceId,
         handle: &NamespaceHandle,
-    ) -> Result<(), KoshaError> {
-        // A caller that waited here finds the index the holder built.
+    ) -> Result<bool, KoshaError> {
+        if handle.state.lock().unwrap().id_index.is_some() {
+            return Ok(false);
+        }
         let _build = handle.id_index_build.lock().unwrap();
-        'rebuild: loop {
-            let segments = {
-                let state = handle.state.lock().unwrap();
-                if state.id_index.is_some() {
-                    return Ok(());
-                }
-                Self::id_index_segments(&state, namespace, &self.data_dir)
-            };
-            let mut covered: HashSet<SegmentId> = HashSet::with_capacity(segments.len());
-            let mut index = IdIndex::new();
-            self.fetch_missing_segments(&segments)?;
-            Self::index_segments(&mut index, &segments)?;
-            covered.extend(segments.into_iter().map(|(id, _)| id));
-            loop {
-                let missing = {
+        let (mut index, mut segments) = {
+            let mut state = handle.state.lock().unwrap();
+            if state.id_index.is_some() {
+                return Ok(true);
+            }
+            let base = state.id_index_base.take();
+            state.id_index_catching_up = base.is_some();
+            let index = base.map(Arc::unwrap_or_clone).unwrap_or_default();
+            (
+                index,
+                Self::id_index_segments(&state, namespace, &self.data_dir),
+            )
+        };
+        let started = Instant::now();
+        let (mut absorbed, mut rounds) = (0usize, 0usize);
+        loop {
+            let missing = Self::id_index_gap(&mut index, &segments);
+            if !missing.is_empty() {
+                rounds += 1;
+                absorbed += missing.len();
+                if let Err(error) = self.read_missing_ids(namespace, &mut index, &missing) {
                     let mut state = handle.state.lock().unwrap();
-                    if state.id_index.is_some() {
-                        return Ok(());
+                    state.id_index_catching_up = false;
+                    if state.id_index.is_none() && state.id_index_base.is_none() {
+                        state.id_index_base = Some(Arc::new(index));
                     }
-                    let current = Self::id_index_segments(&state, namespace, &self.data_dir);
-                    let current_ids: HashSet<&SegmentId> =
-                        current.iter().map(|(id, _)| id).collect();
-                    if covered.iter().any(|id| !current_ids.contains(id)) {
-                        continue 'rebuild;
-                    }
-                    let missing: Vec<(SegmentId, PathBuf)> = current
-                        .into_iter()
-                        .filter(|(id, _)| !covered.contains(id))
-                        .collect();
-                    if missing.is_empty() {
-                        state.id_index = Some(Arc::new(index));
-                        return Ok(());
-                    }
-                    missing
-                };
-                self.fetch_missing_segments(&missing)?;
-                Self::index_segments(&mut index, &missing)?;
-                covered.extend(missing.into_iter().map(|(id, _)| id));
+                    return Err(error);
+                }
+            }
+            let mut state = handle.state.lock().unwrap();
+            if state.id_index.is_some() {
+                // A caller that could not wait built it under the lock.
+                state.id_index_catching_up = false;
+                return Ok(true);
+            }
+            // Re-check against the manifest as it is now: the segment set,
+            // not the version, is what the index must match (a tombstone-only
+            // version bump needs no new round).
+            let current = Self::id_index_segments(&state, namespace, &self.data_dir);
+            if Self::id_index_matches(&index, &current) {
+                state.id_index = Some(Arc::new(index));
+                state.id_index_catching_up = false;
+                drop(state);
+                if absorbed > 0 {
+                    eprintln!(
+                        "id index of namespace {}: read the ids of {absorbed} segment(s) in \
+                         {rounds} round(s), {} ms",
+                        namespace.0,
+                        started.elapsed().as_millis()
+                    );
+                }
+                return Ok(true);
+            }
+            segments = current;
+        }
+    }
+
+    /// Read `missing` segments' ids into `index`, fetching the id files of
+    /// those that are not local first. No namespace lock is held.
+    fn read_missing_ids(
+        &self,
+        namespace: &NamespaceId,
+        index: &mut IdIndex,
+        missing: &[(SegmentId, PathBuf)],
+    ) -> Result<(), KoshaError> {
+        if let Some(fetcher) = self.doc_id_fetcher.get() {
+            let remote: Vec<PathBuf> = missing
+                .iter()
+                .filter(|(_, dir)| !kosha_segment::doc_ids_readable(dir))
+                .map(|(_, dir)| dir.clone())
+                .collect();
+            if !remote.is_empty() {
+                fetcher.fetch_doc_ids(namespace, &remote)?;
             }
         }
+        Self::index_segments(index, missing)
     }
 
     fn remember_flushed_ids_in(state: &mut NamespaceState, seg_id: &SegmentId, docs: &[Document]) {
@@ -1525,12 +1599,17 @@ impl Indexer {
                 }
             }
         }
-        if vectors.is_empty() {
-            return Ok(());
-        }
+        // Learned on the first write even when it carries no vectors: the
+        // server skips per-write hydration only once the dimensions are
+        // known ([`Self::append_ready`]), and a namespace without vectors
+        // would otherwise never get there, making every segment local
+        // before every write (a compaction output in full each time).
         let mut guard = handle.vector_dims.lock().unwrap();
         if guard.is_none() {
             *guard = Some(self.known_vector_dims(namespace, handle));
+        }
+        if vectors.is_empty() {
+            return Ok(());
         }
         let known = guard.as_mut().unwrap();
         let mut batch: HashMap<&VectorDimKey, usize> = HashMap::new();
@@ -1639,10 +1718,21 @@ impl Indexer {
         self.observer.set(observer);
     }
 
-    /// Fetch segments an id index build needs from `fetcher` from now on.
-    /// Set at most once; a second call is ignored.
-    pub fn set_segment_fetcher(&self, fetcher: Arc<dyn SegmentFetcher>) {
-        let _ = self.segment_fetcher.set(fetcher);
+    /// Drop the namespace's id index outright, set-aside copy included, as
+    /// on a pod that never built one.
+    #[cfg(test)]
+    fn forget_id_index(&self, namespace: &NamespaceId) {
+        let handle = self.ns_handle(namespace);
+        let mut state = handle.state.lock().unwrap();
+        state.id_index = None;
+        state.id_index_base = None;
+    }
+
+    /// Fetch remote segments' id files through `fetcher` when an id index
+    /// build needs segments that are not local. Set at most once; a second
+    /// call is ignored.
+    pub fn set_doc_id_fetcher(&self, fetcher: Arc<dyn DocIdFetcher>) {
+        let _ = self.doc_id_fetcher.set(fetcher);
     }
 
     fn observe_stage(
@@ -1651,8 +1741,17 @@ impl Indexer {
         stage: write_stats::WriteStage,
         started: Instant,
     ) {
+        self.observe_duration(namespace, stage, started.elapsed());
+    }
+
+    fn observe_duration(
+        &self,
+        namespace: &NamespaceId,
+        stage: write_stats::WriteStage,
+        elapsed: Duration,
+    ) {
         if let Some(observer) = self.observer.get() {
-            observer.stage(namespace, stage, started.elapsed());
+            observer.stage(namespace, stage, elapsed);
         }
     }
 
@@ -1710,23 +1809,35 @@ impl Indexer {
             (documents, None)
         };
 
-        let waited = Instant::now();
-        let writes = handle.writes.lock().unwrap();
-        self.observe_stage(&namespace, write_stats::WriteStage::LockWait, waited);
-        Self::refuse_sharded_root(&handle, &namespace)?;
-        if self.needs_recovery_hydration(&namespace) {
-            self.flush_namespace(&namespace)?;
-        }
-        self.check_vector_dims(&namespace, &handle, &documents)?;
-        self.ensure_id_index(&namespace, &handle)?;
-
-        let mut state = loop {
-            self.ensure_id_index(&namespace, &handle)?;
+        // The id index is brought up to date before `writes` is taken, never
+        // under it: after a compaction replaced segments it has to read the
+        // ids of the merged segment (fetching its id file from storage), and
+        // every other write to the namespace queues on `writes`. If a
+        // manifest change sets the index aside again while this write waits
+        // for the lock, it lets go and catches up again.
+        let (mut lock_wait, mut indexing) = (Duration::ZERO, None);
+        let (writes, mut state) = loop {
+            let started = Instant::now();
+            if self.ensure_id_index(&namespace, &handle)? {
+                indexing = Some(indexing.unwrap_or_default() + started.elapsed());
+            }
+            let waited = Instant::now();
+            let writes = handle.writes.lock().unwrap();
+            lock_wait += waited.elapsed();
+            Self::refuse_sharded_root(&handle, &namespace)?;
+            if self.needs_recovery_hydration(&namespace) {
+                self.flush_namespace(&namespace)?;
+            }
+            self.check_vector_dims(&namespace, &handle, &documents)?;
             let state = handle.state.lock().unwrap();
             if state.id_index.is_some() {
-                break state;
+                break (writes, state);
             }
         };
+        self.observe_duration(&namespace, write_stats::WriteStage::LockWait, lock_wait);
+        if let Some(indexing) = indexing {
+            self.observe_duration(&namespace, write_stats::WriteStage::IdIndex, indexing);
+        }
         let collides = Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)?;
         if collides && !self.buffered_upserts {
             drop(state);
@@ -1760,9 +1871,6 @@ impl Indexer {
         let appending = Instant::now();
         let durable = wal.wait_durable(lsn);
         self.observe_stage(&namespace, write_stats::WriteStage::WalAppend, appending);
-        // A rebase while the commit was in flight drops the id index: build
-        // it (fetching what is not local) without the state lock. This
-        // write keeps its turn meanwhile; later ones wait for its `inflight`.
         let mut state = loop {
             let state = handle
                 .applied
@@ -1847,14 +1955,21 @@ impl Indexer {
     /// collides with a flushed id builds a new segment and tombstones the
     /// old copies by position, which reads no old segment. Otherwise the
     /// caller makes every segment local first.
+    ///
+    /// An index a manifest change set aside counts as built when a
+    /// [`DocIdFetcher`] is installed: the write catches it up by fetching
+    /// only the id files of the segments it has not seen (after a
+    /// compaction, the merged segment), not by making every segment local.
     pub fn append_ready(&self, namespace: &NamespaceId) -> bool {
         let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
             return false;
         };
+        let catch_up = self.doc_id_fetcher.get().is_some();
         let ready = {
             let state = handle.state.lock().unwrap();
             state.known
-                && state.id_index.is_some()
+                && (state.id_index.is_some()
+                    || (catch_up && (state.id_index_base.is_some() || state.id_index_catching_up)))
                 && !state.replay_required
                 && state.recovered_deletes.is_empty()
         };
@@ -1884,6 +1999,9 @@ impl Indexer {
         documents: Vec<Document>,
     ) -> Result<u64, KoshaError> {
         let handle = self.ns_handle(namespace);
+        // Usually catches the index up before `compact` is taken; the call
+        // under it is then a no-op.
+        self.ensure_id_index(namespace, &handle)?;
         let _compact = handle.compact.lock().unwrap();
         let _mutation = handle.mutation.lock().unwrap();
         self.ensure_id_index(namespace, &handle)?;
@@ -1971,17 +2089,27 @@ impl Indexer {
         let documents = dedupe_documents_last_wins(documents);
         let count = documents.len();
         let handle = self.ns_handle(&namespace);
-        let _writes = Self::lock_writes(&handle);
-        Self::refuse_sharded_root(&handle, &namespace)?;
-        // Recovery must be resolved before assigning a new operation order.
-        if self.needs_recovery_hydration(&namespace) {
-            self.flush_namespace(&namespace)?;
-        }
-        self.check_vector_dims(&namespace, &handle, &documents)?;
-        let _compact = handle.compact.lock().unwrap();
-        let _mutation = handle.mutation.lock().unwrap();
-        self.ensure_id_index(&namespace, &handle)?;
-        let snapshot = handle.state.lock().unwrap().clone();
+        // Catch the id index up before taking `writes` (see
+        // `index_documents_deferred`); `compact` then keeps a rebase from
+        // setting it aside again, so only a restore can, and that retries.
+        let (_writes, _compact, _mutation, snapshot) = loop {
+            self.ensure_id_index(&namespace, &handle)?;
+            let writes = Self::lock_writes(&handle);
+            Self::refuse_sharded_root(&handle, &namespace)?;
+            // Recovery must be resolved before assigning a new operation order.
+            if self.needs_recovery_hydration(&namespace) {
+                self.flush_namespace(&namespace)?;
+            }
+            self.check_vector_dims(&namespace, &handle, &documents)?;
+            let compact = handle.compact.lock().unwrap();
+            let mutation = handle.mutation.lock().unwrap();
+            let state = handle.state.lock().unwrap();
+            if state.id_index.is_some() {
+                let snapshot = state.clone();
+                drop(state);
+                break (writes, compact, mutation, snapshot);
+            }
+        };
         before_io();
         fail::fail_point!("upsert.before_io");
         let mut locations = Vec::new();
@@ -2368,6 +2496,11 @@ impl Indexer {
             drop(_mutation);
             _recovery_compact = Some(handle.compact.lock().unwrap());
             _mutation = handle.mutation.lock().unwrap();
+        }
+        if _recovery_compact.is_some() && handle.state.lock().unwrap().buffered_upserts_pending {
+            // Phase 1 resolves the buffered upserts against the id index
+            // under the state lock: bring it up to date before, without it.
+            self.ensure_id_index(namespace, handle)?;
         }
         let recovery = self.prepare_recovery(namespace, handle)?;
         let origin = wal_origin_override
@@ -3161,7 +3294,7 @@ impl Indexer {
                     .or_default()
                     .extend(carried_tombstones);
             }
-            state.id_index = None;
+            Self::set_id_index_aside(&mut state);
         }
 
         let segments_after = self
@@ -3265,7 +3398,7 @@ impl Indexer {
             );
             buf.segment_counter = buf.segment_counter.max(max + 1);
         }
-        state.id_index = None;
+        Self::set_id_index_aside(&mut state);
         if !state.recovered.is_empty() {
             let replay: Vec<_> = std::mem::take(&mut state.recovered)
                 .into_iter()
@@ -4661,7 +4794,7 @@ impl Indexer {
         self.retire_locally(&mut state, namespace, manifest.version, retired);
         state.committed = CommittedRefs::of(&remote);
         state.manifest = manifest;
-        state.id_index = None;
+        Self::set_id_index_aside(&mut state);
         state.shared_manifest = None;
         state.known = true;
         Ok(outcome)
@@ -5298,6 +5431,8 @@ mod tests {
             stages,
             vec![
                 WriteStage::LockWait,
+                // The first write builds the (empty) id index.
+                WriteStage::IdIndex,
                 WriteStage::WalAppend,
                 WriteStage::LockWait,
                 WriteStage::WalAppend,
@@ -5315,10 +5450,13 @@ mod tests {
 
     /// A manifest adopted from elsewhere names segments this pod never
     /// wrote, or only partly hydrated for a search. Each id index build (an
-    /// existence check, a write, the unindexed tail) asks the segment
-    /// fetcher for them, concurrent builds of one namespace fetch and build
-    /// once, and a segment the fetcher cannot supply is `SegmentNotFound`,
-    /// as with no fetcher.
+    /// existence check, a write, the unindexed tail) that has to read such a
+    /// segment asks the fetcher for its id files, concurrent builds of one
+    /// namespace fetch and build once, and a segment the fetcher cannot
+    /// supply is `SegmentNotFound`, as with no fetcher. Each adoption here
+    /// also forgets the index (a pod that never built one), so the build
+    /// has to read the segment; with the index only set aside, re-adopting
+    /// segments it already holds reads nothing (checked last).
     #[test]
     fn an_id_index_build_fetches_segments_that_are_not_local() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5328,8 +5466,12 @@ mod tests {
             calls: AtomicUsize,
             delay: Mutex<Duration>,
         }
-        impl SegmentFetcher for Fetcher {
-            fn fetch(&self, dirs: &[PathBuf]) -> Vec<PathBuf> {
+        impl DocIdFetcher for Fetcher {
+            fn fetch_doc_ids(
+                &self,
+                _namespace: &NamespaceId,
+                dirs: &[PathBuf],
+            ) -> Result<(), KoshaError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(*self.delay.lock().unwrap());
                 for dir in dirs {
@@ -5339,7 +5481,7 @@ mod tests {
                         std::fs::rename(stashed, dir).unwrap();
                     }
                 }
-                dirs.iter().filter(|dir| !dir.exists()).cloned().collect()
+                Ok(())
             }
         }
 
@@ -5364,6 +5506,7 @@ mod tests {
         // Adopt the manifest (dropping the id index) with its segment remote.
         let adopt_remote = || {
             idx.restore_manifest(ns.clone(), manifest.clone());
+            idx.forget_id_index(&ns);
             std::fs::rename(&segment_dir, stash.join(segment_dir.file_name().unwrap())).unwrap();
         };
         let fetcher = Arc::new(Fetcher {
@@ -5378,7 +5521,7 @@ mod tests {
             idx.existing_ids(&ns, &ids(&["a"])),
             Err(KoshaError::SegmentNotFound(ref s)) if *s == segment
         ));
-        idx.set_segment_fetcher(fetcher.clone());
+        idx.set_doc_id_fetcher(fetcher.clone());
         assert!(matches!(
             idx.existing_ids(&ns, &ids(&["a"])),
             Err(KoshaError::SegmentNotFound(ref s)) if *s == segment
@@ -5417,7 +5560,7 @@ mod tests {
                 std::fs::copy(stashed.join(file), segment_dir.join(file)).unwrap();
             }
         }
-        assert!(!Indexer::id_index_files_present(&segment_dir));
+        assert!(!kosha_segment::doc_ids_readable(&segment_dir));
         let found = idx.existing_ids(&ns, &ids(&["a", "b"])).unwrap();
         assert_eq!(found.len(), 2);
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 5);
@@ -5433,6 +5576,14 @@ mod tests {
                 });
             }
         });
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 6);
+
+        // An adoption that only sets the index aside: the segment it lists
+        // is already in the index, so the catch-up reads and fetches
+        // nothing, even with the segment remote.
+        idx.restore_manifest(ns.clone(), manifest.clone());
+        std::fs::rename(&segment_dir, stash.join(segment_dir.file_name().unwrap())).unwrap();
+        assert_eq!(idx.existing_ids(&ns, &ids(&["a", "b"])).unwrap().len(), 2);
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8954,6 +9105,292 @@ mod tests {
         assert_eq!(ids, ["a", "b", "e"], "the compacted later \"a\" stays live");
         let _ = std::fs::remove_dir_all(ingest_dir);
         let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    // ── Id index catch-up after an adopted compaction ────────────────────
+
+    /// A [`DocIdFetcher`] standing in for the server's: copies a segment's
+    /// id files (nothing else) from the compactor's directory into the
+    /// writer's, records which segments it was asked for, and runs
+    /// `on_fetch` first (to land a manifest change mid-build).
+    struct CopyIdFiles {
+        from: PathBuf,
+        to: PathBuf,
+        calls: Mutex<Vec<Vec<String>>>,
+        on_fetch: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl DocIdFetcher for CopyIdFiles {
+        fn fetch_doc_ids(
+            &self,
+            _namespace: &NamespaceId,
+            segment_dirs: &[PathBuf],
+        ) -> Result<(), KoshaError> {
+            if let Some(hook) = self.on_fetch.lock().unwrap().take() {
+                hook();
+            }
+            let mut names = Vec::new();
+            for dir in segment_dirs {
+                let rel = dir.strip_prefix(&self.to).unwrap();
+                std::fs::create_dir_all(dir).unwrap();
+                for file in kosha_segment::DOC_ID_FILES {
+                    std::fs::copy(self.from.join(rel).join(file), dir.join(file)).unwrap();
+                }
+                names.push(dir.file_name().unwrap().to_string_lossy().into_owned());
+            }
+            self.calls.lock().unwrap().push(names);
+            Ok(())
+        }
+    }
+
+    fn doc_id(id: &str) -> DocumentId {
+        DocumentId(id.into())
+    }
+
+    /// Live `(segment, id)` pairs of `manifest`, read from each segment's
+    /// id files alone (the writer holds no more of the compaction outputs).
+    fn live_ids_from_id_files(
+        dir: &Path,
+        ns: &NamespaceId,
+        manifest: &Manifest,
+    ) -> Vec<(SegmentId, String)> {
+        let mut live: Vec<(SegmentId, String)> = Vec::new();
+        for entry in &manifest.segments {
+            let ids =
+                kosha_segment::segment_doc_ids(&manifest.segment_dir(dir, ns, &entry.segment_id))
+                    .unwrap();
+            let dead = manifest.tombstones.get(&entry.segment_id);
+            for (id, seq) in ids {
+                if !dead.is_some_and(|d| d.contains(&seq)) {
+                    live.push((entry.segment_id.clone(), id.into()));
+                }
+            }
+        }
+        live.sort_by(|a, b| a.1.cmp(&b.1));
+        live
+    }
+
+    /// The production stall: an ingest writer whose namespace an indexer
+    /// keeps compacting. After adopting a compaction, the writer used to
+    /// drop its id index and rebuild it from every segment, with the
+    /// compaction output downloaded whole first. Now it keeps the index,
+    /// drops the merged-away segments from it, and reads the ids of just
+    /// the merged segment, from its id files. An upsert of an id that now
+    /// lives only in the merged segment still deletes that copy.
+    #[test]
+    fn an_adopted_compaction_is_absorbed_from_its_id_files_alone() {
+        let ingest_dir = rebase_dir("absorb-ingest");
+        let compactor_dir = rebase_dir("absorb-compactor");
+        let ns = NamespaceId("ns".into());
+        let ingest = Indexer::new(ingest_dir.clone());
+        write_docs(&ingest, &ns, &["a", "b"]);
+        write_docs(&ingest, &ns, &["c", "d"]);
+        let base = commit(&ingest, &ns);
+        // The writer's id index is built (any write does this).
+        assert_eq!(ingest.existing_ids(&ns, &[doc_id("a")]).unwrap().len(), 1);
+        // An unpublished local segment the compaction does not touch.
+        write_docs(&ingest, &ns, &["e"]);
+        let local_only = ingest
+            .manifest(&ns)
+            .unwrap()
+            .segments
+            .iter()
+            .map(|e| e.segment_id.clone())
+            .find(|s| !segment_ids(&base).contains(s))
+            .unwrap();
+
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let compactor = Indexer::new(compactor_dir.clone());
+        compactor.restore_manifest(ns.clone(), base.clone());
+        assert!(
+            compactor
+                .compact_namespace_with_options(&ns, CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        let remote = commit(&compactor, &ns);
+        let merged = remote.segments[0].segment_id.clone();
+
+        let fetcher = Arc::new(CopyIdFiles {
+            from: compactor_dir.clone(),
+            to: ingest_dir.clone(),
+            calls: Mutex::default(),
+            on_fetch: Mutex::default(),
+        });
+        ingest.set_doc_id_fetcher(fetcher.clone());
+        assert_eq!(
+            ingest.rebase_onto(&ns, remote.clone()).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        assert!(
+            ingest.append_ready(&ns),
+            "a set-aside index needs no full hydration before a write"
+        );
+
+        // Hide the untouched segment's id files: catching up must not
+        // re-read a segment the index already holds.
+        let kept = ingest
+            .manifest(&ns)
+            .unwrap()
+            .segment_dir(&ingest_dir, &ns, &local_only);
+        let hidden = ingest_dir.join("hidden");
+        copy_dir(&kept, &hidden);
+        for file in kosha_segment::DOC_ID_FILES {
+            std::fs::remove_file(kept.join(file)).unwrap();
+        }
+        assert_eq!(
+            ingest
+                .existing_ids(&ns, &[doc_id("a"), doc_id("e"), doc_id("zz")])
+                .unwrap(),
+            HashSet::from([doc_id("a"), doc_id("e")])
+        );
+        for file in kosha_segment::DOC_ID_FILES {
+            std::fs::copy(hidden.join(file), kept.join(file)).unwrap();
+        }
+        assert_eq!(*fetcher.calls.lock().unwrap(), vec![vec![merged.0.clone()]]);
+        let merged_dir = remote.segment_dir(&ingest_dir, &ns, &merged);
+        let mut local_files: Vec<String> = std::fs::read_dir(&merged_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        local_files.sort();
+        assert_eq!(
+            local_files,
+            ["doc_store.offsets", "footer.json"],
+            "only the id files of the compaction output were fetched"
+        );
+
+        // Upsert "a", whose only copy is in the merged segment.
+        write_docs(&ingest, &ns, &["a"]);
+        let snapshot = ingest.publication_snapshot(&ns).unwrap().1;
+        let live = live_ids_from_id_files(&ingest_dir, &ns, &snapshot);
+        let a_copies: Vec<&SegmentId> = live
+            .iter()
+            .filter(|(_, id)| id == "a")
+            .map(|(seg, _)| seg)
+            .collect();
+        assert_eq!(a_copies.len(), 1, "one live \"a\": {live:?}");
+        assert_ne!(a_copies[0], &merged, "the merged copy was deleted");
+        let ids: Vec<&str> = live.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c", "d", "e"]);
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    /// A compaction that publishes while a write is catching its id index
+    /// up (here: while the writer fetches the previous compaction's id
+    /// files) removes a segment the build just absorbed. The build drops
+    /// it again, absorbs the new output, and only then installs the index;
+    /// the write's upsert still deletes the old copy, now in the newest
+    /// compaction output.
+    #[test]
+    fn a_compaction_published_during_the_catch_up_is_absorbed_before_the_write() {
+        let ingest_dir = rebase_dir("race-ingest");
+        let compactor_dir = rebase_dir("race-compactor");
+        let ns = NamespaceId("ns".into());
+        let ingest = Arc::new(Indexer::new(ingest_dir.clone()));
+        write_docs(&ingest, &ns, &["a", "b"]);
+        write_docs(&ingest, &ns, &["c", "d"]);
+        let base0 = commit(&ingest, &ns);
+        assert_eq!(ingest.existing_ids(&ns, &[doc_id("a")]).unwrap().len(), 1);
+
+        // First compaction: both segments.
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let compactor = Indexer::new(compactor_dir.clone());
+        compactor.restore_manifest(ns.clone(), base0.clone());
+        assert!(
+            compactor
+                .compact_namespace_with_options(&ns, CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        let remote1 = commit(&compactor, &ns);
+        let merged1 = remote1.segments[0].segment_id.clone();
+
+        // The writer, holding one more segment it has not published yet,
+        // adopts it and publishes that segment on top.
+        write_docs(&ingest, &ns, &["e"]);
+        ingest.rebase_onto(&ns, remote1.clone()).unwrap();
+        let base1 = commit(&ingest, &ns);
+        assert_eq!(base1.segments.len(), 2);
+        // Second compaction: the first output plus the new segment.
+        for entry in &base1.segments {
+            let to = base1.segment_dir(&compactor_dir, &ns, &entry.segment_id);
+            if !to.exists() {
+                copy_dir(&base1.segment_dir(&ingest_dir, &ns, &entry.segment_id), &to);
+            }
+        }
+        compactor.restore_manifest(ns.clone(), base1.clone());
+        assert!(
+            compactor
+                .compact_namespace_with_options(&ns, CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        let remote2 = commit(&compactor, &ns);
+        let merged2 = remote2.segments[0].segment_id.clone();
+        assert_eq!(remote2.segments.len(), 1);
+
+        // The write catches the index up; while it fetches the first
+        // output's id files, the second compaction lands.
+        let fetcher = Arc::new(CopyIdFiles {
+            from: compactor_dir.clone(),
+            to: ingest_dir.clone(),
+            calls: Mutex::default(),
+            on_fetch: Mutex::default(),
+        });
+        let (writer, ns2, landing) = (Arc::downgrade(&ingest), ns.clone(), remote2.clone());
+        *fetcher.on_fetch.lock().unwrap() = Some(Box::new(move || {
+            let writer = writer.upgrade().unwrap();
+            assert!(matches!(
+                writer.rebase_onto(&ns2, landing).unwrap(),
+                RebaseOutcome::Rebased | RebaseOutcome::Adopted
+            ));
+        }));
+        ingest.set_doc_id_fetcher(fetcher.clone());
+        write_docs(&ingest, &ns, &["a", "e"]);
+
+        assert_eq!(
+            *fetcher.calls.lock().unwrap(),
+            vec![vec![merged1.0.clone()], vec![merged2.0.clone()]],
+            "the first output is read, dropped again, and the second read"
+        );
+        let snapshot = ingest.publication_snapshot(&ns).unwrap().1;
+        assert!(!segment_ids(&snapshot).contains(&merged1));
+        let live = live_ids_from_id_files(&ingest_dir, &ns, &snapshot);
+        for id in ["a", "e"] {
+            let copies: Vec<&SegmentId> = live
+                .iter()
+                .filter(|(_, i)| i == id)
+                .map(|(seg, _)| seg)
+                .collect();
+            assert_eq!(copies.len(), 1, "one live {id:?}: {live:?}");
+            assert_ne!(copies[0], &merged2, "the merged copy of {id:?} was deleted");
+        }
+        let ids: Vec<&str> = live.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c", "d", "e"]);
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    /// A segment written before `doc_store.offsets` existed has no id file:
+    /// its ids come from opening it, as before.
+    #[test]
+    fn segment_doc_ids_falls_back_without_the_offsets_sidecar() {
+        let dir = rebase_dir("no-sidecar");
+        let ns = NamespaceId("ns".into());
+        let idx = Indexer::new(dir.clone());
+        write_docs(&idx, &ns, &["x", "y", "z"]);
+        let manifest = idx.manifest(&ns).unwrap();
+        let seg_dir = manifest.segment_dir(&dir, &ns, &manifest.segments[0].segment_id);
+        let with = kosha_segment::segment_doc_ids(&seg_dir).unwrap();
+        assert!(kosha_segment::doc_ids_readable(&seg_dir));
+        std::fs::remove_file(seg_dir.join("doc_store.offsets")).unwrap();
+        assert!(!kosha_segment::doc_ids_readable(&seg_dir));
+        assert_eq!(kosha_segment::segment_doc_ids(&seg_dir).unwrap(), with);
+        let ids: Vec<&str> = with.iter().map(|(id, _)| &**id).collect();
+        assert_eq!(ids, ["x", "y", "z"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

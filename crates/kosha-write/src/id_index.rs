@@ -57,6 +57,7 @@ pub(crate) struct IdIndex {
 }
 
 impl IdIndex {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
     }
@@ -131,6 +132,75 @@ impl IdIndex {
     pub(crate) fn contains(&self, id: &DocumentId) -> bool {
         self.map.contains_key(id.0.as_str())
     }
+
+    /// Whether the index holds `segment`'s ids (a segment absorbed with no
+    /// documents counts too).
+    pub(crate) fn covers(&self, segment: &SegmentId) -> bool {
+        self.ordinals.contains_key(segment)
+    }
+
+    /// The segments the index holds the ids of.
+    pub(crate) fn covered(&self) -> impl Iterator<Item = &SegmentId> + '_ {
+        self.ordinals.keys()
+    }
+
+    /// Forget every location in a segment `keep` rejects, as if the index
+    /// had been built without those segments: what a compaction or a
+    /// manifest adoption that removed them needs, without re-reading the
+    /// segments that stayed (a namespace with hundreds of segments
+    /// used to rebuild from all of them after every adopted compaction).
+    /// Ids left with no location are dropped; the surviving locations keep
+    /// their order. Returns how many segments were dropped.
+    pub(crate) fn retain_segments(&mut self, keep: impl Fn(&SegmentId) -> bool) -> usize {
+        let mut remap: Vec<Option<u32>> = Vec::with_capacity(self.segments.len());
+        let mut segments = Vec::with_capacity(self.segments.len());
+        for segment in &self.segments {
+            if self.ordinals.contains_key(segment) && keep(segment) {
+                remap.push(Some(segments.len() as u32));
+                segments.push(segment.clone());
+            } else {
+                remap.push(None);
+            }
+        }
+        let dropped = self.ordinals.len() - segments.len();
+        if dropped == 0 {
+            return 0;
+        }
+        self.map.retain(|_, locs| match locs {
+            Locs::One(seg, _) => match remap[*seg as usize] {
+                Some(new) => {
+                    *seg = new;
+                    true
+                }
+                None => false,
+            },
+            Locs::Many(v) => {
+                v.retain_mut(|(seg, _)| match remap[*seg as usize] {
+                    Some(new) => {
+                        *seg = new;
+                        true
+                    }
+                    None => false,
+                });
+                match v.len() {
+                    0 => false,
+                    1 => {
+                        let (seg, seq) = v[0];
+                        *locs = Locs::One(seg, seq);
+                        true
+                    }
+                    _ => true,
+                }
+            }
+        });
+        self.ordinals = segments
+            .iter()
+            .enumerate()
+            .map(|(ord, segment)| (segment.clone(), ord as u32))
+            .collect();
+        self.segments = segments;
+        dropped
+    }
 }
 
 #[cfg(test)]
@@ -180,6 +250,38 @@ mod tests {
         assert_eq!((newest.0 .0.as_str(), newest.1), ("s2", 0));
         let newest_y = index.get(&doc("y")).next_back().unwrap();
         assert_eq!((newest_y.0 .0.as_str(), newest_y.1), ("s1", 4));
+    }
+
+    #[test]
+    fn retain_segments_drops_removed_locations_and_keeps_order() {
+        let mut index = IdIndex::new();
+        index.push_segment(&seg("s1"), [("a", 0), ("b", 1), ("c", 2)]);
+        index.push_segment(&seg("s2"), [("a", 0), ("d", 1)]);
+        index.push_segment(&seg("s3"), [("a", 4), ("b", 5)]);
+        index.push_segment(&seg("empty"), []);
+        assert!(index.covers(&seg("empty")));
+
+        assert_eq!(index.retain_segments(|s| s.0 != "s1"), 1);
+        assert!(!index.covers(&seg("s1")) && index.covers(&seg("s3")));
+        let locs = |index: &IdIndex, id: &str| -> Vec<(String, u32)> {
+            index.get(&doc(id)).map(|(s, q)| (s.0.clone(), q)).collect()
+        };
+        assert_eq!(locs(&index, "a"), vec![("s2".into(), 0), ("s3".into(), 4)]);
+        assert_eq!(locs(&index, "b"), vec![("s3".into(), 5)]);
+        assert!(!index.contains(&doc("c")));
+        assert_eq!(locs(&index, "d"), vec![("s2".into(), 1)]);
+        assert_eq!(index.segments.len(), 3);
+
+        // A segment absorbed after the prune lands newest-last.
+        index.push_segment(&seg("merged"), [("c", 0), ("b", 1)]);
+        assert_eq!(
+            locs(&index, "b"),
+            vec![("s3".into(), 5), ("merged".into(), 1)]
+        );
+        assert_eq!(index.retain_segments(|_| true), 0);
+        let mut covered: Vec<_> = index.covered().map(|s| s.0.clone()).collect();
+        covered.sort();
+        assert_eq!(covered, vec!["empty", "merged", "s2", "s3"]);
     }
 
     #[test]

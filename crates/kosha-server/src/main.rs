@@ -73,6 +73,8 @@ mod http;
 mod http_routes;
 #[cfg(feature = "s3")]
 mod hydration_budget;
+#[cfg(all(test, feature = "s3"))]
+mod id_index_fetch_tests;
 mod ingest_stats;
 mod internal_tls;
 mod mailer;
@@ -2642,12 +2644,11 @@ impl AppState {
     }
 
     /// Point `self_ref` at the `Arc` this state is being built into, and
-    /// let the writer fetch segments through this state's hydration.
+    /// let the writer fetch the id files of remote segments through this
+    /// state's hydration ([`Self::ensure_doc_ids_local`]).
     fn wire_self_ref(&mut self, weak: &Weak<AppState>) {
         self.self_ref = weak.clone();
-        #[cfg(feature = "s3")]
-        self.indexer
-            .set_segment_fetcher(Arc::new(WriteSegmentFetcher(weak.clone())));
+        Self::install_doc_id_fetcher_weak(&self.indexer, weak.clone());
     }
 
     /// [`Self::new_shared`] with the role `main` already resolved.
@@ -4555,6 +4556,106 @@ impl AppState {
             );
         }
         outcome
+    }
+
+    /// Make the document ids of `seg_paths` readable locally for a writer's
+    /// id index ([`kosha_write::DocIdFetcher`]): just each segment's
+    /// [`kosha_segment::DOC_ID_FILES`] (`footer.json` and
+    /// `doc_store.offsets`, which lists every document id in `doc_seq`
+    /// order) plus its `_COMMIT` to check them against, not the segment.
+    /// After a compaction this is the merged segment, whose full download
+    /// (doc store, postings, vectors) used to stall the namespace's writes.
+    /// A segment whose `doc_store.offsets` is not in storage (older
+    /// segments) or does not check out falls back to the full segment
+    /// without vectors, which is what the id read then opens.
+    #[cfg(feature = "s3")]
+    fn ensure_doc_ids_local(&self, seg_paths: &[PathBuf]) -> HydrationOutcome {
+        let mut outcome = HydrationOutcome::default();
+        let Some(ref s3) = self.s3_storage else {
+            return outcome;
+        };
+        let started = Instant::now();
+        let request = RequestHydration::unlimited();
+        let mut wanted: Vec<(String, u64)> = Vec::new();
+        for seg_path in seg_paths {
+            let Ok(rel) = seg_path.strip_prefix(&self.data_dir) else {
+                continue;
+            };
+            let rel = rel.to_string_lossy();
+            for name in kosha_segment::DOC_ID_FILES
+                .iter()
+                .copied()
+                .chain([segment_commit::COMMIT_FILE])
+            {
+                if !file_present_nonempty(&seg_path.join(name)) {
+                    // Sizes unknown without a LIST: these files are small.
+                    wanted.push((format!("{rel}/{name}"), 0));
+                }
+            }
+        }
+        if !wanted.is_empty() {
+            self.hydrate_files(s3, &wanted, self.scoring_hydrate_concurrency, &request);
+            let bad = verify_fetched_against_commit(&self.data_dir, &wanted);
+            if !bad.is_empty() {
+                self.segment_checksum_failures
+                    .fetch_add(bad.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                let retry: Vec<(String, u64)> = wanted
+                    .iter()
+                    .filter(|(p, _)| bad.contains(p))
+                    .cloned()
+                    .collect();
+                self.hydrate_files(s3, &retry, self.scoring_hydrate_concurrency, &request);
+                let still_bad = verify_fetched_against_commit(&self.data_dir, &retry);
+                if !still_bad.is_empty() {
+                    self.segment_checksum_failures
+                        .fetch_add(still_bad.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            for (path, _) in &wanted {
+                if let Ok(meta) = std::fs::metadata(self.data_dir.join(path)) {
+                    outcome.files_fetched += 1;
+                    outcome.bytes_fetched += meta.len();
+                }
+            }
+        }
+        let whole: Vec<PathBuf> = seg_paths
+            .iter()
+            .filter(|dir| !kosha_segment::doc_ids_readable(dir))
+            .cloned()
+            .collect();
+        if !whole.is_empty() {
+            let full = self.ensure_segments_local(&whole, false);
+            outcome.files_fetched += full.files_fetched;
+            outcome.bytes_fetched += full.bytes_fetched;
+            outcome.missing = full.missing;
+        }
+        eprintln!(
+            "id index: fetched the id files of {} segment(s) ({} file(s), {} bytes, {} ms); \
+             {} segment(s) without a usable doc_store.offsets fetched whole{}",
+            seg_paths.len(),
+            outcome.files_fetched,
+            outcome.bytes_fetched,
+            started.elapsed().as_millis(),
+            whole.len(),
+            request_id()
+        );
+        outcome
+    }
+
+    /// Install the writer's [`kosha_write::DocIdFetcher`] (see
+    /// [`Self::ensure_doc_ids_local`]). `main` and the shared constructors
+    /// call it; tests that build an `AppState` by hand call it once it is
+    /// in its `Arc`.
+    #[cfg(test)]
+    fn install_doc_id_fetcher(self: &Arc<Self>) {
+        Self::install_doc_id_fetcher_weak(&self.indexer, Arc::downgrade(self));
+    }
+
+    fn install_doc_id_fetcher_weak(indexer: &Indexer, state: Weak<AppState>) {
+        #[cfg(feature = "s3")]
+        indexer.set_doc_id_fetcher(Arc::new(WriteDocIdFetcher(state)));
+        #[cfg(not(feature = "s3"))]
+        let _ = (indexer, state);
     }
 
     /// Fetch a batch of `(logical_path, projected_size_bytes)` pairs from
@@ -6931,6 +7032,27 @@ impl AppState {
             let commit_path = format!("{rel}/{}", segment_commit::COMMIT_FILE);
             s3.write(&commit_path, &commit.to_bytes())
                 .map_err(|e| format!("S3 upload failed for {commit_path}: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// The writer's [`kosha_write::DocIdFetcher`]: fetches remote segments' id
+/// files for an id index build ([`AppState::ensure_doc_ids_local`]).
+#[cfg(feature = "s3")]
+struct WriteDocIdFetcher(Weak<AppState>);
+
+#[cfg(feature = "s3")]
+impl kosha_write::DocIdFetcher for WriteDocIdFetcher {
+    fn fetch_doc_ids(
+        &self,
+        _namespace: &NamespaceId,
+        segment_dirs: &[PathBuf],
+    ) -> Result<(), KoshaError> {
+        if let Some(state) = self.0.upgrade() {
+            // What is still missing afterwards fails the id read with
+            // `SegmentNotFound`, which the write path turns into a retry.
+            state.ensure_doc_ids_local(segment_dirs);
         }
         Ok(())
     }
@@ -13829,39 +13951,6 @@ fn hydration_error_response(outcome: &HydrationOutcome) -> Option<String> {
         );
     }
     None
-}
-
-/// The writer's [`kosha_write::SegmentFetcher`]: the write path's
-/// full-segment hydration, for segments an id index build finds missing
-/// after a manifest adoption. Without the vector index files: the id index
-/// reads document ids only, and no write reads them (see
-/// `ensure_segments_local`); a search that needs them fetches them.
-#[cfg(feature = "s3")]
-struct WriteSegmentFetcher(Weak<AppState>);
-
-#[cfg(feature = "s3")]
-impl kosha_write::SegmentFetcher for WriteSegmentFetcher {
-    fn fetch(&self, dirs: &[PathBuf]) -> Vec<PathBuf> {
-        let Some(state) = self.0.upgrade() else {
-            return dirs.to_vec();
-        };
-        let outcome = state.ensure_segments_local(dirs, false);
-        if outcome.missing.is_empty() {
-            return Vec::new();
-        }
-        eprintln!(
-            "WARN: id index build: could not hydrate {} of {} segment(s): {}{}",
-            outcome.missing.len(),
-            dirs.len(),
-            outcome.missing.join(", "),
-            request_id()
-        );
-        outcome
-            .missing
-            .iter()
-            .map(|segment| state.data_dir.join(segment))
-            .collect()
-    }
 }
 
 /// The 429 a hydration shed produces. Shared by the pre-scoring check and
@@ -23822,6 +23911,22 @@ mod tests {
         (ingest, bucket, after)
     }
 
+    /// The adopted compaction output is read for its ids only: every object
+    /// fetched is one of its id files (`footer.json`, `doc_store.offsets`)
+    /// or its `_COMMIT`, never the doc store, postings or vectors.
+    #[cfg(feature = "s3")]
+    fn assert_only_id_files_fetched(bucket: &crate::doc_store_fallback_tests::FakeS3) {
+        let gets = bucket.gets.lock().unwrap().clone();
+        assert!(!gets.is_empty(), "the compaction output was never fetched");
+        for key in &gets {
+            let file = key.rsplit('/').next().unwrap();
+            assert!(
+                kosha_segment::DOC_ID_FILES.contains(&file) || file == "_COMMIT",
+                "fetched more than the id files: {key} (all: {gets:?})"
+            );
+        }
+    }
+
     /// Staging 12-03: a strong read asked the ingest for a manifest version an
     /// indexer compaction had published. The ingest rebased onto it (which
     /// drops its id index), then rebuilt the index from local disk, where the
@@ -23832,7 +23937,7 @@ mod tests {
     #[test]
     fn unindexed_tail_fetches_an_adopted_remote_compaction() {
         let name = "test/adopt-tail";
-        let (ingest, _bucket, after) = ingest_behind_a_remote_compaction(name);
+        let (ingest, bucket, after) = ingest_behind_a_remote_compaction(name);
         let response = unindexed::handle_internal_unindexed(
             name,
             &format!("manifest_version={}", after.version),
@@ -23842,6 +23947,7 @@ mod tests {
         let tail = json_body(&response);
         assert_eq!(tail["manifest_version"], after.version, "{response}");
         assert_eq!(tail["documents"][0]["id"], "buffered", "{response}");
+        assert_only_id_files_fetched(&bucket);
     }
 
     /// A search on the ingest hydrated the adopted compaction output partly
@@ -23873,6 +23979,14 @@ mod tests {
         );
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert_eq!(json_body(&response)["documents"][0]["id"], "buffered");
+        // Only what the partial copy lacked: the footer (and `_COMMIT`).
+        assert_only_id_files_fetched(&bucket);
+        assert!(bucket
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|key| !key.ends_with("/doc_store.offsets")));
     }
 
     /// Staging 12-03: an insert of new ids answered `409 write_conflict`
@@ -23887,7 +24001,7 @@ mod tests {
     fn a_write_after_a_rebase_onto_a_remote_compaction_fetches_it() {
         let name = "test/adopt-write";
         let ns = NamespaceId(name.into());
-        let (ingest, _bucket, after) = ingest_behind_a_remote_compaction(name);
+        let (ingest, bucket, after) = ingest_behind_a_remote_compaction(name);
         ingest.refresh_write_manifest(&ns).unwrap();
         assert_eq!(ingest.indexer.published_version(&ns), Some(after.version));
 
@@ -23913,6 +24027,7 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, ["a", "b", "buffered", "new"]);
+        assert_only_id_files_fetched(&bucket);
     }
 
     /// The ingest writer replaces an id whose old copy is in a published
