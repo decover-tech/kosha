@@ -720,6 +720,7 @@
               "unauthenticated",
               "payment_required",
               "permission_denied",
+              "ip_not_allowed",
               "namespace_quota_exceeded",
               "doc_quota_exceeded",
               "vector_dims_exceeded",

@@ -986,7 +986,7 @@ export interface components {
              *     `retryable`: codes are added without a new API version.
              * @enum {string}
              */
-            code?: "invalid_argument" | "invalid_query" | "unauthenticated" | "payment_required" | "permission_denied" | "namespace_quota_exceeded" | "doc_quota_exceeded" | "vector_dims_exceeded" | "not_found" | "namespace_not_found" | "method_not_allowed" | "request_timeout" | "already_exists" | "conflict" | "write_conflict" | "legacy_route_disabled" | "payload_too_large" | "tenant_qps_exceeded" | "tenant_concurrency_exceeded" | "tenant_write_rate_exceeded" | "tenant_queue_full" | "overloaded" | "internal" | "not_implemented" | "upstream_error" | "unavailable";
+            code?: "invalid_argument" | "invalid_query" | "unauthenticated" | "payment_required" | "permission_denied" | "ip_not_allowed" | "namespace_quota_exceeded" | "doc_quota_exceeded" | "vector_dims_exceeded" | "not_found" | "namespace_not_found" | "method_not_allowed" | "request_timeout" | "already_exists" | "conflict" | "write_conflict" | "legacy_route_disabled" | "payload_too_large" | "tenant_qps_exceeded" | "tenant_concurrency_exceeded" | "tenant_write_rate_exceeded" | "tenant_queue_full" | "overloaded" | "internal" | "not_implemented" | "upstream_error" | "unavailable";
             /** @description Code-specific detail. Keys are only ever added. */
             details?: Record<string, unknown>;
             /** @description Human-readable. Not stable: never parse it. */

@@ -61,6 +61,7 @@ const (
 	V1ErrorResponseCodeInternal                  V1ErrorResponseCode = "internal"
 	V1ErrorResponseCodeInvalidArgument           V1ErrorResponseCode = "invalid_argument"
 	V1ErrorResponseCodeInvalidQuery              V1ErrorResponseCode = "invalid_query"
+	V1ErrorResponseCodeIpNotAllowed              V1ErrorResponseCode = "ip_not_allowed"
 	V1ErrorResponseCodeLegacyRouteDisabled       V1ErrorResponseCode = "legacy_route_disabled"
 	V1ErrorResponseCodeMethodNotAllowed          V1ErrorResponseCode = "method_not_allowed"
 	V1ErrorResponseCodeNamespaceNotFound         V1ErrorResponseCode = "namespace_not_found"

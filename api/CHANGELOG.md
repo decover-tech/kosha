@@ -15,6 +15,11 @@ Sections: Added, Changed, Deprecated, Removed.
   (#811): `columns` (field name to a value array, with a required `id`
   column) and `types` (field name to type) instead of `documents`. The
   rows written are the same as sending them in `documents`.
+- Client IP allowlists (#812): `GET`/`POST /v1/admin/tenants/{tenant}/ip-allowlist`
+  and `/v1/admin/api-keys/{key_id}/ip-allowlist` with `{"cidrs": [..],
+  "force": bool}`. A tenant-key request from outside its tenant's list or
+  its key's list gets 403 with the new error code `ip_not_allowed`. An
+  empty list allows every address.
 
 ### Changed
 

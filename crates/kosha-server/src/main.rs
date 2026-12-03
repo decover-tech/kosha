@@ -75,6 +75,7 @@ mod http_routes;
 mod hydration_budget;
 mod ingest_stats;
 mod internal_tls;
+mod ip_allowlist;
 mod mailer;
 mod manifest_follow;
 mod memory;
@@ -7628,6 +7629,25 @@ fn dispatch_request(state: &AppState, request: http::Request) -> http::Response 
         tenant_key,
         acting_for,
     } = request_caller(state, &headers, &mut request_line, &body);
+    // Client IP allowlists (#812) bind tenant keys, not admin credentials.
+    if let (Some(principal), None) = (&tenant_key, &acting_for) {
+        if let Err(response) = ip_allowlist::check(
+            &state.orgs,
+            &principal.tenant,
+            principal.key_id.as_deref(),
+            &headers,
+        ) {
+            let response = http::Response::from_raw(response);
+            log_request(
+                &request_line,
+                &principal.tenant,
+                body.len(),
+                &response,
+                started,
+            );
+            return response;
+        }
+    }
     // The key's grant, for the handlers that narrow their answer to it
     // (namespace listing, `/v1/api-keys`): `authz::current_principal`.
     let response = authz::with_principal(tenant_key, || {

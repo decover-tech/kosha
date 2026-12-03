@@ -1310,6 +1310,7 @@ pub const V1_ERROR_RESPONSE_CODE_INVALID_QUERY: &str = "invalid_query";
 pub const V1_ERROR_RESPONSE_CODE_UNAUTHENTICATED: &str = "unauthenticated";
 pub const V1_ERROR_RESPONSE_CODE_PAYMENT_REQUIRED: &str = "payment_required";
 pub const V1_ERROR_RESPONSE_CODE_PERMISSION_DENIED: &str = "permission_denied";
+pub const V1_ERROR_RESPONSE_CODE_IP_NOT_ALLOWED: &str = "ip_not_allowed";
 pub const V1_ERROR_RESPONSE_CODE_NAMESPACE_QUOTA_EXCEEDED: &str = "namespace_quota_exceeded";
 pub const V1_ERROR_RESPONSE_CODE_DOC_QUOTA_EXCEEDED: &str = "doc_quota_exceeded";
 pub const V1_ERROR_RESPONSE_CODE_VECTOR_DIMS_EXCEEDED: &str = "vector_dims_exceeded";
