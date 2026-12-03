@@ -2,6 +2,7 @@
 //!
 //! Selection only — merge I/O and manifest publish live on `Indexer`.
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use kosha_core::{Manifest, ManifestEntry, SegmentId};
@@ -133,6 +134,26 @@ pub fn tombstone_heavy_segments<'a>(
         .collect()
 }
 
+/// Whether every document of `entry` is deleted: `tombstones` (the
+/// segment's deleted doc_seqs) covers every doc_seq in `0..doc_count`.
+/// Nothing in such a segment is live, so a compaction drops it from the
+/// manifest without reading it: it needs no local copy, adds nothing to the
+/// merged output and costs nothing against the merge caps. A doc_seq at or
+/// past `doc_count` (never written by this codebase) does not count.
+pub fn is_fully_deleted(entry: &ManifestEntry, tombstones: Option<&HashSet<u32>>) -> bool {
+    let Some(dead) = tombstones else {
+        return false;
+    };
+    let docs = entry.doc_count as usize;
+    docs > 0
+        && dead.len() >= docs
+        && dead.iter().filter(|&&seq| seq < entry.doc_count).count() == docs
+}
+
+fn fully_deleted(manifest: &Manifest, entry: &ManifestEntry) -> bool {
+    is_fully_deleted(entry, manifest.tombstones.get(&entry.segment_id))
+}
+
 /// Whether `inputs` is a single segment over the tombstone ratio: a
 /// rewrite that expunges its deletes is worth running on its own (#464).
 pub fn is_tombstone_rewrite(
@@ -200,7 +221,8 @@ pub struct CompactResult {
     /// are gone from the manifest once the merge publishes, so the caller
     /// may evict their local copies (#242).
     pub merged_inputs: Vec<SegmentId>,
-    /// The segment the merge produced, if it merged.
+    /// The segment the merge produced, if it merged. `None` after a merge
+    /// whose inputs held no live document: they only left the manifest.
     pub output: Option<SegmentId>,
 }
 
@@ -243,6 +265,7 @@ pub fn mergeable_segment_count(manifest: &Manifest, policy: &CompactionPolicy) -
 pub fn needs_compaction(manifest: &Manifest, policy: &CompactionPolicy) -> bool {
     mergeable_segment_count(manifest, policy) >= policy.trigger_mergeable_segments
         || !tombstone_heavy_segments(manifest, policy).is_empty()
+        || manifest.segments.iter().any(|e| fully_deleted(manifest, e))
 }
 
 /// Select merge inputs under `opts`.
@@ -254,23 +277,53 @@ pub fn needs_compaction(manifest: &Manifest, policy: &CompactionPolicy) -> bool 
 /// `max_merged_segment_bytes` cap. `None` (size unknowable) is treated as
 /// "too big to group" — the segment is conservatively left unmerged rather
 /// than risking an over-cap output.
+///
+/// Fully deleted segments ([`is_fully_deleted`]) are in every plan, in
+/// either mode, whatever their size and whether or not they are local:
+/// merging them reads nothing and writes nothing, so they are dropped
+/// outside the caps, and a plan may consist of them alone. Without this an
+/// update-heavy namespace keeps every superseded segment: a group of them
+/// merged to nothing and published nothing, and the next pass picked the
+/// same smallest-first group again.
 pub fn select_merge_inputs<F, G>(
     manifest: &Manifest,
     opts: &CompactOptions,
     mut is_local: F,
-    mut segment_bytes: G,
+    segment_bytes: G,
 ) -> Option<MergePlan>
 where
     F: FnMut(&SegmentId) -> bool,
     G: FnMut(&SegmentId) -> Option<u64>,
 {
-    let mut candidates: Vec<ManifestEntry> = manifest
-        .segments
-        .iter()
-        .filter(|e| is_local(&e.segment_id))
-        .cloned()
-        .collect();
+    let mut dead = Vec::new();
+    let mut candidates = Vec::new();
+    for entry in &manifest.segments {
+        if fully_deleted(manifest, entry) {
+            dead.push(entry.clone());
+        } else if is_local(&entry.segment_id) {
+            candidates.push(entry.clone());
+        }
+    }
+    let live = select_live_inputs(manifest, opts, candidates, segment_bytes);
+    if dead.is_empty() {
+        return live;
+    }
+    let mut inputs = dead;
+    inputs.extend(live.into_iter().flat_map(|plan| plan.inputs));
+    Some(MergePlan { inputs })
+}
 
+/// [`select_merge_inputs`] over the segments that still hold a live
+/// document.
+fn select_live_inputs<G>(
+    manifest: &Manifest,
+    opts: &CompactOptions,
+    mut candidates: Vec<ManifestEntry>,
+    mut segment_bytes: G,
+) -> Option<MergePlan>
+where
+    G: FnMut(&SegmentId) -> Option<u64>,
+{
     // A lone segment is a plan only as a tiered tombstone rewrite (#464).
     if candidates.len() < 2
         && !(opts.mode == CompactMode::Tiered
@@ -446,6 +499,73 @@ mod tests {
         assert_eq!(plan.inputs[0].segment_id.0, "tiny-a");
         assert_eq!(plan.inputs[1].segment_id.0, "tiny-b");
         assert!(!plan.inputs.iter().any(|e| e.segment_id.0 == "huge"));
+    }
+
+    /// 4b: fully deleted segments join every plan outside the caps (doc
+    /// tier, segment count, bytes) and need no local copy, while the live
+    /// segments are selected exactly as before.
+    #[test]
+    fn fully_deleted_segments_join_every_plan_outside_the_caps() {
+        let mut m = manifest(vec![
+            entry("dead-big", 80_000),
+            entry("dead-remote", 3),
+            entry("live-a", 10),
+            entry("live-b", 20),
+            entry("live-c", 30),
+            entry("half-dead", 2),
+        ]);
+        m.tombstones
+            .insert(SegmentId("dead-big".into()), (0..80_000).collect());
+        m.tombstones
+            .insert(SegmentId("dead-remote".into()), [0, 1, 2].into());
+        m.tombstones
+            .insert(SegmentId("half-dead".into()), [0, 7].into());
+        let policy = CompactionPolicy {
+            max_segments_per_merge: 2,
+            max_merged_segment_bytes: 100,
+            ..CompactionPolicy::default()
+        };
+        let ids = |plan: MergePlan| -> Vec<String> {
+            plan.inputs.into_iter().map(|e| e.segment_id.0).collect()
+        };
+        let local = |id: &SegmentId| id.0 != "dead-remote";
+        let sizes = |id: &SegmentId| Some(if id.0 == "dead-big" { 10_000 } else { 40 });
+
+        let tiered = CompactOptions::tiered(policy.clone());
+        let plan = select_merge_inputs(&m, &tiered, local, sizes).expect("plan");
+        assert_eq!(
+            ids(plan),
+            vec!["dead-big", "dead-remote", "half-dead", "live-a"],
+            "dead first, then the unchanged tiered group (count 2, 80 of 100 bytes)"
+        );
+        let full = CompactOptions {
+            mode: CompactMode::Full,
+            policy: policy.clone(),
+            vector_index: None,
+        };
+        let plan = select_merge_inputs(&m, &full, local, sizes).expect("plan");
+        assert_eq!(
+            ids(plan),
+            vec!["dead-big", "dead-remote", "half-dead", "live-a"]
+        );
+        assert!(needs_compaction(&m, &policy));
+
+        // Only dead segments: a plan of them alone, even a single one.
+        let mut lone = manifest(vec![entry("dead", 1), entry("huge", 80_000)]);
+        lone.tombstones.insert(SegmentId("dead".into()), [0].into());
+        for opts in [tiered, full] {
+            let plan = select_merge_inputs(&lone, &opts, |_| true, |_| Some(1)).expect("plan");
+            assert_eq!(ids(plan), vec!["dead"]);
+        }
+        // A tombstone past doc_count is not a live document's: never dead.
+        let mut bogus = manifest(vec![entry("x", 2)]);
+        bogus
+            .tombstones
+            .insert(SegmentId("x".into()), [0, 5].into());
+        assert!(!is_fully_deleted(
+            &bogus.segments[0],
+            bogus.tombstones.get(&SegmentId("x".into()))
+        ));
     }
 
     #[test]

@@ -3031,15 +3031,26 @@ impl AppState {
 
     /// Indexer role (#254): bring `ns` up to the committed manifest before
     /// planning a compaction. A namespace with nothing unpublished here
-    /// installs the committed version the way a query replica does; one
-    /// with an unpublished compaction keeps it, and its publish rebases.
+    /// installs the committed version the way a query replica does.
+    ///
+    /// One with unpublished state (a pass whose publish failed) is rebased
+    /// onto anything committed since. When that rebase aborts (another
+    /// writer deleted documents in, or compacted, a segment this indexer
+    /// compacted away) it never succeeds: the base it measures against
+    /// does not move, so every later pass would plan from the same stale
+    /// manifest and abort the same way. That state is dropped instead,
+    /// the way a fenced writer drops its own (`fence_namespace`), and the
+    /// committed manifest installed; nothing is lost, since an indexer's
+    /// unpublished state is a re-plannable compaction or WAL records still
+    /// in the durable WAL stream.
     fn indexer_follow_namespace(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
         let lock = self.publication_lock(ns);
         let _guard = lock.lock().unwrap();
-        let clean = self
+        let published = self
             .indexer
             .publication_snapshot(ns)
-            .is_none_or(|(published, local)| published == local.version);
+            .map(|(published, local)| (published, local.version));
+        let clean = published.is_none_or(|(published, local)| published == local);
         let local = self.indexer.manifest_version(ns);
         let Some(remote) = self.hydrated_remote_manifest(ns)? else {
             if local.is_some() && clean {
@@ -3048,7 +3059,24 @@ impl AppState {
             }
             return Ok(());
         };
-        if !clean || local.is_some_and(|v| v >= remote.version) {
+        if !clean {
+            if published.is_some_and(|(published, _)| published >= remote.version) {
+                return Ok(());
+            }
+            match self.rebase_write_manifest(ns, remote.clone()) {
+                Ok(_) => return Ok(()),
+                Err(KoshaError::ManifestConflict { .. }) => {
+                    eprintln!(
+                        "WARN: indexer: ns={} unpublished state cannot be rebased onto \
+                         committed version {}; dropping it and following the committed manifest",
+                        ns.0, remote.version
+                    );
+                    self.indexer.forget_namespace(ns);
+                    self.forget_namespace_caches(ns);
+                }
+                Err(error) => return Err(error),
+            }
+        } else if local.is_some_and(|v| v >= remote.version) {
             return Ok(());
         }
         #[cfg(feature = "s3")]
@@ -13190,12 +13218,14 @@ fn compaction_pass_with(
         else {
             break;
         };
-        let ids = plan.input_ids();
         // A branch's inherited inputs live under their home namespace's
-        // prefix (#208).
-        let paths: Vec<PathBuf> = ids
+        // prefix (#208). An input with no live document is dropped without
+        // being read, so it is not hydrated.
+        let paths: Vec<PathBuf> = plan
+            .inputs
             .iter()
-            .map(|id| manifest.segment_dir(&state.data_dir, ns, id))
+            .filter(|e| !kosha_write::is_fully_deleted(e, manifest.tombstones.get(&e.segment_id)))
+            .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
             .collect();
         drop(manifest);
 
