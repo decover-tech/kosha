@@ -50,6 +50,16 @@ impl Cidr {
                 .ok_or_else(|| format!("invalid CIDR prefix in {raw:?}"))?,
             None => max,
         };
+        // `::ffff:10.0.0.0/104` is the IPv4 network `10.0.0.0/8`: `contains`
+        // compares IPv4-mapped clients as IPv4.
+        if let IpAddr::V6(v6) = net {
+            if let (Some(v4), true) = (v6.to_ipv4_mapped(), prefix >= 96) {
+                return Ok(Self {
+                    net: IpAddr::V4(v4),
+                    prefix: prefix - 96,
+                });
+            }
+        }
         Ok(Self { net, prefix })
     }
 
@@ -79,6 +89,8 @@ impl Cidr {
 pub(crate) const TENANT: &str = "tenant";
 pub(crate) const KEY: &str = "key";
 const MAX_CIDRS: usize = 256;
+/// How long a cached list may stand in for an unreachable control store.
+const MAX_STALE: Duration = Duration::from_secs(300);
 
 /// `KOSHA_TRUSTED_PROXIES`, parsed once; a bad entry is logged and skipped.
 fn trusted_proxies() -> &'static [Cidr] {
@@ -182,7 +194,11 @@ fn lookup(store: &dyn OrgStore, scope: &str, id: &str) -> Result<Arc<Vec<Cidr>>,
             );
             Ok(cidrs)
         }
-        Err(e) => entries.get(&key).map(|hit| hit.cidrs.clone()).ok_or(e),
+        Err(e) => entries
+            .get(&key)
+            .filter(|hit| hit.at.elapsed() < MAX_STALE)
+            .map(|hit| hit.cidrs.clone())
+            .ok_or(e),
     }
 }
 
@@ -403,6 +419,9 @@ mod tests {
         assert!(Cidr::parse("0.0.0.0/0").unwrap().contains(ip("8.8.8.8")));
         let v6 = Cidr::parse("2001:db8::/32").unwrap();
         assert!(v6.contains(ip("2001:db8::1")));
+        let mapped = Cidr::parse("::ffff:10.1.0.0/112").unwrap();
+        assert_eq!(mapped.to_string(), "10.1.0.0/16");
+        assert!(mapped.contains(ip("10.1.2.3")) && mapped.contains(ip("::ffff:10.1.2.3")));
         assert!(!v6.contains(ip("2001:db9::1")));
         assert!(!v6.contains(ip("10.1.0.1")));
     }
