@@ -9401,6 +9401,10 @@ fn branches_referencing(
 /// `run_manifest_refresh_tick`, or a search with `max_staleness_seconds: 0`).
 fn handle_delete_namespace(name: &str, tenant: &str, state: &AppState) -> String {
     let id = NamespaceId(tenant_namespace(tenant, name));
+    // A frozen namespace (#823) must be thawed before it can be deleted.
+    if let Some(response) = read_only_rejection(state, &id) {
+        return response;
+    }
     match state.delete_namespace_recorded(&id, None) {
         Ok(deleted) => {
             // #345: audited for a tenant an organization owns.
@@ -9692,7 +9696,7 @@ fn route_to_shards(
 /// written, which a client retry of the whole (idempotent, id-keyed) batch
 /// repairs. Returns how many documents were written.
 /// The 403 for a write to a namespace whose schema sets `read_only` (#823).
-fn read_only_rejection(state: &AppState, ns: &NamespaceId) -> Option<String> {
+pub(crate) fn read_only_rejection(state: &AppState, ns: &NamespaceId) -> Option<String> {
     let manifest = state.indexer.manifest_shared(ns)?;
     manifest
         .schema
@@ -26851,6 +26855,8 @@ mod tests {
         assert!(handle_replace(&replace, &state).starts_with("HTTP/1.1 403"));
         let delete = serde_json::json!({ "namespace": ns, "filter": { "match_all": {} } });
         let refused = handle_delete(delete.to_string().as_bytes(), &state);
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        let refused = handle_delete_namespace("frozen", "tenant", &state);
         assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
         flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
         assert!(handle_get_schema_with_ns("frozen", "tenant", &state).starts_with("HTTP/1.1 200"));
