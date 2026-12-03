@@ -175,7 +175,7 @@ pub(crate) static ROUTES: &[Route] = &[
         "POST",
         "/v1/namespaces/{namespace}/_debug/recall",
         "KoshaService_DebugRecall",
-        Read,
+        Search,
     ),
     public(
         "POST",
@@ -698,7 +698,7 @@ mod tests {
         (
             "POST /v1/namespaces/docs/_debug/recall HTTP/1.1",
             false,
-            false,
+            true,
         ),
         ("POST /v1/namespaces/docs/schema HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/schema HTTP/1.1", false, false),
