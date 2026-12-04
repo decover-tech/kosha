@@ -33,6 +33,8 @@ pub(super) struct FakeS3 {
     pub(super) gets: Arc<Mutex<Vec<String>>>,
     /// Every key stored with PUT, in completion order.
     pub(super) puts: Arc<Mutex<Vec<String>>>,
+    /// The prefix of every ListObjectsV2 request, in order.
+    pub(super) lists: Arc<Mutex<Vec<String>>>,
     /// PUTs of keys containing this wait while it is set.
     hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
     /// GETs of a key ending with one of these suffixes answer only after
@@ -46,26 +48,29 @@ impl FakeS3 {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let gets: Arc<Mutex<Vec<String>>> = Arc::default();
         let puts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let lists: Arc<Mutex<Vec<String>>> = Arc::default();
         let hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)> = Arc::default();
         let slow: Arc<Mutex<Vec<(String, std::time::Duration)>>> = Arc::default();
-        let (serve_root, serve_gets, serve_puts, serve_hold, serve_slow) = (
+        let (serve_root, serve_gets, serve_puts, serve_lists, serve_hold, serve_slow) = (
             root.clone(),
             Arc::clone(&gets),
             Arc::clone(&puts),
+            Arc::clone(&lists),
             Arc::clone(&hold),
             Arc::clone(&slow),
         );
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (root, gets, puts, hold, slow) = (
+                let (root, gets, puts, lists, hold, slow) = (
                     serve_root.clone(),
                     Arc::clone(&serve_gets),
                     Arc::clone(&serve_puts),
+                    Arc::clone(&serve_lists),
                     Arc::clone(&serve_hold),
                     Arc::clone(&serve_slow),
                 );
                 std::thread::spawn(move || {
-                    let _ = serve_one(stream, &root, &gets, &puts, &hold, &slow);
+                    let _ = serve_one(stream, &root, &gets, &puts, &lists, &hold, &slow);
                 });
             }
         });
@@ -74,6 +79,7 @@ impl FakeS3 {
             root,
             gets,
             puts,
+            lists,
             hold,
             slow,
         }
@@ -178,6 +184,7 @@ fn serve_one(
     root: &Path,
     gets: &Mutex<Vec<String>>,
     puts: &Mutex<Vec<String>>,
+    lists: &Mutex<Vec<String>>,
     hold: &(Mutex<Option<String>>, std::sync::Condvar),
     slow: &Mutex<Vec<(String, std::time::Duration)>>,
 ) -> std::io::Result<()> {
@@ -229,6 +236,7 @@ fn serve_one(
             .find_map(|kv| kv.strip_prefix("prefix="))
             .unwrap_or("")
             .replace("%2F", "/");
+        lists.lock().unwrap().push(prefix.clone());
         let start: usize = query
             .split('&')
             .find_map(|kv| kv.strip_prefix("continuation-token="))

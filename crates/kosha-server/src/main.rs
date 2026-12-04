@@ -96,6 +96,10 @@ mod namespace_deletion;
 mod namespace_migrate;
 mod operator_admin;
 mod org_admin;
+#[cfg(feature = "s3")]
+mod pending_uploads;
+#[cfg(all(test, feature = "s3"))]
+mod pending_uploads_tests;
 #[cfg(all(test, feature = "s3"))]
 mod posting_presence_tests;
 mod posting_spans;
@@ -299,6 +303,13 @@ struct AppState {
     /// the manifest on every publish.
     #[cfg(feature = "s3")]
     synced_deletion_vectors: Mutex<std::collections::HashSet<String>>,
+    /// Segments whose upload started but has not been seen to commit, on
+    /// disk so a restart re-checks only those (#857).
+    #[cfg(feature = "s3")]
+    pending_uploads: pending_uploads::PendingUploads,
+    /// `KOSHA_BOOT_DURABILITY_SWEEP` (#857).
+    #[cfg(feature = "s3")]
+    boot_durability_sweep: BootDurabilitySweep,
     /// Segments (`synced_segments` keys) an upload is running for, so two
     /// publications of a namespace (one uploading ahead of its lock, one
     /// holding it) never upload the same segment twice. Paired with
@@ -1517,6 +1528,106 @@ fn synced_key(
     (manifest.segment_home(ns, segment).clone(), segment.clone())
 }
 
+/// `KOSHA_BOOT_DURABILITY_SWEEP` (#857): which segments a writer checks in
+/// S3 at boot.
+#[cfg(feature = "s3")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootDurabilitySweep {
+    /// Only the pending-upload journal's entries (the default).
+    Journal,
+    /// Every segment of every manifest, before serving (the pre-#857 sweep).
+    Full,
+    /// The journal before serving, then every segment in the background.
+    Background,
+}
+
+#[cfg(feature = "s3")]
+impl BootDurabilitySweep {
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("") | Some("journal") => Ok(Self::Journal),
+            Some("full") => Ok(Self::Full),
+            Some("background") => Ok(Self::Background),
+            Some(other) => Err(format!(
+                "KOSHA_BOOT_DURABILITY_SWEEP={other:?}: expected journal, full or background"
+            )),
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::parse(std::env::var("KOSHA_BOOT_DURABILITY_SWEEP").ok().as_deref())
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+}
+
+/// A segment a committed manifest names, for the boot durability check.
+#[cfg(feature = "s3")]
+struct BootSegment {
+    key: (NamespaceId, kosha_core::SegmentId),
+    /// Segment directory relative to `data_dir` (and the S3 prefix).
+    rel: String,
+    path: PathBuf,
+}
+
+/// Seed `synced` with every committed segment, checking in S3 (and
+/// re-uploading from local disk when it is not durable) only those the
+/// pending-upload journal lists, or all of them when `full` (#857).
+/// Journal entries no committed manifest names are dropped: segment GC
+/// removes their prefix after `KOSHA_GC_ORPHAN_GRACE`. Returns how many
+/// segments were re-uploaded.
+#[cfg(feature = "s3")]
+fn reconcile_boot_durability(
+    s3: Option<&s3_storage::S3Storage>,
+    data_dir: &Path,
+    journal: &pending_uploads::PendingUploads,
+    full: bool,
+    segments: Vec<BootSegment>,
+    synced: &mut SyncedSegments,
+) -> usize {
+    let Some(s3) = s3 else {
+        return 0;
+    };
+    let referenced: std::collections::HashSet<_> = segments.iter().map(|s| &s.key).collect();
+    let mut pending = std::collections::HashSet::new();
+    for entry in journal.entries() {
+        let key = (entry.namespace, entry.segment);
+        if referenced.contains(&key) {
+            pending.insert(key);
+        } else {
+            journal.confirm(&key.0, &key.1);
+        }
+    }
+    let mut reconciled = 0;
+    for segment in segments {
+        if synced.contains(&segment.key) {
+            continue;
+        }
+        if !full && !pending.contains(&segment.key) {
+            synced.insert(segment.key);
+            continue;
+        }
+        let rel = &segment.rel;
+        let durability = s3.segment_durability(rel);
+        if !durability.is_durable() {
+            if let Err(e) = sync_segment_dir_to_s3(s3, data_dir, &segment.path) {
+                eprintln!(
+                    "WARN: reconciliation found segment {rel} not durable in S3 \
+                     ({durability:?}) and could not re-upload it ({e}) — data loss unless \
+                     another copy exists"
+                );
+                continue;
+            }
+            reconciled += 1;
+            println!(
+                "reconciliation: re-uploaded segment not durable in S3 ({durability:?}): {rel}"
+            );
+        }
+        journal.confirm(&segment.key.0, &segment.key.1);
+        synced.insert(segment.key);
+    }
+    reconciled
+}
+
 /// Files one background eviction pass removes (#854).
 const CACHE_EVICTOR_PASS_FILES: u64 = 64;
 /// Pause between background eviction passes while over budget.
@@ -2241,64 +2352,33 @@ impl AppState {
         let mut restored = 0usize;
         let mut restored_segments = 0usize;
         #[cfg(feature = "s3")]
-        let mut reconciled_missing = 0usize;
+        let mut boot_segments = Vec::new();
+        #[cfg(feature = "s3")]
+        let boot_durability_sweep = BootDurabilitySweep::from_env();
+        #[cfg(feature = "s3")]
+        let pending_uploads = pending_uploads::PendingUploads::new(&data_dir);
         for ns in control_store.list_namespaces() {
             if let Some(mut manifest) = control_store.manifest_cloned(&ns) {
                 if !manifest.segments.is_empty() {
                     restored_segments += manifest.segments.len();
 
-                    // ── Boot-time S3 durability reconciliation ──────────
-                    // Closes the gap `sync_unsynced_segments_to_s3`'s doc
-                    // comment describes for data already affected by it
-                    // before this fix: a segment this process never
-                    // confirmed as uploaded (fresh in-memory
-                    // `synced_segments`, always empty at boot) gets a
-                    // ground-truth S3 check here rather than waiting for
-                    // this namespace's *next* flush to notice — which, for
-                    // an otherwise-idle namespace, might be never.
-                    // An indexer publishes compactions over manifests the
-                    // ingest writer committed: their segments are durable
-                    // by the publish protocol, and reconciling them is the
-                    // ingest pod's job.
+                    // Every segment a committed manifest names was uploaded,
+                    // `_COMMIT` last, before that manifest was committed, so
+                    // it is synced without asking S3. Only the ones the
+                    // pending-upload journal still lists (an upload this node
+                    // started and never saw commit) get a ground-truth check
+                    // (#857); `KOSHA_BOOT_DURABILITY_SWEEP=full` checks all.
+                    // A branch's inherited segment is checked (and keyed)
+                    // where it lives (#208). Query pods never upload, so
+                    // they need no `synced_segments` at all.
                     #[cfg(feature = "s3")]
-                    if role == role::Role::Indexer {
+                    if is_ingest_role || role == role::Role::Indexer {
                         for entry in &manifest.segments {
-                            synced_segments.insert(synced_key(&manifest, &ns, &entry.segment_id));
-                        }
-                    }
-                    #[cfg(feature = "s3")]
-                    if is_ingest_role {
-                        if let Some(ref s3) = s3_storage {
-                            for entry in &manifest.segments {
-                                // A branch's inherited segment is checked
-                                // (and keyed) where it lives (#208).
-                                let rel = manifest.segment_rel_dir(&ns, &entry.segment_id);
-                                let key = synced_key(&manifest, &ns, &entry.segment_id);
-                                let durability = s3.segment_durability(&rel);
-                                if durability.is_durable() {
-                                    synced_segments.insert(key);
-                                    continue;
-                                }
-                                let seg_path =
-                                    manifest.segment_dir(&data_dir, &ns, &entry.segment_id);
-                                match sync_segment_dir_to_s3(s3, &data_dir, &seg_path) {
-                                    Ok(()) => {
-                                        synced_segments.insert(key);
-                                        reconciled_missing += 1;
-                                        println!(
-                                            "reconciliation: re-uploaded segment not durable in \
-                                             S3 ({durability:?}): {rel}"
-                                        );
-                                    }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "WARN: reconciliation found segment {rel} not durable \
-                                             in S3 ({durability:?}) and could not re-upload it \
-                                             ({e}) — data loss unless another copy exists"
-                                        );
-                                    }
-                                }
-                            }
+                            boot_segments.push(BootSegment {
+                                key: synced_key(&manifest, &ns, &entry.segment_id),
+                                rel: manifest.segment_rel_dir(&ns, &entry.segment_id),
+                                path: manifest.segment_dir(&data_dir, &ns, &entry.segment_id),
+                            });
                         }
                     }
                 }
@@ -2315,6 +2395,15 @@ impl AppState {
                 restored += 1;
             }
         }
+        #[cfg(feature = "s3")]
+        let reconciled_missing = reconcile_boot_durability(
+            s3_storage.as_ref(),
+            &data_dir,
+            &pending_uploads,
+            boot_durability_sweep == BootDurabilitySweep::Full && is_ingest_role,
+            boot_segments,
+            &mut synced_segments,
+        );
         #[cfg(feature = "s3")]
         let synced_segments = Arc::new(Mutex::new(synced_segments));
         // #854: on a role that writes segments, a local file whose segment
@@ -2659,6 +2748,10 @@ impl AppState {
             synced_segments,
             #[cfg(feature = "s3")]
             synced_deletion_vectors: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "s3")]
+            pending_uploads,
+            #[cfg(feature = "s3")]
+            boot_durability_sweep,
             #[cfg(feature = "s3")]
             uploading_segments: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "s3")]
@@ -3877,6 +3970,79 @@ impl AppState {
     /// namespace's stored version in one query and installs the ones that
     /// advanced (`follow_stored_version`). The ingest pod never starts it.
     /// The thread holds only a `Weak` and exits when the state is dropped.
+    /// `KOSHA_BOOT_DURABILITY_SWEEP=background` (#857): after boot, check
+    /// every committed segment in S3 and re-upload any that is not
+    /// durable, while serving.
+    #[cfg(feature = "s3")]
+    fn spawn_background_durability_sweep(self: &Arc<Self>) {
+        if self.boot_durability_sweep != BootDurabilitySweep::Background
+            || !self.role.accepts_writes()
+            || self.s3_storage.is_none()
+        {
+            return;
+        }
+        let state = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("kosha-durability-sweep".into())
+            .spawn(move || state.background_durability_sweep())
+            .expect("failed to spawn durability sweep thread");
+    }
+
+    #[cfg(feature = "s3")]
+    fn background_durability_sweep(&self) {
+        let Some(ref s3) = self.s3_storage else {
+            return;
+        };
+        let started = Instant::now();
+        let namespaces = self.controller.lock().unwrap().list_namespaces();
+        let mut seen = std::collections::HashSet::new();
+        let (mut checked, mut reuploaded) = (0usize, 0usize);
+        for ns in namespaces {
+            let manifest = match self.controller.lock().unwrap().try_manifest_cloned(&ns) {
+                Ok(Some(manifest)) => manifest,
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("WARN: durability sweep: cannot read '{}': {e}", ns.0);
+                    continue;
+                }
+            };
+            for entry in &manifest.segments {
+                let key = synced_key(&manifest, &ns, &entry.segment_id);
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                checked += 1;
+                let rel = manifest.segment_rel_dir(&ns, &entry.segment_id);
+                let durability = s3.segment_durability(&rel);
+                if durability.is_durable() {
+                    continue;
+                }
+                let path = manifest.segment_dir(&self.data_dir, &ns, &entry.segment_id);
+                // Not a copy of S3 until re-uploaded: the LRU keeps it.
+                self.synced_segments.lock().unwrap().remove(&key);
+                match sync_segment_dir_to_s3(s3, &self.data_dir, &path) {
+                    Ok(()) => {
+                        self.synced_segments.lock().unwrap().insert(key);
+                        reuploaded += 1;
+                        println!(
+                            "durability sweep: re-uploaded segment not durable in S3 \
+                             ({durability:?}): {rel}"
+                        );
+                    }
+                    Err(e) => eprintln!(
+                        "WARN: durability sweep found segment {rel} not durable in S3 \
+                         ({durability:?}) and could not re-upload it ({e}) — data loss unless \
+                         another copy exists"
+                    ),
+                }
+            }
+        }
+        println!(
+            "durability sweep: checked {checked} segment(s) in {:?}; re-uploaded {reuploaded}",
+            started.elapsed()
+        );
+    }
+
     fn spawn_manifest_refresher(self: &Arc<Self>) {
         let wal_offloaded_ingest =
             self.role == role::Role::Ingest && self.wal_indexing == role::WalIndexingMode::Indexer;
@@ -4811,16 +4977,28 @@ impl AppState {
                         }
                     }
                 }
+                let journal: Vec<pending_uploads::PendingUpload> = valid
+                    .iter()
+                    .zip(&dirs)
+                    .map(|(id, dir)| {
+                        let (namespace, segment) = synced_key(manifest, ns, id);
+                        pending_uploads::PendingUpload {
+                            namespace,
+                            segment,
+                            rel_dir: dir.to_string_lossy().replace('\\', "/"),
+                        }
+                    })
+                    .collect();
+                self.pending_uploads.record(&journal)?;
                 let started = Instant::now();
                 let mut committed = 0;
                 let mut durable = Vec::new();
                 let synced = s3.sync_segment_dirs(&dirs, |i| {
                     // Only now: a partial upload must be retried by a later
                     // publication, never treated as durable (#231).
-                    self.synced_segments
-                        .lock()
-                        .unwrap()
-                        .insert(synced_key(manifest, ns, valid[i]));
+                    let (home, segment) = synced_key(manifest, ns, valid[i]);
+                    self.pending_uploads.confirm(&home, &segment);
+                    self.synced_segments.lock().unwrap().insert((home, segment));
                     durable.push(i);
                     committed += 1;
                 });
@@ -8204,6 +8382,8 @@ fn main() {
     }
     state.spawn_writer_lease_renewer();
     state.spawn_manifest_refresher();
+    #[cfg(feature = "s3")]
+    state.spawn_background_durability_sweep();
     state.spawn_local_gc();
     state.spawn_cache_evictor();
     state.spawn_deletion_purge(deletion_purge_settings);
