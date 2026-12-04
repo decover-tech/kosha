@@ -253,6 +253,7 @@ def main() -> int:
     p.add_argument("--admin-key", default=os.environ.get("KOSHA_ADMIN_API_KEY", "sk-replay-admin"))
     p.add_argument("--corpus", help="captured requests (JSON lines); default: the synthetic corpus")
     p.add_argument("--docs", help="captured documents (JSON lines, `_id` per line)")
+    p.add_argument("--mappings", help="index mappings (JSON); default: the synthetic ones, or dynamic with --docs")
     p.add_argument("--accepted", default=os.path.join(HERE, "accepted.json"))
     p.add_argument("--reset", action="store_true", help="delete an existing replay index first")
     p.add_argument("--known", default=os.path.join(HERE, "known.json"))
@@ -276,13 +277,16 @@ def main() -> int:
         k_c = OpenSearch(hosts=[host], url_prefix="opensearch", http_auth=("kosha", args.api_key), timeout=60)
         wait_up(os_c, "OpenSearch")
         wait_up(k_c, "Kosha")
-        mappings = synthetic.MAPPINGS
+        if args.mappings:
+            mappings = json.load(open(args.mappings))
+        else:
+            mappings = None if args.docs else synthetic.MAPPINGS
         for c in (os_c, k_c):
             if c.indices.exists(index=INDEX):
                 if not args.reset:
                     sys.exit("index %r exists; pass --reset to delete it" % INDEX)
                 c.indices.delete(index=INDEX)
-            c.indices.create(index=INDEX, body={"mappings": mappings})
+            c.indices.create(index=INDEX, body={"mappings": mappings} if mappings else None)
         docs = _load_jsonl(args.docs) if args.docs else synthetic.documents()
         load(os_c, docs)
         load(k_c, docs)
