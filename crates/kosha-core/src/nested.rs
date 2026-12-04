@@ -356,7 +356,10 @@ fn filter_paths<'a>(clause: &'a FilterClause, out: &mut Vec<&'a str>) {
         FilterClause::Exists { exists } => out.push(&exists.field),
         FilterClause::GeoDistance { geo_distance } => out.push(&geo_distance.field),
         FilterClause::Prefix { prefix } => out.push(&prefix.field),
-        FilterClause::Glob { glob } => out.push(&glob.field),
+        FilterClause::Glob { glob }
+        | FilterClause::Regex {
+            regex: crate::RegexFilter(glob),
+        } => out.push(&glob.field),
         FilterClause::ContainsTokens { contains_tokens } => out.push(&contains_tokens.field),
         FilterClause::ContainsTokenSequence {
             contains_token_sequence,

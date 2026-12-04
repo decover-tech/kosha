@@ -2517,6 +2517,7 @@ dependencies = [
  "rust-stemmers",
  "serde",
  "serde_json",
+ "unicode-normalization",
  "unicode-segmentation",
  "zstd",
 ]
