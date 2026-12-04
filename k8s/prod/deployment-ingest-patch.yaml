@@ -47,6 +47,14 @@ spec:
               value: "50000"
             - name: KOSHA_FLUSH_MAX_AGE_MS
               value: "30000"
+            # Bound the local (NVMe) segment cache. Unset means unbounded: ingest
+            # kept every segment it wrote until the 1.7 TB instance store filled
+            # and every write failed with ENOSPC. Segments are durable in S3, and
+            # since 0.6.0 (#855) only S3-durable segment files are evicted, in
+            # the background, never at startup. Leaves ~0.5 TB for in-flight
+            # flushes and hydration.
+            - name: KOSHA_CACHE_MAX_BYTES
+              value: "1200000000000"
           # Sized for an i4i.2xlarge (8 vCPU, 64 GiB) ingest node. Ingest
           # keeps an in-memory id index per namespace (~200-280 B per
           # document); a ~62M-document namespace did not fit in 28Gi (#785).
