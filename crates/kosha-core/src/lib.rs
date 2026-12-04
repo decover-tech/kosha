@@ -1832,7 +1832,7 @@ impl<'de> Deserialize<'de> for FilterValue {
 }
 
 /// Clause keys `FilterClause` accepts, as reported in parse errors.
-const FILTER_CLAUSE_KEYS: [&str; 12] = [
+const FILTER_CLAUSE_KEYS: [&str; 13] = [
     "term",
     "terms",
     "range",
