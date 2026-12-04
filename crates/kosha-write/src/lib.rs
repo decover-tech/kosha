@@ -351,6 +351,7 @@ impl NamespaceState {
                 wal_origin: None,
                 tombstones: Default::default(),
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 branch: None,
                 schema: None,
                 retired: Default::default(),
@@ -4795,6 +4796,7 @@ impl Indexer {
                 tombstones: tombstones.clone(),
                 // Rebuilt from `tombstones` by `prepare_publication`.
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 // Lineage is fixed at branch time; segment homes are the
                 // union (a segment id has one home wherever it is listed),
                 // pruned to the merged segment list below.

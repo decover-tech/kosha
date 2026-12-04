@@ -123,6 +123,7 @@ fn decode_manifest(version: u64, segments_json: &str) -> Option<Manifest> {
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         branch: None,
         schema: None,
         retired: Default::default(),

@@ -4563,6 +4563,10 @@ pub struct Manifest {
     /// readable for legacy manifests and is populated in memory by readers.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub deletion_vectors: HashMap<SegmentId, deletes::DeletionVector>,
+    /// All of `deletion_vectors` in one object, written with the manifest
+    /// so a reader loads a namespace's deletes with one read (#858).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_snapshot: Option<deletes::DeletionSnapshot>,
     /// Namespace schema (`POST /v1/namespaces/{ns}/schema`). Read by the
     /// segment writers (flush and compaction) for each field's analyzer
     /// and persisted embedding model id.
@@ -4676,6 +4680,7 @@ impl Manifest {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
@@ -7190,6 +7195,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
