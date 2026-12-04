@@ -34,6 +34,13 @@ Sections: Added, Changed, Deprecated, Removed.
   dot-product search over `{"indices": [..], "values": [..]}` vectors,
   with an optional `filter`.
 
+## [1.8.1]
+
+### Changed
+
+- `path_hierarchy` is listed among the analyzers a text field may use
+  (#721).
+
 ## [1.8.0]
 
 ### Added

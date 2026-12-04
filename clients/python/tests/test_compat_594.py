@@ -30,8 +30,9 @@ def client_with(monkeypatch, responder):
     "call",
     [
         lambda c: c.indices.put_mapping(index="docs", body={"properties": {}}),
-        lambda c: c.indices.put_settings(index="docs", body={"refresh_interval": "1s"}),
-        lambda c: c.indices.close(index="docs"),
+        lambda c: c.indices.put_settings(
+            index="docs", body={"analysis": {"analyzer": {"a": {"tokenizer": "keyword"}}}}
+        ),
     ],
 )
 def test_unsupported_index_ops_warn_and_do_not_acknowledge(monkeypatch, call):
@@ -40,6 +41,22 @@ def test_unsupported_index_ops_warn_and_do_not_acknowledge(monkeypatch, call):
     with pytest.warns(KoshaCompatibilityWarning):
         out = call(client)
     assert out["acknowledged"] is False
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda c: c.indices.put_settings(index="docs", body={"refresh_interval": "1s"}),
+        lambda c: c.indices.put_settings(index="docs", body={"index": {"knn": True}}),
+        lambda c: c.indices.close(index="docs"),
+        lambda c: c.indices.open(index="docs"),
+    ],
+)
+def test_settings_and_open_close_are_acknowledged_no_ops(monkeypatch, call):
+    monkeypatch.setenv("KOSHA_COMPAT_STRICT", "1")
+    client, calls = client_with(monkeypatch, lambda *a: {})
+    assert call(client)["acknowledged"] is True
     assert calls == []
 
 

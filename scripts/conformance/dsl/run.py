@@ -460,10 +460,8 @@ def api_indices_put_mapping(ctx: ApiContext) -> str:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         ack = ctx.client.indices.put_mapping(ns, body={"properties": {"extra": {"type": "keyword"}}})
-        settings_ack = ctx.client.indices.put_settings(ns, body={"index": {"refresh_interval": "1s"}})
     _require(ack == {"acknowledged": False}, "put_mapping returned %s" % ack)
-    _require(settings_ack == {"acknowledged": False}, "put_settings returned %s" % settings_ack)
-    _require(sum(issubclass(w.category, KoshaCompatibilityWarning) for w in caught) == 2, "put_mapping/put_settings did not warn")
+    _require(any(issubclass(w.category, KoshaCompatibilityWarning) for w in caught), "put_mapping did not warn")
     _require(ctx.client.indices.get_mapping(ns) == before, "put_mapping changed the mapping")
     return "not applied: warns, acknowledged false (raises under KOSHA_COMPAT_STRICT)"
 
@@ -486,13 +484,53 @@ def api_indices_flush(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "flush")
     out = ctx.client.indices.flush(ns)
     _require(out["_shards"]["failed"] == 0, "flush returned %s" % out)
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    return "flush persists buffered writes"
+
+
+MULTI_FIELD_SETTINGS = {
+    "analysis": {"analyzer": {"folders": {"type": "custom", "tokenizer": "path_hierarchy", "filter": ["lowercase"]}}}
+}
+MULTI_FIELD_MAPPINGS = {
+    "properties": {
+        "title": {"type": "text", "fields": {"keyword": {"type": "keyword"}}},
+        "path": {"type": "text", "analyzer": "folders"},
+        "n": {"type": "long"},
+    }
+}
+
+
+def api_indices_close(ctx: ApiContext) -> str:
+    ns = ctx.ns("open-close")
+    ctx.client.indices.delete(ns, ignore_unavailable=True)
+    ctx.client.indices.create(ns, body={"settings": MULTI_FIELD_SETTINGS, "mappings": MULTI_FIELD_MAPPINGS})
+    props = ctx.client.indices.get_mapping(ns)[ns]["mappings"]["properties"]
+    _require(props["title"].get("fields") == {"keyword": {"type": "keyword"}}, "multi-field lost: %s" % props)
+    _require(props["path"].get("analyzer") == "path_hierarchy", "analyzer lost: %s" % props)
+    for i, (title, path) in enumerate(
+        [("Data Breach", "/Legal/Contracts/2024"), ("data breach", "/legal/hr"), ("Data Breach", "/finance"), ("Audit", "/legal")]
+    ):
+        ctx.client.index(index=ns, id=str(i), body={"title": title, "path": path, "n": i})
+    ctx.client.indices.refresh(ns)
+
+    def ids(body: Dict) -> List[str]:
+        return [h["_id"] for h in ctx.client.search(index=ns, body={"size": 10, **body})["hits"]["hits"]]
+
+    _require(sorted(ids({"query": {"term": {"title.keyword": "Data Breach"}}})) == ["0", "2"], "term on .keyword")
+    _require(sorted(ids({"query": {"terms": {"title.keyword": ["Audit", "data breach"]}}})) == ["1", "3"], "terms on .keyword")
+    _require(ids({"sort": [{"title.keyword": "asc"}, {"n": "asc"}]}) == ["3", "0", "2", "1"], "sort on .keyword")
+    aggs = ctx.client.search(index=ns, body={"size": 0, "aggs": {"t": {"terms": {"field": "title.keyword"}}}})
+    buckets = {b["key"]: b["doc_count"] for b in aggs["aggregations"]["t"]["buckets"]}
+    _require(buckets == {"Data Breach": 2, "data breach": 1, "Audit": 1}, "terms agg on .keyword: %s" % buckets)
+    _require(sorted(ids({"query": {"term": {"path": "/legal"}}})) == ["0", "1", "3"], "path_hierarchy prefix")
+    _require(ids({"query": {"term": {"path": "/legal/contracts"}}}) == ["0"], "path_hierarchy prefix")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", KoshaCompatibilityWarning)
         closed = ctx.client.indices.close(ns)
-    _require(closed.get("acknowledged") is False, "close returned %s" % closed)
-    _require(any(issubclass(w.category, KoshaCompatibilityWarning) for w in caught), "close did not warn")
-    _require(ctx.client.indices.exists(ns), "close removed the index")
-    return "flush persists buffered writes; close warns, acknowledged false"
+        opened = ctx.client.indices.open(ns)
+        settings = ctx.client.indices.put_settings(ns, body={"index": {"knn": True, "refresh_interval": "1s"}})
+    _require(closed.get("acknowledged") and opened.get("acknowledged") and settings.get("acknowledged"), "not acknowledged")
+    _require(ctx.client.indices.exists(ns) and ids({}), "close changed the index")
+    return "multi-field and path_hierarchy round-trip; open/close/put_settings acknowledged no-ops"
 
 
 def api_indices_delete(ctx: ApiContext) -> str:
@@ -674,7 +712,7 @@ NOT_IMPLEMENTED = (
     "delete", "exists", "create", "reindex", "search_template", "open_point_in_time",
     "explain", "termvectors", "field_caps",
 )
-NOT_IMPLEMENTED_INDICES = ("analyze", "put_alias", "get_alias", "update_aliases", "open", "forcemerge", "stats")
+NOT_IMPLEMENTED_INDICES = ("analyze", "put_alias", "get_alias", "update_aliases", "forcemerge", "stats")
 
 
 def api_not_implemented(ctx: Optional[ApiContext]) -> str:
@@ -694,6 +732,7 @@ API_CHECKS: Dict[str, Callable[[ApiContext], str]] = {
     "indices.put_mapping": api_indices_put_mapping,
     "indices.refresh": api_indices_refresh,
     "indices.flush": api_indices_flush,
+    "indices.close": api_indices_close,
     "indices.delete": api_indices_delete,
     "index": api_index,
     "bulk": api_bulk,

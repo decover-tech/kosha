@@ -122,6 +122,10 @@ pub enum TokenizerKind {
     Whitespace,
     /// The whole value is one token, untouched.
     Keyword,
+    /// Every `/`-delimited prefix of the value, all at position 0
+    /// (`/a/b/c` → `/a`, `/a/b`, `/a/b/c`): Lucene's `path_hierarchy`.
+    #[serde(rename = "path_hierarchy")]
+    PathHierarchy,
     /// UAX #29 words, with each run of Han, Hiragana, Katakana or Hangul
     /// split into overlapping bigrams (a lone character is a unigram), like
     /// Lucene's `CJKBigramFilter` (#814). Dictionary-free, so it needs no
@@ -211,6 +215,11 @@ impl AnalyzerSpec {
                 version: 0,
                 filters: vec![TokenFilterSpec::Lowercase],
             },
+            Some("path_hierarchy") => Self {
+                tokenizer: TokenizerKind::PathHierarchy,
+                version: 0,
+                filters: Vec::new(),
+            },
             // CJK bigrams, other scripts as `standard@2` words; lowercased.
             Some("cjk") => Self {
                 tokenizer: TokenizerKind::Cjk,
@@ -238,7 +247,7 @@ impl AnalyzerSpec {
             Some(other) => {
                 return Err(format!(
                     "unknown analyzer {other:?}; expected one of standard, standard@1, \
-                     standard@2, keyword, lowercase, whitespace, cjk, or a language ({})",
+                     standard@2, keyword, lowercase, whitespace, path_hierarchy, cjk, or a language ({})",
                     STEM_LANGUAGES.join(", ")
                 ))
             }
