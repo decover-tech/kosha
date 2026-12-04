@@ -142,15 +142,25 @@ write for up to one poll interval; use `strong` to read your own writes.
 The idle timer measures a namespace's age from its oldest pending document.
 With no other trigger, a namespace becomes due for an idle flush about
 1.25 s after its oldest pending write (1000 ms plus one 250 ms check). That
-is when the flush starts, not when the document is visible, and there is no
-upper bound on visibility. One timer thread flushes and publishes every due
-namespace in turn and waits one check interval after each pass, so a
-document also waits for its own segment build and publish and for the
-flushes and publishes of every namespace ahead of it in that pass and the
-one before. With many active namespaces or large buffers this adds seconds.
-That is the likely source of the tail in the first measurement below (21
+is when the flush starts, not when the document is visible. With background
+flush workers (`KOSHA_FLUSH_WORKERS`, the default) the timer only queues due
+namespaces for them, so a document waits for a free worker, its own segment
+build and its publication; without workers the timer flushes and publishes
+due namespaces itself, in turn, skipping one whose publication is already
+running. Neither the timer nor a worker waits on another namespace's
+publication: one that finds a namespace being published by another thread
+puts it back and retries it after one check interval. A namespace whose
+publication failed or was put back stays due (a manifest ahead of its last
+publication counts, not only a pending buffer). The measurements below
+predate these changes: the timer then flushed and published every due
+namespace itself, in turn, which is the likely source of their tail (21
 namespaces, p99 4.6 s); that run did not record flush timings.
 A document written while older ones are pending is published sooner.
+
+How far publication may fall behind is bounded by
+`KOSHA_MAX_PUBLICATION_LAG_MS` (default 30 s; see Limits): past it, writes to
+the namespace get a retryable 429 until it catches up, instead of being
+acknowledged while query pods fall further behind.
 
 | Measurement | p50 | p99 | Result file |
 | --- | --- | --- | --- |
@@ -256,8 +266,9 @@ not apply it, so it is safe to retry.
 | Request body read timeout | 300 s | 408 `request_timeout`, retryable | `crates/kosha-server/src/main.rs` (`io_timeout_secs`), override `KOSHA_HTTP_IO_TIMEOUT_SECS` |
 | Search queue depth | 4 × permits | 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission, `permits * 4`), override `KOSHA_SEARCH_QUEUE_DEPTH` |
 | Unindexed backlog per namespace | 2 GiB | index and replace get 429 `overloaded`, retryable, with `Retry-After` (below) until flushes catch up | `crates/kosha-server/src/unindexed.rs` (`DEFAULT_MAX_UNINDEXED_BYTES`), override `KOSHA_MAX_UNINDEXED_BYTES` (`0` disables) |
+| Publication lag per namespace | 30 s: oldest unpublished change, or the projected upload time of the segments not yet in S3 at the namespace's measured upload rate | index and replace get 429 `overloaded` (`details.reason: "publication_backlog"`), retryable, with `Retry-After` (below), until the publication catches up | `crates/kosha-server/src/publish_lag.rs` (`DEFAULT_MAX_PUBLICATION_LAG_MS`), override `KOSHA_MAX_PUBLICATION_LAG_MS` (`0` disables) |
 | Connection and in-flight shed `Retry-After` | 1 s | sent with the 503 | `crates/kosha-server/src/api_error.rs` (`DEFAULT_RETRY_AFTER`, which `busy` in `http.rs` uses because it sets no delay of its own), no override |
-| Unindexed backlog `Retry-After` | 1 s | sent with the 429 | `crates/kosha-server/src/unindexed.rs` (`BACKPRESSURE_RETRY_AFTER_SECS`), no override |
+| Unindexed backlog and publication lag `Retry-After` | 1 s | sent with the 429 | `crates/kosha-server/src/unindexed.rs` (`BACKPRESSURE_RETRY_AFTER_SECS`), no override |
 
 Memory admission (`KOSHA_SEGMENT_LIVE_MAX_BYTES`, `KOSHA_ADMISSION_TIMEOUT_MS`)
 and the per-search hydration ceiling (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`) also
