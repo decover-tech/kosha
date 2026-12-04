@@ -6,6 +6,63 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.6.1] - 2026-12-04
+
+Faster ingest startup, a retryable answer for transient object-store failures,
+an S3 WAL with several group commits in flight, and cache and deploy fixes. The
+HTTP API contract stays 1.9.0: the new `unavailable` reason `object_store` and
+its `details.outcome` are additive.
+
+### Startup and deploy
+
+- An `ingest` pod restores its manifests in parallel before it listens: the S3
+  durability check of every segment and every deletion-vector read run on
+  `KOSHA_BOOT_RESTORE_CONCURRENCY` threads (default 16; `1` restores one
+  request at a time, as before) sharing one S3 client. Progress is logged at
+  most every 10 s, with a total at the end. In the local bench (2,000 segments,
+  50 ms per request) the restore drops from ~254 s to ~16 s (#861, part of
+  #847).
+- The release deploy waits for each rollout up to its own
+  `progressDeadlineSeconds` plus 5 minutes (at least 20 minutes) instead of a
+  fixed 20 minutes, so a long ingest cold restore no longer fails the deploy
+  job. A rollout that exceeds its deadline still fails (#860).
+- The ingest and indexer pods carry `karpenter.sh/do-not-disrupt: "true"`, so
+  Karpenter consolidation no longer evicts them mid-build; `k8s/README.md`
+  documents what it does not prevent and how to replace a node under ingest
+  (#842).
+
+### Object store and WAL
+
+- A transient object-store failure (throttling, a 5xx, a timeout, a dropped
+  connection) that outlasts the SDK's retries answers 503 `unavailable` with
+  `details.reason: "object_store"` and `retryable: true`, instead of a 500
+  `internal` (or a 404 on some search paths). On writes, `details.outcome` is
+  `not_applied` or `unknown`; see `docs/api/errors.md`. Permanent failures
+  (403, `NoSuchKey`, a failed conditional put) are unchanged (#851).
+- `KOSHA_WAL_MODE=s3`: each stripe puts up to `KOSHA_WAL_INFLIGHT_GROUPS`
+  groups at once (default 4) within `KOSHA_WAL_INFLIGHT_BYTES` of frames
+  (default 64 MiB), still acknowledged in log order, so an acknowledgement
+  takes about one PUT round trip instead of one to two. Readers stop at a
+  per-writer frontier so indexers never index past a group still in flight
+  (#850).
+
+### Cache
+
+- The disk cache's LRU bookkeeping is O(log n) per key, and a namespace or
+  tenant DELETE forgets and unlinks its files in bounded batches outside the
+  cache locks. Large DELETEs previously blocked every hydrating search and
+  write on the pod for minutes (#843).
+
+### Upgrading from 0.6.0
+
+- No migration. `KOSHA_BOOT_RESTORE_CONCURRENCY=1` restores one request at a
+  time; `KOSHA_WAL_INFLIGHT_GROUPS=1` puts one WAL group at a time per stripe.
+- Clients that retry on `retryable: true` now retry transient object-store
+  failures; a write with `outcome: unknown` may have been applied (replaying a
+  scripted update or a `not_exists`/`lt` conditional write is not harmless).
+- The first deploy rolls the ingest and indexer pods (pod-template annotation
+  change).
+
 ## [0.6.0] - 2026-12-04
 
 OpenSearch and turbopuffer compatibility (Phases T, Z and AA), plus ingest and
