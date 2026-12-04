@@ -111,6 +111,8 @@ mod s3_storage;
 mod s3_wal;
 mod schema_rules;
 mod scripted_update;
+#[cfg(all(test, feature = "s3"))]
+mod storage_unavailable_tests;
 // The crash-point harness uploads to an in-memory bucket through the same
 // commit-marker sequence as S3, so it needs this module without `s3`.
 mod billing;
@@ -1559,7 +1561,7 @@ fn write_error(state: &AppState, ns: &NamespaceId, context: &str, error: &KoshaE
             .detail("reason", "segment_retired")
             .into_raw();
     }
-    api_error(ErrorCode::Internal, &format!("{context}: {error}"))
+    server_error(context, error)
 }
 
 /// HTTP response for a failed manifest publication: a conflict another
@@ -1599,7 +1601,30 @@ fn publication_error(context: &str, error: &KoshaError) -> String {
                 .not_retryable()
                 .into_raw()
         }
-        _ => api_error(ErrorCode::Internal, &message),
+        _ => server_error(context, error),
+    }
+}
+
+/// The retryable 503 for a transient object-store failure
+/// ([`KoshaError::StorageUnavailable`]: a 5xx or throttling answer, a
+/// timeout or a dropped connection, after the SDK's retries). The store's
+/// own text (bucket, keys, request ids) goes to the log only.
+fn storage_unavailable(context: &str, error: &KoshaError) -> String {
+    ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
+        .redact(format!(
+            "{context}: object storage is temporarily unavailable; retry"
+        ))
+        .detail("reason", "object_store")
+        .into_raw()
+}
+
+/// The response for a [`KoshaError`] a route has no more specific answer
+/// for: a transient object-store failure is the retryable 503
+/// ([`storage_unavailable`]); anything else a 500 whose detail is logged.
+fn server_error(context: &str, error: &KoshaError) -> String {
+    match error {
+        KoshaError::StorageUnavailable(_) => storage_unavailable(context, error),
+        _ => api_error(ErrorCode::Internal, &format!("{context}: {error}")),
     }
 }
 
@@ -4692,10 +4717,15 @@ impl AppState {
                     .record_upload(ns, committed, started.elapsed());
                 uploaded += committed;
                 if let Err(e) = synced {
-                    first_error.get_or_insert(KoshaError::NotFound(format!(
-                        "S3 upload of namespace {} segments failed: {e}",
-                        ns.0
-                    )));
+                    let message = format!("S3 upload of namespace {} segments failed: {e}", ns.0);
+                    // A transient store failure stays one: the publication
+                    // answers a retryable 503, not a 500.
+                    first_error.get_or_insert(match e {
+                        KoshaError::StorageUnavailable(_) => {
+                            KoshaError::StorageUnavailable(message)
+                        }
+                        _ => KoshaError::NotFound(message),
+                    });
                 }
                 if let Some(e) = first_error {
                     return Err(e);
@@ -5210,6 +5240,9 @@ impl AppState {
                     }
                     Err(e) => {
                         failed += 1;
+                        if matches!(e, KoshaError::StorageUnavailable(_)) {
+                            request.mark_storage_unavailable();
+                        }
                         eprintln!("WARN: S3 download failed for {path}: {e}");
                     }
                 }
@@ -8815,10 +8848,7 @@ fn check_namespace_storage(
                         .indexer
                         .merged_replacement_bytes(&member, docs)
                         .map_err(|error| {
-                            api_error(
-                                ErrorCode::Internal,
-                                &format!("replacement size estimate failed: {error}"),
-                            )
+                            server_error("replacement size estimate failed", &error)
                         })?;
                     Ok::<_, String>(total.saturating_add(bytes))
                 })?
@@ -9956,12 +9986,7 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
                 &format!("namespace '{name}' already exists"),
             );
         }
-        Err(e) => {
-            return api_error(
-                ErrorCode::Internal,
-                &format!("create namespace failed: {e}"),
-            )
-        }
+        Err(e) => return server_error("create namespace failed", &e),
     }
     let manifest = state
         .controller
@@ -9983,10 +10008,7 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
         match state.indexer.set_schema(&id, typed_schema) {
             Ok(true) => {
                 if let Err(e) = state.publish_namespace(&id) {
-                    return api_error(
-                        ErrorCode::Internal,
-                        &format!("schema publication failed: {e}"),
-                    );
+                    return server_error("schema publication failed", &e);
                 }
                 if let Some(published) = state.indexer.manifest(&id) {
                     manifest = published;
@@ -9996,7 +10018,7 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
             Err(KoshaError::InvalidQuery(message)) => {
                 return api_error(ErrorCode::InvalidArgument, &message)
             }
-            Err(e) => return api_error(ErrorCode::Internal, &format!("schema update failed: {e}")),
+            Err(e) => return server_error("schema update failed", &e),
         }
     }
     let created_at = std::time::SystemTime::now()
@@ -10806,7 +10828,7 @@ fn lookup_existing_ids(
     state.indexer.existing_ids(namespace, ids).map_err(|e| {
         (
             matches!(e, KoshaError::SegmentNotFound(_)),
-            api_error(ErrorCode::Internal, &format!("exists error: {e}")),
+            server_error("exists error", &e),
         )
     })
 }
@@ -10991,7 +11013,7 @@ fn flush_and_publish(
     state
         .indexer
         .flush_namespace(namespace)
-        .map_err(|e| api_error(ErrorCode::Internal, &format!("flush error: {e}")))?;
+        .map_err(|e| server_error("flush error", &e))?;
     let published = if wait {
         state.publish_namespace(namespace).map(|()| true)
     } else {
@@ -11033,7 +11055,7 @@ fn handle_flush(body: &[u8], state: &AppState) -> String {
     }
 
     if let Err(e) = state.indexer.flush_all() {
-        return api_error(ErrorCode::Internal, &format!("flush error: {e}"));
+        return server_error("flush error", &e);
     }
 
     // Publish manifest(s) to the control store and upload segments to S3.
@@ -11222,7 +11244,7 @@ fn delete_in(
             // A filter the data cannot answer (e.g. `prefix` on a numeric
             // field) is the client's mistake, not a server fault.
             KoshaError::InvalidQuery(_) => api_error(ErrorCode::InvalidArgument, &e.to_string()),
-            e => api_error(ErrorCode::Internal, &format!("delete error: {e}")),
+            e => server_error("delete error", &e),
         })?;
     if let Some(meter) = state.usage.as_ref() {
         meter.record_delete(metered_as, outcome.documents as u64, outcome.stored_bytes);
@@ -11973,6 +11995,11 @@ fn search_post_in(
                 if hydration_request.is_shed() {
                     return post_scoring_shed_response(&hydration_request, &e);
                 }
+                // Likewise a page-materialize fetch the object store failed
+                // transiently: the store's retryable 503, not a 500.
+                if hydration_request.storage_unavailable() {
+                    return storage_unavailable("search error", &e);
+                }
             }
             search_error_response(&e)
         }
@@ -12718,6 +12745,11 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 if hydration_request.is_shed() {
                     return post_scoring_shed_response(&hydration_request, &e);
                 }
+                // Likewise a page-materialize fetch the object store failed
+                // transiently: the store's retryable 503, not a 500.
+                if hydration_request.storage_unavailable() {
+                    return storage_unavailable("search error", &e);
+                }
             }
             search_error_response(&e)
         }
@@ -12968,11 +13000,11 @@ fn handle_put_schema_with_ns(
         Err(KoshaError::InvalidQuery(message)) => {
             return api_error(ErrorCode::InvalidArgument, &message)
         }
-        Err(e) => return api_error(ErrorCode::Internal, &format!("schema update failed: {e}")),
+        Err(e) => return server_error("schema update failed", &e),
     };
     if changed {
         if let Err(e) = state.publish_namespace(&ns) {
-            return api_error(ErrorCode::Internal, &format!("publication failed: {e}"));
+            return server_error("publication failed", &e);
         }
     }
     // A sharded namespace (#207): every shard writes segments, so every
@@ -13003,11 +13035,11 @@ fn propagate_schema_to_shards(
         let changed = state
             .indexer
             .set_schema(&shard, schema.clone())
-            .map_err(|e| api_error(ErrorCode::Internal, &format!("schema update failed: {e}")))?;
+            .map_err(|e| server_error("schema update failed", &e))?;
         if changed {
             state
                 .publish_namespace(&shard)
-                .map_err(|e| api_error(ErrorCode::Internal, &format!("publication failed: {e}")))?;
+                .map_err(|e| server_error("publication failed", &e))?;
         }
     }
     Ok(())
@@ -13060,7 +13092,7 @@ fn handle_put_shards_with_ns(
         Err(KoshaError::InvalidQuery(message)) => {
             return api_error(ErrorCode::InvalidArgument, &message)
         }
-        Err(e) => return api_error(ErrorCode::Internal, &format!("sharding failed: {e}")),
+        Err(e) => return server_error("sharding failed", &e),
     };
     let shard_ids = kosha_core::sharding::shard_namespaces(&ns, shards);
     {
@@ -13419,7 +13451,7 @@ fn handle_namespace_stats(namespace: &str, tenant: &str, state: &AppState) -> St
     {
         return match e {
             KoshaError::NamespaceNotFound(_) => namespace_not_found(namespace),
-            e => api_error(ErrorCode::Internal, &format!("stats error: {e}")),
+            e => server_error("stats error", &e),
         };
     }
     let indexer = &state.indexer;
@@ -14661,7 +14693,7 @@ fn handle_import_namespace(body: &[u8], _tenant: &str, state: &AppState) -> Stri
         // nested keys and reads one page, so it can't enumerate segments).
         let mut seg_ids = match s3.list_child_dirs(&ns.0) {
             Ok(l) => l,
-            Err(e) => return api_error(ErrorCode::Internal, &format!("S3 list failed: {e}")),
+            Err(e) => return server_error("S3 list failed", &e),
         };
         seg_ids.sort();
         seg_ids.dedup();
@@ -15411,6 +15443,7 @@ fn search_error_response(e: &KoshaError) -> String {
                 .detail("reason", "writer_lease")
                 .into_raw()
         }
+        KoshaError::StorageUnavailable(_) => storage_unavailable("search error", e),
         KoshaError::NotFound(_) => api_error(ErrorCode::NotFound, &e.to_string()),
         // Internal I/O, serde and segment text (local paths among it) goes
         // to the log keyed by request id, never to the caller (ADR-350 §b).

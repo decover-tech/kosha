@@ -274,7 +274,7 @@ struct WriterState {
     /// committed one at a time in LSN order, so this only grows.
     resolved_through: u64,
     /// LSNs whose group failed to persist; removed by their waiter.
-    failed: HashMap<u64, (std::io::ErrorKind, String)>,
+    failed: HashMap<u64, KoshaError>,
     last_group_len: usize,
     /// File first LSN -> highest LSN each namespace has in that file.
     files: BTreeMap<u64, HashMap<NamespaceId, u64>>,
@@ -936,7 +936,7 @@ impl WalWriter {
         loop {
             if lsn <= state.resolved_through {
                 return match state.failed.remove(&lsn) {
-                    Some((kind, message)) => Err(std::io::Error::new(kind, message).into()),
+                    Some(error) => Err(error),
                     None => Ok(lsn),
                 };
             }
@@ -1076,12 +1076,8 @@ impl WalWriter {
             }
         };
         if let Some(e) = failure {
-            let (kind, message) = match &e {
-                KoshaError::Io(io) => (io.kind(), io.to_string()),
-                other => (std::io::ErrorKind::Other, other.to_string()),
-            };
             for record in &batch {
-                state.failed.insert(record.lsn, (kind, message.clone()));
+                state.failed.insert(record.lsn, replicate(&e));
             }
         }
         state.resolved_through = state.resolved_through.max(last);
@@ -1124,19 +1120,19 @@ impl WalWriter {
             match self.read_conflicting(key) {
                 Ok(found) => found,
                 Err(error) => {
-                    let kind = match &error {
-                        KoshaError::Io(io) => io.kind(),
-                        _ => std::io::ErrorKind::Other,
-                    };
-                    let error = std::io::Error::new(
-                        kind,
-                        format!(
-                            "WAL key {key} has {} earlier puts with an unknown outcome and \
-                             cannot be read back yet; not sending another ({error})",
-                            ambiguous.len()
-                        ),
+                    let message = format!(
+                        "WAL key {key} has {} earlier puts with an unknown outcome and \
+                         cannot be read back yet; not sending another ({error})",
+                        ambiguous.len()
                     );
-                    return outcome(key, None, Err(GroupFailure::Unsent(error.into())));
+                    let error = match &error {
+                        KoshaError::StorageUnavailable(_) => {
+                            KoshaError::StorageUnavailable(message)
+                        }
+                        KoshaError::Io(io) => std::io::Error::new(io.kind(), message).into(),
+                        _ => std::io::Error::other(message).into(),
+                    };
+                    return outcome(key, None, Err(GroupFailure::Unsent(error)));
                 }
             }
         } else {
@@ -1485,6 +1481,18 @@ enum GroupFailure {
     /// Nothing was sent, so there is no attempt to remember; the key is
     /// retried.
     Unsent(KoshaError),
+}
+
+/// An equal error for one more waiter of a failed group (`KoshaError` is
+/// not `Clone`): an I/O error keeps its kind, a transient object-store
+/// failure stays [`KoshaError::StorageUnavailable`] (the API answers it
+/// with a retryable 503), anything else becomes an I/O error with its text.
+fn replicate(error: &KoshaError) -> KoshaError {
+    match error {
+        KoshaError::StorageUnavailable(message) => KoshaError::StorageUnavailable(message.clone()),
+        KoshaError::Io(io) => std::io::Error::new(io.kind(), io.to_string()).into(),
+        other => std::io::Error::other(other.to_string()).into(),
+    }
 }
 
 fn is_conflict(error: &KoshaError) -> bool {

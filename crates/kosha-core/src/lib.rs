@@ -6508,6 +6508,16 @@ pub enum KoshaError {
         /// The lease's current token (0: unknown).
         current: u64,
     },
+    /// The object store failed transiently: a 5xx or throttling answer
+    /// (`503 SlowDown`, `500 InternalError`), a timeout, or a connection
+    /// that failed or dropped mid-body — after the SDK's own retries.
+    /// Classified where the S3 SDK error is still typed
+    /// (`s3_storage::s3_error`), never from message text. The identical
+    /// request may succeed later: maps to HTTP 503 `unavailable` with
+    /// `details.reason: "object_store"`, `retryable: true` and
+    /// `Retry-After`. A permanent store answer (403, 400, a missing key)
+    /// stays [`KoshaError::NotFound`] or [`KoshaError::Io`].
+    StorageUnavailable(String),
 }
 
 impl std::fmt::Display for KoshaError {
@@ -6530,6 +6540,7 @@ impl std::fmt::Display for KoshaError {
             Self::Fenced { namespace, token, current } => write!(f,
                 "writer fenced for {}: presented fencing token {token}, current token {current}; \
                  another writer owns this namespace", namespace.0),
+            Self::StorageUnavailable(msg) => write!(f, "object store unavailable: {msg}"),
         }
     }
 }

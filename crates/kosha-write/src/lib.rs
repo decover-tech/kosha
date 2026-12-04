@@ -392,8 +392,10 @@ struct FlushCoord {
     generation: u64,
     /// Set (alongside bumping `generation`) if the round that just finished
     /// failed, so waiters who piggybacked on it know not to treat it as a
-    /// silent success. Cleared at the start of the next round.
-    last_round_error: Option<String>,
+    /// silent success. Cleared at the start of the next round. The flag
+    /// says whether it was a transient object-store failure
+    /// ([`KoshaError::StorageUnavailable`]), so waiters fail the same way.
+    last_round_error: Option<(bool, String)>,
 }
 
 /// `(field name, is a late-interaction bag)`: see
@@ -2313,9 +2315,14 @@ impl Indexer {
                 // rather than silently swallowing the failure.
                 return match &coord.last_round_error {
                     None => Ok(()),
-                    Some(msg) => Err(KoshaError::Io(std::io::Error::other(format!(
-                        "flush failed for a coalesced round: {msg}"
-                    )))),
+                    Some((transient, msg)) => {
+                        let msg = format!("flush failed for a coalesced round: {msg}");
+                        Err(if *transient {
+                            KoshaError::StorageUnavailable(msg)
+                        } else {
+                            KoshaError::Io(std::io::Error::other(msg))
+                        })
+                    }
                 };
             }
             coord.in_progress = true;
@@ -2337,7 +2344,12 @@ impl Indexer {
             coord.in_progress = false;
             coord.pending = false;
             coord.generation += 1;
-            coord.last_round_error = result.as_ref().err().map(|e| e.to_string());
+            coord.last_round_error = result.as_ref().err().map(|e| {
+                (
+                    matches!(e, KoshaError::StorageUnavailable(_)),
+                    e.to_string(),
+                )
+            });
             drop(coord);
             handle.flush_done.notify_all();
             return result;

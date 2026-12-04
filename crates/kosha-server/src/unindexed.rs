@@ -672,12 +672,12 @@ impl AppState {
                 return Ok(Some(plain(base)));
             }
             let built = self.install_tail(namespace, &base, tail).map_err(|e| {
-                crate::api_error(
-                    crate::ErrorCode::Internal,
+                crate::server_error(
                     &format!(
-                        "strong consistency: cannot build the unindexed tail of '{}': {e}",
+                        "strong consistency: cannot build the unindexed tail of '{}'",
                         crate::tenant_relative(&namespace.0)
                     ),
+                    &e,
                 )
             })?;
             return self.view_with_tail(namespace, base, built).map(Some);
@@ -917,10 +917,7 @@ pub fn handle_internal_unindexed(namespace: &str, query: &str, state: &AppState)
             crate::ErrorCode::NotFound,
             &format!("namespace '{}' not found", namespace.0),
         ),
-        Err(e) => crate::api_error(
-            crate::ErrorCode::Internal,
-            &format!("unindexed tail error: {e}"),
-        ),
+        Err(e) => crate::server_error("unindexed tail error", &e),
     }
 }
 

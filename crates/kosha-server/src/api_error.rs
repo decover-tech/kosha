@@ -233,7 +233,7 @@ impl ErrorCode {
             }
             Self::UpstreamError => "A provider the server called (embedding, rerank) failed.",
             Self::Unavailable => {
-                "A dependency is unavailable (`details.reason`: control_store, hydration_failed, writer_lease, ingest_unreachable, ...)."
+                "A dependency is unavailable (`details.reason`: control_store, hydration_failed, object_store, writer_lease, ingest_unreachable, ...)."
             }
         }
     }

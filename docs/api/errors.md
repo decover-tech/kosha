@@ -57,4 +57,4 @@ Every response, success or error, carries `X-Request-Id` and `Kosha-Api-Version`
 | `internal` | 500 | no | An unexpected server error. Quote `request_id` when reporting it. |
 | `not_implemented` | 501 | no | This server was built or configured without the feature (an embedding provider, s3, postgres). |
 | `upstream_error` | 502 | yes | A provider the server called (embedding, rerank) failed. |
-| `unavailable` | 503 | yes | A dependency is unavailable (`details.reason`: control_store, hydration_failed, writer_lease, ingest_unreachable, ...). |
+| `unavailable` | 503 | yes | A dependency is unavailable (`details.reason`: control_store, hydration_failed, object_store, writer_lease, ingest_unreachable, ...). |

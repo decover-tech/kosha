@@ -191,12 +191,8 @@ impl AppState {
             Some(manifest) => manifest,
             None => {
                 let mut manifest = stored.clone();
-                self.hydrate_deletes(child, &mut manifest).map_err(|e| {
-                    api_error(
-                        ErrorCode::Internal,
-                        &format!("branch deletes unreadable: {e}"),
-                    )
-                })?;
+                self.hydrate_deletes(child, &mut manifest)
+                    .map_err(|e| crate::server_error("branch deletes unreadable", &e))?;
                 manifest
             }
         };
@@ -322,10 +318,7 @@ impl AppState {
                 KoshaError::ControlPlane(message) => {
                     crate::control_store_unavailable(&format!("control store: {message}"))
                 }
-                other => api_error(
-                    ErrorCode::Internal,
-                    &format!("branch deletion failed: {other}"),
-                ),
+                other => crate::server_error("branch deletion failed", &other),
             })?;
         let (removed, mut reclaimed, record) = outcome.expect("drop_namespace ran the removal");
         // Parsed segments, corpus statistics and ceilings go now on this

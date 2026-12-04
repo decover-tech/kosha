@@ -161,6 +161,7 @@ impl PublicationFailure {
             KoshaError::ControlPlane(_) | KoshaError::ManifestCommitNotAttempted(_) => {
                 "the control store could not be reached"
             }
+            KoshaError::StorageUnavailable(_) => "object storage was temporarily unavailable",
             _ => "uploading or preparing its segments failed",
         };
         Self {

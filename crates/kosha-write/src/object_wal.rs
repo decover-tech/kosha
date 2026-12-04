@@ -292,6 +292,10 @@ struct MemoryInner {
     phantom_conflicts: AtomicUsize,
     /// The next N gets fail, like an unreachable store.
     fail_gets: AtomicUsize,
+    /// Injected put and get failures are transient
+    /// ([`KoshaError::StorageUnavailable`], a throttled or 5xx store)
+    /// rather than plain I/O errors.
+    transient_failures: std::sync::atomic::AtomicBool,
     /// Simulated put latency: fixed part, and nanoseconds per byte.
     latency: Mutex<(Duration, u64)>,
     puts: AtomicU64,
@@ -301,6 +305,24 @@ struct MemoryInner {
 impl MemoryObjectBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Make injected put and get failures transient
+    /// ([`KoshaError::StorageUnavailable`]).
+    pub fn fail_transiently(&self, transient: bool) {
+        self.inner
+            .transient_failures
+            .store(transient, Ordering::SeqCst);
+    }
+
+    /// An injected failure of `what`.
+    fn injected(&self, what: &str) -> KoshaError {
+        let message = format!("injected object store {what} failure");
+        if self.inner.transient_failures.load(Ordering::SeqCst) {
+            KoshaError::StorageUnavailable(message)
+        } else {
+            std::io::Error::other(message).into()
+        }
     }
 
     /// Fail the next `n` puts (nothing is stored).
@@ -368,7 +390,7 @@ impl MemoryObjectBackend {
             std::thread::sleep(delay);
         }
         if Self::take(&self.inner.fail_puts) {
-            return Err(std::io::Error::other("injected object store put failure").into());
+            return Err(self.injected("put"));
         }
         if conditional && Self::take(&self.inner.phantom_conflicts) {
             return Err(std::io::Error::new(
@@ -418,7 +440,7 @@ impl WalObjectBackend for MemoryObjectBackend {
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KoshaError> {
         if Self::take(&self.inner.fail_gets) {
-            return Err(std::io::Error::other("injected object store get failure").into());
+            return Err(self.injected("get"));
         }
         Ok(self.inner.objects.lock().unwrap().get(key).cloned())
     }
@@ -676,6 +698,34 @@ mod tests {
         writer.append(&ns(), &[doc("a")]).unwrap();
         backend.fail_next_puts(1);
         assert!(writer.append(&ns(), &[doc("lost")]).is_err());
+        writer.append(&ns(), &[doc("b")]).unwrap();
+        drop(writer);
+        assert_eq!(open(&backend).1, vec!["a", "b"]);
+    }
+
+    /// A transient store failure reaches every waiter of the failed group
+    /// as [`KoshaError::StorageUnavailable`] (the API's retryable 503),
+    /// also when the writer refuses to send another put during an outage.
+    /// Before, the group flattened it to an I/O error (a 500).
+    #[test]
+    fn a_transient_store_failure_reaches_the_writer_as_storage_unavailable() {
+        let backend = MemoryObjectBackend::new();
+        let (writer, _) = open(&backend);
+        writer.append(&ns(), &[doc("a")]).unwrap();
+        backend.fail_transiently(true);
+        backend.fail_next_puts(usize::MAX);
+        backend.fail_next_gets(usize::MAX);
+        for i in 0..20 {
+            let err = writer
+                .append(&ns(), &[doc(&format!("down-{i}"))])
+                .unwrap_err();
+            assert!(
+                matches!(err, KoshaError::StorageUnavailable(_)),
+                "append {i}: {err:?}"
+            );
+        }
+        backend.fail_next_puts(0);
+        backend.fail_next_gets(0);
         writer.append(&ns(), &[doc("b")]).unwrap();
         drop(writer);
         assert_eq!(open(&backend).1, vec!["a", "b"]);
