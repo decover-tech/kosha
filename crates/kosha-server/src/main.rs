@@ -57,6 +57,8 @@ mod opensearch_indices;
 mod opensearch_routes;
 mod opensearch_scroll;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
+#[cfg(all(test, feature = "s3"))]
+mod cache_startup_tests;
 mod console;
 mod console_crypto;
 mod console_dns;
@@ -287,7 +289,10 @@ struct AppState {
     /// successful `sync_to_s3` thereafter; never removed (segments are
     /// immutable, so once durable, always durable).
     #[cfg(feature = "s3")]
-    synced_segments: Mutex<std::collections::HashSet<(NamespaceId, kosha_core::SegmentId)>>,
+    /// Shared with the disk cache's eviction filter (#854), which keeps
+    /// every file of a segment not in this set: on a writing role an
+    /// unsynced segment's local files are its only copy.
+    synced_segments: Arc<Mutex<SyncedSegments>>,
     /// Relative S3 paths of deletion-vector generations already uploaded
     /// (Phase V.1). Each generation path is immutable, so skipping paths in
     /// this set avoids re-reading and re-uploading every deletion vector in
@@ -1512,6 +1517,39 @@ fn synced_key(
     (manifest.segment_home(ns, segment).clone(), segment.clone())
 }
 
+/// Files one background eviction pass removes (#854).
+const CACHE_EVICTOR_PASS_FILES: u64 = 64;
+/// Pause between background eviction passes while over budget.
+const CACHE_EVICTOR_PAUSE: Duration = Duration::from_millis(20);
+/// How often the background evictor checks a cache within budget, or one
+/// with nothing evictable.
+const CACHE_EVICTOR_IDLE: Duration = Duration::from_secs(1);
+
+/// `synced_segments`' element type.
+#[cfg(feature = "s3")]
+type SyncedSegments = std::collections::HashSet<(NamespaceId, kosha_core::SegmentId)>;
+
+/// Whether cache `key` (`{namespace}/{segment}/{file...}`, the namespace
+/// itself possibly several components deep) lies in a segment directory
+/// recorded in `synced`, i.e. durable in S3 (#854). Any `/` may end the
+/// namespace, so each split is tried; a key under no synced segment (a
+/// root-level file, an unsynced segment) is not.
+#[cfg(feature = "s3")]
+fn segment_of_key_is_synced(synced: &SyncedSegments, key: &str) -> bool {
+    if synced.is_empty() {
+        return false;
+    }
+    let key = key.trim_start_matches('/');
+    key.match_indices('/').any(|(end, _)| {
+        key[..end].rsplit_once('/').is_some_and(|(ns, segment)| {
+            synced.contains(&(
+                NamespaceId(ns.into()),
+                kosha_core::SegmentId(segment.into()),
+            ))
+        })
+    })
+}
+
 /// How many times one publish rebases onto a newer remote manifest before
 /// giving up with `ManifestConflict` (HTTP 409).
 const MANIFEST_REBASE_ATTEMPTS: u32 = 3;
@@ -1706,6 +1744,8 @@ struct StateOptions {
     usage: Option<usage::UsageMeter>,
     /// Billing instead of `KOSHA_BILLING` and its settings.
     billing: Option<billing::Billing>,
+    /// Disk cache bound instead of `KOSHA_CACHE_MAX_BYTES`.
+    cache_max_bytes: Option<u64>,
 }
 
 fn fatal(message: &str) -> ! {
@@ -1846,9 +1886,11 @@ impl AppState {
         }
         // `KOSHA_CACHE_MAX_BYTES`: bound the NVMe cache and evict LRU files
         // once exceeded (DESIGN.md §9). Unset = unbounded (legacy behavior).
-        let cache_max_bytes: Option<u64> = std::env::var("KOSHA_CACHE_MAX_BYTES")
-            .ok()
-            .and_then(|v| v.parse().ok());
+        let cache_max_bytes: Option<u64> = options.cache_max_bytes.or_else(|| {
+            std::env::var("KOSHA_CACHE_MAX_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+        });
         // `KOSHA_CACHE_POLICY` (#389, research): opt-in scan-resistant
         // eviction; unset keeps the legacy order.
         let cache = Cache::with_options(
@@ -2273,6 +2315,24 @@ impl AppState {
                 restored += 1;
             }
         }
+        #[cfg(feature = "s3")]
+        let synced_segments = Arc::new(Mutex::new(synced_segments));
+        // #854: on a role that writes segments, a local file whose segment
+        // is not durable in S3 is the only copy, so the LRU skips it. Query
+        // and indexer nodes only hold copies (hydrated, or published by the
+        // indexer itself) and keep evicting everything as before.
+        if role.accepts_writes() {
+            #[cfg(feature = "s3")]
+            {
+                let synced = Arc::clone(&synced_segments);
+                cache.set_evictable(Arc::new(move |key: &str| {
+                    segment_of_key_is_synced(&synced.lock().unwrap(), key)
+                }));
+            }
+            // Without S3 nothing local has another copy.
+            #[cfg(not(feature = "s3"))]
+            cache.set_evictable(Arc::new(|_: &str| false));
+        }
         println!(
             "control plane: restored {restored} namespace(s), {restored_segments} segment ref(s); cache_root={} size_bytes={}",
             cache.root().display(),
@@ -2596,7 +2656,7 @@ impl AppState {
                 .filter(|n| *n > 0)
                 .unwrap_or(64),
             #[cfg(feature = "s3")]
-            synced_segments: Mutex::new(synced_segments),
+            synced_segments,
             #[cfg(feature = "s3")]
             synced_deletion_vectors: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "s3")]
@@ -3251,6 +3311,80 @@ impl AppState {
     /// the local files of segments and deletion generations this node's
     /// manifest dropped, once `KOSHA_LOCAL_GC_GRACE` (default 5 min) has
     /// passed and no search can still read them. See [`Self::run_local_gc`].
+    /// Keep the disk cache under `KOSHA_CACHE_MAX_BYTES` in the background
+    /// (#854): a cache found over its bound at startup (construction never
+    /// evicts), segments this pod wrote that just became durable
+    /// (`Cache::track_dir`), and bytes that stayed over while pinned. Small
+    /// passes, least recently used and durable files first, with a pause
+    /// between them so the backlog never competes with requests for the
+    /// cache locks for long. A no-op without a bound.
+    fn spawn_cache_evictor(self: &Arc<Self>) {
+        let Some(max) = self.cache.max_bytes() else {
+            return;
+        };
+        println!(
+            "disk cache evictor: on (bound {}, {} file(s) per pass)",
+            kosha_cache::human_bytes(max),
+            CACHE_EVICTOR_PASS_FILES
+        );
+        let state = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("kosha-cache-evictor".into())
+            .spawn(move || state.run_cache_evictor(None))
+            .expect("failed to spawn disk cache evictor thread");
+    }
+
+    /// [`Self::spawn_cache_evictor`]'s loop; returns once `until` says so
+    /// (tests), never in the server.
+    fn run_cache_evictor(&self, until: Option<&dyn Fn() -> bool>) {
+        let mut backlog: Option<(Instant, u64, u64)> = None;
+        let mut last_log = Instant::now();
+        loop {
+            if until.is_some_and(|done| done()) {
+                return;
+            }
+            let over = self.cache.over_budget_bytes();
+            if over == 0 {
+                if let Some((started, files, bytes)) = backlog.take() {
+                    println!(
+                        "disk cache evictor: within budget after evicting {files} file(s), {} \
+                         in {:.1}s",
+                        kosha_cache::human_bytes(bytes),
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                std::thread::sleep(CACHE_EVICTOR_IDLE);
+                continue;
+            }
+            let (_, files, bytes) = backlog.get_or_insert_with(|| {
+                println!(
+                    "disk cache evictor: {} over budget, evicting",
+                    kosha_cache::human_bytes(over)
+                );
+                (Instant::now(), 0, 0)
+            });
+            let pass = self.cache.evict_over_budget(CACHE_EVICTOR_PASS_FILES);
+            *files += pass.files;
+            *bytes += pass.freed_bytes;
+            if last_log.elapsed() >= Duration::from_secs(30) {
+                last_log = Instant::now();
+                println!(
+                    "disk cache evictor: evicted {files} file(s), {} so far; {} still over \
+                     budget",
+                    kosha_cache::human_bytes(*bytes),
+                    kosha_cache::human_bytes(self.cache.over_budget_bytes())
+                );
+            }
+            // Nothing evictable (all pinned, or not yet durable): wait for
+            // searches to finish or uploads to land instead of spinning.
+            std::thread::sleep(if pass.stuck || pass.files == 0 {
+                CACHE_EVICTOR_IDLE
+            } else {
+                CACHE_EVICTOR_PAUSE
+            });
+        }
+    }
+
     fn spawn_local_gc(self: &Arc<Self>) {
         let Some(interval) = self.gc_settings.local_interval else {
             println!("local segment GC disabled (KOSHA_LOCAL_GC_INTERVAL_MS=0)");
@@ -4679,6 +4813,7 @@ impl AppState {
                 }
                 let started = Instant::now();
                 let mut committed = 0;
+                let mut durable = Vec::new();
                 let synced = s3.sync_segment_dirs(&dirs, |i| {
                     // Only now: a partial upload must be retried by a later
                     // publication, never treated as durable (#231).
@@ -4686,8 +4821,16 @@ impl AppState {
                         .lock()
                         .unwrap()
                         .insert(synced_key(manifest, ns, valid[i]));
+                    durable.push(i);
                     committed += 1;
                 });
+                // #854: a segment this pod wrote is now a copy of S3, so its
+                // files count toward `KOSHA_CACHE_MAX_BYTES` and the LRU may
+                // evict them. Untracked, an ingest pod's disk filled up
+                // with every segment it had ever written.
+                for i in durable {
+                    self.cache.track_dir(&dirs[i].to_string_lossy());
+                }
                 self.publication_lag
                     .record_upload(ns, committed, started.elapsed());
                 uploaded += committed;
@@ -8062,6 +8205,7 @@ fn main() {
     state.spawn_writer_lease_renewer();
     state.spawn_manifest_refresher();
     state.spawn_local_gc();
+    state.spawn_cache_evictor();
     state.spawn_deletion_purge(deletion_purge_settings);
     state.spawn_exports(export_settings);
     state.spawn_usage_flusher();

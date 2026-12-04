@@ -411,10 +411,10 @@ impl PolicyState {
     /// `None` when nothing evictable is left (everything held, or empty).
     pub(crate) fn pick_victim(
         &mut self,
-        pinned: &HashMap<String, usize>,
+        held: &dyn Fn(&str) -> bool,
         protect: Option<&str>,
     ) -> Option<String> {
-        let held = |key: &str| crate::held(pinned, key) || protect == Some(key);
+        let held = |key: &str| held(key) || protect == Some(key);
         match self.kind {
             CachePolicy::Sieve => self.pick_sieve(held),
             CachePolicy::S3Fifo => self.pick_s3fifo(held),
