@@ -69,13 +69,36 @@ impl AppState {
         ns: &NamespaceId,
         manifest: &mut Manifest,
     ) -> Result<(), KoshaError> {
-        kosha_core::deletes::hydrate(manifest, |segment, vector| {
-            let path = vector.path(ns, segment)?;
+        let read = |path: &str| -> Result<Vec<u8>, KoshaError> {
             #[cfg(feature = "s3")]
             if let Some(ref s3) = self.s3_storage {
-                return s3.read(&path);
+                return s3.read(path);
             }
             Ok(std::fs::read(self.data_dir.join(path))?)
+        };
+        // One read for the namespace's snapshot (#858); a bitmap it lacks,
+        // or every bitmap if it cannot be read, comes from its own object.
+        let mut bundled = std::collections::HashMap::new();
+        if let Some(snapshot) = manifest.deletion_snapshot.clone() {
+            if !manifest.deletion_vectors.is_empty() {
+                match snapshot
+                    .path(ns)
+                    .and_then(|path| read(&path))
+                    .and_then(|bytes| snapshot.decode(&bytes))
+                {
+                    Ok(bitmaps) => bundled = bitmaps,
+                    Err(error) => eprintln!(
+                        "WARN: deletion snapshot of {} unreadable, reading each bitmap: {error}",
+                        ns.0
+                    ),
+                }
+            }
+        }
+        kosha_core::deletes::hydrate(manifest, |segment, vector| {
+            if let Some(bytes) = bundled.get(&vector.generation) {
+                return Ok(bytes.clone());
+            }
+            read(&vector.path(ns, segment)?)
         })
     }
 

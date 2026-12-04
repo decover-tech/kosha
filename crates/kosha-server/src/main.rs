@@ -85,6 +85,8 @@ mod id_index_fetch_tests;
 mod ingest_stats;
 mod internal_tls;
 mod ip_allowlist;
+#[cfg(all(test, feature = "s3"))]
+mod lazy_deletes_tests;
 mod mailer;
 mod manifest_follow;
 mod memory;
@@ -2354,11 +2356,13 @@ impl AppState {
         #[cfg(feature = "s3")]
         let mut boot_segments = Vec::new();
         #[cfg(feature = "s3")]
+        let mut boot_deletion_objects: Vec<String> = Vec::new();
+        #[cfg(feature = "s3")]
         let boot_durability_sweep = BootDurabilitySweep::from_env();
         #[cfg(feature = "s3")]
         let pending_uploads = pending_uploads::PendingUploads::new(&data_dir);
         for ns in control_store.list_namespaces() {
-            if let Some(mut manifest) = control_store.manifest_cloned(&ns) {
+            if let Some(manifest) = control_store.manifest_cloned(&ns) {
                 if !manifest.segments.is_empty() {
                     restored_segments += manifest.segments.len();
 
@@ -2382,16 +2386,28 @@ impl AppState {
                         }
                     }
                 }
-                kosha_core::deletes::hydrate(&mut manifest, |segment, vector| {
-                    let path = vector.path(&ns, segment)?;
-                    #[cfg(feature = "s3")]
-                    if let Some(ref s3) = s3_storage {
-                        return s3.read(&path);
+                // A committed manifest's deletion objects were uploaded
+                // before it was (#857), so the next publish skips them.
+                #[cfg(feature = "s3")]
+                if role.accepts_writes() || role == role::Role::Indexer {
+                    for (segment, vector) in &manifest.deletion_vectors {
+                        if !vector.is_inherited(&ns) {
+                            if let Ok(path) = vector.path(&ns, segment) {
+                                boot_deletion_objects.push(path);
+                            }
+                        }
                     }
-                    Ok(std::fs::read(data_dir.join(path))?)
-                })
-                .expect("cannot restore manifest deletion bitmaps");
-                indexer.restore_manifest(ns, manifest);
+                    if let Some(path) = manifest
+                        .deletion_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.path(&ns).ok())
+                    {
+                        boot_deletion_objects.push(path);
+                    }
+                }
+                // Deletes load on the namespace's first use (#858): boot
+                // reads nothing per namespace beyond its manifest.
+                indexer.restore_manifest_unloaded(ns, manifest);
                 restored += 1;
             }
         }
@@ -2747,7 +2763,7 @@ impl AppState {
             #[cfg(feature = "s3")]
             synced_segments,
             #[cfg(feature = "s3")]
-            synced_deletion_vectors: Mutex::new(std::collections::HashSet::new()),
+            synced_deletion_vectors: Mutex::new(boot_deletion_objects.into_iter().collect()),
             #[cfg(feature = "s3")]
             pending_uploads,
             #[cfg(feature = "s3")]
@@ -2909,6 +2925,15 @@ impl AppState {
     fn wire_self_ref(&mut self, weak: &Weak<AppState>) {
         self.self_ref = weak.clone();
         Self::install_doc_id_fetcher_weak(&self.indexer, weak.clone());
+        let weak = weak.clone();
+        self.indexer.set_deletes_loader(Arc::new(
+            move |ns: &NamespaceId, manifest: &mut kosha_core::Manifest| match weak.upgrade() {
+                Some(state) => state.hydrate_deletes(ns, manifest),
+                None => Err(KoshaError::Io(std::io::Error::other(
+                    "server shutting down",
+                ))),
+            },
+        ));
     }
 
     /// [`Self::new_shared`] with the role `main` already resolved.
@@ -3242,10 +3267,18 @@ impl AppState {
     /// ready-to-send 503 + `Retry-After`. Takes the lease when it is free,
     /// so the first write to a namespace claims it.
     fn ensure_writable(&self, ns: &NamespaceId) -> Result<(), String> {
-        match self.writer_token(ns) {
-            Ok(_) => Ok(()),
-            Err(error) => Err(self.write_refusal(&error)),
+        if let Err(error) = self.writer_token(ns) {
+            return Err(self.write_refusal(&error));
         }
+        // A write applies on top of the namespace's deletes (#858).
+        self.indexer.load_deletes(ns).map_err(|error| {
+            ApiError::new(
+                ErrorCode::Unavailable,
+                format!("cannot load the namespace's deletion data: {error}"),
+            )
+            .retry_after(Duration::from_secs(1))
+            .into_raw()
+        })
     }
 
     fn control_store_write_refusal(&self, request_line: &str) -> Option<String> {
@@ -3781,6 +3814,16 @@ impl AppState {
         ns: &NamespaceId,
         max_staleness: Option<Duration>,
     ) -> Result<(), KoshaError> {
+        self.follow_for_query(ns, max_staleness)?;
+        // First use since boot (#858): concurrent searches share the load.
+        self.indexer.load_deletes(ns)
+    }
+
+    fn follow_for_query(
+        &self,
+        ns: &NamespaceId,
+        max_staleness: Option<Duration>,
+    ) -> Result<(), KoshaError> {
         if self.ingest_host.is_none() {
             return Ok(());
         }
@@ -3877,14 +3920,12 @@ impl AppState {
             .manifest_version(ns)
             .is_none_or(|local| local < version)
         {
-            kosha_core::deletes::hydrate(&mut manifest, |segment, vector| {
-                let path = vector.path(ns, segment)?;
-                #[cfg(feature = "s3")]
-                if let Some(ref s3) = self.s3_storage {
-                    return s3.read(&path);
-                }
-                Ok(std::fs::read(self.data_dir.join(path))?)
-            })?;
+            // A namespace nothing has used since boot stays unloaded: the
+            // refresher must not read every namespace's deletes (#858).
+            let lazy = self.indexer.deletes_pending(ns);
+            if !lazy {
+                self.hydrate_deletes(ns, &mut manifest)?;
+            }
             if warm {
                 self.prewarm_followed_manifest(ns, &manifest);
             }
@@ -3904,7 +3945,11 @@ impl AppState {
             } else {
                 None
             };
-            self.indexer.restore_manifest(ns.clone(), manifest);
+            if lazy {
+                self.indexer.restore_manifest_unloaded(ns.clone(), manifest);
+            } else {
+                self.indexer.restore_manifest(ns.clone(), manifest);
+            }
             if let Some((origin, checkpoint)) = wal_reclaim {
                 if let Err(error) = self.indexer.reclaim_wal_through(ns, &origin, checkpoint) {
                     eprintln!(
@@ -4886,6 +4931,14 @@ impl AppState {
                 }
                 let path = vector.path(ns, segment)?;
                 if !synced.contains(&path) {
+                    paths.push(path);
+                }
+            }
+            // Local only when this pod's `prepare_publication` wrote it
+            // (an imported manifest may name another deployment's).
+            if let Some(snapshot) = &manifest.deletion_snapshot {
+                let path = snapshot.path(ns)?;
+                if !synced.contains(&path) && self.data_dir.join(&path).is_file() {
                     paths.push(path);
                 }
             }
