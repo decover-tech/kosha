@@ -289,6 +289,12 @@ async fn migrate_once(pool: &sqlx::PgPool) -> Result<(), (sqlx::Error, &'static 
         .execute(&mut *tx)
         .await
         .map_err(|e| (e, "migration 013 failed"))?;
+    // Per-tenant and per-key client IP allowlists (#812); additive.
+    let migration = include_str!("../migrations/014_ip_allowlists.sql");
+    sqlx::raw_sql(migration)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| (e, "migration 014 failed"))?;
     tx.commit().await.map_err(|e| (e, FAILED))
 }
 
