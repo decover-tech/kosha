@@ -25241,6 +25241,7 @@ mod analyzer_tests {
 
     fn schema(default: &[&str], fields: &[(&str, &[&str])]) -> NamespaceSchema {
         NamespaceSchema {
+            read_only: false,
             honours_indexed: false,
             fields: fields
                 .iter()
@@ -26092,6 +26093,7 @@ mod field_tests {
     fn each_field_reads_the_query_with_its_own_analyzer() {
         let root = temp_root("analyzers");
         let schema = NamespaceSchema {
+            read_only: false,
             honours_indexed: false,
             fields: [(
                 "title".to_string(),
@@ -28025,6 +28027,7 @@ mod fuzzy_tests {
         let root = temp_root("analyzers");
         let mut manifest = empty_manifest();
         let stem: AnalysisConfig = NamespaceSchema {
+            read_only: false,
             honours_indexed: false,
             fields: Default::default(),
             default_analyzer: vec!["standard@2".into(), "stem".into()],
