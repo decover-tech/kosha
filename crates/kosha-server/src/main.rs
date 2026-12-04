@@ -18712,6 +18712,17 @@ mod tests {
         let path = ingest.data_dir.join(vector.path(&ns, segment).unwrap());
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
+        // The namespace snapshot (#858) holds the same bitmap.
+        let snapshot = ingest.data_dir.join(
+            published
+                .deletion_snapshot
+                .as_ref()
+                .expect("published with a snapshot")
+                .path(&ns)
+                .unwrap(),
+        );
+        let snapshot_bytes = std::fs::read(&snapshot).unwrap();
+        std::fs::remove_file(&snapshot).unwrap();
         query
             .controller
             .lock()
@@ -18724,6 +18735,7 @@ mod tests {
             "missing deletion generation must fail closed: {failed}"
         );
         std::fs::write(&path, bytes).unwrap();
+        std::fs::write(&snapshot, snapshot_bytes).unwrap();
         assert!(handle_search_post(search, &query).contains("\"total_hits\":0"));
         let hits = query.result_cache.lock().unwrap().hits;
         assert!(handle_search_post(search, &query).contains("\"total_hits\":0"));
