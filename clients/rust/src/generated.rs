@@ -216,6 +216,25 @@ pub struct KoshaServiceSearchBody {
     pub wildcard: Option<V1WildcardQuery>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KoshaServiceUpdateDocumentsBody {
+    /// A partial document merged onto the stored one (objects merge by key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<serde_json::Value>,
+    /// Insert `doc` when an id is not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_as_upsert: Option<bool>,
+    pub ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<V1UpdateScript>,
+    /// Run the script on `upsert` (or `{}`) when an id is not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scripted_upsert: Option<bool>,
+    /// The document to insert when an id is not stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upsert: Option<serde_json::Value>,
+}
+
 /// `NullValue` is a singleton enumeration to represent the null value for the
 /// `Value` type union.
 ///
@@ -1255,6 +1274,42 @@ pub struct V1ShardStats {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1UpdateDocumentsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noop: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_found: Option<i64>,
+    /// Each id, in request order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<Vec<V1UpdateItemResult>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1UpdateItemResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1UpdateScript {
+    /// Only `painless`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Value>,
+    /// Painless (the supported subset) source.
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1WhoAmIKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -1396,6 +1451,10 @@ pub const V1_SEARCH_RESPONSE_KNN_MODE_EXACT: &str = "exact";
 pub const V1_SEARCH_RESPONSE_KNN_MODE_MIXED: &str = "mixed";
 pub const V1_SEARCH_RESPONSE_TOTAL_HITS_RELATION_EQ: &str = "eq";
 pub const V1_SEARCH_RESPONSE_TOTAL_HITS_RELATION_GTE: &str = "gte";
+pub const V1_UPDATE_ITEM_RESULT_STATUS_UPDATED: &str = "updated";
+pub const V1_UPDATE_ITEM_RESULT_STATUS_CREATED: &str = "created";
+pub const V1_UPDATE_ITEM_RESULT_STATUS_NOOP: &str = "noop";
+pub const V1_UPDATE_ITEM_RESULT_STATUS_NOT_FOUND: &str = "not_found";
 pub const V1_WRITE_CONDITION_OP_LT: &str = "lt";
 pub const V1_WRITE_CONDITION_OP_LTE: &str = "lte";
 pub const V1_WRITE_CONDITION_OP_EQ: &str = "eq";
