@@ -6,6 +6,56 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.6.0] - 2026-12-04
+
+OpenSearch and turbopuffer compatibility (Phases T, Z and AA), plus ingest and
+compaction fixes from the production backfill. The HTTP API contract is 1.9.0
+(additive).
+
+### OpenSearch compatibility (Phase T)
+
+- Boolean text queries, translator gaps; scripted updates rejected where
+  unsupported (#766).
+- `cardinality` under bucket aggregations and `top_hits` (#769).
+- Keyword multi-fields, custom and `path_hierarchy` analyzers, open/close as
+  no-ops (#771).
+- Spans, nested, scripted updates, `/opensearch` routes (index, `_mapping`,
+  `_settings`, `_flush`, open/close, `_delete_by_query`, `_update_by_query`,
+  `_tasks`, scroll and point in time), and a replay harness (#848).
+
+### turbopuffer compatibility
+
+- Medium-impact gaps: asciifolding, columnar upserts and more (#818, Phase Z).
+- Low-impact gaps: `disable_backpressure` and more (#828, Phase AA).
+
+### Ingest, compaction and startup
+
+- The boot-time schema migration waits at most
+  `KOSHA_PG_MIGRATION_LOCK_TIMEOUT_SECS` (default 60 s) for its advisory lock,
+  then logs what it waited for and retries. A Postgres transaction left open by
+  another client previously hung startup indefinitely (#855, #854).
+- The disk cache never evicts while it is being built. On `ingest`, only files
+  of segments durable in S3 are evictable; uploaded segments now count against
+  `KOSHA_CACHE_MAX_BYTES`; a background thread evicts in bounded passes (#855).
+- The publication backlog is bounded, and no shared thread waits on one
+  namespace's pass (#831).
+- Compaction drops segments with no live document; an indexer follows past an
+  unrebaseable compaction (#829).
+- `msearch` queries wait for scoring slots off the rayon pool (#836).
+
+### Deploy and benchmarks
+
+- `k8s/4pc` sized for 2 x r7g.large (arm64), keeping HA (#837).
+- Tachyon bench (#838).
+
+### Upgrading from 0.5.3
+
+- No migration. `KOSHA_PG_MIGRATION_LOCK_TIMEOUT_SECS=0` restores the old
+  wait-forever behaviour.
+- An ingest pod with a large local cache can take tens of minutes to restore at
+  boot (#847); keep its startup probe generous (the `k8s/prod` overlay allows
+  2 hours once its startup-budget change is merged).
+
 ## [0.5.3] - 2026-12-03
 
 Fixes for writes to a namespace that indexer pods are compacting. The HTTP API

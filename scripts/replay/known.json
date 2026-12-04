@@ -1,0 +1,8 @@
+{
+  "search.wildcard": "wildcard on a keyword field is not scoped to that field: Kosha matches every document with a matching term in any field",
+  "aggs.terms": "terms buckets have no sum_other_doc_count",
+  "aggs.terms_avg": "terms buckets have no sum_other_doc_count",
+  "aggs.range": "range aggregation is not supported",
+  "aggs.cardinality_stats": "stats aggregation is not supported",
+  "aggs.filter": "filter aggregation is not supported"
+}
