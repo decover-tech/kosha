@@ -571,7 +571,9 @@ mod tests {
         torn.pop();
         stream.append_batch(lsn, &torn).unwrap();
         // As if the writer had resolved the torn group: readers take
-        // nothing at or past the frontier.
+        // nothing at or past the frontier. (Its own frontier write for the
+        // group above goes first, so it cannot land after this one.)
+        writer.sync_frontier().unwrap();
         stream
             .write_meta("frontier", (lsn + 1).to_string().as_bytes())
             .unwrap();
