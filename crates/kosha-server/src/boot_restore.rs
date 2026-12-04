@@ -15,6 +15,12 @@
 //! [`S3Storage`](crate::s3_storage::S3Storage), so they share its one SDK
 //! client, its connection pool and its runtime.
 //!
+//! Deletion vectors come from each namespace's deletion snapshot (#858)
+//! where it holds them: one GET per namespace with at least
+//! `KOSHA_DELETION_SNAPSHOT_MIN_VECTORS` vectors, then one per bitmap the
+//! snapshot does not hold (written since it was, or every one when it is
+//! missing or corrupt). See `deletion_snapshot`.
+//!
 //! The order is unchanged where it matters: every durability check (and
 //! re-upload) finishes before any deletion vector is read, so a deletion
 //! vector download into a segment's local directory never races that
@@ -78,6 +84,9 @@ pub(crate) struct Restored {
     /// Segments that were not durable and were re-uploaded.
     #[cfg(feature = "s3")]
     pub(crate) reconciled_missing: usize,
+    /// Namespaces large enough for a deletion snapshot whose snapshot was
+    /// missing or did not hold every bitmap: a writer rewrites them.
+    pub(crate) stale_snapshots: Vec<NamespaceId>,
 }
 
 /// One boot restore.
@@ -89,6 +98,8 @@ pub(crate) struct BootRestore<'a> {
     #[cfg(feature = "s3")]
     pub(crate) reconcile: bool,
     pub(crate) concurrency: usize,
+    /// Deletion snapshot settings (#858).
+    pub(crate) snapshots: crate::deletion_snapshot::Settings,
 }
 
 impl BootRestore<'_> {
@@ -108,12 +119,26 @@ impl BootRestore<'_> {
         let (synced, reconciled_missing, reconcile_failed, checked) =
             self.reconcile_all(&namespaces, concurrency, start);
 
-        // Deletion vectors: read every bitmap in parallel, then decode them
-        // per manifest with `deletes::hydrate`, unchanged.
+        // Deletion snapshots (#858): one read per namespace large enough
+        // to have one. A bitmap a snapshot holds is not read on its own.
+        let store = self.store();
+        let snapshots = run_parallel(&namespaces, concurrency, |(ns, manifest)| {
+            self.snapshots
+                .applies(manifest)
+                .then(|| store.read_snapshot(ns))
+                .flatten()
+        });
+        // Deletion vectors no snapshot holds: read in parallel, then
+        // decoded per manifest with `deletes::hydrate_with_snapshot`.
         let mut vectors: Vec<(usize, &SegmentId, &DeletionVector)> = Vec::new();
         for (i, (_, manifest)) in namespaces.iter().enumerate() {
             for (segment, vector) in &manifest.deletion_vectors {
-                vectors.push((i, segment, vector));
+                if !snapshots[i]
+                    .as_ref()
+                    .is_some_and(|s| s.covers(segment, vector))
+                {
+                    vectors.push((i, segment, vector));
+                }
             }
         }
         let progress = Progress::new(
@@ -133,31 +158,46 @@ impl BootRestore<'_> {
             .zip(read)
             .map(|(&(i, segment, _), bytes)| ((i, segment.clone()), bytes))
             .collect();
-        let vector_count = bitmaps.len();
-
+        let mut from_snapshot = 0;
+        let mut vector_count = 0;
+        let mut stale_snapshots = Vec::new();
         let mut manifests = Vec::with_capacity(namespaces.len());
         for (i, (ns, mut manifest)) in namespaces.into_iter().enumerate() {
-            kosha_core::deletes::hydrate(&mut manifest, |segment, _| {
-                bitmaps
-                    .remove(&(i, segment.clone()))
-                    .unwrap_or_else(|| Err(KoshaError::NotFound(format!("{segment:?} not read"))))
-            })
+            let stats = kosha_core::deletes::hydrate_with_snapshot(
+                &mut manifest,
+                snapshots[i].as_ref(),
+                |segment, vector| {
+                    // Not read above only when a snapshot entry failed to
+                    // decode: read it now.
+                    bitmaps
+                        .remove(&(i, segment.clone()))
+                        .unwrap_or_else(|| self.read_vector(&ns, segment, vector))
+                },
+            )
             .expect("cannot restore manifest deletion bitmaps");
+            from_snapshot += stats.from_snapshot;
+            vector_count += stats.from_snapshot + stats.read;
+            if self.snapshots.applies(&manifest) && (snapshots[i].is_none() || stats.read > 0) {
+                stale_snapshots.push(ns.clone());
+            }
             manifests.push((ns, manifest));
         }
+        let snapshots_found = snapshots.iter().filter(|s| s.is_some()).count();
 
         #[cfg(feature = "s3")]
         println!(
             "boot restore: done in {:.1}s: {} namespace(s), {segments} segment ref(s), \
              {checked} durability check(s), {reconciled_missing} re-upload(s), \
-             {reconcile_failed} failed re-upload(s), {vector_count} deletion vector(s)",
+             {reconcile_failed} failed re-upload(s), {vector_count} deletion vector(s) \
+             ({from_snapshot} from {snapshots_found} deletion snapshot(s))",
             start.elapsed().as_secs_f64(),
             manifests.len(),
         );
         #[cfg(not(feature = "s3"))]
         println!(
             "boot restore: done in {:.1}s: {} namespace(s), {segments} segment ref(s), \
-             {vector_count} deletion vector(s)",
+             {vector_count} deletion vector(s) ({from_snapshot} from {snapshots_found} \
+             deletion snapshot(s))",
             start.elapsed().as_secs_f64(),
             manifests.len(),
         );
@@ -168,6 +208,15 @@ impl BootRestore<'_> {
             synced,
             #[cfg(feature = "s3")]
             reconciled_missing,
+            stale_snapshots,
+        }
+    }
+
+    fn store(&self) -> crate::deletion_snapshot::Store<'_> {
+        crate::deletion_snapshot::Store {
+            data_dir: self.data_dir,
+            #[cfg(feature = "s3")]
+            s3: self.s3,
         }
     }
 
@@ -177,13 +226,7 @@ impl BootRestore<'_> {
         segment: &SegmentId,
         vector: &DeletionVector,
     ) -> Result<Vec<u8>, KoshaError> {
-        let path = vector.path(ns, segment)?;
-        #[cfg(feature = "s3")]
-        if let Some(s3) = self.s3 {
-            use kosha_core::StorageBackend;
-            return s3.read(&path);
-        }
-        Ok(std::fs::read(self.data_dir.join(path))?)
+        self.store().read_vector(ns, segment, vector)
     }
 
     /// The boot-time S3 durability reconciliation. It closes the gap
@@ -289,7 +332,7 @@ impl BootRestore<'_> {
 
 /// `f` over `items` on up to `concurrency` scoped threads, results in
 /// input order. One thread (or one item) runs inline on the caller's.
-fn run_parallel<T: Sync, R: Send>(
+pub(crate) fn run_parallel<T: Sync, R: Send>(
     items: &[T],
     concurrency: usize,
     f: impl Fn(&T) -> R + Sync,

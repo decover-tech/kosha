@@ -741,6 +741,9 @@ pub(crate) struct Metrics {
     writer_fenced: Counter,
     hydrations: [Counter; 3],
     lease_outcomes: [Counter; 3],
+    /// `[snapshot, object]` (#858).
+    deletion_vectors_loaded: [Counter; 2],
+    namespace_loads: Counter,
     knn_degraded_segments: Counter,
     knn_failed_searches: [Counter; KnnFailure::ALL.len()],
     knn_self_heals: [Counter; KnnSelfHeal::ALL.len()],
@@ -847,6 +850,23 @@ impl Metrics {
                 .clone()
         });
 
+        let deletion_family = Family::<Labels, Counter>::default();
+        registry.register(
+            "kosha_deletion_vectors_loaded",
+            "Deletion bitmaps resolved while loading a namespace manifest, by source",
+            deletion_family.clone(),
+        );
+        let deletion_vectors_loaded = ["snapshot", "object"].map(|s| {
+            deletion_family
+                .get_or_create(&labels(&[("source", s)]))
+                .clone()
+        });
+        let namespace_loads = counter(
+            &mut registry,
+            "kosha_namespace_loads",
+            "Namespace manifests loaded after boot that this process did not hold yet (on a query replica: first use)",
+        );
+
         let knn_degraded_segments = counter(
             &mut registry,
             "kosha_knn_degraded_segments",
@@ -929,6 +949,8 @@ impl Metrics {
             writer_fenced,
             hydrations,
             lease_outcomes,
+            deletion_vectors_loaded,
+            namespace_loads,
             knn_degraded_segments,
             knn_failed_searches,
             knn_self_heals,
@@ -1044,6 +1066,29 @@ impl Metrics {
         if files > 0 {
             self.hydrations[source as usize].inc_by(files);
         }
+    }
+
+    /// Deletion bitmaps one manifest load took from the namespace's
+    /// deletion snapshot and read from their own objects (#858).
+    pub(crate) fn record_deletion_vectors(&self, from_snapshot: usize, read: usize) {
+        self.deletion_vectors_loaded[0].inc_by(from_snapshot as u64);
+        self.deletion_vectors_loaded[1].inc_by(read as u64);
+    }
+
+    /// A namespace this process did not hold was loaded after boot (on a
+    /// lazy query replica, its first use).
+    pub(crate) fn record_namespace_load(&self) {
+        self.namespace_loads.inc();
+    }
+
+    /// `(from snapshot, read on their own, namespace loads)` so far.
+    #[cfg(test)]
+    pub(crate) fn deletion_load_counts(&self) -> (u64, u64, u64) {
+        (
+            self.deletion_vectors_loaded[0].get(),
+            self.deletion_vectors_loaded[1].get(),
+            self.namespace_loads.get(),
+        )
     }
 
     pub(crate) fn record_lease(&self, outcome: LeaseOutcome) {

@@ -1116,6 +1116,12 @@ impl S3Storage {
         }
     }
 
+    /// PUT `bytes` at logical `path`, past the local cache: for objects
+    /// overwritten in place (a namespace's deletion snapshot, #858).
+    pub(crate) fn upload_object(&self, path: &str, bytes: Vec<u8>) -> Result<(), KoshaError> {
+        self.upload_bytes(bytes, path)
+    }
+
     pub(crate) fn upload_namespace_centroids(
         &self,
         path: &str,

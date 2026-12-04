@@ -63,20 +63,22 @@ fn branch_commit_error(error: &KoshaError, existing_placeholder: Option<u64>) ->
 
 impl AppState {
     /// Resolve every deletion bitmap `manifest` (of `ns`) references into
-    /// its in-memory tombstones, reading each where it lives.
+    /// its in-memory tombstones: from the namespace's deletion snapshot
+    /// where it holds them (#858), else each read where it lives.
     pub(crate) fn hydrate_deletes(
         &self,
         ns: &NamespaceId,
         manifest: &mut Manifest,
-    ) -> Result<(), KoshaError> {
-        kosha_core::deletes::hydrate(manifest, |segment, vector| {
-            let path = vector.path(ns, segment)?;
-            #[cfg(feature = "s3")]
-            if let Some(ref s3) = self.s3_storage {
-                return s3.read(&path);
-            }
-            Ok(std::fs::read(self.data_dir.join(path))?)
-        })
+    ) -> Result<kosha_core::deletes::HydrateStats, KoshaError> {
+        let stats = self.deletes_store().load(
+            &self.deletion_snapshots.settings,
+            crate::boot_restore::concurrency_from_env(),
+            ns,
+            manifest,
+        )?;
+        self.metrics
+            .record_deletion_vectors(stats.from_snapshot, stats.read);
+        Ok(stats)
     }
 
     /// Create `child` as a branch of `parent`. `Err` is a ready-to-send
@@ -197,6 +199,7 @@ impl AppState {
             }
         };
         self.indexer.restore_manifest(child.clone(), hydrated);
+        self.note_deletion_snapshot(child);
         println!(
             "namespace branched: parent={} version={} branch={} segments={}",
             parent.0,

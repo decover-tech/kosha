@@ -162,6 +162,7 @@ fn restore(fixture: &Fixture, concurrency: usize) -> (Restored, Duration) {
         s3: Some(&fixture.storage),
         reconcile: true,
         concurrency,
+        snapshots: crate::deletion_snapshot::Settings::default(),
     }
     .run(fixture.namespaces.clone());
     (restored, start.elapsed())
@@ -294,6 +295,145 @@ fn restore_reuses_connections() {
             "concurrency {concurrency}: {connections} connections for {requests} requests"
         );
     }
+}
+
+/// The deletion snapshot (#858) of `fixture`'s namespace `n`, holding
+/// every bitmap its manifest names except those of `leave_out`.
+fn snapshot_of(
+    fixture: &Fixture,
+    n: usize,
+    leave_out: &[SegmentId],
+) -> kosha_core::deletes::DeletionSnapshot {
+    let (ns, manifest) = &fixture.namespaces[n];
+    let mut snapshot = kosha_core::deletes::DeletionSnapshot::default();
+    for (segment, vector) in &manifest.deletion_vectors {
+        if leave_out.contains(segment) {
+            continue;
+        }
+        let ids = &fixture.deleted[&manifest.segment_rel_dir(ns, segment)];
+        let (encoded, bytes) = DeletionVector::encode(ids).unwrap();
+        assert_eq!(encoded.generation, vector.generation);
+        snapshot.insert(segment.clone(), vector.generation.clone(), bytes);
+    }
+    snapshot
+}
+
+/// Bitmap objects of namespace `n` the restore GET.
+fn bitmap_gets(fixture: &Fixture, n: usize) -> BTreeSet<String> {
+    let (ns, manifest) = &fixture.namespaces[n];
+    let bitmaps: HashSet<String> = manifest
+        .deletion_vectors
+        .iter()
+        .map(|(segment, vector)| vector.path(ns, segment).unwrap())
+        .collect();
+    fixture
+        .s3
+        .gets
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|key| bitmaps.contains(key.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// #858: a namespace whose deletion snapshot holds every bitmap its
+/// manifest names restores with one GET for its deletes and none per
+/// segment; one with a stale snapshot reads only the bitmaps it lacks;
+/// one with none reads every bitmap. The tombstones are the same either
+/// way, and the namespaces whose snapshot is missing or stale are handed
+/// to the writer to rewrite.
+#[test]
+fn a_covering_deletion_snapshot_replaces_per_segment_reads() {
+    let template = template_segment();
+    // 200 segments, a vector on every tenth: 20 per namespace, above the
+    // default `KOSHA_DELETION_SNAPSHOT_MIN_VECTORS`.
+    let fixture = fixture(&template, 3, 200, Duration::ZERO, false);
+    let snapshot_key = |n: usize| kosha_core::deletes::snapshot_path(&fixture.namespaces[n].0);
+    put_object(
+        &fixture.s3.root,
+        &snapshot_key(0),
+        &snapshot_of(&fixture, 0, &[]).encode(),
+    );
+    let (ns1, stale_manifest) = &fixture.namespaces[1];
+    let newer: Vec<SegmentId> = stale_manifest
+        .deletion_vectors
+        .keys()
+        .take(2)
+        .cloned()
+        .collect();
+    put_object(
+        &fixture.s3.root,
+        &snapshot_key(1),
+        &snapshot_of(&fixture, 1, &newer).encode(),
+    );
+
+    let (restored, _) = restore(&fixture, 8);
+    check(&fixture, &restored);
+
+    assert!(
+        bitmap_gets(&fixture, 0).is_empty(),
+        "covered bitmaps read on their own: {:?}",
+        bitmap_gets(&fixture, 0)
+    );
+    let want: BTreeSet<String> = newer
+        .iter()
+        .map(|segment| {
+            stale_manifest.deletion_vectors[segment]
+                .path(ns1, segment)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        bitmap_gets(&fixture, 1),
+        want,
+        "only what the snapshot lacks"
+    );
+    assert_eq!(
+        bitmap_gets(&fixture, 2).len(),
+        fixture.namespaces[2].1.deletion_vectors.len(),
+        "no snapshot: every bitmap"
+    );
+    let gets = fixture.s3.gets.lock().unwrap().clone();
+    for n in 0..3 {
+        assert_eq!(
+            gets.iter().filter(|key| **key == snapshot_key(n)).count(),
+            1,
+            "one snapshot GET for namespace {n}"
+        );
+    }
+    assert_eq!(
+        restored.stale_snapshots,
+        vec![
+            fixture.namespaces[1].0.clone(),
+            fixture.namespaces[2].0.clone()
+        ]
+    );
+}
+
+/// A corrupt snapshot costs the per-segment reads, never a delete.
+#[test]
+fn a_corrupt_deletion_snapshot_falls_back_to_each_bitmap() {
+    let template = template_segment();
+    let fixture = fixture(&template, 1, 200, Duration::ZERO, false);
+    let mut bytes = snapshot_of(&fixture, 0, &[]).encode();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x40;
+    put_object(
+        &fixture.s3.root,
+        &kosha_core::deletes::snapshot_path(&fixture.namespaces[0].0),
+        &bytes,
+    );
+    let (restored, _) = restore(&fixture, 8);
+    check(&fixture, &restored);
+    assert_eq!(
+        bitmap_gets(&fixture, 0).len(),
+        fixture.namespaces[0].1.deletion_vectors.len()
+    );
+    assert_eq!(
+        restored.stale_snapshots,
+        vec![fixture.namespaces[0].0.clone()]
+    );
 }
 
 /// The issue's numbers: `BOOT_RESTORE_BENCH_SEGMENTS` (default 2,000)

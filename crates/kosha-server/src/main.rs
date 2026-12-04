@@ -54,6 +54,7 @@ mod boot_restore_tests;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
+mod deletion_snapshot;
 mod opensearch_byquery;
 mod opensearch_docs;
 mod opensearch_indices;
@@ -304,6 +305,13 @@ struct AppState {
     /// the manifest on every publish.
     #[cfg(feature = "s3")]
     synced_deletion_vectors: Mutex<std::collections::HashSet<String>>,
+    /// Per-namespace deletion snapshots (#858): their settings, and the
+    /// namespaces whose snapshot this writer has yet to rewrite.
+    deletion_snapshots: deletion_snapshot::Writer,
+    /// One manifest load at a time per namespace on a query replica
+    /// (#858): concurrent first requests, and the refresher, wait for the
+    /// load already running instead of each reading the deletes again.
+    namespace_loads: Mutex<HashMap<NamespaceId, Arc<Mutex<()>>>>,
     /// Segments (`synced_segments` keys) an upload is running for, so two
     /// publications of a namespace (one uploading ahead of its lock, one
     /// holding it) never upload the same segment twice. Paired with
@@ -2475,13 +2483,31 @@ impl AppState {
         // deletion-vector reads on every role) runs on
         // `KOSHA_BOOT_RESTORE_CONCURRENCY` threads (#847); see
         // `boot_restore`. It still completes before the listener starts.
+        //
+        // A query replica restores nothing at boot (#858,
+        // `KOSHA_BOOT_LAZY_NAMESPACES`, default on): it loads each
+        // namespace, deletes included, on first use
+        // (`ensure_query_manifest_fresh`) or from the manifest refresher,
+        // whichever comes first. Until then the namespace is unknown to its
+        // indexer, never present without its deletes.
         #[cfg(feature = "s3")]
         let is_ingest_role = role.accepts_writes();
-        let namespaces: Vec<(NamespaceId, kosha_core::Manifest)> = control_store
-            .list_namespaces()
-            .into_iter()
-            .filter_map(|ns| control_store.manifest_cloned(&ns).map(|m| (ns, m)))
-            .collect();
+        let deletion_snapshot_settings = deletion_snapshot::Settings::from_env();
+        let namespaces: Vec<(NamespaceId, kosha_core::Manifest)> =
+            if deletion_snapshot::lazy_boot_from_env(role == role::Role::Query) {
+                println!(
+                    "control plane: {} namespace(s) known; a query replica loads each on first \
+                     use (KOSHA_BOOT_LAZY_NAMESPACES)",
+                    control_store.list_namespaces().len()
+                );
+                Vec::new()
+            } else {
+                control_store
+                    .list_namespaces()
+                    .into_iter()
+                    .filter_map(|ns| control_store.manifest_cloned(&ns).map(|m| (ns, m)))
+                    .collect()
+            };
         let boot = boot_restore::BootRestore {
             data_dir: &data_dir,
             #[cfg(feature = "s3")]
@@ -2491,8 +2517,16 @@ impl AppState {
             concurrency: options
                 .boot_restore_concurrency
                 .unwrap_or_else(boot_restore::concurrency_from_env),
+            snapshots: deletion_snapshot_settings,
         }
         .run(namespaces);
+        // A writer rewrites the snapshots boot found missing or stale.
+        let deletion_snapshots = deletion_snapshot::Writer::new(deletion_snapshot_settings);
+        if role != role::Role::Query {
+            for ns in &boot.stale_snapshots {
+                deletion_snapshots.note(ns);
+            }
+        }
         let restored_segments = boot.segments;
         #[cfg(feature = "s3")]
         let mut synced_segments = boot.synced;
@@ -2856,6 +2890,8 @@ impl AppState {
             synced_segments,
             #[cfg(feature = "s3")]
             synced_deletion_vectors: Mutex::new(std::collections::HashSet::new()),
+            deletion_snapshots,
+            namespace_loads: Mutex::new(HashMap::new()),
             #[cfg(feature = "s3")]
             uploading_segments: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "s3")]
@@ -3972,23 +4008,25 @@ impl AppState {
             return Ok(());
         }
         self.manifest_follow.note_stored_version(ns, stored);
+        // One load of `ns` at a time (#858): concurrent first searches and
+        // the refresher wait for the one already reading the deletes, then
+        // find the namespace current below and return.
+        let load_lock = self.namespace_load_lock(ns);
+        let _loading = load_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let local = self.indexer.manifest_version(ns);
+        if local.is_some_and(|local| local >= stored) {
+            self.manifest_follow.confirm(ns, stored, observed_at);
+            return Ok(());
+        }
         let Some(mut manifest) = self.controller.lock().unwrap().try_manifest_cloned(ns)? else {
             return Ok(());
         };
         let version = manifest.version;
-        if self
-            .indexer
-            .manifest_version(ns)
-            .is_none_or(|local| local < version)
-        {
-            kosha_core::deletes::hydrate(&mut manifest, |segment, vector| {
-                let path = vector.path(ns, segment)?;
-                #[cfg(feature = "s3")]
-                if let Some(ref s3) = self.s3_storage {
-                    return s3.read(&path);
-                }
-                Ok(std::fs::read(self.data_dir.join(path))?)
-            })?;
+        if local.is_none_or(|local| local < version) {
+            self.hydrate_deletes(ns, &mut manifest)?;
+            if local.is_none() {
+                self.metrics.record_namespace_load();
+            }
             if warm {
                 self.prewarm_followed_manifest(ns, &manifest);
             }
@@ -4225,6 +4263,7 @@ impl AppState {
         }
         self.maintain_namespace_centroids(ns, &manifest);
         self.indexer.restore_manifest(ns.clone(), manifest);
+        self.note_deletion_snapshot(ns);
         Ok(())
     }
 
@@ -4784,6 +4823,7 @@ impl AppState {
                     // acknowledged locally (WAL not reclaimed).
                     fail::fail_point!("publish.after_cas_before_ack");
                     self.indexer.acknowledge_manifest(ns, &manifest)?;
+                    self.note_deletion_snapshot(ns);
                     self.publication_lag
                         .published(ns, snapshot_at, self.publication_behind(ns));
                     self.maintain_namespace_centroids(ns, &manifest);
@@ -8425,6 +8465,7 @@ fn main() {
     }
     state.spawn_writer_lease_renewer();
     state.spawn_manifest_refresher();
+    state.spawn_deletion_snapshot_writer();
     state.spawn_local_gc();
     state.spawn_cache_evictor();
     state.spawn_deletion_purge(deletion_purge_settings);
@@ -17725,6 +17766,100 @@ mod tests {
     fn stats_json(state: &AppState) -> serde_json::Value {
         let response = handle_stats(state);
         serde_json::from_str(&response[response.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+    }
+
+    /// #858: a lazy query replica holds nothing until the first search. A
+    /// burst of first searches, racing the refresher, loads the namespace
+    /// once, deletes from the writer's deletion snapshot and none from
+    /// their own objects, and no search ever counts a deleted document.
+    #[test]
+    fn searches_racing_a_lazy_namespace_load_share_one_load_and_see_every_delete() {
+        let store = outage_store();
+        let ns = NamespaceId("tenant/lazy-load".into());
+        let (ingest, query) = ingest_and_query(&store, Some(Duration::from_secs(3600)));
+        let segments = 2 * deletion_snapshot::DEFAULT_MIN_VECTORS;
+        for i in 0..segments {
+            let (keep, drop) = (format!("k{i}"), format!("x{i}"));
+            ingest
+                .indexer
+                .index_documents(
+                    ns.clone(),
+                    [keep, drop]
+                        .into_iter()
+                        .map(|id| Document {
+                            fields: vec![
+                                Field::keyword("id", id.clone()),
+                                Field::text("text", "hello lazy"),
+                            ],
+                            id: DocumentId(id),
+                        })
+                        .collect(),
+                )
+                .unwrap();
+            ingest.indexer.flush_namespace(&ns).unwrap();
+        }
+        ingest.publish_namespace(&ns).unwrap();
+        for i in 0..segments {
+            let manifest = ingest.indexer.manifest_cloned(&ns).unwrap();
+            let clause: kosha_core::FilterClause =
+                serde_json::from_value(serde_json::json!({"term": {"id": format!("x{i}")}}))
+                    .unwrap();
+            assert_eq!(
+                ingest
+                    .indexer
+                    .delete_by_query(&ns, &manifest, &clause)
+                    .unwrap(),
+                1
+            );
+        }
+        ingest.publish_namespace(&ns).unwrap();
+        let published = store.manifest_cloned(&ns).unwrap();
+        assert_eq!(published.deletion_vectors.len(), segments);
+        assert_eq!(ingest.write_due_deletion_snapshots(true), 1);
+        assert!(ingest
+            .data_dir
+            .join(kosha_core::deletes::snapshot_path(&ns))
+            .exists());
+        // Unchanged deletes are not rewritten.
+        ingest.note_deletion_snapshot(&ns);
+        assert_eq!(ingest.write_due_deletion_snapshots(true), 0);
+
+        assert!(query.indexer.manifest_version(&ns).is_none(), "lazy");
+        let query = Arc::new(query);
+        let start = Arc::new(std::sync::Barrier::new(17));
+        let mut threads = Vec::new();
+        for _ in 0..16 {
+            let (query, start) = (Arc::clone(&query), Arc::clone(&start));
+            threads.push(std::thread::spawn(move || {
+                start.wait();
+                total_hits(&handle_search_post(
+                    br#"{"namespace":"tenant/lazy-load","query_text":"hello","limit":100}"#,
+                    &query,
+                ))
+            }));
+        }
+        let refresher = {
+            let (query, start) = (Arc::clone(&query), Arc::clone(&start));
+            std::thread::spawn(move || {
+                start.wait();
+                query.run_manifest_refresh_tick();
+            })
+        };
+        for thread in threads {
+            assert_eq!(
+                thread.join().unwrap(),
+                segments as u64,
+                "a search counted a deleted document"
+            );
+        }
+        refresher.join().unwrap();
+
+        assert_eq!(query.indexer.manifest_version(&ns), Some(published.version));
+        assert_eq!(
+            query.metrics.deletion_load_counts(),
+            (segments as u64, 0, 1),
+            "(from snapshot, read on their own, loads)"
+        );
     }
 
     /// #232 acceptance (a): docs indexed and flushed through the ingest pod
