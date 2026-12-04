@@ -7,6 +7,13 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.7.1]
+
+### Changed
+
+- `path_hierarchy` is listed among the analyzers a text field may use
+  (#721).
+
 ## [1.7.0]
 
 Phase T OpenSearch application compatibility.
