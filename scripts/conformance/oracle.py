@@ -293,14 +293,16 @@ class Oracle:
         return out
 
 
-def _sort_value(doc: Doc, field: str):
+def _sort_value(doc: Doc, field: str, descending: bool = False):
     vals = doc.values(field)
     if not vals:
-        return (0, "")  # missing sorts first ascending, as Kosha does today
-    kind, val = vals[0]
-    if kind in NUMERIC_TYPES:  # ES-correct: numeric fields sort numerically
-        return (1, _parse_num(val, kind))
-    return (1, val)
+        return (0, "")  # missing: first ascending unless the sort says `missing`
+    keys = [
+        (1, _parse_num(val, kind)) if kind in NUMERIC_TYPES else (1, val)  # numbers sort numerically
+        for kind, val in vals
+    ]
+    # A multi-valued field: smallest ascending, largest descending (ES's default `mode`).
+    return max(keys) if descending else min(keys)
 
 
 class _Desc:
@@ -328,7 +330,12 @@ def sort_key(hit, sort: List[Dict]):
         elif field == "_id":
             v = doc_id
         else:
-            v = _sort_value(doc, field)
+            v = _sort_value(doc, field, order.get("order") == "desc")
+            # `missing: _first` / `_last` place a missing value in either order.
+            placement = 1
+            if v == (0, "") and order.get("missing") in ("_first", "_last"):
+                placement = 0 if order["missing"] == "_first" else 2
+            key.append(placement)
         key.append(_Desc(v) if order.get("order") == "desc" else v)
     key.append(doc_id)
     return tuple(key)
