@@ -2463,6 +2463,7 @@ dependencies = [
 name = "kosha-core"
 version = "0.5.3"
 dependencies = [
+ "base64 0.22.1",
  "jiff",
  "regex",
  "roaring",
