@@ -97,6 +97,9 @@ mod org_admin;
 mod posting_presence_tests;
 mod posting_spans;
 mod public_url;
+#[cfg(all(test, feature = "s3"))]
+mod publish_backlog_tests;
+mod publish_lag;
 mod query_pool;
 mod rerank;
 mod role;
@@ -129,6 +132,8 @@ mod span_writes;
 mod tenant_key_admin;
 mod tenant_limits;
 mod unindexed;
+#[cfg(feature = "s3")]
+mod upload_gate;
 mod usage;
 mod usage_reconcile;
 #[cfg(test)]
@@ -288,6 +293,19 @@ struct AppState {
     /// the manifest on every publish.
     #[cfg(feature = "s3")]
     synced_deletion_vectors: Mutex<std::collections::HashSet<String>>,
+    /// Segments (`synced_segments` keys) an upload is running for, so two
+    /// publications of a namespace (one uploading ahead of its lock, one
+    /// holding it) never upload the same segment twice. Paired with
+    /// `segment_uploaded`, signalled whenever a claim is released.
+    #[cfg(feature = "s3")]
+    uploading_segments: Mutex<std::collections::HashSet<(NamespaceId, kosha_core::SegmentId)>>,
+    #[cfg(feature = "s3")]
+    segment_uploaded: std::sync::Condvar,
+    /// Keeps segment uploads (which run ahead of the publication lock) and
+    /// the erasure of a deleted namespace's, branch's or tenant's prefix
+    /// apart. See [`upload_gate`].
+    #[cfg(feature = "s3")]
+    upload_gate: upload_gate::UploadGate,
     /// Segments currently being hydrated from S3, keyed by local segment
     /// path. Guards against every concurrent request against a cold
     /// namespace independently re-fetching the same segments — see
@@ -340,6 +358,14 @@ struct AppState {
     /// Namespaces waiting for a background flush and publication (#785),
     /// drained by `KOSHA_FLUSH_WORKERS` threads.
     flush_queue: bg_flush::FlushQueue,
+    /// How far each namespace's publication trails this writer's
+    /// acknowledged writes, and the bound writes are refused past
+    /// (`KOSHA_MAX_PUBLICATION_LAG_MS`). See [`publish_lag`].
+    publication_lag: publish_lag::PublicationLag,
+    /// Aggregated WARNs: strong reads served without the writer's tail,
+    /// writes refused for publication lag.
+    consistency_fallbacks: publish_lag::ThrottledWarn,
+    publication_refusals: publish_lag::ThrottledWarn,
     /// Ceiling on concurrent `/search` executions
     /// (`KOSHA_MAX_CONCURRENT_SEARCHES`, default 8). Complements the
     /// searcher's own live-bytes admission gate (`kosha_query::MemoryLedger`):
@@ -1448,6 +1474,32 @@ fn segments_needing_sync<'a>(
         .collect()
 }
 
+/// The error of an upload refused because the namespace's own prefix (or
+/// its tenant's) was erased after its manifest snapshot was taken
+/// ([`upload_gate::UploadGate`]): a delete of it won the race. A conflict,
+/// so callers answer the retryable 409; a retry finds the namespace gone or
+/// its new incarnation.
+#[cfg(feature = "s3")]
+fn erased_during_upload(ns: &NamespaceId, manifest: &kosha_core::Manifest) -> KoshaError {
+    eprintln!(
+        "WARN: publication of namespace {} not uploaded: its storage prefix was erased (a \
+         delete of it or its tenant) after the publication took its snapshot",
+        ns.0
+    );
+    KoshaError::ManifestConflict {
+        namespace: ns.clone(),
+        expected: manifest.version,
+        actual: None,
+    }
+}
+
+/// What [`AppState::upload_manifest_segments`] takes from before the
+/// snapshot it uploads: an upload-gate ticket with S3, nothing without.
+#[cfg(feature = "s3")]
+type UploadTicket<'a> = upload_gate::Ticket<'a>;
+#[cfg(not(feature = "s3"))]
+type UploadTicket<'a> = std::marker::PhantomData<&'a ()>;
+
 /// `synced_segments` key: the segment's *home* namespace and id, so a
 /// branch and its parent share one durability record per object (#208).
 #[cfg(feature = "s3")]
@@ -1594,6 +1646,15 @@ fn sync_segment_dir_to_s3(
     data_dir: &Path,
     seg_dir: &Path,
 ) -> Result<(), String> {
+    let rel = complete_segment_rel_dir(data_dir, seg_dir)?;
+    s3.sync_segment_dir(Path::new(&rel))
+        .map_err(|e| format!("S3 upload of segment {rel} failed: {e}"))
+}
+
+/// `seg_dir` relative to `data_dir`, if it holds a complete segment
+/// locally; the error names what is missing.
+#[cfg(feature = "s3")]
+fn complete_segment_rel_dir(data_dir: &Path, seg_dir: &Path) -> Result<String, String> {
     let rel = seg_dir
         .strip_prefix(data_dir)
         .unwrap_or(seg_dir)
@@ -1619,8 +1680,7 @@ fn sync_segment_dir_to_s3(
             "segment {rel} is missing tier posting files locally"
         ));
     }
-    s3.sync_segment_dir(Path::new(&rel))
-        .map_err(|e| format!("S3 upload of segment {rel} failed: {e}"))
+    Ok(rel)
 }
 
 /// Parts the environment normally decides, supplied directly (tests).
@@ -2539,6 +2599,12 @@ impl AppState {
             #[cfg(feature = "s3")]
             synced_deletion_vectors: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "s3")]
+            uploading_segments: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "s3")]
+            segment_uploaded: std::sync::Condvar::new(),
+            #[cfg(feature = "s3")]
+            upload_gate: upload_gate::UploadGate::default(),
+            #[cfg(feature = "s3")]
             in_flight_segments: Mutex::new(HashMap::new()),
             // Each hydration operation can itself fan out up to
             // `hydrate_concurrency` (default 16) concurrent S3 GETs, so a
@@ -2571,6 +2637,13 @@ impl AppState {
                 span_writes::SPAN_HELD_BYTES,
             ),
             flush_queue: bg_flush::FlushQueue::default(),
+            publication_lag: publish_lag::PublicationLag::new(publish_lag::max_lag_from_env()),
+            consistency_fallbacks: publish_lag::ThrottledWarn::new(
+                "strong read(s) served without the writer's unindexed tail (consistency_fallback)",
+            ),
+            publication_refusals: publish_lag::ThrottledWarn::new(
+                "write(s) refused with 429 because the namespace's publication is behind",
+            ),
             search_semaphore: {
                 let permits = std::env::var("KOSHA_MAX_CONCURRENT_SEARCHES")
                     .ok()
@@ -2873,6 +2946,9 @@ impl AppState {
             return;
         }
         let workers = bg_flush::workers_from_env();
+        // A namespace another thread is publishing is retried after one
+        // idle-flush check interval (at least 50 ms), not spun on.
+        let retry = idle_flush_tick(flush_max_age_from_env().unwrap_or_default());
         for worker in 0..workers {
             let state = Arc::clone(self);
             state.flush_queue.note_worker_started();
@@ -2881,16 +2957,29 @@ impl AppState {
                 .spawn(move || loop {
                     let (ns, pass) = state.flush_queue.pop();
                     let outcome = match pass {
-                        bg_flush::Pass::Flush => flush_and_publish_namespace(&state, &ns),
+                        bg_flush::Pass::Flush => flush_and_publish(&state, &ns, false),
                         bg_flush::Pass::Publish => state
-                            .publish_namespace(&ns)
+                            .try_publish_namespace(&ns)
                             .map_err(|e| publication_error("publication failed", &e)),
                     };
-                    if let Err(error) = outcome {
+                    match outcome {
+                        Ok(true) => {}
+                        // Another thread (a write, `/flush`, a compaction)
+                        // is publishing `ns`, maybe from a snapshot older
+                        // than this pass's segment: publish again after it,
+                        // without holding this worker (shared by every
+                        // namespace) meanwhile.
+                        Ok(false) => state.flush_queue.defer(
+                            &ns,
+                            bg_flush::Pass::Publish,
+                            Instant::now() + retry,
+                        ),
                         // Still buffered and durable in the WAL: the next
                         // write past the trigger, the next publication or
                         // the idle-flush timer retries it.
-                        eprintln!("background {pass:?} of namespace {} failed: {error}", ns.0);
+                        Err(error) => {
+                            eprintln!("background {pass:?} of namespace {} failed: {error}", ns.0)
+                        }
                     }
                     state.flush_queue.done(&ns);
                 })
@@ -3818,9 +3907,25 @@ impl AppState {
 
     /// Bring a quota-checked writer up to date without waiting for a
     /// publication conflict. Rebasing keeps unpublished writes intact.
+    ///
+    /// Never waits for a running publication of `ns`: that publication's
+    /// compare-and-swap meets the newer version and rebases onto it itself,
+    /// and waiting would hold this caller (a write, `/unindexed`) for the
+    /// rest of its pass (publish wedge, 12-03). The caller then sees the
+    /// manifest as it was, as it would have had the newer version landed a
+    /// moment later.
     pub(crate) fn refresh_write_manifest(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
+        // Nothing newer stored, the common case: no lock needed.
+        let stored = self.controller.lock().unwrap().manifest_version(ns)?;
+        if stored <= self.indexer.published_version(ns) {
+            return Ok(());
+        }
         let lock = self.publication_lock(ns);
-        let _guard = lock.lock().unwrap();
+        let _guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
         let stored = self.controller.lock().unwrap().manifest_version(ns)?;
         if stored <= self.indexer.published_version(ns) {
             return Ok(());
@@ -4006,12 +4111,11 @@ impl AppState {
             .lock()
             .unwrap()
             .retain(|(cached, _)| cached != ns);
+        self.publication_lag.forget(ns);
     }
 
     fn publish_namespace(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
-        self.publish_namespace_with_fencing(ns, true, |manifest| {
-            self.upload_manifest_segments(ns, manifest)
-        })
+        self.publish_pass(ns, true, true).map(|_| ())
     }
 
     /// [`Self::publish_namespace`], unless a publication of `ns` is already
@@ -4022,42 +4126,152 @@ impl AppState {
     /// the idle-flush timer). Concurrent writers to one namespace then stop
     /// queueing behind a publication they have nothing to add to.
     fn publish_namespace_if_idle(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
-        let lock = self.publication_lock(ns);
-        let idle = match lock.try_lock() {
-            Ok(_) => true,
-            Err(std::sync::TryLockError::WouldBlock) => false,
-            Err(std::sync::TryLockError::Poisoned(_)) => true,
-        };
-        if idle {
-            self.publish_namespace(ns)
-        } else {
-            Ok(())
-        }
+        self.try_publish_namespace(ns).map(|_| ())
+    }
+
+    /// [`Self::publish_namespace`] if no publication of `ns` is running,
+    /// else `Ok(false)` at once. For a thread that serves every namespace
+    /// (the idle-flush timer, a flush worker): it must not wait out one
+    /// namespace's pass while the others' writes wait for it (publish
+    /// wedge, 12-03: a 1-document write to another namespace waited
+    /// 10 min 45 s). The caller arranges the retry: the timer keeps the
+    /// namespace due, a worker requeues it.
+    fn try_publish_namespace(&self, ns: &NamespaceId) -> Result<bool, KoshaError> {
+        self.publish_pass(ns, true, false)
     }
 
     /// Publish a compaction commit from `Role::Indexer` without taking or
     /// checking the namespace's writer lease (plain CAS + rebase, #254), so
     /// background compaction never contends with an ingest pod's writer lease.
     fn publish_namespace_unfenced(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
-        self.publish_namespace_with_fencing(ns, false, |manifest| {
-            self.upload_manifest_segments(ns, manifest)
-        })
+        self.publish_pass(ns, false, true).map(|_| ())
     }
 
+    /// Whether a publication of `ns` holds its publication lock right now.
+    fn publication_running(&self, ns: &NamespaceId) -> bool {
+        matches!(
+            self.publication_lock(ns).try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
+    /// Whether this writer's manifest of `ns` is ahead of what it last
+    /// published (an acknowledged change no other node can see yet).
+    fn publication_behind(&self, ns: &NamespaceId) -> bool {
+        match (
+            self.indexer.published_version(ns),
+            self.indexer.manifest_version(ns),
+        ) {
+            (Some(published), Some(local)) => local > published,
+            _ => false,
+        }
+    }
+
+    /// One publication of `ns` with the real upload. First, without the
+    /// publication lock, upload the segments the manifest already has that
+    /// are not in S3 yet ([`Self::upload_ahead`]); then, under the lock,
+    /// snapshot the newest manifest, upload whatever it still lacks, and
+    /// compare-and-swap it ([`Self::publish_locked`]). The time the lock is
+    /// held, which other callers may wait for, is then the remainder
+    /// written during the upload ahead, not the whole backlog. `wait:
+    /// false` returns `Ok(false)` instead of waiting for a running
+    /// publication of `ns`.
+    fn publish_pass(&self, ns: &NamespaceId, fenced: bool, wait: bool) -> Result<bool, KoshaError> {
+        if !wait && self.publication_running(ns) {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        let pending = self.note_pass_start(ns);
+        let uploading_ahead = Instant::now();
+        self.upload_ahead(ns, fenced);
+        let ahead = uploading_ahead.elapsed();
+        let lock = self.publication_lock(ns);
+        let _guard = if wait {
+            lock.lock().unwrap()
+        } else {
+            match lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            }
+        };
+        // Taken under the lock, before the snapshot the upload uses. A
+        // delete of this namespace cannot interleave (it holds this lock),
+        // but a tenant delete erases the tenant's prefix after its listed
+        // namespaces, and one known only to this writer is not listed.
+        #[cfg(feature = "s3")]
+        let ticket = self.upload_gate.ticket();
+        #[cfg(feature = "s3")]
+        let ticket = &ticket;
+        #[cfg(not(feature = "s3"))]
+        let ticket = &std::marker::PhantomData;
+        let outcome = self.publish_locked(ns, fenced, ahead, |manifest| {
+            self.upload_manifest_segments(ns, manifest, ticket)
+        });
+        if let Err(error) = &outcome {
+            self.publication_lag.failed(ns, error);
+        }
+        let elapsed = started.elapsed();
+        if elapsed > self.publication_lag.warn_after() {
+            eprintln!(
+                "WARN: publication of namespace {} took {:.1}s (over {} s; \
+                 KOSHA_MAX_PUBLICATION_LAG_MS), starting with {pending} segment(s) to upload: {}",
+                ns.0,
+                elapsed.as_secs_f64(),
+                self.publication_lag.warn_after().as_secs(),
+                match &outcome {
+                    Ok(()) => "committed".to_string(),
+                    Err(e) => format!("failed: {e}"),
+                }
+            );
+        }
+        outcome.map(|()| true)
+    }
+
+    /// Segments of `ns` to upload as a pass starts, logging the start of a
+    /// pass whose backlog is projected past the lag bound
+    /// ([`publish_lag::large_backlog`]). One count per pass, not per write.
+    fn note_pass_start(&self, ns: &NamespaceId) -> usize {
+        #[cfg(feature = "s3")]
+        if self.s3_storage.is_some() {
+            let Some(manifest) = self.indexer.manifest_shared(ns) else {
+                return 0;
+            };
+            let pending = self.count_unsynced(ns, &manifest);
+            let rate = self.publication_lag.rate(ns);
+            if publish_lag::large_backlog(pending, rate, self.publication_lag.warn_after()) {
+                println!(
+                    "publication of namespace {} starting with {pending} segment(s) not yet in S3 \
+                     (manifest version {}, published {}; last measured upload rate {})",
+                    ns.0,
+                    manifest.version,
+                    self.indexer.published_version(ns).unwrap_or_default(),
+                    rate.map_or("none yet".to_string(), |r| format!("{r:.2} segments/s"))
+                );
+            }
+            return pending;
+        }
+        let _ = ns;
+        0
+    }
+
+    /// `ticket`: [`upload_gate::UploadGate::ticket`] taken before
+    /// `manifest` was snapshotted.
     fn upload_manifest_segments(
         &self,
         ns: &NamespaceId,
         manifest: &kosha_core::Manifest,
+        ticket: &UploadTicket<'_>,
     ) -> Result<(), KoshaError> {
         #[cfg(feature = "s3")]
         if self.s3_storage.is_some() {
-            self.sync_manifest_to_s3(ns, manifest)?;
+            self.sync_manifest_to_s3(ns, manifest, ticket)?;
         }
         // The crash-point harness's in-memory bucket, when one is
         // installed on this thread; never compiled into a server.
         #[cfg(all(test, feature = "failpoints"))]
         crash_points_tests::upload_hook(&self.data_dir, ns, manifest)?;
-        let _ = (ns, manifest);
+        let _ = (ns, manifest, ticket);
         Ok(())
     }
 
@@ -4133,9 +4347,23 @@ impl AppState {
         }
     }
 
-    /// Serialize publications per namespace and use the same immutable
-    /// snapshot for object upload and manifest commit. Failed uploads never
-    /// expose a manifest; failed commits remain retryable.
+    /// Publish `ns` with a caller-supplied upload under its publication
+    /// lock, without uploading ahead (tests).
+    #[cfg(test)]
+    fn publish_namespace_with(
+        &self,
+        ns: &NamespaceId,
+        upload: impl Fn(&kosha_core::Manifest) -> Result<(), KoshaError>,
+    ) -> Result<(), KoshaError> {
+        let lock = self.publication_lock(ns);
+        let _guard = lock.lock().unwrap();
+        self.publish_locked(ns, true, Duration::ZERO, upload)
+    }
+
+    /// Use one immutable snapshot for object upload and manifest commit;
+    /// the caller holds `ns`'s publication lock, which serializes
+    /// publications per namespace. Failed uploads never expose a manifest;
+    /// failed commits remain retryable.
     ///
     /// A `ManifestConflict` means another writer committed since this
     /// writer's last publish. The remote manifest is read back, this
@@ -4148,25 +4376,19 @@ impl AppState {
     /// A writer pod presents its writer-lease token on the CAS (#254). A
     /// `Fenced` rejection is never rebased: the namespace is fenced
     /// ([`Self::fence_namespace`]) and the error returned (HTTP 503).
-    #[cfg(test)]
-    fn publish_namespace_with(
-        &self,
-        ns: &NamespaceId,
-        upload: impl Fn(&kosha_core::Manifest) -> Result<(), KoshaError>,
-    ) -> Result<(), KoshaError> {
-        self.publish_namespace_with_fencing(ns, true, upload)
-    }
-
-    fn publish_namespace_with_fencing(
+    ///
+    /// `ahead`: the time this pass spent uploading before it took the lock
+    /// (`kosha_publish_phase_seconds{phase="upload_ahead"}`).
+    fn publish_locked(
         &self,
         ns: &NamespaceId,
         fenced: bool,
+        ahead: Duration,
         upload: impl Fn(&kosha_core::Manifest) -> Result<(), KoshaError>,
     ) -> Result<(), KoshaError> {
-        let lock = self.publication_lock(ns);
-        let _guard = lock.lock().unwrap();
         let mut rebases = 0;
         loop {
+            let snapshot_at = Instant::now();
             let Some((expected_version, manifest)) = self.indexer.prepare_publication(ns)? else {
                 return Ok(());
             };
@@ -4221,6 +4443,7 @@ impl AppState {
                 Ok(()) => {
                     self.ingest_stats.published(
                         ns,
+                        ahead,
                         uploaded,
                         swapping.elapsed(),
                         manifest.segments.len(),
@@ -4229,6 +4452,8 @@ impl AppState {
                     // acknowledged locally (WAL not reclaimed).
                     fail::fail_point!("publish.after_cas_before_ack");
                     self.indexer.acknowledge_manifest(ns, &manifest)?;
+                    self.publication_lag
+                        .published(ns, snapshot_at, self.publication_behind(ns));
                     self.maintain_namespace_centroids(ns, &manifest);
                     println!(
                         "manifest published: ns={} version={} segments={} ms={:.1}",
@@ -4254,6 +4479,11 @@ impl AppState {
                     if self.rebase_write_manifest(ns, remote)?
                         == kosha_write::RebaseOutcome::Adopted
                     {
+                        self.publication_lag.published(
+                            ns,
+                            snapshot_at,
+                            self.publication_behind(ns),
+                        );
                         return Ok(());
                     }
                     if rebases > 1 {
@@ -4314,54 +4544,39 @@ impl AppState {
         Ok(())
     }
 
-    /// Upload every segment in `ns`'s current manifest that this process
-    /// hasn't already durably synced to S3.
+    /// Upload every segment of `manifest` (a snapshot of `ns` about to be
+    /// committed) that this process has not durably synced to S3, then its
+    /// deletion-vector generations. Returns only once every segment it
+    /// names is durable: one another publication of `ns` is uploading
+    /// ahead of its lock is waited for, and uploaded here if that upload
+    /// failed.
     ///
-    /// Used to upload only `manifest.segments.last()` — correct for one
-    /// flush at a time, but not under concurrent flushes: the bulk loader's
-    /// N-way concurrent batches can each trigger an auto-flush, and two
-    /// `publish_namespace` calls racing each other can both read the
-    /// manifest *after* both flushes appended, so both see the same
-    /// segment as "last" — whichever segment got superseded as "last" by a
-    /// later append before its own publish call ran was never uploaded by
-    /// anyone. This is what caused 174 of 376 segments in a real benchmark
-    /// run to exist only on the ingest node's local disk: an ingest node
-    /// loss would have been a permanent, silent loss of that data.
-    ///
-    /// Tracking exactly which segments this process has already uploaded
-    /// (`synced_segments`) and re-scanning the whole current manifest on
-    /// every publish call closes the race: whichever call runs — first,
-    /// last, concurrently with others — picks up everything still
-    /// outstanding, and steady-state (one flush at a time) still only
-    /// re-examines one new segment per call, same cost as before.
+    /// Re-scanning the whole manifest against `synced_segments` on every
+    /// publish (rather than uploading only `manifest.segments.last()`)
+    /// closes a race between concurrent flushes: whichever publication
+    /// runs picks up everything still outstanding. A benchmark run once
+    /// left 174 of 376 segments only on the ingest node's local disk
+    /// because each racing publish thought the other's segment was not its
+    /// job.
     #[cfg(feature = "s3")]
     fn sync_manifest_to_s3(
         &self,
         ns: &NamespaceId,
         manifest: &kosha_core::Manifest,
+        ticket: &upload_gate::Ticket<'_>,
     ) -> Result<(), KoshaError> {
-        let pending: Vec<kosha_core::SegmentId> = {
-            let synced = self.synced_segments.lock().unwrap();
-            segments_needing_sync(manifest, &synced, ns)
-                .into_iter()
-                .map(|e| e.segment_id.clone())
-                .collect()
-        };
         let Some(ref s3) = self.s3_storage else {
             return Ok(());
         };
-        for segment_id in pending {
-            let seg_path = manifest.segment_dir(&self.data_dir, ns, &segment_id);
-            // Only mark synced once the segment is committed (`_COMMIT`
-            // written last, #231). A partial upload must be retried by a
-            // future publish call, never treated as durable.
-            sync_segment_dir_to_s3(s3, &self.data_dir, &seg_path).map_err(KoshaError::NotFound)?;
-            self.synced_segments
-                .lock()
-                .unwrap()
-                .insert(synced_key(manifest, ns, &segment_id));
-        }
-        if let Some(ref s3) = self.s3_storage {
+        let Some(_upload) = self.upload_gate.begin(ns, ticket) else {
+            return Err(erased_during_upload(ns, manifest));
+        };
+        self.upload_unsynced_segments(ns, manifest, true)?;
+        // Deletion-vector generations of this snapshot (Phase V.1): each
+        // path is immutable, written locally by `prepare_publication`.
+        let mut paths = Vec::new();
+        {
+            let synced = self.synced_deletion_vectors.lock().unwrap();
             for (segment, vector) in &manifest.deletion_vectors {
                 // Inherited from a branch parent (#208): already durable in
                 // the parent's prefix, and not this namespace's to write.
@@ -4369,15 +4584,201 @@ impl AppState {
                     continue;
                 }
                 let path = vector.path(ns, segment)?;
-                if self.synced_deletion_vectors.lock().unwrap().contains(&path) {
-                    continue;
+                if !synced.contains(&path) {
+                    paths.push(path);
                 }
-                let bytes = std::fs::read(self.data_dir.join(&path))?;
-                s3.write(&path, &bytes)?;
-                self.synced_deletion_vectors.lock().unwrap().insert(path);
             }
         }
-        Ok(())
+        if paths.is_empty() {
+            return Ok(());
+        }
+        // An update workload supersedes documents in most unpublished
+        // segments, so a backlog brings about one new generation per
+        // segment: uploaded in one bounded window, not one PUT at a time.
+        s3.put_local_files(&paths, |i| {
+            self.synced_deletion_vectors
+                .lock()
+                .unwrap()
+                .insert(paths[i].clone());
+        })
+    }
+
+    /// Upload the segments of `manifest` not yet in S3 as one pipelined
+    /// batch ([`s3_storage::S3Storage::sync_segment_dirs`]), marking each
+    /// in `synced_segments` as soon as its `_COMMIT` lands, and returns how
+    /// many it uploaded.
+    ///
+    /// A segment another thread is uploading right now (a publication
+    /// uploading ahead while another holds the lock, or the reverse) is not
+    /// uploaded twice: with `wait`, this waits for that upload and takes
+    /// the segment over if it failed, so on `Ok` every segment of
+    /// `manifest` is durable; without, it is skipped.
+    #[cfg(feature = "s3")]
+    fn upload_unsynced_segments(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+        wait: bool,
+    ) -> Result<usize, KoshaError> {
+        type Key = (NamespaceId, kosha_core::SegmentId);
+        /// Releases this call's claims however it ends, and wakes waiters.
+        struct Claims<'a> {
+            state: &'a AppState,
+            keys: Vec<Key>,
+        }
+        impl Drop for Claims<'_> {
+            fn drop(&mut self) {
+                let mut uploading = self.state.uploading_segments.lock().unwrap();
+                for key in &self.keys {
+                    uploading.remove(key);
+                }
+                drop(uploading);
+                self.state.segment_uploaded.notify_all();
+            }
+        }
+        let Some(ref s3) = self.s3_storage else {
+            return Ok(0);
+        };
+        let mut uploaded = 0;
+        loop {
+            let pending: Vec<Key> = {
+                let synced = self.synced_segments.lock().unwrap();
+                segments_needing_sync(manifest, &synced, ns)
+                    .into_iter()
+                    .map(|e| synced_key(manifest, ns, &e.segment_id))
+                    .collect()
+            };
+            let (mine, others): (Vec<Key>, Vec<Key>) = {
+                let mut uploading = self.uploading_segments.lock().unwrap();
+                pending
+                    .into_iter()
+                    .partition(|key| uploading.insert(key.clone()))
+            };
+            let claims = Claims {
+                state: self,
+                keys: mine,
+            };
+            if !claims.keys.is_empty() {
+                let ids: Vec<kosha_core::SegmentId> =
+                    claims.keys.iter().map(|(_, id)| id.clone()).collect();
+                let mut dirs = Vec::with_capacity(ids.len());
+                let mut first_error = None;
+                let mut valid = Vec::with_capacity(ids.len());
+                for id in &ids {
+                    let dir = manifest.segment_dir(&self.data_dir, ns, id);
+                    match complete_segment_rel_dir(&self.data_dir, &dir) {
+                        Ok(rel) => {
+                            dirs.push(PathBuf::from(rel));
+                            valid.push(id);
+                        }
+                        Err(e) => {
+                            first_error.get_or_insert(KoshaError::NotFound(e));
+                        }
+                    }
+                }
+                let started = Instant::now();
+                let mut committed = 0;
+                let synced = s3.sync_segment_dirs(&dirs, |i| {
+                    // Only now: a partial upload must be retried by a later
+                    // publication, never treated as durable (#231).
+                    self.synced_segments
+                        .lock()
+                        .unwrap()
+                        .insert(synced_key(manifest, ns, valid[i]));
+                    committed += 1;
+                });
+                self.publication_lag
+                    .record_upload(ns, committed, started.elapsed());
+                uploaded += committed;
+                if let Err(e) = synced {
+                    first_error.get_or_insert(KoshaError::NotFound(format!(
+                        "S3 upload of namespace {} segments failed: {e}",
+                        ns.0
+                    )));
+                }
+                if let Some(e) = first_error {
+                    return Err(e);
+                }
+            }
+            drop(claims);
+            if !wait || others.is_empty() {
+                return Ok(uploaded);
+            }
+            let mut uploading = self.uploading_segments.lock().unwrap();
+            while others.iter().any(|key| uploading.contains(key)) {
+                uploading = self.segment_uploaded.wait(uploading).unwrap();
+            }
+            // Re-scan: anything the other upload failed is unclaimed and
+            // still unsynced, and this call uploads it.
+        }
+    }
+
+    /// Upload, without holding the publication lock, the segments of `ns`'s
+    /// current manifest that are not in S3 yet, in rounds until nothing is
+    /// left or a round finds as many new segments as the last one uploaded
+    /// (writes are producing them as fast as they upload: the pass then
+    /// commits what it has rather than chase them). Every segment is
+    /// immutable, so uploading it before the manifest that names it is
+    /// committed is safe: no manifest is ever published naming a segment
+    /// that is not durable, which `sync_manifest_to_s3` still guarantees
+    /// under the lock. A segment uploaded here and then compacted away
+    /// before any publication names it is an unreferenced prefix that
+    /// segment GC removes after `KOSHA_GC_ORPHAN_GRACE`, like an upload
+    /// whose commit failed.
+    ///
+    /// A writer that does not hold `ns`'s writer lease uploads nothing, as
+    /// the publication itself would not (#254).
+    fn upload_ahead(&self, ns: &NamespaceId, fenced: bool) {
+        #[cfg(feature = "s3")]
+        {
+            if self.s3_storage.is_none() {
+                return;
+            }
+            // Only under a live lease this writer already holds. Taking or
+            // renewing one here would hide a takeover from the
+            // publication's own check (it compares the token held before
+            // with the one it gets), so that is left to the publication.
+            if fenced && !self.writer_leases.holds_live(ns) {
+                return;
+            }
+            let mut last_round = usize::MAX;
+            loop {
+                let ticket = self.upload_gate.ticket();
+                let Some(manifest) = self.indexer.manifest_shared(ns) else {
+                    return;
+                };
+                let pending = self.count_unsynced(ns, &manifest);
+                if pending == 0 || pending >= last_round {
+                    return;
+                }
+                // A storage erasure since the snapshot: the publication,
+                // with a fresh snapshot, uploads what is still there.
+                let Some(_upload) = self.upload_gate.begin(ns, &ticket) else {
+                    return;
+                };
+                if let Err(error) = self.upload_unsynced_segments(ns, &manifest, false) {
+                    // The publication that follows uploads the same
+                    // segments under its lock and returns this error to
+                    // its caller if it persists.
+                    eprintln!(
+                        "WARN: uploading namespace {} ahead of its publication failed (the \
+                         publication retries it): {error}",
+                        ns.0
+                    );
+                    return;
+                }
+                last_round = pending;
+            }
+        }
+        #[cfg(not(feature = "s3"))]
+        let _ = (ns, fenced);
+    }
+
+    /// Segments of `manifest` (of `ns`) not yet durable in S3.
+    #[cfg(feature = "s3")]
+    fn count_unsynced(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> usize {
+        let synced = self.synced_segments.lock().unwrap();
+        segments_needing_sync(manifest, &synced, ns).len()
     }
 
     /// See [`segment_commit::REQUIRED_SEGMENT_FILES`].
@@ -8117,6 +8518,22 @@ fn namespace_segment_counts(state: &AppState) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// Seconds each namespace's publication trails this pod's acknowledged
+/// writes (`kosha_publication_lag_seconds_max`), 0 when caught up.
+fn publication_lags(state: &AppState) -> Vec<(String, f64)> {
+    let now = Instant::now();
+    state
+        .indexer
+        .namespaces()
+        .into_iter()
+        .map(|ns| {
+            let behind = state.publication_behind(&ns);
+            let lag = state.publication_lag.observe(&ns, behind, now);
+            (ns.0, lag.map_or(0.0, |d| d.as_secs_f64()))
+        })
+        .collect()
+}
+
 /// `GET /metrics`: the Prometheus text exposition of [`metrics::Metrics`],
 /// with the gauges and counters the server already keeps elsewhere read at
 /// scrape time. `KOSHA_METRICS=off` hides the route (404);
@@ -8150,6 +8567,7 @@ fn handle_metrics(state: &AppState, headers: &HashMap<String, String>) -> String
         namespace_segments: namespace_segment_counts(state),
         memory: memory::stats(),
         flush_queue_depth: state.flush_queue.len() as u64,
+        publication_lag: publication_lags(state),
     });
     format!(
         "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: {}\r\n\r\n{body}",
@@ -10502,20 +10920,33 @@ fn hydrate_replacement_segments(state: &AppState, ns: &NamespaceId) -> Result<()
 /// replay needs the flushed segments local, cut a segment from the write
 /// buffer, then publish (S3 upload + manifest CAS). The single-namespace
 /// body of `POST /flush`, shared with the idle-buffer flush timer
-/// (`spawn_idle_flush_timer`) so both take exactly the same path. `Err`
-/// carries a ready-to-send JSON error response.
+/// (`spawn_idle_flush_timer`) and the flush workers so all take the same
+/// path. `Err` carries a ready-to-send JSON error response.
 fn flush_and_publish_namespace(state: &AppState, namespace: &NamespaceId) -> Result<(), String> {
+    flush_and_publish(state, namespace, true).map(|_| ())
+}
+
+/// [`flush_and_publish_namespace`]; with `wait: false` the publication is
+/// skipped when one of the namespace is already running
+/// ([`AppState::try_publish_namespace`]), and `Ok(false)` says so: the
+/// segment is cut, and the caller publishes it later.
+fn flush_and_publish(
+    state: &AppState,
+    namespace: &NamespaceId,
+    wait: bool,
+) -> Result<bool, String> {
     // A sharded namespace (#207) flushes and publishes each shard; the
     // root itself never buffers documents.
     if let Some(shards) = state.indexer.shard_count(namespace) {
+        let mut published = true;
         for shard in kosha_core::sharding::shard_namespaces(namespace, shards) {
             if state.indexer.manifest_version(&shard).is_some()
                 || state.indexer.pending_doc_count(&shard) > 0
             {
-                flush_and_publish_namespace(state, &shard)?;
+                published &= flush_and_publish(state, &shard, wait)?;
             }
         }
-        return Ok(());
+        return Ok(published);
     }
     #[cfg(feature = "s3")]
     if state.indexer.needs_recovery_hydration(namespace) {
@@ -10535,9 +10966,12 @@ fn flush_and_publish_namespace(state: &AppState, namespace: &NamespaceId) -> Res
         .indexer
         .flush_namespace(namespace)
         .map_err(|e| api_error(ErrorCode::Internal, &format!("flush error: {e}")))?;
-    state
-        .publish_namespace(namespace)
-        .map_err(|e| publication_error("publication failed", &e))
+    let published = if wait {
+        state.publish_namespace(namespace).map(|()| true)
+    } else {
+        state.try_publish_namespace(namespace)
+    };
+    published.map_err(|e| publication_error("publication failed", &e))
 }
 
 fn handle_flush(body: &[u8], state: &AppState) -> String {
@@ -10622,11 +11056,20 @@ fn idle_flush_tick(max_age: Duration) -> Duration {
 }
 
 /// One pass of the idle-flush timer. `pending_since` remembers when each
-/// namespace was first seen with pending documents; a namespace whose
-/// pending age reaches `max_age` is flushed and published, and forgotten
-/// once empty. Returns the namespaces it flushed successfully (for tests).
-/// A failed flush is logged and retried on a later tick — its entry is kept,
-/// so it stays due.
+/// namespace was first seen with pending documents, or with a manifest
+/// ahead of its last publication (a publication that failed or was
+/// deferred left it so, and no write may come to publish it again); a
+/// namespace due for `max_age` is flushed and published, and forgotten
+/// once it is neither. Returns the namespaces it flushed and published, or
+/// handed to the flush workers (for tests).
+///
+/// This one thread serves every namespace, so it never runs or waits on
+/// one namespace's publication while the others wait for it (publish
+/// wedge, 12-03: an unrelated 1-document write waited 10 min 45 s behind
+/// a backlogged namespace's pass). With flush workers it only queues the
+/// namespace for them; without, it publishes itself but skips a namespace
+/// whose publication is already running. A skipped or failed namespace
+/// keeps its entry, so it stays due and is retried on a later tick.
 fn run_idle_flush_tick(
     state: &AppState,
     pending_since: &mut HashMap<NamespaceId, Instant>,
@@ -10637,7 +11080,8 @@ fn run_idle_flush_tick(
     let namespaces = state.indexer.namespaces();
     pending_since.retain(|ns, _| namespaces.contains(ns));
     for ns in namespaces {
-        if state.indexer.pending_doc_count(&ns) == 0 {
+        let pending = state.indexer.pending_doc_count(&ns) > 0;
+        if !pending && !state.publication_behind(&ns) {
             pending_since.remove(&ns);
             continue;
         }
@@ -10645,11 +11089,21 @@ fn run_idle_flush_tick(
         if now.saturating_duration_since(since) < max_age {
             continue;
         }
-        match flush_and_publish_namespace(state, &ns) {
-            Ok(()) => {
+        if state.flush_queue.active() {
+            if pending {
+                state.flush_queue.push(&ns);
+            } else {
+                state.flush_queue.push_publish(&ns);
+            }
+            flushed.push(ns);
+            continue;
+        }
+        match flush_and_publish(state, &ns, false) {
+            Ok(true) => {
                 pending_since.remove(&ns);
                 flushed.push(ns);
             }
+            Ok(false) => {}
             Err(error) => eprintln!("idle flush of namespace {} failed: {error}", ns.0),
         }
     }
@@ -19806,6 +20260,56 @@ mod tests {
         assert_eq!(published_segments(&state, "ns"), 2);
     }
 
+    /// Publish wedge (12-03 staging): one namespace's publication pass,
+    /// whose upload is proportional to its unpublished backlog, must not
+    /// hold the idle-flush timer that every other namespace's small writes
+    /// rely on for visibility. On main the tick blocks on the slow
+    /// namespace's publication lock (or runs its whole pass inline).
+    #[test]
+    fn idle_flush_tick_is_not_held_by_another_namespaces_publication() {
+        use std::sync::mpsc;
+        let state = Arc::new(test_state());
+        let slow = NamespaceId("slow".into());
+        index_one(&state, "slow", "s0");
+        state.indexer.flush_namespace(&slow).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let publisher = {
+            let state = Arc::clone(&state);
+            let slow = slow.clone();
+            std::thread::spawn(move || {
+                state.publish_namespace_with(&slow, |_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+            })
+        };
+        // The slow namespace's upload is running and holds its lock.
+        entered_rx.recv().unwrap();
+        index_one(&state, "slow", "s1");
+        index_one(&state, "fast", "f1");
+        let (done_tx, done_rx) = mpsc::channel();
+        {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                let mut since = HashMap::new();
+                let flushed =
+                    run_idle_flush_tick(&state, &mut since, Duration::ZERO, Instant::now());
+                let _ = done_tx.send(flushed);
+            });
+        }
+        let tick = done_rx.recv_timeout(Duration::from_secs(3));
+        let fast_published = published_segments(&state, "fast");
+        release_tx.send(()).unwrap();
+        publisher.join().unwrap().unwrap();
+        assert!(
+            tick.is_ok(),
+            "the idle-flush tick is stuck behind namespace slow's publication"
+        );
+        assert_eq!(fast_published, 1, "namespace fast was not published");
+    }
+
     /// A failed publication keeps the namespace due, so the next tick
     /// retries instead of waiting another full `max_age`.
     #[test]
@@ -19820,6 +20324,225 @@ mod tests {
         run_idle_flush_tick(&state, &mut since, max_age, t0);
         assert!(run_idle_flush_tick(&state, &mut since, max_age, t0 + max_age).is_empty());
         assert_eq!(since.get(&NamespaceId("ns".into())), Some(&t0), "still due");
+    }
+
+    /// Publish wedge (12-03): a publication that failed or was deferred
+    /// leaves the namespace's manifest ahead of its last publication with
+    /// an empty buffer, and no write may come to publish it again. The
+    /// idle-flush timer treats that as due, like a pending buffer. On main
+    /// it looked only at buffers and left the segment unpublished.
+    #[test]
+    fn idle_flush_tick_publishes_a_manifest_left_unpublished() {
+        let state = test_state();
+        let ns = NamespaceId("left".into());
+        index_one(&state, "left", "d1");
+        state.indexer.flush_namespace(&ns).unwrap();
+        assert_eq!(state.indexer.pending_doc_count(&ns), 0);
+        assert!(state.publication_behind(&ns));
+        let max_age = Duration::from_millis(1000);
+        let t0 = Instant::now();
+        let mut since = HashMap::new();
+        assert!(run_idle_flush_tick(&state, &mut since, max_age, t0).is_empty());
+        assert_eq!(
+            run_idle_flush_tick(&state, &mut since, max_age, t0 + max_age),
+            vec![ns.clone()]
+        );
+        assert_eq!(published_segments(&state, "left"), 1);
+        assert!(!state.publication_behind(&ns));
+        assert!(since.is_empty());
+    }
+
+    /// Publish wedge (12-03): a flush worker that pops a namespace another
+    /// thread is publishing must not wait out that publication. With one
+    /// busy namespace queued per worker (`KOSHA_FLUSH_WORKERS`), the next
+    /// queued namespace is still flushed and published; on main every
+    /// worker blocked on a held lock and it never was. Each held namespace
+    /// has a segment only a publication-only pass can publish: the workers
+    /// put those passes back, and publish them once the locks are released
+    /// (nothing else here would: no idle-flush timer runs, no write comes).
+    #[test]
+    fn flush_workers_skip_a_namespace_another_thread_is_publishing() {
+        let state = Arc::new(test_state());
+        let workers = bg_flush::workers_from_env().max(1);
+        let held: Vec<NamespaceId> = (0..workers)
+            .map(|i| NamespaceId(format!("held{i}")))
+            .collect();
+        let locks: Vec<_> = held
+            .iter()
+            .map(|ns| {
+                index_one(&state, &ns.0, "d");
+                state.indexer.flush_namespace(ns).unwrap();
+                assert!(state.publication_behind(ns));
+                state.publication_lock(ns)
+            })
+            .collect();
+        let guards: Vec<_> = locks.iter().map(|lock| lock.lock().unwrap()).collect();
+        state.spawn_flush_workers();
+        for ns in &held {
+            state.flush_queue.push_publish(ns);
+        }
+        index_one(&state, "free", "d");
+        state.flush_queue.push(&NamespaceId("free".into()));
+        let start = Instant::now();
+        while published_segments(&state, "free") == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "every flush worker waits on a namespace another thread is publishing"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Every worker met a held namespace and put it back.
+        let start = Instant::now();
+        while state.flush_queue.len() < workers {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the held namespaces were not deferred"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(held.iter().all(|ns| state.publication_behind(ns)));
+        drop(guards);
+        let start = Instant::now();
+        while held.iter().any(|ns| state.publication_behind(ns)) || !state.flush_queue.idle() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "a deferred namespace was never published"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for ns in &held {
+            assert_eq!(published_segments(&state, &ns.0), 1);
+        }
+    }
+
+    /// Publish wedge (12-03): a write that refreshes its manifest (storage
+    /// quota check, `/unindexed`, a retired-segment retry) must not wait
+    /// out a running publication of the namespace; that publication meets
+    /// the newer version on its compare-and-swap and rebases itself. On
+    /// main it waited for the whole pass under the publication lock.
+    #[test]
+    fn refresh_write_manifest_does_not_wait_for_a_running_publication() {
+        let state = Arc::new(test_state());
+        let ns = NamespaceId("refresh".into());
+        index_one(&state, "refresh", "d1");
+        state.indexer.flush_namespace(&ns).unwrap();
+        state.publish_namespace(&ns).unwrap();
+        // Another writer (an indexer's compaction, say) commits a newer
+        // version of the same manifest.
+        let mut newer = state
+            .controller
+            .lock()
+            .unwrap()
+            .manifest_cloned(&ns)
+            .unwrap();
+        let expected = newer.version;
+        newer.version += 1;
+        state
+            .controller
+            .lock()
+            .unwrap()
+            .compare_and_swap_manifest(&ns, expected, newer)
+            .unwrap();
+        let lock = state.publication_lock(&ns);
+        let guard = lock.lock().unwrap();
+        let refresher = {
+            let (state, ns) = (Arc::clone(&state), ns.clone());
+            std::thread::spawn(move || state.refresh_write_manifest(&ns))
+        };
+        let start = Instant::now();
+        while !refresher.is_finished() {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "the refresh waited for the publication lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        refresher.join().unwrap().unwrap();
+        drop(guard);
+        // Without a running publication it rebases as before.
+        state.refresh_write_manifest(&ns).unwrap();
+        assert_eq!(
+            state.indexer.published_version(&ns),
+            Some(expected + 1),
+            "rebased onto the newer version"
+        );
+    }
+
+    /// Publish wedge (12-03): while a namespace's publication cannot keep
+    /// up (held here, as a 26-minute upload pass held it on staging),
+    /// colliding upserts through the write handler are acknowledged only
+    /// until the oldest unpublished one passes
+    /// `KOSHA_MAX_PUBLICATION_LAG_MS`; then they get the retryable 429.
+    /// On main every write was acknowledged. Once the publication lands,
+    /// writes are accepted again.
+    #[test]
+    fn writes_are_refused_once_publication_falls_behind_the_lag_bound() {
+        use std::sync::mpsc;
+        let bound = Duration::from_millis(300);
+        let mut state = test_state();
+        state.publication_lag = publish_lag::PublicationLag::new(Some(bound));
+        let state = Arc::new(state);
+        state.spawn_flush_workers();
+        let ns = NamespaceId("hot".into());
+        let doc = |text: &str| Document {
+            id: DocumentId("d0".into()),
+            fields: vec![Field::text("text", text)],
+        };
+        index_into(&state, &ns, vec![doc("v0")]).unwrap();
+        state.indexer.flush_namespace(&ns).unwrap();
+        state.publish_namespace(&ns).unwrap();
+        assert!(!state.publication_behind(&ns));
+
+        // A publication that does not finish until released.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let publisher = {
+            let (state, ns) = (Arc::clone(&state), ns.clone());
+            std::thread::spawn(move || {
+                state.publish_namespace_with(&ns, |_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+            })
+        };
+        entered_rx.recv().unwrap();
+
+        let start = Instant::now();
+        let (mut accepted, mut refused) = (0, None);
+        while refused.is_none() && start.elapsed() < bound * 10 {
+            match index_into(&state, &ns, vec![doc(&format!("v{accepted}"))]) {
+                Ok(_) => accepted += 1,
+                Err(response) => refused = Some((response, start.elapsed())),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        release_tx.send(()).unwrap();
+        publisher.join().unwrap().unwrap();
+        let (response, at) = refused.expect("every write was acknowledged");
+        assert!(accepted > 0, "refused before the bound: {response}");
+        assert!(
+            at >= bound,
+            "refused after {at:?}, before the {bound:?} bound"
+        );
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 429"), "{response}");
+        assert!(
+            head.to_ascii_lowercase().contains("\r\nretry-after: 1\r\n"),
+            "{head}"
+        );
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["details"]["reason"], "publication_backlog", "{body}");
+        assert_eq!(body["retryable"], true, "{body}");
+
+        // The refusal queued the publication; it catches up and writes
+        // are accepted again.
+        let start = Instant::now();
+        while state.publication_behind(&ns) {
+            assert!(start.elapsed() < Duration::from_secs(10), "never caught up");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        index_into(&state, &ns, vec![doc("after")]).unwrap();
     }
 
     #[test]

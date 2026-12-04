@@ -147,6 +147,10 @@ impl AppState {
         let Some(store) = self.remote_prefix_store() else {
             return (0, None);
         };
+        // No segment upload under `prefix` lands after the erasure below,
+        // even one running ahead of the publication lock.
+        #[cfg(feature = "s3")]
+        let _erasing = self.upload_gate.erase(prefix);
         let deleted = match store.erase_prefix(prefix) {
             Ok(deleted) => deleted as u64,
             Err(e) => {
