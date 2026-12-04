@@ -24,7 +24,9 @@ pub(super) const NS: &str = "offsets-fallback";
 /// the body (plain or `aws-chunked`) and records the key; a key matching
 /// [`FakeS3::hold_puts`] waits until it is cleared. ListObjectVersions
 /// (one `null` version per object), ListMultipartUploads (always empty) and
-/// DeleteObjects serve prefix erasure. Nothing else is implemented.
+/// DeleteObjects serve prefix erasure. A request matching a
+/// [`FakeS3::fail`] fault gets the fault instead. Nothing else is
+/// implemented.
 pub(super) struct FakeS3 {
     endpoint: String,
     /// `{root}/{key}` is the object `key`.
@@ -40,6 +42,32 @@ pub(super) struct FakeS3 {
     /// GETs of a key ending with one of these suffixes answer only after
     /// the paired delay: a large object's download time.
     pub(super) slow: Arc<Mutex<Vec<(String, std::time::Duration)>>>,
+    faults: Faults,
+}
+
+/// What a faulted request gets instead of being served.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Fault {
+    /// An S3 error answer: status line and `<Code>`.
+    Status(&'static str, &'static str),
+    /// The connection is closed without an answer.
+    Reset,
+    /// A PUT that stores the object and then answers with an S3 error:
+    /// a put that landed although its answer says otherwise.
+    StoredThen(&'static str, &'static str),
+}
+
+/// `(method, key substring, fault, answers left)`.
+type Faults = Arc<Mutex<Vec<(&'static str, String, Fault, usize)>>>;
+
+/// The fault a request of `method` for `key` gets, if any, counting it.
+fn take_fault(faults: &Faults, method: &str, key: &str) -> Option<Fault> {
+    let mut faults = faults.lock().unwrap();
+    let rule = faults
+        .iter_mut()
+        .find(|(m, part, _, left)| *m == method && key.contains(part.as_str()) && *left > 0)?;
+    rule.3 -= 1;
+    Some(rule.2)
 }
 
 impl FakeS3 {
@@ -51,26 +79,29 @@ impl FakeS3 {
         let lists: Arc<Mutex<Vec<String>>> = Arc::default();
         let hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)> = Arc::default();
         let slow: Arc<Mutex<Vec<(String, std::time::Duration)>>> = Arc::default();
-        let (serve_root, serve_gets, serve_puts, serve_lists, serve_hold, serve_slow) = (
+        let faults: Faults = Arc::default();
+        let (serve_root, serve_gets, serve_puts, serve_lists, serve_hold, serve_slow, serve_faults) = (
             root.clone(),
             Arc::clone(&gets),
             Arc::clone(&puts),
             Arc::clone(&lists),
             Arc::clone(&hold),
             Arc::clone(&slow),
+            Arc::clone(&faults),
         );
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (root, gets, puts, lists, hold, slow) = (
+                let (root, gets, puts, lists, hold, slow, faults) = (
                     serve_root.clone(),
                     Arc::clone(&serve_gets),
                     Arc::clone(&serve_puts),
                     Arc::clone(&serve_lists),
                     Arc::clone(&serve_hold),
                     Arc::clone(&serve_slow),
+                    Arc::clone(&serve_faults),
                 );
                 std::thread::spawn(move || {
-                    let _ = serve_one(stream, &root, &gets, &puts, &lists, &hold, &slow);
+                    let _ = serve_one(stream, &root, &gets, &puts, &lists, &hold, &slow, &faults);
                 });
             }
         });
@@ -82,7 +113,22 @@ impl FakeS3 {
             lists,
             hold,
             slow,
+            faults,
         }
+    }
+
+    /// Drop every fault: the store recovers.
+    pub(super) fn clear_faults(&self) {
+        self.faults.lock().unwrap().clear();
+    }
+
+    /// Answer the next `times` requests of `method` whose key contains
+    /// `key` (`""`: every key; a listing's key is empty) with `fault`.
+    pub(super) fn fail(&self, method: &'static str, key: &str, fault: Fault, times: usize) {
+        self.faults
+            .lock()
+            .unwrap()
+            .push((method, key.to_string(), fault, times));
     }
 
     /// Hold every PUT whose key contains `pattern` until [`Self::release_puts`].
@@ -96,12 +142,17 @@ impl FakeS3 {
     }
 
     /// An [`AppState`] in `dir` whose S3 is this bucket.
-    pub(super) fn attach(&self, mut state: AppState) -> AppState {
+    pub(super) fn attach(&self, state: AppState) -> AppState {
+        Self::attach_at(state, &self.endpoint)
+    }
+
+    /// [`Self::attach`] to the S3 endpoint at `endpoint`.
+    fn attach_at(mut state: AppState, endpoint: &str) -> AppState {
         let cfg = s3_storage::S3Config {
             gcs: false,
             bucket: BUCKET.into(),
             prefix: String::new(),
-            endpoint: Some(self.endpoint.clone()),
+            endpoint: Some(endpoint.to_string()),
             force_path_style: true,
             access_key: Some("test".into()),
             secret_key: Some("test".into()),
@@ -116,6 +167,27 @@ impl FakeS3 {
             .block_on(s3_storage::S3Storage::new(state.data_dir.clone(), cfg))
             .unwrap();
         state.s3_storage = Some(storage);
+        state
+    }
+
+    /// [`Self::attach`] with the SDK making 2 attempts 1 ms apart, so a
+    /// test that outlasts the SDK's retries does not wait out its default
+    /// backoff (1 s base, 3 attempts).
+    pub(super) fn attach_fast_retry(&self, state: AppState) -> AppState {
+        self.attach_fast_retry_at(state, &self.endpoint)
+    }
+
+    /// [`Self::attach_fast_retry`] to the S3 endpoint at `endpoint`.
+    pub(super) fn attach_fast_retry_at(&self, state: AppState, endpoint: &str) -> AppState {
+        let mut state = Self::attach_at(state, endpoint);
+        let storage = state.s3_storage.take().unwrap();
+        state.s3_storage = Some(
+            storage.with_sdk_retry(
+                aws_sdk_s3::config::retry::RetryConfig::standard()
+                    .with_max_attempts(2)
+                    .with_initial_backoff(Duration::from_millis(1)),
+            ),
+        );
         state
     }
 
@@ -179,6 +251,7 @@ fn read_body(
     Ok(body)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_one(
     mut stream: std::net::TcpStream,
     root: &Path,
@@ -187,6 +260,7 @@ fn serve_one(
     lists: &Mutex<Vec<String>>,
     hold: &(Mutex<Option<String>>, std::sync::Condvar),
     slow: &Mutex<Vec<(String, std::time::Duration)>>,
+    faults: &Faults,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
@@ -229,6 +303,33 @@ fn serve_one(
         }
         stream.flush()
     };
+
+    match take_fault(faults, &method, &path) {
+        // Dropped unread: the client sees the connection close or reset.
+        Some(Fault::Reset) => return Ok(()),
+        Some(fault @ (Fault::Status(status, code) | Fault::StoredThen(status, code))) => {
+            if method == "PUT" || method == "POST" {
+                let body = read_body(&mut stream, &mut reader, &headers)?;
+                if matches!(fault, Fault::StoredThen(..)) {
+                    let dest = root.join(&path);
+                    fs::create_dir_all(dest.parent().unwrap())?;
+                    fs::write(&dest, &body)?;
+                }
+            }
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code>\
+                 <Message>injected</Message></Error>"
+            );
+            return respond(
+                &mut stream,
+                status,
+                "application/xml",
+                body.as_bytes(),
+                method != "HEAD",
+            );
+        }
+        None => {}
+    }
 
     if query.contains("list-type=2") {
         let prefix = query

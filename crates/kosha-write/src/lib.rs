@@ -393,8 +393,21 @@ struct FlushCoord {
     generation: u64,
     /// Set (alongside bumping `generation`) if the round that just finished
     /// failed, so waiters who piggybacked on it know not to treat it as a
-    /// silent success. Cleared at the start of the next round.
-    last_round_error: Option<String>,
+    /// silent success. Cleared at the start of the next round. Kept as an
+    /// error ([`KoshaError::replica`]) so a transient object-store failure
+    /// ([`KoshaError::StorageUnavailable`]) fails its waiters the same way.
+    last_round_error: Option<KoshaError>,
+}
+
+impl FlushCoord {
+    /// End the running round with `result` and release its waiters' wait
+    /// (the caller notifies `flush_done`).
+    fn finish_round(&mut self, result: &Result<(), KoshaError>) {
+        self.in_progress = false;
+        self.pending = false;
+        self.generation += 1;
+        self.last_round_error = result.as_ref().err().map(KoshaError::replica);
+    }
 }
 
 /// `(field name, is a late-interaction bag)`: see
@@ -2030,15 +2043,26 @@ impl Indexer {
                 break state;
             }
             drop(state);
-            self.ensure_id_index(&namespace, &handle)?;
+            // From here on the record is durable: an error says so
+            // (`after_durable`), the write may have taken effect.
+            self.ensure_id_index(&namespace, &handle)
+                .map_err(KoshaError::after_durable)?;
         };
         let applied = durable.and_then(|_| {
-            state.wal_sequence = state.wal_sequence.max(lsn);
-            // A flush may have taken a buffered copy of one of these ids
-            // meanwhile. The record is durable (replay is last-write-wins),
-            // so either publish through the upsert path or mark buffered
-            // upserts pending for the next flush pass.
-            Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)
+            let mut after_durable = || {
+                // Seam: a failure once the record is durable.
+                fail::fail_point!("write.after_durable", |_| Err(
+                    KoshaError::storage_unavailable("injected failure after the WAL append", false)
+                ));
+                state.wal_sequence = state.wal_sequence.max(lsn);
+                // A flush may have taken a buffered copy of one of these
+                // ids meanwhile. The record is durable (replay is
+                // last-write-wins), so either publish through the upsert
+                // path or mark buffered upserts pending for the next flush
+                // pass.
+                Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)
+            };
+            after_durable().map_err(KoshaError::after_durable)
         });
         let mut documents = Some(documents);
         let outcome = match applied {
@@ -2057,7 +2081,8 @@ impl Indexer {
             (Some(needs_flush), _) => Ok((count, needs_flush)),
             // Out of `inflight` first: the upsert path drains it.
             (None, documents) => Ok((
-                self.upsert_documents(namespace, documents.unwrap_or_default(), false)?,
+                self.upsert_documents(namespace, documents.unwrap_or_default(), false)
+                    .map_err(KoshaError::after_durable)?,
                 false,
             )),
         }
@@ -2457,12 +2482,21 @@ impl Indexer {
                     .unwrap();
                 // The round we piggybacked on might have failed -- we can't
                 // just claim success on its behalf. KoshaError isn't Clone,
-                // so reconstruct an equivalent I/O error from its message
-                // rather than silently swallowing the failure.
+                // so reconstruct an equivalent error from it rather than
+                // silently swallowing the failure: a transient store failure
+                // stays one (the API's retryable 503), anything else is an
+                // I/O error with its message.
                 return match &coord.last_round_error {
                     None => Ok(()),
-                    Some(msg) => Err(KoshaError::Io(std::io::Error::other(format!(
-                        "flush failed for a coalesced round: {msg}"
+                    Some(KoshaError::StorageUnavailable {
+                        message,
+                        maybe_applied,
+                    }) => Err(KoshaError::storage_unavailable(
+                        format!("flush failed for a coalesced round: {message}"),
+                        *maybe_applied,
+                    )),
+                    Some(e) => Err(KoshaError::Io(std::io::Error::other(format!(
+                        "flush failed for a coalesced round: {e}"
                     )))),
                 };
             }
@@ -2482,10 +2516,7 @@ impl Indexer {
                 drop(coord);
                 continue;
             }
-            coord.in_progress = false;
-            coord.pending = false;
-            coord.generation += 1;
-            coord.last_round_error = result.as_ref().err().map(|e| e.to_string());
+            coord.finish_round(&result);
             drop(coord);
             handle.flush_done.notify_all();
             return result;
@@ -2557,6 +2588,12 @@ impl Indexer {
             self.wal.clear_through(namespace, checkpoint)?;
         }
         Ok(())
+    }
+
+    /// Block until every stripe's WAL frontier covers what it resolved, so
+    /// a reader of the stream (an indexer pod) sees it. For tests and tools.
+    pub fn sync_wal_frontier(&self) -> Result<(), KoshaError> {
+        self.wal.sync_frontier()
     }
 
     /// The origin UUID of this indexer's primary WAL stripe (the sole WAL
@@ -7193,18 +7230,24 @@ mod tests {
         backend.fail_next_puts(1);
         idx.acknowledge_manifest(&ns, &published).unwrap();
         assert!(
-            backend.keys().iter().any(|k| k.ends_with(".bin")),
+            backend
+                .keys()
+                .iter()
+                .any(|k| crate::object_wal::is_group_object(k)),
             "the WAL object is kept for a later reclamation"
         );
         // The next publish reclaims it.
         idx.acknowledge_manifest(&ns, &published).unwrap();
-        assert!(!backend.keys().iter().any(|k| k.ends_with(".bin")));
+        assert!(!backend
+            .keys()
+            .iter()
+            .any(|k| crate::object_wal::is_group_object(k)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn object_wal_recovers_acked_writes_after_losing_the_data_dir() {
-        use crate::object_wal::{MemoryObjectBackend, ObjectWalStore};
+        use crate::object_wal::{MemoryObjectBackend, ObjectWalStore, WalObjectBackend};
         let backend = MemoryObjectBackend::new();
         let store = || -> Arc<dyn wal::WalStore> {
             Arc::new(ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0").unwrap())
@@ -7259,8 +7302,18 @@ mod tests {
         let docs: u32 = manifest.segments.iter().map(|s| s.doc_count).sum();
         assert_eq!(docs, 3);
         idx.acknowledge_manifest(&ns, &manifest).unwrap();
+        // Every object with records is reclaimed. What is left is the
+        // record-less seal the restarted writer put above everything it
+        // listed (`WalWriter::open`); a later checkpoint past it reclaims it.
+        let left: Vec<String> = backend
+            .keys()
+            .into_iter()
+            .filter(|k| crate::object_wal::is_group_object(k))
+            .collect();
+        assert_eq!(left.len(), 1, "{:?}", backend.keys());
+        let seal = backend.get(&left[0]).unwrap().unwrap();
         assert!(
-            !backend.keys().iter().any(|k| k.ends_with(".bin")),
+            wal::decode_wal_file(&seal, 0).unwrap().0.is_empty(),
             "objects at or below the published checkpoint are reclaimed: {:?}",
             backend.keys()
         );
@@ -7955,6 +8008,59 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(2))
             .expect("piggybacked flush_namespace never returned after its round finished");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A waiter on a round that failed transiently in the object store
+    /// fails the same way ([`KoshaError::StorageUnavailable`], the API's
+    /// retryable 503), outcome included; any other failure stays an I/O
+    /// error.
+    #[test]
+    fn a_coalesced_flush_waiter_keeps_a_transient_store_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-flush-piggyback-transient-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let idx = std::sync::Arc::new(Indexer::new(dir.clone()));
+        let handle = idx.ns_handle(&ns);
+        for (failure, transient) in [
+            (
+                KoshaError::storage_unavailable("S3 put_object: SlowDown", false),
+                true,
+            ),
+            (std::io::Error::other("disk full").into(), false),
+        ] {
+            handle.flush_coord.lock().unwrap().in_progress = true;
+            let waiter = {
+                let (idx, ns) = (idx.clone(), ns.clone());
+                std::thread::spawn(move || idx.flush_namespace(&ns))
+            };
+            // Wait until the waiter has registered on the round.
+            while !handle.flush_coord.lock().unwrap().pending {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            handle
+                .flush_coord
+                .lock()
+                .unwrap()
+                .finish_round(&Err(failure));
+            handle.flush_done.notify_all();
+            let err = waiter.join().unwrap().unwrap_err();
+            assert_eq!(
+                matches!(
+                    err,
+                    KoshaError::StorageUnavailable {
+                        maybe_applied: false,
+                        ..
+                    }
+                ),
+                transient,
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("coalesced round"), "{err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
