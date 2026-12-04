@@ -44,7 +44,7 @@ it, segments stay on local disk under `KOSHA_DATA_DIR`. Read in `S3Config::from_
 | `KOSHA_S3_FORCE_PATH_STYLE` | Path-style URLs (`endpoint/bucket/key`), needed by MinIO. `1`, `true` or `yes` turn it on; any other value turns it off | on when an endpoint is set, otherwise off | flag |
 | `KOSHA_S3_ACCESS_KEY` | Static access key. Falls back to `AWS_ACCESS_KEY_ID`, then the AWS SDK default credential chain | unset | string |
 | `KOSHA_S3_SECRET_KEY` | Static secret key. Falls back to `AWS_SECRET_ACCESS_KEY` | unset | string |
-| `KOSHA_UPLOAD_CONCURRENCY` | Files of one segment uploaded in parallel (`upload_concurrency`) | `16` | files |
+| `KOSHA_UPLOAD_CONCURRENCY` | Segment files uploaded in parallel by one publication (`upload_concurrency`). A publication with several segments to upload shares this window across them, and the bytes in flight never exceed its largest segment | `16` | files |
 | `KOSHA_DATA_DIR` | Local directory for segments, the WAL and the read-through cache. Also read by `migrate` | `/var/lib/kosha/data` | path |
 | `KOSHA_CACHE_DIR` | Accepted for older deployment overlays but **ignored**: segments always live in `KOSHA_DATA_DIR`. A different value only logs a warning | unset | path |
 
@@ -326,6 +326,7 @@ Read once in `crates/kosha-query/src/lib.rs`.
 | `KOSHA_TAIL_FETCH_TIMEOUT_MS` | Query pods: timeout of the fetch of the ingest pod's unindexed tail for a strong search (#255) | `10000` | ms |
 | `KOSHA_MAX_UNINDEXED_BYTES` | Per-namespace cap on acknowledged but unindexed writes; past it `/index` and `/replace` return 429 with `retry-after` (#255), unless the write sets `"disable_backpressure": true` (#819). `0` disables | `2147483648` (2 GiB) | bytes |
 | `KOSHA_MAX_UNINDEXED_DOCS` | Per-namespace cap on unindexed documents, as above (#255) | unset | documents |
+| `KOSHA_MAX_PUBLICATION_LAG_MS` | Writer pods: bound on how far a namespace's published manifest may trail the writes this pod acknowledged. Past it, `/index` and `/replace` to that namespace return the same retryable 429 (`details.reason: "publication_backlog"`, `retry-after: 1`) and the namespace is queued for publication. A namespace is past the bound when its oldest unpublished change is older than this, or when its segments not yet in S3 would take longer than this to upload at the rate its last upload achieved. The default is the SDKs' per-attempt request timeout (30 s, `clients/conformance/RETRY.md`): `flush()` waits for the whole backlog to publish, so it stays inside one attempt. A publication pass that takes longer than this logs a WARN whether or not the bound is on. `0` disables the refusal | `30000` | milliseconds |
 
 ## Warmup
 

@@ -20,14 +20,21 @@ pub(super) const NS: &str = "offsets-fallback";
 /// Path-style S3 that serves GetObject / HeadObject from a directory, 404s
 /// (`NoSuchKey`) anything absent, and records every key it was asked for.
 /// ListObjectsV2 returns the matching keys in pages of at most 1,000, like S3
-/// (`continuation-token` is the index of the next key). Nothing else is
-/// implemented: the search path needs nothing else.
+/// (`continuation-token` is the index of the next key). PutObject stores
+/// the body (plain or `aws-chunked`) and records the key; a key matching
+/// [`FakeS3::hold_puts`] waits until it is cleared. ListObjectVersions
+/// (one `null` version per object), ListMultipartUploads (always empty) and
+/// DeleteObjects serve prefix erasure. Nothing else is implemented.
 pub(super) struct FakeS3 {
     endpoint: String,
     /// `{root}/{key}` is the object `key`.
     pub(super) root: PathBuf,
     /// Every key fetched with GET, in order.
     pub(super) gets: Arc<Mutex<Vec<String>>>,
+    /// Every key stored with PUT, in completion order.
+    pub(super) puts: Arc<Mutex<Vec<String>>>,
+    /// PUTs of keys containing this wait while it is set.
+    hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
     /// GETs of a key ending with one of these suffixes answer only after
     /// the paired delay: a large object's download time.
     pub(super) slow: Arc<Mutex<Vec<(String, std::time::Duration)>>>,
@@ -38,18 +45,27 @@ impl FakeS3 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let gets: Arc<Mutex<Vec<String>>> = Arc::default();
+        let puts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)> = Arc::default();
         let slow: Arc<Mutex<Vec<(String, std::time::Duration)>>> = Arc::default();
-        let (serve_root, serve_gets, serve_slow) =
-            (root.clone(), Arc::clone(&gets), Arc::clone(&slow));
+        let (serve_root, serve_gets, serve_puts, serve_hold, serve_slow) = (
+            root.clone(),
+            Arc::clone(&gets),
+            Arc::clone(&puts),
+            Arc::clone(&hold),
+            Arc::clone(&slow),
+        );
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (root, gets, slow) = (
+                let (root, gets, puts, hold, slow) = (
                     serve_root.clone(),
                     Arc::clone(&serve_gets),
+                    Arc::clone(&serve_puts),
+                    Arc::clone(&serve_hold),
                     Arc::clone(&serve_slow),
                 );
                 std::thread::spawn(move || {
-                    let _ = serve_one(stream, &root, &gets, &slow);
+                    let _ = serve_one(stream, &root, &gets, &puts, &hold, &slow);
                 });
             }
         });
@@ -57,8 +73,44 @@ impl FakeS3 {
             endpoint,
             root,
             gets,
+            puts,
+            hold,
             slow,
         }
+    }
+
+    /// Hold every PUT whose key contains `pattern` until [`Self::release_puts`].
+    pub(super) fn hold_puts(&self, pattern: &str) {
+        *self.hold.0.lock().unwrap() = Some(pattern.to_string());
+    }
+
+    pub(super) fn release_puts(&self) {
+        *self.hold.0.lock().unwrap() = None;
+        self.hold.1.notify_all();
+    }
+
+    /// An [`AppState`] in `dir` whose S3 is this bucket.
+    pub(super) fn attach(&self, mut state: AppState) -> AppState {
+        let cfg = s3_storage::S3Config {
+            gcs: false,
+            bucket: BUCKET.into(),
+            prefix: String::new(),
+            endpoint: Some(self.endpoint.clone()),
+            force_path_style: true,
+            access_key: Some("test".into()),
+            secret_key: Some("test".into()),
+            region: Some("us-east-1".into()),
+            sse: Default::default(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let storage = rt
+            .block_on(s3_storage::S3Storage::new(state.data_dir.clone(), cfg))
+            .unwrap();
+        state.s3_storage = Some(storage);
+        state
     }
 
     fn object_path(&self, key: &str) -> PathBuf {
@@ -77,19 +129,69 @@ impl FakeS3 {
     }
 }
 
+/// An `aws-chunked` body's payload: `{hex size}[;ext]\r\n{data}\r\n`
+/// frames up to a zero-size one, then trailers.
+fn decode_aws_chunked(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(end) = body[at..].windows(2).position(|w| w == b"\r\n") {
+        let line = String::from_utf8_lossy(&body[at..at + end]).into_owned();
+        let size =
+            usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        at += end + 2;
+        if size == 0 {
+            break;
+        }
+        out.extend_from_slice(&body[at..(at + size).min(body.len())]);
+        at += size + 2;
+    }
+    out
+}
+
+/// A request body: `content-length` bytes, `aws-chunked` framing removed,
+/// after answering `Expect: 100-continue`.
+fn read_body(
+    stream: &mut std::net::TcpStream,
+    reader: &mut BufReader<std::net::TcpStream>,
+    headers: &HashMap<String, String>,
+) -> std::io::Result<Vec<u8>> {
+    if headers
+        .get("expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+    {
+        write!(stream, "HTTP/1.1 100 Continue\r\n\r\n")?;
+    }
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    std::io::Read::read_exact(reader, &mut body)?;
+    if headers.contains_key("x-amz-decoded-content-length") {
+        body = decode_aws_chunked(&body);
+    }
+    Ok(body)
+}
+
 fn serve_one(
     mut stream: std::net::TcpStream,
     root: &Path,
     gets: &Mutex<Vec<String>>,
+    puts: &Mutex<Vec<String>>,
+    hold: &(Mutex<Option<String>>, std::sync::Condvar),
     slow: &Mutex<Vec<(String, std::time::Duration)>>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
+    let mut headers: HashMap<String, String> = HashMap::new();
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 || header == "\r\n" {
             break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
         }
     }
     let mut parts = request_line.split_whitespace();
@@ -173,6 +275,97 @@ fn serve_one(
             body.as_bytes(),
             true,
         );
+    }
+
+    let query_has = |name: &str| {
+        query
+            .split('&')
+            .any(|kv| kv == name || kv.starts_with(&format!("{name}=")))
+    };
+    let list_prefix = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("prefix="))
+        .unwrap_or("")
+        .replace("%2F", "/");
+    if method == "GET" && query_has("versions") {
+        let mut versions = String::new();
+        for entry in walk(root) {
+            let key = entry
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            if key.starts_with(&list_prefix) {
+                let size = fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
+                versions.push_str(&format!(
+                    "<Version><Key>{key}</Key><VersionId>null</VersionId>\
+                     <IsLatest>true</IsLatest><Size>{size}</Size></Version>"
+                ));
+            }
+        }
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult><Name>{BUCKET}</Name>\
+             <Prefix>{list_prefix}</Prefix><IsTruncated>false</IsTruncated>{versions}\
+             </ListVersionsResult>"
+        );
+        return respond(
+            &mut stream,
+            "200 OK",
+            "application/xml",
+            body.as_bytes(),
+            true,
+        );
+    }
+    if method == "GET" && query_has("uploads") {
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListMultipartUploadsResult>\
+             <Bucket>{BUCKET}</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"
+        );
+        return respond(
+            &mut stream,
+            "200 OK",
+            "application/xml",
+            body.as_bytes(),
+            true,
+        );
+    }
+    if method == "POST" && query_has("delete") {
+        let body = read_body(&mut stream, &mut reader, &headers)?;
+        let text = String::from_utf8_lossy(&body);
+        let mut deleted = String::new();
+        for part in text.split("<Key>").skip(1) {
+            let key = part.split("</Key>").next().unwrap_or("");
+            let _ = fs::remove_file(root.join(key));
+            deleted.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+        }
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult>{deleted}</DeleteResult>"
+        );
+        return respond(
+            &mut stream,
+            "200 OK",
+            "application/xml",
+            body.as_bytes(),
+            true,
+        );
+    }
+    if method == "PUT" {
+        let body = read_body(&mut stream, &mut reader, &headers)?;
+        {
+            let mut held = hold.0.lock().unwrap();
+            while held.as_deref().is_some_and(|p| path.contains(p)) {
+                held = hold.1.wait(held).unwrap();
+            }
+        }
+        let dest = root.join(&path);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::write(&dest, &body)?;
+        puts.lock().unwrap().push(path.clone());
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\netag: \"fake\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )?;
+        return stream.flush();
     }
 
     let send_body = method != "HEAD";
@@ -286,26 +479,7 @@ fn cold_query_node(s3: &FakeS3, manifest: kosha_core::Manifest) -> AppState {
 
 /// [`cold_query_node`] for namespace `ns`.
 pub(super) fn cold_node(s3: &FakeS3, ns: &str, manifest: kosha_core::Manifest) -> AppState {
-    let mut state = AppState::new(temp_dir("query"));
-    let cfg = s3_storage::S3Config {
-        gcs: false,
-        bucket: BUCKET.into(),
-        prefix: String::new(),
-        endpoint: Some(s3.endpoint.clone()),
-        force_path_style: true,
-        access_key: Some("test".into()),
-        secret_key: Some("test".into()),
-        region: Some("us-east-1".into()),
-        sse: Default::default(),
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let storage = rt
-        .block_on(s3_storage::S3Storage::new(state.data_dir.clone(), cfg))
-        .unwrap();
-    state.s3_storage = Some(storage);
+    let state = s3.attach(AppState::new(temp_dir("query")));
     state
         .indexer
         .restore_manifest(NamespaceId(ns.into()), manifest);

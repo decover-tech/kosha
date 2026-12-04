@@ -978,34 +978,213 @@ impl S3Storage {
     }
 
     /// Upload a locally-built segment directory and commit it (#231): every
-    /// data file first, in sorted order, then the `_COMMIT` marker last,
-    /// listing each file's size and CRC32. Only a segment whose `_COMMIT`
-    /// landed counts as durable (`segment_durability`), so a failure
-    /// partway through leaves a prefix that reconciliation will re-upload.
-    /// The marker is also written locally, so this node's later
-    /// verification sees the same record S3 has.
+    /// data file first, then the `_COMMIT` marker last, listing each file's
+    /// size and CRC32. Only a segment whose `_COMMIT` landed counts as
+    /// durable (`segment_durability`), so a failure partway through leaves a
+    /// prefix that reconciliation will re-upload. The marker is also written
+    /// locally, so this node's later verification sees the same record S3
+    /// has.
     ///
     /// `logical_dir` is relative to the storage root, for example
     /// `paragraph_index_hnsw/paragraph_index_hnsw-000001`. Callers check
     /// that the directory holds a complete segment.
     pub fn sync_segment_dir(&self, logical_dir: &Path) -> Result<(), KoshaError> {
+        self.sync_segment_dirs(&[logical_dir.to_path_buf()], |_| {})
+    }
+
+    /// [`Self::sync_segment_dir`] for several segments as one pipelined
+    /// batch. The files of every segment share one window of
+    /// `KOSHA_UPLOAD_CONCURRENCY` uploads, so a publication with a backlog
+    /// of small segments no longer pays a commit barrier and a half-empty
+    /// window per segment (publish wedge, 12-03: 3,028 segments of ~265
+    /// objects each, uploaded one segment at a time, took 26 min). Each
+    /// segment's `_COMMIT` still goes after every one of that segment's
+    /// files has succeeded, so the marker's meaning is unchanged, and
+    /// `committed(i)` runs as soon as `logical_dirs[i]` is durable.
+    ///
+    /// Memory: each in-flight upload reads its whole file, as before. At
+    /// most `KOSHA_UPLOAD_CONCURRENCY` files are in flight, and their sizes
+    /// together never exceed the largest segment of the batch listed so
+    /// far, the bound one-segment-at-a-time uploading already had for that
+    /// segment. Directories are listed as the window reaches them, not up
+    /// front.
+    ///
+    /// Every segment is attempted; the first error is returned.
+    pub fn sync_segment_dirs(
+        &self,
+        logical_dirs: &[PathBuf],
+        mut committed: impl FnMut(usize),
+    ) -> Result<(), KoshaError> {
+        let count = Arc::new(tokio::sync::Semaphore::new(upload_concurrency()));
+        let bytes = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut budget_kib: u64 = 0;
+        let mut batch = UploadBatch::default();
+        self.rt.block_on(async {
+            for (i, logical_dir) in logical_dirs.iter().enumerate() {
+                let (files, commit_path, sse) = match self.list_segment_files(logical_dir) {
+                    Ok(listed) => listed,
+                    Err(e) => {
+                        batch.first_error.get_or_insert(e);
+                        continue;
+                    }
+                };
+                let segment_kib: u64 = files.iter().map(|f| u64::from(upload_kib(f.2))).sum();
+                if segment_kib > budget_kib {
+                    bytes.add_permits(usize::try_from(segment_kib - budget_kib).unwrap_or(0));
+                    budget_kib = segment_kib;
+                }
+                let segment = SegmentUpload {
+                    remaining: files.len(),
+                    files: Vec::with_capacity(files.len()),
+                    error: None,
+                    commit_path,
+                    sse: sse.clone(),
+                };
+                if files.is_empty() {
+                    self.commit_segment(i, segment, &count, &mut batch);
+                    continue;
+                }
+                batch.pending.insert(i, segment);
+                for (name, path, size) in files {
+                    // Finished uploads first: their segment may be ready to
+                    // commit, and their permits free the window.
+                    while let Some(done) = batch.tasks.try_join_next() {
+                        self.finish_upload(done, &count, &mut batch, &mut committed);
+                    }
+                    let slot = Arc::clone(&count)
+                        .acquire_owned()
+                        .await
+                        .expect("upload semaphore is never closed");
+                    let room = Arc::clone(&bytes)
+                        .acquire_many_owned(upload_kib(size))
+                        .await
+                        .expect("upload semaphore is never closed");
+                    let key = self.s3_key(&logical_dir.join(&name).to_string_lossy());
+                    let (client, bucket, sse) =
+                        (self.client.clone(), self.bucket.clone(), sse.clone());
+                    batch.tasks.spawn(async move {
+                        let _permits = (slot, room);
+                        let result = async {
+                            let data = tokio::fs::read(&path).await.map_err(KoshaError::Io)?;
+                            let entry = segment_commit::SegmentCommit::entry(&name, &data);
+                            put_bytes(client, bucket, key, data, sse).await?;
+                            Ok(entry)
+                        }
+                        .await;
+                        UploadDone::File(i, result)
+                    });
+                }
+            }
+            while let Some(done) = batch.tasks.join_next().await {
+                self.finish_upload(done, &count, &mut batch, &mut committed);
+            }
+        });
+        match batch.first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Account one finished upload of a [`Self::sync_segment_dirs`] batch:
+    /// a segment whose last file landed is committed, a landed `_COMMIT`
+    /// is reported.
+    fn finish_upload(
+        &self,
+        done: Result<UploadDone, tokio::task::JoinError>,
+        count: &Arc<tokio::sync::Semaphore>,
+        batch: &mut UploadBatch,
+        committed: &mut impl FnMut(usize),
+    ) {
+        let done = match done {
+            Ok(done) => done,
+            // A panicked task's segment never counts down to its commit,
+            // so it stays unsynced and the next publication retries it.
+            Err(e) => {
+                batch
+                    .first_error
+                    .get_or_insert(KoshaError::NotFound(format!("S3 upload task failed: {e}")));
+                return;
+            }
+        };
+        match done {
+            UploadDone::File(i, result) => {
+                let Some(segment) = batch.pending.get_mut(&i) else {
+                    return;
+                };
+                segment.remaining -= 1;
+                match result {
+                    Ok(entry) => segment.files.push(entry),
+                    Err(e) => {
+                        segment.error.get_or_insert(e);
+                    }
+                }
+                if segment.remaining == 0 {
+                    let segment = batch.pending.remove(&i).expect("looked up above");
+                    self.commit_segment(i, segment, count, batch);
+                }
+            }
+            UploadDone::Commit(i, Ok(())) => committed(i),
+            UploadDone::Commit(_, Err(e)) => {
+                batch.first_error.get_or_insert(e);
+            }
+        }
+    }
+
+    /// Write segment `i`'s `_COMMIT` locally and start its upload in the
+    /// batch's window, once every data file of the segment has landed.
+    fn commit_segment(
+        &self,
+        i: usize,
+        segment: SegmentUpload,
+        count: &Arc<tokio::sync::Semaphore>,
+        batch: &mut UploadBatch,
+    ) {
+        if let Some(e) = segment.error {
+            batch.first_error.get_or_insert(e);
+            return;
+        }
+        let SegmentUpload {
+            files,
+            commit_path,
+            sse,
+            ..
+        } = segment;
+        let key = self.s3_key(&commit_path);
+        let (client, bucket, count) = (self.client.clone(), self.bucket.clone(), Arc::clone(count));
+        let tasks = &mut batch.tasks;
+        let started = segment_commit::commit_uploaded_files(files, |commit| {
+            self.local.write(&commit_path, &commit)?;
+            tasks.spawn(async move {
+                let _slot = count
+                    .acquire_owned()
+                    .await
+                    .expect("upload semaphore is never closed");
+                UploadDone::Commit(i, put_bytes(client, bucket, key, commit, sse).await)
+            });
+            Ok::<_, KoshaError>(())
+        });
+        if let Err(e) = started {
+            batch.first_error.get_or_insert(e);
+        }
+    }
+
+    /// The data files of one local segment directory as `(name, path,
+    /// size)`, sorted by name, with its `_COMMIT` path and SSE. A local
+    /// `_COMMIT` from an earlier attempt is rebuilt, never uploaded ahead
+    /// of the files it vouches for. In-progress atomic-write temps are
+    /// never segment data: writer temps are `.{name}.tmp.{pid}.{n}`,
+    /// hydration temps `{stem}.tmp.{pid}.{n}`. Deletion generations are
+    /// uploaded with the manifest that references them, not as segment
+    /// data, so GC can drop a superseded one without breaking this
+    /// segment's `_COMMIT`.
+    fn list_segment_files(&self, logical_dir: &Path) -> Result<ListedSegment, KoshaError> {
         let local_dir = Path::new(&self.local.root).join(logical_dir);
-        let mut names: Vec<String> = Vec::new();
+        let mut files = Vec::new();
         for entry in std::fs::read_dir(&local_dir).map_err(KoshaError::Io)? {
             let entry = entry.map_err(KoshaError::Io)?;
-            if !entry.path().is_file() {
-                continue;
-            }
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            // A local `_COMMIT` from an earlier attempt is rebuilt, never
-            // uploaded ahead of the files it vouches for. In-progress
-            // atomic-write temps are never segment data: writer temps are
-            // `.{name}.tmp.{pid}.{n}`, hydration temps `{stem}.tmp.{pid}.{n}`.
-            // Deletion generations are uploaded with the manifest that
-            // references them, not as segment data, so GC can drop a
-            // superseded one without breaking this segment's `_COMMIT`.
             if name == segment_commit::COMMIT_FILE
                 || name.starts_with('.')
                 || name.contains(".tmp.")
@@ -1013,80 +1192,82 @@ impl S3Storage {
             {
                 continue;
             }
-            names.push(name);
+            let meta = std::fs::metadata(entry.path()).map_err(KoshaError::Io)?;
+            if !meta.is_file() {
+                continue;
+            }
+            files.push((name, entry.path(), meta.len()));
         }
-        names.sort();
-
-        // The data files go up concurrently, at most `upload_concurrency`
-        // at a time; `_COMMIT` still goes last, alone, after every one of
-        // them has succeeded, so the marker's meaning is unchanged. A
-        // split-postings segment is a few large files plus up to 256 small
-        // posting shards: uploaded one after another, a flush spent nearly
-        // all of its time waiting on one S3 round trip per file with the
-        // CPU idle.
-        //
-        // Each task reads its own file, so at most `upload_concurrency`
-        // files are in memory at once, not the whole segment.
-        let limit = Arc::new(tokio::sync::Semaphore::new(upload_concurrency()));
+        files.sort_by(|a, b| a.0.cmp(&b.0));
         let commit_path = logical_dir
             .join(segment_commit::COMMIT_FILE)
             .to_string_lossy()
             .into_owned();
         let sse = self.sse_for_path(&commit_path)?;
-        let uploads: Vec<(String, PathBuf, String, Option<ObjectSse>)> = names
-            .iter()
-            .map(|name| {
-                let logical_path = logical_dir.join(name).to_string_lossy().into_owned();
-                (
-                    name.clone(),
-                    local_dir.join(name),
-                    self.s3_key(&logical_path),
-                    sse.clone(),
-                )
-            })
-            .collect();
-        let client = self.client.clone();
-        let bucket = self.bucket.clone();
-        let files = self.rt.block_on(async move {
+        Ok((files, commit_path, sse))
+    }
+
+    /// Upload local files (relative to the storage root) to the same paths
+    /// in S3, at most `KOSHA_UPLOAD_CONCURRENCY` at a time, each read when
+    /// its upload starts. `uploaded(i)` runs once `logical_paths[i]`
+    /// landed. Every file is attempted; the first error is returned. For
+    /// small immutable objects published together, such as a publication's
+    /// deletion-vector generations.
+    pub fn put_local_files(
+        &self,
+        logical_paths: &[String],
+        mut uploaded: impl FnMut(usize),
+    ) -> Result<(), KoshaError> {
+        let count = Arc::new(tokio::sync::Semaphore::new(upload_concurrency()));
+        let mut first_error = None;
+        self.rt.block_on(async {
             let mut tasks = tokio::task::JoinSet::new();
-            for (name, path, key, sse) in uploads {
-                let client = client.clone();
-                let bucket = bucket.clone();
-                let limit = Arc::clone(&limit);
+            let mut finish = |done: Result<(usize, Result<(), KoshaError>), _>| match done {
+                Ok((i, Ok(()))) => uploaded(i),
+                Ok((_, Err(e))) => {
+                    first_error.get_or_insert(e);
+                }
+                Err(e) => {
+                    first_error
+                        .get_or_insert(KoshaError::NotFound(format!("S3 upload task failed: {e}")));
+                }
+            };
+            for (i, logical_path) in logical_paths.iter().enumerate() {
+                let sse = match self.sse_for_path(logical_path) {
+                    Ok(sse) => sse,
+                    Err(e) => {
+                        finish(Ok((i, Err(e))));
+                        continue;
+                    }
+                };
+                while let Some(done) = tasks.try_join_next() {
+                    finish(done);
+                }
+                let slot = Arc::clone(&count)
+                    .acquire_owned()
+                    .await
+                    .expect("upload semaphore is never closed");
+                let path = Path::new(&self.local.root).join(logical_path);
+                let key = self.s3_key(logical_path);
+                let (client, bucket) = (self.client.clone(), self.bucket.clone());
                 tasks.spawn(async move {
-                    let _permit = limit.acquire_owned().await;
-                    let data = tokio::fs::read(&path).await.map_err(KoshaError::Io)?;
-                    let entry = segment_commit::SegmentCommit::entry(&name, &data);
-                    put_bytes(client, bucket, key, data, sse).await?;
-                    Ok::<_, KoshaError>(entry)
+                    let _slot = slot;
+                    let result = async {
+                        let data = tokio::fs::read(&path).await.map_err(KoshaError::Io)?;
+                        put_bytes(client, bucket, key, data, sse).await
+                    }
+                    .await;
+                    (i, result)
                 });
             }
-            // Every upload is attempted, so a retry has only the failed
-            // files left to do at the S3 end; the first error is reported.
-            let mut files = Vec::new();
-            let mut first_error: Option<KoshaError> = None;
-            while let Some(joined) = tasks.join_next().await {
-                match joined {
-                    Ok(Ok(entry)) => files.push(entry),
-                    Ok(Err(e)) => {
-                        first_error.get_or_insert(e);
-                    }
-                    Err(e) => {
-                        first_error.get_or_insert(KoshaError::NotFound(format!(
-                            "S3 upload task failed: {e}"
-                        )));
-                    }
-                }
+            while let Some(done) = tasks.join_next().await {
+                finish(done);
             }
-            match first_error {
-                Some(e) => Err(e),
-                None => Ok(files),
-            }
-        })?;
-        segment_commit::commit_uploaded_files(files, |commit| {
-            self.local.write(&commit_path, &commit)?;
-            self.upload_bytes_with_sse(commit, &commit_path, sse)
-        })
+        });
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Upload a local file to S3 at `logical_path`. See `upload_bytes`.
@@ -3007,6 +3188,42 @@ async fn fetch_range_one(
 
 /// Files of one segment uploaded at once (`KOSHA_UPLOAD_CONCURRENCY`,
 /// default 16 — the same default hydration uses for downloads).
+/// One local segment directory ready to upload: its data files as `(name,
+/// path, size)` in name order, its `_COMMIT` path, and its SSE.
+type ListedSegment = (Vec<(String, PathBuf, u64)>, String, Option<ObjectSse>);
+
+/// A segment of a [`S3Storage::sync_segment_dirs`] batch whose data files
+/// are still uploading.
+struct SegmentUpload {
+    remaining: usize,
+    files: Vec<segment_commit::CommitFile>,
+    error: Option<KoshaError>,
+    commit_path: String,
+    sse: Option<ObjectSse>,
+}
+
+/// One finished upload task of a [`S3Storage::sync_segment_dirs`] batch,
+/// with the index of its segment.
+enum UploadDone {
+    File(usize, Result<segment_commit::CommitFile, KoshaError>),
+    Commit(usize, Result<(), KoshaError>),
+}
+
+#[derive(Default)]
+struct UploadBatch {
+    pending: std::collections::HashMap<usize, SegmentUpload>,
+    tasks: tokio::task::JoinSet<UploadDone>,
+    first_error: Option<KoshaError>,
+}
+
+/// A file's share of the upload byte budget, in KiB so one permit request
+/// fits `u32` for files up to 4 TiB.
+fn upload_kib(bytes: u64) -> u32 {
+    u32::try_from(bytes.div_ceil(1024))
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
 fn upload_concurrency() -> usize {
     std::env::var("KOSHA_UPLOAD_CONCURRENCY")
         .ok()
