@@ -81,13 +81,13 @@ def _ids(response: Dict) -> List[str]:
     return [h["_id"] for h in response["hits"]["hits"]]
 
 
-def compare_search(body: Dict, os_r: Dict, k_r: Dict) -> str:
+def compare_search(body: Dict, params: Dict, os_r: Dict, k_r: Dict) -> str:
     # `track_total_hits: false` leaves the total out.
     os_total = (os_r["hits"].get("total") or {}).get("value")
     k_total = (k_r["hits"].get("total") or {}).get("value")
     _check(os_total == k_total, "total %s, Kosha %s" % (os_total, k_total))
     os_ids, k_ids = _ids(os_r), _ids(k_r)
-    if body.get("sort"):
+    if (body or {}).get("sort") or params.get("sort"):
         _check(os_ids == k_ids, "hit order differs: %s vs %s" % (os_ids[:5], k_ids[:5]))
         sources = [(h["_id"], h.get("_source")) for h in os_r["hits"]["hits"]]
         k_sources = [(h["_id"], h.get("_source")) for h in k_r["hits"]["hits"]]
@@ -182,7 +182,7 @@ def run_one(req: Dict, os_c: OpenSearch, k_c: OpenSearch) -> Tuple[str, str]:
         return "divergent", "OpenSearch refuses (%s), Kosha answers" % os_r.status_code
     try:
         if op == "search":
-            return "pass", compare_search(body, os_r, k_r)
+            return "pass", compare_search(body, params, os_r, k_r)
         if op == "count":
             _check(os_r["count"] == k_r["count"], "count %s, Kosha %s" % (os_r["count"], k_r["count"]))
             return "pass", "count %d" % os_r["count"]
