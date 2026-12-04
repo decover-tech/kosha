@@ -491,6 +491,7 @@ The first name picks the analyzer, every later name appends a filter:
 | `keyword` | The whole value, untouched — one token, case-sensitive |
 | `lowercase` | The whole value, lowercased — one token |
 | `whitespace` | Split on whitespace; case and punctuation kept |
+| `path_hierarchy` | Every `/`-prefix of the value, case kept: `/a/b/c` → `/a` `/a/b` `/a/b/c`. For folder filters: `contains_tokens` on `/a/b` matches everything under it |
 | `cjk` | Chinese, Japanese and Korean (#814): each run of Han, Hiragana, Katakana or Hangul becomes overlapping bigrams (`東京都` to `東京`, `京都`; a lone character stays a unigram), like Lucene's `CJKBigramFilter`; other text is split like `standard@2`; lowercased. Dictionary-free, so a single shared character no longer matches, and a phrase query matches the bigrams in order. A server older than #814 cannot open a segment written with it |
 
 | Filter | Effect |

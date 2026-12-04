@@ -849,7 +849,7 @@
       "v1FieldSchema": {
         "properties": {
           "analyzer": {
-            "description": "Analyzer, then token filters. Analyzers: \"standard\" (legacy tokenizer),\n\"standard@2\" (Unicode UAX #29), \"keyword\", \"lowercase\", \"whitespace\".\nFilters: \"lowercase\", \"stop\", \"stem\" (English Snowball). Empty =\n\"standard\".",
+            "description": "Analyzer, then token filters. Analyzers: \"standard\" (legacy tokenizer),\n\"standard@2\" (Unicode UAX #29), \"keyword\", \"lowercase\", \"whitespace\", \"path_hierarchy\".\nFilters: \"lowercase\", \"stop\", \"stem\" (English Snowball). Empty =\n\"standard\".",
             "items": {
               "type": "string"
             },
@@ -2115,7 +2115,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.8.0"
+    "version": "1.8.1"
   },
   "openapi": "3.0.3",
   "paths": {

@@ -527,7 +527,7 @@ pub struct V1Field {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1FieldSchema {
     /// Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
-    /// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace".
+    /// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace", "path_hierarchy".
     /// Filters: "lowercase", "stop", "stem" (English Snowball). Empty =
     /// "standard".
     #[serde(default, skip_serializing_if = "Option::is_none")]
