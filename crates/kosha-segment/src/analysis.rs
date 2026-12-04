@@ -22,6 +22,7 @@ enum Filter {
     Lowercase,
     Stop(HashSet<String>),
     Stem(rust_stemmers::Stemmer),
+    MaxLength(usize),
 }
 
 impl std::fmt::Debug for Analyzer {
@@ -70,6 +71,7 @@ impl Analyzer {
                 TokenFilterSpec::Stem { language } => {
                     Filter::Stem(rust_stemmers::Stemmer::create(stem_algorithm(language)))
                 }
+                TokenFilterSpec::Length { max } => Filter::MaxLength(*max as usize),
             })
             .collect();
         Self {
@@ -152,6 +154,11 @@ impl Analyzer {
                 Filter::Stem(stemmer) => {
                     if let Cow::Owned(stemmed) = stemmer.stem(&token) {
                         token = Cow::Owned(stemmed);
+                    }
+                }
+                Filter::MaxLength(max) => {
+                    if token.len() > *max && token.chars().count() > *max {
+                        return None;
                     }
                 }
             }
@@ -528,5 +535,53 @@ mod tests {
                 crate::tokenize_with_positions(text)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod max_token_length_tests {
+    use super::*;
+
+    fn analyze(names: &[&str], text: &str) -> Vec<(String, u32)> {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        Analyzer::new(&AnalyzerSpec::resolve(&names, None).unwrap()).analyze_with_positions(text)
+    }
+
+    #[test]
+    fn drops_long_tokens_and_keeps_their_position() {
+        assert_eq!(
+            analyze(&["standard@2", "max_token_length:5"], "short toolong end"),
+            [("short".to_string(), 0), ("end".to_string(), 2)]
+        );
+    }
+
+    #[test]
+    fn counts_characters_not_bytes() {
+        assert_eq!(
+            analyze(&["standard@2", "max_token_length:4"], "café naïve"),
+            [("café".to_string(), 0)]
+        );
+    }
+
+    #[test]
+    fn rejects_bad_lengths() {
+        for name in [
+            "max_token_length:0",
+            "max_token_length:70000",
+            "max_token_length:x",
+        ] {
+            let names = vec!["standard@2".to_string(), name.to_string()];
+            let err = AnalyzerSpec::resolve(&names, None).unwrap_err();
+            assert!(err.contains("max_token_length"), "{err}");
+        }
+    }
+
+    #[test]
+    fn footer_round_trips() {
+        let names = vec!["standard@2".to_string(), "max_token_length:255".to_string()];
+        let spec = AnalyzerSpec::resolve(&names, None).unwrap();
+        let json = serde_json::to_string(&spec).unwrap();
+        assert!(json.contains(r#"{"type":"length","max":255}"#), "{json}");
+        assert_eq!(serde_json::from_str::<AnalyzerSpec>(&json).unwrap(), spec);
     }
 }

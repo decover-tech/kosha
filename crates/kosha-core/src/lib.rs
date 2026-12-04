@@ -455,8 +455,63 @@ pub fn initial_manifest_version(retired: Option<u64>) -> u64 {
 pub struct NamespaceId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SegmentId(pub String);
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// A document id. On the wire it may also be a non-negative integer
+/// (#825), stored as its decimal string, so `1` and `"1"` are the same
+/// document.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct DocumentId(pub String);
+
+impl<'de> Deserialize<'de> for DocumentId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = DocumentId;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string or non-negative integer document id")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<DocumentId, E> {
+                Ok(DocumentId(v.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<DocumentId, E> {
+                Ok(DocumentId(v))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<DocumentId, E> {
+                Ok(DocumentId(v.to_string()))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<DocumentId, E> {
+                u64::try_from(v)
+                    .map(|v| DocumentId(v.to_string()))
+                    .map_err(|_| E::custom("a numeric document id must be non-negative"))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Canonical form of a UUID field value (#825): lowercase, hyphenated.
+/// Accepts any case, with or without hyphens or surrounding braces.
+pub fn canonical_uuid(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|v| v.strip_suffix('}'))
+        .unwrap_or(trimmed);
+    let hex: String = inner.chars().filter(|c| *c != '-').collect();
+    let hyphens_ok = !inner.contains('-')
+        || inner.len() == 36 && [8, 13, 18, 23].iter().all(|&i| inner.as_bytes()[i] == b'-');
+    if hex.len() != 32 || !hyphens_ok || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex = hex.to_ascii_lowercase();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
 
 // ─── Document model ────────────────────────────────────────────────────────
 
@@ -477,6 +532,10 @@ pub enum FieldType {
     /// A sparse vector (G07, #806): `{"indices": [u32..], "values":
     /// [f32..]}`, searched exactly by dot product with `sparse_knn`.
     SparseVector,
+    /// A UUID (#825). Accepted on writes only: canonicalized to lowercase
+    /// hyphenated form and stored as a `Keyword`. Filters compare it as a
+    /// keyword, so `term`/`terms` must use that canonical form.
+    Uuid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4245,7 +4304,7 @@ pub struct KnnQuery {
     pub field: String,
     /// The query vector for single-vector kNN. Empty (and omitted) for a
     /// late-interaction query that sends `vectors` instead.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vector")]
     pub vector: Vec<f32>,
     #[serde(default = "default_knn_k")]
     pub k: usize,
@@ -4365,6 +4424,66 @@ impl KnnQuery {
         Ok(())
     }
 }
+/// Decodes a base64 vector (#822): standard-alphabet base64 of
+/// little-endian `f32`s. Rejects a length that is not a multiple of 4
+/// bytes and NaN or infinite components.
+pub fn decode_base64_vector(encoded: &str) -> Result<Vec<f32>, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|e| format!("invalid base64 vector: {e}"))?;
+    if bytes.len() % 4 != 0 {
+        return Err(format!(
+            "base64 vector is {} bytes; expected a multiple of 4 (little-endian f32)",
+            bytes.len()
+        ));
+    }
+    let vector: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    if vector.iter().any(|x| !x.is_finite()) {
+        return Err("base64 vector has a NaN or infinite component".into());
+    }
+    Ok(vector)
+}
+
+/// Encodes a vector as base64 little-endian `f32`s (#822).
+pub fn encode_base64_vector(vector: &[f32]) -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Rewrites a base64 `vector` field value to the JSON array form stored
+/// everywhere else; an array value is left untouched.
+pub fn normalize_vector_value(value: &mut String) -> Result<(), String> {
+    if value.trim_start().starts_with('[') {
+        return Ok(());
+    }
+    let vector = decode_base64_vector(value)?;
+    *value = serde_json::to_string(&vector).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn deserialize_vector<'de, D>(deserializer: D) -> Result<Vec<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Floats(Vec<f32>),
+        Base64(String),
+    }
+    match Wire::deserialize(deserializer)? {
+        Wire::Floats(v) => Ok(v),
+        Wire::Base64(s) => decode_base64_vector(&s).map_err(serde::de::Error::custom),
+    }
+}
+
 fn default_knn_k() -> usize {
     10
 }
@@ -5722,6 +5841,10 @@ pub struct IndexRequest {
     /// version of it (#729); failing documents are skipped and reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<WriteCondition>,
+    /// Skip the unindexed-backlog 429 (#819) for bulk loaders that accept
+    /// eventual consistency; body-size and storage limits still apply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_backpressure: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexResponse {
@@ -7897,5 +8020,88 @@ mod multi_rrf_validation {
         .validate()
         .unwrap_err();
         assert!(err.to_string().contains("queries[0]"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod base64_vector_tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_little_endian_f32() {
+        let v = vec![1.0f32, -0.5, 3.25];
+        let encoded = encode_base64_vector(&v);
+        assert_eq!(encoded, "AACAPwAAAL8AAFBA");
+        assert_eq!(decode_base64_vector(&encoded).unwrap(), v);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(decode_base64_vector("not base64!")
+            .unwrap_err()
+            .contains("invalid base64"));
+        assert!(decode_base64_vector("AAA=")
+            .unwrap_err()
+            .contains("multiple of 4"));
+        let nan = encode_base64_vector(&[f32::NAN]);
+        assert!(decode_base64_vector(&nan).unwrap_err().contains("NaN"));
+        let inf = encode_base64_vector(&[f32::INFINITY]);
+        assert!(decode_base64_vector(&inf).is_err());
+    }
+
+    #[test]
+    fn normalizes_field_values() {
+        let mut value = encode_base64_vector(&[0.5, 2.0]);
+        normalize_vector_value(&mut value).unwrap();
+        assert_eq!(value, "[0.5,2.0]");
+        let mut array = "[1, 2]".to_string();
+        normalize_vector_value(&mut array).unwrap();
+        assert_eq!(array, "[1, 2]");
+    }
+
+    #[test]
+    fn knn_query_accepts_either_form() {
+        let b64 = encode_base64_vector(&[1.0, 0.0]);
+        let q: KnnQuery =
+            serde_json::from_str(&format!(r#"{{"field":"v","vector":"{b64}"}}"#)).unwrap();
+        assert_eq!(q.vector, [1.0, 0.0]);
+        let q: KnnQuery = serde_json::from_str(r#"{"field":"v","vector":[1.0,0.0]}"#).unwrap();
+        assert_eq!(q.vector, [1.0, 0.0]);
+        assert!(serde_json::from_str::<KnnQuery>(r#"{"field":"v","vector":"AAA="}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod id_and_uuid_tests {
+    use super::*;
+
+    #[test]
+    fn document_ids_accept_non_negative_integers() {
+        let id = |json: &str| serde_json::from_str::<DocumentId>(json);
+        assert_eq!(id(r#""doc-1""#).unwrap().0, "doc-1");
+        assert_eq!(id("1").unwrap(), id(r#""1""#).unwrap());
+        assert_eq!(id("18446744073709551615").unwrap().0, u64::MAX.to_string());
+        assert!(id("-1").is_err());
+        assert!(id("1.5").is_err());
+        assert_eq!(serde_json::to_string(&id("7").unwrap()).unwrap(), r#""7""#);
+    }
+
+    #[test]
+    fn uuids_canonicalize() {
+        let want = Some("123e4567-e89b-12d3-a456-426614174000".to_string());
+        assert_eq!(canonical_uuid("123E4567-E89B-12D3-A456-426614174000"), want);
+        assert_eq!(canonical_uuid("123e4567e89b12d3a456426614174000"), want);
+        assert_eq!(
+            canonical_uuid("{123e4567-e89b-12d3-a456-426614174000}"),
+            want
+        );
+        for bad in [
+            "",
+            "123e4567",
+            "123e4567-e89b-12d3-a456-42661417400g",
+            "123e-4567e89b-12d3-a456-426614174000",
+        ] {
+            assert_eq!(canonical_uuid(bad), None, "{bad}");
+        }
     }
 }

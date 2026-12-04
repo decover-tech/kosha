@@ -58,6 +58,9 @@ pub struct KoshaServiceHintCacheWarmBody {}
 pub struct KoshaServiceIndexDocumentsBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<V1WriteCondition>,
+    /// eventual consistency. Body-size and storage limits still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_backpressure: Option<bool>,
     pub documents: Vec<V1Document>,
 }
 
@@ -116,6 +119,9 @@ pub struct KoshaServiceReadDocumentBody {
 pub struct KoshaServiceReplaceDocumentsBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<V1WriteCondition>,
+    /// eventual consistency. Body-size and storage limits still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_backpressure: Option<bool>,
     /// Full or partial documents, matched by `id`.
     pub documents: Vec<V1Document>,
 }
@@ -130,6 +136,11 @@ pub struct KoshaServiceSearchBody {
     pub bm25_params: Option<V1Bm25Params>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collapse: Option<V1CollapseSpec>,
+    /// Per-hit computed values on the returned page (#824), at most 256:
+    /// `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+    /// metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<serde_json::Value>,
     /// Read-your-writes (#255): "strong" also scans the namespace's
     /// acknowledged-but-unindexed writes; "eventual" searches indexed segments
     /// only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself
@@ -139,6 +150,11 @@ pub struct KoshaServiceSearchBody {
     /// Count every match instead of stopping at `total_hits_cap`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_total_hits: Option<bool>,
+    /// Add the planner's decisions as `plan` to the response (#821): WAND vs
+    /// exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+    /// unchanged, and the answer is never served from the result cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain: Option<bool>,
     /// Restrict query_text to these Text fields, each optionally boosted:
     /// ["title^2", "content"]. Empty = every Text field; "_all" names that
     /// explicitly.
@@ -535,7 +551,8 @@ pub struct V1Field {
     /// The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
     /// "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
     /// "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-    /// [lon, lat]).
+    /// [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
+    /// a "Keyword").
     pub field_type: String,
     pub name: String,
     /// Every value is sent as a string.
@@ -950,6 +967,9 @@ pub struct V1NamespaceSchema {
     /// it back; it has no effect on a request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub honours_indexed: Option<bool>,
+    /// Refuse writes and deletes with 403 while reads keep working (#823).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1114,6 +1134,10 @@ pub struct V1SchemaChange {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1ScoredDocument {
+    /// The request's `compute` values for this hit (#824); null when the hit
+    /// has no vector of that name and width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computed: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1149,6 +1173,11 @@ pub struct V1SearchRequest {
     pub bm25_params: Option<V1Bm25Params>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collapse: Option<V1CollapseSpec>,
+    /// Per-hit computed values on the returned page (#824), at most 256:
+    /// `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+    /// metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<serde_json::Value>,
     /// Read-your-writes (#255): "strong" also scans the namespace's
     /// acknowledged-but-unindexed writes; "eventual" searches indexed segments
     /// only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself
@@ -1158,6 +1187,11 @@ pub struct V1SearchRequest {
     /// Count every match instead of stopping at `total_hits_cap`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_total_hits: Option<bool>,
+    /// Add the planner's decisions as `plan` to the response (#821): WAND vs
+    /// exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+    /// unchanged, and the answer is never served from the result cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain: Option<bool>,
     /// Restrict query_text to these Text fields, each optionally boosted:
     /// ["title^2", "content"]. Empty = every Text field; "_all" names that
     /// explicitly.
@@ -1263,6 +1297,9 @@ pub struct V1SearchResponse {
     /// Filtered kNN: "ann", "exact" or "mixed".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub knn_mode: Option<String>,
+    /// `"explain": true` requests (#821).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<serde_json::Value>,
     /// Reranked requests only: true when the provider timed out or failed and
     /// results are in first-stage order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1434,6 +1471,7 @@ pub const V1_FIELD_FIELD_TYPE_DATE: &str = "Date";
 pub const V1_FIELD_FIELD_TYPE_BOOLEAN: &str = "Boolean";
 pub const V1_FIELD_FIELD_TYPE_VECTOR: &str = "Vector";
 pub const V1_FIELD_FIELD_TYPE_GEO_POINT: &str = "GeoPoint";
+pub const V1_FIELD_FIELD_TYPE_UUID: &str = "Uuid";
 pub const V1_KNN_QUERY_SCORING_COSINE: &str = "cosine";
 pub const V1_KNN_QUERY_SCORING_LATE_INTERACTION: &str = "late_interaction";
 pub const V1_NAMESPACE_SCHEMA_DEFAULT_OPERATOR_AND: &str = "and";

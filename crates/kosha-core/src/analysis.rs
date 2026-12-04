@@ -136,6 +136,9 @@ pub enum TokenFilterSpec {
     Stop { words: Vec<String> },
     /// Snowball stemmer (`rust-stemmers`), one of [`STEM_LANGUAGES`].
     Stem { language: String },
+    /// Drop tokens longer than `max` characters (#820), like Lucene's
+    /// `max_token_length`. A dropped token still consumes a position.
+    Length { max: u32 },
 }
 
 /// A fully resolved analysis chain: everything needed to reproduce a
@@ -244,14 +247,24 @@ impl AnalyzerSpec {
                     {
                         stop_filter(language, stopwords)
                     }
-                    _ => {
-                        return Err(format!(
+                    _ => match other.strip_prefix("max_token_length:") {
+                        Some(n) => match n.trim().parse::<u32>() {
+                            Ok(max @ 1..=65535) => TokenFilterSpec::Length { max },
+                            _ => {
+                                return Err(format!(
+                                    "{other:?}: max_token_length must be an integer from 1 to 65535"
+                                ))
+                            }
+                        },
+                        None => {
+                            return Err(format!(
                             "unknown token filter {other:?}; expected lowercase, stop, stem, \
-                             stem_<language> or stop_<language> (languages: {}; no built-in \
+                             stem_<language>, stop_<language> or max_token_length:N (languages: {}; no built-in \
                              stopword list for tamil)",
                             STEM_LANGUAGES.join(", ")
                         ))
-                    }
+                        }
+                    },
                 },
             };
             spec.filters.push(filter);
@@ -301,6 +314,10 @@ pub struct NamespaceSchema {
     /// the namespace fully warm. `None` = served by the shared pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinning: Option<Pinning>,
+    /// Kosha extension (#823): refuse writes and deletes with 403 while
+    /// reads keep working, e.g. to freeze a namespace during a migration.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
 }
 
 /// Most pinned replicas one namespace may reserve.

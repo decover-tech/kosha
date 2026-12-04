@@ -1,0 +1,61 @@
+# tachyon-bench (never merged): kosha's CI jobs (ci.yml: test, clippy,
+# docker build) on one runner label, for the Tachyon provider benchmark.
+# Called by tachyon-bench.yml once per provider.
+#
+# Step names matter: Tachyon's compare (decover-tech/tachyon,
+# cmd/tachyon-eval) counts steps named "work: ..." as work and everything
+# before the first one as setup.
+name: tachyon-bench-jobs
+
+on:
+  workflow_call:
+    inputs:
+      provider:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+      workloads:
+        type: string
+        default: '["test", "clippy", "docker"]'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: ${{ inputs.provider }} ${{ matrix.workload }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        workload: ${{ fromJSON(inputs.workloads) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: machine
+        run: |
+          echo "vCPUs: $(nproc)"; free -g | head -2; df -h / | tail -1
+      - if: matrix.workload != 'docker'
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: clippy
+      # Per provider, so one provider never restores another's cache.
+      - if: matrix.workload != 'docker'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ inputs.provider }}-${{ matrix.workload }}
+      - if: matrix.workload == 'test'
+        name: "work: cargo test"
+        run: cargo test --all-features --locked
+      - if: matrix.workload == 'clippy'
+        name: "work: cargo clippy"
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - if: matrix.workload == 'docker'
+        name: "work: docker build"
+        run: docker build -t kosha:ci .

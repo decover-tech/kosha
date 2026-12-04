@@ -73,6 +73,8 @@ mod http;
 mod http_routes;
 #[cfg(feature = "s3")]
 mod hydration_budget;
+#[cfg(all(test, feature = "s3"))]
+mod id_index_fetch_tests;
 mod ingest_stats;
 mod internal_tls;
 mod mailer;
@@ -695,12 +697,39 @@ impl Semaphore {
     /// Block until a permit is available, then hold it until the returned
     /// guard is dropped. Unbounded: for callers where waiting is always
     /// preferable to failing. A wait over [`SLOW_HYDRATION_WAIT`] is logged
-    /// naming `phase`, the hydration that waited.
+    /// naming `phase`, the hydration that waited, and again every
+    /// [`SLOW_HYDRATION_WAIT`] while it is still waiting, so a wait that
+    /// never ends is visible too.
+    ///
+    /// Callers wait on their search's own thread, never on a rayon worker,
+    /// and a holder does only S3 I/O on threads of its own, never work on
+    /// the global pool: so a holder cannot be stuck behind a waiter, the
+    /// lock-ordering stall of #835.
     fn acquire(&self, phase: &str) -> SemaphorePermit<'_> {
         let mut permits = self.permits.lock().unwrap();
         let started = (*permits == 0).then(Instant::now);
+        let mut warn_at = started.map(|t| t + SLOW_HYDRATION_WAIT);
         while *permits == 0 {
-            permits = self.cv.wait(permits).unwrap();
+            let wait = warn_at.map_or(SLOW_HYDRATION_WAIT, |at| {
+                at.saturating_duration_since(Instant::now())
+            });
+            permits = self.cv.wait_timeout(permits, wait).unwrap().0;
+            if let (Some(at), Some(t0)) = (warn_at, started) {
+                if *permits == 0 && Instant::now() >= at {
+                    // Written with the permit lock held: a failed write
+                    // must not panic and poison it.
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr(),
+                        format_args!(
+                            "WARN: hydration slot wait: phase={phase} still waiting after {}ms \
+                         (KOSHA_MAX_CONCURRENT_HYDRATIONS){}\n",
+                            t0.elapsed().as_millis(),
+                            request_id()
+                        ),
+                    );
+                    warn_at = Some(at + SLOW_HYDRATION_WAIT);
+                }
+            }
         }
         *permits -= 1;
         drop(permits);
@@ -2651,9 +2680,17 @@ impl AppState {
     fn new_shared(data_dir: PathBuf) -> Arc<Self> {
         Arc::new_cyclic(|weak| {
             let mut state = Self::new(data_dir);
-            state.self_ref = weak.clone();
+            state.wire_self_ref(weak);
             state
         })
+    }
+
+    /// Point `self_ref` at the `Arc` this state is being built into, and
+    /// let the writer fetch the id files of remote segments through this
+    /// state's hydration ([`Self::ensure_doc_ids_local`]).
+    fn wire_self_ref(&mut self, weak: &Weak<AppState>) {
+        self.self_ref = weak.clone();
+        Self::install_doc_id_fetcher_weak(&self.indexer, weak.clone());
     }
 
     /// [`Self::new_shared`] with the role `main` already resolved.
@@ -2666,7 +2703,7 @@ impl AppState {
                     ..Default::default()
                 },
             );
-            state.self_ref = weak.clone();
+            state.wire_self_ref(weak);
             state
         })
     }
@@ -3046,15 +3083,26 @@ impl AppState {
 
     /// Indexer role (#254): bring `ns` up to the committed manifest before
     /// planning a compaction. A namespace with nothing unpublished here
-    /// installs the committed version the way a query replica does; one
-    /// with an unpublished compaction keeps it, and its publish rebases.
+    /// installs the committed version the way a query replica does.
+    ///
+    /// One with unpublished state (a pass whose publish failed) is rebased
+    /// onto anything committed since. When that rebase aborts (another
+    /// writer deleted documents in, or compacted, a segment this indexer
+    /// compacted away) it never succeeds: the base it measures against
+    /// does not move, so every later pass would plan from the same stale
+    /// manifest and abort the same way. That state is dropped instead,
+    /// the way a fenced writer drops its own (`fence_namespace`), and the
+    /// committed manifest installed; nothing is lost, since an indexer's
+    /// unpublished state is a re-plannable compaction or WAL records still
+    /// in the durable WAL stream.
     fn indexer_follow_namespace(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
         let lock = self.publication_lock(ns);
         let _guard = lock.lock().unwrap();
-        let clean = self
+        let published = self
             .indexer
             .publication_snapshot(ns)
-            .is_none_or(|(published, local)| published == local.version);
+            .map(|(published, local)| (published, local.version));
+        let clean = published.is_none_or(|(published, local)| published == local);
         let local = self.indexer.manifest_version(ns);
         let Some(remote) = self.hydrated_remote_manifest(ns)? else {
             if local.is_some() && clean {
@@ -3063,7 +3111,24 @@ impl AppState {
             }
             return Ok(());
         };
-        if !clean || local.is_some_and(|v| v >= remote.version) {
+        if !clean {
+            if published.is_some_and(|(published, _)| published >= remote.version) {
+                return Ok(());
+            }
+            match self.rebase_write_manifest(ns, remote.clone()) {
+                Ok(_) => return Ok(()),
+                Err(KoshaError::ManifestConflict { .. }) => {
+                    eprintln!(
+                        "WARN: indexer: ns={} unpublished state cannot be rebased onto \
+                         committed version {}; dropping it and following the committed manifest",
+                        ns.0, remote.version
+                    );
+                    self.indexer.forget_namespace(ns);
+                    self.forget_namespace_caches(ns);
+                }
+                Err(error) => return Err(error),
+            }
+        } else if local.is_some_and(|v| v >= remote.version) {
             return Ok(());
         }
         #[cfg(feature = "s3")]
@@ -4561,6 +4626,106 @@ impl AppState {
             );
         }
         outcome
+    }
+
+    /// Make the document ids of `seg_paths` readable locally for a writer's
+    /// id index ([`kosha_write::DocIdFetcher`]): just each segment's
+    /// [`kosha_segment::DOC_ID_FILES`] (`footer.json` and
+    /// `doc_store.offsets`, which lists every document id in `doc_seq`
+    /// order) plus its `_COMMIT` to check them against, not the segment.
+    /// After a compaction this is the merged segment, whose full download
+    /// (doc store, postings, vectors) used to stall the namespace's writes.
+    /// A segment whose `doc_store.offsets` is not in storage (older
+    /// segments) or does not check out falls back to the full segment
+    /// without vectors, which is what the id read then opens.
+    #[cfg(feature = "s3")]
+    fn ensure_doc_ids_local(&self, seg_paths: &[PathBuf]) -> HydrationOutcome {
+        let mut outcome = HydrationOutcome::default();
+        let Some(ref s3) = self.s3_storage else {
+            return outcome;
+        };
+        let started = Instant::now();
+        let request = RequestHydration::unlimited();
+        let mut wanted: Vec<(String, u64)> = Vec::new();
+        for seg_path in seg_paths {
+            let Ok(rel) = seg_path.strip_prefix(&self.data_dir) else {
+                continue;
+            };
+            let rel = rel.to_string_lossy();
+            for name in kosha_segment::DOC_ID_FILES
+                .iter()
+                .copied()
+                .chain([segment_commit::COMMIT_FILE])
+            {
+                if !file_present_nonempty(&seg_path.join(name)) {
+                    // Sizes unknown without a LIST: these files are small.
+                    wanted.push((format!("{rel}/{name}"), 0));
+                }
+            }
+        }
+        if !wanted.is_empty() {
+            self.hydrate_files(s3, &wanted, self.scoring_hydrate_concurrency, &request);
+            let bad = verify_fetched_against_commit(&self.data_dir, &wanted);
+            if !bad.is_empty() {
+                self.segment_checksum_failures
+                    .fetch_add(bad.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                let retry: Vec<(String, u64)> = wanted
+                    .iter()
+                    .filter(|(p, _)| bad.contains(p))
+                    .cloned()
+                    .collect();
+                self.hydrate_files(s3, &retry, self.scoring_hydrate_concurrency, &request);
+                let still_bad = verify_fetched_against_commit(&self.data_dir, &retry);
+                if !still_bad.is_empty() {
+                    self.segment_checksum_failures
+                        .fetch_add(still_bad.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            for (path, _) in &wanted {
+                if let Ok(meta) = std::fs::metadata(self.data_dir.join(path)) {
+                    outcome.files_fetched += 1;
+                    outcome.bytes_fetched += meta.len();
+                }
+            }
+        }
+        let whole: Vec<PathBuf> = seg_paths
+            .iter()
+            .filter(|dir| !kosha_segment::doc_ids_readable(dir))
+            .cloned()
+            .collect();
+        if !whole.is_empty() {
+            let full = self.ensure_segments_local(&whole, false);
+            outcome.files_fetched += full.files_fetched;
+            outcome.bytes_fetched += full.bytes_fetched;
+            outcome.missing = full.missing;
+        }
+        eprintln!(
+            "id index: fetched the id files of {} segment(s) ({} file(s), {} bytes, {} ms); \
+             {} segment(s) without a usable doc_store.offsets fetched whole{}",
+            seg_paths.len(),
+            outcome.files_fetched,
+            outcome.bytes_fetched,
+            started.elapsed().as_millis(),
+            whole.len(),
+            request_id()
+        );
+        outcome
+    }
+
+    /// Install the writer's [`kosha_write::DocIdFetcher`] (see
+    /// [`Self::ensure_doc_ids_local`]). `main` and the shared constructors
+    /// call it; tests that build an `AppState` by hand call it once it is
+    /// in its `Arc`.
+    #[cfg(test)]
+    fn install_doc_id_fetcher(self: &Arc<Self>) {
+        Self::install_doc_id_fetcher_weak(&self.indexer, Arc::downgrade(self));
+    }
+
+    fn install_doc_id_fetcher_weak(indexer: &Indexer, state: Weak<AppState>) {
+        #[cfg(feature = "s3")]
+        indexer.set_doc_id_fetcher(Arc::new(WriteDocIdFetcher(state)));
+        #[cfg(not(feature = "s3"))]
+        let _ = (indexer, state);
     }
 
     /// Fetch a batch of `(logical_path, projected_size_bytes)` pairs from
@@ -6937,6 +7102,27 @@ impl AppState {
             let commit_path = format!("{rel}/{}", segment_commit::COMMIT_FILE);
             s3.write(&commit_path, &commit.to_bytes())
                 .map_err(|e| format!("S3 upload failed for {commit_path}: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// The writer's [`kosha_write::DocIdFetcher`]: fetches remote segments' id
+/// files for an id index build ([`AppState::ensure_doc_ids_local`]).
+#[cfg(feature = "s3")]
+struct WriteDocIdFetcher(Weak<AppState>);
+
+#[cfg(feature = "s3")]
+impl kosha_write::DocIdFetcher for WriteDocIdFetcher {
+    fn fetch_doc_ids(
+        &self,
+        _namespace: &NamespaceId,
+        segment_dirs: &[PathBuf],
+    ) -> Result<(), KoshaError> {
+        if let Some(state) = self.0.upgrade() {
+            // What is still missing afterwards fails the id read with
+            // `SegmentNotFound`, which the write path turns into a retry.
+            state.ensure_doc_ids_local(segment_dirs);
         }
         Ok(())
     }
@@ -9507,6 +9693,10 @@ fn branches_referencing(
 /// `run_manifest_refresh_tick`, or a search with `max_staleness_seconds: 0`).
 fn handle_delete_namespace(name: &str, tenant: &str, state: &AppState) -> String {
     let id = NamespaceId(tenant_namespace(tenant, name));
+    // A frozen namespace (#823) must be thawed before it can be deleted.
+    if let Some(response) = read_only_rejection(state, &id) {
+        return response;
+    }
     match state.delete_namespace_recorded(&id, None) {
         Ok(deleted) => {
             // #345: audited for a tenant an organization owns.
@@ -9566,11 +9756,42 @@ fn check_field_values(documents: &[kosha_core::Document]) -> Result<(), String> 
 
 // ─── POST /index ────────────────────────────────────────────────────────────
 
+/// Base64 vector values (#822) become JSON arrays, and UUID fields (#825)
+/// canonical `Keyword`s, before anything reads them.
+fn normalize_base64_vectors(documents: &mut [kosha_core::Document]) -> Result<(), String> {
+    for doc in documents {
+        for field in &mut doc.fields {
+            if field.field_type == kosha_core::FieldType::Uuid {
+                field.value = kosha_core::canonical_uuid(&field.value).ok_or_else(|| {
+                    format!(
+                        "document {:?}: uuid field {:?}: {:?} is not a UUID",
+                        doc.id.0, field.name, field.value
+                    )
+                })?;
+                field.field_type = kosha_core::FieldType::Keyword;
+            }
+            if field.field_type == kosha_core::FieldType::Vector {
+                kosha_core::normalize_vector_value(&mut field.value).map_err(|e| {
+                    format!(
+                        "document {:?}: vector field {:?}: {e}",
+                        doc.id.0, field.name
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn handle_index(body: &[u8], state: &AppState) -> String {
-    let request: IndexRequest = match serde_json::from_slice(body) {
+    let mut request: IndexRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
     };
+    if let Err(e) = normalize_base64_vectors(&mut request.documents) {
+        return api_error(ErrorCode::InvalidArgument, &e);
+    }
+    let skip_backpressure = request.disable_backpressure;
     if let Err(response) = check_field_values(&request.documents) {
         return response;
     }
@@ -9613,7 +9834,7 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
         .usage
         .as_ref()
         .map_or(0, |_| usage::documents_vector_dimensions(&documents));
-    match write_routed(state, &ns, documents, false) {
+    match write_routed(state, &ns, documents, false, skip_backpressure) {
         Ok(count) => {
             state.metrics.record_indexed(count as u64);
             if let Some(meter) = state.usage.as_ref() {
@@ -9790,38 +10011,62 @@ fn route_to_shards(
 /// written one after another: a failure part-way leaves earlier shards
 /// written, which a client retry of the whole (idempotent, id-keyed) batch
 /// repairs. Returns how many documents were written.
+/// The 403 for a write to a namespace whose schema sets `read_only` (#823).
+pub(crate) fn read_only_rejection(state: &AppState, ns: &NamespaceId) -> Option<String> {
+    let manifest = state.indexer.manifest_shared(ns)?;
+    manifest
+        .schema
+        .as_ref()
+        .is_some_and(|schema| schema.read_only)
+        .then(|| {
+            api_error(
+                ErrorCode::PermissionDenied,
+                &format!("namespace {:?} is read-only", ns.0),
+            )
+        })
+}
+
 fn write_routed(
     state: &AppState,
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
     replace: bool,
+    skip_backpressure: bool,
 ) -> Result<usize, String> {
-    let write = if replace { replace_into } else { index_into };
+    if let Some(response) = read_only_rejection(state, ns) {
+        return Err(response);
+    }
+    let write = if replace {
+        replace_into
+    } else {
+        index_into_with
+    };
     if let Some((tenant, limits)) = write_limits(state, ns) {
         if let Some(max) = limits.bytes_per_namespace {
             return state.tenant_limits.with_storage_admission(&tenant, || {
                 check_namespace_storage(state, ns, &tenant, max, &documents, replace)?;
-                write_to_shards(state, ns, documents, write)
+                write_to_shards(state, ns, documents, write, skip_backpressure)
             });
         }
     }
-    write_to_shards(state, ns, documents, write)
+    write_to_shards(state, ns, documents, write, skip_backpressure)
 }
 
 fn write_to_shards(
     state: &AppState,
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
-    write: fn(&AppState, &NamespaceId, Vec<kosha_core::Document>) -> Result<usize, String>,
+    write: fn(&AppState, &NamespaceId, Vec<kosha_core::Document>, bool) -> Result<usize, String>,
+    skip_backpressure: bool,
 ) -> Result<usize, String> {
     let Some(shards) = state.indexer.shard_count(ns) else {
-        return write(state, ns, documents);
+        return write(state, ns, documents, skip_backpressure);
     };
     let routed = route_to_shards(ns, shards, documents);
     if routed.len() <= 1 {
         let mut total = 0;
         for (shard, docs) in routed {
-            total += write(state, &shard, docs)?;
+            total += write(state, &shard, docs, skip_backpressure)?;
         }
         return Ok(total);
     }
@@ -9829,7 +10074,7 @@ fn write_to_shards(
     let results: Vec<Result<usize, String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = routed
             .into_iter()
-            .map(|(shard, docs)| scope.spawn(move || write(state, &shard, docs)))
+            .map(|(shard, docs)| scope.spawn(move || write(state, &shard, docs, skip_backpressure)))
             .collect();
         handles
             .into_iter()
@@ -9843,12 +10088,22 @@ fn write_to_shards(
     Ok(total)
 }
 
-/// `POST /index` for one (unsharded or shard) namespace. `Err` carries a
-/// ready-to-send error response.
+#[cfg(test)]
 fn index_into(
     state: &AppState,
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
+) -> Result<usize, String> {
+    index_into_with(state, ns, documents, false)
+}
+
+/// `POST /index` for one (unsharded or shard) namespace. `Err` carries a
+/// ready-to-send error response.
+fn index_into_with(
+    state: &AppState,
+    ns: &NamespaceId,
+    documents: Vec<kosha_core::Document>,
+    skip_backpressure: bool,
 ) -> Result<usize, String> {
     let started = Instant::now();
     let write_metrics = state.ingest_stats.metrics();
@@ -9857,7 +10112,10 @@ fn index_into(
     state.ensure_writable(&ns)?;
     // Unindexed backlog at its cap (#255): refuse before buffering more.
     // Per written namespace, so a sharded namespace caps each shard.
-    if let Some(response) = state.unindexed_backpressure(&ns) {
+    if let Some(response) = state
+        .unindexed_backpressure(&ns)
+        .filter(|_| !skip_backpressure)
+    {
         return Err(response);
     }
 
@@ -10206,6 +10464,10 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     }
     let namespace = request.namespace;
     let mut documents = request.documents;
+    if let Err(e) = normalize_base64_vectors(&mut documents) {
+        return api_error(ErrorCode::InvalidArgument, &e);
+    }
+    let skip_backpressure = request.disable_backpressure;
     let conditional_mu = request
         .condition
         .as_ref()
@@ -10243,7 +10505,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
         .usage
         .as_ref()
         .map_or(0, |_| usage::documents_vector_dimensions(&documents));
-    match write_routed(state, &namespace, documents, true) {
+    match write_routed(state, &namespace, documents, true, skip_backpressure) {
         Ok(count) => {
             state.metrics.record_indexed(count as u64);
             if let Some(meter) = state.usage.as_ref() {
@@ -10265,10 +10527,14 @@ fn replace_into(
     state: &AppState,
     namespace: &NamespaceId,
     documents: Vec<kosha_core::Document>,
+    skip_backpressure: bool,
 ) -> Result<usize, String> {
     let namespace = namespace.clone();
     state.ensure_writable(&namespace)?;
-    if let Some(response) = state.unindexed_backpressure(&namespace) {
+    if let Some(response) = state
+        .unindexed_backpressure(&namespace)
+        .filter(|_| !skip_backpressure)
+    {
         return Err(response);
     }
 
@@ -10485,6 +10751,9 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
         Some(n) => NamespaceId(n.to_string()),
         None => return api_error(ErrorCode::InvalidArgument, "missing 'namespace'"),
     };
+    if let Some(response) = read_only_rejection(state, &ns) {
+        return response;
+    }
 
     // Extract filter from body — supports ES-style "query" field.
     let filter_val = body_val.get("filter").or_else(|| body_val.get("query"));
@@ -10721,6 +10990,12 @@ fn search_post_in(
     // the dashboard is on (#214). Otherwise ignored, like any unknown key.
     let want_timings = state.dashboard.enabled()
         && body_val.get("timings") == Some(&serde_json::Value::Bool(true));
+    // `"explain": true` adds the planner's decisions as `plan` (#821).
+    let want_plan = body_val.get("explain") == Some(&serde_json::Value::Bool(true));
+    let compute = match parse_compute(body_val.get("compute")) {
+        Ok(compute) => compute,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
 
     let ns = match body_val.get("namespace").and_then(|v| v.as_str()) {
         Some(n) => NamespaceId(n.to_string()),
@@ -10857,6 +11132,8 @@ fn search_post_in(
     // A search that included unindexed writes (#255) answers for more than
     // `manifest.version`, so it neither reads nor fills the cache.
     let cache_key = if result_cache_budget() > 0
+        && !want_plan
+        && compute.is_empty()
         && !query.no_cache.unwrap_or(false)
         && !time_dependent
         && query.multi_rrf().is_none()
@@ -11253,6 +11530,23 @@ fn search_post_in(
                 state.result_cache.lock().unwrap().insert(key, &resp);
             }
             log_timing(result.total_hits, result.knn_degraded_segments);
+            if want_plan || !compute.is_empty() {
+                let mut body = response_body_json(&resp);
+                if let Some(obj) = body.as_object_mut().filter(|_| want_plan) {
+                    obj.insert("plan".into(), search_plan(&query, &result, &phases));
+                }
+                if let Some(hits) = body.get_mut("results").and_then(|v| v.as_array_mut()) {
+                    for (json, hit) in hits.iter_mut().zip(&result.results) {
+                        if let Some(obj) = json.as_object_mut().filter(|_| !compute.is_empty()) {
+                            obj.insert("computed".into(), computed_values(&compute, hit));
+                        }
+                    }
+                }
+                if want_timings {
+                    return with_search_timings(body, &timings);
+                }
+                return json_ok(&body);
+            }
             if want_timings {
                 return with_search_timings(response_body_json(&resp), &timings);
             }
@@ -11298,6 +11592,162 @@ fn response_body_json(response: &str) -> serde_json::Value {
 
 /// A search response with `timings` added (#214). Built per request, after
 /// the result cache stored the plain response.
+/// Most `compute` entries one search may ask for (#824).
+const MAX_COMPUTE: usize = 256;
+
+/// One `compute` entry (#824): a distance from `vector` to each returned
+/// hit's `field`, evaluated on the returned page only.
+#[derive(Debug)]
+struct ComputeSpec {
+    name: String,
+    field: String,
+    vector: Vec<f32>,
+    euclidean: bool,
+}
+
+fn parse_compute(value: Option<&serde_json::Value>) -> Result<Vec<ComputeSpec>, String> {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let map = value
+        .as_object()
+        .ok_or("`compute` must be an object mapping names to specs")?;
+    if map.len() > MAX_COMPUTE {
+        return Err(format!(
+            "`compute` has {} entries; the limit is {MAX_COMPUTE}",
+            map.len()
+        ));
+    }
+    map.iter()
+        .map(|(name, spec)| {
+            let fail = |e: &str| format!("compute {name:?}: {e}");
+            let inner = spec
+                .get("vector_dist")
+                .ok_or_else(|| fail("expected {\"vector_dist\": {\"field\", \"vector\"}}"))?;
+            let field = inner
+                .get("field")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| fail("missing \"field\""))?;
+            let vector = match inner.get("vector") {
+                Some(serde_json::Value::String(b64)) => kosha_core::decode_base64_vector(b64),
+                Some(v) => serde_json::from_value::<Vec<f32>>(v.clone()).map_err(|e| e.to_string()),
+                None => Err("missing \"vector\"".to_string()),
+            }
+            .map_err(|e| fail(&e))?;
+            if vector.is_empty() || vector.iter().any(|x| !x.is_finite()) {
+                return Err(fail("\"vector\" must be non-empty and finite"));
+            }
+            let euclidean = match inner.get("metric").and_then(|v| v.as_str()) {
+                None | Some("cosine") => false,
+                Some("euclidean_squared") => true,
+                Some(other) => {
+                    return Err(fail(&format!(
+                        "unknown metric {other:?}; expected cosine or euclidean_squared"
+                    )))
+                }
+            };
+            Ok(ComputeSpec {
+                name: name.clone(),
+                field: field.to_string(),
+                vector,
+                euclidean,
+            })
+        })
+        .collect()
+}
+
+/// `{name: distance}` for one hit: cosine distance (`1 - cos`) or squared
+/// Euclidean distance; `null` when the hit has no such vector of that width.
+fn computed_values(specs: &[ComputeSpec], hit: &kosha_core::ScoredDocument) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    for spec in specs {
+        let distance = hit
+            .fields
+            .iter()
+            .find(|f| f.name == spec.field && f.field_type == kosha_core::FieldType::Vector)
+            .and_then(|f| serde_json::from_str::<Vec<f32>>(&f.value).ok())
+            .filter(|v| v.len() == spec.vector.len())
+            .map(|v| {
+                let pairs = spec
+                    .vector
+                    .iter()
+                    .zip(&v)
+                    .map(|(a, b)| (f64::from(*a), f64::from(*b)));
+                if spec.euclidean {
+                    pairs.map(|(a, b)| (a - b) * (a - b)).sum::<f64>()
+                } else {
+                    let (dot, na, nb) = pairs.fold((0.0, 0.0, 0.0), |(d, x, y), (a, b)| {
+                        (d + a * b, x + a * a, y + b * b)
+                    });
+                    let norm = (na * nb).sqrt();
+                    if norm == 0.0 {
+                        1.0
+                    } else {
+                        1.0 - dot / norm
+                    }
+                }
+            });
+        out.insert(spec.name.clone(), serde_json::json!(distance));
+    }
+    serde_json::Value::Object(out)
+}
+
+/// The planner's decisions for `"explain": true` (#821), read from the
+/// phase stats the slow-query log uses, so explaining changes no result.
+fn search_plan(
+    query: &kosha_core::SearchQuery,
+    result: &kosha_core::SearchResult,
+    phases: &kosha_query::SearchPhaseStats,
+) -> serde_json::Value {
+    let text = !query.query_text.trim().is_empty()
+        || query.match_phrase.is_some()
+        || query.wildcard.is_some()
+        || query.fuzzy.is_some();
+    // `rank`/`rank_by`/multi-retriever RRF run their own lexical and vector
+    // retrievers, so report both sections for them.
+    let rrf = query.multi_rrf().is_some();
+    let composite = rrf || query.rank.is_some() || query.rank_by.is_some();
+    let knn = query.knn.is_some() || composite;
+    let text = text || composite;
+    let retrieval = match (text, knn) {
+        _ if rrf => "rrf",
+        _ if composite => "rank_by",
+        (true, true) => "hybrid",
+        (false, true) => "knn",
+        (true, false) => "bm25",
+        (false, false) => "filter",
+    };
+    let wand = phases.wand_docs_scored > 0 || phases.wand_segments_skipped > 0;
+    serde_json::json!({
+        "retrieval": retrieval,
+        "bm25": text.then(|| serde_json::json!({
+            "strategy": if wand { "wand" } else { "exhaustive" },
+            "wand_docs_scored": phases.wand_docs_scored,
+            "wand_segments_skipped": phases.wand_segments_skipped,
+            "wand_global_threshold": phases.wand_global_threshold,
+            "stats": match phases.bm25_stats {
+                kosha_query::Bm25StatsUsed::Namespace => "namespace",
+                kosha_query::Bm25StatsUsed::Segment => "segment",
+                kosha_query::Bm25StatsUsed::SegmentFallback => "segment_fallback",
+            },
+        })),
+        "knn": knn.then(|| serde_json::json!({
+            "mode": phases.knn_mode.map(|mode| mode.as_str()),
+            "cutoff_rule": phases.knn_cutoff_rule.map(|rule| rule.as_str()),
+            "segments_probed": phases.knn_segments_probed,
+            "segments_pruned": phases.knn_segments_pruned,
+            "postings_probed": phases.knn_postings_probed,
+            "exact_vectors": phases.knn_exact_vectors,
+            "filtered_candidates": phases.knn_filtered_candidates,
+        })),
+        "filter": query.filter.is_some().then(|| serde_json::json!({
+            "segments_pruned_by_range": phases.segments_pruned_by_range,
+        })),
+        "segments_opened": phases.open_cold + phases.open_cached,
+        "unindexed_docs_scored": result.exhaustive_search_count,
+    })
+}
+
 fn with_search_timings(mut body: serde_json::Value, timings: &dashboard::SearchTimings) -> String {
     if let Some(obj) = body.as_object_mut() {
         obj.insert("timings".into(), serde_json::json!(timings));
@@ -12401,7 +12851,6 @@ pub(crate) fn handle_msearch_with_ns(
     body: &[u8],
     state: &AppState,
 ) -> String {
-    use rayon::prelude::*;
     let scoped_ns = tenant_namespace(tenant, namespace);
     let body_val: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -12437,18 +12886,63 @@ pub(crate) fn handle_msearch_with_ns(
         Ok(None) => return namespace_not_found(&ns.0),
         Err(response) => return response,
     };
+    let responses = msearch_fan_out(queries, |query| {
+        msearch_one(query, &scoped_ns, state, &view)
+    });
+    json_ok(&serde_json::json!({ "responses": responses }))
+}
+
+/// Run `one` over `queries` concurrently, answers in input order: the
+/// handler thread plus up to one thread per core, each taking the next
+/// query.
+///
+/// Threads of their own, never rayon's global pool (#835): a query waits
+/// for a scoring slot, and the searches holding the slots need the global
+/// pool to finish (their per-segment work, e.g. the `bm25_stats` pass, is
+/// a `par_iter`). Queries parked on pool workers would starve the slot
+/// holders until the waiters' queue timeout expired. A thread that cannot
+/// be spawned leaves its share to the others.
+fn msearch_fan_out<T: Sync, R: Send>(queries: &[T], one: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let request_id = api_error::current_request_id();
     let principal = authz::current_principal();
-    let responses: Vec<serde_json::Value> = queries
-        .par_iter()
-        .map(|query| {
-            api_error::begin_request(Some(&request_id));
-            authz::with_principal(principal.clone(), || {
-                msearch_one(query, &scoped_ns, state, &view)
+    let next = AtomicUsize::new(0);
+    let drain = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(query) = queries.get(i) else {
+                return done;
+            };
+            done.push((i, one(query)));
+        }
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(queries.len());
+    let mut answered: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..workers)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("kosha-msearch".into())
+                    .spawn_scoped(scope, || {
+                        api_error::begin_request(Some(&request_id));
+                        authz::with_principal(principal.clone(), drain)
+                    })
+                    .ok()
             })
-        })
-        .collect();
-    json_ok(&serde_json::json!({ "responses": responses }))
+            .collect();
+        let mut answered = drain();
+        for helper in helpers {
+            match helper.join() {
+                Ok(done) => answered.extend(done),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        answered
+    });
+    answered.sort_unstable_by_key(|(i, _)| *i);
+    answered.into_iter().map(|(_, r)| r).collect()
 }
 
 /// One query of a batch search: `{"status": 200, "result": <search
@@ -13701,12 +14195,17 @@ fn compaction_pass_with(
         else {
             break;
         };
-        let ids = plan.input_ids();
+        // A group of segments with no live document only drops them: it
+        // reads nothing, and a tiered pass goes on to its live group.
+        let drops_only = plan.drops_only(&manifest);
         // A branch's inherited inputs live under their home namespace's
-        // prefix (#208).
-        let paths: Vec<PathBuf> = ids
+        // prefix (#208). An input with no live document is dropped without
+        // being read, so it is not hydrated.
+        let paths: Vec<PathBuf> = plan
+            .inputs
             .iter()
-            .map(|id| manifest.segment_dir(&state.data_dir, ns, id))
+            .filter(|e| !kosha_write::is_fully_deleted(e, manifest.tombstones.get(&e.segment_id)))
+            .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
             .collect();
         drop(manifest);
 
@@ -13714,7 +14213,9 @@ fn compaction_pass_with(
         // `ensure_segments_local`). Compaction rewrites segments, so it
         // must preserve vectors.
         let local_before = group_bytes(&paths);
-        storage.hydrate(&paths);
+        if !paths.is_empty() {
+            storage.hydrate(&paths);
+        }
         let local_inputs = group_bytes(&paths);
         outcome.bytes_hydrated += local_inputs.saturating_sub(local_before);
         for path in &paths {
@@ -13776,7 +14277,9 @@ fn compaction_pass_with(
             .unwrap_or(0);
         on_group(&outcome);
 
-        if opts.mode != kosha_write::CompactMode::Full || opts.policy.max_merged_segment_bytes == 0
+        if !drops_only
+            && (opts.mode != kosha_write::CompactMode::Full
+                || opts.policy.max_merged_segment_bytes == 0)
         {
             break;
         }
@@ -14544,6 +15047,10 @@ fn search_timing_logged(total_ms: f64, wall_ms: f64, threshold_ms: u64) -> bool 
     total_ms.max(wall_ms) >= threshold_ms as f64
 }
 
+/// A `bm25_stats` phase at least this long is logged on its own `WARN`
+/// line, whatever `KOSHA_SLOW_SEARCH_LOG_MS` says (#835).
+const SLOW_BM25_STATS_MS: f64 = 1000.0;
+
 /// One structured line per slow search request (`KOSHA_SLOW_SEARCH_LOG_MS`,
 /// see [`slow_search_log_ms`]); the cold-read baseline instrument. Greppable as
 /// `search timing:`; every phase is wall-clock ms except `open_total_ms`
@@ -14573,6 +15080,17 @@ fn log_search_timing(
         + phases.score_wall_ms
         + phases.materialize_wall_ms
         + phases.knn_rescore_ms;
+    if phases.bm25_stats_ms >= SLOW_BM25_STATS_MS {
+        eprintln!(
+            "WARN: slow bm25_stats: ns={} bm25_stats={} bm25_stats_ms={:.1} while holding a \
+             scoring slot; the pass is CPU work of milliseconds, so seconds here mean it \
+             waited for the rayon pool (#835){}",
+            ns.0,
+            phases.bm25_stats.as_str(),
+            phases.bm25_stats_ms,
+            request_id()
+        );
+    }
     // Decided before any of the line is formatted: a fast search allocates
     // nothing here.
     if !search_timing_logged(total_ms, wall_ms, slow_search_log_ms()) {
@@ -16259,6 +16777,7 @@ mod tests {
 
     fn index_body(ns: &str, ids: &[&str]) -> Vec<u8> {
         serde_json::to_vec(&IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId(ns.into()),
             documents: ids
@@ -16333,6 +16852,7 @@ mod tests {
         let filler = "lorem ipsum dolor sit amet ".repeat(300); // ~8 KB per row
         let body = |batch: usize| {
             serde_json::to_vec(&IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: NamespaceId("t/ns".into()),
                 documents: (0..500)
@@ -17789,6 +18309,7 @@ mod tests {
         };
         let index = |docs: Vec<Document>| {
             let body = serde_json::to_vec(&kosha_core::IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: ns.clone(),
                 documents: docs,
@@ -21517,6 +22038,7 @@ mod tests {
             })
             .collect();
         let body = serde_json::to_vec(&kosha_core::IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: ns.clone(),
             documents: docs,
@@ -24015,6 +24537,7 @@ mod tests {
         let _legacy = auth::override_legacy_policy(true, "");
         let state = test_state();
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId("test-ns".into()),
             documents: vec![Document {
@@ -24040,6 +24563,7 @@ mod tests {
         let state = test_state();
         let ns = NamespaceId("exists-ns".into());
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: ns.clone(),
             documents: vec![Document {
@@ -24096,6 +24620,7 @@ mod tests {
             ],
         };
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId("pages-ns".into()),
             documents: vec![
@@ -24142,6 +24667,7 @@ mod tests {
 
         // The same file also stored whole: the path is ambiguous again.
         let whole = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId("pages-ns".into()),
             documents: vec![Document {
@@ -24284,6 +24810,7 @@ mod tests {
         let state = test_state();
         let body_text = "alpha\nbeta\ngamma\x0cdelta\nepsilon\n";
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId("read-ns".into()),
             documents: vec![
@@ -24501,6 +25028,189 @@ mod tests {
         assert_eq!(json_body(&found)["existing"], serde_json::json!(["a", "b"]));
     }
 
+    /// An ingest pod whose segments are local, with a buffered write, and an
+    /// indexer that has compacted those segments into one and published it.
+    /// The compaction output is in the bucket only, as on staging. Returns
+    /// the ingest (behind the `Arc` `main` uses) and the published manifest.
+    #[cfg(feature = "s3")]
+    fn ingest_behind_a_remote_compaction(
+        name: &str,
+    ) -> (
+        Arc<AppState>,
+        crate::doc_store_fallback_tests::FakeS3,
+        kosha_core::Manifest,
+    ) {
+        use crate::doc_store_fallback_tests::{cold_node, temp_dir, FakeS3};
+        let shared = shared_store();
+        let ns = NamespaceId(name.into());
+        let compactor = test_state();
+        *compactor.controller.lock().unwrap() = Box::new(shared.clone());
+        write_and_flush(&compactor, &ns, "a");
+        write_and_flush(&compactor, &ns, "b");
+        compactor.publish_namespace(&ns).unwrap();
+        let before = shared.manifest_cloned(&ns).unwrap();
+
+        let bucket = FakeS3::start(temp_dir("adopt-bucket"));
+        let ingest = Arc::new_cyclic(|weak| {
+            let mut state = cold_node(&bucket, name, before.clone());
+            *state.controller.lock().unwrap() = Box::new(shared.clone());
+            state.wire_self_ref(weak);
+            state
+        });
+        // The ingest wrote these segments itself, so they are local.
+        for segment in &before.segments {
+            copy_dir(
+                &before.segment_dir(&compactor.data_dir, &ns, &segment.segment_id),
+                &before.segment_dir(&ingest.data_dir, &ns, &segment.segment_id),
+            );
+        }
+        index_one(&ingest, name, "buffered");
+        assert!(ingest
+            .indexer
+            .existing_ids(&ns, &[DocumentId("a".into())])
+            .is_ok());
+
+        assert!(
+            compactor
+                .indexer
+                .compact_namespace_with_options(&ns, kosha_write::CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        compactor.publish_namespace(&ns).unwrap();
+        let after = shared.manifest_cloned(&ns).unwrap();
+        assert!(segment_set(&before).is_disjoint(&segment_set(&after)));
+        // Upload: the compaction output exists in the bucket only.
+        for segment in &after.segments {
+            let dir = after.segment_dir(&compactor.data_dir, &ns, &segment.segment_id);
+            let key = dir.strip_prefix(&compactor.data_dir).unwrap();
+            copy_dir(&dir, &bucket.root.join(key));
+            assert!(!after
+                .segment_dir(&ingest.data_dir, &ns, &segment.segment_id)
+                .exists());
+        }
+        (ingest, bucket, after)
+    }
+
+    /// The adopted compaction output is read for its ids only: every object
+    /// fetched is one of its id files (`footer.json`, `doc_store.offsets`)
+    /// or its `_COMMIT`, never the doc store, postings or vectors.
+    #[cfg(feature = "s3")]
+    fn assert_only_id_files_fetched(bucket: &crate::doc_store_fallback_tests::FakeS3) {
+        let gets = bucket.gets.lock().unwrap().clone();
+        assert!(!gets.is_empty(), "the compaction output was never fetched");
+        for key in &gets {
+            let file = key.rsplit('/').next().unwrap();
+            assert!(
+                kosha_segment::DOC_ID_FILES.contains(&file) || file == "_COMMIT",
+                "fetched more than the id files: {key} (all: {gets:?})"
+            );
+        }
+    }
+
+    /// Staging 12-03: a strong read asked the ingest for a manifest version an
+    /// indexer compaction had published. The ingest rebased onto it (which
+    /// drops its id index), then rebuilt the index from local disk, where the
+    /// compaction output never was: `500 unindexed tail error: segment not
+    /// found: …-compact-…`, a 503 on the query pod. The id index build must
+    /// fetch the segment, as the write path does.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn unindexed_tail_fetches_an_adopted_remote_compaction() {
+        let name = "test/adopt-tail";
+        let (ingest, bucket, after) = ingest_behind_a_remote_compaction(name);
+        let response = unindexed::handle_internal_unindexed(
+            name,
+            &format!("manifest_version={}", after.version),
+            &ingest,
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let tail = json_body(&response);
+        assert_eq!(tail["manifest_version"], after.version, "{response}");
+        assert_eq!(tail["documents"][0]["id"], "buffered", "{response}");
+        assert_only_id_files_fetched(&bucket);
+    }
+
+    /// A search on the ingest hydrated the adopted compaction output partly
+    /// (scoring files only, the footer taken from the manifest): the
+    /// directory exists but the id index cannot be read from it. The build
+    /// must still fetch it rather than fail on the missing footer.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn unindexed_tail_fetches_a_partly_hydrated_remote_compaction() {
+        let name = "test/adopt-partial";
+        let ns = NamespaceId(name.into());
+        let (ingest, bucket, after) = ingest_behind_a_remote_compaction(name);
+        for segment in &after.segments {
+            let local = after.segment_dir(&ingest.data_dir, &ns, &segment.segment_id);
+            let key = local.strip_prefix(&ingest.data_dir).unwrap();
+            fs::create_dir_all(&local).unwrap();
+            for file in ["inverted.idx", "doc_store.offsets"] {
+                let object = bucket.root.join(key).join(file);
+                if object.exists() {
+                    fs::copy(object, local.join(file)).unwrap();
+                }
+            }
+            assert!(!local.join("footer.json").exists());
+        }
+        let response = unindexed::handle_internal_unindexed(
+            name,
+            &format!("manifest_version={}", after.version),
+            &ingest,
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(json_body(&response)["documents"][0]["id"], "buffered");
+        // Only what the partial copy lacked: the footer (and `_COMMIT`).
+        assert_only_id_files_fetched(&bucket);
+        assert!(bucket
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|key| !key.ends_with("/doc_store.offsets")));
+    }
+
+    /// Staging 12-03: an insert of new ids answered `409 write_conflict`
+    /// ("a compaction replaced a segment this write read") naming the
+    /// compaction output. The write's hydration check ran while its id index
+    /// was built; a rebase onto an indexer's compaction then dropped the
+    /// index before the write rebuilt it from local disk. The writer call
+    /// below is that interleaving: the check already passed, the rebase has
+    /// landed. Writes, existence checks and the tail must all succeed.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn a_write_after_a_rebase_onto_a_remote_compaction_fetches_it() {
+        let name = "test/adopt-write";
+        let ns = NamespaceId(name.into());
+        let (ingest, bucket, after) = ingest_behind_a_remote_compaction(name);
+        ingest.refresh_write_manifest(&ns).unwrap();
+        assert_eq!(ingest.indexer.published_version(&ns), Some(after.version));
+
+        let doc = Document {
+            id: DocumentId("new".into()),
+            fields: vec![Field::text("text", "hello")],
+        };
+        let (count, _) = ingest
+            .indexer
+            .index_documents_deferred(ns.clone(), vec![doc])
+            .expect("an insert of a new id after an adopted compaction");
+        assert_eq!(count, 1);
+        let ids: Vec<DocumentId> = ["a", "b", "buffered", "new", "missing"]
+            .iter()
+            .map(|id| DocumentId((*id).into()))
+            .collect();
+        let mut found: Vec<String> = ingest
+            .indexer
+            .existing_ids(&ns, &ids)
+            .unwrap()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        found.sort();
+        assert_eq!(found, ["a", "b", "buffered", "new"]);
+        assert_only_id_files_fetched(&bucket);
+    }
+
     /// The ingest writer replaces an id whose old copy is in a published
     /// segment (an unpublished delete on it), and the indexer compacts that
     /// segment away and publishes first. The ingest publish used to abort
@@ -24628,6 +25338,7 @@ mod tests {
         // production (each flush call appends exactly one segment).
         for i in 0..3 {
             let req = IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: ns.clone(),
                 documents: vec![Document {
@@ -24704,6 +25415,7 @@ mod tests {
         let ns = NamespaceId(tenant_namespace("test", "gc-ns"));
         for i in 0..3 {
             let req = IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: NamespaceId("gc-ns".into()),
                 documents: vec![Document {
@@ -24824,6 +25536,7 @@ mod tests {
         // The writer rebases onto the pruned version on its next publish,
         // and every document is still searchable.
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId("gc-ns".into()),
             documents: vec![Document {
@@ -24868,6 +25581,7 @@ mod tests {
         let ns = NamespaceId(tenant_namespace("test", "lgc-ns"));
         for i in 0..2 {
             let req = IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: NamespaceId("lgc-ns".into()),
                 documents: vec![Document {
@@ -24957,6 +25671,7 @@ mod tests {
         let _legacy = auth::override_legacy_policy(true, "");
         for i in 0..n {
             let req = IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: NamespaceId(name.into()),
                 documents: vec![Document {
@@ -25577,6 +26292,7 @@ mod tests {
         let state = test_state();
         let namespace = NamespaceId("test-replace".into());
         let initial = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: namespace.clone(),
             documents: vec![Document {
@@ -25594,6 +26310,7 @@ mod tests {
         state.indexer.flush_namespace(&namespace).unwrap();
 
         let replacement = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace,
             documents: vec![Document {
@@ -25636,6 +26353,7 @@ mod tests {
 
         // Index a document.
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId(ns.into()),
             documents: vec![
@@ -25961,6 +26679,7 @@ mod tests {
         let ns = "test-ns-persist";
 
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId(ns.into()),
             documents: vec![Document {
@@ -26011,6 +26730,7 @@ mod tests {
             })
             .collect();
         let req = IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId(ns.into()),
             documents: docs,
@@ -26630,6 +27350,7 @@ mod tests {
 
     fn ryw_index(state: &AppState, ns: &str, docs: Vec<Document>) -> String {
         let body = serde_json::to_vec(&IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId(ns.into()),
             documents: docs,
@@ -27120,6 +27841,7 @@ mod tests {
             "{refused}"
         );
         let replace = serde_json::to_vec(&IndexRequest {
+            disable_backpressure: false,
             condition: None,
             namespace: NamespaceId(ns.into()),
             documents: vec![ryw_doc("a", "patched", "x")],
@@ -27147,6 +27869,272 @@ mod tests {
             max_docs: None,
         };
         assert!(ryw_index(&state, ns, vec![ryw_doc("d", "four", "x")]).starts_with("HTTP/1.1 429"));
+    }
+
+    /// #819: `disable_backpressure` lets a bulk loader write past the
+    /// unindexed cap; writes without it are still refused.
+    #[test]
+    fn disable_backpressure_skips_the_unindexed_cap() {
+        let mut state = test_state();
+        state.unindexed_cap = unindexed::UnindexedCap {
+            max_bytes: 0,
+            max_docs: Some(1),
+        };
+        let ns = "tenant/bulk-cap";
+        let body = |documents: Vec<kosha_core::Document>, disable_backpressure: bool| {
+            serde_json::to_vec(&IndexRequest {
+                condition: None,
+                namespace: NamespaceId(ns.into()),
+                documents,
+                disable_backpressure,
+            })
+            .unwrap()
+        };
+        assert!(ryw_index(&state, ns, vec![ryw_doc("a", "one", "x")]).starts_with("HTTP/1.1 200"));
+        assert!(ryw_index(&state, ns, vec![ryw_doc("b", "two", "x")]).starts_with("HTTP/1.1 429"));
+        let ok = handle_index(&body(vec![ryw_doc("b", "two", "x")], true), &state);
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let ok = handle_replace(&body(vec![ryw_doc("a", "patched", "x")], true), &state);
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let refused = handle_index(&body(vec![ryw_doc("c", "three", "x")], false), &state);
+        assert!(refused.starts_with("HTTP/1.1 429"), "{refused}");
+        assert!(
+            handle_replace(&body(vec![ryw_doc("a", "again", "x")], false), &state)
+                .starts_with("HTTP/1.1 429")
+        );
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        assert!(ryw_index(&state, ns, vec![ryw_doc("c", "three", "x")]).starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn numeric_ids_and_uuid_fields_are_canonicalized() {
+        let state = test_state();
+        let ns = "tenant/ids";
+        let index = |id: serde_json::Value, uuid: &str| {
+            let body = serde_json::json!({
+                "namespace": ns,
+                "documents": [{ "id": id, "fields": [
+                    { "name": "text", "field_type": "Text", "value": "alpha" },
+                    { "name": "owner", "field_type": "Uuid", "value": uuid },
+                ]}],
+            });
+            handle_index(body.to_string().as_bytes(), &state)
+        };
+        let ok = index(serde_json::json!(1), "123E4567E89B12D3A456426614174000");
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let big = index(
+            serde_json::json!(u64::MAX),
+            "{123e4567-e89b-12d3-a456-426614174001}",
+        );
+        assert!(big.starts_with("HTTP/1.1 200"), "{big}");
+        // `"1"` is the same document as `1`: this overwrites it.
+        assert!(index(
+            serde_json::json!("1"),
+            "123e4567-e89b-12d3-a456-426614174000"
+        )
+        .starts_with("HTTP/1.1 200"));
+        let bad = index(serde_json::json!(2), "not-a-uuid");
+        assert!(
+            bad.starts_with("HTTP/1.1 400") && bad.contains("owner"),
+            "{bad}"
+        );
+        assert!(
+            index(serde_json::json!(-1), "123e4567e89b12d3a456426614174000")
+                .starts_with("HTTP/1.1 400")
+        );
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        let search = |owner: &str| {
+            let body = serde_json::json!({
+                "namespace": ns,
+                "query_text": "alpha",
+                "filter": { "term": { "owner": owner } },
+            });
+            response_body_json(&handle_search_post(body.to_string().as_bytes(), &state))
+        };
+        let hits = search("123e4567-e89b-12d3-a456-426614174000");
+        assert_eq!(hits["results"].as_array().unwrap().len(), 1, "{hits}");
+        assert_eq!(hits["results"][0]["doc_id"], "1", "{hits}");
+        let hits = search("123e4567-e89b-12d3-a456-426614174001");
+        assert_eq!(hits["results"][0]["doc_id"], u64::MAX.to_string(), "{hits}");
+    }
+
+    #[test]
+    fn compute_adds_vector_distances_to_returned_hits() {
+        let state = test_state();
+        let ns = "tenant/compute";
+        let doc = |id: &str, v: Vec<f32>| {
+            let mut doc = ryw_doc(id, "alpha", "x");
+            doc.fields.push(Field::vector("emb", v));
+            doc
+        };
+        ryw_index(
+            &state,
+            ns,
+            vec![doc("a", vec![1.0, 0.0]), doc("b", vec![0.0, 2.0])],
+        );
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        let search = |compute: serde_json::Value| {
+            let body =
+                serde_json::json!({ "namespace": ns, "query_text": "alpha", "compute": compute });
+            handle_search_post(body.to_string().as_bytes(), &state)
+        };
+        let resp = search(serde_json::json!({
+            "cos": { "vector_dist": { "field": "emb", "vector": [1.0, 0.0] } },
+            "l2": { "vector_dist": { "field": "emb", "vector": [1.0, 0.0], "metric": "euclidean_squared" } },
+            "missing": { "vector_dist": { "field": "nope", "vector": [1.0, 0.0] } },
+        }));
+        let body = response_body_json(&resp);
+        let hits = body["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{body}");
+        for hit in hits {
+            let computed = &hit["computed"];
+            let (cos, l2) = match hit["doc_id"].as_str().unwrap() {
+                "a" => (0.0, 0.0),
+                _ => (1.0, 5.0),
+            };
+            assert!(
+                (computed["cos"].as_f64().unwrap() - cos).abs() < 1e-6,
+                "{hit}"
+            );
+            assert!(
+                (computed["l2"].as_f64().unwrap() - l2).abs() < 1e-6,
+                "{hit}"
+            );
+            assert!(computed["missing"].is_null(), "{hit}");
+        }
+        let plain = response_body_json(&search(serde_json::Value::Null));
+        assert!(plain["results"][0].get("computed").is_none(), "{plain}");
+        let too_many: serde_json::Map<String, serde_json::Value> = (0..=MAX_COMPUTE)
+            .map(|i| {
+                (
+                    format!("c{i}"),
+                    serde_json::json!({ "vector_dist": { "field": "emb", "vector": [1.0] } }),
+                )
+            })
+            .collect();
+        assert!(search(serde_json::Value::Object(too_many)).starts_with("HTTP/1.1 400"));
+        let bad = search(
+            serde_json::json!({ "x": { "vector_dist": { "field": "emb", "vector": [1.0], "metric": "manhattan" } } }),
+        );
+        assert!(
+            bad.starts_with("HTTP/1.1 400") && bad.contains("manhattan"),
+            "{bad}"
+        );
+    }
+
+    #[test]
+    fn explain_adds_a_plan_without_changing_hits() {
+        let state = test_state();
+        let ns = "tenant/explain";
+        ryw_index(
+            &state,
+            ns,
+            vec![ryw_doc("a", "alpha beta", "x"), ryw_doc("b", "alpha", "y")],
+        );
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        let search = |explain: bool| {
+            let body = serde_json::json!({
+                "namespace": ns,
+                "query_text": "alpha",
+                "filter": { "term": { "status": "x" } },
+                "explain": explain,
+            });
+            response_body_json(&handle_search_post(body.to_string().as_bytes(), &state))
+        };
+        let plain = search(false);
+        let explained = search(true);
+        assert!(plain.get("plan").is_none(), "{plain}");
+        assert_eq!(plain["results"], explained["results"]);
+        let plan = &explained["plan"];
+        assert_eq!(plan["retrieval"], "bm25", "{explained}");
+        assert!(plan["bm25"]["strategy"].is_string(), "{plan}");
+        assert!(plan["filter"].is_object(), "{plan}");
+        assert!(plan["knn"].is_null(), "{plan}");
+        // A repeat explain is never answered from the result cache without a plan.
+        assert!(search(true)["plan"].is_object());
+    }
+
+    #[test]
+    fn read_only_namespace_refuses_writes_but_serves_reads() {
+        let state = test_state();
+        let ns = "tenant/frozen";
+        assert!(ryw_index(&state, ns, vec![ryw_doc("a", "one", "x")]).starts_with("HTTP/1.1 200"));
+        let set = |read_only: bool| {
+            handle_put_schema_with_ns(
+                "frozen",
+                "tenant",
+                serde_json::json!({ "read_only": read_only })
+                    .to_string()
+                    .as_bytes(),
+                &state,
+            )
+        };
+        let put = set(true);
+        assert!(put.starts_with("HTTP/1.1 200"), "{put}");
+        let schema = handle_get_schema_with_ns("frozen", "tenant", &state);
+        assert!(schema.contains(r#""read_only":true"#), "{schema}");
+        let refused = ryw_index(&state, ns, vec![ryw_doc("b", "two", "x")]);
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        assert!(refused.contains("read-only"), "{refused}");
+        let replace = serde_json::to_vec(&IndexRequest {
+            condition: None,
+            namespace: NamespaceId(ns.into()),
+            documents: vec![ryw_doc("a", "patched", "x")],
+            disable_backpressure: true,
+        })
+        .unwrap();
+        assert!(handle_replace(&replace, &state).starts_with("HTTP/1.1 403"));
+        let delete = serde_json::json!({ "namespace": ns, "filter": { "match_all": {} } });
+        let refused = handle_delete(delete.to_string().as_bytes(), &state);
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        let refused = handle_delete_namespace("frozen", "tenant", &state);
+        assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+        flush_and_publish_namespace(&state, &NamespaceId(ns.into())).unwrap();
+        assert!(handle_get_schema_with_ns("frozen", "tenant", &state).starts_with("HTTP/1.1 200"));
+        let put = set(false);
+        assert!(put.starts_with("HTTP/1.1 200"), "{put}");
+        assert!(ryw_index(&state, ns, vec![ryw_doc("b", "two", "x")]).starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn base64_vector_fields_are_accepted_and_validated() {
+        let state = test_state();
+        let ns = "tenant/b64";
+        let body = |value: String| {
+            let mut doc = ryw_doc("a", "one", "x");
+            doc.fields.push(kosha_core::Field {
+                name: "emb".into(),
+                field_type: kosha_core::FieldType::Vector,
+                value,
+            });
+            serde_json::to_vec(&IndexRequest {
+                condition: None,
+                namespace: NamespaceId(ns.into()),
+                documents: vec![doc],
+                disable_backpressure: false,
+            })
+            .unwrap()
+        };
+        let ok = handle_index(&body(kosha_core::encode_base64_vector(&[1.0, 0.0])), &state);
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let ok = handle_replace(&body(kosha_core::encode_base64_vector(&[0.0, 1.0])), &state);
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        for bad in [
+            "!!".to_string(),
+            "AAA=".to_string(),
+            kosha_core::encode_base64_vector(&[f32::NAN]),
+        ] {
+            let refused = handle_index(&body(bad.clone()), &state);
+            assert!(refused.starts_with("HTTP/1.1 400"), "{bad}: {refused}");
+            assert!(refused.contains("emb"), "{refused}");
+        }
+        let mut docs = vec![kosha_core::Document {
+            fields: vec![kosha_core::Field::vector("emb", vec![])],
+            ..ryw_doc("z", "z", "x")
+        }];
+        docs[0].fields[0].value = kosha_core::encode_base64_vector(&[0.5, 2.0]);
+        normalize_base64_vectors(&mut docs).unwrap();
+        assert_eq!(docs[0].fields[0].value, "[0.5,2.0]");
     }
 
     /// #255 acceptance: `search_after` pages and capped `total_hits` stay
@@ -29951,6 +30939,66 @@ mod tests {
             serde_json::json!({}),
         );
         assert_eq!(status_of(&flushed), 200, "{flushed}");
+    }
+
+    /// #835: a batch search's queries never run on rayon's global pool, and
+    /// answer in input order.
+    #[test]
+    fn msearch_fan_out_keeps_order_off_the_rayon_pool() {
+        let queries: Vec<usize> = (0..40).collect();
+        let answers = msearch_fan_out(&queries, |q| (*q, rayon::current_thread_index()));
+        assert_eq!(answers.iter().map(|(q, _)| *q).collect::<Vec<_>>(), queries);
+        assert!(
+            answers.iter().all(|(_, worker)| worker.is_none()),
+            "{answers:?}"
+        );
+    }
+
+    /// #835: an msearch whose queries all wait for a scoring slot leaves
+    /// rayon's global pool free, so the searches holding the slots (whose
+    /// `bm25_stats` and scoring passes run on that pool) still finish.
+    /// Before, the waiting queries parked one per pool worker and the pool
+    /// ran nothing until their queue timeout shed them.
+    #[test]
+    fn msearch_waiting_for_scoring_slots_does_not_block_the_rayon_pool() {
+        let mut state = test_state();
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(1, 0, 0, Some(Duration::from_secs(20)));
+        seed_docs(&state, "a");
+        let state = &state;
+        let pool_threads = rayon::current_num_threads();
+        let queries = vec![serde_json::json!({"query_text": "hello"}); pool_threads + 1];
+        let held = state.search_semaphore.try_acquire("other", 1).unwrap();
+        std::thread::scope(|scope| {
+            let batch = scope.spawn(|| {
+                as_tenant(
+                    state,
+                    "a",
+                    "POST /v1/namespaces/docs/msearch",
+                    serde_json::json!({ "queries": queries }),
+                )
+            });
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            wait_for_waiters(state, pool_threads.min(cores));
+
+            // Every global pool worker must be free to run this.
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                rayon::broadcast(|_| ());
+                let _ = tx.send(());
+            });
+            let pool_free = rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(held);
+            assert!(pool_free, "msearch waiters hold rayon's global pool");
+
+            let batch = batch.join().unwrap();
+            assert_eq!(status_of(&batch), 200, "{batch}");
+            let items = body_of(&batch)["responses"].as_array().unwrap().clone();
+            assert_eq!(items.len(), pool_threads + 1);
+            for item in items {
+                assert_eq!(item["status"], 200, "{item}");
+            }
+        });
     }
 
     fn wait_for_waiters(state: &AppState, n: usize) {
