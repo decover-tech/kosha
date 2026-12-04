@@ -8,8 +8,8 @@ pub mod write_stats;
 mod bulk_tests;
 
 pub use compaction::{
-    needs_compaction, plan_merge_group, tombstone_heavy_segments, tombstone_ratio, CompactMode,
-    CompactOptions, CompactResult, CompactionPolicy, MergePlan,
+    is_fully_deleted, needs_compaction, plan_merge_group, tombstone_heavy_segments,
+    tombstone_ratio, CompactMode, CompactOptions, CompactResult, CompactionPolicy, MergePlan,
 };
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -2888,19 +2888,35 @@ impl Indexer {
         after_plan: impl FnOnce(),
     ) -> Result<CompactResult, KoshaError> {
         let vector_index = opts.vector_index;
-        self.compact_with_selector(
-            namespace,
-            |manifest, seg_dir| {
-                select_merge_inputs(
-                    manifest,
-                    &opts,
-                    |seg_id| seg_dir(seg_id).exists(),
-                    |seg_id| segment_dir_bytes(&seg_dir(seg_id)),
-                )
-            },
-            vector_index,
-            after_plan,
-        )
+        let select = |manifest: &Manifest, seg_dir: &dyn Fn(&SegmentId) -> PathBuf| {
+            select_merge_inputs(
+                manifest,
+                &opts,
+                |seg_id| seg_dir(seg_id).exists(),
+                |seg_id| segment_dir_bytes(&seg_dir(seg_id)),
+            )
+        };
+        let first = self.compact_with_selector(namespace, select, vector_index, after_plan)?;
+        // Segments with no live document are planned as a group of their
+        // own (see `select_merge_inputs`); the live group follows in the
+        // same call, as a pass without them would have merged it.
+        if !first.merged || first.output.is_some() {
+            return Ok(first);
+        }
+        let live = self.compact_with_selector(namespace, select, vector_index, || {})?;
+        if !live.merged {
+            return Ok(first);
+        }
+        let mut merged_inputs = first.merged_inputs;
+        merged_inputs.extend(live.merged_inputs);
+        Ok(CompactResult {
+            merged: true,
+            segments_before: first.segments_before,
+            segments_after: live.segments_after,
+            segments_merged: first.segments_merged + live.segments_merged,
+            merged_inputs,
+            output: live.output,
+        })
     }
 
     /// Merge exactly the segments of a plan made beforehand with
@@ -2909,7 +2925,9 @@ impl Indexer {
     /// from whatever happens to be on local disk could pick a different
     /// group (fresh flushes are local too), so the plan is honored as
     /// given, minus any input that has since left the manifest or is not
-    /// on local disk (hydration failed). Fewer than two left is a no-op.
+    /// on local disk (hydration failed; a fully deleted input is never
+    /// read, so it needs no local copy). Fewer than two left is a no-op,
+    /// unless they are one tombstone-heavy or fully deleted segment.
     pub fn compact_planned(
         &self,
         namespace: &NamespaceId,
@@ -2927,13 +2945,26 @@ impl Indexer {
                             .iter()
                             .find(|e| e.segment_id == planned.segment_id)
                     })
-                    .filter(|e| seg_dir(&e.segment_id).exists())
+                    .filter(|e| {
+                        is_fully_deleted(e, manifest.tombstones.get(&e.segment_id))
+                            || seg_dir(&e.segment_id).exists()
+                    })
                     .cloned()
                     .collect();
-                // Two or more, or one tombstone-heavy segment (#464).
-                (inputs.len() >= 2
-                    || compaction::is_tombstone_rewrite(manifest, &self.compaction_policy, &inputs))
-                .then_some(MergePlan { inputs })
+                let (dead, mut live): (Vec<ManifestEntry>, Vec<ManifestEntry>) = inputs
+                    .into_iter()
+                    .partition(|e| is_fully_deleted(e, manifest.tombstones.get(&e.segment_id)));
+                // Live inputs: two or more, or one tombstone-heavy segment
+                // (#464); a lone other one is not rewritten for nothing.
+                // Inputs with no live document are always dropped.
+                if live.len() < 2
+                    && !compaction::is_tombstone_rewrite(manifest, &self.compaction_policy, &live)
+                {
+                    live.clear();
+                }
+                let mut inputs = dead;
+                inputs.extend(live);
+                (!inputs.is_empty()).then_some(MergePlan { inputs })
             },
             None,
             || {},
@@ -3013,6 +3044,17 @@ impl Indexer {
             )
         };
 
+        // Inputs with no live document under the snapshot are dropped
+        // without being read: nothing in them reaches the output, and the
+        // caller did not hydrate them. The snapshot is at least what the
+        // plan saw, so every input planned as fully deleted is in here.
+        let dead_inputs: HashSet<SegmentId> = plan
+            .inputs
+            .iter()
+            .filter(|e| is_fully_deleted(e, tombstones.get(&e.segment_id)))
+            .map(|e| e.segment_id.clone())
+            .collect();
+
         after_plan();
         fail::fail_point!("compaction.planned");
 
@@ -3028,8 +3070,9 @@ impl Indexer {
         // `KOSHA_DOC_STORE_COMPRESSION` says otherwise. Footers only; an
         // unreadable one is decided by the open below, as before.
         let any_input_compressed = plan.inputs.iter().any(|entry| {
-            kosha_segment::SegmentReader::read_footer(&input_dirs[&entry.segment_id])
-                .is_ok_and(|footer| footer.doc_store_compression.is_some())
+            !dead_inputs.contains(&entry.segment_id)
+                && kosha_segment::SegmentReader::read_footer(&input_dirs[&entry.segment_id])
+                    .is_ok_and(|footer| footer.doc_store_compression.is_some())
         });
         let mut writer = kosha_segment::SegmentWriter::new(seg_id.clone(), seg_dir)
             .with_analysis(&analysis)
@@ -3097,6 +3140,9 @@ impl Indexer {
             );
             let mut buffered: Vec<Buffered> = Vec::new();
             for (input, entry) in plan.inputs.iter().enumerate() {
+                if dead_inputs.contains(&entry.segment_id) {
+                    continue;
+                }
                 let reader =
                     kosha_segment::SegmentReader::open(input_dirs[&entry.segment_id].clone())?;
                 let ts = tombstones.get(&entry.segment_id);
@@ -3118,7 +3164,7 @@ impl Indexer {
                         vectors,
                     ));
                 }
-                readers.push(reader);
+                readers.push((input, reader));
             }
             let order = writer.bp_order(
                 buffered.iter().map(|b| b.3.as_slice()),
@@ -3146,12 +3192,15 @@ impl Indexer {
                 any_docs = true;
             }
             if seed_vectors {
-                for (reader, remap) in readers.iter().zip(&input_remaps) {
-                    seed_merged_vector_index(reader, remap, &mut writer);
+                for (input, reader) in &readers {
+                    seed_merged_vector_index(reader, &input_remaps[*input], &mut writer);
                 }
             }
         } else {
             for entry in &plan.inputs {
+                if dead_inputs.contains(&entry.segment_id) {
+                    continue;
+                }
                 let reader =
                     kosha_segment::SegmentReader::open(input_dirs[&entry.segment_id].clone())?;
                 let ts = tombstones.get(&entry.segment_id);
@@ -3196,24 +3245,28 @@ impl Indexer {
             }
         }
 
-        if !any_docs {
-            let _ = std::fs::remove_dir_all(ns_dir.join(&seg_id.0));
-            return Ok(CompactResult::unchanged(segments_before));
-        }
-
-        let vector_builds = writer.vector_index_builds();
-        let footer = writer.finalize(bm25_params)?;
-        // Staleness signals of every seeded column (#464), one line each:
-        // what a KOSHA_VECTOR_REBUILD_* threshold is tuned from.
-        for build in vector_builds.lock().unwrap().iter() {
-            if build.lire || build.rebuild.is_some() {
-                eprintln!(
-                    "INFO: compaction {}/{} vector field '{}': {build}",
-                    namespace.0, seg_id.0, build.field
-                );
+        // No input held a live document: there is no output segment, and
+        // the publish below only drops the inputs from the manifest. The
+        // writer's `Drop` removes its empty output directory.
+        let footer = if any_docs {
+            let vector_builds = writer.vector_index_builds();
+            let footer = writer.finalize(bm25_params)?;
+            // Staleness signals of every seeded column (#464), one line
+            // each: what a KOSHA_VECTOR_REBUILD_* threshold is tuned from.
+            for build in vector_builds.lock().unwrap().iter() {
+                if build.lire || build.rebuild.is_some() {
+                    eprintln!(
+                        "INFO: compaction {}/{} vector field '{}': {build}",
+                        namespace.0, seg_id.0, build.field
+                    );
+                }
             }
-        }
-        let output_segment_id = seg_id.clone();
+            Some(footer)
+        } else {
+            drop(writer);
+            None
+        };
+        let output_segment_id = footer.as_ref().map(|_| seg_id.clone());
         // Crash-point seam (#257): the merged segment is on disk, the
         // manifest still lists its inputs.
         fail::fail_point!("compaction.output_written");
@@ -3227,7 +3280,9 @@ impl Indexer {
             if !still_present {
                 // A concurrent manifest change removed an input — drop the orphan
                 // merge output rather than publishing a conflicting manifest.
-                let _ = std::fs::remove_dir_all(ns_dir.join(&seg_id.0));
+                if footer.is_some() {
+                    let _ = std::fs::remove_dir_all(ns_dir.join(&seg_id.0));
+                }
                 return Ok(CompactResult {
                     segments_before,
                     ..CompactResult::unchanged(state.manifest.segments.len())
@@ -3265,11 +3320,13 @@ impl Indexer {
                 .retain(|e| !old_segment_ids.contains(&e.segment_id));
             state.manifest.version += 1;
             let merged_segment_id = seg_id.clone();
-            state.manifest.segments.push(ManifestEntry {
-                segment_id: seg_id,
-                doc_count: footer.doc_count,
-            });
-            state.manifest.remember_segment_footer(footer);
+            if let Some(footer) = footer {
+                state.manifest.segments.push(ManifestEntry {
+                    segment_id: seg_id,
+                    doc_count: footer.doc_count,
+                });
+                state.manifest.remember_segment_footer(footer);
+            }
             state.known = true;
             for seg_id in &old_segment_ids {
                 state.tombstones.remove(seg_id);
@@ -3302,7 +3359,7 @@ impl Indexer {
             .map(|m| m.segments.len())
             .unwrap_or(0);
 
-        if let Some(builds) = vector_profile {
+        if let (Some(builds), Some(output_segment_id)) = (vector_profile, &output_segment_id) {
             let mut stderr = std::io::stderr().lock();
             for build in builds.lock().unwrap().iter() {
                 if let Some(profile) = &build.rewrite_profile {
@@ -3324,7 +3381,7 @@ impl Indexer {
             segments_after,
             segments_merged: old_segment_ids.len(),
             merged_inputs: old_segment_ids,
-            output: Some(output_segment_id),
+            output: output_segment_id,
         })
     }
 
@@ -8289,6 +8346,179 @@ mod tests {
         assert_eq!(idx.manifest(&ns_a).unwrap().segments.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Publish-wedge repro (12-03, finding 4): an update workload leaves
+    /// whole segments with every document superseded. A tiered group made
+    /// only of such segments has no live document, and the pass returned
+    /// `unchanged` without removing them: the next pass selects the same
+    /// smallest-first group again, so compaction never shrinks the
+    /// namespace (indexer log: `merged=false segments 283→283`).
+    #[test]
+    fn compact_tiered_drops_a_group_with_no_live_document() {
+        let dir = std::env::temp_dir().join("kosha-test-compact-all-dead");
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let policy = CompactionPolicy {
+            max_segments_per_merge: 2,
+            min_mergeable_segments: 2,
+            trigger_mergeable_segments: 2,
+            ..CompactionPolicy::default()
+        };
+        let idx = Indexer::new(dir.clone());
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("title", "v")],
+        };
+        idx.index_documents(ns.clone(), vec![doc("a")]).unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        idx.index_documents(ns.clone(), vec![doc("b")]).unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        // Rewrites both ids into a third segment: the first two are dead.
+        idx.index_documents(ns.clone(), vec![doc("a"), doc("b")])
+            .unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        assert_eq!(idx.manifest(&ns).unwrap().segments.len(), 3);
+
+        let result = idx
+            .compact_namespace_with_options(&ns, CompactOptions::tiered(policy))
+            .unwrap();
+        let after = idx.manifest(&ns).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            after.segments.len(),
+            1,
+            "two segments with no live document survived a tiered pass ({result:?})"
+        );
+    }
+
+    /// 4b, full mode: a pass whose every input document was deleted
+    /// dropped nothing (`unchanged`), so a namespace emptied by deletes
+    /// kept all of its segments through any number of full passes.
+    #[test]
+    fn compact_full_drops_segments_whose_documents_were_all_deleted() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-compact-full-all-deleted-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let idx = Indexer::new(dir.clone());
+        for id in ["a", "b"] {
+            idx.index_documents(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId(id.into()),
+                    fields: vec![Field::keyword("status", "remove")],
+                }],
+            )
+            .unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        }
+        let before = idx.manifest(&ns).unwrap();
+        let filter = FilterClause::Term {
+            term: HashMap::from([("status".into(), "remove".into())]),
+        };
+        assert_eq!(idx.delete_by_query(&ns, &before, &filter).unwrap(), 2);
+
+        let result = idx
+            .compact_namespace_with_options(&ns, CompactOptions::full())
+            .unwrap();
+        let after = idx.manifest(&ns).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.merged, "{result:?}");
+        assert_eq!(result.output, None);
+        assert_eq!(result.segments_merged, 2);
+        assert!(after.segments.is_empty(), "{:?}", after.segments);
+        assert!(after.version > before.version);
+    }
+
+    /// 4b, planner: a fully superseded segment at or above the tiered doc
+    /// tier was never a tiered input, so it stayed forever. It is dropped
+    /// alongside (not instead of) the ordinary small-segment group.
+    #[test]
+    fn compact_tiered_drops_a_fully_superseded_segment_above_the_doc_tier() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-compact-tiered-dead-large-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let policy = CompactionPolicy {
+            max_mergeable_docs: 2,
+            min_mergeable_segments: 2,
+            ..CompactionPolicy::default()
+        };
+        let idx = Indexer::new(dir.clone());
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("title", "v")],
+        };
+        // A two-document segment (above the tier), then both rewritten
+        // into small ones: the large one is dead, the small ones merge.
+        idx.index_documents(ns.clone(), vec![doc("a"), doc("b")])
+            .unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        let large = idx.manifest(&ns).unwrap().segments[0].segment_id.clone();
+        for id in ["a", "b"] {
+            idx.index_documents(ns.clone(), vec![doc(id)]).unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        }
+        assert_eq!(idx.manifest(&ns).unwrap().segments.len(), 3);
+
+        let result = idx
+            .compact_namespace_with_options(&ns, CompactOptions::tiered(policy))
+            .unwrap();
+        let after = idx.manifest(&ns).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.merged_inputs.contains(&large), "{result:?}");
+        assert_eq!(after.segments.len(), 1, "{:?}", after.segments);
+        assert_eq!(after.segments[0].doc_count, 2);
+        assert!(after.segments[0].segment_id.0.contains("-compact-"));
+    }
+
+    /// 4b, indexer path: a planned input with no live document is dropped
+    /// even though it is not on local disk (the indexer does not hydrate
+    /// it), instead of being treated as a failed hydration.
+    #[test]
+    fn compact_planned_drops_a_fully_superseded_input_that_is_not_local() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-compact-planned-dead-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let idx = Indexer::new(dir.clone());
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("title", "v")],
+        };
+        idx.index_documents(ns.clone(), vec![doc("a")]).unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        idx.index_documents(ns.clone(), vec![doc("a")]).unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        let before = idx.manifest_cloned(&ns).unwrap();
+        let dead = before.segments[0].clone();
+        std::fs::remove_dir_all(dir.join("test").join(&dead.segment_id.0)).unwrap();
+
+        let opts = CompactOptions::tiered(CompactionPolicy::default());
+        let plan = plan_merge_group(&before, &opts, |_| Some(1)).expect("plan");
+        assert_eq!(plan.input_ids(), vec![dead.segment_id.clone()]);
+        // A plan that also lists one live input (its partner failed to
+        // hydrate) drops the dead one and does not rewrite the live one.
+        let mixed = MergePlan {
+            inputs: before.segments.clone(),
+        };
+        let result = idx.compact_planned(&ns, &mixed).unwrap();
+        let after = idx.manifest_cloned(&ns).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.merged, "{result:?}");
+        assert_eq!(result.merged_inputs, vec![dead.segment_id.clone()]);
+        assert_eq!(result.output, None);
+        let ids = |m: &Manifest| -> Vec<SegmentId> {
+            m.segments.iter().map(|e| e.segment_id.clone()).collect()
+        };
+        assert_eq!(ids(&after), ids(&before)[1..].to_vec());
     }
 
     #[test]
