@@ -8385,6 +8385,14 @@ impl Searcher {
             } else {
                 knn.k
             };
+            // Euclidean (#815): a wider cosine shortlist, rescored exactly
+            // below and cut back to `keep_k`.
+            let keep_k = fetch_k;
+            let fetch_k = if knn.is_euclidean() {
+                fetch_k.max(knn.num_candidates).max(knn.k.saturating_mul(4))
+            } else {
+                fetch_k
+            };
             // `knn.num_candidates` is a WHOLE-QUERY probe budget, not a
             // per-segment one. When the query layer managed to compute a
             // global cutoff, probe only centroids inside it; the union
@@ -8731,12 +8739,30 @@ impl Searcher {
                     Vec::new()
                 }
             };
+            let knn_results = if knn.is_euclidean() && !knn_results.is_empty() {
+                let seqs: Vec<u32> = knn_results.iter().map(|&(doc_seq, _)| doc_seq).collect();
+                let exact = reader.knn_exact_scores_fetching_with(
+                    &knn.field,
+                    &knn.vector,
+                    &seqs,
+                    vector_fetch,
+                    true,
+                );
+                if exact.unavailable > 0 {
+                    knn_segment_degraded = true;
+                }
+                let mut scored = exact.scores;
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                scored
+            } else {
+                knn_results
+            };
             let knn_results = late_results
                 .unwrap_or(knn_results)
                 .into_iter()
                 // Filters and tombstones were applied inside the probe.
                 .filter(|(doc_seq, _)| reader.doc_meta(*doc_seq).is_some())
-                .take(fetch_k);
+                .take(keep_k);
             if rrf.is_some() {
                 // Hybrid: fused by rank across the namespace, never here.
                 // Merging per segment is what issue #250 was about: a
@@ -26172,6 +26198,59 @@ mod field_tests {
         );
     }
 
+    /// #814: a `cjk` field matches multi-character words by their bigrams,
+    /// a phrase by the bigrams in order, and not on one shared character.
+    #[test]
+    fn cjk_fields_match_bigrams_and_phrases() {
+        let root = temp_root("cjk");
+        let config = NamespaceSchema {
+            honours_indexed: false,
+            default_analyzer: vec!["cjk".into()],
+            ..Default::default()
+        }
+        .resolve()
+        .unwrap();
+        let mut manifest = empty_manifest();
+        add_segment(
+            &root,
+            &mut manifest,
+            Seg {
+                name: "s1",
+                field_index: true,
+                config: Some(&config),
+            },
+            vec![
+                doc("tokyo", "東京都に住む", "Kosha 検索"),
+                doc("kyoto", "京都の寺", "검색 엔진"),
+            ],
+        );
+        assert_eq!(
+            hits(&root, &manifest, &query("東京", &["title"])),
+            ["tokyo"]
+        );
+        assert_eq!(
+            hits(&root, &manifest, &query("の寺", &["title"])),
+            ["kyoto"]
+        );
+        // A run is indexed as bigrams only, so one character inside it is
+        // not a term.
+        assert!(hits(&root, &manifest, &query("東", &["title"])).is_empty());
+        assert!(hits(&root, &manifest, &query("寺", &["title"])).is_empty());
+        assert_eq!(
+            hits(&root, &manifest, &phrase("東京都", "title", 0)),
+            ["tokyo"]
+        );
+        assert!(hits(&root, &manifest, &phrase("都京", "title", 0)).is_empty());
+        assert_eq!(
+            hits(&root, &manifest, &query("kosha", &["content"])),
+            ["tokyo"]
+        );
+        assert_eq!(
+            hits(&root, &manifest, &query("검색", &["content"])),
+            ["kyoto"]
+        );
+    }
+
     #[test]
     fn field_query_keeps_restrictions_for_punctuation_only_keywords() {
         let root = temp_root("keyword-punctuation");
@@ -28791,6 +28870,86 @@ mod prefix_filter_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #813: `regex` over the same two-segment corpus agrees with the
+    /// equivalent `glob` on lexical, filter-only, `bool` and `knn.filter`
+    /// paths, and is a query error on a numeric field.
+    #[test]
+    fn regex_filters_agree_with_equivalent_globs_across_segments() {
+        let (dir, ns, manifest) = corpus("regex");
+        let searcher = Searcher::new(dir.clone());
+        for (regex, glob) in [
+            (
+                r#"{"regex": {"path": "^/matters/2026/[^/]*$"}}"#,
+                r#"{"glob": {"path": "/matters/2026/*"}}"#,
+            ),
+            (
+                r#"{"regex": {"path": "^/matters/[^/]*/[a-l]$"}}"#,
+                r#"{"glob": {"path": "/matters/*/[a-l]"}}"#,
+            ),
+            (
+                r#"{"regex": {"path": {"value": "^/MATTERS/2026/(a|c)$", "case_insensitive": true}}}"#,
+                r#"{"glob": {"path": {"value": "/MATTERS/2026/{a,c}", "case_insensitive": true}}}"#,
+            ),
+            (
+                r#"{"regex": {"path": "^/x$"}}"#,
+                r#"{"glob": {"path": "/x"}}"#,
+            ),
+            (
+                r#"{"bool": {"must": [{"regex": {"path": "^/matters/"}},
+                                      {"range": {"page": {"gte": "3"}}}]}}"#,
+                r#"{"bool": {"must": [{"glob": {"path": "/matters/**"}},
+                                      {"range": {"page": {"gte": "3"}}}]}}"#,
+            ),
+            (
+                r#"{"bool": {"must_not": [{"regex": {"path": "^/matters/"}}]}}"#,
+                r#"{"bool": {"must_not": [{"glob": {"path": "/matters/**"}}]}}"#,
+            ),
+        ] {
+            for text in ["contract", ""] {
+                let want = ids(&searcher, &ns, &manifest, &query(text, glob));
+                assert!(!want.is_empty(), "{glob}");
+                assert_eq!(
+                    ids(&searcher, &ns, &manifest, &query(text, regex)),
+                    want,
+                    "{regex} query_text={text:?}"
+                );
+            }
+        }
+        let knn = |filter: &str| {
+            let mut q = query("", r#"{"match_all": {}}"#);
+            q.filter = None;
+            q.knn = Some(KnnQuery {
+                query_text: None,
+                embedding_model: None,
+                field: "contentEmbedding".into(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                k: 8,
+                num_candidates: 8,
+                filter: Some(serde_json::from_str(filter).unwrap()),
+                scoring: None,
+                vectors: None,
+            });
+            ids(&searcher, &ns, &manifest, &q)
+        };
+        assert_eq!(
+            knn(r#"{"regex": {"path": "^/matters/2026/.$"}}"#),
+            knn(r#"{"glob": {"path": "/matters/2026/?"}}"#)
+        );
+        let err = searcher
+            .search(
+                &ns,
+                &manifest,
+                &query("contract", r#"{"regex": {"page": "1"}}"#),
+                None,
+            )
+            .expect_err("regex on a numeric field");
+        assert!(
+            matches!(&err, KoshaError::InvalidQuery(msg) if msg.contains("numeric field")),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #585: `glob` over the same two-segment corpus, on lexical,
     /// filter-only, `bool` and `knn.filter` paths.
     #[test]
@@ -30881,6 +31040,45 @@ mod vector_column_tests {
                 Some((id.clone(), serde_json::from_str(&f.value).unwrap()))
             })
             .collect()
+    }
+
+    /// #815: `scoring: euclidean_squared` ranks by distance on the raw
+    /// vectors, where cosine ties vectors of one direction.
+    #[test]
+    fn euclidean_knn_ranks_by_raw_distance() {
+        let dir = temp_dir("euclidean");
+        let ns = NamespaceId("ns".into());
+        let docs: Vec<(String, Vec<Field>)> = [
+            ("near", vec![1.0, 0.0]),
+            ("far", vec![10.0, 0.0]),
+            ("tilted", vec![0.9, 0.1]),
+        ]
+        .into_iter()
+        .map(|(id, v)| {
+            (
+                id.to_string(),
+                vec![Field::text("body", id.to_string()), Field::vector("emb", v)],
+            )
+        })
+        .collect();
+        write_segment(&dir.join("ns"), "s1", &docs);
+        let manifest = manifest(&[("s1", 3)]);
+        let searcher = Searcher::new(dir.clone());
+        for k in [1, 3] {
+            let mut q = knn_query("emb", vec![1.0, 0.0], k);
+            q.knn.as_mut().unwrap().scoring = Some(kosha_core::KnnScoring::EuclideanSquared);
+            let r = searcher.search(&ns, &manifest, &q, None).unwrap();
+            let ids: Vec<&str> = r.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+            assert_eq!(ids, ["near", "tilted", "far"][..k]);
+            // A kNN-only hit's score is `(similarity + 1) * 10`, with
+            // similarity `1 / (1 + d²)` here.
+            assert!((r.results[0].score as f64 - 20.0).abs() < 1e-4);
+            if k == 3 {
+                let far = (1.0 / 82.0 + 1.0) * 10.0;
+                assert!((r.results[2].score as f64 - far).abs() < 1e-4);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -49,7 +49,7 @@ func (n *NativeNamespace) Upsert(ctx context.Context, docs []Document, opts ...C
 		docs = []Document{}
 	}
 	var out IndexDocumentsResponse
-	return result(&out, n.do(ctx, http.MethodPost, "documents", KoshaServiceIndexDocumentsBody{Documents: docs}, &out, opts))
+	return result(&out, n.do(ctx, http.MethodPost, "documents", KoshaServiceIndexDocumentsBody{Documents: &docs}, &out, opts))
 }
 
 // Merge merges partial documents onto the stored copies by id; unknown ids are inserted.
