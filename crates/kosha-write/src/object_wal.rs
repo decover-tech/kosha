@@ -1578,4 +1578,94 @@ mod tests {
         let stream = store(&backend, "ingest-0");
         assert_eq!(tail_ids(&stream), ["x", "x", "x"]);
     }
+
+    /// Runs a hook (once) when a get of a key ending in a given suffix
+    /// arrives, before answering it.
+    type GetHook = Box<dyn FnOnce(&MemoryObjectBackend) + Send>;
+
+    #[derive(Clone)]
+    struct HookedGets {
+        inner: MemoryObjectBackend,
+        hooks: Arc<Mutex<Vec<(String, GetHook)>>>,
+    }
+
+    impl std::fmt::Debug for HookedGets {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("HookedGets")
+        }
+    }
+
+    impl WalObjectBackend for HookedGets {
+        fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+            self.inner.put_if_absent(key, bytes)
+        }
+        fn put(&self, key: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+            self.inner.put(key, bytes)
+        }
+        fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KoshaError> {
+            let hook = {
+                let mut hooks = self.hooks.lock().unwrap();
+                hooks
+                    .iter()
+                    .position(|(suffix, _)| key.ends_with(suffix.as_str()))
+                    .map(|i| hooks.remove(i).1)
+            };
+            if let Some(hook) = hook {
+                hook(&self.inner);
+            }
+            self.inner.get(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>, KoshaError> {
+            self.inner.list(prefix)
+        }
+        fn delete(&self, keys: &[String]) -> Result<(), KoshaError> {
+            self.inner.delete(keys)
+        }
+    }
+
+    /// Review repro: two openers in quick succession each write their
+    /// frontier and delete the earlier ones, just as a reader walks to
+    /// them, so the reader finds no frontier at all. It must then read
+    /// nothing of the gated stream, not all of it: a group past the
+    /// frontier may still be in flight with an earlier one.
+    #[test]
+    fn a_reader_that_finds_no_frontier_on_a_gated_stream_reads_nothing() {
+        let backend = MemoryObjectBackend::new();
+        let (writer, _) = open(&backend);
+        writer.append(&ns(), &[doc("a")]).unwrap();
+        writer.sync_frontier().unwrap();
+        // A group past the frontier, still unresolved.
+        let raw = store(&backend, "ingest-0");
+        raw.append_batch(
+            1000,
+            &encode_wal_file(&[(1000, WalRecord::new(ns(), vec![doc("in-flight")]))]),
+        )
+        .unwrap();
+        let root = "_wal/ingest-0/meta/";
+        let opener = |n: u64| -> GetHook {
+            let root = root.to_owned();
+            Box::new(move |b: &MemoryObjectBackend| {
+                b.put(&format!("{root}epoch-{n:020}"), b"").unwrap();
+                b.put(&format!("{root}frontier-{n:020}"), b"5").unwrap();
+                let stale: Vec<String> =
+                    (1..n).map(|k| format!("{root}frontier-{k:020}")).collect();
+                b.delete(&stale).unwrap();
+            })
+        };
+        let hooked = HookedGets {
+            inner: backend.clone(),
+            hooks: Arc::new(Mutex::new(vec![
+                (format!("frontier-{:020}", 1), opener(2)),
+                (format!("frontier-{:020}", 2), opener(3)),
+            ])),
+        };
+        let stream: Arc<dyn WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(hooked), "ingest-0").unwrap());
+        let ids = tail_ids(&stream);
+        assert!(
+            !ids.contains(&"in-flight".to_owned()),
+            "read past the frontier: {ids:?}"
+        );
+        drop(writer);
+    }
 }

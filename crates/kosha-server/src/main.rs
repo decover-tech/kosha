@@ -1566,13 +1566,7 @@ fn write_error(state: &AppState, ns: &NamespaceId, context: &str, error: &KoshaE
         // failed, and a group put before it may have failed after it landed:
         // the write's outcome is unknown. Writes are id-keyed, so the
         // identical retry is safe.
-        return ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
-            .redact(format!(
-                "{context}: object storage is temporarily unavailable; retry"
-            ))
-            .detail("reason", "object_store")
-            .detail("outcome", "unknown")
-            .into_raw();
+        return storage_unavailable(context, error, Some("unknown"));
     }
     server_error(context, error)
 }
@@ -1622,13 +1616,18 @@ fn publication_error(context: &str, error: &KoshaError) -> String {
 /// ([`KoshaError::StorageUnavailable`]: a 5xx or throttling answer, a
 /// timeout or a dropped connection, after the SDK's retries). The store's
 /// own text (bucket, keys, request ids) goes to the log only.
-fn storage_unavailable(context: &str, error: &KoshaError) -> String {
-    ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
+/// `outcome`, when the caller knows it, says what became of the request's
+/// write (`"unknown"`: it may still have landed).
+fn storage_unavailable(context: &str, error: &KoshaError, outcome: Option<&str>) -> String {
+    let response = ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
         .redact(format!(
             "{context}: object storage is temporarily unavailable; retry"
         ))
-        .detail("reason", "object_store")
-        .into_raw()
+        .detail("reason", "object_store");
+    match outcome {
+        Some(outcome) => response.detail("outcome", outcome).into_raw(),
+        None => response.into_raw(),
+    }
 }
 
 /// The response for a [`KoshaError`] a route has no more specific answer
@@ -1636,7 +1635,7 @@ fn storage_unavailable(context: &str, error: &KoshaError) -> String {
 /// ([`storage_unavailable`]); anything else a 500 whose detail is logged.
 fn server_error(context: &str, error: &KoshaError) -> String {
     match error {
-        KoshaError::StorageUnavailable(_) => storage_unavailable(context, error),
+        KoshaError::StorageUnavailable(_) => storage_unavailable(context, error, None),
         _ => api_error(ErrorCode::Internal, &format!("{context}: {error}")),
     }
 }
@@ -12011,7 +12010,7 @@ fn search_post_in(
                 // Likewise a page-materialize fetch the object store failed
                 // transiently: the store's retryable 503, not a 500.
                 if hydration_request.storage_unavailable() {
-                    return storage_unavailable("search error", &e);
+                    return storage_unavailable("search error", &e, None);
                 }
             }
             search_error_response(&e)
@@ -12761,7 +12760,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 // Likewise a page-materialize fetch the object store failed
                 // transiently: the store's retryable 503, not a 500.
                 if hydration_request.storage_unavailable() {
-                    return storage_unavailable("search error", &e);
+                    return storage_unavailable("search error", &e, None);
                 }
             }
             search_error_response(&e)
@@ -15456,7 +15455,7 @@ fn search_error_response(e: &KoshaError) -> String {
                 .detail("reason", "writer_lease")
                 .into_raw()
         }
-        KoshaError::StorageUnavailable(_) => storage_unavailable("search error", e),
+        KoshaError::StorageUnavailable(_) => storage_unavailable("search error", e, None),
         KoshaError::NotFound(_) => api_error(ErrorCode::NotFound, &e.to_string()),
         // Internal I/O, serde and segment text (local paths among it) goes
         // to the log keyed by request id, never to the caller (ADR-350 §b).

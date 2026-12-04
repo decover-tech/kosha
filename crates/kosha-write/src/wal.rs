@@ -591,23 +591,21 @@ fn claim_epoch(store: &dyn WalStore) -> Result<u64, KoshaError> {
 /// version puts the gate before its first frontier and never removes it;
 /// a writer from before (a rollback) removes it and puts one group at a
 /// time, so its stream is read whole, past any frontier left behind. A
-/// gated stream without a frontier when the listing starts is read whole
-/// if it still has none after it (its writer acknowledges nothing before
-/// it writes one); one that gained it meanwhile is listed again.
+/// gated stream whose frontier this read did not find is read up to
+/// nothing.
 fn list_for_read(store: &dyn WalStore) -> Result<(Vec<u64>, Option<u64>), KoshaError> {
-    for _ in 0..3 {
-        let frontier = read_frontier(store)?;
-        let mut files = store.list()?;
-        let gated = files.contains(&GATE_KEY);
-        files.retain(|file| *file != GATE_KEY);
-        if !gated {
-            return Ok((files, None));
-        }
-        if frontier.is_some() || read_frontier(store)?.is_none() {
-            return Ok((files, frontier));
-        }
+    let frontier = read_frontier(store)?;
+    let mut files = store.list()?;
+    let gated = files.contains(&GATE_KEY);
+    files.retain(|file| *file != GATE_KEY);
+    if !gated {
+        return Ok((files, None));
     }
-    Err(std::io::Error::other("WAL frontier kept appearing during the listing; retry").into())
+    // Gated but no frontier found: a writer still opening the stream, or
+    // openers that removed the entries this read walked to. Either way
+    // nothing is known to be resolved, so read nothing now; the next poll
+    // finds the newest frontier.
+    Ok((files, Some(frontier.unwrap_or(0))))
 }
 
 /// Writes this writer's `meta/frontier-{epoch}` on its own thread, so no
