@@ -138,6 +138,8 @@ def _status_class(e: TransportError) -> Any:
 
 def run_one(req: Dict, os_c: OpenSearch, k_c: OpenSearch) -> Tuple[str, str]:
     op, body, params = req["op"], req.get("body"), dict(req.get("params") or {})
+    # Run captured background tasks inline so counters and document state are final.
+    params.pop("wait_for_completion", None)
 
     actions = set()
     if op == "bulk":
