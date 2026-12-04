@@ -239,11 +239,7 @@ fn index_one_namespace(
     state.indexer_follow_namespace(ns)?;
     // Ensure the namespace row exists in the control store so the first
     // manifest CAS succeeds for a brand-new namespace written to the WAL.
-    state
-        .controller
-        .lock()
-        .unwrap()
-        .ensure_namespace(ns.clone());
+    state.ensure_namespace_registered(ns);
 
     let after = state
         .indexer
