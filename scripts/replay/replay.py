@@ -97,6 +97,7 @@ def compare_search(body: Dict, params: Dict, os_r: Dict, k_r: Dict) -> str:
     elif len(os_ids) == os_total:
         _check(set(os_ids) == set(k_ids), "hit sets differ by %d" % len(set(os_ids) ^ set(k_ids)))
     else:
+        _check(len(os_ids) == len(k_ids), "%d hits on the page, Kosha %d" % (len(os_ids), len(k_ids)))
         overlap = len(set(os_ids) & set(k_ids)) / max(len(os_ids), 1)
         _check(overlap >= 0.9, "top-%d overlap %.0f%%" % (len(os_ids), overlap * 100))
     if "aggregations" in os_r or "aggregations" in k_r:
