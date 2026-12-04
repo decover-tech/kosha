@@ -994,9 +994,10 @@ group is acknowledged only once it and every group put before it have landed, an
 every group put while it was in flight fails too. An acknowledgement therefore takes about one PUT
 round trip, plus one small GET when another group was in flight (see "Several groups in flight"
 below), and throughput grows with the number of concurrent writers, up to the 16 MiB group cut per PUT.
-A write whose group the object store did not take (S3 throttling or a timeout, or a group put before
-it failed) gets HTTP 503 `unavailable` with `reason: wal_unavailable` and `Retry-After: 1`: nothing
-was acknowledged, and the same retry is safe.
+A write whose group the object store did not take transiently (S3 throttling, a 5xx, a timeout),
+or that was put behind such a group, gets HTTP 503 `unavailable` with `reason: object_store` and
+`outcome: unknown` (the group may still have landed); writes are id-keyed, so the same retry is safe.
+A permanent store answer (403, KMS access denied) stays a 500, and so do the groups put behind it.
 
 **Several groups in flight.** One namespace always uses one stripe, and that stays so: a namespace's
 `wal_checkpoint` is one position in one stream, so its records cannot be split over two streams
@@ -1033,7 +1034,8 @@ the older writer removes the object as a torn tail (keeping a copy under `_wal/{
 continues its LSNs above `2^62`; with the gate gone, upgraded indexers read its stream whole.
 
 `meta/epoch-{n}` entries (a few bytes, one per ingest process start) are kept: an old process is
-fenced by its successor's entry, so deleting one could let a stale process acknowledge again.
+fenced by its successor's entry, so deleting one could let a stale process acknowledge again. An
+opener deletes the earlier epochs' `frontier-*` entries once it has written its own.
 
 Recommended settings for the ingest pod during a bulk load:
 

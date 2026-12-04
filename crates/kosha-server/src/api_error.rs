@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// The contract revision (`info.version` of the checked-in OpenAPI
 /// documents), sent as `Kosha-Api-Version` on every response. A test keeps
 /// it equal to the spec.
-pub(crate) const API_VERSION: &str = "1.8.1";
+pub(crate) const API_VERSION: &str = "1.9.0";
 
 /// The delay a retryable error advertises when its call site knows no
 /// better one.
@@ -233,7 +233,7 @@ impl ErrorCode {
             }
             Self::UpstreamError => "A provider the server called (embedding, rerank) failed.",
             Self::Unavailable => {
-                "A dependency is unavailable (`details.reason`: control_store, hydration_failed, writer_lease, ingest_unreachable, ...)."
+                "A dependency is unavailable (`details.reason`: control_store, hydration_failed, object_store, writer_lease, ingest_unreachable, ...)."
             }
         }
     }

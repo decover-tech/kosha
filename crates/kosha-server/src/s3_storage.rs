@@ -50,6 +50,100 @@ thread_local! {
     pub(crate) static S3_ERRORS_LOGGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Error codes the SDK's own retry classifier treats as throttling or
+/// transient (`aws-runtime`'s `THROTTLING_ERRORS` and `TRANSIENT_ERRORS`;
+/// that crate is not a direct dependency, so the lists are copied).
+const TRANSIENT_S3_CODES: &[&str] = &[
+    "Throttling",
+    "ThrottlingException",
+    "ThrottledException",
+    "RequestThrottledException",
+    "TooManyRequestsException",
+    "ProvisionedThroughputExceededException",
+    "TransactionInProgressException",
+    "RequestLimitExceeded",
+    "BandwidthLimitExceeded",
+    "LimitExceededException",
+    "RequestThrottled",
+    "SlowDown",
+    "PriorRequestNotComplete",
+    "EC2ThrottledException",
+    "RequestTimeout",
+    "RequestTimeoutException",
+];
+
+/// Whether an S3 SDK error is transient — the identical request may
+/// succeed later: a timeout, a connection that failed or dropped, a
+/// response cut off, or a service answer with status 429/500/502/503/504
+/// or a throttling/timeout code (`503 SlowDown`, `500 InternalError`).
+/// The same classes the SDK's standard retry strategy retries, read from
+/// the typed error, so a failure that outlasted those retries keeps its
+/// class. A 403, a 400, a missing key and a failed precondition are
+/// permanent.
+pub(crate) fn s3_error_is_transient<E>(
+    e: &aws_sdk_s3::error::SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
+) -> bool
+where
+    E: aws_sdk_s3::error::ProvideErrorMetadata,
+{
+    use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+    use aws_smithy_types::retry::ErrorKind;
+    match e {
+        SdkError::TimeoutError(_) | SdkError::ResponseError(_) => true,
+        SdkError::DispatchFailure(failure) => {
+            failure.is_io()
+                || failure.is_timeout()
+                || matches!(
+                    failure.as_other(),
+                    Some(ErrorKind::TransientError | ErrorKind::ThrottlingError)
+                )
+        }
+        SdkError::ServiceError(_) => {
+            e.raw_response()
+                .is_some_and(|r| matches!(r.status().as_u16(), 429 | 500 | 502 | 503 | 504))
+                || e.code()
+                    .is_some_and(|code| TRANSIENT_S3_CODES.contains(&code))
+        }
+        _ => false,
+    }
+}
+
+/// `message` (an S3 SDK failure already described, and logged where the
+/// call site logs) as a [`KoshaError`] of the right class: a transient
+/// failure ([`s3_error_is_transient`]) is
+/// [`KoshaError::StorageUnavailable`], which the API answers with a
+/// retryable 503; anything else stays [`KoshaError::NotFound`], as every
+/// S3 failure was before.
+pub(crate) fn s3_error<E>(
+    e: &aws_sdk_s3::error::SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
+    message: String,
+) -> KoshaError
+where
+    E: aws_sdk_s3::error::ProvideErrorMetadata,
+{
+    if s3_error_is_transient(e) {
+        KoshaError::StorageUnavailable(message)
+    } else {
+        KoshaError::NotFound(message)
+    }
+}
+
+/// A `DeleteObjects` answer that refused some keys (a 200 whose body lists
+/// per-key errors) as a [`KoshaError`]: transient when every refusal
+/// carries a transient code (`SlowDown`, `InternalError`,
+/// `ServiceUnavailable`), so a retry would delete them; otherwise
+/// permanent (`AccessDenied`), as before.
+fn delete_objects_failed(errors: &[aws_sdk_s3::types::Error], message: String) -> KoshaError {
+    let transient = |code: &str| {
+        TRANSIENT_S3_CODES.contains(&code) || matches!(code, "InternalError" | "ServiceUnavailable")
+    };
+    if errors.iter().all(|e| e.code().is_some_and(transient)) {
+        KoshaError::StorageUnavailable(message)
+    } else {
+        KoshaError::NotFound(message)
+    }
+}
+
 /// [`log_s3_error`] for `GetObject`, without the log line for a missing
 /// key: callers ask for objects that may legitimately be absent (a
 /// segment's commit marker, GC probes) and report that themselves.
@@ -105,13 +199,14 @@ pub fn object_store_is_gcs(raw: Option<&str>) -> Result<bool, String> {
 }
 
 /// `DeleteObjects`, or one `DeleteObject` per key on GCS, whose XML API has
-/// no multi-object delete. Errors are logged and returned as text.
+/// no multi-object delete. Errors are logged and classified
+/// ([`s3_error`]).
 pub(crate) async fn send_delete(
     client: &aws_sdk_s3::Client,
     bucket: &str,
     delete: aws_sdk_s3::types::Delete,
     gcs: bool,
-) -> Result<aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput, String> {
+) -> Result<aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput, KoshaError> {
     if !gcs {
         return client
             .delete_objects()
@@ -119,7 +214,10 @@ pub(crate) async fn send_delete(
             .delete(delete)
             .send()
             .await
-            .map_err(|e| log_s3_error("delete_objects", bucket, &e));
+            .map_err(|e| {
+                let short = log_s3_error("delete_objects", bucket, &e);
+                s3_error(&e, format!("S3 delete_objects: {short}"))
+            });
     }
     for object in delete.objects() {
         let mut request = client.delete_object().bucket(bucket).key(object.key());
@@ -129,7 +227,10 @@ pub(crate) async fn send_delete(
         match request.send().await {
             Ok(_) => {}
             Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 404) => {}
-            Err(e) => return Err(log_s3_error("delete_object", object.key(), &e)),
+            Err(e) => {
+                let short = log_s3_error("delete_object", object.key(), &e);
+                return Err(s3_error(&e, format!("S3 delete_objects: {short}")));
+            }
         }
     }
     Ok(aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput::builder().build())
@@ -894,6 +995,20 @@ impl S3Storage {
         })
     }
 
+    /// This store with the SDK retrying per `retry` instead of its
+    /// defaults (tests: fast backoff against an injected fault).
+    #[cfg(test)]
+    pub(crate) fn with_sdk_retry(mut self, retry: aws_sdk_s3::config::retry::RetryConfig) -> Self {
+        let config = self
+            .client
+            .config()
+            .to_builder()
+            .retry_config(retry)
+            .build();
+        self.client = aws_sdk_s3::Client::from_conf(config);
+        self
+    }
+
     /// The encryption settings every write uses (#343).
     pub fn sse(&self) -> &SseConfig {
         &self.sse
@@ -1494,7 +1609,10 @@ impl S3Storage {
             .send()
             .await
             .map_err(|e| {
-                KoshaError::NotFound(format!("S3 get_object: {}", log_get_object_error(key, &e)))
+                s3_error(
+                    &e,
+                    format!("S3 get_object: {}", log_get_object_error(key, &e)),
+                )
             })?;
 
         let bytes = resp
@@ -1502,7 +1620,7 @@ impl S3Storage {
             .collect()
             .await
             .map_err(|e| {
-                KoshaError::NotFound(format!(
+                KoshaError::StorageUnavailable(format!(
                     "S3 read body: {}",
                     log_s3_error("read body", key, &e)
                 ))
@@ -1541,10 +1659,13 @@ impl S3Storage {
                     req = req.continuation_token(token);
                 }
                 let resp = req.send().await.map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 list_objects_v2: {}",
-                        log_s3_error("list_objects_v2", &prefix, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!(
+                            "S3 list_objects_v2: {}",
+                            log_s3_error("list_objects_v2", &prefix, &e)
+                        ),
+                    )
                 })?;
                 for obj in resp.contents() {
                     if let Some(key) = obj.key() {
@@ -1595,10 +1716,13 @@ impl S3Storage {
                     req = req.continuation_token(token);
                 }
                 let resp = req.send().await.map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 list_objects_v2: {}",
-                        log_s3_error("list_objects_v2", &prefix, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!(
+                            "S3 list_objects_v2: {}",
+                            log_s3_error("list_objects_v2", &prefix, &e)
+                        ),
+                    )
                 })?;
                 for cp in resp.common_prefixes() {
                     if let Some(p) = cp.prefix() {
@@ -1660,10 +1784,13 @@ impl S3Storage {
                     req = req.continuation_token(token);
                 }
                 let resp = req.send().await.map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 list_objects_v2: {}",
-                        log_s3_error("list_objects_v2", &prefix, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!(
+                            "S3 list_objects_v2: {}",
+                            log_s3_error("list_objects_v2", &prefix, &e)
+                        ),
+                    )
                 })?;
                 for obj in resp.contents() {
                     if let Some(key) = obj.key() {
@@ -1700,10 +1827,13 @@ impl S3Storage {
                     req = req.continuation_token(token);
                 }
                 let resp = req.send().await.map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 list_objects_v2: {}",
-                        log_s3_error("list_objects_v2", &key_prefix, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!(
+                            "S3 list_objects_v2: {}",
+                            log_s3_error("list_objects_v2", &key_prefix, &e)
+                        ),
+                    )
                 })?;
                 for obj in resp.contents() {
                     let Some(path) = obj.key().and_then(|k| logical_path_of_key(&root, k)) else {
@@ -1765,10 +1895,13 @@ impl S3Storage {
                     req = req.continuation_token(token);
                 }
                 self.rt.block_on(req.send()).map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 list_objects_v2: {}",
-                        log_s3_error("list_objects_v2", &key_prefix, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!(
+                            "S3 list_objects_v2: {}",
+                            log_s3_error("list_objects_v2", &key_prefix, &e)
+                        ),
+                    )
                 })
             },
             visit,
@@ -1811,16 +1944,16 @@ impl S3Storage {
                 .send()
                 .await
                 .map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 get_object: {}",
-                        log_get_object_error(&key, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!("S3 get_object: {}", log_get_object_error(&key, &e)),
+                    )
                 })?;
             let mut body = resp.body;
             let mut file = tokio::fs::File::create(&dest).await?;
             let mut written = 0u64;
             while let Some(chunk) = body.try_next().await.map_err(|e| {
-                KoshaError::NotFound(format!(
+                KoshaError::StorageUnavailable(format!(
                     "S3 read body: {}",
                     log_s3_error("read body", &key, &e)
                 ))
@@ -1853,10 +1986,13 @@ impl S3Storage {
                 .await
                 .map(|request| request.uri().to_string())
                 .map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 presign get_object: {}",
-                        log_s3_error("presign get_object", &key, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!(
+                            "S3 presign get_object: {}",
+                            log_s3_error("presign get_object", &key, &e)
+                        ),
+                    )
                 })
         })
     }
@@ -1876,10 +2012,13 @@ impl S3Storage {
                 .await
                 .map(|_| ())
                 .map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 delete_object {key}: {}",
-                        log_s3_error("delete_object", &key, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!(
+                            "S3 delete_object {key}: {}",
+                            log_s3_error("delete_object", &key, &e)
+                        ),
+                    )
                 })
         })
     }
@@ -1908,10 +2047,13 @@ impl S3Storage {
                     req = req.continuation_token(token);
                 }
                 let resp = req.send().await.map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 list_objects_v2: {}",
-                        log_s3_error("list_objects_v2", &prefix, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!(
+                            "S3 list_objects_v2: {}",
+                            log_s3_error("list_objects_v2", &prefix, &e)
+                        ),
+                    )
                 })?;
                 let objects = resp
                     .contents()
@@ -1927,16 +2069,17 @@ impl S3Storage {
                         .quiet(true)
                         .build()
                         .map_err(|e| KoshaError::NotFound(format!("S3 delete batch: {e}")))?;
-                    let out = crate::s3_storage::send_delete(&client, &bucket, delete, gcs)
-                        .await
-                        .map_err(|e| KoshaError::NotFound(format!("S3 delete_objects: {}", e)))?;
+                    let out = crate::s3_storage::send_delete(&client, &bucket, delete, gcs).await?;
                     if let Some(err) = out.errors().first() {
-                        return Err(KoshaError::NotFound(format!(
-                            "S3 delete_objects: {} of {count} objects failed, first {}: {}",
-                            out.errors().len(),
-                            err.key().unwrap_or("?"),
-                            err.message().unwrap_or("unknown error")
-                        )));
+                        return Err(delete_objects_failed(
+                            out.errors(),
+                            format!(
+                                "S3 delete_objects: {} of {count} objects failed, first {}: {}",
+                                out.errors().len(),
+                                err.key().unwrap_or("?"),
+                                err.message().unwrap_or("unknown error")
+                            ),
+                        ));
                     }
                     deleted += count;
                 }
@@ -1979,10 +2122,13 @@ impl S3Storage {
                 .send()
                 .await
                 .map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 list_object_versions: {}",
-                        log_s3_error("list_object_versions", prefix, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!(
+                            "S3 list_object_versions: {}",
+                            log_s3_error("list_object_versions", prefix, &e)
+                        ),
+                    )
                 })?;
             let entries = page
                 .versions()
@@ -2050,10 +2196,13 @@ impl S3Storage {
                 .send()
                 .await
                 .map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 list_objects_v2: {}",
-                        log_s3_error("list_objects_v2", prefix, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!(
+                            "S3 list_objects_v2: {}",
+                            log_s3_error("list_objects_v2", prefix, &e)
+                        ),
+                    )
                 })?;
             let mut matches = Vec::new();
             for key in page.contents().iter().filter_map(|o| o.key()) {
@@ -2095,10 +2244,13 @@ impl S3Storage {
                 .send()
                 .await
                 .map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 list_multipart_uploads: {}",
-                        log_s3_error("list_multipart_uploads", prefix, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!(
+                            "S3 list_multipart_uploads: {}",
+                            log_s3_error("list_multipart_uploads", prefix, &e)
+                        ),
+                    )
                 })?;
             let mut matches = Vec::new();
             for upload in page.uploads() {
@@ -2172,10 +2324,13 @@ impl S3Storage {
                     .await
                 {
                     if !e.as_service_error().is_some_and(|e| e.is_no_such_upload()) {
-                        return Err(KoshaError::NotFound(format!(
-                            "S3 abort_multipart_upload: {}",
-                            log_s3_error("abort_multipart_upload", &key, &e)
-                        )));
+                        return Err(s3_error(
+                            &e,
+                            format!(
+                                "S3 abort_multipart_upload: {}",
+                                log_s3_error("abort_multipart_upload", &key, &e)
+                            ),
+                        ));
                     }
                 }
             }
@@ -2229,13 +2384,15 @@ impl S3Storage {
                     .map_err(|e| KoshaError::NotFound(format!("S3 delete batch: {e}")))?;
                 let out =
                     crate::s3_storage::send_delete(&self.client, &self.bucket, delete, self.gcs)
-                        .await
-                        .map_err(|e| KoshaError::NotFound(format!("S3 delete_objects: {}", e)))?;
+                        .await?;
                 if !out.errors().is_empty() {
-                    return Err(KoshaError::NotFound(format!(
-                        "S3 delete_objects: {} of {count} versions failed",
-                        out.errors().len()
-                    )));
+                    return Err(delete_objects_failed(
+                        out.errors(),
+                        format!(
+                            "S3 delete_objects: {} of {count} versions failed",
+                            out.errors().len()
+                        ),
+                    ));
                 }
                 deleted += count;
             }
@@ -2314,17 +2471,17 @@ impl S3Storage {
                 .send()
                 .await
                 .map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 get_object: {}",
-                        log_get_object_error(&key, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!("S3 get_object: {}", log_get_object_error(&key, &e)),
+                    )
                 })?;
             let bytes = resp
                 .body
                 .collect()
                 .await
                 .map_err(|e| {
-                    KoshaError::NotFound(format!(
+                    KoshaError::StorageUnavailable(format!(
                         "S3 read body: {}",
                         log_s3_error("read body", &key, &e)
                     ))
@@ -2417,11 +2574,11 @@ async fn get_object_with_retry_ranged(
                 .set_range(range.map(str::to_string))
                 .send()
                 .await
-                .map_err(|e| KoshaError::NotFound(format!("S3 get_object: {e}")))?;
+                .map_err(|e| s3_error(&e, format!("S3 get_object: {e}")))?;
             resp.body
                 .collect()
                 .await
-                .map_err(|e| KoshaError::NotFound(format!("S3 read body: {e}")))
+                .map_err(|e| KoshaError::StorageUnavailable(format!("S3 read body: {e}")))
         }
         .await;
 
@@ -2667,7 +2824,7 @@ impl PartSource for S3PartSource {
                         .key(&key)
                         .send()
                         .await
-                        .map_err(|e| KoshaError::NotFound(format!("S3 get_object: {e}")))?
+                        .map_err(|e| s3_error(&e, format!("S3 get_object: {e}")))?
                 }
                 // The object no longer has the first part's ETag: it was
                 // replaced mid-download. Retrying cannot fix that.
@@ -2677,7 +2834,7 @@ impl PartSource for S3PartSource {
                          (If-Match failed): {e}"
                     )))
                 }
-                Err(e) => return Err(KoshaError::NotFound(format!("S3 get_object: {e}"))),
+                Err(e) => return Err(s3_error(&e, format!("S3 get_object: {e}"))),
             };
             let len = resp.content_length().unwrap_or(0).max(0) as u64;
             let total = resp
@@ -2930,7 +3087,7 @@ impl Part {
                 .map_err(KoshaError::Io)?;
                 let streamed = stream_body_into(resp.body, file, self.start).await?;
                 if streamed.bytes != want {
-                    return Err(KoshaError::NotFound(format!(
+                    return Err(KoshaError::StorageUnavailable(format!(
                         "S3 read body: {} [{}, {}) ended after {} bytes",
                         self.path, self.start, self.end, streamed.bytes
                     )));
@@ -3031,7 +3188,7 @@ async fn stream_body_into(
                 bytes += chunk.len() as u64;
             }
             Some(Err(e)) => {
-                return Err(KoshaError::NotFound(format!("S3 read body: {e}")));
+                return Err(KoshaError::StorageUnavailable(format!("S3 read body: {e}")));
             }
             None => break,
         }
@@ -3253,10 +3410,13 @@ async fn put_bytes(
             .send()
             .await
             .map_err(|e| {
-                KoshaError::NotFound(format!(
-                    "S3 create_multipart_upload: {}",
-                    log_s3_error("create_multipart_upload", &key, &e)
-                ))
+                s3_error(
+                    &e,
+                    format!(
+                        "S3 create_multipart_upload: {}",
+                        log_s3_error("create_multipart_upload", &key, &e)
+                    ),
+                )
             })?;
 
         let upload_id = mpu.upload_id().unwrap_or_default();
@@ -3281,10 +3441,10 @@ async fn put_bytes(
                 .send()
                 .await
                 .map_err(|e| {
-                    KoshaError::NotFound(format!(
-                        "S3 upload_part: {}",
-                        log_s3_error("upload_part", &key, &e)
-                    ))
+                    s3_error(
+                        &e,
+                        format!("S3 upload_part: {}", log_s3_error("upload_part", &key, &e)),
+                    )
                 })?;
 
             let etag = upload_part_res.e_tag().unwrap_or_default().to_string();
@@ -3312,10 +3472,13 @@ async fn put_bytes(
             .send()
             .await
             .map_err(|e| {
-                KoshaError::NotFound(format!(
-                    "S3 complete_multipart_upload: {}",
-                    log_s3_error("complete_multipart_upload", &key, &e)
-                ))
+                s3_error(
+                    &e,
+                    format!(
+                        "S3 complete_multipart_upload: {}",
+                        log_s3_error("complete_multipart_upload", &key, &e)
+                    ),
+                )
             })?;
     } else {
         client
@@ -3327,10 +3490,10 @@ async fn put_bytes(
             .send()
             .await
             .map_err(|e| {
-                KoshaError::NotFound(format!(
-                    "S3 put_object: {}",
-                    log_s3_error("put_object", &key, &e)
-                ))
+                s3_error(
+                    &e,
+                    format!("S3 put_object: {}", log_s3_error("put_object", &key, &e)),
+                )
             })?;
     }
     Ok::<_, KoshaError>(())

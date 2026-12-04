@@ -2484,6 +2484,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kosha-opensearch"
+version = "0.5.3"
+dependencies = [
+ "chrono",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
 name = "kosha-query"
 version = "0.5.3"
 dependencies = [
@@ -2532,6 +2541,7 @@ dependencies = [
  "aws-sdk-s3",
  "aws-sigv4",
  "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "base64 0.22.1",
  "crc32fast",
  "fail",
@@ -2544,6 +2554,7 @@ dependencies = [
  "kosha-cache",
  "kosha-control",
  "kosha-core",
+ "kosha-opensearch",
  "kosha-query",
  "kosha-segment",
  "kosha-write",

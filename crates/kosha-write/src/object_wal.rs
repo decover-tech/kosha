@@ -192,6 +192,14 @@ impl WalStore for ObjectWalStore {
         self.backend.put(&self.meta_key(name), bytes)
     }
 
+    fn delete_meta(&self, names: &[String]) -> Result<(), KoshaError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<String> = names.iter().map(|name| self.meta_key(name)).collect();
+        self.backend.delete(&keys)
+    }
+
     fn create_meta(&self, name: &str, bytes: &[u8]) -> Result<(), KoshaError> {
         self.try_create_meta(name, bytes).map(|_| ())
     }
@@ -317,6 +325,10 @@ struct MemoryInner {
     phantom_conflicts: AtomicUsize,
     /// The next N gets fail, like an unreachable store.
     fail_gets: AtomicUsize,
+    /// Injected put and get failures are transient
+    /// ([`KoshaError::StorageUnavailable`], a throttled or 5xx store)
+    /// rather than plain I/O errors.
+    transient_failures: std::sync::atomic::AtomicBool,
     /// Simulated put latency: fixed part, and nanoseconds per byte.
     latency: Mutex<(Duration, u64)>,
     puts: AtomicU64,
@@ -326,6 +338,24 @@ struct MemoryInner {
 impl MemoryObjectBackend {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Make injected put and get failures transient
+    /// ([`KoshaError::StorageUnavailable`]).
+    pub fn fail_transiently(&self, transient: bool) {
+        self.inner
+            .transient_failures
+            .store(transient, Ordering::SeqCst);
+    }
+
+    /// An injected failure of `what`.
+    fn injected(&self, what: &str) -> KoshaError {
+        let message = format!("injected object store {what} failure");
+        if self.inner.transient_failures.load(Ordering::SeqCst) {
+            KoshaError::StorageUnavailable(message)
+        } else {
+            std::io::Error::other(message).into()
+        }
     }
 
     /// Fail the next `n` puts (nothing is stored).
@@ -397,7 +427,7 @@ impl MemoryObjectBackend {
         // makes happen, so the frontier never consumes one.
         let take = |counter: &AtomicUsize| !key.contains("/meta/frontier-") && Self::take(counter);
         if take(&self.inner.fail_puts) {
-            return Err(std::io::Error::other("injected object store put failure").into());
+            return Err(self.injected("put"));
         }
         if conditional && take(&self.inner.phantom_conflicts) {
             return Err(std::io::Error::new(
@@ -447,7 +477,7 @@ impl WalObjectBackend for MemoryObjectBackend {
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KoshaError> {
         if Self::take(&self.inner.fail_gets) {
-            return Err(std::io::Error::other("injected object store get failure").into());
+            return Err(self.injected("get"));
         }
         Ok(self.inner.objects.lock().unwrap().get(key).cloned())
     }
@@ -725,6 +755,34 @@ mod tests {
         writer.append(&ns(), &[doc("a")]).unwrap();
         backend.fail_next_puts(1);
         assert!(writer.append(&ns(), &[doc("lost")]).is_err());
+        writer.append(&ns(), &[doc("b")]).unwrap();
+        drop(writer);
+        assert_eq!(open(&backend).1, vec!["a", "b"]);
+    }
+
+    /// A transient store failure reaches every waiter of the failed group
+    /// as [`KoshaError::StorageUnavailable`] (the API's retryable 503),
+    /// also when the writer refuses to send another put during an outage.
+    /// Before, the group flattened it to an I/O error (a 500).
+    #[test]
+    fn a_transient_store_failure_reaches_the_writer_as_storage_unavailable() {
+        let backend = MemoryObjectBackend::new();
+        let (writer, _) = open(&backend);
+        writer.append(&ns(), &[doc("a")]).unwrap();
+        backend.fail_transiently(true);
+        backend.fail_next_puts(usize::MAX);
+        backend.fail_next_gets(usize::MAX);
+        for i in 0..20 {
+            let err = writer
+                .append(&ns(), &[doc(&format!("down-{i}"))])
+                .unwrap_err();
+            assert!(
+                matches!(err, KoshaError::StorageUnavailable(_)),
+                "append {i}: {err:?}"
+            );
+        }
+        backend.fail_next_puts(0);
+        backend.fail_next_gets(0);
         writer.append(&ns(), &[doc("b")]).unwrap();
         drop(writer);
         assert_eq!(open(&backend).1, vec!["a", "b"]);
@@ -1012,6 +1070,9 @@ mod tests {
         /// `Some(None)`: armed or holding; `Some(Some(land))`: released.
         state: Mutex<Option<Option<bool>>>,
         holding: std::sync::atomic::AtomicBool,
+        /// A failed release fails like a throttled store
+        /// ([`KoshaError::StorageUnavailable`]) rather than a 403.
+        transient: std::sync::atomic::AtomicBool,
         wake: std::sync::Condvar,
     }
 
@@ -1060,7 +1121,11 @@ mod tests {
                 self.gate.holding.store(false, Ordering::SeqCst);
                 drop(state);
                 if !land {
-                    return Err(std::io::Error::other("injected put failure").into());
+                    return Err(if self.gate.transient.load(Ordering::SeqCst) {
+                        KoshaError::StorageUnavailable("injected put failure".into())
+                    } else {
+                        std::io::Error::other("injected put failure").into()
+                    });
                 }
                 return self.inner.put_if_absent(key, bytes);
             }
@@ -1166,6 +1231,12 @@ mod tests {
 
     #[test]
     fn a_failed_group_fails_every_group_put_after_it_and_loses_nothing_acknowledged() {
+        for transient in [false, true] {
+            failed_group_fails_every_group_put_after_it(transient);
+        }
+    }
+
+    fn failed_group_fails_every_group_put_after_it(transient: bool) {
         let backend = MemoryObjectBackend::new();
         let gated = GatedBackend::new(&backend);
         let stream = gated_store(&gated);
@@ -1173,10 +1244,17 @@ mod tests {
             WalWriter::open(Arc::clone(&stream), GroupCommitConfig::default()).unwrap();
         let writer = Arc::new(writer);
         let acks = second_lands_while_first_is_held(&gated, &writer);
+        gated.gate.transient.store(transient, Ordering::SeqCst);
         gated.release(false);
         for _ in 0..2 {
             let (id, result) = acks.recv().unwrap();
-            assert!(result.is_err(), "{id} must not be acknowledged");
+            // The later group, which landed, fails the way the first one
+            // did: retryable only if the first failure was transient.
+            match result {
+                Err(KoshaError::StorageUnavailable(_)) => assert!(transient, "{id}"),
+                Err(_) => assert!(!transient, "{id}"),
+                Ok(_) => panic!("{id} must not be acknowledged"),
+            }
         }
         // The next group goes past the landed, unacknowledged one.
         writer.append(&ns(), &[doc("third")]).unwrap();
@@ -1460,5 +1538,35 @@ mod tests {
             acks.recv().unwrap().1.unwrap();
         }
         assert_eq!(bin_objects(&backend), 2, "b, c and d went in one group");
+    }
+
+    /// Readers take the newest epoch's frontier, so an opener removes the
+    /// earlier epochs' entries; the epoch entries themselves stay (they
+    /// fence older writers).
+    #[test]
+    fn an_opener_removes_earlier_epochs_frontiers_and_keeps_their_epochs() {
+        let backend = MemoryObjectBackend::new();
+        for _ in 0..3 {
+            let (writer, _) = open(&backend);
+            writer.append(&ns(), &[doc("x")]).unwrap();
+        }
+        let metas: Vec<String> = backend
+            .keys()
+            .into_iter()
+            .filter_map(|k| k.strip_prefix("_wal/ingest-0/meta/").map(str::to_owned))
+            .collect();
+        assert_eq!(
+            metas.iter().filter(|m| m.starts_with("frontier-")).count(),
+            1,
+            "{metas:?}"
+        );
+        assert!(metas.contains(&format!("frontier-{:020}", 3)), "{metas:?}");
+        assert_eq!(
+            metas.iter().filter(|m| m.starts_with("epoch-")).count(),
+            3,
+            "{metas:?}"
+        );
+        let stream = store(&backend, "ingest-0");
+        assert_eq!(tail_ids(&stream), ["x", "x", "x"]);
     }
 }

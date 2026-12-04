@@ -288,6 +288,16 @@ def run(spec: Dict, server: Server, seed: int, docs: int) -> Report:
         base + "/replace",
         {"documents": [{"id": first["id"], "fields": first["fields"][:1]}]},
     )
+    x(
+        "UpdateDocuments",
+        "POST",
+        nst + "/update",
+        base + "/update",
+        {
+            "ids": [first["id"]],
+            "script": {"source": "ctx._source.status = params.s", "params": {"s": "updated"}},
+        },
+    )
     x("Exists", "POST", nst + "/exists", base + "/exists", {"ids": [first["id"], "no-such-doc"]})
     x("ListNamespaces", "GET", "/v1/namespaces", "/v1/namespaces")
     x("GetStats", "GET", nst + "/stats", base + "/stats")

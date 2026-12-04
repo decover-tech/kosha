@@ -46,3 +46,7 @@ harness = false
 [[bench]]
 name = "postings_codec"
 harness = false
+
+[[bench]]
+name = "span_queries_1m"
+harness = false

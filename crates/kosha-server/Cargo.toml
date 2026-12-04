@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 default = []
-s3 = ["dep:aws-sdk-s3", "dep:aws-config"]
+s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-smithy-types"]
 postgres = ["kosha-control/postgres"]
 onnx = ["dep:tract-onnx", "dep:tokenizers"]
 migrate = [
@@ -32,10 +32,15 @@ kosha-query = { path = "../kosha-query" }
 kosha-write = { path = "../kosha-write" }
 kosha-control = { path = "../kosha-control" }
 kosha-cache = { path = "../kosha-cache" }
+kosha-opensearch = { path = "../kosha-opensearch" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 aws-sdk-s3 = { version = "1", optional = true }
 aws-config = { version = "1", optional = true }
+# `retry::ErrorKind` of a dispatch failure, to classify S3 errors as
+# transient (s3_storage::s3_error_is_transient). Already in the lockfile
+# through aws-sdk-s3.
+aws-smithy-types = { version = "1", optional = true }
 # The HTTP server (http.rs) runs on its own tokio runtime, so tokio is not
 # optional. `io-util` also provides `AsyncWriteExt`, used to stream S3
 # response bodies chunk-by-chunk into the local cache instead of buffering

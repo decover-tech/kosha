@@ -645,6 +645,10 @@ pub struct RequestHydration {
     /// Shed because a fetch waited out the pod's in-flight budget, rather
     /// than because the request went over its own ceiling.
     shed_waiting: AtomicBool,
+    /// A fetch for this request failed transiently in the object store
+    /// (`KoshaError::StorageUnavailable`): what it left absent surfaces
+    /// later as an I/O error, which is then the store's 503, not a 500.
+    storage_unavailable: AtomicBool,
     wait_micros: AtomicU64,
     /// Fetches whose budget wait expired; the first is logged in full,
     /// the total when the request's accountant drops.
@@ -670,6 +674,7 @@ impl RequestHydration {
             ceiling,
             shed: AtomicBool::new(false),
             shed_waiting: AtomicBool::new(false),
+            storage_unavailable: AtomicBool::new(false),
             wait_micros: AtomicU64::new(0),
             budget_expiries: AtomicU64::new(0),
             rid: crate::request_id(),
@@ -809,6 +814,18 @@ impl RequestHydration {
 
     pub fn is_shed(&self) -> bool {
         self.shed.load(Ordering::Relaxed)
+    }
+
+    /// Record that a fetch for this request failed transiently in the
+    /// object store.
+    pub fn mark_storage_unavailable(&self) {
+        self.storage_unavailable.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a fetch for this request failed transiently in the object
+    /// store ([`Self::mark_storage_unavailable`]).
+    pub fn storage_unavailable(&self) -> bool {
+        self.storage_unavailable.load(Ordering::Relaxed)
     }
 
     pub fn wait_ms(&self) -> f64 {

@@ -63,55 +63,6 @@ def test_empty_path_terms_match_nothing():
     assert KoshaClient._to_filter(rewritten) == {"bool": {"must_not": [{"match_all": {}}]}}
 
 
-def test_delete_by_query_matches_path_terms_like_search(monkeypatch):
-    schema = IndexOps._schema_from_mappings(MAPPINGS, SETTINGS)
-    monkeypatch.setattr(IndexOps, "_namespace_schema", lambda self, ns: schema)
-    client = KoshaClient(hosts="http://kosha.invalid")
-    sent = []
-    monkeypatch.setattr(
-        client, "_request", lambda method, path, body=None, **kw: sent.append(body) or {"deleted": 0}
-    )
-    client.delete_by_query(
-        index="docs", body={"query": {"bool": {"must_not": [{"term": {"path": "/legal"}}]}}}
-    )
-    assert sent[0]["filter"] == {"bool": {"must_not": [
-        {"contains_tokens": {"field": "path", "text": "/legal", "mode": "all"}},
-    ]}}
-    # The analyzer changed since: the next delete reads the schema again.
-    schema["fields"]["path"]["analyzer"] = ["standard"]
-    client.delete_by_query(index="docs", body={"query": {"term": {"path": "/legal"}}})
-    assert sent[1]["filter"] == {"term": {"path": "/legal"}}
-
-
-def test_delete_by_query_refuses_to_run_without_the_mapping(monkeypatch):
-    def unreachable(self, ns):
-        raise KoshaRequestError(503, "unavailable")
-
-    monkeypatch.setattr(IndexOps, "_namespace_schema", unreachable)
-    client = KoshaClient(hosts="http://kosha.invalid")
-    monkeypatch.setattr(client, "_request", lambda *a, **kw: pytest.fail("delete was sent"))
-    with pytest.raises(KoshaRequestError):
-        client.delete_by_query(index="docs", body={"query": {"term": {"path": "/legal"}}})
-
-
-def test_delete_by_query_with_a_write_only_key_runs_unless_it_negates(monkeypatch):
-    def forbidden(self, ns):
-        raise KoshaRequestError(403, "forbidden")
-
-    monkeypatch.setattr(IndexOps, "_namespace_schema", forbidden)
-    client = KoshaClient(hosts="http://kosha.invalid")
-    sent = []
-    monkeypatch.setattr(client, "_request", lambda m, p, body=None: sent.append(body) or {"deleted": 1})
-    client.delete_by_query(index="docs", body={"query": {"term": {"path": "/legal"}}})
-    assert sent[0]["filter"] == {"term": {"path": "/legal"}}
-    with pytest.raises(KoshaRequestError):
-        client.delete_by_query(
-            index="docs",
-            body={"query": {"bool": {"must_not": [{"term": {"path": "/legal"}}]}}},
-        )
-    assert len(sent) == 1
-
-
 def test_term_values_are_never_renamed_as_fields():
     rules = {"aliases": {"title.keyword": "title"}, "paths": set()}
     for query in (

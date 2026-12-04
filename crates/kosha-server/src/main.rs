@@ -51,6 +51,11 @@ mod bg_flush;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
+mod opensearch_byquery;
+mod opensearch_docs;
+mod opensearch_indices;
+mod opensearch_routes;
+mod opensearch_scroll;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 mod console;
 mod console_crypto;
@@ -105,6 +110,9 @@ mod s3_storage;
 #[cfg(feature = "s3")]
 mod s3_wal;
 mod schema_rules;
+mod scripted_update;
+#[cfg(all(test, feature = "s3"))]
+mod storage_unavailable_tests;
 // The crash-point harness uploads to an in-memory bucket through the same
 // commit-marker sequence as S3, so it needs this module without `s3`.
 mod billing;
@@ -1553,20 +1561,20 @@ fn write_error(state: &AppState, ns: &NamespaceId, context: &str, error: &KoshaE
             .detail("reason", "segment_retired")
             .into_raw();
     }
-    if let KoshaError::WalUnavailable(_) = error {
-        // The object-store WAL did not take the write (S3 throttling, a
-        // timeout, or a group put before it failed): nothing was
-        // acknowledged, and writes are id-keyed, so the same retry is safe.
-        // One second is past an S3 SlowDown's usual back-off step.
+    if let KoshaError::StorageUnavailable(_) = error {
+        // The store may have taken the write's WAL group although its reply
+        // failed, and a group put before it may have failed after it landed:
+        // the write's outcome is unknown. Writes are id-keyed, so the
+        // identical retry is safe.
         return ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
             .redact(format!(
-                "{context}: the write-ahead log could not store this write; retry"
+                "{context}: object storage is temporarily unavailable; retry"
             ))
-            .detail("reason", "wal_unavailable")
-            .retry_after(Duration::from_secs(1))
+            .detail("reason", "object_store")
+            .detail("outcome", "unknown")
             .into_raw();
     }
-    api_error(ErrorCode::Internal, &format!("{context}: {error}"))
+    server_error(context, error)
 }
 
 /// HTTP response for a failed manifest publication: a conflict another
@@ -1606,7 +1614,30 @@ fn publication_error(context: &str, error: &KoshaError) -> String {
                 .not_retryable()
                 .into_raw()
         }
-        _ => api_error(ErrorCode::Internal, &message),
+        _ => server_error(context, error),
+    }
+}
+
+/// The retryable 503 for a transient object-store failure
+/// ([`KoshaError::StorageUnavailable`]: a 5xx or throttling answer, a
+/// timeout or a dropped connection, after the SDK's retries). The store's
+/// own text (bucket, keys, request ids) goes to the log only.
+fn storage_unavailable(context: &str, error: &KoshaError) -> String {
+    ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
+        .redact(format!(
+            "{context}: object storage is temporarily unavailable; retry"
+        ))
+        .detail("reason", "object_store")
+        .into_raw()
+}
+
+/// The response for a [`KoshaError`] a route has no more specific answer
+/// for: a transient object-store failure is the retryable 503
+/// ([`storage_unavailable`]); anything else a 500 whose detail is logged.
+fn server_error(context: &str, error: &KoshaError) -> String {
+    match error {
+        KoshaError::StorageUnavailable(_) => storage_unavailable(context, error),
+        _ => api_error(ErrorCode::Internal, &format!("{context}: {error}")),
     }
 }
 
@@ -4699,10 +4730,15 @@ impl AppState {
                     .record_upload(ns, committed, started.elapsed());
                 uploaded += committed;
                 if let Err(e) = synced {
-                    first_error.get_or_insert(KoshaError::NotFound(format!(
-                        "S3 upload of namespace {} segments failed: {e}",
-                        ns.0
-                    )));
+                    let message = format!("S3 upload of namespace {} segments failed: {e}", ns.0);
+                    // A transient store failure stays one: the publication
+                    // answers a retryable 503, not a 500.
+                    first_error.get_or_insert(match e {
+                        KoshaError::StorageUnavailable(_) => {
+                            KoshaError::StorageUnavailable(message)
+                        }
+                        _ => KoshaError::NotFound(message),
+                    });
                 }
                 if let Some(e) = first_error {
                     return Err(e);
@@ -5217,6 +5253,9 @@ impl AppState {
                     }
                     Err(e) => {
                         failed += 1;
+                        if matches!(e, KoshaError::StorageUnavailable(_)) {
+                            request.mark_storage_unavailable();
+                        }
                         eprintln!("WARN: S3 download failed for {path}: {e}");
                     }
                 }
@@ -8629,7 +8668,18 @@ fn serve_tenant_request(
         }
         if is_search_route(request_line) {
             let queries = admitted_query_count(request_line, body);
-            match state.tenant_limits.admit_queries(tenant, queries) {
+            // `_mget` runs its searches one after another, in one slot.
+            let mget = parse_method_and_path(request_line).is_some_and(|(method, path)| {
+                matches!(
+                    opensearch_routes::parse(method, path),
+                    Some((opensearch_routes::Op::Mget, _))
+                )
+            });
+            let slots = if mget { 1 } else { queries };
+            match state
+                .tenant_limits
+                .admit_query_slots(tenant, queries, slots)
+            {
                 Ok(slot) => _query_slot = Some(slot),
                 Err(rejection) => return tenant_rejection(state, tenant, &rejection),
             }
@@ -8811,10 +8861,7 @@ fn check_namespace_storage(
                         .indexer
                         .merged_replacement_bytes(&member, docs)
                         .map_err(|error| {
-                            api_error(
-                                ErrorCode::Internal,
-                                &format!("replacement size estimate failed: {error}"),
-                            )
+                            server_error("replacement size estimate failed", &error)
                         })?;
                     Ok::<_, String>(total.saturating_add(bytes))
                 })?
@@ -9172,24 +9219,30 @@ fn authenticate(
         auth::Auth::Keys(store) => store,
     };
 
-    let api_key: Option<&str> = headers
+    let api_key: Option<std::borrow::Cow<'_, str>> = headers
         .get("authorization")
         .map(|v| v.as_str())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .or_else(|| headers.get("x-api-key").map(|v| v.as_str()))
+        .map(std::borrow::Cow::Borrowed)
+        // HTTP Basic, as OpenSearch clients send it: the key is the password.
+        .or_else(|| basic_password(headers).map(std::borrow::Cow::Owned))
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .map(|v| std::borrow::Cow::Borrowed(v.as_str()))
+        })
         .or_else(|| {
             // Check case-insensitively for x-api-key (raw headers may preserve case)
             headers.iter().find_map(|(k, v)| {
                 if k.eq_ignore_ascii_case("x-api-key") {
-                    Some(v.as_str())
+                    Some(std::borrow::Cow::Borrowed(v.as_str()))
                 } else {
                     None
                 }
             })
-        })
-        .map(str::trim);
+        });
 
-    match api_key {
+    match api_key.as_deref().map(str::trim) {
         Some(key) => match store.lookup(key) {
             Ok(principal) => Ok(principal),
             Err(auth::Rejected::Unknown) => Err(unauthenticated("invalid API key")),
@@ -9199,6 +9252,19 @@ fn authenticate(
             "missing API key — use Authorization: Bearer <key> or X-Api-Key header",
         )),
     }
+}
+
+/// The password of an `Authorization: Basic` header, which OpenSearch
+/// clients send (`http_auth=(user, key)`); the user name is ignored.
+fn basic_password(headers: &HashMap<String, String>) -> Option<String> {
+    use base64::Engine;
+    let encoded = headers.get("authorization")?.strip_prefix("Basic ")?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let decoded = String::from_utf8(decoded).ok()?;
+    let (_, password) = decoded.split_once(':')?;
+    Some(password.to_string()).filter(|p| !p.is_empty())
 }
 
 /// The 401 for a missing, unknown or expired key.
@@ -9212,6 +9278,20 @@ fn request_route_class(request_line: &str) -> routes::Class {
     use routes::Class::{Read, Search, Write, WriterRead};
     if let Some(route) = routes::lookup_line(request_line) {
         return route.class;
+    }
+    if let Some((op, _)) =
+        parse_method_and_path(request_line).and_then(|(m, p)| opensearch_routes::parse(m, p))
+    {
+        return match op {
+            opensearch_routes::Op::Info => Read,
+            // Tasks are kept on the pod that ran them, the writer.
+            opensearch_routes::Op::Task => WriterRead,
+            opensearch_routes::Op::ClearScroll
+            | opensearch_routes::Op::CreatePit
+            | opensearch_routes::Op::DeletePit => Read,
+            op if op.writes() => Write,
+            _ => Search,
+        };
     }
     match legacy_route(request_line) {
         Some(("POST", "/index" | "/replace" | "/flush" | "/delete")) => Write,
@@ -9919,12 +9999,7 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
                 &format!("namespace '{name}' already exists"),
             );
         }
-        Err(e) => {
-            return api_error(
-                ErrorCode::Internal,
-                &format!("create namespace failed: {e}"),
-            )
-        }
+        Err(e) => return server_error("create namespace failed", &e),
     }
     let manifest = state
         .controller
@@ -9946,10 +10021,7 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
         match state.indexer.set_schema(&id, typed_schema) {
             Ok(true) => {
                 if let Err(e) = state.publish_namespace(&id) {
-                    return api_error(
-                        ErrorCode::Internal,
-                        &format!("schema publication failed: {e}"),
-                    );
+                    return server_error("schema publication failed", &e);
                 }
                 if let Some(published) = state.indexer.manifest(&id) {
                     manifest = published;
@@ -9959,7 +10031,7 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
             Err(KoshaError::InvalidQuery(message)) => {
                 return api_error(ErrorCode::InvalidArgument, &message)
             }
-            Err(e) => return api_error(ErrorCode::Internal, &format!("schema update failed: {e}")),
+            Err(e) => return server_error("schema update failed", &e),
         }
     }
     let created_at = std::time::SystemTime::now()
@@ -10769,7 +10841,7 @@ fn lookup_existing_ids(
     state.indexer.existing_ids(namespace, ids).map_err(|e| {
         (
             matches!(e, KoshaError::SegmentNotFound(_)),
-            api_error(ErrorCode::Internal, &format!("exists error: {e}")),
+            server_error("exists error", &e),
         )
     })
 }
@@ -10954,7 +11026,7 @@ fn flush_and_publish(
     state
         .indexer
         .flush_namespace(namespace)
-        .map_err(|e| api_error(ErrorCode::Internal, &format!("flush error: {e}")))?;
+        .map_err(|e| server_error("flush error", &e))?;
     let published = if wait {
         state.publish_namespace(namespace).map(|()| true)
     } else {
@@ -10996,7 +11068,7 @@ fn handle_flush(body: &[u8], state: &AppState) -> String {
     }
 
     if let Err(e) = state.indexer.flush_all() {
-        return api_error(ErrorCode::Internal, &format!("flush error: {e}"));
+        return server_error("flush error", &e);
     }
 
     // Publish manifest(s) to the control store and upload segments to S3.
@@ -11185,7 +11257,7 @@ fn delete_in(
             // A filter the data cannot answer (e.g. `prefix` on a numeric
             // field) is the client's mistake, not a server fault.
             KoshaError::InvalidQuery(_) => api_error(ErrorCode::InvalidArgument, &e.to_string()),
-            e => api_error(ErrorCode::Internal, &format!("delete error: {e}")),
+            e => server_error("delete error", &e),
         })?;
     if let Some(meter) = state.usage.as_ref() {
         meter.record_delete(metered_as, outcome.documents as u64, outcome.stored_bytes);
@@ -11936,6 +12008,11 @@ fn search_post_in(
                 if hydration_request.is_shed() {
                     return post_scoring_shed_response(&hydration_request, &e);
                 }
+                // Likewise a page-materialize fetch the object store failed
+                // transiently: the store's retryable 503, not a 500.
+                if hydration_request.storage_unavailable() {
+                    return storage_unavailable("search error", &e);
+                }
             }
             search_error_response(&e)
         }
@@ -12681,6 +12758,11 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                 if hydration_request.is_shed() {
                     return post_scoring_shed_response(&hydration_request, &e);
                 }
+                // Likewise a page-materialize fetch the object store failed
+                // transiently: the store's retryable 503, not a 500.
+                if hydration_request.storage_unavailable() {
+                    return storage_unavailable("search error", &e);
+                }
             }
             search_error_response(&e)
         }
@@ -12931,11 +13013,11 @@ fn handle_put_schema_with_ns(
         Err(KoshaError::InvalidQuery(message)) => {
             return api_error(ErrorCode::InvalidArgument, &message)
         }
-        Err(e) => return api_error(ErrorCode::Internal, &format!("schema update failed: {e}")),
+        Err(e) => return server_error("schema update failed", &e),
     };
     if changed {
         if let Err(e) = state.publish_namespace(&ns) {
-            return api_error(ErrorCode::Internal, &format!("publication failed: {e}"));
+            return server_error("publication failed", &e);
         }
     }
     // A sharded namespace (#207): every shard writes segments, so every
@@ -12966,11 +13048,11 @@ fn propagate_schema_to_shards(
         let changed = state
             .indexer
             .set_schema(&shard, schema.clone())
-            .map_err(|e| api_error(ErrorCode::Internal, &format!("schema update failed: {e}")))?;
+            .map_err(|e| server_error("schema update failed", &e))?;
         if changed {
             state
                 .publish_namespace(&shard)
-                .map_err(|e| api_error(ErrorCode::Internal, &format!("publication failed: {e}")))?;
+                .map_err(|e| server_error("publication failed", &e))?;
         }
     }
     Ok(())
@@ -13023,7 +13105,7 @@ fn handle_put_shards_with_ns(
         Err(KoshaError::InvalidQuery(message)) => {
             return api_error(ErrorCode::InvalidArgument, &message)
         }
-        Err(e) => return api_error(ErrorCode::Internal, &format!("sharding failed: {e}")),
+        Err(e) => return server_error("sharding failed", &e),
     };
     let shard_ids = kosha_core::sharding::shard_namespaces(&ns, shards);
     {
@@ -13101,6 +13183,20 @@ const MAX_MSEARCH_QUERIES: usize = 64;
 /// How many queries a request counts as for tenant admission: the number
 /// of bodies of a batch search (#730), else 1.
 fn admitted_query_count(request_line: &str, body: &[u8]) -> u32 {
+    if let Some((method, path)) = parse_method_and_path(request_line) {
+        match opensearch_routes::parse(method, path) {
+            Some((opensearch_routes::Op::Msearch, _)) => {
+                return opensearch_routes::msearch_query_count(body).clamp(1, MAX_MSEARCH_QUERIES)
+                    as u32;
+            }
+            Some((opensearch_routes::Op::Mget, index)) => {
+                let params = opensearch_routes::query_params(path);
+                return opensearch_docs::mget_query_count(&index, body, &params)
+                    .clamp(1, MAX_MSEARCH_QUERIES) as u32;
+            }
+            _ => {}
+        }
+    }
     if extract_namespace(request_line, "POST /v1/namespaces/", "/msearch").is_none() {
         return 1;
     }
@@ -13368,7 +13464,7 @@ fn handle_namespace_stats(namespace: &str, tenant: &str, state: &AppState) -> St
     {
         return match e {
             KoshaError::NamespaceNotFound(_) => namespace_not_found(namespace),
-            e => api_error(ErrorCode::Internal, &format!("stats error: {e}")),
+            e => server_error("stats error", &e),
         };
     }
     let indexer = &state.indexer;
@@ -14610,7 +14706,7 @@ fn handle_import_namespace(body: &[u8], _tenant: &str, state: &AppState) -> Stri
         // nested keys and reads one page, so it can't enumerate segments).
         let mut seg_ids = match s3.list_child_dirs(&ns.0) {
             Ok(l) => l,
-            Err(e) => return api_error(ErrorCode::Internal, &format!("S3 list failed: {e}")),
+            Err(e) => return server_error("S3 list failed", &e),
         };
         seg_ids.sort();
         seg_ids.dedup();
@@ -15360,15 +15456,8 @@ fn search_error_response(e: &KoshaError) -> String {
                 .detail("reason", "writer_lease")
                 .into_raw()
         }
+        KoshaError::StorageUnavailable(_) => storage_unavailable("search error", e),
         KoshaError::NotFound(_) => api_error(ErrorCode::NotFound, &e.to_string()),
-        // Searches do not write the WAL; should one surface, it is the
-        // write path's retryable 503.
-        KoshaError::WalUnavailable(_) => {
-            ApiError::new(ErrorCode::Unavailable, format!("search error: {e}"))
-                .redact("search error: the write-ahead log is unavailable; retry")
-                .detail("reason", "wal_unavailable")
-                .into_raw()
-        }
         // Internal I/O, serde and segment text (local paths among it) goes
         // to the log keyed by request id, never to the caller (ADR-350 §b).
         KoshaError::SegmentNotFound(_)
@@ -16918,15 +17007,30 @@ mod tests {
         let bucket = kosha_write::object_wal::MemoryObjectBackend::new();
         let control = shared_store();
         let node = s3_wal_node(test_dir(), &bucket, &control);
+        bucket.fail_transiently(true);
         bucket.fail_next_puts(1);
         let response = handle_index(&index_body("t/ns", &["a"]), &node);
         assert_eq!(status_of(&response), 503, "{response}");
         let body = body_of(&response);
-        assert_eq!(body["details"]["reason"], "wal_unavailable", "{response}");
+        assert_eq!(body["details"]["reason"], "object_store", "{response}");
+        assert_eq!(body["details"]["outcome"], "unknown", "{response}");
         assert_eq!(body["retryable"], true, "{response}");
-        assert!(response.contains("retry-after: 1"), "{response}");
         let retry = handle_index(&index_body("t/ns", &["a"]), &node);
         assert!(retry.starts_with("HTTP/1.1 200"), "{retry}");
+    }
+
+    /// A permanent store answer (403, KMS AccessDenied) is not advertised
+    /// as retryable: retrying it cannot succeed.
+    #[test]
+    fn a_permanent_wal_put_failure_is_not_retryable() {
+        let bucket = kosha_write::object_wal::MemoryObjectBackend::new();
+        let control = shared_store();
+        let node = s3_wal_node(test_dir(), &bucket, &control);
+        bucket.fail_transiently(false);
+        bucket.fail_next_puts(1);
+        let response = handle_index(&index_body("t/ns", &["a"]), &node);
+        assert_eq!(status_of(&response), 500, "{response}");
+        assert_eq!(body_of(&response)["retryable"], false, "{response}");
     }
 
     #[test]
