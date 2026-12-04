@@ -113,6 +113,7 @@ mod public_url;
 mod publish_backlog_tests;
 mod publish_lag;
 mod query_pool;
+mod registered;
 mod rerank;
 mod role;
 mod routes;
@@ -194,6 +195,9 @@ const WARMUP_FLUSH_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct AppState {
     controller: Mutex<Box<dyn ControlStore>>,
+    /// Namespaces this process registered in `controller`, so a write
+    /// registers its namespace once, not every time ([`registered`]).
+    registered: registered::Registered,
     /// Tests only: stands in for S3 when a deletion reclaims and verifies a
     /// namespace's objects (`namespace_deletion::RemotePrefixStore`).
     #[cfg(test)]
@@ -2871,6 +2875,7 @@ impl AppState {
 
         Self {
             controller: Mutex::new(control_store),
+            registered: registered::Registered::default(),
             #[cfg(test)]
             remote_prefix_override: None,
             role,
@@ -4626,6 +4631,7 @@ impl AppState {
         self.result_cache.lock().unwrap().forget_namespace(&ns.0);
         self.posting_blob_presence.lock().unwrap().remove(&ns.0);
         self.shard_views.lock().unwrap().remove(ns);
+        self.registered.forget(|cached| cached == ns);
         // A deleted namespace's built unindexed tail (#255) and its
         // transient segment go too.
         self.drop_cached_tail(ns);
@@ -4635,6 +4641,122 @@ impl AppState {
             .unwrap()
             .retain(|(cached, _)| cached != ns);
         self.publication_lag.forget(ns);
+    }
+
+    /// The fencing token this writer presents for `ns`, refusing one it
+    /// re-took under a different token: another writer owned the namespace
+    /// in between (and may have released it already), and this writer's
+    /// unpublished work was built without seeing what that writer
+    /// committed, so it is never published under the new token. Refused
+    /// or re-taken under a new token, the namespace is fenced (its
+    /// unpublished local state dropped) and the error is `Fenced`.
+    /// `locked`: the caller holds `ns`'s publication lock.
+    fn owned_writer_token(
+        &self,
+        ns: &NamespaceId,
+        locked: bool,
+    ) -> Result<Option<u64>, KoshaError> {
+        let fence = |why: &str| {
+            if locked {
+                self.fence_namespace(ns, why);
+            } else {
+                let lock = self.publication_lock(ns);
+                let _guard = lock.lock().unwrap();
+                self.fence_namespace(ns, why);
+            }
+        };
+        let prev_token = self.writer_leases.held_token(ns);
+        match self.writer_leases.token(ns, &self.controller) {
+            Ok(Some(new_token)) if prev_token.is_some_and(|old| old != new_token) => {
+                self.writer_leases.release(ns, &self.controller);
+                fence("another writer held the lease while this writer was paused");
+                Err(KoshaError::Fenced {
+                    namespace: ns.clone(),
+                    token: prev_token.unwrap_or_default(),
+                    current: new_token,
+                })
+            }
+            Err(fenced @ KoshaError::Fenced { .. }) => {
+                if prev_token.is_some() {
+                    fence("another writer took its lease over");
+                }
+                Err(fenced)
+            }
+            other => other,
+        }
+    }
+
+    /// Drop this writer's state of a namespace the control store no longer
+    /// has: another process deleted it (or its tenant) after this writer
+    /// last saw it. The delete wins, as on the deleting pod
+    /// (`delete_namespace_recorded`): the buffer, unpublished segments,
+    /// WAL records and local segment files go, and a later write starts a
+    /// new incarnation (version 0 here; its first compare-and-swap
+    /// bootstraps at the version the store allots and rebases onto it).
+    /// Writes this writer acknowledged and had not published are
+    /// discarded: they raced the delete. Logged at WARN with how many. The
+    /// caller holds `ns`'s publication lock.
+    fn discard_deleted_incarnation(&self, ns: &NamespaceId, why: &str) {
+        let buffered = self.indexer.pending_doc_count(ns);
+        let unpublished = match (
+            self.indexer.published_version(ns),
+            self.indexer.manifest_version(ns),
+        ) {
+            (Some(published), Some(local)) => local.saturating_sub(published),
+            _ => 0,
+        };
+        let mut local_cleanup = Ok(());
+        let dropped = self.indexer.drop_namespace(ns, 0, || {
+            local_cleanup = self.cache.evict_prefix(&ns.0);
+        });
+        self.forget_namespace_caches(ns);
+        self.purge_deleted_from_memory(&ns.0);
+        eprintln!(
+            "WARN: namespace {} is gone from the control store ({why}): discarded this writer's \
+             state of the deleted incarnation, including {buffered} acknowledged unflushed \
+             document(s) and {unpublished} unpublished manifest change(s); acknowledged writes \
+             that race a delete on another pod are discarded{}{}",
+            ns.0,
+            dropped.err().map_or(String::new(), |e| format!(
+                "; discarding its WAL records failed: {e}"
+            )),
+            local_cleanup.err().map_or(String::new(), |e| format!(
+                "; local segment cleanup failed: {e}"
+            )),
+        );
+    }
+
+    /// Register `ns` in the control store the first time this process
+    /// writes to it ([`registered`]). A failed registration is retried by
+    /// the next write; the manifest compare-and-swap creates the rows of a
+    /// new namespace on its own, so the write itself does not depend on it.
+    fn ensure_namespace_registered(&self, ns: &NamespaceId) -> registered::Registration {
+        let Some(generation) = self.registered.lookup(ns) else {
+            return registered::Registration::Known;
+        };
+        let ensured = self
+            .controller
+            .lock()
+            .unwrap()
+            .try_ensure_namespace(ns.clone());
+        match ensured {
+            Ok(created) => {
+                self.registered.insert(ns.clone(), generation);
+                if created {
+                    registered::Registration::Created
+                } else {
+                    registered::Registration::Known
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "WARN: registering namespace {} in the control store failed: {error}; the \
+                     next write to it retries",
+                    ns.0
+                );
+                registered::Registration::Failed
+            }
+        }
     }
 
     fn publish_namespace(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
@@ -4919,33 +5041,7 @@ impl AppState {
             // Before the upload: a writer that cannot own the namespace
             // uploads nothing.
             let token = if fenced {
-                let prev_token = self.writer_leases.held_token(ns);
-                match self.writer_leases.token(ns, &self.controller) {
-                    Ok(Some(new_token)) if prev_token.is_some_and(|old| old != new_token) => {
-                        let old = prev_token.unwrap();
-                        // Another writer took the lease (and may have already
-                        // released it) while this process was paused: never
-                        // publish stale work under the new token.
-                        self.writer_leases.release(ns, &self.controller);
-                        self.fence_namespace(
-                            ns,
-                            "another writer held the lease while this writer was paused",
-                        );
-                        return Err(KoshaError::Fenced {
-                            namespace: ns.clone(),
-                            token: old,
-                            current: new_token,
-                        });
-                    }
-                    Ok(token) => token,
-                    Err(fenced_err @ KoshaError::Fenced { .. }) => {
-                        if prev_token.is_some() {
-                            self.fence_namespace(ns, "another writer took its lease over");
-                        }
-                        return Err(fenced_err);
-                    }
-                    Err(error) => return Err(error),
-                }
+                self.owned_writer_token(ns, true)?
             } else {
                 None
             };
@@ -4992,6 +5088,18 @@ impl AppState {
                 {
                     rebases += 1;
                     let Some(remote) = self.hydrated_remote_manifest(ns)? else {
+                        // Deleted by a process this one did not hear from.
+                        // The delete wins: this writer's state of the
+                        // deleted incarnation goes, and the next write
+                        // registers a new one. A compaction (unfenced)
+                        // leaves that to the writer.
+                        self.registered.forget(|cached| cached == ns);
+                        if fenced {
+                            self.discard_deleted_incarnation(
+                                ns,
+                                "a publication found no stored manifest",
+                            );
+                        }
                         return Err(conflict);
                     };
                     eprintln!(
@@ -7548,33 +7656,52 @@ impl AppState {
                 continue;
             };
             let rel = rel.to_string_lossy();
+            let id = seg.file_name().and_then(|name| ids.get(Path::new(name)));
+            let set = cached.get(rel.as_ref());
+            // This segment's names for the terms' shards, with the shard
+            // count its TOC header gave when the cache recorded it (no
+            // I/O): a sized segment keeps them in fewer files. Without one,
+            // the 256-space names, which a sized segment only fails to hold
+            // (a name it lacks is never present), never holds wrongly.
+            let mut files =
+                kosha_segment::segment_posting_blob_files(posting_files, cached_shard_count(set));
             // Every term confirmed (ranged segment), or every shard
             // confirmed (whole-shard segment): nothing to do, and no footer
             // read to find out which kind it is.
-            if cached.get(rel.as_ref()).is_some_and(|set| {
-                keys.iter().all(|k| set.contains(k))
-                    || posting_files.iter().all(|f| set.contains(f))
+            if set.is_some_and(|set| {
+                keys.iter().all(|k| set.contains(k)) || files.iter().all(|f| set.contains(f))
             }) {
                 presence_hits += 1;
                 continue;
             }
             presence_misses += 1;
+            // Not recorded yet, and the cached footer says sized: the
+            // header, the authority, gives the count (one header read, on a
+            // presence miss only). The footer alone never names files, so a
+            // footer that disagrees with its TOC cannot pass the check below.
+            let mut count_key = None;
+            if cached_shard_count(set) == kosha_segment::POSTING_BLOB_SHARDS
+                && id
+                    .and_then(|id| manifest.segment_footer(id))
+                    .is_some_and(|footer| footer.posting_blob_shards.is_some())
+            {
+                if let Some(shards) = kosha_segment::posting_blob_shard_count(seg) {
+                    files = kosha_segment::segment_posting_blob_files(posting_files, shards);
+                    count_key = shard_count_key(shards);
+                }
+            }
             // Every shard the terms hash to is already a whole local file
             // (warmed, promoted, or fetched whole): the postings are local,
             // confirmed by name with one stat per shard. Without this, a
             // presence miss sent the segment to `ranged`, which reads and
             // decodes the whole `inverted.idx` (8 MB decoded for one staging
             // segment) only to find the shards local.
-            if posting_files
-                .iter()
-                .all(|f| file_present_nonempty(&seg.join(f)))
-            {
-                shards_local.extend(posting_files.iter().map(|f| (rel.to_string(), f.clone())));
+            if files.iter().all(|f| file_present_nonempty(&seg.join(f))) {
+                shards_local.extend(files.iter().map(|f| (rel.to_string(), f.clone())));
+                shards_local.extend(count_key.map(|key| (rel.to_string(), key)));
                 continue;
             }
-            let raw = seg
-                .file_name()
-                .and_then(|name| ids.get(Path::new(name)))
+            let raw = id
                 .and_then(|id| {
                     manifest
                         .footer_or_read(id, || SegmentReader::read_footer(seg).ok())
@@ -7900,7 +8027,7 @@ impl AppState {
             posting_files,
             &self.data_dir,
             &cached,
-            kosha_segment::inverted_uses_posting_blobs,
+            kosha_segment::posting_blob_shard_count,
             file_present_nonempty,
         );
         let (hits, misses) = presence_lookup_counts(
@@ -8292,13 +8419,54 @@ fn file_present_nonempty(path: &Path) -> bool {
 /// `(namespace, manifest_version, eviction_generation)` (see
 /// `AppState::posting_blob_presence`). Free function, independent of
 /// `AppState`/`S3Storage` (mirrors `partition_for_hydration`), so it can be
-/// unit-tested with fake `is_split`/`is_present` predicates instead of real
+/// unit-tested with fake `shard_count`/`is_present` predicates instead of real
 /// segment files on disk.
 ///
 /// `(logical_paths_to_fetch, newly_confirmed_present)` — see
 /// `plan_posting_blob_fetch`'s doc comment for what each side means.
 #[cfg(feature = "s3")]
 type PostingBlobFetchPlan = (Vec<(String, u64)>, Vec<(String, String)>);
+
+/// Presence-cache entries recording a sized segment's posting shard count
+/// as its `inverted.idx` header states it (`shards:{n}`, one per sized
+/// segment, beside its confirmed shard names). The header is the authority
+/// on which file holds a term; with the count cached, a warm repeat names a
+/// sized segment's files without opening the TOC again. Never a file name
+/// (`postings-…`) or a term key (`term:…`). A 256-shard segment has none.
+#[cfg(feature = "s3")]
+const SHARD_COUNT_KEYS: [&str; 8] = [
+    "shards:1",
+    "shards:2",
+    "shards:4",
+    "shards:8",
+    "shards:16",
+    "shards:32",
+    "shards:64",
+    "shards:128",
+];
+
+/// The presence-cache entry for a header-read shard count; `None` for 256.
+#[cfg(feature = "s3")]
+fn shard_count_key(shards: usize) -> Option<String> {
+    SHARD_COUNT_KEYS
+        .iter()
+        .find(|key| key[7..].parse() == Ok(shards))
+        .map(|key| key.to_string())
+}
+
+/// The header-read shard count a segment's presence-cache set records, or
+/// 256 (fixed layout, or not read yet: a sized segment's 256-space names are
+/// then simply not all present, never wrongly present).
+#[cfg(feature = "s3")]
+fn cached_shard_count(set: Option<&std::collections::HashSet<String>>) -> usize {
+    set.and_then(|set| {
+        SHARD_COUNT_KEYS
+            .iter()
+            .position(|key| set.contains(*key))
+            .map(|i| 1 << i)
+    })
+    .unwrap_or(kosha_segment::POSTING_BLOB_SHARDS)
+}
 
 /// Returns `(logical_paths_to_fetch, newly_confirmed_present)`:
 /// `logical_paths_to_fetch` are `(s3_relative_path, 0)` pairs (size unknown
@@ -8312,7 +8480,7 @@ fn plan_posting_blob_fetch(
     posting_files: &[String],
     data_dir: &Path,
     cached: &HashMap<String, std::collections::HashSet<String>>,
-    is_split: impl Fn(&Path) -> bool,
+    shard_count: impl Fn(&Path) -> Option<usize>,
     is_present: impl Fn(&Path) -> bool,
 ) -> PostingBlobFetchPlan {
     let mut logical_paths: Vec<(String, u64)> = Vec::new();
@@ -8325,20 +8493,35 @@ fn plan_posting_blob_fetch(
         let s3_prefix = rel_path.to_string_lossy().into_owned();
         let cached_shards = cached.get(&s3_prefix);
         // Every shard this query needs is already confirmed for this
-        // segment: nothing to plan. Checked before `is_split`, which opens
-        // the segment's `inverted.idx` to read its format version. That
-        // probe ran for every candidate segment on every search, to learn
+        // segment: nothing to plan. Checked before `shard_count`, which opens
+        // the segment's `inverted.idx` to read its format version and shard
+        // count. That probe ran for every candidate segment on every search, to learn
         // something that cannot change: a segment with confirmed shards is
         // a split segment. On staging the stage it belongs to took 33 ms of
         // a 50 ms warm keyword search and 95 ms of a 117 ms phrase search,
         // growing with the number of candidate segments.
-        if cached_shards.is_some_and(|set| posting_files.iter().all(|f| set.contains(f.as_str()))) {
+        // Named with the shard count the cache recorded from the header.
+        let known = kosha_segment::segment_posting_blob_files(
+            posting_files,
+            cached_shard_count(cached_shards),
+        );
+        if cached_shards.is_some_and(|set| known.iter().all(|f| set.contains(f.as_str()))) {
             continue;
         }
-        if !is_split(seg_path) {
+        // `None`: not a split segment, so no shards. Otherwise the TOC
+        // header's shard count names the files: `posting_files` may be the
+        // 256-space names a query's terms hash to, which a sized segment
+        // keeps in fewer files (and already-translated names map to
+        // themselves). A sized count is cached for the next query.
+        let Some(shards) = shard_count(seg_path) else {
             continue;
+        };
+        if let Some(key) = shard_count_key(shards) {
+            if !cached_shards.is_some_and(|set| set.contains(&key)) {
+                newly_confirmed.push((s3_prefix.clone(), key));
+            }
         }
-        for file_name in posting_files {
+        for file_name in kosha_segment::segment_posting_blob_files(posting_files, shards).iter() {
             if cached_shards.is_some_and(|set| set.contains(file_name.as_str())) {
                 continue; // already confirmed present this (version, eviction_generation)
             }
@@ -8370,9 +8553,10 @@ fn presence_lookup_counts(
         .iter()
         .filter_map(|seg| seg.strip_prefix(data_dir).ok())
         .filter(|rel| {
-            cached
-                .get(rel.to_string_lossy().as_ref())
-                .is_some_and(|set| posting_files.iter().all(|f| set.contains(f.as_str())))
+            let set = cached.get(rel.to_string_lossy().as_ref());
+            let files =
+                kosha_segment::segment_posting_blob_files(posting_files, cached_shard_count(set));
+            set.is_some_and(|set| files.iter().all(|f| set.contains(f.as_str())))
         })
         .count() as u64;
     let planned: std::collections::HashSet<&str> = logical_paths
@@ -11063,6 +11247,22 @@ fn index_into_with(
         return Err(response.into());
     }
 
+    // Registered before the documents are applied: when this registration
+    // creates the namespace while this writer still holds a published
+    // incarnation of it, another process deleted that incarnation and the
+    // delete wins (`discard_deleted_incarnation`); this write starts the
+    // new one.
+    if state.ensure_namespace_registered(&ns) == registered::Registration::Created
+        && state.indexer.published_version(&ns).is_some_and(|v| v > 0)
+    {
+        let lock = state.publication_lock(&ns);
+        let _guard = lock.lock().unwrap();
+        state.discard_deleted_incarnation(&ns, "a write re-created it");
+        // The discard forgot the registration with the rest; the rows this
+        // write created exist.
+        state.ensure_namespace_registered(&ns);
+    }
+
     // Upsert may rewrite immutable segments that hold prior versions of the
     // same ids, so materialize any S3-backed segment directories first.
     // Batched across the whole manifest in one fanned-out call rather than
@@ -11146,10 +11346,20 @@ fn index_into_with(
         (count, manifest_changed, flushed_here)
     };
 
-    // Ensure namespace is registered in the controller.
-    {
-        let mut ctrl = state.controller.lock().unwrap();
-        ctrl.ensure_namespace(ns.clone());
+    // Ownership at acknowledgement (#254), which the same-version
+    // compare-and-swap used to check on every write. A lease still live
+    // here proves it at no cost: its local expiry is taken before the
+    // store's (less a clock-skew margin, `writer_lease`), and only this
+    // process releases it. One that lapsed during the write (a long inline
+    // flush, a pause) is re-taken now under the same token, or the write is
+    // refused (503) and the namespace fenced, as that CAS refused it:
+    // refused when another writer holds it, and when it comes back under a
+    // new token (another writer owned and released it meanwhile, and this
+    // write was applied without seeing that writer's commits).
+    if !state.writer_leases.holds_live(&ns) {
+        state
+            .owned_writer_token(&ns, false)
+            .map_err(|error| state.write_refusal(&error))?;
     }
 
     // An auto-flush updated the segment list — publish manifest + S3 so the
@@ -11167,6 +11377,16 @@ fn index_into_with(
     // 7.4 s writes), and a flush pass would cut the buffer before its
     // trigger. A namespace this write created still publishes here, as
     // before: nothing else can be publishing it yet.
+    //
+    // A write that left the manifest where this writer last published it
+    // has nothing to publish: no compare-and-swap. That pass used to run on
+    // most small writes as a same-version CAS (five statements in a
+    // transaction, under the process-wide controller mutex). What else it
+    // did happens elsewhere: a lease taken over is caught by the lease
+    // renewer and by every real publication's fenced CAS; a newer manifest
+    // another process committed is rebased onto by the next real
+    // publication, by `/unindexed` when a strong read asks for it, and on a
+    // write that meets a retired segment (`write_error`).
     let publishing = Instant::now();
     let created = version_before.is_none() && manifest_changed;
     let published = if flushed_here || created || (manifest_changed && !state.flush_queue.active())
@@ -11175,7 +11395,7 @@ fn index_into_with(
     } else if manifest_changed {
         state.flush_queue.push_publish(&ns);
         Ok(())
-    } else if state.indexer.manifest_version(&ns).is_some() {
+    } else if state.publication_behind(&ns) {
         state.publish_namespace_if_idle(&ns)
     } else {
         Ok(())
@@ -11522,10 +11742,7 @@ fn replace_into(
             }
         }
     };
-    {
-        let mut controller = state.controller.lock().unwrap();
-        controller.ensure_namespace(namespace.clone());
-    }
+    state.ensure_namespace_registered(&namespace);
     if let Err(e) = state.publish_namespace(&namespace) {
         return Err(write_publication_failure("publication failed", &e));
     }
@@ -16298,6 +16515,10 @@ mod tests {
         /// Commit this manifest (over the stored version) right after the
         /// next `manifest_version` read: a writer racing the reader.
         commit_on_next_version_read: Arc<Mutex<Option<kosha_core::Manifest>>>,
+        /// How many `ensure_namespace` and compare-and-swap calls reached
+        /// the store (write path, 12-03).
+        ensures: Arc<std::sync::atomic::AtomicU64>,
+        swaps: Arc<std::sync::atomic::AtomicU64>,
     }
     struct InjectedBranchCommitFailure {
         namespace: NamespaceId,
@@ -16315,6 +16536,8 @@ mod tests {
             self.inner.lock().unwrap().create_namespace(id)
         }
         fn ensure_namespace(&mut self, id: NamespaceId) {
+            self.ensures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.lock().unwrap().ensure_namespace(id);
         }
         fn has_namespace(&self, id: &NamespaceId) -> bool {
@@ -16352,6 +16575,7 @@ mod tests {
             expected: u64,
             manifest: kosha_core::Manifest,
         ) -> Result<(), KoshaError> {
+            self.swaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let failure = {
                 let mut failure = self.branch_commit_failure.lock().unwrap();
                 if failure.as_ref().is_some_and(|injected| {
@@ -16534,6 +16758,8 @@ mod tests {
                 branch_commit_failure: Default::default(),
                 lose_next_commit_reply: Default::default(),
                 commit_on_next_version_read: Default::default(),
+                ensures: Default::default(),
+                swaps: Default::default(),
             }
         }
     }
@@ -17757,6 +17983,8 @@ mod tests {
             branch_commit_failure: Default::default(),
             lose_next_commit_reply: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             commit_on_next_version_read: Arc::new(Mutex::new(None)),
+            ensures: Default::default(),
+            swaps: Default::default(),
         }
     }
 
@@ -20226,6 +20454,7 @@ mod tests {
             text_filter_ignore_above: None,
             doc_vectors: false,
             posting_blobs_raw: false,
+            posting_blob_shards: None,
             filter_columns: None,
             analysis: None,
             field_index: None,
@@ -21151,6 +21380,157 @@ mod tests {
         assert_eq!(since.get(&NamespaceId("ns".into())), Some(&t0), "still due");
     }
 
+    /// One document through the server's write path (`index_into`).
+    fn write_one(state: &AppState, ns: &NamespaceId, id: &str) {
+        index_into(
+            state,
+            ns,
+            vec![Document {
+                id: DocumentId(id.into()),
+                fields: vec![Field::text("text", "hello")],
+            }],
+        )
+        .unwrap();
+    }
+
+    /// Write path (12-03, `evalruns/repro/write-path`): every write
+    /// registered its namespace in the control store (two INSERTs on
+    /// Postgres) and, having changed nothing, ran a same-version
+    /// compare-and-swap, both under the process-wide controller mutex. A
+    /// namespace is registered once, and a write with nothing to publish
+    /// swaps nothing; one that finds the manifest ahead of its last
+    /// publication still publishes it.
+    #[test]
+    fn small_writes_reach_the_control_store_only_when_something_changed() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let state = test_state();
+        let store =
+            SharedManifestStore::new(Arc::new(Mutex::new(kosha_control::Controller::new())));
+        let (ensures, swaps) = (store.ensures.clone(), store.swaps.clone());
+        *state.controller.lock().unwrap() = Box::new(store);
+        let ns = NamespaceId("t/docs".into());
+        write_one(&state, &ns, "d0");
+        flush_and_publish_namespace(&state, &ns).unwrap();
+        assert!(!state.publication_behind(&ns));
+        let (ensured, swapped) = (ensures.load(SeqCst), swaps.load(SeqCst));
+        assert_eq!(ensured, 1);
+        for id in ["d1", "d2", "d3"] {
+            write_one(&state, &ns, id);
+        }
+        assert_eq!(ensures.load(SeqCst), ensured, "registered again");
+        assert_eq!(
+            swaps.load(SeqCst),
+            swapped,
+            "a write that changed nothing swapped"
+        );
+
+        // A flush another thread cut, not yet published: the next write
+        // publishes it, as before.
+        state.indexer.flush_namespace(&ns).unwrap();
+        assert!(state.publication_behind(&ns));
+        write_one(&state, &ns, "d4");
+        assert!(!state.publication_behind(&ns));
+        assert_eq!(swaps.load(SeqCst), swapped + 1);
+    }
+
+    /// The registration memo forgets a namespace this process deletes: the
+    /// next write registers the new incarnation, as every write used to.
+    #[test]
+    fn a_write_after_a_delete_registers_the_namespace_again() {
+        let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+        let state = test_state();
+        *state.controller.lock().unwrap() = Box::new(SharedManifestStore::new(shared.clone()));
+        let ns = NamespaceId("t/docs".into());
+        write_one(&state, &ns, "d0");
+        flush_and_publish_namespace(&state, &ns).unwrap();
+        assert_eq!(state.registered.lookup(&ns), None);
+        assert!(state.delete_namespace_recorded(&ns, None).is_ok());
+        assert!(!shared.lock().unwrap().has_namespace(&ns));
+        // The write below creates the new incarnation's rows through its
+        // publication anyway; the memo must not claim them meanwhile (a
+        // write that does not publish, or whose publication fails, would
+        // otherwise leave the namespace unregistered).
+        assert!(
+            state.registered.lookup(&ns).is_some(),
+            "the delete left the namespace in the registration memo"
+        );
+        write_one(&state, &ns, "d1");
+        assert!(
+            shared.lock().unwrap().has_namespace(&ns),
+            "a write after the delete left the namespace unregistered"
+        );
+    }
+
+    /// A fenced writer drops the namespace's local state and reloads the
+    /// committed manifest: its memo goes with it, so a write after it
+    /// retakes the lease registers the namespace again.
+    #[test]
+    fn a_fenced_namespace_is_registered_again() {
+        let state = test_state();
+        let ns = NamespaceId("t/docs".into());
+        write_one(&state, &ns, "d0");
+        assert_eq!(state.registered.lookup(&ns), None);
+        {
+            let lock = state.publication_lock(&ns);
+            let _guard = lock.lock().unwrap();
+            state.fence_namespace(&ns, "test");
+        }
+        assert!(state.registered.lookup(&ns).is_some());
+    }
+
+    /// A namespace another process deleted. The delete wins: writes this
+    /// writer acknowledged before it learns of the delete are discarded
+    /// with the deleted incarnation, and a write after it learns starts a
+    /// new incarnation holding only what was written from then on. It
+    /// learns from the deletion record's purge (here of the whole tenant)
+    /// or, without a purge, from a publication that finds no stored
+    /// manifest.
+    #[test]
+    fn a_namespace_another_process_deleted_is_registered_again() {
+        let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+        let writer = test_state();
+        *writer.controller.lock().unwrap() = Box::new(SharedManifestStore::new(shared.clone()));
+        let other = test_state();
+        *other.controller.lock().unwrap() = Box::new(SharedManifestStore::new(shared.clone()));
+        let ns = NamespaceId("t/docs".into());
+        let registered = || shared.lock().unwrap().has_namespace(&ns);
+        let live = || -> Option<u32> {
+            shared
+                .lock()
+                .unwrap()
+                .manifest(&ns)
+                .map(|m| m.segments.iter().map(|e| e.doc_count).sum())
+        };
+        write_one(&writer, &ns, "d0");
+        flush_and_publish_namespace(&writer, &ns).unwrap();
+
+        // Purged here: the next write registers a new incarnation and the
+        // published d0 of the deleted one does not come back.
+        other.delete_namespace_recorded(&ns, None).ok().unwrap();
+        writer.purge_deleted_from_memory("t");
+        write_one(&writer, &ns, "d1");
+        assert!(
+            registered(),
+            "not registered again after the tenant's purge"
+        );
+        flush_and_publish_namespace(&writer, &ns).unwrap();
+        assert_eq!(live(), Some(1), "only d1");
+
+        // Not purged: d2 lands on the deleted incarnation (the memo still
+        // holds), and its publication finds the namespace gone and
+        // discards it. The write after that registers it again.
+        other.delete_namespace_recorded(&ns, None).ok().unwrap();
+        write_one(&writer, &ns, "d2");
+        assert!(!registered(), "the memo still holds without a purge");
+        assert!(flush_and_publish_namespace(&writer, &ns).is_err());
+        assert!(!registered(), "a delete is not undone by a publication");
+        assert_eq!(writer.indexer.pending_doc_count(&ns), 0);
+        write_one(&writer, &ns, "d3");
+        assert!(registered());
+        flush_and_publish_namespace(&writer, &ns).unwrap();
+        assert_eq!(live(), Some(1), "only d3");
+    }
+
     /// Publish wedge (12-03): a publication that failed or was deferred
     /// leaves the namespace's manifest ahead of its last publication with
     /// an empty buffer, and no write may come to publish it again. The
@@ -21946,7 +22326,7 @@ mod tests {
                 &cached,
                 |_| {
                     probes.set(probes.get() + 1);
-                    true
+                    Some(kosha_segment::POSTING_BLOB_SHARDS)
                 },
                 |_| false,
             )
@@ -21984,7 +22364,7 @@ mod tests {
             &posting_files,
             Path::new("/data"),
             &cached,
-            |_| true, // every segment is split-format
+            |_| Some(kosha_segment::POSTING_BLOB_SHARDS), // every segment is split-format
             |path| {
                 stat_calls.set(stat_calls.get() + 1);
                 path.ends_with("postings-01.bin") // only the uncached shard "exists"
@@ -22021,7 +22401,7 @@ mod tests {
             &posting_files,
             Path::new("/data"),
             &cached,
-            |_| true,
+            |_| Some(kosha_segment::POSTING_BLOB_SHARDS),
             |_| false, // nothing is present locally
         );
 
@@ -22031,6 +22411,111 @@ mod tests {
             "an absent, uncached shard must be queued for fetch"
         );
         assert!(newly_confirmed.is_empty());
+    }
+
+    /// A sized segment (fewer shards, per its TOC header) gets the query's
+    /// 256-space shard names translated to its own files: each needed file
+    /// planned once, and none of the names it does not have.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn plan_posting_blob_fetch_names_a_sized_segments_own_shards() {
+        let sized = PathBuf::from("/data/ns/seg-sized");
+        let fixed = PathBuf::from("/data/ns/seg-fixed");
+        let posting_files: Vec<String> = ["postings-01.bin", "postings-05.bin", "postings-ff.bin"]
+            .map(String::from)
+            .to_vec();
+        let (logical_paths, newly_confirmed) = plan_posting_blob_fetch(
+            &[sized.clone(), fixed.clone()],
+            &posting_files,
+            Path::new("/data"),
+            &HashMap::new(),
+            |seg| Some(if seg == sized.as_path() { 4 } else { 256 }),
+            |path| path.ends_with("postings-03.bin"),
+        );
+        assert_eq!(
+            logical_paths,
+            vec![
+                // 0x01 % 4 and 0x05 % 4: one file.
+                ("ns/seg-sized/postings-01.bin".to_string(), 0),
+                ("ns/seg-fixed/postings-01.bin".to_string(), 0),
+                ("ns/seg-fixed/postings-05.bin".to_string(), 0),
+                ("ns/seg-fixed/postings-ff.bin".to_string(), 0),
+            ]
+        );
+        // The header's count is recorded, and 0xff % 4 = 3 is already local.
+        assert_eq!(
+            newly_confirmed,
+            vec![
+                ("ns/seg-sized".to_string(), "shards:4".to_string()),
+                ("ns/seg-sized".to_string(), "postings-03.bin".to_string()),
+            ]
+        );
+    }
+
+    /// Review of #849: a warm repeat of a whole-shard query (read mode
+    /// `whole`, a failed range, a wildcard's all-shard list) on a sized
+    /// segment must be answered by the presence cache, as for a 256-shard
+    /// one: no `inverted.idx` header read, nothing planned, and counted as a
+    /// hit. Before, the cache was checked with the 256-space names, which a
+    /// sized segment never holds, so every repeat re-read the header.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn plan_posting_blob_fetch_answers_a_warm_sized_segment_from_the_cache() {
+        use std::cell::Cell;
+        let seg = PathBuf::from("/data/ns/seg-sized");
+        let segs = std::slice::from_ref(&seg);
+        let all = kosha_segment::all_posting_blob_files();
+        let probes = Cell::new(0);
+        let shard_count = |_: &Path| {
+            probes.set(probes.get() + 1);
+            Some(1)
+        };
+        // Cold: one header read, the one shard fetched.
+        let mut cached = HashMap::new();
+        let (fetch, confirmed) =
+            plan_posting_blob_fetch(segs, &all, Path::new("/data"), &cached, shard_count, |_| {
+                false
+            });
+        assert_eq!(probes.get(), 1);
+        assert_eq!(fetch, vec![("ns/seg-sized/postings-00.bin".to_string(), 0)]);
+        // What `ensure_posting_blobs_local` folds back after the fetch.
+        let set: std::collections::HashSet<String> = confirmed
+            .into_iter()
+            .map(|(_, f)| f)
+            .chain(["postings-00.bin".to_string()])
+            .collect();
+        cached.insert("ns/seg-sized".to_string(), set);
+        // Warm: the full 256-space list and a one-term list both hit.
+        for files in [
+            all.clone(),
+            vec![kosha_segment::posting_blob_file_for_term("w7")],
+        ] {
+            let (fetch, confirmed) = plan_posting_blob_fetch(
+                segs,
+                &files,
+                Path::new("/data"),
+                &cached,
+                shard_count,
+                |_| false,
+            );
+            assert!(fetch.is_empty() && confirmed.is_empty());
+            assert_eq!(probes.get(), 1, "a warm repeat opened inverted.idx");
+            assert_eq!(
+                presence_lookup_counts(segs, &files, Path::new("/data"), &cached, &[], &[]),
+                (1, 0)
+            );
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn shard_count_keys_round_trip() {
+        assert_eq!(shard_count_key(256), None);
+        assert_eq!(cached_shard_count(None), 256);
+        for n in [1, 2, 4, 8, 16, 32, 64, 128] {
+            let set = std::collections::HashSet::from([shard_count_key(n).unwrap()]);
+            assert_eq!(cached_shard_count(Some(&set)), n);
+        }
     }
 
     /// A non-split-format segment must be skipped entirely — no stat calls,
@@ -22089,7 +22574,7 @@ mod tests {
             &posting_files,
             Path::new("/data"),
             &cached,
-            |_| false, // not split-format
+            |_| None, // not split-format
             |_| {
                 stat_calls.set(stat_calls.get() + 1);
                 true
@@ -22343,6 +22828,7 @@ mod tests {
             filter_columns: Default::default(),
             fuzzy_bloom: Default::default(),
             posting_blobs_raw: Default::default(),
+            posting_blob_shards: None,
             vector_fields: Default::default(),
             multi_vectors: Default::default(),
             doc_store_compression: None,
@@ -28062,6 +28548,7 @@ mod tests {
             text_filter_ignore_above: None,
             doc_vectors: false,
             posting_blobs_raw: false,
+            posting_blob_shards: None,
             filter_columns: None,
             analysis: None,
             field_index: None,

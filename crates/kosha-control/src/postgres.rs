@@ -634,19 +634,30 @@ impl ControlStore for PgStore {
     }
 
     fn ensure_namespace(&mut self, id: NamespaceId) {
-        let id_str = id.0.clone();
+        if let Err(error) = self.try_ensure_namespace(id.clone()) {
+            eprintln!(
+                "WARN: registering namespace {} in the control store failed: {error}",
+                id.0
+            );
+        }
+    }
+
+    fn try_ensure_namespace(&mut self, id: NamespaceId) -> Result<bool, KoshaError> {
+        let id_str = id.0;
         self.rt.block_on(async {
-            let _ =
+            let inserted =
                 sqlx::query("INSERT INTO kosha.namespaces (id) VALUES ($1) ON CONFLICT DO NOTHING")
                     .bind(&id_str)
                     .execute(&self.pool)
-                    .await;
-
-            let _ = sqlx::query(INSERT_INITIAL_MANIFEST)
+                    .await
+                    .map_err(control_plane_error)?;
+            sqlx::query(INSERT_INITIAL_MANIFEST)
                 .bind(&id_str)
                 .execute(&self.pool)
-                .await;
-        });
+                .await
+                .map_err(control_plane_error)?;
+            Ok(inserted.rows_affected() > 0)
+        })
     }
 
     fn has_namespace(&self, id: &NamespaceId) -> bool {
