@@ -46,6 +46,14 @@ pub trait ControlStore: Send + Sync {
 
     fn create_namespace(&mut self, id: NamespaceId) -> Result<(), KoshaError>;
     fn ensure_namespace(&mut self, id: NamespaceId);
+
+    /// [`ControlStore::ensure_namespace`] that says whether it worked, for a
+    /// caller that remembers the namespace as registered afterwards. The
+    /// default cannot fail; stores that talk to a database override it.
+    fn try_ensure_namespace(&mut self, id: NamespaceId) -> Result<(), KoshaError> {
+        self.ensure_namespace(id);
+        Ok(())
+    }
     fn has_namespace(&self, id: &NamespaceId) -> bool;
     fn manifest(&self, id: &NamespaceId) -> Option<&Manifest>;
     fn manifest_mut(&mut self, id: &NamespaceId) -> Option<&mut Manifest>;
