@@ -63,10 +63,11 @@ plus `+Inf`.
 | `kosha_flush_pass_seconds` | histogram | none | Time of one namespace flush pass that wrote segments, before publication. Includes the idle-flush timer's and the WAL indexer's passes |
 | `kosha_flushed_segments_total` | counter | none | Segments written by flush passes. Its rate against `kosha_flushed_documents_total` is the mean flushed segment size; a high segment rate with small segments is flush sprawl |
 | `kosha_flushed_documents_total` | counter | none | Documents written by flush passes |
-| `kosha_publish_phase_seconds` | histogram | `phase` | Manifest publications that committed, by phase. `upload`: uploading new segments and deletion vectors. `cas`: the control-store compare-and-swap. `total`: both. Grows with the segment count of the namespace |
+| `kosha_publish_phase_seconds` | histogram | `phase` | Manifest publications that committed, by phase. `upload_ahead`: uploading the segments the namespace already had before the publication took its lock (most of a publication's upload when it has a backlog). `upload`: uploading, under the lock, the segments written meanwhile and the deletion vectors. `cas`: the control-store compare-and-swap. `total`: all three, the whole publication. Grows with the segment count of the namespace |
 | `kosha_segments` | gauge | none | Live segments over every namespace this pod holds a manifest for, at scrape time |
 | `kosha_namespace_segments_max` | gauge | none | Live segments of this pod's namespace with the most. A steady climb during a load means compaction is not keeping up |
-| `kosha_flush_queue_depth` | gauge | none | Namespaces whose write buffer filled and that wait for a background flush worker (`KOSHA_FLUSH_WORKERS`). Persistently above zero means the workers are behind; a namespace buffering twice its flush trigger is then flushed by the writing request itself |
+| `kosha_flush_queue_depth` | gauge | none | Namespaces whose write buffer filled and that wait for a background flush worker (`KOSHA_FLUSH_WORKERS`), including namespaces a worker put back because another thread was publishing them. Persistently above zero means the workers are behind; a namespace buffering twice its flush trigger is then flushed by the writing request itself |
+| `kosha_publication_lag_seconds_max` | gauge | none | Age of the oldest change this writer acknowledged but has not published yet, over its namespaces, at scrape time; 0 when every namespace is caught up. Writes to a namespace past `KOSHA_MAX_PUBLICATION_LAG_MS` get a retryable 429. A steady climb means publication (S3 upload or the control-store commit) is slower than the write rate |
 
 ### Tenant limits
 
@@ -193,12 +194,14 @@ Present only on a pod with `KOSHA_BILLING=on` (#349).
 
 `KOSHA_METRICS_NAMESPACE_LABELS=on` adds a `namespace` label to
 `kosha_search_requests_total`, and exports `kosha_namespace_segments` (gauge, live segments
-of each namespace this pod holds a manifest for, #785). No other metric gets the label. The
+of each namespace this pod holds a manifest for, #785) and
+`kosha_namespace_publication_lag_seconds` (gauge, age of the oldest change of each namespace
+this writer acknowledged but has not published; 0 when caught up). No other metric gets the label. The
 label value is the internal, tenant-qualified namespace name (`tenant/namespace`).
 
 The trade-off:
 
-- **Cardinality.** Each namespace adds up to four series. Fine for tens of namespaces; for
+- **Cardinality.** Each namespace adds one series per search outcome and one per labelled gauge. Fine for tens of namespaces; for
   thousands it inflates Prometheus memory and query cost.
 - **Cross-tenant leakage.** Everyone who can read `/metrics` sees every tenant's namespace
   names and request rates. Pair it with `KOSHA_METRICS_AUTH=admin` if scrapers are not
