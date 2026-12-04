@@ -43,6 +43,23 @@ spec:
         app: kosha
         role: indexer
       annotations:
+        # Karpenter consolidation evicted indexers four times in about an
+        # hour on staging (2026-12-04, "Evicted pod: Underutilized"): the
+        # pod is small next to its node, so its node is always a
+        # consolidation candidate. Each eviction abandons the segment build
+        # or merge in flight (SIGTERM releases the leases and exits; the
+        # work restarts from zero on the next pod) and reopens the Postgres
+        # pools. Its inputs (S3 segments, and the S3 WAL when it indexes
+        # the WAL) are untouched, so nothing acknowledged is lost; the cost
+        # is wasted work and churn. This keeps the node the indexer is
+        # on out of consolidation and drift, as on the query pods. Not a
+        # PodDisruptionBudget: a PDB limits how many indexer pods are
+        # evicted at once, not which, so at any replica count (HPA 1-4)
+        # Karpenter still evicts them one by one and each eviction still
+        # discards that pod's build. Deploys, HPA scale-down, node expiry,
+        # node repair and spot interruptions still stop the pod. See
+        # k8s/README.md ("Voluntary disruption").
+        karpenter.sh/do-not-disrupt: "true"
         # Scraped by annotation-based Prometheus pod discovery (#223). See
         # docs/metrics.md.
         prometheus.io/scrape: "true"
