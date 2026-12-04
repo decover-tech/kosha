@@ -114,6 +114,8 @@ def _scroll_pages(client: OpenSearch, body: Dict, params: Dict) -> List[List[str
         page = client.scroll(body={"scroll_id": scroll_id, "scroll": params["scroll"]})
         scroll_id = page.get("_scroll_id", scroll_id)
         pages.append(_ids(page))
+        if page["hits"]["hits"] and pages[-1] == pages[-2]:
+            break  # a repeated page would loop forever; the pages then differ
     client.clear_scroll(body={"scroll_id": scroll_id})
     return pages
 
