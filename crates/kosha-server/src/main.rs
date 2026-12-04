@@ -3715,25 +3715,36 @@ impl AppState {
         observed_at: Instant,
         warm: bool,
     ) -> Result<(), KoshaError> {
+        // Read, hydrate (one S3 GET per deletion vector) and prewarm before
+        // taking the publication lock, so a write's publication never waits
+        // on that I/O; re-checked under the lock.
+        let Some(mut remote) = self.controller.lock().unwrap().try_manifest_cloned(ns)? else {
+            return Ok(());
+        };
+        let version = remote.version;
+        let adopted = |state: &Self| {
+            state
+                .indexer
+                .published_version(ns)
+                .is_some_and(|published| published >= version)
+        };
+        if adopted(self) {
+            self.manifest_follow.confirm(ns, version, observed_at);
+            return Ok(());
+        }
+        self.hydrate_deletes(ns, &mut remote)?;
+        if warm {
+            self.prewarm_followed_manifest(ns, &remote);
+        }
         let lock = self.publication_lock(ns);
         let _guard = match lock.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         };
-        let Some(mut remote) = self.controller.lock().unwrap().try_manifest_cloned(ns)? else {
-            return Ok(());
-        };
-        let version = remote.version;
-        if self
-            .indexer
-            .published_version(ns)
-            .is_none_or(|published| published < version)
-        {
-            self.hydrate_deletes(ns, &mut remote)?;
-            if warm {
-                self.prewarm_followed_manifest(ns, &remote);
-            }
+        // A publication that ran meanwhile may have rebased onto this
+        // version, or past it.
+        if !adopted(self) {
             println!(
                 "manifest refreshed: ns={} version={} segments={}",
                 ns.0,
@@ -13174,8 +13185,25 @@ fn handle_put_shards_with_ns(
     // never built nor drops the shard's deletes.
     for shard in &shard_ids {
         if state.indexer.manifest_version(shard).is_none() {
-            if let Err(e) = state.refresh_write_manifest(shard) {
-                return publication_error("loading the committed shard manifest failed", &e);
+            match state.refresh_write_manifest(shard) {
+                Ok(()) => {}
+                // Nothing is committed yet: the call is safe to repeat.
+                Err(e @ KoshaError::ControlPlane(_)) => {
+                    return ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("loading the committed shard manifest failed: {e}"),
+                    )
+                    .redact(
+                        "loading the committed shard manifest failed: the control store could \
+                         not be reached; nothing was committed, retry",
+                    )
+                    .detail("reason", "control_store")
+                    .detail("outcome", "not_applied")
+                    .into_raw()
+                }
+                Err(e) => {
+                    return publication_error("loading the committed shard manifest failed", &e)
+                }
             }
         }
     }
