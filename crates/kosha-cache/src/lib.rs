@@ -619,13 +619,15 @@ impl Cache {
                 };
                 // The WAL, a local WAL kept after moving it to S3
                 // (`_wal.migrated-*`), the usage-metering spool (#348,
-                // `_usage`) and namespace exports (#347, `_exports`) are not
-                // cache content.
+                // `_usage`), namespace exports (#347, `_exports`) and the
+                // writer's confirmed-upload journal (#857, `_upload_journal`)
+                // are not cache content.
                 if dir == root
                     && entry.file_name().to_str().is_some_and(|name| {
                         name == "_wal"
                             || name == "_usage"
                             || name == "_exports"
+                            || name == "_upload_journal"
                             || name.starts_with("_wal.migrated-")
                     })
                 {
@@ -2297,9 +2299,13 @@ mod tests {
         // The usage-metering spool (#348) is not cache content either.
         fs::create_dir_all(dir.join("_usage")).unwrap();
         fs::write(dir.join("_usage/sealed-1.jsonl"), [3u8; 100]).unwrap();
+        // Nor is the confirmed-upload journal (#857).
+        fs::create_dir_all(dir.join("_upload_journal")).unwrap();
+        fs::write(dir.join("_upload_journal/confirmed-uploads"), [4u8; 100]).unwrap();
         let cache = Cache::with_max_bytes(dir.clone(), Some(1));
         cache.put_bytes("ns/seg/large.bin", &[0u8; 10]).unwrap();
         assert!(dir.join("_usage/sealed-1.jsonl").exists());
+        assert!(dir.join("_upload_journal/confirmed-uploads").exists());
         assert!(dir.join("_wal.migrated-1/record.wal").exists());
         assert_eq!(fs::read(dir.join("_wal/sequence")).unwrap(), b"100");
         assert_eq!(

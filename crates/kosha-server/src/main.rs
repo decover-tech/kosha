@@ -118,6 +118,10 @@ mod schema_rules;
 mod scripted_update;
 #[cfg(all(test, feature = "s3"))]
 mod storage_unavailable_tests;
+#[cfg(feature = "s3")]
+mod upload_journal;
+#[cfg(all(test, feature = "s3"))]
+mod upload_journal_tests;
 // The crash-point harness uploads to an in-memory bucket through the same
 // commit-marker sequence as S3, so it needs this module without `s3`.
 mod billing;
@@ -298,6 +302,10 @@ struct AppState {
     /// every file of a segment not in this set: on a writing role an
     /// unsynced segment's local files are its only copy.
     synced_segments: Arc<Mutex<SyncedSegments>>,
+    /// Keeps `synced_segments` additions across a restart on a writing
+    /// role (#857); `None` elsewhere. See [`AppState::note_synced`].
+    #[cfg(feature = "s3")]
+    upload_journal: Option<upload_journal::UploadJournal>,
     /// Relative S3 paths of deletion-vector generations already uploaded
     /// (Phase V.1). Each generation path is immutable, so skipping paths in
     /// this set avoids re-reading and re-uploading every deletion vector in
@@ -1982,6 +1990,13 @@ struct StateOptions {
     cache_max_bytes: Option<u64>,
     /// Boot restore threads instead of `KOSHA_BOOT_RESTORE_CONCURRENCY`.
     boot_restore_concurrency: Option<usize>,
+    /// Object store instead of `KOSHA_S3_BUCKET` and its settings, there
+    /// from the boot restore on (tests).
+    #[cfg(feature = "s3")]
+    s3_storage: Option<s3_storage::S3Storage>,
+    /// Boot durability check instead of `KOSHA_BOOT_DURABILITY_SWEEP`.
+    #[cfg(feature = "s3")]
+    durability_sweep: Option<upload_journal::SweepMode>,
 }
 
 fn fatal(message: &str) -> ! {
@@ -2182,7 +2197,9 @@ impl AppState {
             .unwrap_or(flush_threshold);
         #[cfg(feature = "s3")]
         #[cfg_attr(not(feature = "postgres"), allow(unused_mut))]
-        let mut s3_storage = {
+        let mut s3_storage = if let Some(s3) = options.s3_storage {
+            Some(s3)
+        } else {
             match s3_storage::S3Config::from_env() {
                 Some(cfg) => {
                     let bucket = cfg.bucket.clone();
@@ -2482,12 +2499,31 @@ impl AppState {
             .into_iter()
             .filter_map(|ns| control_store.manifest_cloned(&ns).map(|m| (ns, m)))
             .collect();
+        // #857: segments earlier runs saw become durable are not probed
+        // again; see `upload_journal`.
+        #[cfg(feature = "s3")]
+        let journal_storage = s3_storage
+            .as_ref()
+            .filter(|_| is_ingest_role)
+            .map(s3_storage::S3Storage::journal_identity);
+        #[cfg(feature = "s3")]
+        let journal_confirmed = journal_storage.as_deref().and_then(|storage| {
+            upload_journal::boot_confirmed(
+                &data_dir,
+                storage,
+                options
+                    .durability_sweep
+                    .unwrap_or_else(upload_journal::SweepMode::from_env),
+            )
+        });
         let boot = boot_restore::BootRestore {
             data_dir: &data_dir,
             #[cfg(feature = "s3")]
             s3: s3_storage.as_ref(),
             #[cfg(feature = "s3")]
             reconcile: is_ingest_role,
+            #[cfg(feature = "s3")]
+            confirmed: journal_confirmed.as_ref(),
             concurrency: options
                 .boot_restore_concurrency
                 .unwrap_or_else(boot_restore::concurrency_from_env),
@@ -2512,6 +2548,20 @@ impl AppState {
             indexer.restore_manifest(ns, manifest);
             restored += 1;
         }
+        // Start this run's journal from what boot now knows is durable.
+        // Without one, nothing is recorded and the next boot checks every
+        // segment, as before #857.
+        #[cfg(feature = "s3")]
+        let upload_journal = journal_storage.and_then(|storage| {
+            upload_journal::UploadJournal::create(&data_dir, &storage, &synced_segments)
+                .map_err(|e| {
+                    eprintln!(
+                        "WARN: upload journal: cannot write it ({e}); the next boot checks \
+                         every segment"
+                    )
+                })
+                .ok()
+        });
         #[cfg(feature = "s3")]
         let synced_segments = Arc::new(Mutex::new(synced_segments));
         // #854: on a role that writes segments, a local file whose segment
@@ -2854,6 +2904,8 @@ impl AppState {
                 .unwrap_or(64),
             #[cfg(feature = "s3")]
             synced_segments,
+            #[cfg(feature = "s3")]
+            upload_journal,
             #[cfg(feature = "s3")]
             synced_deletion_vectors: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "s3")]
@@ -3402,12 +3454,7 @@ impl AppState {
         match self.hydrated_remote_manifest(ns) {
             Ok(Some(remote)) => {
                 #[cfg(feature = "s3")]
-                {
-                    let mut synced = self.synced_segments.lock().unwrap();
-                    for entry in &remote.segments {
-                        synced.insert(synced_key(&remote, ns, &entry.segment_id));
-                    }
-                }
+                self.note_manifest_synced(ns, &remote);
                 self.indexer.restore_manifest(ns.clone(), remote);
             }
             Ok(None) => {}
@@ -3470,12 +3517,7 @@ impl AppState {
             return Ok(());
         }
         #[cfg(feature = "s3")]
-        {
-            let mut synced = self.synced_segments.lock().unwrap();
-            for entry in &remote.segments {
-                synced.insert(synced_key(&remote, ns, &entry.segment_id));
-            }
-        }
+        self.note_manifest_synced(ns, &remote);
         self.maintain_namespace_centroids(ns, &remote);
         self.indexer.restore_manifest(ns.clone(), remote);
         Ok(())
@@ -4218,10 +4260,7 @@ impl AppState {
         {
             // Imported segments are read from S3; there is nothing local to
             // upload for them.
-            let mut synced = self.synced_segments.lock().unwrap();
-            for entry in &manifest.segments {
-                synced.insert(synced_key(&manifest, ns, &entry.segment_id));
-            }
+            self.note_manifest_synced(ns, &manifest);
         }
         self.maintain_namespace_centroids(ns, &manifest);
         self.indexer.restore_manifest(ns.clone(), manifest);
@@ -4280,11 +4319,7 @@ impl AppState {
         #[cfg(feature = "s3")]
         {
             // Committed segments are already durable and need no upload.
-            let mut synced = self.synced_segments.lock().unwrap();
-            for entry in &remote.segments {
-                synced.insert(synced_key(&remote, ns, &entry.segment_id));
-            }
-            drop(synced);
+            self.note_manifest_synced(ns, &remote);
             // A remote compaction that removed a segment carrying this
             // writer's unpublished deletes: the rebase re-applies them by
             // id to the compaction output, which it reads from local disk.
@@ -5014,10 +5049,7 @@ impl AppState {
                 let synced = s3.sync_segment_dirs(&dirs, |i| {
                     // Only now: a partial upload must be retried by a later
                     // publication, never treated as durable (#231).
-                    self.synced_segments
-                        .lock()
-                        .unwrap()
-                        .insert(synced_key(manifest, ns, valid[i]));
+                    self.note_synced(vec![synced_key(manifest, ns, valid[i])]);
                     durable.push(i);
                     committed += 1;
                 });
@@ -5118,6 +5150,37 @@ impl AppState {
         }
         #[cfg(not(feature = "s3"))]
         let _ = (ns, fenced);
+    }
+
+    /// Add `keys`, each confirmed durable in S3, to `synced_segments`, and
+    /// record the ones that are new in the upload journal (#857) so the
+    /// next boot need not check them again. Every addition to the set goes
+    /// through here.
+    #[cfg(feature = "s3")]
+    fn note_synced(&self, keys: Vec<(NamespaceId, kosha_core::SegmentId)>) {
+        let added: Vec<_> = {
+            let mut synced = self.synced_segments.lock().unwrap();
+            keys.into_iter()
+                .filter(|key| synced.insert(key.clone()))
+                .collect()
+        };
+        if let Some(journal) = &self.upload_journal {
+            // The set's lock is released: compaction takes it.
+            journal.record(&added, || self.synced_segments.lock().unwrap().clone());
+        }
+    }
+
+    /// [`Self::note_synced`] for every segment of `manifest`, one another
+    /// writer committed: durable by the publish protocol.
+    #[cfg(feature = "s3")]
+    fn note_manifest_synced(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) {
+        self.note_synced(
+            manifest
+                .segments
+                .iter()
+                .map(|entry| synced_key(manifest, ns, &entry.segment_id))
+                .collect(),
+        );
     }
 
     /// Segments of `manifest` (of `ns`) not yet durable in S3.

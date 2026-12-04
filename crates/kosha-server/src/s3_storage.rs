@@ -1081,6 +1081,13 @@ impl S3Storage {
         &self.bucket
     }
 
+    /// Names the store a writer's confirmed-upload journal (#857) is
+    /// about: its records say nothing about any other store.
+    pub fn journal_identity(&self) -> String {
+        let scheme = if self.gcs { "gs" } else { "s3" };
+        format!("{scheme}://{}/{}", self.bucket, self.prefix)
+    }
+
     pub fn prefix(&self) -> &str {
         &self.prefix
     }

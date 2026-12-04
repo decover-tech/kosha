@@ -21,6 +21,11 @@
 //! segment's re-upload, and the manifests are hydrated and handed back in
 //! control-store order. The restore still completes before the server
 //! listens.
+//!
+//! A writing role's reconciliation skips the segments its upload journal
+//! confirms are durable (#857, [`crate::upload_journal`]), so after the
+//! first boot with a journal it probes only segments no earlier run saw
+//! become durable.
 
 use kosha_core::deletes::DeletionVector;
 use kosha_core::{KoshaError, Manifest, NamespaceId, SegmentId};
@@ -88,6 +93,11 @@ pub(crate) struct BootRestore<'a> {
     /// Run the durability reconciliation (a writing role with S3).
     #[cfg(feature = "s3")]
     pub(crate) reconcile: bool,
+    /// Segments (`synced_segments` keys) the upload journal confirms are
+    /// durable (#857): reconciliation trusts them without a probe. `None`
+    /// probes every segment.
+    #[cfg(feature = "s3")]
+    pub(crate) confirmed: Option<&'a HashSet<(NamespaceId, SegmentId)>>,
     pub(crate) concurrency: usize,
 }
 
@@ -214,13 +224,27 @@ impl BootRestore<'_> {
         // lives (#208).
         let mut seen = HashSet::new();
         let mut prefixes: Vec<(usize, String)> = Vec::new();
+        let mut confirmed = 0usize;
         for (i, (ns, manifest)) in namespaces.iter().enumerate() {
             for entry in &manifest.segments {
                 let rel = manifest.segment_rel_dir(ns, &entry.segment_id);
                 if seen.insert(rel.clone()) {
+                    // Confirmed by the journal: no outcome, so synced below.
+                    let key = crate::synced_key(manifest, ns, &entry.segment_id);
+                    if self.confirmed.is_some_and(|c| c.contains(&key)) {
+                        confirmed += 1;
+                        continue;
+                    }
                     prefixes.push((i, rel));
                 }
             }
+        }
+        if self.confirmed.is_some() {
+            println!(
+                "boot restore: upload journal confirms {confirmed} segment(s) durable; \
+                 checking the other {}",
+                prefixes.len()
+            );
         }
         let progress = Progress::new(
             "reconcile",

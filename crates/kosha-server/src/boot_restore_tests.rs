@@ -156,11 +156,21 @@ fn fixture(
 }
 
 fn restore(fixture: &Fixture, concurrency: usize) -> (Restored, Duration) {
+    restore_confirmed(fixture, concurrency, None)
+}
+
+/// [`restore`] trusting the upload journal's `confirmed` segments (#857).
+fn restore_confirmed(
+    fixture: &Fixture,
+    concurrency: usize,
+    confirmed: Option<&HashSet<(NamespaceId, SegmentId)>>,
+) -> (Restored, Duration) {
     let start = Instant::now();
     let restored = BootRestore {
         data_dir: &fixture.data_dir,
         s3: Some(&fixture.storage),
         reconcile: true,
+        confirmed,
         concurrency,
     }
     .run(fixture.namespaces.clone());
@@ -293,6 +303,111 @@ fn restore_reuses_connections() {
             connections * 4 < requests,
             "concurrency {concurrency}: {connections} connections for {requests} requests"
         );
+    }
+}
+
+/// Every segment key of `fixture`, keyed like `synced_segments`, with its
+/// segment prefix.
+fn keys(fixture: &Fixture) -> Vec<((NamespaceId, SegmentId), String)> {
+    fixture
+        .namespaces
+        .iter()
+        .flat_map(|(ns, manifest)| {
+            manifest.segments.iter().map(move |entry| {
+                (
+                    synced_key(manifest, ns, &entry.segment_id),
+                    manifest.segment_rel_dir(ns, &entry.segment_id),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Drop the segments of `fixture` that are not durable in its bucket (the
+/// local-only ones and the missing one): every segment left is durable.
+fn only_durable(mut fixture: Fixture) -> Fixture {
+    let durable = |ns: &NamespaceId, m: &Manifest, id: &SegmentId| {
+        let rel = m.segment_rel_dir(ns, id);
+        rel != fixture.missing && !fixture.local_only.contains(&rel)
+    };
+    for (ns, manifest) in &mut fixture.namespaces {
+        let snapshot = manifest.clone();
+        manifest
+            .segments
+            .retain(|e| durable(ns, &snapshot, &e.segment_id));
+        manifest
+            .deletion_vectors
+            .retain(|id, _| durable(ns, &snapshot, id));
+    }
+    fixture
+}
+
+/// #857: with the upload journal confirming every segment, boot makes no
+/// durability request at all: exactly the requests of a restore without
+/// reconciliation (the deletion vectors), and every segment is synced.
+#[test]
+fn a_journal_confirming_every_segment_makes_no_durability_request() {
+    let template = template_segment();
+    // Three copies of one fixture: a read caches what it fetched locally,
+    // so each restore gets its own.
+    let fresh = || only_durable(fixture(&template, 3, 40, Duration::ZERO, false));
+    let requests = |f: &Fixture| f.s3.requests.load(Ordering::SeqCst);
+
+    let unreconciled = fresh();
+    BootRestore {
+        data_dir: &unreconciled.data_dir,
+        s3: Some(&unreconciled.storage),
+        reconcile: false,
+        confirmed: None,
+        concurrency: 16,
+    }
+    .run(unreconciled.namespaces.clone());
+    let vectors_only = requests(&unreconciled);
+    assert!(vectors_only > 0);
+
+    let journaled = fresh();
+    let all: HashSet<_> = keys(&journaled).into_iter().map(|(key, _)| key).collect();
+    let (restored, _) = restore_confirmed(&journaled, 16, Some(&all));
+    assert_eq!(requests(&journaled), vectors_only);
+    assert_eq!(restored.synced, all);
+    assert_eq!(restored.reconciled_missing, 0);
+    assert!(journaled.s3.puts.lock().unwrap().is_empty());
+
+    // The full sweep over the same segments makes a LIST and a GET each.
+    let swept = fresh();
+    let (probed, _) = restore(&swept, 16);
+    assert!(requests(&swept) >= vectors_only + 2 * all.len());
+    assert_eq!(probed.synced, all);
+}
+
+/// #857: segments the journal does not confirm (never seen to become
+/// durable: a crash between building a segment and its upload, or a
+/// journal record lost) are checked as before, re-uploaded when they are
+/// only local, and left unsynced when they are nowhere. The confirmed
+/// ones are not checked.
+#[test]
+fn segments_the_journal_does_not_confirm_are_checked_and_reuploaded() {
+    let template = template_segment();
+    let fixture = fixture(&template, 3, 40, Duration::ZERO, false);
+    let unconfirmed: HashSet<&String> = fixture
+        .local_only
+        .iter()
+        .chain([&fixture.missing])
+        .collect();
+    let confirmed: HashSet<_> = keys(&fixture)
+        .into_iter()
+        .filter(|(_, rel)| !unconfirmed.contains(rel))
+        .map(|(key, _)| key)
+        .collect();
+    let (restored, _) = restore_confirmed(&fixture, 16, Some(&confirmed));
+    check(&fixture, &restored);
+    for key in fixture.s3.gets.lock().unwrap().iter() {
+        if let Some(rel) = key.strip_suffix(&format!("/{}", segment_commit::COMMIT_FILE)) {
+            assert!(
+                unconfirmed.contains(&rel.to_string()),
+                "confirmed segment {rel} was probed"
+            );
+        }
     }
 }
 
