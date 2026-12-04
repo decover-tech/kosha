@@ -65,3 +65,5 @@ ALTER TABLE IF EXISTS kosha.admin_idempotency OWNER TO kosha;
 -- 013_saml_and_verified_domains.sql (#546). IF EXISTS for the same reason.
 ALTER TABLE IF EXISTS kosha.org_domains OWNER TO kosha;
 ALTER TABLE IF EXISTS kosha.saml_replays OWNER TO kosha;
+-- 014_ip_allowlists.sql (#812)
+ALTER TABLE IF EXISTS kosha.ip_allowlists OWNER TO kosha;
