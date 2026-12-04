@@ -91,7 +91,19 @@ pub fn to_filter(clause: &Value) -> Res<Value> {
             let value = &spec_map["_id"];
             let values = if kind == "term" {
                 let v = match value {
-                    Value::Object(m) => m.get("value").cloned().unwrap_or(Value::Null),
+                    Value::Object(m) => {
+                        if let Some(extra) =
+                            unknown_keys(m, &["value", "boost", "_name", "case_insensitive"])
+                        {
+                            return unsupported(format!("term option(s) {extra}"));
+                        }
+                        if let Some(ci) = m.get("case_insensitive") {
+                            if ci != &json!(false) {
+                                return unsupported(format!("term case_insensitive={}", repr(ci)));
+                            }
+                        }
+                        m.get("value").cloned().unwrap_or(Value::Null)
+                    }
                     v => v.clone(),
                 };
                 vec![v]
@@ -119,7 +131,19 @@ pub fn to_filter(clause: &Value) -> Res<Value> {
                     continue;
                 }
                 let value = match value {
-                    Value::Object(m) => m.get("value").cloned().unwrap_or(Value::Null),
+                    Value::Object(m) => {
+                        if let Some(extra) =
+                            unknown_keys(m, &["value", "boost", "_name", "case_insensitive"])
+                        {
+                            return unsupported(format!("term option(s) {extra}"));
+                        }
+                        if let Some(ci) = m.get("case_insensitive") {
+                            if ci != &json!(false) {
+                                return unsupported(format!("term case_insensitive={}", repr(ci)));
+                            }
+                        }
+                        m.get("value").cloned().unwrap_or(Value::Null)
+                    }
                     v => v.clone(),
                 };
                 out.insert(field.clone(), Value::String(scalar(&value)?));
@@ -1333,5 +1357,13 @@ mod tests {
         };
         assert!(leaf_filter(&mm("cross_fields")).is_err());
         assert!(leaf_filter(&mm("best_fields")).is_ok());
+    }
+
+    #[test]
+    fn term_refuses_case_insensitive_true() {
+        let clause = json!({"term": {"status": {"value": "open", "case_insensitive": true}}});
+        assert!(to_filter(&clause).is_err());
+        let ok = json!({"term": {"status": {"value": "open", "case_insensitive": false}}});
+        assert_eq!(to_filter(&ok).unwrap(), json!({"term": {"status": "open"}}));
     }
 }
