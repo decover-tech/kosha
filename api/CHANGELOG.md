@@ -7,6 +7,28 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.9.0]
+
+Phase T OpenSearch application compatibility, continued.
+
+### Added
+
+- The `spans` filter clause: positional span queries (`term`, `match`,
+  `prefix`, `wildcard`, `near`, `or`, `not`, `first`) over a text field's
+  positions, OpenSearch's `span_*` and `intervals` queries (#716).
+- The `nested` filter clause, `{"nested": {"path": ..., "query": ...}}`:
+  one element of the object array at `path` has to pass the whole inner
+  filter, OpenSearch's `nested` query (#717).
+- The `nested` aggregation, `{"nested": {"path": ...}, "aggs": {...}}`,
+  running any aggregation over the elements of the object arrays at
+  `path`, and `reverse_nested` (`{}`) inside it, counting root documents
+  (#717).
+- `POST /v1/namespaces/{namespace}/update` (`UpdateDocuments`): update
+  documents by id with a script (a sandboxed Painless subset) or a partial
+  `doc`, with `upsert`, `scripted_upsert` and `doc_as_upsert`, executed on
+  the server in one all-or-nothing write; `ctx.op = 'noop'` writes nothing
+  (#719).
+
 ## [1.8.1]
 
 ### Changed
@@ -55,21 +77,6 @@ Phase T OpenSearch application compatibility.
 - The `ids` filter clause, `{"ids": {"values": [...]}}`, matching document
   ids (#720).
 - `missing: "_first" | "_last"` on a sort field (#720).
-- The `spans` filter clause: positional span queries (`term`, `match`,
-  `prefix`, `wildcard`, `near`, `or`, `not`, `first`) over a text field's
-  positions, OpenSearch's `span_*` and `intervals` queries (#716).
-- The `nested` filter clause, `{"nested": {"path": ..., "query": ...}}`:
-  one element of the object array at `path` has to pass the whole inner
-  filter, OpenSearch's `nested` query (#717).
-- The `nested` aggregation, `{"nested": {"path": ...}, "aggs": {...}}`,
-  running any aggregation over the elements of the object arrays at
-  `path`, and `reverse_nested` (`{}`) inside it, counting root documents
-  (#717).
-- `POST /v1/namespaces/{namespace}/update` (`UpdateDocuments`): update
-  documents by id with a script (a sandboxed Painless subset) or a partial
-  `doc`, with `upsert`, `scripted_upsert` and `doc_as_upsert`, executed on
-  the server in one all-or-nothing write; `ctx.op = 'noop'` writes nothing
-  (#719).
 
 ## [1.6.0]
 
