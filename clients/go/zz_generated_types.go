@@ -169,6 +169,27 @@ type KoshaServiceBranchNamespaceBody struct {
 	Name string `json:"name"`
 }
 
+// KoshaServiceDebugRecallBody defines model for KoshaServiceDebugRecallBody.
+type KoshaServiceDebugRecallBody struct {
+	// Field The vector field to measure.
+	Field *string `json:"field,omitempty"`
+
+	// Filter A kNN pre-filter applied to both runs.
+	Filter *map[string]interface{} `json:"filter,omitempty"`
+
+	// Num Queries to run, 1..=100 (default 20); ignored when `queries` is set.
+	Num *int64 `json:"num,omitempty"`
+
+	// NumCandidates The indexed run's candidate budget (default: the search default).
+	NumCandidates *int64 `json:"num_candidates,omitempty"`
+
+	// Queries Explicit query vectors, an array of float arrays (at most 100).
+	Queries interface{} `json:"queries,omitempty"`
+
+	// TopK Neighbours per query (default 10).
+	TopK *int64 `json:"top_k,omitempty"`
+}
+
 // KoshaServiceDeleteByQueryBody defines model for KoshaServiceDeleteByQueryBody.
 type KoshaServiceDeleteByQueryBody struct {
 	// Filter Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...).
@@ -185,6 +206,9 @@ type KoshaServiceExistsBody struct {
 
 // KoshaServiceFlushBody defines model for KoshaServiceFlushBody.
 type KoshaServiceFlushBody = map[string]interface{}
+
+// KoshaServiceHintCacheWarmBody defines model for KoshaServiceHintCacheWarmBody.
+type KoshaServiceHintCacheWarmBody = map[string]interface{}
 
 // KoshaServiceIndexDocumentsBody defines model for KoshaServiceIndexDocumentsBody.
 type KoshaServiceIndexDocumentsBody struct {
@@ -225,6 +249,11 @@ type KoshaServiceMultiSearchBody struct {
 
 // KoshaServiceMultiSearchBodyConsistency As SearchRequest.consistency, for every query of the batch.
 type KoshaServiceMultiSearchBodyConsistency string
+
+// KoshaServicePutNamespaceMetadataBody defines model for KoshaServicePutNamespaceMetadataBody.
+type KoshaServicePutNamespaceMetadataBody struct {
+	Pinning *V1NamespacePinning `json:"pinning,omitempty"`
+}
 
 // KoshaServicePutShardsBody defines model for KoshaServicePutShardsBody.
 type KoshaServicePutShardsBody struct {
@@ -363,7 +392,8 @@ type KoshaServiceSearchBody struct {
 	SourceExcludes *[]string `json:"source_excludes,omitempty"`
 
 	// SourceIncludes Return only these stored fields.
-	SourceIncludes *[]string `json:"source_includes,omitempty"`
+	SourceIncludes *[]string         `json:"source_includes,omitempty"`
+	SparseKnn      *V1SparseKnnQuery `json:"sparse_knn,omitempty"`
 
 	// Timings With the dashboard on (#214): add the phase breakdown `timings` to the
 	// response.
@@ -506,6 +536,17 @@ type V1CreateNamespaceResponse struct {
 type V1CreateTenantApiKeyResponse struct {
 	// Body The JSON response body.
 	Body *map[string]interface{} `json:"body,omitempty"`
+}
+
+// V1DebugRecallResponse defines model for v1DebugRecallResponse.
+type V1DebugRecallResponse struct {
+	AvgAnnCount        *float64 `json:"avg_ann_count,omitempty"`
+	AvgExhaustiveCount *float64 `json:"avg_exhaustive_count,omitempty"`
+
+	// AvgRecall Mean share of each exact top `top_k` the index returned (1 when no
+	// query had any exact result).
+	AvgRecall *float64 `json:"avg_recall,omitempty"`
+	Queries   *int64   `json:"queries,omitempty"`
 }
 
 // V1DeleteBranchResponse defines model for v1DeleteBranchResponse.
@@ -721,7 +762,7 @@ type V1FieldSchema struct {
 	// Type The field type. Accepted spellings: the canonical "FIELD_TYPE_TEXT"
 	// form the server returns, the bare name in any case ("text",
 	// "Keyword"), or the enum number. Types: TEXT, KEYWORD, INTEGER, FLOAT,
-	// DATE, BOOLEAN, VECTOR, GEO_POINT.
+	// DATE, BOOLEAN, VECTOR, GEO_POINT, SPARSE_VECTOR.
 	Type *string `json:"type,omitempty"`
 }
 
@@ -776,6 +817,12 @@ type V1GetBillingResponse struct {
 type V1GetExportResponse struct {
 	// Body The JSON response body.
 	Body *map[string]interface{} `json:"body,omitempty"`
+}
+
+// V1GetNamespaceMetadataResponse defines model for v1GetNamespaceMetadataResponse.
+type V1GetNamespaceMetadataResponse struct {
+	Namespace *string             `json:"namespace,omitempty"`
+	Pinning   *V1NamespacePinning `json:"pinning,omitempty"`
 }
 
 // V1GetNamespaceSchemaResponse defines model for v1GetNamespaceSchemaResponse.
@@ -842,6 +889,13 @@ type V1HealthCheckResponse struct {
 	Status *string `json:"status,omitempty"`
 }
 
+// V1HintCacheWarmResponse defines model for v1HintCacheWarmResponse.
+type V1HintCacheWarmResponse struct {
+	// Status "accepted": a warm pass started. "already_hinted": one started within
+	// the hint TTL. "busy": the pod's hint passes are all running; retry.
+	Status *string `json:"status,omitempty"`
+}
+
 // V1IndexDocumentsResponse defines model for v1IndexDocumentsResponse.
 type V1IndexDocumentsResponse struct {
 	IndexedCount *int64  `json:"indexed_count,omitempty"`
@@ -853,6 +907,9 @@ type V1IndexDocumentsResponse struct {
 
 // V1KnnQuery defines model for v1KnnQuery.
 type V1KnnQuery struct {
+	// Exact Score every document the filters let through exactly instead of
+	// probing the index: the ground truth `_debug/recall` compares with.
+	Exact  *bool                   `json:"exact,omitempty"`
 	Field  string                  `json:"field"`
 	Filter *map[string]interface{} `json:"filter,omitempty"`
 
@@ -993,6 +1050,16 @@ type V1NamespaceIngestStats struct {
 	Publishes *int64 `json:"publishes,omitempty"`
 }
 
+// V1NamespacePinning defines model for v1NamespacePinning.
+type V1NamespacePinning struct {
+	// Pool "pinned" when this deployment runs a pinned query pool
+	// (`KOSHA_PINNED_POOL_URL`), "unconfigured" otherwise. Output only.
+	Pool *string `json:"pool,omitempty"`
+
+	// Replicas Dedicated query replicas, 1 to 16. 0 unpins.
+	Replicas *int64 `json:"replicas,omitempty"`
+}
+
 // V1NamespaceSchema defines model for v1NamespaceSchema.
 type V1NamespaceSchema struct {
 	// DefaultAnalyzer Analyzer for Text fields not listed in `fields`. Empty = "standard".
@@ -1024,6 +1091,12 @@ type V1NamespaceSchema struct {
 // natural-language questions; documents matching more terms still rank
 // higher).
 type V1NamespaceSchemaDefaultOperator string
+
+// V1PutNamespaceMetadataResponse defines model for v1PutNamespaceMetadataResponse.
+type V1PutNamespaceMetadataResponse struct {
+	Namespace *string             `json:"namespace,omitempty"`
+	Pinning   *V1NamespacePinning `json:"pinning,omitempty"`
+}
 
 // V1PutNamespaceSchemaResponse defines model for v1PutNamespaceSchemaResponse.
 type V1PutNamespaceSchemaResponse struct {
@@ -1267,7 +1340,8 @@ type V1SearchRequest struct {
 	SourceExcludes *[]string `json:"source_excludes,omitempty"`
 
 	// SourceIncludes Return only these stored fields.
-	SourceIncludes *[]string `json:"source_includes,omitempty"`
+	SourceIncludes *[]string         `json:"source_includes,omitempty"`
+	SparseKnn      *V1SparseKnnQuery `json:"sparse_knn,omitempty"`
 
 	// Timings With the dashboard on (#214): add the phase breakdown `timings` to the
 	// response.
@@ -1344,6 +1418,22 @@ type V1ShardStats struct {
 	ManifestVersion *int64 `json:"manifest_version,omitempty"`
 	Segments        *int64 `json:"segments,omitempty"`
 	Shard           *int64 `json:"shard,omitempty"`
+}
+
+// V1SparseKnnQuery defines model for v1SparseKnnQuery.
+type V1SparseKnnQuery struct {
+	// Field A SparseVector field.
+	Field *string `json:"field,omitempty"`
+
+	// Filter Only documents matching this filter are scored.
+	Filter *map[string]interface{} `json:"filter,omitempty"`
+
+	// Indices Dimension ids, parallel to `values`; no repeats.
+	Indices *[]int64 `json:"indices,omitempty"`
+
+	// K Results to return, 1..=10000 (default 10).
+	K      *int64     `json:"k,omitempty"`
+	Values *[]float32 `json:"values,omitempty"`
 }
 
 // V1UpdateDocumentsResponse defines model for v1UpdateDocumentsResponse.
@@ -1509,6 +1599,9 @@ type KoshaServiceHandleStripeWebhookJSONRequestBody = KoshaServiceHandleStripeWe
 // KoshaServiceCreateNamespaceJSONRequestBody defines body for KoshaServiceCreateNamespace for application/json ContentType.
 type KoshaServiceCreateNamespaceJSONRequestBody = V1CreateNamespaceRequest
 
+// KoshaServiceDebugRecallJSONRequestBody defines body for KoshaServiceDebugRecall for application/json ContentType.
+type KoshaServiceDebugRecallJSONRequestBody = KoshaServiceDebugRecallBody
+
 // KoshaServiceBranchNamespaceJSONRequestBody defines body for KoshaServiceBranchNamespace for application/json ContentType.
 type KoshaServiceBranchNamespaceJSONRequestBody = KoshaServiceBranchNamespaceBody
 
@@ -1526,6 +1619,12 @@ type KoshaServiceCreateExportJSONRequestBody = KoshaServiceCreateExportJSONBody
 
 // KoshaServiceFlushJSONRequestBody defines body for KoshaServiceFlush for application/json ContentType.
 type KoshaServiceFlushJSONRequestBody = KoshaServiceFlushBody
+
+// KoshaServiceHintCacheWarmJSONRequestBody defines body for KoshaServiceHintCacheWarm for application/json ContentType.
+type KoshaServiceHintCacheWarmJSONRequestBody = KoshaServiceHintCacheWarmBody
+
+// KoshaServicePutNamespaceMetadataJSONRequestBody defines body for KoshaServicePutNamespaceMetadata for application/json ContentType.
+type KoshaServicePutNamespaceMetadataJSONRequestBody = KoshaServicePutNamespaceMetadataBody
 
 // KoshaServiceMultiSearchJSONRequestBody defines body for KoshaServiceMultiSearch for application/json ContentType.
 type KoshaServiceMultiSearchJSONRequestBody = KoshaServiceMultiSearchBody

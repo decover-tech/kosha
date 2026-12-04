@@ -345,6 +345,13 @@ Query pods warm the listed namespaces before `/readyz` passes. Needs **s3**. Rea
 | `KOSHA_WARMSET_TOP_SEGMENTS` | Hottest segments kept per warm namespace | `512` | segments |
 | `KOSHA_WARMSET_MIN_HITS` | A namespace below this decayed read count is not warmed | `1.0` | reads |
 | `KOSHA_WARMSET_PERSIST_SECS` | How often the warm set is persisted; `0` disables | `60` | seconds |
+| `KOSHA_RECALL_SAMPLE_RATE` | Share of pure-kNN searches re-run exactly in the background, one at a time, to feed the `kosha_knn_recall_*` metrics (#805). `0` turns sampling off | `0` | 0..=1 |
+| `KOSHA_WARM_HINT_TTL_SECS` | A `hint_cache_warm` for a namespace within this long of the last one starts no second warm pass | `60` | seconds |
+| `KOSHA_QUERY_POOL` | `pinned` marks a query pod as part of the pinned pool (#808): it warms every pinned namespace ahead of usage-ranked ones and never forwards searches | unset (shared pool) | `pinned` |
+| `KOSHA_PINNED_POOL_URL` | On shared query pods, where searches of pinned namespaces are forwarded. Without a scheme it takes the pod's internal scheme (`https` under internal TLS). The search is served locally if the pinned pool is unreachable | unset (no forwarding) | URL or `host:port` |
+| `KOSHA_PRIVATE_NETWORK_CIDRS` | Client addresses that count as private: the AWS PrivateLink NLB subnets or the GCP PSC NAT subnet (#807). An unparsable entry fails startup | unset | comma-separated CIDRs |
+| `KOSHA_PRIVATE_ONLY_TENANTS` | Tenants whose tenant keys get 403 `permission_denied` unless the request comes from `KOSHA_PRIVATE_NETWORK_CIDRS`. Setting it without CIDRs fails startup | unset | comma-separated tenants |
+| `KOSHA_PRIVATE_CLIENT_IP_HEADER` | Header whose first entry is the client address for the private-network check, instead of the TCP peer. Set it only behind an in-VPC proxy that overwrites the header | unset (TCP peer) | header name |
 | `KOSHA_REWARM_INTERVAL_MS` | How often a query pod polls its hot namespaces' manifest versions to re-warm a new version; `0` disables | `5000` | milliseconds |
 | `KOSHA_ACCESS_HALF_LIFE_SECS` | Half-life of a read in the access counters that rank the warm set | `600` | seconds |
 | `KOSHA_ACCESS_MAX_SEGMENTS` | Most segments the access tracker follows; past it the coldest tenth is dropped | `50000` | segments |

@@ -34,6 +34,72 @@ pub const ENGLISH_STOPWORDS: &[&str] = &[
     "they", "this", "to", "was", "will", "with",
 ];
 
+/// Languages the `stem_<language>` filter (and the `<language>` analyzer
+/// shorthand) accepts: every Snowball stemmer `rust-stemmers` ships.
+pub const STEM_LANGUAGES: &[&str] = &[
+    "arabic",
+    "danish",
+    "dutch",
+    "english",
+    "finnish",
+    "french",
+    "german",
+    "greek",
+    "hungarian",
+    "italian",
+    "norwegian",
+    "portuguese",
+    "romanian",
+    "russian",
+    "spanish",
+    "swedish",
+    "tamil",
+    "turkish",
+];
+
+/// The built-in stopword list for `language`, or `None` for a language
+/// without one (`tamil`) or an unknown name.
+pub fn stopwords_for(language: &str) -> Option<&'static [&'static str]> {
+    use crate::stopwords as sw;
+    Some(match language {
+        "english" => ENGLISH_STOPWORDS,
+        "arabic" => sw::ARABIC,
+        "danish" => sw::DANISH,
+        "dutch" => sw::DUTCH,
+        "finnish" => sw::FINNISH,
+        "french" => sw::FRENCH,
+        "german" => sw::GERMAN,
+        "greek" => sw::GREEK,
+        "hungarian" => sw::HUNGARIAN,
+        "italian" => sw::ITALIAN,
+        "norwegian" => sw::NORWEGIAN,
+        "portuguese" => sw::PORTUGUESE,
+        "romanian" => sw::ROMANIAN,
+        "russian" => sw::RUSSIAN,
+        "spanish" => sw::SPANISH,
+        "swedish" => sw::SWEDISH,
+        "turkish" => sw::TURKISH,
+        _ => return None,
+    })
+}
+
+fn stop_filter(language: &str, custom: Option<&[String]>) -> TokenFilterSpec {
+    TokenFilterSpec::Stop {
+        words: match custom {
+            Some(words) => words.to_vec(),
+            None => stopwords_for(language)
+                .unwrap_or_default()
+                .iter()
+                .map(|w| w.to_string())
+                .collect(),
+        },
+    }
+}
+
+fn stem_language(name: &str) -> Option<&'static str> {
+    STEM_LANGUAGES.iter().copied().find(|l| *l == name)
+}
+
 /// The legacy `standard` tokenizer: split on whitespace, trim ASCII
 /// punctuation from each word's edges. Every segment written before
 /// analyzers were versioned used it.
@@ -77,7 +143,7 @@ pub enum TokenFilterSpec {
     /// a phrase query keeps the gap (Lucene's position-increment
     /// semantics) and a phrase spanning a removed stopword still matches.
     Stop { words: Vec<String> },
-    /// Snowball stemmer (`rust-stemmers`). Only `english` exists today.
+    /// Snowball stemmer (`rust-stemmers`), one of [`STEM_LANGUAGES`].
     Stem { language: String },
     /// Fold letters with diacritics and ligatures to their ASCII form
     /// (`café` to `cafe`, `straße` to `strasse`), like Lucene's
@@ -125,9 +191,11 @@ impl AnalyzerSpec {
 
     /// Resolve a schema `analyzer` list: the first name picks the analyzer
     /// (`standard`, `standard@1`, `standard@2`, `keyword`, `lowercase`,
-    /// `whitespace`, `cjk`), every later name appends a filter (`lowercase`,
-    /// `asciifolding`, `stop`, `stem`). An empty list is `standard`. `stopwords`, when
-    /// given, replaces the built-in English list for `stop`.
+    /// `whitespace`, `cjk`, or a language from [`STEM_LANGUAGES`]: `standard@2`,
+    /// `lowercase`, that language's stopwords and stemmer), every later
+    /// name appends a filter (`lowercase`, `asciifolding`, `stop`, `stem`,
+    /// `stop_<language>`, `stem_<language>`). An empty list is `standard`.
+    /// `stopwords`, when given, replaces the built-in list for `stop`.
     pub fn resolve(names: &[String], stopwords: Option<&[String]>) -> Result<Self, String> {
         // Proto `repeated` fields cannot be absent, only empty.
         let stopwords = stopwords.filter(|words| !words.is_empty());
@@ -164,10 +232,23 @@ impl AnalyzerSpec {
                 version: 0,
                 filters: Vec::new(),
             },
+            // Elasticsearch's language analyzers: Unicode words, lowercase,
+            // the language's stopwords (where one ships), its stemmer.
+            Some(name) if stem_language(name).is_some() => {
+                let mut spec = Self::standard(STANDARD_TOKENIZER_V2);
+                if stopwords.is_some() || stopwords_for(name).is_some() {
+                    spec.filters.push(stop_filter(name, stopwords));
+                }
+                spec.filters.push(TokenFilterSpec::Stem {
+                    language: name.into(),
+                });
+                spec
+            }
             Some(other) => {
                 return Err(format!(
                     "unknown analyzer {other:?}; expected one of standard, standard@1, \
-                     standard@2, keyword, lowercase, whitespace, path_hierarchy, cjk"
+                     standard@2, keyword, lowercase, whitespace, path_hierarchy, cjk, or a language ({})",
+                    STEM_LANGUAGES.join(", ")
                 ))
             }
         };
@@ -175,30 +256,40 @@ impl AnalyzerSpec {
             let filter = match name {
                 "lowercase" => TokenFilterSpec::Lowercase,
                 "asciifolding" => TokenFilterSpec::AsciiFolding,
-                "stop" => TokenFilterSpec::Stop {
-                    words: match stopwords {
-                        Some(words) => words.to_vec(),
-                        None => ENGLISH_STOPWORDS.iter().map(|w| w.to_string()).collect(),
-                    },
-                },
-                "stem" | "stem_english" => TokenFilterSpec::Stem {
+                "stop" => stop_filter("english", stopwords),
+                "stem" => TokenFilterSpec::Stem {
                     language: "english".into(),
                 },
-                other => match other.strip_prefix("max_token_length:") {
-                    Some(n) => match n.trim().parse::<u32>() {
-                        Ok(max @ 1..=65535) => TokenFilterSpec::Length { max },
-                        _ => {
+                other => match other.split_once('_') {
+                    Some(("stem", language)) if stem_language(language).is_some() => {
+                        TokenFilterSpec::Stem {
+                            language: language.into(),
+                        }
+                    }
+                    Some(("stop", language))
+                        if stem_language(language).is_some()
+                            && (stopwords.is_some() || stopwords_for(language).is_some()) =>
+                    {
+                        stop_filter(language, stopwords)
+                    }
+                    _ => match other.strip_prefix("max_token_length:") {
+                        Some(n) => match n.trim().parse::<u32>() {
+                            Ok(max @ 1..=65535) => TokenFilterSpec::Length { max },
+                            _ => {
+                                return Err(format!(
+                                    "{other:?}: max_token_length must be an integer from 1 to 65535"
+                                ))
+                            }
+                        },
+                        None => {
                             return Err(format!(
-                                "{other:?}: max_token_length must be an integer from 1 to 65535"
-                            ))
+                            "unknown token filter {other:?}; expected lowercase, asciifolding, stop, stem, \
+                             stem_<language>, stop_<language> or max_token_length:N (languages: {}; no built-in \
+                             stopword list for tamil)",
+                            STEM_LANGUAGES.join(", ")
+                        ))
                         }
                     },
-                    None => {
-                        return Err(format!(
-                            "unknown token filter {other:?}; expected lowercase, asciifolding, stop, stem \
-                             or max_token_length:N"
-                        ))
-                    }
                 },
             };
             spec.filters.push(filter);
@@ -244,10 +335,22 @@ pub struct NamespaceSchema {
     /// indexed regardless, so without this marker `indexed` is ignored.
     #[serde(default, skip_serializing_if = "is_false")]
     pub honours_indexed: bool,
+    /// Namespace pinning (G31, #808): dedicated query replicas that keep
+    /// the namespace fully warm. `None` = served by the shared pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<Pinning>,
     /// Kosha extension (#823): refuse writes and deletes with 403 while
     /// reads keep working, e.g. to freeze a namespace during a migration.
     #[serde(default, skip_serializing_if = "is_false")]
     pub read_only: bool,
+}
+
+/// Most pinned replicas one namespace may reserve.
+pub const MAX_PINNED_REPLICAS: u32 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pinning {
+    pub replicas: u32,
 }
 
 fn is_false(b: &bool) -> bool {

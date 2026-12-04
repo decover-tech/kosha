@@ -66,6 +66,10 @@ pub mod meter {
     /// hour (id `vectors/<namespace>/<hour>`). Read from each segment's
     /// footer once per segment, never per snapshot.
     pub const VECTOR_DIMENSIONS: &str = "vector_dimensions";
+    /// [`STORED_BYTES`] times the namespace's pinned replicas (G31,
+    /// #808), in the same hourly event: summed over hours it is pinned
+    /// byte-hours. Absent for an unpinned namespace.
+    pub const PINNED_BYTES: &str = "pinned_bytes";
 }
 
 /// One hour in milliseconds: the bucket width of [`UsageStore::hourly`].

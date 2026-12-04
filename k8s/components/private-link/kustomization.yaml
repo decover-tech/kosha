@@ -1,0 +1,19 @@
+# Private networking (#807): an internal load balancer that AWS PrivateLink
+# (VPC endpoint service) or GCP Private Service Connect (service attachment)
+# fronts. Opt in from an overlay:
+#
+#   components:
+#     - ../components/private-link
+#
+# then set KOSHA_PRIVATE_NETWORK_CIDRS to the load balancer subnets (AWS) or
+# the PSC NAT subnet (GCP) and list private-only tenants in
+# KOSHA_PRIVATE_ONLY_TENANTS (see k8s/README.md). The cloud side (endpoint
+# service, allowed principals, consumer endpoints) is provisioned manually.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - service-private-aws.yaml
+  - service-private-gcp.yaml
+  - service-attachment-gcp.yaml
+patches:
+  - path: private-network-env-patch.yaml

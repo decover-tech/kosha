@@ -133,6 +133,7 @@ fn build_corpus(
 
 fn mk_query(text: &str, topk: usize) -> SearchQuery {
     SearchQuery {
+        sparse_knn: None,
         query_text: text.into(),
         max_results: topk,
         from: 0,

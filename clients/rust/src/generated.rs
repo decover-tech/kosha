@@ -12,6 +12,28 @@ pub struct KoshaServiceBranchNamespaceBody {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KoshaServiceDebugRecallBody {
+    /// The vector field to measure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// A kNN pre-filter applied to both runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<serde_json::Value>,
+    /// Queries to run, 1..=100 (default 20); ignored when `queries` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num: Option<i64>,
+    /// The indexed run's candidate budget (default: the search default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_candidates: Option<i64>,
+    /// Explicit query vectors, an array of float arrays (at most 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queries: Option<serde_json::Value>,
+    /// Neighbours per query (default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceDeleteByQueryBody {
     /// Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -28,6 +50,9 @@ pub struct KoshaServiceExistsBody {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceFlushBody {}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KoshaServiceHintCacheWarmBody {}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceIndexDocumentsBody {
@@ -62,6 +87,12 @@ pub struct KoshaServiceMultiSearchBody {
     /// 1 to 64 search bodies (SearchRequest without namespace, consistency
     /// or max_staleness_seconds, which the batch sets for all of them).
     pub queries: Vec<V1SearchRequest>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KoshaServicePutNamespaceMetadataBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<V1NamespacePinning>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -204,6 +235,8 @@ pub struct KoshaServiceSearchBody {
     /// Return only these stored fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_includes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_knn: Option<V1SparseKnnQuery>,
     /// With the dashboard on (#214): add the phase breakdown `timings` to the
     /// response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,6 +392,20 @@ pub struct V1CreateTenantApiKeyResponse {
     /// The JSON response body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1DebugRecallResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_ann_count: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_exhaustive_count: Option<f64>,
+    /// Mean share of each exact top `top_k` the index returned (1 when no
+    /// query had any exact result).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_recall: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queries: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -573,7 +620,7 @@ pub struct V1FieldSchema {
     /// The field type. Accepted spellings: the canonical "FIELD_TYPE_TEXT"
     /// form the server returns, the bare name in any case ("text",
     /// "Keyword"), or the enum number. Types: TEXT, KEYWORD, INTEGER, FLOAT,
-    /// DATE, BOOLEAN, VECTOR, GEO_POINT.
+    /// DATE, BOOLEAN, VECTOR, GEO_POINT, SPARSE_VECTOR.
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub r#type: Option<String>,
 }
@@ -637,6 +684,14 @@ pub struct V1GetExportResponse {
     /// The JSON response body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1GetNamespaceMetadataResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<V1NamespacePinning>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -719,6 +774,14 @@ pub struct V1HealthCheckResponse {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1HintCacheWarmResponse {
+    /// "accepted": a warm pass started. "already_hinted": one started within
+    /// the hint TTL. "busy": the pod's hint passes are all running; retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1IndexDocumentsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed_count: Option<i64>,
@@ -731,6 +794,10 @@ pub struct V1IndexDocumentsResponse {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1KnnQuery {
+    /// Score every document the filters let through exactly instead of
+    /// probing the index: the ground truth `_debug/recall` compares with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
     pub field: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<serde_json::Value>,
@@ -898,6 +965,17 @@ pub struct V1NamespaceIngestStats {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1NamespacePinning {
+    /// "pinned" when this deployment runs a pinned query pool
+    /// (`KOSHA_PINNED_POOL_URL`), "unconfigured" otherwise. Output only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// Dedicated query replicas, 1 to 16. 0 unpins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1NamespaceSchema {
     /// Analyzer for Text fields not listed in `fields`. Empty = "standard".
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -923,6 +1001,14 @@ pub struct V1NamespaceSchema {
     /// Refuse writes and deletes with 403 while reads keep working (#823).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1PutNamespaceMetadataResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<V1NamespacePinning>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1207,6 +1293,8 @@ pub struct V1SearchRequest {
     /// Return only these stored fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_includes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_knn: Option<V1SparseKnnQuery>,
     /// With the dashboard on (#214): add the phase breakdown `timings` to the
     /// response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1271,6 +1359,24 @@ pub struct V1ShardStats {
     pub segments: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shard: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1SparseKnnQuery {
+    /// A SparseVector field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Only documents matching this filter are scored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<serde_json::Value>,
+    /// Dimension ids, parallel to `values`; no repeats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indices: Option<Vec<i64>>,
+    /// Results to return, 1..=10000 (default 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<f64>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

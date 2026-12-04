@@ -5203,6 +5203,9 @@ impl Searcher {
         let Some(knn) = &query.knn else {
             return HashSet::new();
         };
+        if knn.exact {
+            return HashSet::new();
+        }
         // Centroid routing picks segments by distance alone; a filter can put
         // its only passing documents anywhere.
         if knn.is_late_interaction() || knn.filter.is_some() || query.filter.is_some() {
@@ -6019,6 +6022,11 @@ impl Searcher {
         let mut exact_segments = HashSet::new();
         let (mut exact_count, mut ann_count) = (0usize, 0usize);
         for info in per_segment.iter().filter(|info| info.probeable) {
+            if knn.exact {
+                exact_segments.insert(info.segment_id.clone());
+                exact_count += 1;
+                continue;
+            }
             let Some((passing, doc_count)) = info.passing else {
                 ann_count += 1;
                 continue;
@@ -9043,6 +9051,195 @@ impl Searcher {
         }))
     }
 
+    /// Up to `n` stored `field` vectors spread evenly over `manifest`'s
+    /// segments: query vectors for a recall check (#805). Segments whose
+    /// vectors are not readable locally contribute none.
+    /// `sparse_knn` (G07, #806): exact dot-product scoring. Each segment's
+    /// candidates are the documents indexing any of the query's
+    /// dimensions (a terms filter over the field's dimension column),
+    /// narrowed by the query and kNN filters, minus tombstones; each is
+    /// scored from its stored sparse vector.
+    fn search_sparse(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        sparse: &kosha_core::SparseKnnQuery,
+        tombstones: Option<
+            &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
+        >,
+        doc_store_hydrator: DocStoreHydrator<'_>,
+    ) -> Result<SearchResult, KoshaError> {
+        let hydrated;
+        let manifest = if tombstones.is_none()
+            && manifest
+                .deletion_vectors
+                .keys()
+                .any(|segment| !manifest.tombstones.contains_key(segment))
+        {
+            let mut copy = manifest.clone();
+            kosha_core::deletes::hydrate(&mut copy, |segment, vector| {
+                Ok(std::fs::read(
+                    self.data_dir.join(vector.path(namespace, segment)?),
+                )?)
+            })?;
+            hydrated = copy;
+            &hydrated
+        } else {
+            manifest
+        };
+        let tombstones = tombstones.unwrap_or(&manifest.tombstones);
+        let dims = FilterClause::Terms {
+            terms: std::collections::HashMap::from([(
+                sparse.field.clone(),
+                sparse.vector.indices.iter().map(u32::to_string).collect(),
+            )]),
+        };
+        // Only the best `keep` candidates are retained (pruned whenever the
+        // buffer doubles), so a dimension matching most of the corpus does
+        // not hold every candidate's stored fields.
+        let keep = sparse.k.min(query.from.saturating_add(query.max_results));
+        let by_score = |a: &ScoredDocument, b: &ScoredDocument| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.doc_id.0.cmp(&b.doc_id.0))
+        };
+        let mut scored: Vec<ScoredDocument> = Vec::new();
+        let mut total_hits = 0usize;
+        for entry in &manifest.segments {
+            let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+            let reader = self.open_segment(
+                &namespace.0,
+                &entry.segment_id.0,
+                seg_dir.clone(),
+                false,
+                None,
+                None,
+                None,
+            )?;
+            let mut candidates = reader.evaluate_filter(&dims)?;
+            for filter in [query.filter.as_ref(), sparse.filter.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                candidates.intersect_with(&reader.evaluate_filter(filter)?);
+            }
+            if let Some(dead) = tombstones.get(&entry.segment_id) {
+                candidates.remove_all(dead);
+            }
+            // A cold replica fetches the candidates' doc-store spans first.
+            if let Some(hydrate) = doc_store_hydrator {
+                hydrate(&[PageSegment {
+                    segment_dir: &seg_dir,
+                    reader: &reader,
+                    doc_seqs: candidates.iter().collect(),
+                    // `doc_record_full` also reads the dense-vector sidecar.
+                    vectors: true,
+                }]);
+            }
+            for seq in candidates.iter() {
+                let Some(record) = reader.doc_record_full(seq)? else {
+                    continue;
+                };
+                let Some(vector) = record
+                    .fields
+                    .iter()
+                    .find(|f| f.name == sparse.field && f.field_type == FieldType::SparseVector)
+                    .and_then(|f| serde_json::from_str::<kosha_core::SparseVector>(&f.value).ok())
+                else {
+                    continue;
+                };
+                scored.push(ScoredDocument {
+                    doc_id: record.doc_id,
+                    score: sparse.vector.dot(&vector),
+                    fields: record.fields,
+                    highlights: None,
+                    highlight: None,
+                    rank_details: None,
+                    fused_score: None,
+                    rerank_score: None,
+                });
+                total_hits += 1;
+                if scored.len() >= keep.max(1) * 2 {
+                    scored.sort_by(by_score);
+                    scored.truncate(keep);
+                }
+            }
+        }
+        scored.sort_by(by_score);
+        let results = scored
+            .into_iter()
+            .take(sparse.k)
+            .skip(query.from)
+            .take(query.max_results)
+            .collect();
+        Ok(SearchResult {
+            results,
+            total_hits: total_hits.min(sparse.k),
+            total_hits_relation: kosha_core::TotalHitsRelation::Eq,
+            aggregations: None,
+            knn_degraded_segments: None,
+            rerank_degraded: None,
+            rerank_degraded_reason: None,
+            knn_mode: Some("exact".into()),
+            knn_filtered_candidates: Some(total_hits as u64),
+            exhaustive_search_count: 0,
+            consistency_fallback: None,
+        })
+    }
+
+    pub fn sample_vectors(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        field: &str,
+        n: usize,
+    ) -> Vec<Vec<f32>> {
+        let mut out = Vec::new();
+        if n == 0 || manifest.segments.is_empty() {
+            return out;
+        }
+        // Spread the quota over every segment, a stride of them when there
+        // are more segments than samples.
+        let segments = manifest.segments.len();
+        let picked: Vec<_> = if segments > n {
+            (0..n)
+                .map(|i| &manifest.segments[i * segments / n])
+                .collect()
+        } else {
+            manifest.segments.iter().collect()
+        };
+        let per_segment = n.div_ceil(picked.len());
+        for entry in picked {
+            let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+            let Ok(reader) = self.open_segment(
+                &namespace.0,
+                &entry.segment_id.0,
+                seg_dir,
+                false,
+                None,
+                None,
+                None,
+            ) else {
+                continue;
+            };
+            let docs = reader.doc_count() as usize;
+            let step = (docs / per_segment).max(1);
+            for start in (0..docs).step_by(step).take(per_segment) {
+                if out.len() == n {
+                    return out;
+                }
+                // The first document of each stride that has the field.
+                if let Some(vector) = (start..(start + step).min(docs))
+                    .find_map(|seq| reader.stored_vector(field, seq as u32).ok().flatten())
+                {
+                    out.push(vector);
+                }
+            }
+        }
+        out
+    }
+
     pub fn search(
         &self,
         namespace: &NamespaceId,
@@ -9194,6 +9391,18 @@ impl Searcher {
         // to clamp: every entry point funnels through here.
         query.validate()?;
         query.check_indexed(&manifest.analysis_config())?;
+        if let Some(sparse) = &query.sparse_knn {
+            return self
+                .search_sparse(
+                    namespace,
+                    manifest,
+                    query,
+                    sparse,
+                    tombstones,
+                    doc_store_hydrator,
+                )
+                .map(|result| (result, SearchPhaseStats::default()));
+        }
         if query.rerank.is_some() {
             // The searcher never calls a provider; ignoring the field would
             // silently return an unreranked page.
@@ -13753,6 +13962,7 @@ mod tests {
 
     fn mk_query(text: &str, max: usize) -> SearchQuery {
         SearchQuery {
+            sparse_knn: None,
             query_text: text.into(),
             max_results: max,
             from: 0,
@@ -13848,6 +14058,178 @@ mod tests {
             manifest.remember_segment_footer(footer);
         }
         (root, ns, manifest)
+    }
+
+    fn sparse_corpus() -> (std::path::PathBuf, NamespaceId, Manifest) {
+        let (root, ns, mut manifest) = regression_corpus();
+        manifest.segments.clear();
+        let docs: [(&str, &str, &str, &str); 5] = [
+            ("s", "s1", "red", r#"{"indices":[1,5],"values":[1.0,2.0]}"#),
+            ("s", "s2", "blue", r#"{"indices":[5,9],"values":[3.0,1.0]}"#),
+            ("t", "s3", "red", r#"{"indices":[9],"values":[4.0]}"#),
+            ("t", "s4", "red", r#"{"indices":[2],"values":[9.0]}"#),
+            ("t", "s5", "blue", r#"{"indices":[1],"values":[0.5]}"#),
+        ];
+        for segment in ["s", "t"] {
+            let id = SegmentId(segment.into());
+            let mut writer = SegmentWriter::new(id.clone(), root.join("ns").join(segment));
+            for (_, doc, color, sparse) in docs.iter().filter(|d| d.0 == segment) {
+                writer.add_document(
+                    DocumentId((*doc).into()),
+                    vec![
+                        Field::keyword("color", *color),
+                        Field {
+                            name: "terms".into(),
+                            field_type: kosha_core::FieldType::SparseVector,
+                            value: (*sparse).into(),
+                        },
+                    ],
+                );
+            }
+            let footer = writer.finalize(Bm25Params::default()).unwrap();
+            manifest.segments.push(ManifestEntry {
+                segment_id: id,
+                doc_count: footer.doc_count,
+            });
+            manifest.remember_segment_footer(footer);
+        }
+        (root, ns, manifest)
+    }
+
+    fn sparse_query(spec: serde_json::Value) -> SearchQuery {
+        let mut query = mk_query("", 10);
+        query.sparse_knn = Some(serde_json::from_value(spec).unwrap());
+        query
+    }
+
+    fn sparse_ids(result: &SearchResult) -> Vec<(String, f64)> {
+        result
+            .results
+            .iter()
+            .map(|d| (d.doc_id.0.clone(), d.score))
+            .collect()
+    }
+
+    #[test]
+    fn sparse_knn_scores_exact_dot_products_across_segments() {
+        let (root, ns, manifest) = sparse_corpus();
+        let query = sparse_query(serde_json::json!({
+            "field": "terms", "indices": [1, 5, 9], "values": [1.0, 1.0, 1.0], "k": 3
+        }));
+        let result = Searcher::new(root.clone())
+            .search(&ns, &manifest, &query, None)
+            .unwrap();
+        // s1 = 1+2, s2 = 3+1, s3 = 4, s5 = 0.5; s4 shares no dimension.
+        assert_eq!(
+            sparse_ids(&result),
+            vec![("s2".into(), 4.0), ("s3".into(), 4.0), ("s1".into(), 3.0)]
+        );
+        assert_eq!(result.total_hits, 3);
+        assert_eq!(result.knn_filtered_candidates, Some(4));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sparse_knn_applies_filters_and_tombstones() {
+        let (root, ns, mut manifest) = sparse_corpus();
+        let query = sparse_query(serde_json::json!({
+            "field": "terms", "indices": [1, 9], "values": [2.0, 1.0],
+            "filter": {"term": {"color": "red"}}
+        }));
+        let searcher = Searcher::new(root.clone());
+        let result = searcher.search(&ns, &manifest, &query, None).unwrap();
+        assert_eq!(
+            sparse_ids(&result),
+            vec![("s3".into(), 4.0), ("s1".into(), 2.0)]
+        );
+        // s3 is doc 0 of segment t.
+        manifest
+            .tombstones
+            .insert(SegmentId("t".into()), std::collections::HashSet::from([0]));
+        let result = searcher.search(&ns, &manifest, &query, None).unwrap();
+        assert_eq!(sparse_ids(&result), vec![("s1".into(), 2.0)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sparse_knn_matches_brute_force() {
+        let (root, ns, manifest) = sparse_corpus();
+        let query_vec = kosha_core::SparseVector {
+            indices: vec![2, 5, 1],
+            values: vec![0.5, -1.0, 3.0],
+        };
+        let query = sparse_query(serde_json::json!({
+            "field": "terms", "indices": query_vec.indices, "values": query_vec.values, "k": 10
+        }));
+        let result = Searcher::new(root.clone())
+            .search(&ns, &manifest, &query, None)
+            .unwrap();
+        let stored = [
+            ("s1", vec![1, 5], vec![1.0, 2.0]),
+            ("s2", vec![5, 9], vec![3.0, 1.0]),
+            ("s4", vec![2], vec![9.0]),
+            ("s5", vec![1], vec![0.5]),
+        ];
+        let mut want: Vec<(String, f64)> = stored
+            .into_iter()
+            .map(|(id, indices, values)| {
+                let v = kosha_core::SparseVector { indices, values };
+                (id.to_string(), query_vec.dot(&v))
+            })
+            .collect();
+        want.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        assert_eq!(sparse_ids(&result), want);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sparse_knn_rejects_bad_queries() {
+        let (root, ns, manifest) = sparse_corpus();
+        let searcher = Searcher::new(root.clone());
+        for spec in [
+            serde_json::json!({"field": "terms", "indices": [1], "values": [1.0, 2.0]}),
+            serde_json::json!({"field": "terms", "indices": [1, 1], "values": [1.0, 2.0]}),
+            serde_json::json!({"field": "terms", "indices": [], "values": []}),
+            serde_json::json!({"field": "", "indices": [1], "values": [1.0]}),
+            serde_json::json!({"field": "terms", "indices": [1], "values": [1.0], "k": 0}),
+        ] {
+            let query = sparse_query(spec.clone());
+            assert!(
+                matches!(
+                    searcher.search(&ns, &manifest, &query, None),
+                    Err(KoshaError::InvalidQuery(_))
+                ),
+                "{spec}"
+            );
+        }
+        let mut query =
+            sparse_query(serde_json::json!({"field": "terms", "indices": [1], "values": [1.0]}));
+        query.query_text = "apple".into();
+        assert!(searcher.search(&ns, &manifest, &query, None).is_err());
+        // Result controls the exact sparse path does not apply are refused
+        // rather than ignored.
+        for extra in [
+            serde_json::json!({"search_after": ["1.0", "a"]}),
+            serde_json::json!({"sort": [{"year": {"order": "desc"}}]}),
+            serde_json::json!({"aggs": {"k": {"terms": {"field": "kind"}}}}),
+        ] {
+            let mut body = serde_json::json!({
+                "query_text": "",
+                "sparse_knn": {"field": "terms", "indices": [1], "values": [1.0]},
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let query: SearchQuery = serde_json::from_value(body).unwrap();
+            assert!(
+                matches!(
+                    searcher.search(&ns, &manifest, &query, None),
+                    Err(KoshaError::InvalidQuery(_))
+                ),
+                "{extra}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -14624,6 +15006,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
 
         let (r, stats) = searcher
@@ -14898,6 +15281,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &q, None).unwrap();
         assert_eq!(r.results.len(), 5);
@@ -14965,6 +15349,7 @@ mod tests {
                 filter: None,
                 vectors: None,
                 scoring: None,
+                exact: false,
             });
             let (r, stats) = searcher
                 .search_with_stats(&ns, &manifest, &q, None)
@@ -15269,6 +15654,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
 
         // A kNN query now walks the segments TWICE: once in the zero-I/O
@@ -16294,6 +16680,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let bm25_q = mk_query("alpha", 10);
 
@@ -16666,6 +17053,7 @@ mod tests {
             filter: Some(filter(breach)),
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &query, None).unwrap();
         assert_eq!(r.results.len(), 2);
@@ -16692,6 +17080,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &query, None).unwrap();
         assert_eq!(r.results.len(), 3);
@@ -17301,6 +17690,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let (result, stats) = searcher
             .search_with_stats(&ns, &manifest, &q, None)
@@ -17366,6 +17756,7 @@ mod tests {
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
+            sparse_knn: None,
             query_text: "".into(),
             max_results: 10,
             from: 0,
@@ -17452,6 +17843,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &q, None).unwrap();
         assert_eq!(r.total_hits, 1);
@@ -17515,6 +17907,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let searcher = |deadline| Searcher::new(dir.clone()).with_search_deadline(deadline);
 
@@ -17613,6 +18006,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &q, None).unwrap();
         assert_eq!(r.results.len(), 5);
@@ -17792,6 +18186,7 @@ mod tests {
                 filter: None,
                 vectors: None,
                 scoring: None,
+                exact: false,
             });
             q
         };
@@ -17919,6 +18314,7 @@ mod tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         q
     }
@@ -18503,6 +18899,7 @@ mod tests {
                 filter: None,
                 scoring: None,
                 vectors: None,
+                exact: false,
             });
             let r = searcher.search(&ns, &manifest, &q, None).unwrap();
             let got: Vec<String> = r.results.iter().map(|h| h.doc_id.0.clone()).collect();
@@ -18624,6 +19021,7 @@ mod tests {
                 filter: None,
                 scoring: None,
                 vectors: None,
+                exact: false,
             });
             let r = searcher.search(&ns, &manifest, &q, None).unwrap();
             let got: Vec<String> = r.results.iter().map(|h| h.doc_id.0.clone()).collect();
@@ -18835,6 +19233,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let (r, stats) = searcher
             .search_with_stats(&ns, &manifest, &q, None)
@@ -18916,6 +19315,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
 
         // First call: vector.idx is present, opens and hydrates normally,
@@ -18999,6 +19399,7 @@ mod tests {
     fn mk_knn_circle_query(k: usize, filter: Option<kosha_core::FilterClause>) -> SearchQuery {
         let mut q = mk_query("", k);
         q.knn = Some(kosha_core::KnnQuery {
+            exact: false,
             query_text: None,
             embedding_model: None,
             field: "contentEmbedding".into(),
@@ -21335,6 +21736,7 @@ mod tests {
                 &ns,
                 &manifest,
                 &SearchQuery {
+                    sparse_knn: None,
                     query_text: "shared".into(),
                     max_results: 2,
                     from: 0,
@@ -21453,6 +21855,7 @@ mod tests {
                 &ns,
                 &manifest,
                 &SearchQuery {
+                    sparse_knn: None,
                     query_text: "shared".into(),
                     max_results: 10,
                     from: 0,
@@ -21546,6 +21949,7 @@ mod tests {
                 &ns,
                 &manifest,
                 &SearchQuery {
+                    sparse_knn: None,
                     query_text: "shared".into(),
                     max_results: 2,
                     from: 0,
@@ -21587,6 +21991,7 @@ mod tests {
                 &ns,
                 &manifest,
                 &SearchQuery {
+                    sparse_knn: None,
                     query_text: "shared".into(),
                     max_results: 2,
                     from: 0,
@@ -21892,6 +22297,7 @@ mod tests {
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
+            sparse_knn: None,
             query_text: "shared".into(),
             max_results: 10,
             from: 0,
@@ -21995,6 +22401,7 @@ mod tests {
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
+            sparse_knn: None,
             query_text: "contract".into(),
             max_results: 5,
             from: 0,
@@ -22085,6 +22492,7 @@ mod tests {
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
+            sparse_knn: None,
             query_text: "shared".into(),
             max_results: 10,
             from: 0,
@@ -24676,6 +25084,7 @@ mod rrf_tests {
             serde_json::from_value(serde_json::json!({"query_text": text, "max_results": max}))
                 .unwrap();
         q.knn = Some(KnnQuery {
+            exact: false,
             query_text: None,
             embedding_model: None,
             field: "emb".into(),
@@ -25347,6 +25756,7 @@ mod rrf_tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         };
         println!(
             "{} docs in {SEGMENTS} segments, {QUERIES} queries, 10 relevant each",
@@ -25542,6 +25952,7 @@ mod analyzer_tests {
         NamespaceSchema {
             read_only: false,
             honours_indexed: false,
+            pinning: None,
             fields: fields
                 .iter()
                 .map(|(name, analyzer)| {
@@ -26395,6 +26806,7 @@ mod field_tests {
         let schema = NamespaceSchema {
             read_only: false,
             honours_indexed: false,
+            pinning: None,
             fields: [(
                 "title".to_string(),
                 FieldSchema {
@@ -26503,6 +26915,7 @@ mod field_tests {
         let root = temp_root("keyword-punctuation");
         let config = NamespaceSchema {
             honours_indexed: false,
+            pinning: None,
             default_analyzer: vec!["keyword".into()],
             ..Default::default()
         }
@@ -26541,6 +26954,7 @@ mod field_tests {
         let root = temp_root("boosted-all-keyword");
         let config = NamespaceSchema {
             honours_indexed: false,
+            pinning: None,
             fields: [(
                 "title".into(),
                 FieldSchema {
@@ -26672,6 +27086,7 @@ mod field_tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         let result = run(&root, &manifest, &q);
         let lexical: Vec<&str> = result
@@ -26880,6 +27295,7 @@ mod limit_per_tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         })
     }
 
@@ -27783,6 +28199,7 @@ mod rank_by_tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         };
         let functions = json!([
             {"field_value": {"field": "votes", "modifier": "log1p"}, "weight": 2},
@@ -28385,6 +28802,7 @@ mod fuzzy_tests {
         let stem: AnalysisConfig = NamespaceSchema {
             read_only: false,
             honours_indexed: false,
+            pinning: None,
             fields: Default::default(),
             default_analyzer: vec!["standard@2".into(), "stem".into()],
             default_stopwords: None,
@@ -29094,6 +29512,7 @@ mod prefix_filter_tests {
 
     fn query(text: &str, filter: &str) -> SearchQuery {
         SearchQuery {
+            sparse_knn: None,
             query_text: text.into(),
             max_results: 100,
             from: 0,
@@ -29214,6 +29633,7 @@ mod prefix_filter_tests {
             filter: Some(serde_json::from_str(IN_2026).unwrap()),
             scoring: None,
             vectors: None,
+            exact: false,
         });
         assert_eq!(
             ids(&searcher, &ns, &manifest, &q),
@@ -29299,6 +29719,7 @@ mod prefix_filter_tests {
                 filter: Some(serde_json::from_str(filter).unwrap()),
                 scoring: None,
                 vectors: None,
+                exact: false,
             });
             ids(&searcher, &ns, &manifest, &q)
         };
@@ -29376,6 +29797,7 @@ mod prefix_filter_tests {
             filter: Some(serde_json::from_str(r#"{"glob": {"path": "/matters/2026/?"}}"#).unwrap()),
             scoring: None,
             vectors: None,
+            exact: false,
         });
         assert_eq!(
             ids(&searcher, &ns, &manifest, &q),
@@ -31322,6 +31744,7 @@ mod vector_column_tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         q
     }
@@ -31859,6 +32282,7 @@ mod filtered_knn_tests {
             filter,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         q
     }
@@ -32890,6 +33314,7 @@ mod knn_rabitq_depth_tests {
             }),
             scoring: None,
             vectors: None,
+            exact: false,
         });
         q
     }

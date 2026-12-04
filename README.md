@@ -142,7 +142,7 @@ BM25 (including phrases, fuzzy, per-field boosts, and block-max WAND), filtered 
 
 - A full Elasticsearch Query DSL. `script_score`, `query_string`, nested documents, and a lot of the rest are rejected by the Python client rather than silently dropped. The matrix is [docs/compat/opensearch.md](docs/compat/opensearch.md).
 - gRPC. The proto describes it; HTTP/JSON is the transport that runs.
-- Several analyzer features: synonyms, n-grams, non-English stemmers, full Unicode case folding.
+- Several analyzer features: synonyms, n-grams, full Unicode case folding.
 - A namespace-level centroid index. Each segment still has its own vector postings.
 - The longer list, including rerank and fuzzy limits, is in [docs/reference/features.md](docs/reference/features.md#not-supported-yet).
 

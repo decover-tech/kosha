@@ -94,6 +94,7 @@ fn build_corpus(dir: &PathBuf) -> (NamespaceId, Manifest) {
 
 fn mk_query(text: &str) -> SearchQuery {
     SearchQuery {
+        sparse_knn: None,
         query_text: text.into(),
         max_results: PAGE_SIZE,
         from: 0,

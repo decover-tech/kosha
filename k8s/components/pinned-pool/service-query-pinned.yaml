@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: kosha-query-pinned-service
+  namespace: kosha
+spec:
+  # Internal only: shared query pods forward searches of pinned namespaces
+  # here (KOSHA_PINNED_POOL_URL). Clients keep using kosha-service.
+  selector:
+    app: kosha
+    role: query-pinned
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

@@ -814,6 +814,21 @@ impl SegmentWriter {
                             .push((doc_seq, kosha_core::rank::canonical_geo(lat, lon)));
                     }
                 }
+                FieldType::SparseVector => {
+                    // Each non-zero dimension is a filter term, so
+                    // `sparse_knn` finds its candidates with a terms
+                    // filter; scoring reads the stored vector.
+                    if let Ok(sparse) =
+                        serde_json::from_str::<kosha_core::SparseVector>(&field.value)
+                    {
+                        let column = self.filter_string.entry(field.name.clone()).or_default();
+                        for (index, value) in sparse.indices.iter().zip(&sparse.values) {
+                            if *value != 0.0 {
+                                column.push((doc_seq, index.to_string()));
+                            }
+                        }
+                    }
+                }
                 FieldType::Integer => {
                     if let Ok(v) = field.value.parse::<i64>() {
                         self.filter_integer
@@ -10711,6 +10726,21 @@ impl SegmentReader {
         Ok(dv)
     }
 
+    /// `doc_seq`'s stored `field` vector from the vector sidecar: a query
+    /// vector for a recall check (#805). `None` when the segment stores
+    /// vectors inline or the document has none for `field`.
+    pub fn stored_vector(&self, field: &str, doc_seq: u32) -> Result<Option<Vec<f32>>, KoshaError> {
+        if !self.footer.doc_vectors || doc_seq >= self.doc_count() {
+            return Ok(None);
+        }
+        let dv = self.doc_vectors()?;
+        Ok(dv
+            .vectors_for(doc_seq)?
+            .into_iter()
+            .find(|(name, _)| *name == field)
+            .map(|(_, vector)| vector))
+    }
+
     /// The sidecar header if it is available locally (whole file or cached
     /// header span), without failing when it is not. `None` for segments
     /// that store vectors inline.
@@ -14547,6 +14577,7 @@ fn parse_one_doc_record(cursor: &mut &[u8], doc_seq: u32) -> Result<DocRecord, K
             5 => FieldType::Boolean,
             6 => FieldType::Vector,
             7 => FieldType::GeoPoint,
+            8 => FieldType::SparseVector,
             _ => FieldType::Text,
         };
         let val_len = u64_of(cursor);

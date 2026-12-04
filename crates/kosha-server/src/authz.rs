@@ -176,6 +176,12 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         };
     }
     if let Some(rest) = bare.strip_prefix("/v1/namespaces/") {
+        if let Some(ns) = rest.strip_suffix("/_debug/recall") {
+            return match method {
+                "POST" => scoped(Read, Target::Path(crate::path_decode(ns))),
+                _ => Requirement::Unknown,
+            };
+        }
         let Some((ns, action)) = rest.rsplit_once('/') else {
             // The bare `/v1/namespaces/{ns}`.
             return match method {
@@ -185,10 +191,10 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         };
         let ns = crate::path_decode(ns);
         let scope = match (method, action) {
-            ("POST", "search" | "msearch" | "read" | "exists") => Read,
-            ("GET", "schema" | "branches" | "stats") => Read,
+            ("POST", "search" | "msearch" | "read" | "exists" | "hint_cache_warm") => Read,
+            ("GET", "schema" | "branches" | "stats" | "metadata") => Read,
             ("POST", "documents" | "replace" | "update" | "flush" | "delete") => Write,
-            ("POST", "schema" | "shards") => Admin,
+            ("POST", "schema" | "shards" | "metadata") => Admin,
             ("DELETE", "branch") => Admin,
             ("POST", "branch") => return scoped(Admin, Target::PathAndBody(ns, "name")),
             _ => return Requirement::Unknown,
@@ -384,8 +390,11 @@ mod tests {
         ("POST", "/v1/namespaces/docs/read", Scope::Read),
         ("POST", "/v1/namespaces/docs/exists", Scope::Read),
         ("GET", "/v1/namespaces/docs/schema", Scope::Read),
+        ("GET", "/v1/namespaces/docs/metadata", Scope::Read),
         ("GET", "/v1/namespaces/docs/branches", Scope::Read),
         ("GET", "/v1/namespaces/docs/stats", Scope::Read),
+        ("POST", "/v1/namespaces/docs/hint_cache_warm", Scope::Read),
+        ("POST", "/v1/namespaces/docs/_debug/recall", Scope::Read),
         ("GET", "/v1/namespaces", Scope::Read),
         ("GET", "/v1/whoami", Scope::Read),
         ("GET", "/v1/embedding-models", Scope::Read),
@@ -408,6 +417,7 @@ mod tests {
         ("POST", "/v1/namespaces", Scope::Admin),
         ("DELETE", "/v1/namespaces/docs", Scope::Admin),
         ("POST", "/v1/namespaces/docs/schema", Scope::Admin),
+        ("POST", "/v1/namespaces/docs/metadata", Scope::Admin),
         ("POST", "/v1/namespaces/docs/shards", Scope::Admin),
         ("POST", "/v1/namespaces/docs/branch", Scope::Admin),
         ("DELETE", "/v1/namespaces/docs/branch", Scope::Admin),

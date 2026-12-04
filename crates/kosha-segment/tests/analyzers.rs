@@ -152,6 +152,7 @@ fn explicit_standard_schema_is_byte_identical_to_pre_analyzer_segment() {
     let schema = NamespaceSchema {
         read_only: false,
         honours_indexed: false,
+        pinning: None,
         fields: BTreeMap::from([
             (
                 "body".to_string(),
@@ -194,6 +195,7 @@ fn non_default_chains_are_recorded_in_the_footer() {
     let schema = NamespaceSchema {
         read_only: false,
         honours_indexed: false,
+        pinning: None,
         fields: BTreeMap::from([(
             "title".to_string(),
             FieldSchema {

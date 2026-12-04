@@ -2473,6 +2473,7 @@ fn field_type_code(field_type: FieldType) -> u8 {
         FieldType::Boolean => 5,
         FieldType::Vector => 6,
         FieldType::GeoPoint => 7,
+        FieldType::SparseVector => 8,
     }
 }
 
@@ -2486,6 +2487,7 @@ fn field_type_from_code(code: u8) -> Result<FieldType, KoshaError> {
         5 => FieldType::Boolean,
         6 => FieldType::Vector,
         7 => FieldType::GeoPoint,
+        8 => FieldType::SparseVector,
         _ => return Err(invalid("unknown WAL field type")),
     })
 }
@@ -3033,6 +3035,21 @@ mod tests {
         );
         assert_eq!(decoded.documents[0].fields[1].value, "[1, 2.50]");
         assert_eq!(decoded.timestamp, record.timestamp);
+    }
+
+    #[test]
+    fn sparse_vectors_replay_with_their_type() {
+        let mut record = record("ns", "s");
+        let value = r#"{"indices":[3,7],"values":[1.0,2.0]}"#;
+        record.documents[0].fields = vec![Field {
+            name: "sv".into(),
+            field_type: FieldType::SparseVector,
+            value: value.into(),
+        }];
+        let decoded = decode_record(&encode_record(&record)).unwrap();
+        let field = &decoded.documents[0].fields[0];
+        assert_eq!(field.field_type, FieldType::SparseVector);
+        assert_eq!(field.value, value);
     }
 
     #[test]

@@ -178,6 +178,7 @@ fn build_corpus(
 
 fn mk_query(text: &str, knn: Option<KnnQuery>) -> SearchQuery {
     SearchQuery {
+        sparse_knn: None,
         query_text: text.into(),
         max_results: 10,
         from: 0,
@@ -233,6 +234,7 @@ fn mk_knn_seeded(dim: usize, k: usize, n: u64, centres: &[Vec<f32>]) -> KnnQuery
         filter: None,
         vectors: None,
         scoring: None,
+        exact: false,
     }
 }
 

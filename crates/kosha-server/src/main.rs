@@ -108,6 +108,7 @@ mod pending_uploads_tests;
 #[cfg(all(test, feature = "s3"))]
 mod posting_presence_tests;
 mod posting_spans;
+mod private_network;
 mod public_url;
 #[cfg(all(test, feature = "s3"))]
 mod publish_backlog_tests;
@@ -633,6 +634,13 @@ struct AppState {
     /// instead of executed locally — see `is_ingest_path`/`forward_to_ingest`.
     /// `None` on the ingest pod itself, which never forwards.
     ingest_host: Option<String>,
+    /// `KOSHA_PINNED_POOL_URL` (G31, #808): the pinned query pool's
+    /// service. A shared-pool query pod forwards searches of a pinned
+    /// namespace there, and serves them itself when it is unreachable.
+    pinned_pool_url: Option<String>,
+    /// `KOSHA_QUERY_POOL=pinned`: this pod is in the pinned pool; it keeps
+    /// every pinned namespace warm and never forwards.
+    pinned_pool: bool,
     /// Built once, lazily, only when `ingest_host` is set — no cost on the
     /// ingest pod. Bounded timeout, no built-in retry: a failed forward
     /// (e.g. the ingest pod mid-`Recreate` restart) fails fast and relies on
@@ -2639,6 +2647,11 @@ impl AppState {
             .ok()
             .filter(|h| !h.is_empty() && role == role::Role::Query);
         let query_role = role == role::Role::Query;
+        let pinned_pool = std::env::var("KOSHA_QUERY_POOL").is_ok_and(|v| v.trim() == "pinned");
+        let pinned_pool_url = std::env::var("KOSHA_PINNED_POOL_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty() && query_role && !pinned_pool)
+            .map(|u| pinned_pool_url_with_scheme(u.trim(), internal_tls::global().peer_scheme()));
 
         // ── Writer lease (#254) ───────────────────────────────────────────
         let lease_ttl = options.writer_lease_ttl.unwrap_or_else(|| {
@@ -3067,6 +3080,8 @@ impl AppState {
             warmup_hydrate_segment_cache,
             warming: warm_run::Warming::from_env(),
             ingest_host,
+            pinned_pool_url,
+            pinned_pool,
             write_http_client,
             manifest_follow: manifest_follow::ManifestFollow::new(
                 manifest_follow::refresh_interval_from_env(),
@@ -8789,6 +8804,7 @@ fn redact_database_url(url: &str) -> String {
 #[cfg(any(feature = "s3", test))]
 fn warmup_probe_query() -> kosha_core::SearchQuery {
     kosha_core::SearchQuery {
+        sparse_knn: None,
         query_text: String::new(),
         max_results: 0,
         bm25_params: Default::default(),
@@ -8850,6 +8866,7 @@ fn main() {
     // Load keys and fail closed before anything else, so a misconfigured
     // pod exits instead of serving unauthenticated traffic.
     auth::init_global();
+    private_network::global();
     // Freed memory goes back to the OS while idle, not only on the next
     // allocation (#785).
     println!("{}", memory::enable_background_purge());
@@ -9099,10 +9116,20 @@ fn dispatch_request(state: &AppState, request: http::Request) -> http::Response 
     // ── API key authentication ──────────────────────────────────────────
     // Per proto/kosha/v1/kosha.proto: Authorization: Bearer <key> or X-Api-Key.
     let RequestCaller {
-        authentication,
+        mut authentication,
         tenant_key,
         acting_for,
     } = request_caller(state, &headers, &mut request_line, &body);
+    // Private-only organizations (#807): a tenant credential from outside
+    // the PrivateLink / PSC subnets is refused. Admin credentials, used
+    // from inside the cluster, are not subject to it.
+    if acting_for.is_none() {
+        if let Ok(tenant) = &authentication {
+            if let Err(denied) = private_network::global().check(tenant, &headers) {
+                authentication = Err(denied);
+            }
+        }
+    }
     // Client IP allowlists (#812) bind tenant keys, not admin credentials.
     if let (Some(principal), None) = (&tenant_key, &acting_for) {
         if let Err(response) = ip_allowlist::check(
@@ -9257,6 +9284,10 @@ fn dispatch_authenticated(
         .as_ref()
         .ok()
         .and_then(|tenant| billing::gate(state, tenant, request_line));
+    let pinned_response = match (&authentication, billing_refusal.is_none()) {
+        (Ok(tenant), true) => forward_pinned_search(state, tenant, request_line, headers, body),
+        _ => None,
+    };
     let response = match (
         &authentication,
         &state.ingest_host,
@@ -9265,6 +9296,9 @@ fn dispatch_authenticated(
         (Err(resp), _, _) => http::Response::from_raw(resp.clone()),
         (Ok(_), _, _) if billing_refusal.is_some() => {
             http::Response::from_raw(billing_refusal.unwrap_or_default())
+        }
+        (Ok(_), _, _) if pinned_response.is_some() => {
+            http::Response::from_raw(pinned_response.unwrap_or_default())
         }
         // An indexer (#254) serves only the compaction admin API.
         (Ok(_), _, _)
@@ -10181,6 +10215,77 @@ fn legacy_route(request_line: &str) -> Option<(&str, &'static str)> {
 /// request may have reached the ingest pod, `details.outcome` is
 /// `"unknown"` and `retryable` is false: the write may have been applied,
 /// so only a client that knows the operation is idempotent replays it.
+/// Searches a shared-pool pod served itself because the pinned pool was
+/// unreachable (G31, #808).
+static PINNED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const PINNED_HOP_HEADER: &str = "x-kosha-pinned-hop";
+
+/// The namespace of a `POST /v1/namespaces/{ns}/search|msearch` request.
+/// `KOSHA_PINNED_POOL_URL` without a scheme (the k8s component's
+/// `host:port`) takes the pod's internal scheme, so the same manifest works
+/// with and without internal TLS.
+fn pinned_pool_url_with_scheme(url: &str, scheme: &str) -> String {
+    if url.contains("://") {
+        url.to_string()
+    } else {
+        format!("{scheme}://{url}")
+    }
+}
+
+fn search_namespace(request_line: &str) -> Option<&str> {
+    let (method, path) = parse_method_and_path(request_line)?;
+    let rest = path.strip_prefix("/v1/namespaces/")?;
+    let rest = rest.split('?').next()?;
+    let (ns, action) = rest.split_once('/')?;
+    (method == "POST" && matches!(action, "search" | "msearch") && !ns.is_empty()).then_some(ns)
+}
+
+/// G31 (#808): on a shared-pool query pod, a search of a pinned namespace
+/// goes to the pinned pool (`KOSHA_PINNED_POOL_URL`). `None` = serve it
+/// here: not pinned, already forwarded once, or the pool is unreachable
+/// (counted in `kosha_pinned_fallback_total`).
+fn forward_pinned_search(
+    state: &AppState,
+    tenant: &str,
+    request_line: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> Option<String> {
+    if state.pinned_pool {
+        return None;
+    }
+    let url = state.pinned_pool_url.as_deref()?;
+    let client = state.write_http_client.as_ref()?;
+    if headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(PINNED_HOP_HEADER))
+    {
+        return None;
+    }
+    let ns = NamespaceId(tenant_namespace(tenant, search_namespace(request_line)?));
+    let pinned = state
+        .indexer
+        .manifest_shared(&ns)
+        .is_some_and(|m| m.schema.as_ref().is_some_and(|s| s.pinning.is_some()));
+    if !pinned {
+        return None;
+    }
+    let mut headers = headers.clone();
+    headers.insert(PINNED_HOP_HEADER.into(), "1".into());
+    let response = forward_to_ingest(client, url, request_line, &headers, body);
+    if response.starts_with("HTTP/1.1 503") && response.contains("ingest_unreachable") {
+        PINNED_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.metrics.record_pinned_fallback();
+        eprintln!(
+            "WARN: pinned pool {url} unreachable; serving {} on the shared pool",
+            ns.0
+        );
+        return None;
+    }
+    Some(response)
+}
+
 fn forward_to_ingest(
     client: &reqwest::blocking::Client,
     ingest_host: &str,
@@ -10585,7 +10690,7 @@ fn bare_namespace(request_line: &str, method: &str) -> Option<String> {
 
 /// Canonical schema field type names (`FieldSchema.type` in
 /// `proto/kosha/v1/kosha.proto`), by their historical enum number.
-const SCHEMA_FIELD_TYPES: [&str; 8] = [
+const SCHEMA_FIELD_TYPES: [&str; 9] = [
     "FIELD_TYPE_UNSPECIFIED",
     "FIELD_TYPE_TEXT",
     "FIELD_TYPE_KEYWORD",
@@ -10594,6 +10699,7 @@ const SCHEMA_FIELD_TYPES: [&str; 8] = [
     "FIELD_TYPE_DATE",
     "FIELD_TYPE_BOOLEAN",
     "FIELD_TYPE_VECTOR",
+    "FIELD_TYPE_SPARSE_VECTOR",
 ];
 
 fn parse_schema_field_type(value: &serde_json::Value) -> Option<&'static str> {
@@ -10973,6 +11079,45 @@ fn handle_delete_namespace(name: &str, tenant: &str, state: &AppState) -> String
     }
 }
 
+/// Refuse a GeoPoint or SparseVector value that would be stored but never
+/// indexed (#212, G07): `/documents` and `/replace` both check it.
+fn check_field_values(documents: &[kosha_core::Document]) -> Result<(), String> {
+    // A GeoPoint that is not a point would be stored but never indexed, so
+    // `geo_distance` and geo decays could never see it: refuse it (#212).
+    for doc in documents {
+        for field in &doc.fields {
+            if field.field_type == kosha_core::FieldType::GeoPoint
+                && kosha_core::rank::parse_geo_str(&field.value).is_none()
+            {
+                return Err(api_error(
+                    ErrorCode::InvalidArgument,
+                    &format!(
+                        "document {:?}: GeoPoint field {:?} must be \"lat,lon\", \
+                         {{\"lat\": .., \"lon\": ..}} or [lon, lat] within range, got {:?}",
+                        doc.id.0, field.name, field.value
+                    ),
+                ));
+            }
+            if field.field_type == kosha_core::FieldType::SparseVector {
+                let parsed = serde_json::from_str::<kosha_core::SparseVector>(&field.value)
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| v.validate());
+                if let Err(e) = parsed {
+                    return Err(api_error(
+                        ErrorCode::InvalidArgument,
+                        &format!(
+                            "document {:?}: SparseVector field {:?} must be \
+                             {{\"indices\": [..], \"values\": [..]}}: {e}",
+                            doc.id.0, field.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // ─── POST /index ────────────────────────────────────────────────────────────
 
 /// Base64 vector values (#822) become JSON arrays, and UUID fields (#825)
@@ -11011,23 +11156,8 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
     let skip_backpressure = request.disable_backpressure;
-    // A GeoPoint that is not a point would be stored but never indexed, so
-    // `geo_distance` and geo decays could never see it: refuse it (#212).
-    for doc in &request.documents {
-        for field in &doc.fields {
-            if field.field_type == kosha_core::FieldType::GeoPoint
-                && kosha_core::rank::parse_geo_str(&field.value).is_none()
-            {
-                return api_error(
-                    ErrorCode::InvalidArgument,
-                    &format!(
-                        "document {:?}: GeoPoint field {:?} must be \"lat,lon\", \
-                         {{\"lat\": .., \"lon\": ..}} or [lon, lat] within range, got {:?}",
-                        doc.id.0, field.name, field.value
-                    ),
-                );
-            }
-        }
+    if let Err(response) = check_field_values(&request.documents) {
+        return response;
     }
 
     let ns = request.namespace;
@@ -11755,6 +11885,9 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
             )
         }
     };
+    if let Err(response) = check_field_values(&request.documents) {
+        return response;
+    }
     let namespace = request.namespace;
     let mut documents = request.documents;
     if let Err(e) = normalize_base64_vectors(&mut documents) {
@@ -13366,6 +13499,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     };
 
     let query = SearchQuery {
+        sparse_knn: None,
         query_text,
         max_results,
         bm25_params,
@@ -13874,6 +14008,13 @@ fn handle_put_schema_with_ns(
         Ok(schema) => schema,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}")),
     };
+    // Pinning is set through `/metadata`; a schema write keeps it.
+    if schema.pinning.is_none() {
+        schema.pinning = state
+            .indexer
+            .manifest_shared(&ns)
+            .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning));
+    }
     upgrade_indexed_flags(&mut schema, state.indexer.manifest_shared(&ns).as_deref());
     if let Err(e) = schema.validate_embeddings() {
         return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}"));
@@ -14068,6 +14209,100 @@ fn handle_put_shards_with_ns(
 }
 
 /// `GET /v1/namespaces/{ns}/schema` — the namespace schema, `{}` if none.
+/// The namespace's pinning (G31, #808) as `/metadata` reports it.
+fn pinning_json(pinning: Option<kosha_core::Pinning>, state: &AppState) -> serde_json::Value {
+    match pinning {
+        Some(p) => serde_json::json!({
+            "replicas": p.replicas,
+            "pool": if state.pinned_pool_url.is_some() { "pinned" } else { "unconfigured" },
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+/// `GET /v1/namespaces/{ns}/metadata` (G31, #808).
+fn handle_get_metadata_with_ns(namespace: &str, tenant: &str, state: &AppState) -> String {
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    if let Err(e) = state.ensure_query_manifest_fresh(&ns, Some(Duration::ZERO)) {
+        return search_error_response(&e);
+    }
+    match state.indexer.manifest_shared(&ns) {
+        Some(manifest) => json_ok(&serde_json::json!({
+            "namespace": namespace,
+            "pinning": pinning_json(manifest.schema.as_ref().and_then(|s| s.pinning), state),
+        })),
+        None => namespace_not_found(&ns.0),
+    }
+}
+
+/// `POST /v1/namespaces/{ns}/metadata` with `{"pinning": {"replicas": N}}`
+/// (G31, #808): reserve `N` dedicated query replicas for the namespace.
+/// `N = 0` or `"pinning": null` unpins.
+fn handle_put_metadata_with_ns(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    state: &AppState,
+) -> String {
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    let value: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return api_error(ErrorCode::InvalidArgument, "invalid JSON"),
+    };
+    let pinning = match parse_pinning(&value) {
+        Ok(pinning) => pinning,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+    let Some(manifest) = state.indexer.manifest_shared(&ns) else {
+        return namespace_not_found(&ns.0);
+    };
+    let mut schema = manifest.schema.clone().unwrap_or_default();
+    if schema.pinning != pinning {
+        schema.pinning = pinning;
+        match state.indexer.set_schema(&ns, schema) {
+            Ok(true) => {
+                if let Err(e) = state.publish_namespace(&ns) {
+                    return api_error(ErrorCode::Internal, &format!("publication failed: {e}"));
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return api_error(ErrorCode::Internal, &format!("metadata update failed: {e}"))
+            }
+        }
+    }
+    json_ok(&serde_json::json!({
+        "namespace": namespace,
+        "pinning": pinning_json(pinning, state),
+    }))
+}
+
+fn parse_pinning(body: &serde_json::Value) -> Result<Option<kosha_core::Pinning>, String> {
+    let Some(obj) = body.as_object() else {
+        return Err("body must be an object".into());
+    };
+    if let Some(key) = obj.keys().find(|k| k.as_str() != "pinning") {
+        return Err(format!("unknown metadata key {key:?}; supported: pinning"));
+    }
+    let replicas = match obj.get("pinning") {
+        None => return Err("`pinning` is required".into()),
+        Some(serde_json::Value::Null) => 0,
+        Some(p) => match p.get("replicas").and_then(serde_json::Value::as_u64) {
+            Some(n) if p.as_object().is_some_and(|o| o.len() == 1) => n,
+            _ => return Err("`pinning` must be {\"replicas\": N} or null".into()),
+        },
+    };
+    if replicas > u64::from(kosha_core::MAX_PINNED_REPLICAS) {
+        return Err(format!(
+            "pinning.replicas must be at most {}",
+            kosha_core::MAX_PINNED_REPLICAS
+        ));
+    }
+    Ok((replicas > 0).then_some(kosha_core::Pinning {
+        replicas: replicas as u32,
+    }))
+}
+
 fn handle_get_schema_with_ns(namespace: &str, tenant: &str, state: &AppState) -> String {
     let ns = NamespaceId(tenant_namespace(tenant, namespace));
     // An admin read: always confirm against the control store on a query
@@ -14092,11 +14327,113 @@ fn handle_search_post_with_ns(
 ) -> String {
     // Observed here rather than through `handle_search_post`, so a body
     // rejected before it reaches the search is still counted.
-    query_pool::run_search(|| {
+    let response = query_pool::run_search(|| {
         observe_search(state, |obs| {
             search_post_with_ns(namespace, tenant, body, state, obs)
         })
+    });
+    maybe_sample_recall(namespace, tenant, body, &response, state);
+    response
+}
+
+/// `KOSHA_RECALL_SAMPLE_RATE` (0..=1, default 0): the share of kNN searches
+/// re-run exactly in the background to feed the `kosha_knn_recall_*`
+/// metrics (#805).
+fn recall_sample_rate() -> f64 {
+    static RATE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| {
+        std::env::var("KOSHA_RECALL_SAMPLE_RATE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|r| r.is_finite())
+            .map_or(0.0, |r| r.clamp(0.0, 1.0))
     })
+}
+
+/// Whether the `n`th (0-based) search is sampled at `rate`: evenly spaced,
+/// so a rate of 0.1 samples every tenth search.
+fn recall_sample_due(rate: f64, n: u64) -> bool {
+    rate > 0.0 && ((n + 1) as f64 * rate).floor() > (n as f64 * rate).floor()
+}
+
+/// The `results[].doc_id`s of a 200 search response, else `None`.
+fn response_doc_ids(response: &str) -> Option<Vec<String>> {
+    if !response.starts_with("HTTP/1.1 200") {
+        return None;
+    }
+    Some(
+        response_body_json(response)["results"]
+            .as_array()?
+            .iter()
+            .filter_map(|hit| hit["doc_id"].as_str().map(str::to_string))
+            .collect(),
+    )
+}
+
+/// Live recall sampling: re-run a sampled indexed kNN search exactly on a
+/// background thread (one at a time) and record how much of the exact top
+/// k it returned. Pure-kNN bodies only, so `results` are the neighbours.
+fn maybe_sample_recall(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    response: &str,
+    state: &AppState,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    let rate = recall_sample_rate();
+    if rate == 0.0 {
+        return;
+    }
+    let Ok(mut query) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return;
+    };
+    let pure_knn = query["knn"].is_object()
+        && query["knn"]["exact"].as_bool() != Some(true)
+        && query["query_text"].as_str().is_none_or(str::is_empty);
+    if !pure_knn || !recall_sample_due(rate, SEEN.fetch_add(1, Ordering::Relaxed)) {
+        return;
+    }
+    let Some(ann) = response_doc_ids(response) else {
+        return;
+    };
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(state) = state.self_ref.upgrade() else {
+        RUNNING.store(false, Ordering::Release);
+        return;
+    };
+    query["knn"]["exact"] = true.into();
+    let (namespace, tenant) = (namespace.to_string(), tenant.to_string());
+    let spawned = std::thread::Builder::new()
+        .name("kosha-recall-sample".into())
+        .spawn(move || {
+            // Not through `observe_search`: the replay is not a tenant query
+            // and is neither metered nor counted in the search metrics.
+            let body = query.to_string();
+            let exact = query_pool::run_search(|| {
+                search_post_with_ns(
+                    &namespace,
+                    &tenant,
+                    body.as_bytes(),
+                    &state,
+                    &SearchObservation::default(),
+                )
+            });
+            if let Some(exact) = response_doc_ids(&exact) {
+                if let Some(recall) = recall_at(&ann, &exact) {
+                    let found = (recall * exact.len() as f64).round() as usize;
+                    state.metrics.record_recall_sample(found, exact.len());
+                }
+            }
+            RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        RUNNING.store(false, Ordering::Release);
+    }
 }
 
 /// Most search bodies one batch search carries (#730).
@@ -14301,6 +14638,174 @@ fn handle_flush_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppS
     handle_flush(&modified_body, state)
 }
 
+/// `POST /v1/namespaces/{ns}/hint_cache_warm` (#770): start warming the
+/// namespace on this pod in the background and answer at once.
+/// Most queries one `_debug/recall` call runs (each twice: indexed and
+/// exact).
+const MAX_RECALL_QUERIES: usize = 100;
+
+/// `POST /v1/namespaces/{ns}/_debug/recall` (turbopuffer's recall API,
+/// #805): runs `num` kNN queries through the index and again exactly
+/// (`knn.exact`), and reports how much of the exact top `top_k` the index
+/// returned. Query vectors are `queries`, else stored vectors sampled
+/// evenly across the namespace's segments.
+fn handle_debug_recall(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecallRequest {
+        field: String,
+        #[serde(default = "default_recall_num")]
+        num: usize,
+        #[serde(default = "default_recall_top_k")]
+        top_k: usize,
+        #[serde(default)]
+        num_candidates: Option<usize>,
+        #[serde(default)]
+        filter: Option<serde_json::Value>,
+        #[serde(default)]
+        queries: Option<Vec<Vec<f32>>>,
+    }
+    fn default_recall_num() -> usize {
+        20
+    }
+    fn default_recall_top_k() -> usize {
+        10
+    }
+    let req: RecallRequest = match serde_json::from_slice(body) {
+        Ok(req) => req,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid body: {e}")),
+    };
+    if req.queries.is_none() && (req.num == 0 || req.num > MAX_RECALL_QUERIES) {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            &format!("num must be 1..={MAX_RECALL_QUERIES}"),
+        );
+    }
+    if req.top_k == 0 {
+        return api_error(ErrorCode::InvalidArgument, "top_k must be at least 1");
+    }
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    let queries = match req.queries {
+        Some(queries) if queries.len() > MAX_RECALL_QUERIES => {
+            return api_error(
+                ErrorCode::InvalidArgument,
+                &format!("at most {MAX_RECALL_QUERIES} queries"),
+            );
+        }
+        Some(queries) => queries,
+        None => {
+            // A sharded namespace's vectors live in its shards.
+            let mut scope = vec![ns.clone()];
+            if let Some(shards) = state.indexer.shard_count(&ns) {
+                scope.extend(kosha_core::sharding::shard_namespaces(&ns, shards));
+            }
+            let manifests: Vec<_> = scope
+                .into_iter()
+                .filter_map(|n| {
+                    if state.ingest_host.is_some() {
+                        let _ = state.refresh_query_namespace(&n, false);
+                    }
+                    state.indexer.manifest_shared(&n).map(|m| (n, m))
+                })
+                .collect();
+            if manifests.is_empty() {
+                return api_error(ErrorCode::NamespaceNotFound, "namespace not found");
+            }
+            let per_namespace = req.num.div_ceil(manifests.len());
+            let mut sampled: Vec<Vec<f32>> = manifests
+                .iter()
+                .flat_map(|(n, manifest)| {
+                    state
+                        .searcher
+                        .sample_vectors(n, manifest, &req.field, per_namespace)
+                })
+                .collect();
+            sampled.truncate(req.num);
+            sampled
+        }
+    };
+    if queries.is_empty() {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            &format!(
+                "no stored `{}` vectors to sample on this pod; pass `queries`",
+                req.field
+            ),
+        );
+    }
+    let run = |vector: &[f32], exact: bool| -> Result<Vec<String>, String> {
+        let mut knn = serde_json::json!({
+            "field": req.field,
+            "vector": vector,
+            "k": req.top_k,
+            "exact": exact,
+        });
+        if let Some(n) = req.num_candidates {
+            knn["num_candidates"] = n.into();
+        }
+        if let Some(filter) = &req.filter {
+            knn["filter"] = filter.clone();
+        }
+        let query = serde_json::json!({ "query_text": "", "knn": knn, "max_results": req.top_k });
+        let response =
+            handle_search_post_with_ns(namespace, tenant, query.to_string().as_bytes(), state);
+        if !response.starts_with("HTTP/1.1 200") {
+            return Err(response);
+        }
+        Ok(response_body_json(&response)["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|hit| hit["doc_id"].as_str().map(str::to_string))
+            .collect())
+    };
+    let (mut recall_sum, mut measured) = (0.0f64, 0usize);
+    let (mut ann_total, mut exact_total) = (0usize, 0usize);
+    for vector in &queries {
+        let (ann, exact) = match (run(vector, false), run(vector, true)) {
+            (Ok(ann), Ok(exact)) => (ann, exact),
+            (Err(response), _) | (_, Err(response)) => return response,
+        };
+        ann_total += ann.len();
+        exact_total += exact.len();
+        if let Some(recall) = recall_at(&ann, &exact) {
+            recall_sum += recall;
+            measured += 1;
+        }
+    }
+    let n = queries.len() as f64;
+    json_ok(&serde_json::json!({
+        "avg_recall": if measured == 0 { 1.0 } else { recall_sum / measured as f64 },
+        "avg_ann_count": ann_total as f64 / n,
+        "avg_exhaustive_count": exact_total as f64 / n,
+        "queries": queries.len(),
+    }))
+}
+
+/// The share of `exact` that `ann` found; `None` when `exact` is empty
+/// (nothing to find, so no recall to measure).
+fn recall_at(ann: &[String], exact: &[String]) -> Option<f64> {
+    if exact.is_empty() {
+        return None;
+    }
+    let found: std::collections::HashSet<&String> = ann.iter().collect();
+    let hits = exact.iter().filter(|id| found.contains(id)).count();
+    Some(hits as f64 / exact.len() as f64)
+}
+
+fn handle_hint_cache_warm(namespace: &str, tenant: &str, state: &AppState) -> String {
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    let status = match state.hint_cache_warm(&ns) {
+        warm_run::HintOutcome::Accepted => "accepted",
+        warm_run::HintOutcome::AlreadyHinted => "already_hinted",
+        warm_run::HintOutcome::Busy => "busy",
+        warm_run::HintOutcome::NotFound => {
+            return api_error(ErrorCode::NamespaceNotFound, "namespace not found");
+        }
+    };
+    json_ok(&serde_json::json!({ "status": status }))
+}
+
 fn handle_delete_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
     let scoped_ns = tenant_namespace(tenant, namespace);
     let body_val: serde_json::Value = match serde_json::from_slice(body) {
@@ -14410,6 +14915,12 @@ fn handle_namespace_stats(namespace: &str, tenant: &str, state: &AppState) -> St
         "version": manifest.version,
         "manifest_version": manifest.version,
     });
+    if let Some(manifest) = state
+        .indexer
+        .manifest_shared(&NamespaceId(tenant_namespace(tenant, namespace)))
+    {
+        body["pinning"] = pinning_json(manifest.schema.as_ref().and_then(|s| s.pinning), state);
+    }
     // This pod's flush and publish figures, when it writes the namespace (#785).
     if let Some(ingest) = state.ingest_stats.namespace(&root_id) {
         body["ingest"] = serde_json::json!(ingest);
@@ -20033,6 +20544,184 @@ mod tests {
     }
 
     #[test]
+    fn sparse_knn_over_http() {
+        let state = test_state();
+        let index = |docs: serde_json::Value| {
+            let body = serde_json::json!({"namespace": "sparsens", "documents": docs});
+            handle_index(body.to_string().as_bytes(), &state)
+        };
+        for bad in [
+            r#"{"indices":[1,2],"values":[1.0]}"#,
+            r#"{"indices":[1,1],"values":[1.0,2.0]}"#,
+            "not json",
+        ] {
+            let resp = index(serde_json::json!([{"id": "x", "fields": [
+                {"name": "sv", "field_type": "SparseVector", "value": bad}
+            ]}]));
+            assert!(resp.starts_with("HTTP/1.1 400"), "{bad}: {resp}");
+        }
+        let ok = index(serde_json::json!([
+            {"id": "a", "fields": [
+                {"name": "kind", "field_type": "Keyword", "value": "x"},
+                {"name": "sv", "field_type": "SparseVector", "value": r#"{"indices":[3,7],"values":[1.0,2.0]}"#}
+            ]},
+            {"id": "b", "fields": [
+                {"name": "kind", "field_type": "Keyword", "value": "y"},
+                {"name": "sv", "field_type": "SparseVector", "value": r#"{"indices":[7],"values":[5.0]}"#}
+            ]},
+            {"id": "c", "fields": [
+                {"name": "kind", "field_type": "Keyword", "value": "x"},
+                {"name": "sv", "field_type": "SparseVector", "value": r#"{"indices":[11],"values":[9.0]}"#}
+            ]}
+        ]));
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let ns = NamespaceId("sparsens".into());
+        state.indexer.flush_namespace(&ns).unwrap();
+        state.publish_namespace(&ns).unwrap();
+        let search = |sparse: serde_json::Value| -> (String, serde_json::Value) {
+            let body = serde_json::json!({"namespace": "sparsens", "query_text": "", "sparse_knn": sparse});
+            let resp = handle_search_post(body.to_string().as_bytes(), &state);
+            let json = serde_json::from_str(&resp[resp.find("\r\n\r\n").unwrap() + 4..])
+                .unwrap_or_default();
+            (resp, json)
+        };
+        let ids = |v: &serde_json::Value| -> Vec<String> {
+            v["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["doc_id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (resp, all) =
+            search(serde_json::json!({"field": "sv", "indices": [3, 7], "values": [1.0, 1.0]}));
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert_eq!(ids(&all), ["b", "a"]);
+        assert_eq!(all["results"][0]["score"], 5.0);
+        let (_, filtered) = search(serde_json::json!({
+            "field": "sv", "indices": [3, 7], "values": [1.0, 1.0],
+            "filter": {"term": {"kind": "x"}}
+        }));
+        assert_eq!(ids(&filtered), ["a"]);
+        let (resp, _) = search(serde_json::json!({"field": "sv", "indices": [3], "values": []}));
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        // `/replace` validates sparse values like `/documents`: a bad one
+        // must not overwrite the stored vector.
+        let replace = serde_json::json!({"namespace": "sparsens", "documents": [{"id": "a", "fields": [
+            {"name": "sv", "field_type": "SparseVector", "value": "{\"indices\":[3]}"}
+        ]}]});
+        let resp = handle_replace(replace.to_string().as_bytes(), &state);
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        let (_, again) =
+            search(serde_json::json!({"field": "sv", "indices": [3, 7], "values": [1.0, 1.0]}));
+        assert_eq!(ids(&again), ["b", "a"]);
+        // A namespace schema may declare the field type.
+        let schema = serde_json::json!({"fields": {"sv": {"type": "FIELD_TYPE_SPARSE_VECTOR"}}});
+        let canonical = parse_namespace_schema(&schema).unwrap();
+        assert_eq!(
+            canonical["fields"]["sv"]["type"],
+            "FIELD_TYPE_SPARSE_VECTOR"
+        );
+    }
+
+    #[test]
+    fn namespace_pinning_metadata() {
+        // G31 (#808): pin, read back, keep across a schema write, refuse
+        // bad input, route searches to the pinned pool, unpin.
+        let mut state = test_state();
+        let body = serde_json::json!({"namespace": "t1/pinns", "documents": [{"id": "a", "fields": [
+            {"name": "t", "field_type": "Text", "value": "hello"}
+        ]}]});
+        assert!(handle_index(body.to_string().as_bytes(), &state).starts_with("HTTP/1.1 200"));
+        let ns = NamespaceId("t1/pinns".into());
+        state.indexer.flush_namespace(&ns).unwrap();
+        state.publish_namespace(&ns).unwrap();
+        let json = |resp: &str| -> serde_json::Value {
+            serde_json::from_str(&resp[resp.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+        };
+        let put = |state: &AppState, b: serde_json::Value| {
+            handle_put_metadata_with_ns("pinns", "t1", b.to_string().as_bytes(), state)
+        };
+        let resp = put(&state, serde_json::json!({"pinning": {"replicas": 3}}));
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert_eq!(json(&resp)["pinning"]["replicas"], 3);
+        assert_eq!(json(&resp)["pinning"]["pool"], "unconfigured");
+        let got = handle_get_metadata_with_ns("pinns", "t1", &state);
+        assert_eq!(json(&got)["pinning"]["replicas"], 3);
+        let schema = handle_put_schema_with_ns("pinns", "t1", br#"{"fields": {}}"#, &state);
+        assert!(schema.starts_with("HTTP/1.1 200"), "{schema}");
+        let got = handle_get_metadata_with_ns("pinns", "t1", &state);
+        assert_eq!(
+            json(&got)["pinning"]["replicas"],
+            3,
+            "a schema write keeps pinning"
+        );
+        for bad in [
+            serde_json::json!({"pinning": {"replicas": 17}}),
+            serde_json::json!({"pinning": {"replicas": "two"}}),
+            serde_json::json!({"pinning": {"replicas": 2, "zone": "a"}}),
+            serde_json::json!({"replicas": 2}),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ] {
+            let resp = put(&state, bad.clone());
+            assert!(resp.starts_with("HTTP/1.1 400"), "{bad}: {resp}");
+        }
+        let missing =
+            handle_put_metadata_with_ns("nope", "t1", br#"{"pinning": {"replicas": 1}}"#, &state);
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+
+        // Routing: a pinned namespace's search goes to the pool; an
+        // unreachable pool falls back to serving it here.
+        assert_eq!(
+            search_namespace("POST /v1/namespaces/pinns/search HTTP/1.1"),
+            Some("pinns")
+        );
+        assert_eq!(
+            search_namespace("POST /v1/namespaces/pinns/msearch?x=1 HTTP/1.1"),
+            Some("pinns")
+        );
+        assert_eq!(
+            search_namespace("POST /v1/namespaces/pinns/documents HTTP/1.1"),
+            None
+        );
+        assert_eq!(
+            search_namespace("GET /v1/namespaces/pinns/search HTTP/1.1"),
+            None
+        );
+        let line = "POST /v1/namespaces/pinns/search HTTP/1.1";
+        let headers = HashMap::new();
+        assert!(forward_pinned_search(&state, "t1", line, &headers, b"{}").is_none());
+        state.pinned_pool_url = Some("http://127.0.0.1:9".into());
+        assert_eq!(
+            pinned_pool_url_with_scheme("kosha-query-pinned-service:8080", "https"),
+            "https://kosha-query-pinned-service:8080"
+        );
+        assert_eq!(
+            pinned_pool_url_with_scheme("http://h:1", "https"),
+            "http://h:1"
+        );
+        state.write_http_client = Some(reqwest::blocking::Client::new());
+        let before = PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(forward_pinned_search(&state, "t1", line, &headers, b"{}").is_none());
+        assert!(PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed) > before);
+        let hop = HashMap::from([(PINNED_HOP_HEADER.to_string(), "1".to_string())]);
+        let before = PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(forward_pinned_search(&state, "t1", line, &hop, b"{}").is_none());
+        assert_eq!(
+            PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "an already-forwarded search is never forwarded again"
+        );
+
+        let resp = put(&state, serde_json::json!({"pinning": null}));
+        assert!(json(&resp)["pinning"].is_null(), "{resp}");
+        let resp = put(&state, serde_json::json!({"pinning": {"replicas": 0}}));
+        assert!(json(&resp)["pinning"].is_null(), "{resp}");
+        assert!(forward_pinned_search(&state, "t1", line, &headers, b"{}").is_none());
+    }
+
+    #[test]
     fn rank_by_and_geo_over_http() {
         // Issue #212: GeoPoint ingest, a geo_distance filter, a recency
         // decay and a distance decay over HTTP, rank_by in the cache key,
@@ -20117,6 +20806,100 @@ mod tests {
             let resp = handle_search_post(body.as_bytes(), &state);
             assert!(resp.starts_with("HTTP/1.1 400"), "{bad}: {resp}");
         }
+    }
+
+    /// `_debug/recall` (#805) scores the index against `knn.exact`: an
+    /// exact run is the oracle, so its own recall is 1 and its count is
+    /// `top_k`; bad bodies are 400s and unknown namespaces 404s.
+    #[test]
+    fn debug_recall_compares_index_with_exact() {
+        let state = test_state();
+        let ns = NamespaceId("test/recallns".into());
+        let docs = (0..300u32)
+            .map(|i| {
+                let x = i as f32;
+                Document {
+                    id: DocumentId(format!("d{i}")),
+                    fields: vec![Field::vector(
+                        "emb",
+                        vec![x.sin(), x.cos(), (x * 0.37).sin(), (x * 0.11).cos()],
+                    )],
+                }
+            })
+            .collect();
+        state.indexer.index_documents(ns.clone(), docs).unwrap();
+        state.indexer.flush_namespace(&ns).unwrap();
+        state.publish_namespace(&ns).unwrap();
+        let post = |body: &str| handle_debug_recall("recallns", "test", body.as_bytes(), &state);
+        let ok = |body: &str| -> serde_json::Value {
+            let response = post(body);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            response_body_json(&response)
+        };
+
+        let given = ok(r#"{"field":"emb","top_k":5,"queries":[[1,0,0,1],[0,1,1,0]]}"#);
+        assert_eq!(given["queries"], 2);
+        assert_eq!(given["avg_exhaustive_count"], 5.0);
+        let recall = given["avg_recall"].as_f64().unwrap();
+        assert!((0.0..=1.0).contains(&recall), "{given}");
+
+        // Past the default page size of 10, and `num` is unused with `queries`.
+        let wide = ok(r#"{"field":"emb","num":0,"top_k":25,"queries":[[1,0,0,1]]}"#);
+        assert_eq!(wide["avg_exhaustive_count"], 25.0, "{wide}");
+        assert_eq!(wide["avg_ann_count"], 25.0, "{wide}");
+
+        let sampled = ok(r#"{"field":"emb","num":7,"top_k":10,"num_candidates":300}"#);
+        assert_eq!(sampled["queries"], 7, "{sampled}");
+        assert_eq!(sampled["avg_exhaustive_count"], 10.0);
+
+        let filtered = ok(r#"{"field":"emb","top_k":10,"queries":[[1,0,0,1]],
+            "filter":{"term":{"_id":"d3"}}}"#);
+        assert!(
+            filtered["avg_exhaustive_count"].as_f64().unwrap() <= 1.0,
+            "{filtered}"
+        );
+
+        for bad in [
+            r#"{"field":"emb","num":0}"#,
+            r#"{"field":"emb","num":101}"#,
+            r#"{"field":"emb","top_k":0}"#,
+            r#"{"field":"emb","bogus":1}"#,
+            r#"{"field":"nope"}"#,
+        ] {
+            assert!(
+                post(bad).starts_with("HTTP/1.1 400"),
+                "{bad}: {}",
+                post(bad)
+            );
+        }
+        let routed = route(
+            "POST /v1/namespaces/recallns/_debug/recall HTTP/1.1\r\n",
+            &HashMap::new(),
+            br#"{"field":"emb","num":3}"#,
+            "test",
+            &state,
+        );
+        assert!(routed.starts_with("HTTP/1.1 200"), "{routed}");
+        let missing = handle_debug_recall("nope", "test", br#"{"field":"emb"}"#, &state);
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    #[test]
+    fn recall_sampling_is_evenly_spaced() {
+        let sampled = |rate: f64| (0..100).filter(|&n| recall_sample_due(rate, n)).count();
+        assert_eq!(sampled(0.0), 0);
+        assert_eq!(sampled(1.0), 100);
+        assert_eq!(sampled(0.1), 10);
+        assert!(recall_sample_due(0.5, 1) && !recall_sample_due(0.5, 0));
+    }
+
+    #[test]
+    fn recall_at_counts_the_exact_ids_found() {
+        let ids = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(recall_at(&ids(&["a", "b"]), &ids(&["a", "b"])), Some(1.0));
+        assert_eq!(recall_at(&ids(&["c"]), &ids(&["a", "b"])), Some(0.0));
+        assert_eq!(recall_at(&ids(&["b", "c"]), &ids(&["a", "b"])), Some(0.5));
+        assert_eq!(recall_at(&ids(&["a"]), &ids(&[])), None);
     }
 
     #[test]
@@ -24928,6 +25711,7 @@ mod tests {
             shards: None,
         };
         let base_query = kosha_core::SearchQuery {
+            sparse_knn: None,
             query_text: String::new(),
             max_results: 10,
             bm25_params: Default::default(),
@@ -25269,6 +26053,7 @@ mod tests {
             shards: None,
         };
         let base_query = kosha_core::SearchQuery {
+            sparse_knn: None,
             query_text: String::new(),
             max_results: 10,
             bm25_params: Default::default(),
@@ -28531,6 +29316,7 @@ mod tests {
     #[test]
     fn knn_cache_keys_digest_vectors_and_distinguish_them() {
         let base = kosha_core::SearchQuery {
+            sparse_knn: None,
             query_text: String::new(),
             max_results: 10,
             bm25_params: Default::default(),
@@ -28570,6 +29356,7 @@ mod tests {
                 filter: None,
                 vectors: None,
                 scoring: None,
+                exact: false,
             });
             q
         };
@@ -29897,6 +30684,67 @@ mod tests {
             .iter()
             .map(|e| e.segment_id.0.clone())
             .collect()
+    }
+
+    /// A warm hint (#770) makes a namespace this replica never served local,
+    /// and a repeat within the TTL answers 202 without a second pass.
+    #[test]
+    fn warm_hint_makes_a_cold_namespace_local() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["cold"]);
+        let ns = seed_segments(&ingest, "cold", 2);
+        let query = warm_query_replica(&shared);
+        let storage = MirrorStorage::new(&ingest.data_dir, &query.data_dir, &scratch_dir("ws"));
+        let report = query.run_warm_hint(&storage, &ns);
+        assert_eq!(report.trigger, "hint");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!report.warmed.is_empty());
+        for segment in stored_segments(&shared, &ns) {
+            assert!(query.data_dir.join(&ns.0).join(&segment).exists());
+        }
+
+        assert!(query.claim_warm_hint(&ns));
+        assert!(!query.claim_warm_hint(&ns), "within the TTL");
+        let response = route(
+            "POST /v1/namespaces/cold/hint_cache_warm HTTP/1.1\r\n",
+            &HashMap::new(),
+            b"",
+            "test",
+            &query,
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("already_hinted"), "{response}");
+        let missing = route(
+            "POST /v1/namespaces/nope/hint_cache_warm HTTP/1.1\r\n",
+            &HashMap::new(),
+            b"",
+            "test",
+            &query,
+        );
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    /// A hint is claimable again once its TTL passes, and a hint for a
+    /// namespace that does not exist warms nothing and reports why.
+    #[test]
+    fn warm_hint_ttl_and_unknown_namespace() {
+        let shared = shared_store();
+        let mut query = warm_query_replica(&shared);
+        query.warming.hint_ttl = Duration::ZERO;
+        let ns = NamespaceId("test/nope".into());
+        assert!(query.claim_warm_hint(&ns));
+        assert!(query.claim_warm_hint(&ns), "TTL elapsed");
+        let storage =
+            MirrorStorage::new(&scratch_dir("ingest"), &query.data_dir, &scratch_dir("ws"));
+        let report = query.run_warm_hint(&storage, &ns);
+        assert!(report.warmed.is_empty());
+        assert_eq!(query.hint_cache_warm(&ns), warm_run::HintOutcome::NotFound);
+        assert!(
+            report.errors.iter().any(|e| e.contains("test/nope")),
+            "{:?}",
+            report.errors
+        );
     }
 
     /// Acceptance (a): after a compaction publishes, the re-warm poll on a
