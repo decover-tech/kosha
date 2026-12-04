@@ -186,6 +186,7 @@ fn filter_paths<'a>(clause: &'a FilterClause, out: &mut Vec<&'a str>) {
         FilterClause::ContainsTokenSequence {
             contains_token_sequence,
         } => out.push(&contains_token_sequence.field),
+        FilterClause::Spans { spans } => out.push(&spans.field),
         FilterClause::MatchAll { .. } | FilterClause::Ids { .. } => {}
         FilterClause::Bool { bool: b } => {
             for c in b.must.iter().chain(&b.should).chain(&b.must_not) {

@@ -7,6 +7,16 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.9.0]
+
+Phase T OpenSearch application compatibility, continued.
+
+### Added
+
+- The `spans` filter clause: positional span queries (`term`, `match`,
+  `prefix`, `wildcard`, `near`, `or`, `not`, `first`) over a text field's
+  positions, OpenSearch's `span_*` and `intervals` queries (#716).
+
 ## [1.8.1]
 
 ### Changed

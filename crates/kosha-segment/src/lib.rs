@@ -6,6 +6,7 @@ pub mod filter_eval;
 pub mod multivec;
 pub mod reorder;
 pub mod span_cache;
+mod span_filter;
 mod token_filter;
 pub use token_filter::MAX_PREFIX_EXPANSIONS;
 
