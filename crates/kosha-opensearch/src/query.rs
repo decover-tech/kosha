@@ -715,6 +715,12 @@ pub fn text_leaf(clause: &Value) -> Res<Option<Leaf>> {
             })))
         }
         "multi_match" => {
+            if let Some(extra) = unknown_keys(
+                &spec,
+                &["query", "fields", "type", "operator", "boost", "_name"],
+            ) {
+                return unsupported(format!("multi_match option(s) {extra}"));
+            }
             let kind_of = spec.get("type").cloned().unwrap_or(json!("best_fields"));
             if !matches!(
                 kind_of.as_str(),
@@ -1365,5 +1371,15 @@ mod tests {
         assert!(to_filter(&clause).is_err());
         let ok = json!({"term": {"status": {"value": "open", "case_insensitive": false}}});
         assert_eq!(to_filter(&ok).unwrap(), json!({"term": {"status": "open"}}));
+    }
+
+    #[test]
+    fn multi_match_refuses_minimum_should_match() {
+        let clause = json!({"multi_match": {
+            "query": "alpha beta",
+            "fields": ["title"],
+            "minimum_should_match": 2,
+        }});
+        assert!(text_leaf(&clause).is_err());
     }
 }
