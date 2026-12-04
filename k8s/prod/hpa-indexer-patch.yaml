@@ -1,0 +1,11 @@
+# Production indexer floor. The HPA scales on CPU, but compaction debt
+# (segment count) doesn't show up as CPU: during a bulk backfill one indexer
+# sat idle while a namespace reached thousands of segments (#785). Keep
+# every indexer the HPA allows running until it scales on compaction backlog.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: kosha-indexer
+  namespace: kosha
+spec:
+  minReplicas: 4

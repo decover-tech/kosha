@@ -766,7 +766,7 @@ impl SegmentWriter {
                 }
             }
             match field.field_type {
-                FieldType::Keyword | FieldType::Boolean | FieldType::Date => {
+                FieldType::Keyword | FieldType::Uuid | FieldType::Boolean | FieldType::Date => {
                     self.filter_string
                         .entry(field.name.clone())
                         .or_default()
@@ -14359,6 +14359,51 @@ pub fn doc_store_opens_lazily(segment_dir: &Path, footer: Option<&Footer>) -> bo
         (Some(compression), Some((_, trailer))) => parse_dict_trailer(&trailer)
             .is_some_and(|dict| dict.len() == compression.dict_bytes as usize),
     }
+}
+
+/// The files [`segment_doc_ids`] reads when the segment has a valid
+/// `doc_store.offsets`: the footer (for the doc count the sidecar is
+/// checked against) and the sidecar itself, which holds every document id
+/// in `doc_seq` order. Together they are a small fraction of a segment: no
+/// doc store, postings or vector files.
+pub const DOC_ID_FILES: [&str; 2] = ["footer.json", "doc_store.offsets"];
+
+/// Every document id of the segment at `segment_dir`, with its `doc_seq`,
+/// in `doc_seq` order: what a writer's id index needs from a segment.
+///
+/// Reads only [`DOC_ID_FILES`] when `doc_store.offsets` passes the same
+/// sanity check [`SegmentReader`] applies (declared doc count equal to the
+/// footer's). Otherwise (a legacy segment without the sidecar, or a broken
+/// one) it falls back to opening the segment, which needs `doc_store.bin`
+/// (and the inverted index files) local; [`doc_ids_readable`] tells a
+/// caller that fetches files first which case it is in.
+pub fn segment_doc_ids(segment_dir: &Path) -> Result<Vec<(Box<str>, u32)>, KoshaError> {
+    let footer = SegmentReader::read_footer(segment_dir)?;
+    if let Some(index) = try_read_doc_index(segment_dir, footer.doc_count) {
+        return Ok((0..index.entries.len())
+            .filter_map(|seq| Some((Box::<str>::from(index.id(seq)?), seq as u32)))
+            .collect());
+    }
+    let reader = SegmentReader::open_with_footer_options(
+        segment_dir.to_path_buf(),
+        false,
+        Some(footer),
+        None,
+    )?;
+    Ok(reader
+        .iter_doc_meta()
+        .map(|meta| (Box::<str>::from(meta.doc_id), meta.doc_seq))
+        .collect())
+}
+
+/// Whether [`segment_doc_ids`] can read `segment_dir` from the local
+/// [`DOC_ID_FILES`] alone (header check only; a sidecar truncated
+/// mid-record still passes, and then the read falls back to the open).
+pub fn doc_ids_readable(segment_dir: &Path) -> bool {
+    let Ok(footer) = SegmentReader::read_footer(segment_dir) else {
+        return false;
+    };
+    doc_store_offsets_header_count(segment_dir) == Some(footer.doc_count)
 }
 
 /// Cheap, header-only version of [`doc_store_opens_lazily`] for checks that
