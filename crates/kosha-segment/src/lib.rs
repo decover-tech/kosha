@@ -6150,7 +6150,7 @@ fn posting_blob_id_of_file(file: &str) -> Option<usize> {
 /// count with [`posting_blob_shards_for`]; `fixed` (default) writes 256
 /// shards as every release before it. Readers of this release read both.
 /// Readers before it reject a sized segment's TOC (`unsupported shard
-/// count`, a 500 on every search that opens the segment), so turn `sized`
+/// count`: every search that reads the segment fails), so turn `sized`
 /// on only once every pod reads it, and set `fixed` and compact the
 /// namespaces before rolling back past it. Read once.
 fn posting_shards_sized() -> bool {
