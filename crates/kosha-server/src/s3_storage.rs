@@ -92,6 +92,49 @@ fn logical_path_of_key(key_prefix: &str, key: &str) -> Option<String> {
 }
 
 /// Configuration for the S3-backed segment store.
+/// The XML (S3-interoperable) endpoint of Google Cloud Storage (#816).
+pub const GCS_XML_ENDPOINT: &str = "https://storage.googleapis.com";
+
+/// `KOSHA_OBJECT_STORE`: `s3` (the default) or `gcs` (#816).
+pub fn object_store_is_gcs(raw: Option<&str>) -> Result<bool, String> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("s3") => Ok(false),
+        Some("gcs") => Ok(true),
+        Some(other) => Err(format!("KOSHA_OBJECT_STORE={other:?}: expected s3 or gcs")),
+    }
+}
+
+/// `DeleteObjects`, or one `DeleteObject` per key on GCS, whose XML API has
+/// no multi-object delete. Errors are logged and returned as text.
+pub(crate) async fn send_delete(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    delete: aws_sdk_s3::types::Delete,
+    gcs: bool,
+) -> Result<aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput, String> {
+    if !gcs {
+        return client
+            .delete_objects()
+            .bucket(bucket)
+            .delete(delete)
+            .send()
+            .await
+            .map_err(|e| log_s3_error("delete_objects", bucket, &e));
+    }
+    for object in delete.objects() {
+        let mut request = client.delete_object().bucket(bucket).key(object.key());
+        if let Some(version) = object.version_id() {
+            request = request.version_id(version);
+        }
+        match request.send().await {
+            Ok(_) => {}
+            Err(e) if e.raw_response().is_some_and(|r| r.status().as_u16() == 404) => {}
+            Err(e) => return Err(log_s3_error("delete_object", object.key(), &e)),
+        }
+    }
+    Ok(aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput::builder().build())
+}
+
 #[derive(Debug, Clone)]
 pub struct S3Config {
     pub bucket: String,
@@ -106,6 +149,8 @@ pub struct S3Config {
     pub region: Option<String>,
     /// Server-side encryption requested on every write (#343).
     pub sse: SseConfig,
+    /// Google Cloud Storage through its XML API (`KOSHA_OBJECT_STORE=gcs`).
+    pub gcs: bool,
 }
 
 impl S3Config {
@@ -130,14 +175,21 @@ impl S3Config {
     /// (or a plain-HTTP endpoint under `KOSHA_INTERNAL_TLS=required`) as an
     /// error instead of exiting.
     pub fn try_from_env() -> Result<Option<Self>, String> {
-        let Ok(bucket) = std::env::var("KOSHA_S3_BUCKET") else {
+        let gcs = object_store_is_gcs(std::env::var("KOSHA_OBJECT_STORE").ok().as_deref())?;
+        let bucket = if gcs {
+            std::env::var("KOSHA_GCS_BUCKET").or_else(|_| std::env::var("KOSHA_S3_BUCKET"))
+        } else {
+            std::env::var("KOSHA_S3_BUCKET")
+        };
+        let Ok(bucket) = bucket else {
             return Ok(None);
         };
         let prefix = std::env::var("KOSHA_S3_PREFIX").unwrap_or_default();
         let endpoint = std::env::var("KOSHA_S3_ENDPOINT")
             .ok()
             .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or_else(|| gcs.then(|| GCS_XML_ENDPOINT.to_string()));
         let force_path_style = match std::env::var("KOSHA_S3_FORCE_PATH_STYLE") {
             Ok(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"),
             // MinIO and most S3-compatible stores need path-style.
@@ -162,6 +214,16 @@ impl S3Config {
                 }
             });
 
+        let gcs_var = |name: &str| std::env::var(name).ok().filter(|s| !s.is_empty());
+        let (access_key, secret_key, region) = if gcs {
+            (
+                gcs_var("KOSHA_GCS_HMAC_ACCESS_ID").or(access_key),
+                gcs_var("KOSHA_GCS_HMAC_SECRET").or(secret_key),
+                Some(gcs_var("KOSHA_GCS_REGION").unwrap_or_else(|| "auto".into())),
+            )
+        } else {
+            (access_key, secret_key, region)
+        };
         let sse = SseConfig::from_env()?;
         // Encryption in transit to S3 (#343): `KOSHA_INTERNAL_TLS=required`
         // refuses a plain-HTTP custom endpoint.
@@ -176,6 +238,7 @@ impl S3Config {
             secret_key,
             region,
             sse,
+            gcs,
         }))
     }
 }
@@ -758,6 +821,7 @@ type TenantKmsKeyLookup = dyn Fn(&str) -> Result<Option<String>, KoshaError> + S
 ///   1. Check local cache first
 ///   2. On miss, download from S3 to local cache, then serve
 pub struct S3Storage {
+    gcs: bool,
     local: LocalStorage,
     bucket: String,
     prefix: String,
@@ -799,6 +863,16 @@ impl S3Storage {
         if config.force_path_style {
             s3_builder = s3_builder.force_path_style(true);
         }
+        if config.gcs {
+            // The GCS XML API rejects the SDK's default flexible checksums.
+            s3_builder = s3_builder
+                .request_checksum_calculation(
+                    aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired,
+                )
+                .response_checksum_validation(
+                    aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired,
+                );
+        }
         let client = aws_sdk_s3::Client::from_conf(s3_builder.build());
 
         let local = LocalStorage::new(local_root);
@@ -814,6 +888,7 @@ impl S3Storage {
             rt,
             client,
             custom_endpoint: config.endpoint.is_some(),
+            gcs: config.gcs,
             sse: config.sse,
             tenant_kms_key_lookup: None,
         })
@@ -848,6 +923,11 @@ impl S3Storage {
     #[cfg(feature = "postgres")]
     pub fn set_tenant_kms_key_store(&mut self, store: kosha_control::PgStore) {
         self.tenant_kms_key_lookup = Some(Box::new(move |tenant| store.tenant_kms_key_id(tenant)));
+    }
+
+    /// Whether the store is GCS (`KOSHA_OBJECT_STORE=gcs`).
+    pub fn is_gcs(&self) -> bool {
+        self.gcs
     }
 
     pub fn bucket(&self) -> &str {
@@ -1815,6 +1895,7 @@ impl S3Storage {
         let mut prefix = self.s3_key(path.trim_end_matches('/'));
         prefix.push('/');
         let client = self.client.clone();
+        let gcs = self.gcs;
         let bucket = self.bucket.clone();
 
         self.rt.block_on(async move {
@@ -1846,18 +1927,9 @@ impl S3Storage {
                         .quiet(true)
                         .build()
                         .map_err(|e| KoshaError::NotFound(format!("S3 delete batch: {e}")))?;
-                    let out = client
-                        .delete_objects()
-                        .bucket(&bucket)
-                        .delete(delete)
-                        .send()
+                    let out = crate::s3_storage::send_delete(&client, &bucket, delete, gcs)
                         .await
-                        .map_err(|e| {
-                            KoshaError::NotFound(format!(
-                                "S3 delete_objects: {}",
-                                log_s3_error("delete_objects", &prefix, &e)
-                            ))
-                        })?;
+                        .map_err(|e| KoshaError::NotFound(format!("S3 delete_objects: {}", e)))?;
                     if let Some(err) = out.errors().first() {
                         return Err(KoshaError::NotFound(format!(
                             "S3 delete_objects: {} of {count} objects failed, first {}: {}",
@@ -1892,6 +1964,9 @@ impl S3Storage {
         prefix: &str,
         selected: &impl Fn(&str) -> bool,
     ) -> Result<Vec<aws_sdk_s3::types::ObjectIdentifier>, KoshaError> {
+        if self.gcs {
+            return self.gcs_erasure_page(prefix, selected).await;
+        }
         let mut markers = (None, None);
         loop {
             let page = self
@@ -1953,6 +2028,51 @@ impl S3Storage {
                 ));
             }
             markers = next;
+        }
+    }
+
+    /// GCS: its XML API does not answer S3's version listing, so erasure
+    /// lists live objects. A bucket with Object Versioning keeps
+    /// noncurrent generations until its own lifecycle rules remove them.
+    async fn gcs_erasure_page(
+        &self,
+        prefix: &str,
+        selected: &impl Fn(&str) -> bool,
+    ) -> Result<Vec<aws_sdk_s3::types::ObjectIdentifier>, KoshaError> {
+        let mut token: Option<String> = None;
+        loop {
+            let page = self
+                .client
+                .list_objects_v2()
+                .bucket(&self.bucket)
+                .prefix(prefix)
+                .set_continuation_token(token.clone())
+                .send()
+                .await
+                .map_err(|e| {
+                    KoshaError::NotFound(format!(
+                        "S3 list_objects_v2: {}",
+                        log_s3_error("list_objects_v2", prefix, &e)
+                    ))
+                })?;
+            let mut matches = Vec::new();
+            for key in page.contents().iter().filter_map(|o| o.key()) {
+                if key.starts_with(prefix) && selected(key) {
+                    matches.push(
+                        aws_sdk_s3::types::ObjectIdentifier::builder()
+                            .key(key)
+                            .build()
+                            .map_err(|e| KoshaError::NotFound(format!("S3 delete batch: {e}")))?,
+                    );
+                }
+            }
+            if !matches.is_empty() || !page.is_truncated().unwrap_or_default() {
+                return Ok(matches);
+            }
+            match page.next_continuation_token() {
+                Some(next) if Some(next) != token.as_deref() => token = Some(next.to_owned()),
+                _ => return Err(KoshaError::NotFound("S3 listing did not advance".into())),
+            }
         }
     }
 
@@ -2107,19 +2227,10 @@ impl S3Storage {
                     .quiet(true)
                     .build()
                     .map_err(|e| KoshaError::NotFound(format!("S3 delete batch: {e}")))?;
-                let out = self
-                    .client
-                    .delete_objects()
-                    .bucket(&self.bucket)
-                    .delete(delete)
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        KoshaError::NotFound(format!(
-                            "S3 delete_objects: {}",
-                            log_s3_error("delete_objects", &prefix, &e)
-                        ))
-                    })?;
+                let out =
+                    crate::s3_storage::send_delete(&self.client, &self.bucket, delete, self.gcs)
+                        .await
+                        .map_err(|e| KoshaError::NotFound(format!("S3 delete_objects: {}", e)))?;
                 if !out.errors().is_empty() {
                     return Err(KoshaError::NotFound(format!(
                         "S3 delete_objects: {} of {count} versions failed",
@@ -4081,6 +4192,7 @@ mod tests {
         // Can't safely mutate process env in parallel tests; just exercise the
         // struct defaults path via a synthetic config.
         let cfg = S3Config {
+            gcs: false,
             bucket: "b".into(),
             prefix: "p/".into(),
             endpoint: Some("http://localhost:9000".into()),
@@ -4195,6 +4307,7 @@ pub(crate) mod capture {
     ) -> (super::S3Storage, CaptureRequests) {
         let (client, capture) = client();
         let storage = super::S3Storage {
+            gcs: false,
             local: kosha_core::LocalStorage::new(local_root),
             bucket: "bucket".into(),
             prefix: prefix.into(),
@@ -5027,6 +5140,7 @@ mod error_path_tests {
             .retry_config(RetryConfig::disabled())
             .build();
         let storage = S3Storage {
+            gcs: false,
             local: LocalStorage::new(root.clone()),
             bucket: "bucket".into(),
             prefix: "secret-prefix".into(),
@@ -5155,5 +5269,21 @@ mod error_path_tests {
             .collect();
         assert_eq!(names, vec!["doc_store.bin".to_string()]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod gcs_config_tests {
+    use super::object_store_is_gcs;
+
+    #[test]
+    fn object_store_selects_s3_or_gcs() {
+        assert_eq!(object_store_is_gcs(None), Ok(false));
+        assert_eq!(object_store_is_gcs(Some("")), Ok(false));
+        assert_eq!(object_store_is_gcs(Some("s3")), Ok(false));
+        assert_eq!(object_store_is_gcs(Some(" gcs ")), Ok(true));
+        assert!(object_store_is_gcs(Some("azure"))
+            .unwrap_err()
+            .contains("expected s3 or gcs"));
     }
 }
