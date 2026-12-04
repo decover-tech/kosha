@@ -9427,6 +9427,20 @@ pub struct ExactRescore {
     pub ranged_spans: usize,
 }
 
+/// `1 / (1 + d²)` for the squared Euclidean distance `d²` of `a` and `b`
+/// (#815): 1 for identical vectors, falling toward 0 with distance.
+pub fn euclidean_score(a: &[f32], b: &[f32]) -> f64 {
+    let d2: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| {
+            let d = f64::from(*x) - f64::from(*y);
+            d * d
+        })
+        .sum();
+    1.0 / (1.0 + d2)
+}
+
 /// What a probe scored. A quantized column: every candidate, before any
 /// cut, with `errors[i]` the error bound of `scored[i]`'s score. An f32
 /// column (exact scores, nothing to rescore): its best `k` only, best
@@ -12142,6 +12156,27 @@ impl SegmentReader {
         doc_seqs: &[u32],
         fetch: Option<VectorSpanFetch<'_>>,
     ) -> ExactRescore {
+        self.knn_exact_scores_fetching_with(field, query, doc_seqs, fetch, false)
+    }
+
+    /// [`Self::knn_exact_scores_fetching`] scoring by squared Euclidean
+    /// distance on the raw vectors instead when `euclidean` (#815), as
+    /// [`euclidean_score`].
+    pub fn knn_exact_scores_fetching_with(
+        &self,
+        field: &str,
+        query: &[f32],
+        doc_seqs: &[u32],
+        fetch: Option<VectorSpanFetch<'_>>,
+        euclidean: bool,
+    ) -> ExactRescore {
+        let score = |q: &[f32], v: &[f32]| {
+            if euclidean {
+                euclidean_score(q, v)
+            } else {
+                kosha_vector_spfresh::cosine_similarity(q, v) as f64
+            }
+        };
         let mut wanted: Vec<u32> = doc_seqs.to_vec();
         wanted.sort_unstable();
         wanted.dedup();
@@ -12177,10 +12212,7 @@ impl SegmentReader {
         if whole_local {
             let visited = dv.visit_field_vectors(field, &wanted, |doc_seq, v| {
                 if v.len() == query.len() {
-                    exact.insert(
-                        doc_seq,
-                        kosha_vector_spfresh::cosine_similarity(query, v) as f64,
-                    );
+                    exact.insert(doc_seq, score(query, v));
                 }
             });
             if let Err(e) = visited {
@@ -12247,10 +12279,7 @@ impl SegmentReader {
                     .map(|b| f32::from_le_bytes(*b))
                     .collect();
                 if v.len() == query.len() {
-                    exact.insert(
-                        doc_seq,
-                        kosha_vector_spfresh::cosine_similarity(query, &v) as f64,
-                    );
+                    exact.insert(doc_seq, score(query, &v));
                 }
             }
         }
