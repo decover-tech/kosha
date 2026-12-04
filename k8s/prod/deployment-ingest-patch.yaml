@@ -55,6 +55,15 @@ spec:
             # flushes and hydration.
             - name: KOSHA_CACHE_MAX_BYTES
               value: "1200000000000"
+            # Bulk backfill: one large namespace seals a 50k-row segment
+            # every ~30 s, and each segment's upload takes 40-90 s, so the
+            # default 30 s publication-lag bound (#831) refuses almost every
+            # write with 429. Allow 15 min of lag on ingest and upload more
+            # files in parallel so publication can keep up.
+            - name: KOSHA_MAX_PUBLICATION_LAG_MS
+              value: "900000"
+            - name: KOSHA_UPLOAD_CONCURRENCY
+              value: "64"
           # Sized for an i4i.2xlarge (8 vCPU, 64 GiB) ingest node. Ingest
           # keeps an in-memory id index per namespace (~200-280 B per
           # document); a ~62M-document namespace did not fit in 28Gi (#785).
