@@ -925,6 +925,16 @@ impl Indexer {
         handle
     }
 
+    /// The namespace's deletion data loaded, or the load's error: for an
+    /// answer that would be wrong without it (#858).
+    fn require_deletes(&self, namespace: &NamespaceId) -> Result<(), KoshaError> {
+        let handle = self.namespaces.lock().unwrap().get(namespace).cloned();
+        match handle {
+            Some(handle) => self.load_pending_deletes(namespace, &handle, false),
+            None => Ok(()),
+        }
+    }
+
     /// [`Self::ns_handle`] for a namespace whose handle already exists.
     fn ensure_deletes(&self, namespace: &NamespaceId) {
         let handle = self.namespaces.lock().unwrap().get(namespace).cloned();
@@ -1250,7 +1260,7 @@ impl Indexer {
         namespace: &NamespaceId,
         ids: &[DocumentId],
     ) -> Result<HashSet<DocumentId>, KoshaError> {
-        self.ensure_deletes(namespace);
+        self.require_deletes(namespace)?;
         let mut found = HashSet::new();
         if ids.is_empty() {
             return Ok(found);
@@ -3165,6 +3175,9 @@ impl Indexer {
         vector_index: Option<kosha_segment::VectorCompactionMode>,
         after_plan: impl FnOnce(),
     ) -> Result<CompactResult, KoshaError> {
+        // Merging without the inputs' deletes would bring deleted
+        // documents back in the merged segment.
+        self.require_deletes(namespace)?;
         let handle = self.ns_handle(namespace);
         let _compact_guard = handle.compact.lock().unwrap();
 
@@ -3636,6 +3649,13 @@ impl Indexer {
             }
         }
         let version = manifest.version;
+        if pending {
+            // Before the unloaded manifest is visible: a reader that sees
+            // it must load its deletes, never read it without them.
+            handle
+                .deletes_pending
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         self.install_manifest(namespace, manifest);
         let state = handle.state.lock().unwrap();
         if state.known && state.manifest.version == version {
@@ -10122,6 +10142,11 @@ mod tests {
         failing.restore_manifest_unloaded(ns.clone(), published);
         assert!(failing.load_deletes(&ns).is_err());
         assert!(failing.prepare_publication(&ns).is_err());
+        // Nor answers from, or merges, segments without their deletes.
+        assert!(failing
+            .existing_ids(&ns, &[DocumentId("d0".into())])
+            .is_err());
+        assert!(failing.compact_namespace(&ns).is_err());
         assert_eq!(failing.namespaces_with_deletes_unloaded(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
