@@ -393,11 +393,12 @@ impl WalReader {
 
     /// Read this namespace's records in `(after, through]`, in LSN order.
     /// Only use a manifest checkpoint as `after` if its origin matches
-    /// [`Self::origin`]. An object reclaimed after the listing is skipped
-    /// (see [`read_listed`]): reclamation only deletes records at or below
-    /// every checkpoint in it, so it held none of this namespace's records
-    /// past a current `after`. An object missing above the reclamation mark
-    /// is an error.
+    /// [`Self::origin`]. An object deleted after the listing at or below the
+    /// reclamation mark is treated as reclaimed and skipped (see
+    /// [`read_listed`]): the writer deletes an object only once every
+    /// namespace in it is checkpointed past its records there, so it held
+    /// none of this namespace's records past a current `after`. One missing
+    /// above the mark is an error.
     ///
     /// This is not a publication fence. The caller must still coordinate
     /// with competing indexers and namespace deletion before committing.
@@ -547,10 +548,13 @@ fn read_origin(store: &dyn WalStore) -> Result<Option<String>, KoshaError> {
         .transpose()
 }
 
-/// The stream's `sequence` meta entry, 0 when absent. Every deletion of a
-/// group object (`clear_through`, `discard_namespace`, `clear`, and the
-/// discarded-only objects `open` removes) durably raises it to at least the
-/// object's key first, and it never regresses.
+/// The stream's `sequence` meta entry, 0 when absent: the writer's highest
+/// assigned LSN as of its last reclamation. It is one value for the whole
+/// stream and is NOT a consumed mark: objects nobody has indexed yet sit
+/// below it too. Its only guarantee is that every deletion of a group object
+/// (`clear_through`, `discard_namespace`, `clear`, and the discarded-only
+/// objects `open` removes) durably raises it to at least the object's key
+/// first.
 fn read_sequence(store: &dyn WalStore) -> Result<u64, KoshaError> {
     Ok(store
         .read_meta("sequence")?
@@ -571,13 +575,19 @@ fn is_not_found(error: &KoshaError) -> bool {
 /// reader of a stream that is not its writer must use this, not
 /// [`WalStore::read`]: the writer reclaims objects concurrently.
 ///
-/// Returns `Ok(None)` when the object was reclaimed after the listing: it is
-/// gone and its key is at or below the `sequence` high-water mark, read
-/// after the miss so it reflects the delete that caused it. A reclaimed
-/// object held only records every namespace in it had checkpointed (or a
-/// deleted namespace's), so it holds nothing a reader still has to apply.
-/// An object that vanished above the mark was not deleted by reclamation
-/// (records may be lost) and stays an error.
+/// Returns `Ok(None)` when the object is gone and its key is at or below the
+/// `sequence` reclamation mark (read after the miss, so it reflects the
+/// delete that caused it): it is treated as reclaimed. That is safe because
+/// only the stream's writer deletes group objects, and reclamation
+/// (`clear_through`) deletes only objects whose every namespace is
+/// checkpointed past its records there (or `discard_namespace`, a deleted
+/// namespace's): such an object holds nothing a reader still has to apply.
+/// The mark does not prove the object was consumed; an object deleted
+/// out-of-band below it is indistinguishable and is skipped too.
+///
+/// An object missing above the mark cannot have been deleted by the writer
+/// and stays an error. That guard is narrow: it covers only objects written
+/// since the writer's last reclamation.
 pub fn read_listed(store: &dyn WalStore, key: u64) -> Result<Option<Vec<u8>>, KoshaError> {
     let error = match store.read(key) {
         Ok(bytes) => return Ok(Some(bytes)),
@@ -587,11 +597,14 @@ pub fn read_listed(store: &dyn WalStore, key: u64) -> Result<Option<Vec<u8>>, Ko
     let high = read_sequence(store)?;
     if key > high {
         return Err(KoshaError::NotFound(format!(
-            "{error}: vanished above the WAL reclamation high-water mark {high}, so it was \
-             not reclaimed; its records may be lost"
+            "{error}: vanished above the WAL reclamation mark {high}, so the writer did not \
+             delete it; its records may be lost"
         )));
     }
-    println!("WAL object {key} was reclaimed after listing (sequence {high}): already consumed");
+    println!(
+        "WAL object {key} deleted after listing, at or below reclamation mark {high}; \
+         treated as reclaimed"
+    );
     Ok(None)
 }
 
