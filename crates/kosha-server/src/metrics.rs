@@ -383,6 +383,9 @@ pub(crate) struct Scrape {
     pub memory: crate::memory::MemoryStats,
     /// Namespaces waiting for a background flush worker (#785).
     pub flush_queue_depth: u64,
+    /// Seconds each namespace's publication trails this writer's
+    /// acknowledged writes (0 when caught up). See `publish_lag`.
+    pub publication_lag: Vec<(String, f64)>,
 }
 
 /// Encodes the latest [`Scrape`]. Counters only move forward (`fetch_max`)
@@ -410,6 +413,7 @@ struct ScrapeCollector {
     /// Export `kosha_namespace_segments` by namespace.
     namespace_labels: bool,
     flush_queue_depth: AtomicU64,
+    publication_lag: Mutex<Vec<(String, f64)>>,
 }
 
 impl ScrapeCollector {
@@ -419,6 +423,10 @@ impl ScrapeCollector {
             .namespace_segments
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = s.namespace_segments.clone();
+        *self
+            .publication_lag
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = s.publication_lag.clone();
         *self.memory.lock().unwrap_or_else(|e| e.into_inner()) = s.memory;
         self.queue_depth
             .store(s.search_queue_depth, Ordering::Relaxed);
@@ -648,6 +656,32 @@ impl Collector for ScrapeCollector {
                     MetricType::Gauge,
                     *n,
                 )?;
+            }
+        }
+        let lag = self
+            .publication_lag
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let max_lag = ConstGauge::new(lag.iter().map(|(_, s)| *s).fold(0.0, f64::max));
+        max_lag.encode(encoder.encode_descriptor(
+            "kosha_publication_lag_seconds_max",
+            "Age of the oldest change this writer acknowledged but has not published, over \
+             its namespaces (0 when every namespace is caught up).",
+            None,
+            max_lag.metric_type(),
+        )?)?;
+        if self.namespace_labels {
+            let mut family = encoder.encode_descriptor(
+                "kosha_namespace_publication_lag_seconds",
+                "Age of the oldest change of each namespace this writer acknowledged but has \
+                 not published.",
+                None,
+                MetricType::Gauge,
+            )?;
+            for (namespace, seconds) in &lag {
+                let labels = [("namespace", namespace.as_str())];
+                ConstGauge::new(*seconds).encode(family.encode_family(&labels)?)?;
             }
         }
         let mut family = encoder.encode_descriptor(
@@ -1190,6 +1224,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             namespace_segments: vec![("t/a".into(), 3), ("t/b".into(), 7)],
+            publication_lag: vec![("t/a".into(), 0.0), ("t/b".into(), 2.5)],
             memory: crate::memory::MemoryStats {
                 allocated: 100,
                 active: 200,
@@ -1528,7 +1563,8 @@ pub(crate) mod tests {
         assert!(samples
             .iter()
             .filter(|s| !s.name.starts_with("kosha_search_requests")
-                && s.name != "kosha_namespace_segments")
+                && s.name != "kosha_namespace_segments"
+                && s.name != "kosha_namespace_publication_lag_seconds")
             .all(|s| !s.labels.contains_key("namespace")));
         assert_eq!(
             value(
@@ -1537,6 +1573,14 @@ pub(crate) mod tests {
                 &[("namespace", "t/b")]
             ),
             Some(7.0)
+        );
+        assert_eq!(
+            value(
+                &samples,
+                "kosha_namespace_publication_lag_seconds",
+                &[("namespace", "t/b")]
+            ),
+            Some(2.5)
         );
     }
 
@@ -1549,6 +1593,13 @@ pub(crate) mod tests {
             Some(7.0)
         );
         assert!(samples.iter().all(|s| s.name != "kosha_namespace_segments"));
+        assert_eq!(
+            value(&samples, "kosha_publication_lag_seconds_max", &[]),
+            Some(2.5)
+        );
+        assert!(samples
+            .iter()
+            .all(|s| s.name != "kosha_namespace_publication_lag_seconds"));
     }
 
     #[test]

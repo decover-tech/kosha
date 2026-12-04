@@ -19,10 +19,17 @@
 //! synchronously, as before, so a loader that outruns the workers slows
 //! down instead of growing the buffer until `KOSHA_MAX_UNINDEXED_*` refuses
 //! it.
+//!
+//! A worker never waits on a namespace another thread is publishing (a
+//! write, `/flush`, a compaction): it puts the namespace back with
+//! [`FlushQueue::defer`] and moves on, so one namespace's long publication
+//! cannot take the workers every other namespace needs (publish wedge,
+//! 12-03).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::Instant;
 
 use kosha_core::NamespaceId;
 
@@ -63,6 +70,28 @@ struct Queued {
     publish_only: HashSet<NamespaceId>,
     /// Namespaces a worker is flushing now.
     running: HashSet<NamespaceId>,
+    /// Passes put back because another thread was publishing the
+    /// namespace, queued again at the instant given ([`FlushQueue::defer`]).
+    deferred: HashMap<NamespaceId, (Pass, Instant)>,
+}
+
+impl Queued {
+    /// Queue `pass` of `namespace` unless a pass of it is already waiting;
+    /// a flush replaces a waiting publish-only pass, never the reverse.
+    /// Whether it was newly queued.
+    fn enqueue(&mut self, namespace: &NamespaceId, pass: Pass) -> bool {
+        if pass == Pass::Flush {
+            self.publish_only.remove(namespace);
+        }
+        if !self.members.insert(namespace.clone()) {
+            return false;
+        }
+        if pass == Pass::Publish {
+            self.publish_only.insert(namespace.clone());
+        }
+        self.order.push_back(namespace.clone());
+        true
+    }
 }
 
 /// What a worker does with a namespace it pops.
@@ -91,11 +120,7 @@ impl FlushQueue {
     /// Queue a flush of `namespace` unless one is already waiting. A
     /// waiting publish-only pass becomes a flush.
     pub(crate) fn push(&self, namespace: &NamespaceId) {
-        let mut queued = self.queue.lock().unwrap();
-        queued.publish_only.remove(namespace);
-        if queued.members.insert(namespace.clone()) {
-            queued.order.push_back(namespace.clone());
-            drop(queued);
+        if self.queue.lock().unwrap().enqueue(namespace, Pass::Flush) {
             self.ready.notify_one();
         }
     }
@@ -103,13 +128,29 @@ impl FlushQueue {
     /// Queue a publish-only pass of `namespace` ([`Pass::Publish`]) unless
     /// a pass of it is already waiting: a waiting flush publishes too.
     pub(crate) fn push_publish(&self, namespace: &NamespaceId) {
-        let mut queued = self.queue.lock().unwrap();
-        if queued.members.insert(namespace.clone()) {
-            queued.publish_only.insert(namespace.clone());
-            queued.order.push_back(namespace.clone());
-            drop(queued);
+        if self.queue.lock().unwrap().enqueue(namespace, Pass::Publish) {
             self.ready.notify_one();
         }
+    }
+
+    /// Queue `pass` of `namespace` again at `at`, for a worker that found
+    /// another thread publishing it: the worker moves on to other
+    /// namespaces instead of waiting out that publication, and nobody spins
+    /// on it meanwhile. A deferral already waiting keeps the earlier time
+    /// and the larger pass.
+    pub(crate) fn defer(&self, namespace: &NamespaceId, pass: Pass, at: Instant) {
+        let mut queued = self.queue.lock().unwrap();
+        let entry = queued
+            .deferred
+            .entry(namespace.clone())
+            .or_insert((pass, at));
+        entry.1 = entry.1.min(at);
+        if pass == Pass::Flush {
+            entry.0 = Pass::Flush;
+        }
+        drop(queued);
+        // A worker waiting on an empty queue recomputes its timeout.
+        self.ready.notify_all();
     }
 
     /// The oldest queued namespace no worker is flushing, claimed for the
@@ -118,6 +159,17 @@ impl FlushQueue {
     pub(crate) fn pop(&self) -> (NamespaceId, Pass) {
         let mut queued = self.queue.lock().unwrap();
         loop {
+            let now = Instant::now();
+            let due: Vec<(NamespaceId, Pass)> = queued
+                .deferred
+                .iter()
+                .filter(|(_, (_, at))| *at <= now)
+                .map(|(ns, (pass, _))| (ns.clone(), *pass))
+                .collect();
+            for (namespace, pass) in due {
+                queued.deferred.remove(&namespace);
+                queued.enqueue(&namespace, pass);
+            }
             let running = &queued.running;
             if let Some(i) = queued.order.iter().position(|ns| !running.contains(ns)) {
                 let namespace = queued.order.remove(i).expect("index in range");
@@ -130,7 +182,15 @@ impl FlushQueue {
                 queued.running.insert(namespace.clone());
                 return (namespace, pass);
             }
-            queued = self.ready.wait(queued).unwrap();
+            queued = match queued.deferred.values().map(|(_, at)| *at).min() {
+                Some(at) => {
+                    self.ready
+                        .wait_timeout(queued, at.saturating_duration_since(now))
+                        .unwrap()
+                        .0
+                }
+                None => self.ready.wait(queued).unwrap(),
+            };
         }
     }
 
@@ -141,16 +201,23 @@ impl FlushQueue {
         self.ready.notify_all();
     }
 
-    /// Namespaces waiting (`kosha_flush_queue_depth`).
+    /// Namespaces waiting (`kosha_flush_queue_depth`), deferred ones
+    /// included.
     pub(crate) fn len(&self) -> usize {
-        self.queue.lock().unwrap().order.len()
+        let queued = self.queue.lock().unwrap();
+        queued.order.len()
+            + queued
+                .deferred
+                .keys()
+                .filter(|ns| !queued.members.contains(*ns))
+                .count()
     }
 
-    /// Tests: nothing queued and no flush running.
+    /// Tests: nothing queued, deferred or running.
     #[cfg(test)]
     pub(crate) fn idle(&self) -> bool {
         let queued = self.queue.lock().unwrap();
-        queued.order.is_empty() && queued.running.is_empty()
+        queued.order.is_empty() && queued.running.is_empty() && queued.deferred.is_empty()
     }
 }
 
@@ -223,6 +290,39 @@ mod tests {
         assert_eq!(queue.len(), 1);
         queue.done(&a);
         assert_eq!(queue.pop(), (a.clone(), Pass::Publish));
+    }
+
+    /// Publish wedge (12-03): a worker that finds another thread publishing
+    /// a namespace puts it back for later instead of waiting on it, and the
+    /// queue hands out other namespaces meanwhile.
+    #[test]
+    fn a_deferred_namespace_waits_for_its_time_while_others_run() {
+        use std::time::Duration;
+        let queue = std::sync::Arc::new(FlushQueue::default());
+        let (a, b) = (NamespaceId("t/a".into()), NamespaceId("t/b".into()));
+        queue.push(&a);
+        assert_eq!(queue.pop(), (a.clone(), Pass::Flush));
+        let at = Instant::now() + Duration::from_millis(150);
+        queue.defer(&a, Pass::Publish, at);
+        queue.done(&a);
+        assert_eq!(queue.len(), 1);
+        queue.push(&b);
+        assert_eq!(queue.pop().0, b, "the deferred namespace is not due yet");
+        queue.done(&b);
+        let started = Instant::now();
+        assert_eq!(queue.pop(), (a.clone(), Pass::Publish));
+        assert!(Instant::now() >= at, "popped before its time");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        queue.done(&a);
+        assert!(queue.idle());
+
+        // A deferral merges with a waiting one: earlier time, larger pass.
+        let later = Instant::now() + Duration::from_secs(3600);
+        queue.defer(&a, Pass::Publish, later);
+        queue.defer(&a, Pass::Flush, Instant::now());
+        assert_eq!(queue.pop(), (a.clone(), Pass::Flush));
+        queue.done(&a);
+        assert!(queue.idle());
     }
 
     #[test]
