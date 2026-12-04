@@ -677,7 +677,7 @@ export interface components {
             top_k?: number;
         };
         KoshaServiceDeleteByQueryBody: {
-            /** @description Kosha-native filter (term/terms/range/bool/exists/geo_distance). */
+            /** @description Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...). */
             filter?: Record<string, unknown>;
             /** @description OpenSearch-style alias of `filter`. */
             query?: Record<string, unknown>;

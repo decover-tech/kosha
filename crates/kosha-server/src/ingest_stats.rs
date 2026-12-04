@@ -56,7 +56,7 @@ pub(crate) struct WriteMetrics {
     flush_pass: AtomicHistogram,
     flushed_segments: Counter,
     flushed_documents: Counter,
-    publish_phases: [AtomicHistogram; 3],
+    publish_phases: [AtomicHistogram; 4],
 }
 
 fn label(name: &'static str, value: &str) -> Vec<(&'static str, String)> {
@@ -126,11 +126,12 @@ impl WriteMetrics {
         let phases = Family::<Vec<(&'static str, String)>, AtomicHistogram>::default();
         registry.register(
             "kosha_publish_phase_seconds",
-            "Time of manifest publications that committed, by phase: upload, cas, total",
+            "Time of manifest publications that committed, by phase: upload_ahead, upload, cas, \
+             total",
             phases.clone(),
         );
-        let publish_phases =
-            ["upload", "cas", "total"].map(|p| phases.get_or_create(&label("phase", p)).clone());
+        let publish_phases = ["upload_ahead", "upload", "cas", "total"]
+            .map(|p| phases.get_or_create(&label("phase", p)).clone());
 
         Self {
             lib_stages,
@@ -185,16 +186,23 @@ impl IngestStats {
     }
 
     /// A publication of `namespace` committed a manifest of `segments`
-    /// segments.
+    /// segments: `ahead` uploading before the publication lock, `upload`
+    /// uploading the rest under it, `cas` committing.
     pub(crate) fn published(
         &self,
         namespace: &NamespaceId,
+        ahead: Duration,
         upload: Duration,
         cas: Duration,
         segments: usize,
     ) {
-        let total = upload + cas;
-        for (hist, d) in self.metrics.publish_phases.iter().zip([upload, cas, total]) {
+        let total = ahead + upload + cas;
+        for (hist, d) in self
+            .metrics
+            .publish_phases
+            .iter()
+            .zip([ahead, upload, cas, total])
+        {
             hist.observe_secs(d.as_secs_f64());
         }
         let ms = total.as_secs_f64() * 1e3;
@@ -286,8 +294,9 @@ mod tests {
         };
         stats.flush_pass(&ns, &pass);
         stats.flush_pass(&ns, &pass);
-        stats.published(&ns, Duration::from_millis(30), Duration::from_millis(20), 7);
-        stats.published(&ns, Duration::from_millis(5), Duration::from_millis(5), 9);
+        let ms = Duration::from_millis;
+        stats.published(&ns, ms(40), ms(30), ms(20), 7);
+        stats.published(&ns, ms(0), ms(5), ms(5), 9);
         let got = stats.namespace(&ns).unwrap();
         assert_eq!(got.flushes, 2);
         assert_eq!(got.flushed_segments, 4);
@@ -295,7 +304,10 @@ mod tests {
         assert_eq!(got.publishes, 2);
         assert_eq!(got.last_publish_segments, 9);
         assert!((got.last_publish_ms - 10.0).abs() < 1e-6);
-        assert!((got.max_publish_ms - 50.0).abs() < 1e-6);
+        assert!(
+            (got.max_publish_ms - 90.0).abs() < 1e-6,
+            "upload ahead counts"
+        );
         assert!(stats.namespace(&NamespaceId("b".into())).is_none());
     }
 
@@ -341,7 +353,7 @@ mod tests {
         assert!(text.contains("kosha_wal_group_records_total 3"));
         assert!(text.contains("kosha_wal_group_bytes_total 4096"));
         assert!(text.contains("kosha_wal_group_persist_seconds_count 2"));
-        for phase in ["upload", "cas", "total"] {
+        for phase in ["upload_ahead", "upload", "cas", "total"] {
             assert!(text.contains(&format!(
                 "kosha_publish_phase_seconds_count{{phase=\"{phase}\"}}"
             )));

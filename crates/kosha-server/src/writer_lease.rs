@@ -197,6 +197,20 @@ impl WriterLeases {
         self.held.lock().unwrap().contains_key(ns)
     }
 
+    /// Whether writes to `ns` may go ahead under a lease this process
+    /// already holds and that has not expired: always with leases off.
+    /// Takes nothing and asks no store.
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    pub(crate) fn holds_live(&self, ns: &NamespaceId) -> bool {
+        !self.enabled
+            || self
+                .held
+                .lock()
+                .unwrap()
+                .get(ns)
+                .is_some_and(|held| held.valid_until > Instant::now())
+    }
+
     /// The token this process last held for `ns`, if any (even if locally
     /// expired). Used during publication to detect a silent takeover + release
     /// by another holder while this process was paused (#254).

@@ -35,7 +35,7 @@ pub struct KoshaServiceDebugRecallBody {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceDeleteByQueryBody {
-    /// Kosha-native filter (term/terms/range/bool/exists/geo_distance).
+    /// Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<serde_json::Value>,
     /// OpenSearch-style alias of `filter`.

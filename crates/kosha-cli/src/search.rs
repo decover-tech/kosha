@@ -176,6 +176,7 @@ pub fn build_search_query(
                 key.field.clone(),
                 SortOrder {
                     order: key.order().to_string(),
+                    missing: None,
                 },
             )]),
         })

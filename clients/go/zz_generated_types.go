@@ -182,7 +182,7 @@ type KoshaServiceDebugRecallBody struct {
 
 // KoshaServiceDeleteByQueryBody defines model for KoshaServiceDeleteByQueryBody.
 type KoshaServiceDeleteByQueryBody struct {
-	// Filter Kosha-native filter (term/terms/range/bool/exists/geo_distance).
+	// Filter Kosha-native filter (term/terms/range/bool/exists/geo_distance/ids/contains_tokens/...).
 	Filter *map[string]interface{} `json:"filter,omitempty"`
 
 	// Query OpenSearch-style alias of `filter`.
