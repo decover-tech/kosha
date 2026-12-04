@@ -1553,6 +1553,19 @@ fn write_error(state: &AppState, ns: &NamespaceId, context: &str, error: &KoshaE
             .detail("reason", "segment_retired")
             .into_raw();
     }
+    if let KoshaError::WalUnavailable(_) = error {
+        // The object-store WAL did not take the write (S3 throttling, a
+        // timeout, or a group put before it failed): nothing was
+        // acknowledged, and writes are id-keyed, so the same retry is safe.
+        // One second is past an S3 SlowDown's usual back-off step.
+        return ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
+            .redact(format!(
+                "{context}: the write-ahead log could not store this write; retry"
+            ))
+            .detail("reason", "wal_unavailable")
+            .retry_after(Duration::from_secs(1))
+            .into_raw();
+    }
     api_error(ErrorCode::Internal, &format!("{context}: {error}"))
 }
 
@@ -15348,6 +15361,14 @@ fn search_error_response(e: &KoshaError) -> String {
                 .into_raw()
         }
         KoshaError::NotFound(_) => api_error(ErrorCode::NotFound, &e.to_string()),
+        // Searches do not write the WAL; should one surface, it is the
+        // write path's retryable 503.
+        KoshaError::WalUnavailable(_) => {
+            ApiError::new(ErrorCode::Unavailable, format!("search error: {e}"))
+                .redact("search error: the write-ahead log is unavailable; retry")
+                .detail("reason", "wal_unavailable")
+                .into_raw()
+        }
         // Internal I/O, serde and segment text (local paths among it) goes
         // to the log keyed by request id, never to the caller (ADR-350 §b).
         KoshaError::SegmentNotFound(_)
@@ -16887,6 +16908,25 @@ mod tests {
                     .is_ok_and(|(records, torn)| !torn && !records.is_empty())
             })
             .count()
+    }
+
+    /// A WAL group the object store did not take (S3 throttling, a timeout)
+    /// is a retryable 503 with `Retry-After`, not an internal error: nothing
+    /// was acknowledged and the same retry is safe.
+    #[test]
+    fn a_wal_put_failure_is_a_retryable_503() {
+        let bucket = kosha_write::object_wal::MemoryObjectBackend::new();
+        let control = shared_store();
+        let node = s3_wal_node(test_dir(), &bucket, &control);
+        bucket.fail_next_puts(1);
+        let response = handle_index(&index_body("t/ns", &["a"]), &node);
+        assert_eq!(status_of(&response), 503, "{response}");
+        let body = body_of(&response);
+        assert_eq!(body["details"]["reason"], "wal_unavailable", "{response}");
+        assert_eq!(body["retryable"], true, "{response}");
+        assert!(response.contains("retry-after: 1"), "{response}");
+        let retry = handle_index(&index_body("t/ns", &["a"]), &node);
+        assert!(retry.starts_with("HTTP/1.1 200"), "{retry}");
     }
 
     #[test]

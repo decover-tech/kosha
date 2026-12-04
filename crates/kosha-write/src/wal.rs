@@ -216,14 +216,17 @@ pub struct GroupCommitConfig {
     pub max_inflight_bytes: usize,
 }
 
-/// Default `max_inflight_groups`. A group stays in flight for one PUT
-/// (about 46 ms on S3 on staging 12-04: a 1-record write took 92 ms at p50
-/// while it waited for the PUT ahead of it and then its own). Under
-/// concurrent writes a group is cut every `max_delay` (2 ms), so 46 / 2 = 23
-/// slots let every group start its PUT as soon as it is cut instead of
-/// queueing behind the one in flight; 32 is the next power of two. A slot
-/// is used only while a write waits in it, so a quieter stream uses fewer.
-pub const DEFAULT_MAX_INFLIGHT_GROUPS: usize = 32;
+/// Default `max_inflight_groups`. With `D` slots a write that finds them
+/// all busy waits for the next one to free, on average `L / (2D)` for a PUT
+/// latency `L`, then for its own PUT; meanwhile writes gather into the
+/// group it will lead, so fewer slots mean bigger groups and fewer PUTs.
+/// `D = 1` is the old cost, up to two PUTs per acknowledgement; `D = 4`
+/// bounds the average slot wait to an eighth of a PUT (~6 ms at the 46 ms
+/// measured on S3, staging 12-04), and each further slot buys at most a
+/// few ms of that wait for many more, smaller PUTs. Large writes need
+/// bandwidth × PUT time in flight (see [`DEFAULT_MAX_INFLIGHT_BYTES`]):
+/// ~39 MB, i.e. four to six multi-MB groups, which four slots also cover.
+pub const DEFAULT_MAX_INFLIGHT_GROUPS: usize = 4;
 
 /// Default `max_inflight_bytes`: four full groups (4 × 16 MiB). Large
 /// writes need bandwidth × PUT time in flight: 20K chunks/s of 1536-d
@@ -231,6 +234,11 @@ pub const DEFAULT_MAX_INFLIGHT_GROUPS: usize = 32;
 /// ~8.5 KB) is ~170 MB/s, and a multi-MB group PUT took ~230 ms on staging
 /// 12-04 (1000 × 1536-d per request, p50 228 ms), so ~39 MB in flight.
 pub const DEFAULT_MAX_INFLIGHT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Upper bound of `max_inflight_bytes` and `max_bytes` (4 GiB each): a
+/// stopped writer's groups in flight then span at most 8 GiB / 28 B ≈ 307M
+/// LSNs, inside the [`EPOCH_LSN_GAP`] (2^32 ≈ 4.3G) a successor leaves.
+pub const MAX_WINDOW_BYTES: usize = 4 << 30;
 
 impl Default for GroupCommitConfig {
     fn default() -> Self {
@@ -263,7 +271,7 @@ impl GroupCommitConfig {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
         {
-            config.max_bytes = bytes.max(1);
+            config.max_bytes = bytes.clamp(1, MAX_WINDOW_BYTES);
         }
         if let Some(groups) = std::env::var("KOSHA_WAL_INFLIGHT_GROUPS")
             .ok()
@@ -275,7 +283,7 @@ impl GroupCommitConfig {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
         {
-            config.max_inflight_bytes = bytes.max(1);
+            config.max_inflight_bytes = bytes.clamp(1, MAX_WINDOW_BYTES);
         }
         if let Ok(raw) = std::env::var("KOSHA_WAL_COMPRESSION") {
             let v = raw.trim().to_ascii_lowercase();
@@ -450,18 +458,22 @@ const OPEN_SEAL_ATTEMPTS: usize = 16;
 
 /// Gap an opener leaves above everything it listed when the stream had a
 /// writer of an earlier epoch (`2^32` LSNs). That writer may still land
-/// groups it had in flight, at most `max_inflight_bytes` of frames of at
-/// least `FRAME_HEADER` bytes each, so at most 64 MiB / 28 B ≈ 2.4M LSNs
-/// past its newest listed object with the default (and ~38M at 1 GiB in
-/// flight); `2^32` leaves three orders of magnitude. Each restart adds
+/// groups it had in flight, at most `max_inflight_bytes` plus one group of
+/// frames of at least `FRAME_HEADER` bytes each: (64 + 16) MiB / 28 B ≈ 3M
+/// LSNs past its newest listed object with the defaults, and ≈ 307M at the
+/// [`MAX_WINDOW_BYTES`] caps, inside `2^32` with a margin of 14. Each restart adds
 /// `2^32` to the LSN, so the `i64` checkpoints in the control store
 /// overflow only after `2^31` restarts.
 const EPOCH_LSN_GAP: u64 = 1 << 32;
 
-/// Meta entry: a key below which every group of the stream is resolved;
-/// readers take no record at or above it. Absent on a stream no writer of
-/// this version has opened (one group in flight at a time).
-const FRONTIER_META: &str = "frontier";
+/// Meta entries `frontier-{epoch:020}`: a key below which every group of
+/// the stream is resolved, written by the writer of that epoch; readers
+/// take the newest epoch's and no record at or above it. One per epoch, so
+/// a stale writer's late write can never move the frontier a newer writer
+/// published backwards: readers ignore it.
+fn frontier_name(epoch: u64) -> String {
+    format!("frontier-{epoch:020}")
+}
 /// Key of the stream gate: a 4-byte object (the WAL magic alone) that
 /// every writer of this version puts when it opens the stream. Readers from
 /// before the frontier existed decode it as a torn group and fail the scan
@@ -510,8 +522,24 @@ fn read_sequence(store: &dyn WalStore) -> Result<u64, KoshaError> {
         .unwrap_or(0))
 }
 
-fn write_frontier(store: &dyn WalStore, frontier: u64) -> Result<(), KoshaError> {
-    store.write_meta(FRONTIER_META, frontier.to_string().as_bytes())
+fn write_frontier(store: &dyn WalStore, epoch: u64, frontier: u64) -> Result<(), KoshaError> {
+    store.write_meta(&frontier_name(epoch), frontier.to_string().as_bytes())
+}
+
+/// The frontier of the newest epoch that has written one. A newer epoch
+/// without one is a writer still opening the stream: it acknowledges
+/// nothing before it writes its own, so the previous epoch's still holds.
+fn read_frontier(store: &dyn WalStore) -> Result<Option<u64>, KoshaError> {
+    let mut newest = read_u64_meta(store, EPOCH_META)?.unwrap_or(0);
+    while store.read_meta(&epoch_name(newest + 1))?.is_some() {
+        newest += 1;
+    }
+    for epoch in (1..=newest).rev() {
+        if let Some(frontier) = read_u64_meta(store, &frontier_name(epoch))? {
+            return Ok(Some(frontier));
+        }
+    }
+    Ok(None)
 }
 
 /// Claim the next epoch of the stream: the lowest `meta/epoch-{n}` that does
@@ -547,24 +575,35 @@ fn claim_epoch(store: &dyn WalStore) -> Result<u64, KoshaError> {
     Ok(epoch)
 }
 
-/// List a stream for reading: its files and, when the stream has a
-/// frontier, the frontier. The frontier is read before the listing: every
-/// group below it was resolved then, so the listing holds every one of
-/// them that landed. A stream without one when the listing starts is read
-/// whole if it still has none after it (no writer that puts groups
-/// concurrently had opened it); one that gained it meanwhile is listed again.
+/// List a stream for reading: its files and the frontier to stop at, if
+/// any. The frontier is read before the listing: every group below it was
+/// resolved then, so the listing holds every one of them that landed.
+///
+/// The frontier counts only while the gate is listed. A writer of this
+/// version puts the gate before its first frontier and never removes it;
+/// a writer from before (a rollback) removes it and puts one group at a
+/// time, so its stream is read whole, past any frontier left behind. A
+/// gated stream without a frontier when the listing starts is read whole
+/// if it still has none after it (its writer acknowledges nothing before
+/// it writes one); one that gained it meanwhile is listed again.
 fn list_for_read(store: &dyn WalStore) -> Result<(Vec<u64>, Option<u64>), KoshaError> {
     for _ in 0..3 {
-        let frontier = read_u64_meta(store, FRONTIER_META)?;
-        let files = list_groups(store)?;
-        if frontier.is_some() || read_u64_meta(store, FRONTIER_META)?.is_none() {
+        let frontier = read_frontier(store)?;
+        let mut files = store.list()?;
+        let gated = files.contains(&GATE_KEY);
+        files.retain(|file| *file != GATE_KEY);
+        if !gated {
+            return Ok((files, None));
+        }
+        if frontier.is_some() || read_frontier(store)?.is_none() {
             return Ok((files, frontier));
         }
     }
     Err(std::io::Error::other("WAL frontier kept appearing during the listing; retry").into())
 }
 
-/// Writes `meta/frontier` on its own thread, so no write waits for it. One
+/// Writes this writer's `meta/frontier-{epoch}` on its own thread, so no
+/// write waits for it. One
 /// put at a time with the newest value, at most every
 /// [`FRONTIER_MIN_INTERVAL`]: a reader polls a stream about once a second
 /// (the indexer's default `KOSHA_INDEXER_WAL_POLL_MS`), so a frontier at most
@@ -577,6 +616,7 @@ struct FrontierPublisher {
 }
 
 struct FrontierState {
+    epoch: u64,
     desired: u64,
     published: u64,
     stop: bool,
@@ -587,9 +627,10 @@ struct FrontierState {
 const FRONTIER_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 impl FrontierPublisher {
-    fn start(store: Arc<dyn WalStore>, published: u64) -> Self {
+    fn start(store: Arc<dyn WalStore>, epoch: u64, published: u64) -> Self {
         let shared = Arc::new((
             Mutex::new(FrontierState {
+                epoch,
                 desired: published,
                 published,
                 stop: false,
@@ -619,9 +660,10 @@ impl FrontierPublisher {
                 if state.desired <= state.published {
                     return;
                 }
-                state.desired
+                (state.epoch, state.desired)
             };
-            let result = write_frontier(store.as_ref(), target);
+            let (epoch, target) = target;
+            let result = write_frontier(store.as_ref(), epoch, target);
             let mut state = lock.lock().unwrap();
             match result {
                 Ok(()) => {
@@ -652,8 +694,15 @@ impl FrontierPublisher {
             } else {
                 FRONTIER_MIN_INTERVAL
             };
-            if !state.stop {
-                drop(wake.wait_timeout(state, pause).unwrap());
+            // Only a stop ends the pause early: a newer frontier waits for
+            // it, which is what bounds the rate.
+            let until = Instant::now() + pause;
+            while !state.stop {
+                let now = Instant::now();
+                if now >= until {
+                    break;
+                }
+                state = wake.wait_timeout(state, until - now).unwrap().0;
             }
         }
     }
@@ -730,11 +779,12 @@ const MAX_AMBIGUOUS_PUTS: usize = 8;
 ///   was in flight fails too, landed or not (their records were never
 ///   acknowledged, so a replay of them is the same at-least-once outcome as
 ///   a put whose reply was lost), and the next group takes a key past them.
-/// - **Readers stop at the frontier.** The `frontier` meta entry is a key
-///   below which every group is resolved; readers ([`WalReader`]) take no
-///   record at or above it, so they never index past a group whose put is
-///   still in flight. The writer advances it in the background
-///   ([`FrontierPublisher`]).
+/// - **Readers stop at the frontier.** The `frontier-{epoch}` meta entry is
+///   a key below which every group is resolved; readers ([`WalReader`])
+///   take the newest epoch's and no record at or above it, so they never
+///   index past a group whose put is still in flight, and a replaced
+///   writer's late write cannot move it backwards. The writer advances it
+///   in the background ([`FrontierPublisher`]).
 /// - **Epochs fence an old writer's later groups.** Every writer claims
 ///   epoch `n` (`meta/epoch-{n}`, create-if-absent) before it lists the
 ///   stream. A group put while another was in flight is acknowledged only
@@ -960,8 +1010,11 @@ impl WalWriter {
     /// panicking, for stores that can be briefly unavailable.
     pub fn open(
         store: Arc<dyn WalStore>,
-        config: GroupCommitConfig,
+        mut config: GroupCommitConfig,
     ) -> Result<(Self, RecoveredRecords), KoshaError> {
+        // Keep the `EPOCH_LSN_GAP` argument true whatever the caller set.
+        config.max_bytes = config.max_bytes.clamp(1, MAX_WINDOW_BYTES);
+        config.max_inflight_bytes = config.max_inflight_bytes.clamp(1, MAX_WINDOW_BYTES);
         if store.read_meta("origin")?.is_none() {
             store.create_meta("origin", uuid::Uuid::new_v4().to_string().as_bytes())?;
         }
@@ -1054,13 +1107,19 @@ impl WalWriter {
         let frontier = if conditional {
             // Readers may take everything listed above: every group of an
             // earlier writer is resolved or will never be acknowledged.
-            write_frontier(store.as_ref(), next_key)?;
+            // The gate first: readers trust a frontier only while it is there.
             match store.append_batch(GATE_KEY, &GATE) {
                 Ok(()) => {}
                 Err(error) if is_conflict(&error) => {}
                 Err(error) => return Err(error),
             }
-            Some(FrontierPublisher::start(Arc::clone(&store), next_key))
+            let epoch = epoch.expect("a conditional store claims an epoch");
+            write_frontier(store.as_ref(), epoch, next_key)?;
+            Some(FrontierPublisher::start(
+                Arc::clone(&store),
+                epoch,
+                next_key,
+            ))
         } else {
             None
         };
@@ -1422,6 +1481,15 @@ impl WalWriter {
         loop {
             if lsn <= state.resolved_through {
                 return match state.failed.remove(&lsn) {
+                    // An object-store group that did not land, or whose
+                    // earlier group did not: transient, a retry is safe. A
+                    // fenced writer (`AlreadyExists`) stays an I/O error.
+                    Some((kind, message))
+                        if self.store.conditional()
+                            && kind != std::io::ErrorKind::AlreadyExists =>
+                    {
+                        Err(KoshaError::WalUnavailable(message))
+                    }
                     Some((kind, message)) => Err(std::io::Error::new(kind, message).into()),
                     None => Ok(lsn),
                 };
@@ -1447,7 +1515,12 @@ impl WalWriter {
         &'a self,
         mut state: MutexGuard<'a, WriterState>,
     ) -> MutexGuard<'a, WriterState> {
-        if state.last_group_len > 1 && !self.config.max_delay.is_zero() {
+        // Gather while writes are evidently concurrent: the last group held
+        // several, or another group is in flight (so this one would wait
+        // for it to resolve anyway). A lone writer never waits.
+        if (state.last_group_len > 1 || !state.window.is_empty())
+            && !self.config.max_delay.is_zero()
+        {
             let deadline = Instant::now() + self.config.max_delay;
             while state.pending_bytes < self.config.max_bytes {
                 let now = Instant::now();

@@ -13,9 +13,10 @@
 //!   checkpoints its predecessor published.
 //! - `meta/sequence`: the LSN high-water mark, written before reclaimed
 //!   objects are deleted so their LSNs are never reused.
-//! - `meta/frontier`: a key below which every group is resolved. Several
-//!   groups are put at once, so a later one can land first; readers take
-//!   nothing at or past the frontier.
+//! - `meta/frontier-{epoch:020}`: a key below which every group is
+//!   resolved, one per writer epoch. Several groups are put at once, so a
+//!   later one can land first; readers take nothing at or past the newest
+//!   epoch's frontier, and trust it only while the gate (below) is listed.
 //! - `meta/epoch-{n:020}` (and the hint `meta/epoch`): claimed by each
 //!   writer process when it opens the stream, so an older one stops before
 //!   acknowledging a group the newer one did not list.
@@ -394,7 +395,7 @@ impl MemoryObjectBackend {
         // The writer puts `meta/frontier` from a background thread at times
         // a test does not control; injected faults are for the calls a test
         // makes happen, so the frontier never consumes one.
-        let take = |counter: &AtomicUsize| !key.ends_with("/meta/frontier") && Self::take(counter);
+        let take = |counter: &AtomicUsize| !key.contains("/meta/frontier-") && Self::take(counter);
         if take(&self.inner.fail_puts) {
             return Err(std::io::Error::other("injected object store put failure").into());
         }
@@ -575,7 +576,10 @@ mod tests {
         // group above goes first, so it cannot land after this one.)
         writer.sync_frontier().unwrap();
         stream
-            .write_meta("frontier", (lsn + 1).to_string().as_bytes())
+            .write_meta(
+                &format!("frontier-{:020}", 1),
+                (lsn + 1).to_string().as_bytes(),
+            )
             .unwrap();
         let reader = WalReader::open(stream.clone()).unwrap().unwrap();
         assert!(matches!(
@@ -1297,5 +1301,164 @@ mod tests {
 
     fn decoded(bytes: &[u8], key: u64) -> (Vec<(u64, WalRecord)>, bool) {
         crate::wal::decode_wal_file(bytes, key).unwrap()
+    }
+
+    /// Counts `meta/frontier-*` puts and can slow them down.
+    #[derive(Debug, Clone)]
+    struct SlowFrontier {
+        inner: MemoryObjectBackend,
+        frontier_puts: Arc<AtomicUsize>,
+        delay_ms: u64,
+    }
+
+    impl WalObjectBackend for SlowFrontier {
+        fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+            self.inner.put_if_absent(key, bytes)
+        }
+        fn put(&self, key: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+            if key.contains("/meta/frontier-") {
+                self.frontier_puts.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(self.delay_ms));
+            }
+            self.inner.put(key, bytes)
+        }
+        fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KoshaError> {
+            self.inner.get(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>, KoshaError> {
+            self.inner.list(prefix)
+        }
+        fn delete(&self, keys: &[String]) -> Result<(), KoshaError> {
+            self.inner.delete(keys)
+        }
+    }
+
+    fn slow_frontier(
+        backend: &MemoryObjectBackend,
+        delay_ms: u64,
+    ) -> (SlowFrontier, Arc<dyn WalStore>) {
+        let slow = SlowFrontier {
+            inner: backend.clone(),
+            frontier_puts: Arc::default(),
+            delay_ms,
+        };
+        let store = Arc::new(ObjectWalStore::new(Arc::new(slow.clone()), "ingest-0").unwrap());
+        (slow, store)
+    }
+
+    /// Review repro: a write every ~2 ms must not put the frontier more
+    /// than once per `FRONTIER_MIN_INTERVAL` (100 ms).
+    #[test]
+    fn frontier_puts_stay_within_their_rate_bound() {
+        let backend = MemoryObjectBackend::new();
+        let (slow, stream) = slow_frontier(&backend, 5);
+        let (writer, _) = WalWriter::open(stream, GroupCommitConfig::default()).unwrap();
+        let before = slow.frontier_puts.load(Ordering::SeqCst);
+        let start = std::time::Instant::now();
+        for i in 0..200 {
+            writer.append(&ns(), &[doc(&format!("d{i}"))]).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let secs = start.elapsed().as_secs_f64();
+        let puts = slow.frontier_puts.load(Ordering::SeqCst) - before;
+        assert!(
+            puts as f64 <= secs / 0.1 + 2.0,
+            "{puts} frontier puts in {secs:.2} s"
+        );
+    }
+
+    /// Review repro: a replaced writer's frontier put that lands late (here
+    /// 300 ms) must not hide what its replacement acknowledged, even with
+    /// no further write to correct it.
+    #[test]
+    fn an_old_writers_late_frontier_never_hides_a_new_writers_ack() {
+        let backend = MemoryObjectBackend::new();
+        let (_, old_store) = slow_frontier(&backend, 300);
+        let (old, _) = WalWriter::open(old_store, GroupCommitConfig::default()).unwrap();
+        old.append(&ns(), &[doc("a")]).unwrap();
+        // The old writer's frontier put for `a` is in flight.
+        std::thread::sleep(Duration::from_millis(20));
+        let (new, recovered) = open(&backend);
+        assert_eq!(recovered, vec!["a"]);
+        new.append(&ns(), &[doc("c")]).unwrap();
+        new.sync_frontier().unwrap();
+        let stream = store(&backend, "ingest-0");
+        assert_eq!(tail_ids(&stream), ["a", "c"]);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            tail_ids(&stream),
+            ["a", "c"],
+            "acked `c` hidden after the old writer's late frontier put"
+        );
+        drop((old, new));
+    }
+
+    /// Review repro: the same, when the old writer's publisher has a newer
+    /// value waiting out its pause as its replacement opens.
+    #[test]
+    fn an_old_writers_pending_frontier_never_hides_a_new_writers_ack() {
+        let backend = MemoryObjectBackend::new();
+        let (old, _) = open(&backend);
+        old.append(&ns(), &[doc("a")]).unwrap();
+        old.append(&ns(), &[doc("b")]).unwrap();
+        let (new, recovered) = open(&backend);
+        assert_eq!(recovered, vec!["a", "b"]);
+        new.append(&ns(), &[doc("c")]).unwrap();
+        new.sync_frontier().unwrap();
+        let stream = store(&backend, "ingest-0");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(tail_ids(&stream), ["a", "b", "c"]);
+        drop((old, new));
+    }
+
+    /// A rollback to a writer from before the frontier removes the gate and
+    /// writes one group at a time past any frontier left behind: readers
+    /// then read the stream whole instead of stopping at the stale frontier.
+    #[test]
+    fn without_the_gate_readers_ignore_a_stale_frontier() {
+        let backend = MemoryObjectBackend::new();
+        let (writer, _) = open(&backend);
+        writer.append(&ns(), &[doc("a")]).unwrap();
+        writer.sync_frontier().unwrap();
+        drop(writer);
+        let stream = store(&backend, "ingest-0");
+        // What the older writer does on open, then a group of its own far
+        // above the frontier (its LSNs continue past the gate's key).
+        stream.delete(&[crate::wal::GATE_KEY]).unwrap();
+        let lsn = (1u64 << 62) + 1;
+        stream
+            .append_batch(
+                lsn,
+                &encode_wal_file(&[(lsn, WalRecord::new(ns(), vec![doc("old")]))]),
+            )
+            .unwrap();
+        assert_eq!(tail_ids(&stream), ["a", "old"]);
+    }
+
+    /// While another group is in flight, the next leader gathers for the
+    /// group-commit window instead of putting each record alone.
+    #[test]
+    fn records_queued_behind_a_group_in_flight_share_one_put() {
+        let backend = MemoryObjectBackend::new();
+        let gated = GatedBackend::new(&backend);
+        let config = GroupCommitConfig {
+            max_delay: Duration::from_millis(200),
+            ..GroupCommitConfig::default()
+        };
+        let (writer, _) = WalWriter::open(gated_store(&gated), config).unwrap();
+        let writer = Arc::new(writer);
+        let (sender, acks) = std::sync::mpsc::channel();
+        gated.hold_next_group();
+        append_async(&writer, "first", &sender);
+        gated.wait_until_holding();
+        for id in ["b", "c", "d"] {
+            append_async(&writer, id, &sender);
+        }
+        wait_for_objects(&backend, 1);
+        gated.release(true);
+        for _ in 0..4 {
+            acks.recv().unwrap().1.unwrap();
+        }
+        assert_eq!(bin_objects(&backend), 2, "b, c and d went in one group");
     }
 }

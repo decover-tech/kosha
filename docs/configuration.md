@@ -988,11 +988,15 @@ the manifest: a write that takes the namespace past a flush trigger hands it to 
 worker (`KOSHA_FLUSH_WORKERS`), so concurrent writes no longer queue behind a publication. Concurrent writes share that PUT,
 whether they go to one namespace or to many. Each WAL stripe puts up to `KOSHA_WAL_INFLIGHT_GROUPS`
 groups at once (`KOSHA_WAL_INFLIGHT_BYTES` of frames), so a write that arrives while a PUT is in
-flight starts the next group's PUT instead of waiting for it. Groups are still acknowledged in log
-order: a group is acknowledged only once it and every group put before it have landed, and when one
-fails, every group put while it was in flight fails too. An acknowledgement therefore takes about one
-PUT round trip, plus one small GET when another group was in flight (see "Several groups in flight"
+flight gathers with the writes around it (for `KOSHA_WAL_GROUP_COMMIT_MS`) and starts the next
+group's PUT instead of waiting for the one in flight. Groups are still acknowledged in log order: a
+group is acknowledged only once it and every group put before it have landed, and when one fails,
+every group put while it was in flight fails too. An acknowledgement therefore takes about one PUT
+round trip, plus one small GET when another group was in flight (see "Several groups in flight"
 below), and throughput grows with the number of concurrent writers, up to the 16 MiB group cut per PUT.
+A write whose group the object store did not take (S3 throttling or a timeout, or a group put before
+it failed) gets HTTP 503 `unavailable` with `reason: wal_unavailable` and `Retry-After: 1`: nothing
+was acknowledged, and the same retry is safe.
 
 **Several groups in flight.** One namespace always uses one stripe, and that stays so: a namespace's
 `wal_checkpoint` is one position in one stream, so its records cannot be split over two streams
@@ -1001,10 +1005,11 @@ which gives a hot namespace the same concurrency. Three rules keep a later group
 land before an earlier one's, from being read or acknowledged too soon (`WalWriter` in
 `crates/kosha-write/src/wal.rs`):
 
-- `_wal/{writer}/meta/frontier` is a key below which every group is resolved. Indexer pods read
-  nothing at or past it, so they never index (and checkpoint) past a group still being put. The ingest
-  pod advances it from a background thread, one small PUT at a time, at most every 100 ms; readers poll
-  once a second, so that delays nothing.
+- `_wal/{writer}/meta/frontier-{epoch}` is a key below which every group is resolved, one entry per
+  writer epoch (below). Indexer pods take the newest epoch's and read nothing at or past it, so they
+  never index (and checkpoint) past a group still being put, and a replaced pod's late write cannot
+  move it backwards. The ingest pod advances it from a background thread, one small PUT at a time, at
+  most every 100 ms (10 PUTs/s per stripe); readers poll once a second, so that delays nothing.
 - Every ingest process claims `_wal/{writer}/meta/epoch-{n}` (create-if-absent) when it opens the
   stream, before listing it, and starts its LSNs 2^32 above what it listed. A group put while another
   was in flight is acknowledged only after a GET of `meta/epoch-{n+1}`, started after the group
@@ -1012,7 +1017,12 @@ land before an earlier one's, from being read or acknowledged too soon (`WalWrit
 - A group put alone is fenced by its key, as before: an opener also puts an empty object at the key
   right after the newest object it listed, which is where the previous pod puts its next lone group.
 
-Readers of a stream that has no `meta/frontier` (written before this change) read it whole, as before.
+Readers trust a frontier only while the stream's gate (below) is listed, and read a stream without
+it whole, as before this change.
+
+Reader cost: each indexer poll reads the epoch hint and probes one epoch and one frontier entry (3
+small GETs per stripe) on top of the listing and the GET of every group object below the frontier
+that it already did.
 
 **Upgrades and rollbacks.** An indexer pod from before this change does not know the frontier and
 could index a later group past an earlier one still being put. So an ingest pod of this version also
@@ -1020,7 +1030,10 @@ puts a 4-byte object at key `2^62` (`GATE_KEY`) when it opens the stream; older 
 a torn group and fail every scan (`WARN: WAL indexer: failed to scan WAL stream`) until they are
 upgraded, so during a rollout indexing pauses instead of losing records. Rolling ingest back is safe:
 the older writer removes the object as a torn tail (keeping a copy under `_wal/{writer}/torn/`) and
-continues its LSNs above `2^62`.
+continues its LSNs above `2^62`; with the gate gone, upgraded indexers read its stream whole.
+
+`meta/epoch-{n}` entries (a few bytes, one per ingest process start) are kept: an old process is
+fenced by its successor's entry, so deleting one could let a stale process acknowledge again.
 
 Recommended settings for the ingest pod during a bulk load:
 
@@ -1055,8 +1068,8 @@ Read in `GroupCommitConfig::from_env` (`crates/kosha-write/src/wal.rs`).
 | --- | --- | --- | --- |
 | `KOSHA_WAL_GROUP_COMMIT_MS` | How long a commit waits for more records once concurrent writers are seen; `0` commits when the previous fsync (or PUT) ends. A single writer never waits. Writers to one namespace share commits too (#785) | `2` | milliseconds |
 | `KOSHA_WAL_GROUP_COMMIT_BYTES` | Size at which a commit group is cut | `16777216` (16 MiB) | bytes |
-| `KOSHA_WAL_INFLIGHT_GROUPS` | `KOSHA_WAL_MODE=s3`: groups each stripe puts at once (clamped to 1..=1024); `1` puts one group at a time. A group stays in flight one PUT (~46 ms on staging) and under concurrent writes one is cut every `KOSHA_WAL_GROUP_COMMIT_MS` (2 ms), so ~23 slots keep every group from queueing behind another; 32 rounds that up. A slot is used only while a write waits in it. The local WAL always commits one group at a time | `32` | groups |
-| `KOSHA_WAL_INFLIGHT_BYTES` | `KOSHA_WAL_MODE=s3`: frame bytes each stripe has in flight (one more group may start below it, so the bound is this plus one group). Four 16 MiB groups: 20K chunks/s of 1536-d vectors is ~170 MB/s and a multi-MB group PUT took ~230 ms on staging, ~39 MB in flight. Each in-flight byte is held twice while its PUT runs (the frames and the SDK's request body) | `67108864` (64 MiB) | bytes |
+| `KOSHA_WAL_INFLIGHT_GROUPS` | `KOSHA_WAL_MODE=s3`: groups each stripe puts at once (clamped to 1..=1024); `1` puts one group at a time (up to two PUT round trips per acknowledgement). With `D` slots a write that finds them busy waits on average `PUT / (2D)` for one, gathering the writes behind it into its group meanwhile: `4` bounds that to an eighth of a PUT (~6 ms on S3) while keeping groups large, and covers the four to six multi-MB PUTs that 10–20K chunks/s need in flight. More slots buy a few ms for many more, smaller PUTs. The local WAL always commits one group at a time | `4` | groups |
+| `KOSHA_WAL_INFLIGHT_BYTES` | `KOSHA_WAL_MODE=s3`: frame bytes each stripe has in flight (one more group may start below it, so the bound is this plus one group). Four 16 MiB groups: 20K chunks/s of 1536-d vectors is ~170 MB/s and a multi-MB group PUT took ~230 ms on staging, ~39 MB in flight. Each in-flight byte is held twice while its PUT runs (the frames and the SDK's request body). Capped (with `KOSHA_WAL_GROUP_COMMIT_BYTES`) at 4 GiB, so a replaced writer's groups in flight fit inside the 2^32 LSNs its successor skips | `67108864` (64 MiB) | bytes |
 | `KOSHA_WAL_COMPRESSION` | WAL v4 frame compression (`zstd`, `zstd:<1-19>`, or `none`/`off`). Compresses on caller threads outside the commit lock and falls back to v3 when compression does not shrink a record (Phase V.2) | `zstd` (level 1) | enum |
 | `KOSHA_WAL_MODE` | `local` keeps the WAL on the ingest pod's disk; `s3` writes every group-commit file to S3 (create-if-absent) before acknowledging it (#236). `s3` needs **s3** and `KOSHA_S3_BUCKET` (`main.rs`) | `local` | enum |
 | `KOSHA_WAL_WRITER_ID` | `KOSHA_WAL_MODE=s3`: the writer stream, stored under `_wal/{id}/`. Give each ingest writer its own | `default` | string |

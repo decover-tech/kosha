@@ -6102,6 +6102,11 @@ pub enum KoshaError {
     ControlPlane(String),
     /// A manifest CAS hit a database error before it attempted to commit.
     ManifestCommitNotAttempted(String),
+    /// The object store did not take a write's WAL group (an S3 error,
+    /// timeout or throttling, or a group put before it failed). Nothing
+    /// was acknowledged; the write may or may not land (at-least-once), and
+    /// an identical retry is safe. Maps to HTTP 503 with `Retry-After`.
+    WalUnavailable(String),
     /// The request itself is malformed or out of range (e.g. BM25 `b`
     /// outside `[0, 1]`). A client error: maps to HTTP 400.
     InvalidQuery(String),
@@ -6136,6 +6141,7 @@ impl std::fmt::Display for KoshaError {
             Self::ControlPlane(msg) => write!(f, "control plane unavailable: {msg}"),
             Self::ManifestCommitNotAttempted(msg) => write!(f, "manifest commit not attempted: {msg}"),
             Self::InvalidQuery(msg) => write!(f, "invalid query: {msg}"),
+            Self::WalUnavailable(msg) => write!(f, "WAL write not durable: {msg}"),
             Self::Fenced { namespace, token, current } => write!(f,
                 "writer fenced for {}: presented fencing token {token}, current token {current}; \
                  another writer owns this namespace", namespace.0),
