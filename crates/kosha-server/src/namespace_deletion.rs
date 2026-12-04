@@ -249,6 +249,7 @@ impl AppState {
         parent: Option<&str>,
     ) -> Result<NamespaceDeleted, String> {
         let name = short_name(id);
+        let started = Instant::now();
         // No branch is created from (or deleted under) this namespace while it
         // goes (#208).
         let _lineage = self.branch_lock.lock().unwrap();
@@ -299,6 +300,7 @@ impl AppState {
         }
         let lock = self.publication_lock(id);
         let _guard = lock.lock().unwrap();
+        let locks_ms = started.elapsed().as_millis();
         let local_version = self.indexer.manifest_version(id);
         let request = NewDeletion::namespace(&id.0, namespace_tenant(&id.0), parent)
             .with_acks(self.deletion_requires_acks());
@@ -362,9 +364,14 @@ impl AppState {
         // Local segment files go while the writer still holds the namespace's
         // locks, so a write to the new incarnation cannot lose its fresh segment.
         let mut local_cleanup = Ok(());
+        let mut local_evict_ms = 0;
+        let phase = Instant::now();
         let dropped = self.indexer.drop_namespace(id, next_version, || {
+            let evicting = Instant::now();
             local_cleanup = self.cache.evict_prefix(&id.0);
+            local_evict_ms = evicting.elapsed().as_millis();
         });
+        let drop_ms = phase.elapsed().as_millis();
         match dropped {
             Ok(0) => {}
             Ok(shared) => println!(
@@ -392,26 +399,36 @@ impl AppState {
             );
             storage_error = Some(format!("local segment cleanup failed: {e}"));
         }
+        let phase = Instant::now();
         let (objects, remote_error) = self.reclaim_remote_prefix(&id.0);
+        let s3_erase_ms = phase.elapsed().as_millis();
         if let Some(e) = &remote_error {
             eprintln!("WARN: namespace {} deleted, but {e}", id.0);
         }
         let mut storage_error = storage_error.or(remote_error);
         // Its exports go with it, and the record counts them.
+        let phase = Instant::now();
         if let Some(e) = self.erase_exports_for(&record, || self.delete_namespace_exports(id)) {
             eprintln!("WARN: namespace {} deleted, but its exports: {e}", id.0);
             storage_error.get_or_insert(format!("deleting its exports failed: {e}"));
         }
+        let exports_ms = phase.elapsed().as_millis();
         let error = failure.clone().or_else(|| storage_error.clone());
         let record = self.note_deletion_attempt(&record, objects, error.as_deref());
+        // Where a DELETE's time went: waiting for the branch and publication
+        // locks, dropping the writer's state (which includes the local
+        // evict), the local evict alone, the S3 erase and the exports.
         println!(
             "namespace deleted: ns={} version={} segments={} next_version={next_version} \
-             s3_objects_deleted={objects} deletion={} state={}",
+             s3_objects_deleted={objects} deletion={} state={} ms={} locks_ms={locks_ms} \
+             drop_ms={drop_ms} local_evict_ms={local_evict_ms} s3_erase_ms={s3_erase_ms} \
+             exports_ms={exports_ms}",
             id.0,
             manifest.version,
             manifest.segments.len(),
             record.id,
-            record.state.as_str()
+            record.state.as_str(),
+            started.elapsed().as_millis()
         );
         if let Some(message) = failure {
             return Err(api_error(ErrorCode::Internal, &message));

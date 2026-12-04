@@ -17,11 +17,12 @@
 //! cold namespace larger than the cache cannot flush another tenant's warm
 //! working set below its floor.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use kosha_core::tenancy::{
     tenant_of_file_key, tenant_of_namespace, tenant_of_segment_dir, TenantCacheStats, TenantLedger,
@@ -134,49 +135,92 @@ impl Tracked {
 /// by scanning only that tenant's own keys — a tenant whose keys are all
 /// pinned (a cold hydration batch in progress) or all recent never makes
 /// every eviction walk the whole pod's list.
+///
+/// Every key carries the tick of its last touch; the orders are maps from
+/// tick to key, and `pos` maps each key back to its tick. Touching,
+/// removing and finding the keys under a directory are O(log n), where
+/// the lists this replaced scanned the whole order per key: forgetting a
+/// deleted namespace's D keys cost D x (tenant keys) string compares with
+/// every lookup on the pod waiting (stall-rebase, staging 12-03). Each key
+/// string is allocated once and shared by the three maps.
 #[derive(Default)]
 struct Recency {
-    /// Oldest-touched (front) to most-recently-touched (back).
-    all: VecDeque<String>,
+    /// Every key with the tick of its last touch, ordered by key, so the
+    /// keys under a directory are one range.
+    pos: BTreeMap<Arc<str>, u64>,
+    /// Oldest-touched (first) to most-recently-touched (last).
+    all: BTreeMap<u64, Arc<str>>,
     /// The same keys split by [`tenant_of_file_key`], in the same order.
-    by_tenant: HashMap<String, VecDeque<String>>,
+    by_tenant: HashMap<String, BTreeMap<u64, Arc<str>>>,
+    /// Tick of the latest touch.
+    clock: u64,
 }
 
 impl Recency {
-    fn from_order(order: VecDeque<String>) -> Self {
-        let mut by_tenant: HashMap<String, VecDeque<String>> = HashMap::new();
-        for key in &order {
+    /// `order` is oldest first; a key listed twice keeps its later place.
+    fn from_order(order: Vec<String>) -> Self {
+        let clock = order.len() as u64;
+        let pos: BTreeMap<Arc<str>, u64> = order
+            .into_iter()
+            .zip(1..)
+            .map(|(key, tick)| (Arc::from(key), tick))
+            .collect();
+        let all: BTreeMap<u64, Arc<str>> = pos.iter().map(|(k, t)| (*t, Arc::clone(k))).collect();
+        let mut by_tenant: HashMap<String, BTreeMap<u64, Arc<str>>> = HashMap::new();
+        for (tick, key) in &all {
             by_tenant
                 .entry(tenant_of_file_key(key).to_string())
                 .or_default()
-                .push_back(key.clone());
+                .insert(*tick, Arc::clone(key));
         }
         Self {
-            all: order,
+            pos,
+            all,
             by_tenant,
+            clock,
         }
     }
 
     /// Move `key` to the most-recently-used end (adding it if new).
     fn touch(&mut self, key: &str) {
-        remove_from(&mut self.all, key);
-        self.all.push_back(key.to_string());
-        let list = self
-            .by_tenant
-            .entry(tenant_of_file_key(key).to_string())
-            .or_default();
-        remove_from(list, key);
-        list.push_back(key.to_string());
+        self.clock += 1;
+        let tick = self.clock;
+        let tenant = tenant_of_file_key(key);
+        let key = match self.pos.get_mut(key) {
+            Some(at) => {
+                let prev = std::mem::replace(at, tick);
+                let key = self.all.remove(&prev).expect("recency: pos and all agree");
+                if let Some(list) = self.by_tenant.get_mut(tenant) {
+                    list.remove(&prev);
+                }
+                key
+            }
+            None => {
+                let key: Arc<str> = Arc::from(key);
+                self.pos.insert(Arc::clone(&key), tick);
+                key
+            }
+        };
+        self.all.insert(tick, Arc::clone(&key));
+        match self.by_tenant.get_mut(tenant) {
+            Some(list) => list.insert(tick, key),
+            None => self
+                .by_tenant
+                .entry(tenant.to_string())
+                .or_default()
+                .insert(tick, key),
+        };
     }
 
     /// Drop `key`; true when it was present.
     fn remove(&mut self, key: &str) -> bool {
-        if !remove_from(&mut self.all, key) {
+        let Some(tick) = self.pos.remove(key) else {
             return false;
-        }
+        };
+        self.all.remove(&tick);
         let tenant = tenant_of_file_key(key);
         if let Some(list) = self.by_tenant.get_mut(tenant) {
-            remove_from(list, key);
+            list.remove(&tick);
             if list.is_empty() {
                 self.by_tenant.remove(tenant);
             }
@@ -184,53 +228,54 @@ impl Recency {
         true
     }
 
-    /// Keep only the keys for which `keep` returns true.
-    fn retain(&mut self, mut keep: impl FnMut(&String) -> bool) {
-        let mut dropped = Vec::new();
-        self.all.retain(|k| {
-            let kept = keep(k);
-            if !kept {
-                dropped.push(k.clone());
-            }
-            kept
-        });
-        for key in dropped {
-            let tenant = tenant_of_file_key(&key);
-            if let Some(list) = self.by_tenant.get_mut(tenant) {
-                remove_from(list, &key);
-                if list.is_empty() {
-                    self.by_tenant.remove(tenant);
-                }
+    /// Up to `limit` keys that are `key` itself or under `key/`, in key
+    /// order, starting after `after` (a key an earlier call returned).
+    fn keys_under(&self, key: &str, after: Option<&str>, limit: usize) -> Vec<Arc<str>> {
+        let below = format!("{key}/");
+        let mut out = Vec::new();
+        if after.is_none() {
+            if let Some((exact, _)) = self.pos.get_key_value(key) {
+                out.push(Arc::clone(exact));
             }
         }
+        // `key` itself sorts before `key/`, and keys such as `key-2` sort
+        // between them, so the range starts at `key/` or past `after`.
+        let start = match after {
+            Some(after) if after >= below.as_str() => Bound::Excluded(after),
+            _ => Bound::Included(below.as_str()),
+        };
+        let room = limit.saturating_sub(out.len());
+        out.extend(
+            self.pos
+                .range::<str, _>((start, Bound::Unbounded))
+                .map(|(k, _)| k)
+                .take_while(|k| k.starts_with(&below))
+                .take(room)
+                .cloned(),
+        );
+        out
     }
 
     fn clear(&mut self) {
+        self.pos.clear();
         self.all.clear();
         self.by_tenant.clear();
     }
 
-    fn iter(&self) -> impl Iterator<Item = &String> {
-        self.all.iter()
+    fn iter(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.all.values()
     }
 
     /// `tenant`'s least recently used key that `pinned` does not hold.
-    fn oldest_unpinned_of(&self, tenant: &str, pinned: &HashMap<String, usize>) -> Option<&String> {
+    fn oldest_unpinned_of(
+        &self,
+        tenant: &str,
+        pinned: &HashMap<String, usize>,
+    ) -> Option<&Arc<str>> {
         self.by_tenant
             .get(tenant)?
-            .iter()
+            .values()
             .find(|k| !held(pinned, k))
-    }
-}
-
-/// Remove the first occurrence of `key` from `list`; true when found.
-fn remove_from(list: &mut VecDeque<String>, key: &str) -> bool {
-    match list.iter().position(|k| k == key) {
-        Some(pos) => {
-            list.remove(pos);
-            true
-        }
-        None => false,
     }
 }
 
@@ -326,6 +371,16 @@ impl Cache {
         shares: TenantShares,
     ) -> Self {
         kosha_core::create_dir_named(&cache_dir).unwrap_or_else(|e| panic!("disk cache: {e}"));
+        // Directories and files a removal moved aside (see `tombstone`)
+        // and a restart interrupted before they were unlinked. Whatever
+        // cannot be removed is found by the scan below and stays counted.
+        let tombstones = cache_dir.join(TOMBSTONES);
+        if let Err(e) = ignore_not_found(std::fs::remove_dir_all(&tombstones)) {
+            eprintln!(
+                "WARN: disk cache: removing leftover {} failed: {e}; what is left stays counted",
+                tombstones.display()
+            );
+        }
         let (recency, sizes) = Self::scan_existing(&cache_dir);
         let mut tracked = Tracked::default();
         let mut total_bytes = 0u64;
@@ -432,15 +487,21 @@ impl Cache {
             .pending_reads(key)
     }
 
-    /// Untrack keys the cache no longer holds, in every tenant's policy
-    /// state. Taken alone (no other cache lock held).
-    fn policy_forget(&self, remove: impl Fn(&str) -> bool) {
+    /// Untrack `keys`, which the cache no longer holds, in their tenants'
+    /// policy states: O(1) per key, never a walk of every entry. Taken
+    /// alone (no other cache lock held).
+    fn policy_forget<'k>(&self, keys: impl IntoIterator<Item = &'k str>) {
         if let Some(policies) = &self.policies {
             let mut policies = policies.lock().unwrap();
-            for state in policies.by_tenant.values_mut() {
-                state.forget(&remove);
+            for key in keys {
+                let tenant = tenant_of_file_key(key);
+                if let Some(state) = policies.by_tenant.get_mut(tenant) {
+                    state.forget_key(key);
+                    if state.is_empty() {
+                        policies.by_tenant.remove(tenant);
+                    }
+                }
             }
-            policies.by_tenant.retain(|_, state| !state.is_empty());
         }
     }
 
@@ -453,7 +514,7 @@ impl Cache {
     /// Walk pre-existing cache contents once at startup (e.g. a warm NVMe
     /// hostPath surviving a pod restart), oldest-modified first, so LRU order
     /// and the running size totals are correct from the very first request.
-    fn scan_existing(cache_dir: &Path) -> (VecDeque<String>, Vec<(String, u64)>) {
+    fn scan_existing(cache_dir: &Path) -> (Vec<String>, Vec<(String, u64)>) {
         fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, SystemTime, u64)>) {
             let Ok(read) = std::fs::read_dir(dir) else {
                 return;
@@ -590,7 +651,7 @@ impl Cache {
         // Each active tenant's least recently used unpinned key, from that
         // tenant's own list: the scan stops at its first unpinned key, and
         // a tenant with everything pinned costs only its own keys.
-        let oldest: HashMap<&str, &String> = usage
+        let oldest: HashMap<&str, &Arc<str>> = usage
             .iter()
             .filter_map(|(tenant, _)| {
                 recency
@@ -602,7 +663,7 @@ impl Cache {
         if let Some(tenant) = shares.pick_victim(max, &usage, |tenant| {
             oldest
                 .get(tenant)
-                .map(|key| tracked.sizes.get(key.as_str()).copied().unwrap_or(0))
+                .map(|key| tracked.sizes.get(&***key).copied().unwrap_or(0))
         }) {
             // #389: with an opt-in policy, the tenant's own SIEVE / S3-FIFO
             // state picks which of its files goes (its small queue sized
@@ -625,12 +686,15 @@ impl Cache {
                     }
                 }
             }
-            return oldest.get(tenant).map(|key| (*key).clone());
+            return oldest.get(tenant).map(|key| key.to_string());
         }
         // No tenant holding bytes has anything evictable: fall back to the
         // least recently used unpinned key overall (say, an untracked
         // zero-byte file).
-        let fallback = recency.iter().find(|k| !held(&pinned, k)).cloned();
+        let fallback = recency
+            .iter()
+            .find(|k| !held(&pinned, k))
+            .map(|k| k.to_string());
         fallback
     }
 
@@ -671,7 +735,7 @@ impl Cache {
                 Err(e) => {
                     failed += 1;
                     self.recency.lock().unwrap().remove(&key);
-                    self.policy_forget(|k| k == key);
+                    self.policy_forget([key.as_str()]);
                     eprintln!(
                         "WARN: disk cache eviction of {key} failed: {e}; \
                          left on disk and counted, no longer an eviction candidate"
@@ -806,6 +870,26 @@ impl Cache {
     /// (zero for a key it never saw), so a rewrite or a repeated report of
     /// the same file never counts it twice.
     fn account(&self, key: &str, new_len: u64) {
+        self.record_size(key, new_len);
+        // A removal that ran between this file's write and the accounting
+        // above (a namespace deletion, a directory eviction) has already
+        // forgotten the key, and would leave it counted with no file
+        // behind it: forget it again (one `stat` when the file is there).
+        if self
+            .path_for(key)
+            .is_ok_and(|path| path.symlink_metadata().is_err())
+        {
+            let mut once = Some(Arc::<str>::from(key));
+            self.forget_gone("account", |_| once.take().into_iter().collect());
+        }
+        self.enforce_limit_protecting(Some(key));
+    }
+
+    /// [`Self::account`] without the eviction that may follow. Touches
+    /// `key` before sizing it: [`Self::forget_gone`] relies on that order
+    /// to never forget a file written back after its removal.
+    fn record_size(&self, key: &str, new_len: u64) {
+        self.touch(key);
         let old_len = self.tracked.lock().unwrap().set(key, new_len);
         if let Some(policies) = &self.policies {
             let clock = self.read_clock.load(Ordering::Relaxed);
@@ -821,8 +905,6 @@ impl Cache {
         } else {
             self.sub_total(old_len - new_len);
         }
-        self.touch(key);
-        self.enforce_limit_protecting(Some(key));
     }
 
     fn sub_total(&self, bytes: u64) {
@@ -854,7 +936,6 @@ impl Cache {
     /// cache. Returns the bytes removed.
     pub fn evict(&self, key: &str) -> Result<u64, KoshaError> {
         let path = self.path_for(key)?;
-        let nested = format!("{}/", key.trim_end_matches('/'));
         let mut removed = 0;
         let mut tenant = None;
         let mut result = Ok(());
@@ -872,29 +953,16 @@ impl Cache {
             kosha_core::note_local_removal(&path);
             tenant = Some(tenant_of_dir_key(key));
         }
+        if let Some(tenant) = tenant {
+            self.note_eviction(tenant);
+        }
         // Only bytes the cache counted leave the totals: a directory can
         // hold files written by something that never reported them (an
         // ingest pod's own flushes), and subtracting those would drive the
         // total below real usage, so `KOSHA_CACHE_MAX_BYTES` stops binding.
-        let left = self.keys_on_disk_under(&path);
-        self.forget_removed(
-            |k| (k == key || k.starts_with(&nested)) && !left.contains(k),
-            tenant,
-        );
+        self.forget_gone_under("evict", key.trim_matches('/'));
         result?;
         Ok(removed)
-    }
-
-    /// Cache keys of the files still on disk under `dir` (none once it is
-    /// gone): what a removal that failed part-way left behind, or what was
-    /// written there since.
-    fn keys_on_disk_under(&self, dir: &Path) -> HashSet<String> {
-        let mut files = Vec::new();
-        collect_files(dir, &mut files);
-        files
-            .iter()
-            .filter_map(|(file, _)| self.key_of(file))
-            .collect()
     }
 
     /// The cache key of a file under the cache root.
@@ -903,30 +971,144 @@ impl Cache {
         Some(rel.to_string_lossy().replace('\\', "/"))
     }
 
-    /// Drop every key `gone` selects from the LRU order, the size
-    /// accounting and the policy state, subtracting only the bytes the
-    /// cache tracked. A `tenant` counts one eviction for it and bumps
-    /// [`Self::eviction_generation`].
-    fn forget_removed(&self, gone: impl Fn(&str) -> bool, tenant: Option<&str>) {
-        let mut recency = self.recency.lock().unwrap();
-        let mut tracked = self.tracked.lock().unwrap();
-        let mut freed = 0u64;
-        recency.retain(|k| {
-            if gone(k) {
-                freed += tracked.forget(k);
-                false
-            } else {
-                true
+    /// Count one eviction for `tenant` and bump
+    /// [`Self::eviction_generation`]: right after the removal from disk,
+    /// before the accounting catches up, so no presence verdict taken in
+    /// between outlives the generation it was taken under.
+    fn note_eviction(&self, tenant: &str) {
+        self.tracked.lock().unwrap().tenants.evicted(tenant);
+        self.eviction_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Forget every tracked key that is `key` or under `key/` and whose
+    /// file is no longer on disk (see [`Self::forget_gone`]).
+    fn forget_gone_under(&self, op: &str, key: &str) {
+        let mut after: Option<Arc<str>> = None;
+        self.forget_gone(op, |recency| {
+            let batch = recency.keys_under(key, after.as_deref(), FORGET_BATCH);
+            if let Some(last) = batch.last() {
+                after = Some(Arc::clone(last));
             }
-        });
-        if let Some(tenant) = tenant {
-            tracked.tenants.evicted(tenant);
-            self.eviction_generation.fetch_add(1, Ordering::Relaxed);
+            batch
+        })
+    }
+
+    /// Drop the keys `next_batch` yields from the LRU order, the size
+    /// accounting and the policy state, subtracting only the bytes the
+    /// cache tracked, unless the key's file is (again) on disk. At most
+    /// [`FORGET_BATCH`] keys per call of `next_batch`, and the cache's
+    /// locks are released between batches and while the files are
+    /// checked: forgetting a deleted namespace's keys never holds up the
+    /// lookups and writes of every other namespace for more than one
+    /// batch's map updates.
+    ///
+    /// A key is forgotten only if it was not touched since its file was
+    /// found missing: [`Self::record_size`] touches a key before it sizes
+    /// it, so a file written back meanwhile (a search re-fetching an
+    /// evicted segment file) is either seen as touched and kept, or
+    /// accounted again after this forgot the old entry; never subtracted
+    /// twice, never left on disk uncounted. A file removed between its
+    /// write and its accounting is forgotten by [`Self::account`]'s own
+    /// check.
+    fn forget_gone(&self, op: &str, mut next_batch: impl FnMut(&Recency) -> Vec<Arc<str>>) {
+        loop {
+            // The next keys, with the tick of each one's last touch (`None`:
+            // sized but not in the LRU order).
+            let batch: Vec<(Arc<str>, Option<u64>)> = {
+                let recency = self.recency.lock().unwrap();
+                let keys = next_batch(&recency);
+                if keys.is_empty() {
+                    return;
+                }
+                keys.into_iter()
+                    .map(|key| {
+                        let tick = recency.pos.get(&*key).copied();
+                        (key, tick)
+                    })
+                    .collect()
+            };
+            // Which of them are gone from disk, with no cache lock held.
+            let gone: Vec<(Arc<str>, Option<u64>)> = batch
+                .into_iter()
+                .filter(|(key, _)| {
+                    !self
+                        .path_for(key)
+                        .is_ok_and(|path| path.symlink_metadata().is_ok())
+                })
+                .collect();
+            if gone.is_empty() {
+                continue;
+            }
+            let mut recency = self.recency.lock().unwrap();
+            let mut tracked = self.tracked.lock().unwrap();
+            let held_since = Instant::now();
+            let mut freed = 0u64;
+            let mut dropped = Vec::with_capacity(gone.len());
+            for (key, tick) in gone {
+                if recency.pos.get(&*key).copied() == tick {
+                    recency.remove(&key);
+                    freed += tracked.forget(&key);
+                    dropped.push(key);
+                }
+            }
+            drop(tracked);
+            drop(recency);
+            warn_if_held_long(op, dropped.len(), held_since);
+            self.sub_total(freed);
+            self.policy_forget(dropped.iter().map(|k| &**k));
+            // Let a lookup that queued behind this batch in before the next.
+            std::thread::yield_now();
         }
-        drop(tracked);
-        drop(recency);
-        self.policy_forget(&gone);
-        self.sub_total(freed);
+    }
+
+    /// A fresh path under [`TOMBSTONES`] to move a directory or files to,
+    /// so they leave the cache tree with one rename while a pin lock is
+    /// held and are unlinked after it is released. Unique across restarts
+    /// (the process's start time) and across caches in one process.
+    fn tombstone(&self) -> Result<PathBuf, KoshaError> {
+        static STARTED: OnceLock<u128> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let started = STARTED.get_or_init(|| {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        });
+        let parent = self.cache_dir.join(TOMBSTONES);
+        std::fs::create_dir_all(&parent)?;
+        Ok(parent.join(format!(
+            "{started}-{}",
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+
+    /// Unlink a tombstone (no cache lock held). What a removal that fails
+    /// part-way leaves stays counted under its tombstone key, as an
+    /// eviction candidate like any other file, and is removed at the next
+    /// start at the latest. Returns the bytes left.
+    fn empty_tombstone(&self, tomb: &Path) -> (u64, std::io::Result<()>) {
+        let removed = ignore_not_found(if tomb.is_dir() {
+            std::fs::remove_dir_all(tomb)
+        } else {
+            Ok(())
+        });
+        let Err(e) = removed else {
+            return (0, Ok(()));
+        };
+        let mut left = Vec::new();
+        collect_files(tomb, &mut left);
+        let bytes: u64 = left.iter().map(|(_, len)| len).sum();
+        for (file, len) in &left {
+            if let Some(key) = self.key_of(file) {
+                self.record_size(&key, *len);
+            }
+        }
+        eprintln!(
+            "WARN: disk cache: removing {} failed part-way: {e}; {} file(s), {bytes} bytes \
+             left there stay counted and are eviction candidates",
+            tomb.display(),
+            left.len()
+        );
+        (bytes, Err(e))
     }
 
     /// Remove a whole directory (a superseded segment) and every file under
@@ -941,9 +1123,10 @@ impl Cache {
     /// tracking (files written straight to disk by the indexer were never
     /// counted, so subtracting them would wrap the counter).
     ///
-    /// The recency and pin locks are held, in `enforce_limit`'s order,
-    /// across the check and the removal, so a hydration batch cannot pin a
-    /// file in between and then lose it.
+    /// The pin lock is held across the check and a rename that moves the
+    /// directory out of the cache tree, so a hydration batch cannot pin a
+    /// file in between and then lose it; the files are unlinked and
+    /// forgotten after it is released.
     pub fn evict_dir_unless_pinned(&self, key: &str) -> Result<Option<u64>, KoshaError> {
         self.remove_dir_unless_pinned(key, true)
     }
@@ -965,85 +1148,104 @@ impl Cache {
         self.remove_dir_unless_pinned(key, false)
     }
 
+    /// Whether any pin is at or under directory `key` (normalised).
+    fn pinned_at_or_under(pinned: &HashMap<String, usize>, key: &str) -> bool {
+        let prefix = format!("{key}/");
+        pinned.keys().any(|k| {
+            let k = k.trim_start_matches('/');
+            k == key || k.starts_with(&prefix)
+        })
+    }
+
     /// [`Self::evict_dir_unless_pinned`] for some of a directory's files:
     /// those directly in directory `key` whose file name `select` picks
     /// (a segment's corrupt vector index, re-downloaded by the next search
     /// that needs it). Only files this cache tracks, i.e. fetched into it:
     /// a file written straight to disk (an indexer's flush, which may not
     /// be in S3 yet) is never removed. Refused, with `Ok(None)`, while any key at or under
-    /// `key` is pinned, under the same locks and in the same order, so no
-    /// search can pin the segment between the check and the removal.
-    /// `Ok(Some(bytes))` is what left the disk (`0` when nothing matched).
-    /// Counts as an eviction: bumps [`Self::eviction_generation`].
+    /// `key` is pinned; the check and the renames that move the files out
+    /// of the cache tree hold the pin lock, so no search can pin the
+    /// segment in between. `Ok(Some(bytes))` is what left the disk (`0`
+    /// when nothing matched). Counts as an eviction: bumps
+    /// [`Self::eviction_generation`].
     pub fn evict_files_unless_pinned(
         &self,
         key: &str,
         select: impl Fn(&str) -> bool,
     ) -> Result<Option<u64>, KoshaError> {
         let dir = self.path_for(key)?;
-        let key = key
-            .trim_start_matches('/')
-            .trim_end_matches('/')
-            .to_string();
-        let prefix = format!("{key}/");
-        let mut recency = self.recency.lock().unwrap();
-        let pinned = self.pinned.lock().unwrap();
-        if pinned.keys().any(|k| {
-            k.trim_start_matches('/') == key || k.trim_start_matches('/').starts_with(&prefix)
-        }) {
-            return Ok(None);
-        }
-        let mut tracked = self.tracked.lock().unwrap();
-        let doomed: Vec<(PathBuf, String, u64)> = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
-            .filter(|entry| entry.file_name().to_str().is_some_and(&select))
-            .filter_map(|entry| {
-                let rel = self.key_of(&entry.path())?;
-                tracked.sizes.contains_key(&rel).then(|| {
-                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    (entry.path(), rel, len)
+        let key = key.trim_matches('/').to_string();
+        let tomb = self.tombstone()?;
+        let mut result: Result<(), KoshaError> = Ok(());
+        let mut moved: Vec<(PathBuf, String, u64)> = Vec::new();
+        {
+            let pinned = self.pinned.lock().unwrap();
+            let held_since = Instant::now();
+            if Self::pinned_at_or_under(&pinned, &key) {
+                return Ok(None);
+            }
+            let tracked = self.tracked.lock().unwrap();
+            let doomed: Vec<(PathBuf, String, u64)> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+                .filter(|entry| entry.file_name().to_str().is_some_and(&select))
+                .filter_map(|entry| {
+                    let rel = self.key_of(&entry.path())?;
+                    tracked.sizes.contains_key(&rel).then(|| {
+                        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        (entry.path(), rel, len)
+                    })
                 })
-            })
-            .collect();
-        let mut result = Ok(());
-        let mut removed_bytes = 0u64;
-        let mut gone = HashSet::new();
+                .collect();
+            drop(tracked);
+            if !doomed.is_empty() {
+                std::fs::create_dir(&tomb)?;
+            }
+            for (path, rel, len) in doomed {
+                let to = tomb.join(path.file_name().unwrap_or_default());
+                // Already gone (removed by someone else in between): the
+                // outcome wanted, and its key is forgotten like the others.
+                // A file that cannot be moved (another filesystem) is
+                // unlinked in place, as before tombstones.
+                let gone = ignore_not_found(std::fs::rename(&path, &to)).or_else(|e| {
+                    eprintln!(
+                        "WARN: disk cache: moving {} aside failed: {e}; removing it in place",
+                        path.display()
+                    );
+                    ignore_not_found(std::fs::remove_file(&path))
+                });
+                match gone {
+                    Ok(()) => moved.push((path, rel, len)),
+                    Err(e) => result = Err(e.into()),
+                }
+            }
+            drop(pinned);
+            warn_if_held_long("evict_files_unless_pinned", moved.len(), held_since);
+        }
         // Reported after the cache's locks are released: the observer takes
         // its own lock, which must never hold up every cache lookup.
-        let mut unlinked_paths = Vec::with_capacity(doomed.len());
-        for (path, rel, len) in doomed {
-            let unlinked = ignore_not_found(std::fs::remove_file(&path));
-            unlinked_paths.push(path);
-            match unlinked {
-                Ok(()) => {
-                    removed_bytes += len;
-                    gone.insert(rel);
-                }
-                Err(e) => result = Err(e),
-            }
-        }
-        let mut freed = 0u64;
-        for rel in &gone {
-            if recency.remove(rel) {
-                freed += tracked.forget(rel);
-            }
-        }
-        if !gone.is_empty() {
-            tracked.tenants.evicted(tenant_of_dir_key(&key));
-        }
-        drop(tracked);
-        drop(pinned);
-        drop(recency);
-        for path in &unlinked_paths {
+        for (path, _, _) in &moved {
             kosha_core::note_local_removal(path);
         }
-        self.policy_forget(|k| gone.contains(k));
-        self.sub_total(freed);
-        if !gone.is_empty() {
-            self.eviction_generation.fetch_add(1, Ordering::Relaxed);
+        let mut removed_bytes: u64 = moved.iter().map(|(_, _, len)| len).sum();
+        if !moved.is_empty() {
+            self.note_eviction(tenant_of_dir_key(&key));
+            let keys: Vec<Arc<str>> = moved
+                .iter()
+                .map(|(_, rel, _)| Arc::from(rel.as_str()))
+                .collect();
+            let mut batches = keys.chunks(FORGET_BATCH);
+            self.forget_gone("evict_files_unless_pinned", |_| {
+                batches.next().map(<[_]>::to_vec).unwrap_or_default()
+            });
+        }
+        // Also when every rename failed: the tombstone exists, empty.
+        let (left, emptied) = self.empty_tombstone(&tomb);
+        removed_bytes = removed_bytes.saturating_sub(left);
+        if let Err(e) = emptied {
+            result = Err(e.into());
         }
         result?;
         Ok(Some(removed_bytes))
@@ -1055,55 +1257,62 @@ impl Cache {
         is_eviction: bool,
     ) -> Result<Option<u64>, KoshaError> {
         let path = self.path_for(key)?;
-        let key = key
-            .trim_start_matches('/')
-            .trim_end_matches('/')
-            .to_string();
-        let prefix = format!("{key}/");
-        let mut recency = self.recency.lock().unwrap();
-        let pinned = self.pinned.lock().unwrap();
-        if pinned.keys().any(|k| {
-            k.trim_start_matches('/') == key || k.trim_start_matches('/').starts_with(&prefix)
-        }) {
-            return Ok(None);
-        }
-        if !path.is_dir() {
-            return Ok(Some(0));
-        }
-        let mut files = Vec::new();
-        collect_files(&path, &mut files);
-        let on_disk: u64 = files.iter().map(|(_, len)| len).sum();
-        // A walk that fails part-way (a file created in the directory
-        // after the walk passed it: ENOTEMPTY; or EIO, EACCES) has still
-        // unlinked files. Those leave the accounting; the survivors stay
-        // counted, and the error is returned after.
-        let result = std::fs::remove_dir_all(&path);
-        let left = self.keys_on_disk_under(&path);
-        let mut tracked = self.tracked.lock().unwrap();
-        let mut freed = 0u64;
-        for (file, _len) in &files {
-            let Some(rel) = self.key_of(file) else {
-                continue;
-            };
-            if !left.contains(&rel) && recency.remove(&rel) {
-                freed += tracked.forget(&rel);
+        let key = key.trim_matches('/').to_string();
+        let tomb = self.tombstone()?;
+        // `Ok` once the directory is in the tombstone; `Err` with what a
+        // removal in place left when it could not be moved.
+        let moved: Result<(), (u64, std::io::Result<()>)> = {
+            let pinned = self.pinned.lock().unwrap();
+            let held_since = Instant::now();
+            if Self::pinned_at_or_under(&pinned, &key) {
+                return Ok(None);
             }
-        }
-        if is_eviction {
-            tracked.tenants.evicted(tenant_of_dir_key(&key));
-        }
-        drop(tracked);
-        drop(pinned);
-        drop(recency);
+            if !path.is_dir() {
+                return Ok(Some(0));
+            }
+            // One rename however many files the directory holds: from here
+            // on nothing can find them under `key`, as if unlinked.
+            let moved = match std::fs::rename(&path, &tomb) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(0)),
+                // It cannot leave its parent (read-only, another
+                // filesystem): remove it in place under the pin lock, as
+                // before tombstones. A walk that fails part-way has still
+                // unlinked files; the survivors stay counted.
+                Err(e) => {
+                    eprintln!(
+                        "WARN: disk cache: moving {} aside failed: {e}; removing it in place",
+                        path.display()
+                    );
+                    let mut files = Vec::new();
+                    collect_files(&path, &mut files);
+                    let on_disk = files.iter().map(|(_, len)| len).sum();
+                    Err((on_disk, std::fs::remove_dir_all(&path)))
+                }
+            };
+            drop(pinned);
+            warn_if_held_long("evict_dir_unless_pinned", 1, held_since);
+            moved
+        };
         // After the cache's locks are released (see
         // `evict_files_unless_pinned`).
         kosha_core::note_local_removal(&path);
-        self.policy_forget(|k| (k == key || k.starts_with(&prefix)) && !left.contains(k));
-        self.sub_total(freed);
+        let (on_disk, result) = match moved {
+            Ok(()) => {
+                let mut files = Vec::new();
+                collect_files(&tomb, &mut files);
+                (files.iter().map(|(_, len)| len).sum(), None)
+            }
+            Err((on_disk, removed)) => (on_disk, Some(removed)),
+        };
         if is_eviction {
-            self.eviction_generation.fetch_add(1, Ordering::Relaxed);
+            self.note_eviction(tenant_of_dir_key(&key));
         }
-        result?;
+        self.forget_gone_under("evict_dir_unless_pinned", &key);
+        match result {
+            None => self.empty_tombstone(&tomb).1?,
+            Some(removed) => removed?,
+        }
         Ok(Some(on_disk))
     }
 
@@ -1111,7 +1320,9 @@ impl Cache {
     /// namespace's segments), tracked or not, and drop the tracked keys
     /// below it from the size accounting and LRU order. Only the bytes the
     /// cache had accounted for are subtracted, so files written straight to
-    /// disk by the indexer cannot underflow the total.
+    /// disk by the indexer cannot underflow the total. No cache lock is
+    /// held while the files are unlinked, and the keys are forgotten in
+    /// batches (see [`Self::forget_gone`]).
     pub fn evict_prefix(&self, prefix: &str) -> Result<(), KoshaError> {
         let prefix = prefix.trim_matches('/');
         if prefix.is_empty() {
@@ -1120,7 +1331,6 @@ impl Cache {
             ));
         }
         let dir = self.path_for(prefix)?;
-        let below = format!("{prefix}/");
         // Remove first, then forget only what is gone: a walk that fails
         // part-way leaves files on disk (the rest of the namespace when it
         // aborts early), and forgetting those would leave them on disk
@@ -1132,11 +1342,8 @@ impl Cache {
         } else {
             Ok(())
         };
-        let left = self.keys_on_disk_under(&dir);
-        self.forget_removed(
-            |k| k.starts_with(&below) && !left.contains(k),
-            Some(tenant_of_namespace(prefix)),
-        );
+        self.note_eviction(tenant_of_namespace(prefix));
+        self.forget_gone_under("evict_prefix", prefix);
         result?;
         Ok(())
     }
@@ -1177,7 +1384,9 @@ impl Cache {
         tracked.tenants.clear_bytes();
         drop(tracked);
         drop(recency);
-        self.policy_forget(|_| true);
+        if let Some(policies) = &self.policies {
+            policies.lock().unwrap().by_tenant.clear();
+        }
         self.total_bytes.store(0, Ordering::Relaxed);
         Ok(())
     }
@@ -1197,6 +1406,35 @@ impl Cache {
     /// tenant id.
     pub fn tenant_stats(&self) -> Vec<TenantCacheStats> {
         self.tracked.lock().unwrap().tenants.stats()
+    }
+}
+
+/// Directory under the cache root that removals move directories and
+/// files into, to unlink them after the cache's locks are released (see
+/// `Cache::tombstone`). Internal like `_wal` and `_usage`; emptied at start.
+const TOMBSTONES: &str = "_evicting";
+
+/// Most keys forgotten per hold of the cache's `recency` and `tracked`
+/// locks. Under the locks a key costs a few O(log n) map updates, about
+/// 1 µs (its file is checked before, with no lock held), so a batch holds
+/// them for about a millisecond: what a search's lookup waits at worst
+/// behind a namespace's deletion, whatever the namespace's size.
+const FORGET_BATCH: usize = 1024;
+
+/// Holding a cache lock this long stalls every lookup on the pod.
+const LONG_LOCK_HOLD: Duration = Duration::from_secs(1);
+
+/// WARN when an operation held the cache's locks for [`LONG_LOCK_HOLD`]
+/// or more: which operation, how many keys, how long. Bulk operations
+/// only (removals, forgetting), never the per-lookup path.
+fn warn_if_held_long(op: &str, keys: usize, held_since: Instant) {
+    let held = held_since.elapsed();
+    if held >= LONG_LOCK_HOLD {
+        eprintln!(
+            "WARN: disk cache lock held {:.1}s by {op} ({keys} key(s)): every cache lookup \
+             on this pod waited",
+            held.as_secs_f64()
+        );
     }
 }
 
@@ -2001,8 +2239,9 @@ mod tests {
         assert!(cache.get("beta/docs/seg-49/f4999.bin").is_some());
         {
             let recency = cache.recency.lock().unwrap();
-            let per_tenant: usize = recency.by_tenant.values().map(VecDeque::len).sum();
+            let per_tenant: usize = recency.by_tenant.values().map(BTreeMap::len).sum();
             assert_eq!(per_tenant, recency.all.len());
+            assert_eq!(recency.pos.len(), recency.all.len());
             assert_eq!(recency.by_tenant["acme"].len(), 2_000);
         }
         for key in &pinned {
@@ -2683,9 +2922,9 @@ mod tests {
             "left: {left:?}"
         );
         let recency = cache.recency.lock().unwrap();
-        let mut tracked: Vec<&String> = recency.iter().collect();
+        let mut tracked: Vec<&str> = recency.iter().map(|k| &**k).collect();
         tracked.sort();
-        let mut left: Vec<&String> = left.iter().collect();
+        let mut left: Vec<&str> = left.iter().map(String::as_str).collect();
         left.sort();
         assert_eq!(tracked, left, "tracked keys are the files on disk");
     }
@@ -2758,6 +2997,442 @@ mod tests {
             1,
             "no temp file left"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Staging 12-03 (stall-rebase): a namespace DELETE on the ingest held
+    /// the cache's `recency`/`tracked` locks for 14-23 min in
+    /// `evict_prefix` -> `forget_removed` -> `Recency::retain`, which scans
+    /// the tenant's whole LRU list once per dropped key (quadratic). Every
+    /// search hydration (`note_external_write` -> `account`) waited behind
+    /// it, in every namespace of the tenant. Forgetting a deleted
+    /// namespace's keys must not hold the cache for time that grows with
+    /// (deleted keys x tenant keys).
+    #[test]
+    fn evict_prefix_does_not_hold_the_cache_for_quadratic_time() {
+        use std::time::{Duration, Instant};
+        const PER_NS: usize = 40_000;
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-cache-evict-quadratic-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        // Files on disk before the cache opens: the startup scan tracks
+        // them all (as on a restarted ingest), in one tenant.
+        for ns in ["keep", "gone"] {
+            for seg in 0..PER_NS / 100 {
+                let seg_dir = dir.join(format!("t/{ns}/seg-{seg:05}"));
+                fs::create_dir_all(&seg_dir).unwrap();
+                for f in 0..100 {
+                    fs::write(seg_dir.join(format!("f{f:03}.bin")), [1u8]).unwrap();
+                }
+            }
+        }
+        let cache = std::sync::Arc::new(Cache::new(dir.clone()));
+        assert_eq!(cache.total_size(), 2 * PER_NS as u64);
+
+        let deleting = {
+            let cache = std::sync::Arc::clone(&cache);
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                cache.evict_prefix("t/gone").unwrap();
+                t.elapsed()
+            })
+        };
+        // Search hydrations in a neighbouring namespace for as long as the
+        // delete runs: the longest single cache access is what a search
+        // waits.
+        let mut waited = Duration::ZERO;
+        while !deleting.is_finished() {
+            let t = Instant::now();
+            cache.note_external_write("t/keep/seg-00000/f000.bin");
+            waited = waited.max(t.elapsed());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let delete_took = deleting.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(cache.total_size(), PER_NS as u64);
+        assert!(
+            waited < Duration::from_millis(500),
+            "a cache access waited {waited:?} behind evict_prefix of {PER_NS} keys \
+             (evict_prefix took {delete_took:?})"
+        );
+    }
+
+    /// Files on disk before the cache opens, so the startup scan tracks
+    /// them all (as on a restarted ingest): `per_ns` 1-byte files in each
+    /// of `namespaces`, 100 per segment directory.
+    fn cache_over_files(name: &str, namespaces: &[&str], per_ns: usize) -> (PathBuf, Cache) {
+        let dir = std::env::temp_dir().join(format!("kosha-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for ns in namespaces {
+            for seg in 0..per_ns / 100 {
+                let seg_dir = dir.join(format!("{ns}/seg-{seg:05}"));
+                fs::create_dir_all(&seg_dir).unwrap();
+                for f in 0..100 {
+                    fs::write(seg_dir.join(format!("f{f:03}.bin")), [1u8]).unwrap();
+                }
+            }
+        }
+        let cache = Cache::new(dir.clone());
+        assert_eq!(cache.total_size(), (namespaces.len() * per_ns) as u64);
+        (dir, cache)
+    }
+
+    /// Run `op` on another thread while this one accounts a write to
+    /// `neighbour` every 5 ms (what a search hydration does). Returns the
+    /// longest single access and how long `op` took.
+    fn longest_access_during(
+        cache: &std::sync::Arc<Cache>,
+        neighbour: &str,
+        op: impl FnOnce(&Cache) + Send + 'static,
+    ) -> (std::time::Duration, std::time::Duration) {
+        use std::time::{Duration, Instant};
+        let running = {
+            let cache = std::sync::Arc::clone(cache);
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                op(&cache);
+                t.elapsed()
+            })
+        };
+        let mut waited = Duration::ZERO;
+        while !running.is_finished() {
+            let t = Instant::now();
+            cache.note_external_write(neighbour);
+            waited = waited.max(t.elapsed());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (waited, running.join().unwrap())
+    }
+
+    /// Tenant deletion (namespace_deletion.rs) deletes the tenant's
+    /// namespaces one by one, then its prefix. Each namespace's keys were
+    /// forgotten with one scan of the tenant's whole list per key, under
+    /// the locks every tenant's lookups take.
+    #[test]
+    fn deleting_a_tenant_does_not_hold_the_cache_for_quadratic_time() {
+        const PER_NS: usize = 5_000;
+        let (dir, cache) = cache_over_files(
+            "cache-tenant-delete",
+            &["t/ns-0", "t/ns-1", "t/ns-2", "t/ns-3", "u/keep"],
+            PER_NS,
+        );
+        let cache = std::sync::Arc::new(cache);
+        let (waited, took) = longest_access_during(&cache, "u/keep/seg-00000/f000.bin", |cache| {
+            for ns in ["t/ns-3", "t/ns-2", "t/ns-1", "t/ns-0", "t"] {
+                cache.evict_prefix(ns).unwrap();
+            }
+        });
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(cache.total_size(), PER_NS as u64);
+        assert_eq!(cache.tenant_bytes("t"), 0);
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "a cache access waited {waited:?} behind a tenant deletion (took {took:?})"
+        );
+    }
+
+    /// The LRU loop evicts one victim per lock hold, but forgetting each
+    /// victim scanned every tracked key: a write that pushed the cache far
+    /// over its bound took victims x keys. The victims here are files
+    /// removed behind the cache's back (as a compaction's superseded
+    /// directories can be), so the time is the loop's own bookkeeping, not
+    /// the filesystem's unlinks.
+    #[test]
+    fn an_eviction_storm_takes_time_linear_in_its_victims() {
+        use std::time::{Duration, Instant};
+        const KEYS: usize = 40_000;
+        let (dir, cache) = cache_over_files("cache-evict-storm", &["t/a"], KEYS);
+        drop(cache);
+        let cache = Cache::with_max_bytes(dir.clone(), Some(KEYS as u64));
+        fs::remove_dir_all(dir.join("t/a")).unwrap();
+        let t = Instant::now();
+        // Half the bound in one write: the loop takes the oldest KEYS / 2
+        // keys, one victim at a time.
+        cache
+            .put_bytes("t/b/seg/big.bin", &vec![0u8; KEYS / 2])
+            .unwrap();
+        let took = t.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(cache.total_size(), KEYS as u64);
+        assert_eq!(cache.recency.lock().unwrap().all.len(), KEYS / 2 + 1);
+        assert!(
+            took < Duration::from_secs(20),
+            "evicting {} of {KEYS} keys took {took:?}",
+            KEYS / 2
+        );
+    }
+
+    /// The tick-indexed LRU order evicts exactly what the per-key-scan
+    /// lists it replaced did: the same global order and the same oldest
+    /// unpinned key per tenant, on a random mix of touches, removals,
+    /// directory forgets and pins.
+    #[test]
+    fn recency_order_matches_the_list_implementation_it_replaced() {
+        /// The implementation before the stall-rebase fix, as the oracle.
+        #[derive(Default)]
+        struct Lists {
+            all: std::collections::VecDeque<String>,
+            by_tenant: HashMap<String, std::collections::VecDeque<String>>,
+        }
+        fn remove_from(list: &mut std::collections::VecDeque<String>, key: &str) -> bool {
+            match list.iter().position(|k| k == key) {
+                Some(pos) => {
+                    list.remove(pos);
+                    true
+                }
+                None => false,
+            }
+        }
+        impl Lists {
+            fn touch(&mut self, key: &str) {
+                remove_from(&mut self.all, key);
+                self.all.push_back(key.to_string());
+                let list = self
+                    .by_tenant
+                    .entry(tenant_of_file_key(key).to_string())
+                    .or_default();
+                remove_from(list, key);
+                list.push_back(key.to_string());
+            }
+            fn remove(&mut self, key: &str) -> bool {
+                if !remove_from(&mut self.all, key) {
+                    return false;
+                }
+                let tenant = tenant_of_file_key(key);
+                if let Some(list) = self.by_tenant.get_mut(tenant) {
+                    remove_from(list, key);
+                    if list.is_empty() {
+                        self.by_tenant.remove(tenant);
+                    }
+                }
+                true
+            }
+            fn oldest_unpinned_of(
+                &self,
+                tenant: &str,
+                pinned: &HashMap<String, usize>,
+            ) -> Option<&String> {
+                self.by_tenant
+                    .get(tenant)?
+                    .iter()
+                    .find(|k| !held(pinned, k))
+            }
+        }
+        // xorshift64*: deterministic, no dependency.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: u64| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_F491_4F6C_DD1D) % n
+        };
+        // Segment names whose directory keys sort around each other's
+        // (`s1` < `s1-b` < `s1/...` < `s10`), as `keys_under` must not
+        // stop at a sibling or run into one.
+        const SEGS: [&str; 5] = ["s", "s1", "s1-b", "s10", "s2"];
+        let key = |t: u64, ns: u64, seg: u64, f: u64| {
+            format!("t{t}/ns{ns}/{}/f{f}.bin", SEGS[seg as usize])
+        };
+        let initial: Vec<String> = (0..200).map(|i| key(i % 3, i % 4, i % 5, i)).collect();
+        let mut lists = Lists::default();
+        for k in &initial {
+            lists.touch(k);
+        }
+        let mut ticks = Recency::from_order(initial);
+        let mut pinned: HashMap<String, usize> = HashMap::new();
+        for step in 0..20_000 {
+            let k = key(next(3), next(4), next(5), next(300));
+            match next(10) {
+                0..=5 => {
+                    lists.touch(&k);
+                    ticks.touch(&k);
+                }
+                6 | 7 => assert_eq!(lists.remove(&k), ticks.remove(&k), "step {step}"),
+                8 => {
+                    // Forget a segment directory, as `forget_gone_under` does.
+                    let dir = format!("t{}/ns{}/{}", next(3), next(4), SEGS[next(5) as usize]);
+                    let below = format!("{dir}/");
+                    let mut under = ticks.keys_under(&dir, None, 7);
+                    while let Some(last) = under.last().cloned() {
+                        for k in &under {
+                            assert!(
+                                **k == *dir || k.starts_with(&below),
+                                "step {step}: {k} is not under {dir}"
+                            );
+                            assert!(lists.remove(k) && ticks.remove(k), "step {step}");
+                        }
+                        under = ticks.keys_under(&dir, Some(&last), 7);
+                    }
+                    assert!(
+                        !lists.all.iter().any(|k| k.starts_with(&below)),
+                        "step {step}: keys_under missed a key"
+                    );
+                }
+                _ => {
+                    let seg = format!("t{}/ns{}/{}", next(3), next(4), SEGS[next(5) as usize]);
+                    if pinned.remove(&seg).is_none() {
+                        pinned.insert(seg, 1);
+                    }
+                }
+            }
+            if step % 97 == 0 {
+                let order: Vec<&str> = ticks.iter().map(|k| &**k).collect();
+                let expected: Vec<&str> = lists.all.iter().map(String::as_str).collect();
+                assert_eq!(order, expected, "step {step}: global order");
+                for t in 0..3 {
+                    let tenant = format!("t{t}");
+                    assert_eq!(
+                        ticks.oldest_unpinned_of(&tenant, &pinned).map(|k| &**k),
+                        lists
+                            .oldest_unpinned_of(&tenant, &pinned)
+                            .map(String::as_str),
+                        "step {step}: victim of {tenant}"
+                    );
+                }
+                assert_eq!(ticks.pos.len(), ticks.all.len());
+                let per_tenant: usize = ticks.by_tenant.values().map(BTreeMap::len).sum();
+                assert_eq!(per_tenant, ticks.all.len());
+            }
+        }
+    }
+
+    /// Every tracked key is a file on disk and every file on disk is
+    /// tracked, with the total equal to their sizes.
+    fn assert_accounting_matches_disk(dir: &Path, cache: &Cache) {
+        let mut files = Vec::new();
+        collect_files(dir, &mut files);
+        let mut on_disk: Vec<String> = files
+            .iter()
+            .map(|(f, _)| f.strip_prefix(dir).unwrap().to_string_lossy().into_owned())
+            .collect();
+        on_disk.sort();
+        let bytes: u64 = files.iter().map(|(_, len)| len).sum();
+        let recency = cache.recency.lock().unwrap();
+        let tracked = cache.tracked.lock().unwrap();
+        let mut in_lru: Vec<String> = recency.iter().map(|k| k.to_string()).collect();
+        in_lru.sort();
+        let mut sized: Vec<String> = tracked.sizes.keys().cloned().collect();
+        sized.sort();
+        assert_eq!(in_lru, on_disk, "LRU keys are the files on disk");
+        assert_eq!(sized, on_disk, "sized keys are the files on disk");
+        assert_eq!(cache.total_size(), bytes, "total is what is on disk");
+        assert_eq!(tracked.sizes.values().sum::<u64>(), bytes);
+    }
+
+    /// A file removed between its write and its accounting (a namespace
+    /// deletion's walk landing between a hydration's write and its
+    /// `account`, after the deletion forgot the key) is not left counted
+    /// with nothing on disk.
+    #[test]
+    fn a_file_removed_before_it_is_accounted_is_not_counted() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-cache-removed-before-account-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Cache::new(dir.clone());
+        cache.put_bytes("t/ns/seg/keep.bin", &[0u8; 5]).unwrap();
+        // A new file: written, removed, then accounted.
+        cache.account("t/ns/seg/gone.bin", 10);
+        assert_eq!(cache.total_size(), 5);
+        assert!(!cache
+            .tracked
+            .lock()
+            .unwrap()
+            .sizes
+            .contains_key("t/ns/seg/gone.bin"));
+        assert!(!cache
+            .recency
+            .lock()
+            .unwrap()
+            .pos
+            .contains_key("t/ns/seg/gone.bin"));
+        // A rewrite of a tracked file, removed before it was accounted.
+        fs::remove_file(dir.join("t/ns/seg/keep.bin")).unwrap();
+        cache.account("t/ns/seg/keep.bin", 7);
+        assert_eq!(cache.total_size(), 0);
+        assert_eq!(cache.tenant_bytes("t"), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Writes into a directory while it is being removed and forgotten in
+    /// batches: a file written back after its removal stays counted once,
+    /// a removed one is never counted, and a pinned directory never loses
+    /// a file to `evict_dir_unless_pinned`.
+    #[test]
+    fn writes_racing_a_removal_keep_the_accounting_exact() {
+        use std::sync::atomic::AtomicBool;
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-cache-race-removal-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = std::sync::Arc::new(Cache::new(dir.clone()));
+        for round in 0..8 {
+            for seg in 0..10 {
+                for f in 0..100 {
+                    cache
+                        .put_bytes(&format!("t/gone/seg-{seg}/f{f}.bin"), &[0u8; 3])
+                        .unwrap();
+                }
+            }
+            cache.put_bytes("t/keep/seg/f.bin", &[0u8; 5]).unwrap();
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let writer = {
+                let (cache, stop) = (std::sync::Arc::clone(&cache), std::sync::Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let mut i = 0usize;
+                    while !stop.load(Ordering::Relaxed) {
+                        // Rewrites (some removed already, some not yet),
+                        // pinning the segment as a hydration does: a
+                        // namespace deletion ignores pins, a directory
+                        // eviction waits for them.
+                        let seg = format!("t/gone/seg-{}", i % 10);
+                        cache.pin(&seg);
+                        let _ = cache.put_bytes(&format!("{seg}/f{}.bin", i % 100), &[0u8; 7]);
+                        cache.unpin(&seg);
+                        // A pinned segment: never loses its file while pinned.
+                        cache.pin("t/pinned/seg");
+                        if cache.put_bytes("t/pinned/seg/f.bin", &[0u8; 2]).is_ok() {
+                            assert!(
+                                cache.contains("t/pinned/seg/f.bin"),
+                                "a file of a pinned segment was removed"
+                            );
+                        }
+                        cache.unpin("t/pinned/seg");
+                        i += 1;
+                    }
+                })
+            };
+            let evictor = {
+                let (cache, stop) = (std::sync::Arc::clone(&cache), std::sync::Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = cache.evict_dir_unless_pinned("t/pinned/seg");
+                    }
+                })
+            };
+            if round % 2 == 0 {
+                let _ = cache.evict_prefix("t/gone");
+            } else {
+                for seg in 0..10 {
+                    let _ = cache.evict_dir_unless_pinned(&format!("t/gone/seg-{seg}"));
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            writer.join().unwrap();
+            evictor.join().unwrap();
+            let tombstones: Vec<_> = fs::read_dir(dir.join(TOMBSTONES))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .collect();
+            assert!(tombstones.is_empty(), "tombstones left: {tombstones:?}");
+            assert_accounting_matches_disk(&dir, &cache);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
