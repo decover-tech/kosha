@@ -645,6 +645,13 @@ pub struct RequestHydration {
     /// Shed because a fetch waited out the pod's in-flight budget, rather
     /// than because the request went over its own ceiling.
     shed_waiting: AtomicBool,
+    /// Logical paths whose fetch for this request failed transiently in
+    /// the object store (`KoshaError::StorageUnavailable`): what they left
+    /// absent surfaces later as an I/O error, which is then the store's
+    /// 503, not a 500; and an absent file is not taken for one missing
+    /// from the store. At most the files the request asked for, which its
+    /// ceiling bounds; empty on every request that met no failure.
+    storage_failures: Mutex<Vec<String>>,
     wait_micros: AtomicU64,
     /// Fetches whose budget wait expired; the first is logged in full,
     /// the total when the request's accountant drops.
@@ -670,6 +677,7 @@ impl RequestHydration {
             ceiling,
             shed: AtomicBool::new(false),
             shed_waiting: AtomicBool::new(false),
+            storage_failures: Mutex::new(Vec::new()),
             wait_micros: AtomicU64::new(0),
             budget_expiries: AtomicU64::new(0),
             rid: crate::request_id(),
@@ -809,6 +817,28 @@ impl RequestHydration {
 
     pub fn is_shed(&self) -> bool {
         self.shed.load(Ordering::Relaxed)
+    }
+
+    /// Record that the fetch of `path` for this request failed
+    /// transiently in the object store.
+    pub fn mark_storage_unavailable(&self, path: &str) {
+        self.storage_failures.lock().unwrap().push(path.to_string());
+    }
+
+    /// Whether a fetch for this request failed transiently in the object
+    /// store ([`Self::mark_storage_unavailable`]).
+    pub fn storage_unavailable(&self) -> bool {
+        !self.storage_failures.lock().unwrap().is_empty()
+    }
+
+    /// Whether the fetch of `path` for this request failed transiently in
+    /// the object store.
+    pub fn storage_failed(&self, path: &str) -> bool {
+        self.storage_failures
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == path)
     }
 
     pub fn wait_ms(&self) -> f64 {

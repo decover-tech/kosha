@@ -13,7 +13,10 @@
 //! through the `Indexer`) and group-commit window
 //! (`KOSHA_WAL_GROUP_COMMIT_MS` 0 and 2): writes/s, MB/s, p50/p99 ack
 //! latency and PUTs per write. `KOSHA_BENCH_S3_WRITES` sets writes per row
-//! (default 160).
+//! (default 160), `KOSHA_BENCH_S3_DOCS` documents per write (default 100) and
+//! `KOSHA_BENCH_S3_DIMS` their vector dimensions (default 1024).
+//! `KOSHA_WAL_INFLIGHT_GROUPS` / `KOSHA_WAL_INFLIGHT_BYTES` set the window
+//! as on the server (`1` puts one group at a time).
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -23,7 +26,6 @@ use kosha_write::wal::{GroupCommitConfig, WalWriter};
 
 const WRITERS: [usize; 3] = [1, 4, 16];
 const DELAYS_MS: [u64; 2] = [0, 2];
-const DOCS_PER_WRITE: usize = 100;
 
 fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name)
@@ -33,14 +35,16 @@ fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
 }
 
 fn batch(writer: usize, n: usize) -> Vec<Document> {
-    (0..DOCS_PER_WRITE)
+    let docs: usize = env("KOSHA_BENCH_S3_DOCS", 100);
+    let dims: usize = env("KOSHA_BENCH_S3_DIMS", 1024);
+    (0..docs)
         .map(|d| Document {
             id: DocumentId(format!("w{writer}-{n}-{d}")),
             fields: vec![
                 Field::text("body", "lorem ipsum dolor sit amet ".repeat(37)),
                 Field::vector(
                     "embedding",
-                    (0..1024)
+                    (0..dims)
                         .map(|i| ((i + d + n) % 97) as f32 * 0.01)
                         .collect(),
                 ),
@@ -65,7 +69,7 @@ fn main() {
         let key = backend
             .keys()
             .into_iter()
-            .find(|k| k.ends_with(".bin"))
+            .find(|k| kosha_write::object_wal::is_group_object(k))
             .unwrap();
         kosha_write::object_wal::WalObjectBackend::get(&backend, &key)
             .unwrap()
@@ -73,8 +77,10 @@ fn main() {
             .len()
     };
     println!(
-        "simulated PUT: {put_ms} ms + body at {mbps} MB/s; {} kB per write ({DOCS_PER_WRITE} docs)",
-        write_bytes / 1000
+        "simulated PUT: {put_ms} ms + body at {mbps} MB/s; {} kB per write ({} docs); {} groups in flight",
+        write_bytes / 1000,
+        env("KOSHA_BENCH_S3_DOCS", 100usize),
+        GroupCommitConfig::from_env().max_inflight_groups,
     );
     println!("writers window_ms writes writes/s   MB/s p50_ms p99_ms puts/write");
     for writers in WRITERS {
@@ -86,7 +92,7 @@ fn main() {
                 Arc::new(store),
                 GroupCommitConfig {
                     max_delay: Duration::from_millis(delay),
-                    ..GroupCommitConfig::default()
+                    ..GroupCommitConfig::from_env()
                 },
             )
             .unwrap();

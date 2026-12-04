@@ -6508,6 +6508,25 @@ pub enum KoshaError {
         /// The lease's current token (0: unknown).
         current: u64,
     },
+    /// The object store failed transiently: a 5xx or throttling answer
+    /// (`503 SlowDown`, `500 InternalError`), a timeout, or a connection
+    /// that failed or dropped mid-body — after the SDK's own retries.
+    /// Classified where the S3 SDK error is still typed
+    /// (`s3_storage::s3_error`), never from message text. The identical
+    /// request may succeed later: maps to HTTP 503 `unavailable` with
+    /// `details.reason: "object_store"`, `retryable: true` and
+    /// `Retry-After`. A permanent store answer (403, 400, a missing key)
+    /// stays [`KoshaError::NotFound`] or [`KoshaError::Io`].
+    StorageUnavailable {
+        message: String,
+        /// Whether the failed request may have taken effect in the store:
+        /// a put that timed out, lost its connection mid-request or got a
+        /// 5xx other than 503 after sending its body. `false` when the
+        /// store refused it before acting (429, `503 SlowDown`, throttling
+        /// codes) or it was never sent. Write routes report it as
+        /// `details.outcome` (`not_applied` / `unknown`).
+        maybe_applied: bool,
+    },
 }
 
 impl std::fmt::Display for KoshaError {
@@ -6530,10 +6549,50 @@ impl std::fmt::Display for KoshaError {
             Self::Fenced { namespace, token, current } => write!(f,
                 "writer fenced for {}: presented fencing token {token}, current token {current}; \
                  another writer owns this namespace", namespace.0),
+            Self::StorageUnavailable { message, .. } => {
+                write!(f, "object store unavailable: {message}")
+            }
         }
     }
 }
 impl std::error::Error for KoshaError {}
+
+impl KoshaError {
+    /// A transient object-store failure ([`KoshaError::StorageUnavailable`]).
+    pub fn storage_unavailable(message: impl Into<String>, maybe_applied: bool) -> Self {
+        Self::StorageUnavailable {
+            message: message.into(),
+            maybe_applied,
+        }
+    }
+
+    /// This error from a write whose records were already durable in the
+    /// WAL when it happened: a transient object-store failure says the
+    /// write may have taken effect (`maybe_applied`), whatever the failed
+    /// request itself did. Any other error is unchanged.
+    pub fn after_durable(self) -> Self {
+        match self {
+            Self::StorageUnavailable { message, .. } => Self::storage_unavailable(message, true),
+            other => other,
+        }
+    }
+
+    /// An equal error for one more waiter on a shared failure
+    /// (`KoshaError` is not `Clone`): an I/O error keeps its kind, a
+    /// transient object-store failure stays
+    /// [`KoshaError::StorageUnavailable`] with its outcome, anything else
+    /// becomes an I/O error carrying its text.
+    pub fn replica(&self) -> Self {
+        match self {
+            Self::StorageUnavailable {
+                message,
+                maybe_applied,
+            } => Self::storage_unavailable(message.clone(), *maybe_applied),
+            Self::Io(io) => std::io::Error::new(io.kind(), io.to_string()).into(),
+            other => std::io::Error::other(other.to_string()).into(),
+        }
+    }
+}
 impl From<std::io::Error> for KoshaError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)

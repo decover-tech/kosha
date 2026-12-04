@@ -337,12 +337,7 @@ impl AppState {
             Err(KoshaError::NamespaceNotFound(_)) => {
                 return Err(crate::namespace_not_found(name));
             }
-            Err(e) => {
-                return Err(api_error(
-                    ErrorCode::Internal,
-                    &format!("delete namespace failed: {e}"),
-                ))
-            }
+            Err(e) => return Err(crate::server_error("delete namespace failed", &e)),
         };
         // From here on the namespace is gone from the control store and the
         // record exists. Every remaining step runs even if an earlier one
