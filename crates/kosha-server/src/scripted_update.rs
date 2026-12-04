@@ -426,7 +426,7 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
             .usage
             .as_ref()
             .map_or(0, |_| crate::usage::documents_vector_dimensions(&documents));
-        match crate::write_routed(state, &ns, documents, false) {
+        match crate::write_routed(state, &ns, documents, false, false) {
             Ok(n) => {
                 state.metrics.record_indexed(n as u64);
                 if let Some(meter) = state.usage.as_ref() {
