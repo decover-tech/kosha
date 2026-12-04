@@ -64,6 +64,7 @@ fn by_query_response(started: Instant, total: u64, counts: Value) -> Value {
         "timed_out": false,
         "total": total,
         "batches": total.div_ceil(PAGE as u64),
+        "deleted": 0,
         "version_conflicts": 0,
         "noops": 0,
         "retries": {"bulk": 0, "search": 0},
