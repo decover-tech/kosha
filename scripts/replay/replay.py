@@ -131,6 +131,10 @@ def _all_sources(client: OpenSearch) -> List[Tuple[str, Any]]:
 WRITE_COUNTS = ("result", "total", "updated", "deleted", "noops", "created")
 
 
+def _status_class(e: TransportError) -> Any:
+    return e.status_code // 100 if isinstance(e.status_code, int) else e.status_code
+
+
 def run_one(req: Dict, os_c: OpenSearch, k_c: OpenSearch) -> Tuple[str, str]:
     op, body, params = req["op"], req.get("body"), dict(req.get("params") or {})
 
@@ -168,7 +172,10 @@ def run_one(req: Dict, os_c: OpenSearch, k_c: OpenSearch) -> Tuple[str, str]:
         k_r = send(k_c)
     except TransportError as e:
         if isinstance(os_r, TransportError):
-            return "pass", "both refuse (%s / %s)" % (os_r.status_code, e.status_code)
+            codes = "%s / %s" % (os_r.status_code, e.status_code)
+            if _status_class(os_r) == _status_class(e):
+                return "pass", "both refuse (%s)" % codes
+            return "divergent", "both refuse with different statuses (%s)" % codes
         return "rejected", "%s: %s" % (e.status_code, json.dumps(e.info)[:300] if e.info else e.error)
     if isinstance(os_r, TransportError):
         return "divergent", "OpenSearch refuses (%s), Kosha answers" % os_r.status_code
