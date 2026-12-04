@@ -105,16 +105,16 @@ def compare_search(body: Dict, params: Dict, os_r: Dict, k_r: Dict) -> str:
     return "%s hits" % (len(os_ids) if os_total is None else os_total)
 
 
-def _scroll_ids(client: OpenSearch, body: Dict, params: Dict) -> List[str]:
+def _scroll_pages(client: OpenSearch, body: Dict, params: Dict) -> List[List[str]]:
     page = client.search(index=INDEX, body=body, params=params)
-    ids = _ids(page)
+    pages = [_ids(page)]
     scroll_id = page.get("_scroll_id")
     while page["hits"]["hits"]:
         page = client.scroll(body={"scroll_id": scroll_id, "scroll": params["scroll"]})
         scroll_id = page.get("_scroll_id", scroll_id)
-        ids += _ids(page)
+        pages.append(_ids(page))
     client.clear_scroll(body={"scroll_id": scroll_id})
-    return ids
+    return pages
 
 
 def _all_sources(client: OpenSearch) -> List[Tuple[str, Any]]:
@@ -154,7 +154,7 @@ def run_one(req: Dict, os_c: OpenSearch, k_c: OpenSearch) -> Tuple[str, str]:
         if op == "count":
             return c.count(index=INDEX, body=body, params=params)
         if op == "scroll":
-            return _scroll_ids(c, body, params)
+            return _scroll_pages(c, body, params)
         if op == "update":
             return c.update(index=INDEX, id=req["doc_id"], body=body, params={"refresh": "true", **params})
         if op == "bulk":
@@ -187,8 +187,8 @@ def run_one(req: Dict, os_c: OpenSearch, k_c: OpenSearch) -> Tuple[str, str]:
             _check(os_r["count"] == k_r["count"], "count %s, Kosha %s" % (os_r["count"], k_r["count"]))
             return "pass", "count %d" % os_r["count"]
         if op == "scroll":
-            _check(os_r == k_r, "scroll ids differ: %d vs %d" % (len(os_r), len(k_r)))
-            return "pass", "%d hits over pages of %d" % (len(os_r), body.get("size", 10))
+            _check(os_r == k_r, "scroll pages differ: %s vs %s" % ([len(p) for p in os_r], [len(p) for p in k_r]))
+            return "pass", "%d hits over %d pages" % (sum(map(len, os_r)), len(os_r))
         if op == "bulk":
             a = [(next(iter(i)), next(iter(i.values())).get("status")) for i in os_r["items"]]
             b = [(next(iter(i)), next(iter(i.values())).get("status")) for i in k_r["items"]]
