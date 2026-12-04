@@ -206,7 +206,7 @@ impl Server {
         }
     }
 
-    /// `kosha_postgres_connections` over both pools, from `/metrics`.
+    /// `kosha_postgres_connections` over every pool, from `/metrics`.
     fn open_connections(&self) -> Option<u64> {
         let metrics = self.get("/metrics")?;
         let lines: Vec<u64> = metrics
@@ -219,16 +219,19 @@ impl Server {
 }
 
 /// Before: each idle server held five connections (a pool per store), so
-/// under a limit that fits three servers' budgets the second could not
+/// under a limit that fits three servers' budgets the third could not
 /// start ("cannot connect the writer lease pool: pool timed out"). After:
-/// one budget per process, opened on demand.
+/// one budget per process, plus the writer's reserved lease connections.
 #[test]
 #[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
 fn idle_servers_each_stay_within_their_budget() {
     let _serial = serial();
     const SERVERS: u32 = 3;
     const BUDGET: u32 = 2;
-    let role = LimitedRole::new("idle", SERVERS * BUDGET);
+    // A standalone server is a writer: it may also hold the reserved lease
+    // connections (one open from startup).
+    const PER_PROCESS: u32 = BUDGET + kosha_control::pg_pool::LEASE_CONNECTIONS;
+    let role = LimitedRole::new("idle", SERVERS * PER_PROCESS);
     let budget = BUDGET.to_string();
     let mut servers = Vec::new();
     for _ in 0..SERVERS {
@@ -241,11 +244,15 @@ fn idle_servers_each_stay_within_their_budget() {
         let open = server
             .open_connections()
             .expect("/metrics has kosha_postgres_connections");
-        assert!(open <= u64::from(BUDGET), "{open} open, budget {BUDGET}");
+        assert!(
+            open <= u64::from(PER_PROCESS),
+            "{open} open, budget {BUDGET} + {} lease",
+            kosha_control::pg_pool::LEASE_CONNECTIONS
+        );
     }
     let held = connections_of(&role.role);
     eprintln!("{SERVERS} idle servers hold {held} connections");
-    assert!(held <= i64::from(SERVERS * BUDGET));
+    assert!(held <= i64::from(SERVERS * PER_PROCESS));
 }
 
 /// Before: a server started while every slot was taken retried five times
@@ -431,4 +438,48 @@ fn running_writer_keeps_its_connections_while_the_server_is_full() {
         "writes failed at (s, status) {failed:?}: {}",
         server.stderr()
     );
+}
+
+/// A writer that has not written for longer than the idle timeout still
+/// writes while the server is full. A fresh writer holds no lease to renew
+/// (nor does ingest under `KOSHA_WAL_INDEXING=indexer`), so nothing kept a
+/// lease connection busy; a lease pool that closed idle connections (or
+/// opened none at startup) left the next write's `check_writable` racing
+/// pods waiting at startup for a slot, and losing (503).
+#[test]
+#[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
+fn idle_writer_writes_while_the_server_is_full() {
+    let _serial = serial();
+    // Past the 60 s idle timeout, with room for the reaper's period.
+    const IDLE: Duration = Duration::from_secs(150);
+    let role = LimitedRole::new("idlewriter", 6);
+    let key = "sk-budget-idle-writer";
+    let mut server = Server::spawn(&role.url, &[("KOSHA_API_KEY", key)]);
+    server.wait_healthy(Duration::from_secs(60));
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let filler = {
+        let (stop, url) = (stop.clone(), role.url.clone());
+        std::thread::spawn(move || {
+            let rt = runtime();
+            let mut held = Vec::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(conn) = rt.block_on(sqlx::PgConnection::connect(&url)) {
+                    held.push(conn);
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            held.len()
+        })
+    };
+    std::thread::sleep(IDLE);
+    let status = server.write(key, "idle", 1);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let taken = filler.join().unwrap();
+    eprintln!("filler held {taken} slot(s); write after {IDLE:?} idle: {status:?}");
+    assert!(
+        taken > 0,
+        "the server left no slot to take: the test proves nothing"
+    );
+    assert_eq!(status, Some(200), "{}", server.stderr());
 }

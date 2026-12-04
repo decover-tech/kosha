@@ -441,7 +441,7 @@ impl PgStore {
         // store that cannot connect fails here. It is back in the pool for
         // the migrations.
         pg.rt
-            .block_on(crate::pg_pool::open_one(pool))
+            .block_on(crate::pg_pool::open(pool, 1))
             .map_err(OpenError::Connect)?;
 
         // Run migrations inline (no external migrator dependency), serialized

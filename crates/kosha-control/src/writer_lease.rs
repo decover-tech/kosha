@@ -134,14 +134,26 @@ pub struct PgWriterLeaseStore {
 
 impl PgWriterLeaseStore {
     /// A store on the reserved lease connections of the process's shared
-    /// pools, which connect on first use: a lease operation that cannot
-    /// reach Postgres fails like any other, instead of startup. Assumes
-    /// `kosha.writer_leases` exists: `PgStore::new` applies migration 003
-    /// at startup.
+    /// pools. Opens them now and keeps them (`pg_pool`'s
+    /// `LEASE_CONNECTIONS`), so a write of a pod that has sat idle, or one
+    /// overlapping a renewal, does not have to win a slot from a full
+    /// server. Best effort: when
+    /// it cannot open one, a lease operation opens its own later (and
+    /// fails like any other while it cannot), instead of startup failing.
+    /// Assumes `kosha.writer_leases` exists: `PgStore::new` applies
+    /// migration 003 at startup.
     pub fn new(database_url: &str) -> Result<Self, String> {
-        Ok(Self {
-            pg: crate::pg_pool::shared(database_url)?,
-        })
+        let pg = crate::pg_pool::shared(database_url)?;
+        if let Err(e) = pg.rt.block_on(crate::pg_pool::open(
+            &pg.leases,
+            crate::pg_pool::LEASE_CONNECTIONS,
+        )) {
+            eprintln!(
+                "WARN: writer leases: could not open a connection yet ({e}); lease \
+                 operations open one when they run"
+            );
+        }
+        Ok(Self { pg })
     }
 
     /// Check the write endpoint without waiting behind the manifest store.

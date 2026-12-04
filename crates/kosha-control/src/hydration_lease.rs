@@ -74,7 +74,10 @@ impl HydrationLeaseStore {
     pub fn new(database_url: &str) -> Result<Self, String> {
         let pg = crate::pg_pool::shared(database_url)?;
         let pool = &pg.hydration;
-        if let Err(e) = pg.rt.block_on(crate::pg_pool::open_one(pool)) {
+        if let Err(e) = pg.rt.block_on(crate::pg_pool::open(
+            pool,
+            crate::pg_pool::HYDRATION_WARM_CONNECTIONS,
+        )) {
             eprintln!(
                 "WARN: hydration leases: could not open a connection yet ({e}); claims \
                  fail open until one opens"

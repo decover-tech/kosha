@@ -22,8 +22,10 @@
 //!   expires, another writer takes it, and this one is fenced. Its renewals
 //!   also wait on the `FOR SHARE` row lock a fenced manifest CAS takes in
 //!   the general pool, so sharing one pool would let a full pool of CAS
-//!   transactions starve the renewals they block. Opened lazily: query pods
-//!   never use it and hold none of it.
+//!   transactions starve the renewals they block. Both opened by the
+//!   writer-lease store, which only writer roles build (query pods and CLIs
+//!   hold none of it), and never closed: no idle timeout, so a writer that sat idle does
+//!   not find the server full when its next write checks writability.
 //! - `hydration` ([`HYDRATION_CONNECTIONS`]): cross-replica hydration
 //!   leases. Their 100 ms deadline abandons a claim mid-statement by
 //!   design (fail open), which leaves its connection busy on the server
@@ -34,7 +36,8 @@
 //!   ([`HYDRATION_WARM_CONNECTIONS`]).
 //!
 //! All three open connections on demand (the other two with
-//! `min_connections` 0) and close one after [`IDLE_TIMEOUT`] unused. None
+//! `min_connections` 0); the general and hydration pools close one after
+//! [`IDLE_TIMEOUT`] unused, the lease pool never does. None
 //! closes a connection for its age (no `max_lifetime`, see
 //! [`IDLE_TIMEOUT`]): a connection a running process uses is never handed
 //! back to a full server it may not get it back from.
@@ -64,6 +67,19 @@ pub const DEFAULT_MAX_CONNECTIONS: u32 = 4;
 /// Connections reserved for writer leases (see the module doc). Two, as
 /// the dedicated lease pool had: a renewal waiting on a CAS row lock does
 /// not hold up the write path's `check_writable` (500 ms deadline).
+///
+/// Both are opened when the writer-lease store is built
+/// (`PgWriterLeaseStore::new`), and once open they stay open: the lease pool has no idle timeout (nor a
+/// lifetime). A writer with no lease to renew (a fresh pod, or ingest
+/// under `KOSHA_WAL_INDEXING=indexer`, which still runs `check_writable`)
+/// can sit idle for minutes; had its connection closed, the next write
+/// would have to win a slot back from a full server within 500 ms, and
+/// lose it to pods waiting at startup (503). At most two per writer pod,
+/// inside its budget. `min_connections` stays 0, so a process that never
+/// builds the lease store (query pods, CLIs) never opens one. Both, not
+/// one: only open connections are reserved, and a renewal and a write
+/// check overlap (a renewal can wait on a CAS row lock), so a second
+/// connection opened on demand against a full server failed the write.
 pub const LEASE_CONNECTIONS: u32 = 2;
 
 /// Connections reserved for hydration leases (see the module doc). A claim
@@ -149,22 +165,24 @@ impl PgPools {
             .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
         let (pool, leases, hydration) = {
             let _guard = rt.enter();
-            let options = |max: u32, min: u32, acquire: Duration| {
+            let options = |max: u32, min: u32, idle: Option<Duration>, acquire: Duration| {
                 crate::postgres::writer_pool_options()
                     .max_connections(max)
                     .min_connections(min)
-                    .idle_timeout(IDLE_TIMEOUT)
+                    .idle_timeout(idle)
                     .max_lifetime(None)
                     .acquire_timeout(acquire)
                     .connect_lazy(database_url)
                     .map_err(|e| format!("invalid postgres url: {e}"))
             };
             (
-                options(max_connections, 0, ACQUIRE_TIMEOUT)?,
-                options(LEASE_CONNECTIONS, 0, LEASE_ACQUIRE_TIMEOUT)?,
+                options(max_connections, 0, Some(IDLE_TIMEOUT), ACQUIRE_TIMEOUT)?,
+                // Never closed once open: see LEASE_CONNECTIONS.
+                options(LEASE_CONNECTIONS, 0, None, LEASE_ACQUIRE_TIMEOUT)?,
                 options(
                     HYDRATION_CONNECTIONS,
                     HYDRATION_WARM_CONNECTIONS,
+                    Some(IDLE_TIMEOUT),
                     HYDRATION_ACQUIRE_TIMEOUT,
                 )?,
             )
@@ -179,15 +197,28 @@ impl PgPools {
     }
 }
 
-/// Open one connection of `pool` (when it has no idle one) and leave it
-/// idle in the pool. Dropping a borrowed connection returns it from a
+/// Have `n` connections of `pool` open (opening those it lacks) and leave
+/// them idle in the pool. All `n` are borrowed at once, so `n` distinct
+/// connections exist. Dropping a borrowed connection returns it from a
 /// spawned task, so right after a drop the pool can still look empty and
-/// the next acquire opens a second connection; this returns it before
+/// the next acquire opens another connection; this returns them before
 /// resolving.
-pub(crate) async fn open_one(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    conn.return_to_pool().await;
-    Ok(())
+pub(crate) async fn open(pool: &sqlx::PgPool, n: u32) -> Result<(), sqlx::Error> {
+    let mut held = Vec::with_capacity(n as usize);
+    let mut result = Ok(());
+    for _ in 0..n {
+        match pool.acquire().await {
+            Ok(conn) => held.push(conn),
+            Err(e) => {
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    for mut conn in held {
+        conn.return_to_pool().await;
+    }
+    result
 }
 
 type Registry = Mutex<HashMap<String, Weak<PgPools>>>;
@@ -402,10 +433,20 @@ mod tests {
             "lazy until a hydration store warms it"
         );
         for pool in [&a.pool, &a.leases, &a.hydration] {
-            let options = pool.options();
-            assert_eq!(options.get_idle_timeout(), Some(IDLE_TIMEOUT));
-            assert_eq!(options.get_max_lifetime(), None, "see IDLE_TIMEOUT");
+            assert_eq!(pool.options().get_max_lifetime(), None, "see IDLE_TIMEOUT");
         }
+        assert_eq!(a.pool.options().get_idle_timeout(), Some(IDLE_TIMEOUT));
+        assert_eq!(a.hydration.options().get_idle_timeout(), Some(IDLE_TIMEOUT));
+        assert_eq!(
+            a.leases.options().get_idle_timeout(),
+            None,
+            "see LEASE_CONNECTIONS"
+        );
+        assert_eq!(
+            a.leases.size(),
+            0,
+            "lazy until a writer-lease store opens it"
+        );
         assert_eq!(a.pool.size(), 0, "nothing is opened before first use");
         let weak = Arc::downgrade(&a);
         drop((a, b));
