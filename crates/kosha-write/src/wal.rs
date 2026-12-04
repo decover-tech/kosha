@@ -246,6 +246,15 @@ impl GroupCommitConfig {
     }
 }
 
+/// A record encoded (and compressed) for the WAL but not yet queued:
+/// [`WalWriter::encode`] does the CPU work outside every lock, then
+/// [`WalWriter::enqueue`] assigns its LSN.
+pub struct EncodedRecord {
+    namespace: NamespaceId,
+    payload: Vec<u8>,
+    compressed: bool,
+}
+
 struct PendingRecord {
     lsn: u64,
     namespace: NamespaceId,
@@ -829,10 +838,43 @@ impl WalWriter {
     }
 
     pub fn append_record(&self, record: &WalRecord) -> Result<u64, KoshaError> {
+        let lsn = self.enqueue(self.encode(record));
+        self.wait_durable(lsn)
+    }
+
+    /// Encode (and compress) `record` for [`Self::enqueue`]. Takes no lock.
+    pub fn encode(&self, record: &WalRecord) -> EncodedRecord {
         let (payload, compressed) = encode_record_with_compression(record, self.config.compression);
+        EncodedRecord {
+            namespace: record.namespace.clone(),
+            payload,
+            compressed,
+        }
+    }
+
+    /// Queue `record` for the next group commit and return its LSN without
+    /// waiting (#785). LSNs are assigned in call order, and groups are
+    /// committed in LSN order. The record is not durable, and must not be
+    /// acknowledged, until [`Self::wait_durable`] returns `Ok` for its LSN.
+    /// Every enqueued LSN must be waited for exactly once: a failure is
+    /// kept until its waiter collects it.
+    ///
+    /// Splitting the two lets a caller assign the order of a write under
+    /// its own lock, release that lock and only then wait for the PUT, so
+    /// concurrent writers to one namespace share a group commit.
+    pub fn enqueue(&self, record: EncodedRecord) -> u64 {
         let state = self.state.lock().unwrap();
-        let (state, lsn) = self.enqueue(state, record.namespace.clone(), payload, compressed);
-        self.await_commit(state, lsn)
+        let (state, lsn) =
+            self.enqueue_locked(state, record.namespace, record.payload, record.compressed);
+        drop(state);
+        lsn
+    }
+
+    /// Block until the record at `lsn` (from [`Self::enqueue`]) is durable,
+    /// leading a group commit if no other caller is. `Err` when its group
+    /// failed: the record is not in the WAL.
+    pub fn wait_durable(&self, lsn: u64) -> Result<u64, KoshaError> {
+        self.await_commit(self.state.lock().unwrap(), lsn)
     }
 
     /// Append several records into one commit (they land in the same file
@@ -845,7 +887,8 @@ impl WalWriter {
         let mut state = self.state.lock().unwrap();
         let mut lsns = Vec::with_capacity(records.len());
         for (record, (payload, compressed)) in records.iter().zip(payloads) {
-            let (next, lsn) = self.enqueue(state, record.namespace.clone(), payload, compressed);
+            let (next, lsn) =
+                self.enqueue_locked(state, record.namespace.clone(), payload, compressed);
             state = next;
             lsns.push(lsn);
         }
@@ -863,7 +906,7 @@ impl WalWriter {
         }
     }
 
-    fn enqueue<'a>(
+    fn enqueue_locked<'a>(
         &'a self,
         mut state: MutexGuard<'a, WriterState>,
         namespace: NamespaceId,
@@ -1562,7 +1605,8 @@ const VALUE_F32: u8 = 1;
 fn field_type_code(field_type: FieldType) -> u8 {
     match field_type {
         FieldType::Text => 0,
-        FieldType::Keyword => 1,
+        // Normalized to `Keyword` at ingest; recorded as one regardless.
+        FieldType::Keyword | FieldType::Uuid => 1,
         FieldType::Integer => 2,
         FieldType::Float => 3,
         FieldType::Date => 4,

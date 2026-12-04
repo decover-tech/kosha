@@ -61,3 +61,7 @@ harness = false
 [[bench]]
 name = "ingest_throughput"
 harness = false
+
+[[bench]]
+name = "bulk_load_s3_wal"
+harness = false

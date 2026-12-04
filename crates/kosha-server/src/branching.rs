@@ -615,6 +615,9 @@ pub(crate) fn handle_branch_list(namespace: &str, tenant: &str, state: &AppState
 /// `DELETE /v1/namespaces/{ns}/branch`
 pub(crate) fn handle_branch_delete(namespace: &str, tenant: &str, state: &AppState) -> String {
     let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    if let Some(response) = crate::read_only_rejection(state, &ns) {
+        return response;
+    }
     match state.delete_branch_recorded(&ns, None) {
         Ok((manifest, reclaimed, record)) => json_ok(&serde_json::json!({
             "deleted": namespace,
