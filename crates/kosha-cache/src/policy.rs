@@ -373,12 +373,9 @@ impl PolicyState {
         }
     }
 
-    /// Drop every tracked key `remove` selects (external eviction, clear).
-    pub(crate) fn forget(&mut self, remove: impl Fn(&str) -> bool) {
-        let keys: Vec<String> = self.entries.keys().filter(|k| remove(k)).cloned().collect();
-        for key in keys {
-            self.remove_entry(&key);
-        }
+    /// Drop `key` if tracked (an external eviction).
+    pub(crate) fn forget_key(&mut self, key: &str) {
+        self.remove_entry(key);
     }
 
     fn remove_entry(&mut self, key: &str) -> Option<Entry> {
