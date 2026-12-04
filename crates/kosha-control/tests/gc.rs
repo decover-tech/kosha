@@ -146,6 +146,7 @@ fn fixture(name: &str) -> Fixture {
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         retired: vec![
             RetiredObject {
                 segment_id: SegmentId(COMPACTED.into()),

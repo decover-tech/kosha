@@ -1,32 +1,29 @@
 //! Boot-time manifest restore (#847).
 //!
 //! Before the listener starts, every namespace's manifest is restored from
-//! the control store. Per segment this costs object-store round trips:
+//! the control store. Boot reads no deletion vector: a namespace loads its
+//! deletes on first use (#858). The only per-segment object-store work left
+//! is the durability reconciliation on a writing role with S3: a LIST of
+//! the segment prefix and a GET of its `_COMMIT`, plus a re-upload of a
+//! segment that is not durable. By default it covers only the segments the
+//! pending-upload journal lists (#857); `KOSHA_BOOT_DURABILITY_SWEEP=full`
+//! checks every segment.
 //!
-//! * on a writing role with S3, the durability reconciliation: a LIST of
-//!   the segment prefix and a GET of its `_COMMIT`, plus a re-upload of a
-//!   segment that is not durable;
-//! * on every role, a GET of each deletion vector.
-//!
-//! Run one at a time, ~22K segment refs took ~32 minutes on an ingest pod,
-//! longer than its startup probe allowed. Both kinds of work now run on
-//! `KOSHA_BOOT_RESTORE_CONCURRENCY` threads (default 16; `1` runs one
-//! request at a time, as before). Every thread calls the same
+//! The checks run on `KOSHA_BOOT_RESTORE_CONCURRENCY` threads (default 16;
+//! `1` runs one request at a time). Every thread calls the same
 //! [`S3Storage`](crate::s3_storage::S3Storage), so they share its one SDK
-//! client, its connection pool and its runtime.
-//!
-//! The order is unchanged where it matters: every durability check (and
-//! re-upload) finishes before any deletion vector is read, so a deletion
-//! vector download into a segment's local directory never races that
-//! segment's re-upload, and the manifests are hydrated and handed back in
-//! control-store order. The restore still completes before the server
+//! client, its connection pool and its runtime. Manifests are handed back
+//! in control-store order, and the restore completes before the server
 //! listens.
 
-use kosha_core::deletes::DeletionVector;
-use kosha_core::{KoshaError, Manifest, NamespaceId, SegmentId};
-use std::collections::HashMap;
+// Without S3 there is nothing to reconcile, so the thread pool is unused.
+#![cfg_attr(not(feature = "s3"), allow(dead_code))]
+
 #[cfg(feature = "s3")]
-use std::collections::HashSet;
+use kosha_core::SegmentId;
+use kosha_core::{Manifest, NamespaceId};
+#[cfg(feature = "s3")]
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -66,7 +63,7 @@ enum Reconciled {
 }
 
 /// The restored manifests, in control-store order, with their deletion
-/// bitmaps hydrated, and what reconciliation found.
+/// bitmaps not loaded, and what reconciliation found.
 pub(crate) struct Restored {
     pub(crate) manifests: Vec<(NamespaceId, Manifest)>,
     /// Segment refs over every manifest.
@@ -88,13 +85,17 @@ pub(crate) struct BootRestore<'a> {
     /// Run the durability reconciliation (a writing role with S3).
     #[cfg(feature = "s3")]
     pub(crate) reconcile: bool,
+    /// Segments whose upload this node started and never saw commit.
+    #[cfg(feature = "s3")]
+    pub(crate) journal: &'a crate::pending_uploads::PendingUploads,
+    /// Check every segment, not only the journal's (#857).
+    #[cfg(feature = "s3")]
+    pub(crate) full: bool,
     pub(crate) concurrency: usize,
 }
 
 impl BootRestore<'_> {
-    /// Restore `namespaces`. Panics, like the sequential restore did, if a
-    /// deletion vector cannot be read or decoded: serving a manifest with
-    /// its deletions missing would resurrect deleted documents.
+    /// Restore `namespaces`, reconciling their segments' durability.
     pub(crate) fn run(&self, namespaces: Vec<(NamespaceId, Manifest)>) -> Restored {
         let start = Instant::now();
         let concurrency = self.concurrency.max(1);
@@ -107,62 +108,25 @@ impl BootRestore<'_> {
         #[cfg(feature = "s3")]
         let (synced, reconciled_missing, reconcile_failed, checked) =
             self.reconcile_all(&namespaces, concurrency, start);
-
-        // Deletion vectors: read every bitmap in parallel, then decode them
-        // per manifest with `deletes::hydrate`, unchanged.
-        let mut vectors: Vec<(usize, &SegmentId, &DeletionVector)> = Vec::new();
-        for (i, (_, manifest)) in namespaces.iter().enumerate() {
-            for (segment, vector) in &manifest.deletion_vectors {
-                vectors.push((i, segment, vector));
-            }
-        }
-        let progress = Progress::new(
-            "deletion vectors",
-            namespaces.len(),
-            vectors.iter().map(|(i, _, _)| *i),
-            start,
-        );
-        let read = run_parallel(&vectors, concurrency, |&(i, segment, vector)| {
-            let result = self.read_vector(&namespaces[i].0, segment, vector);
-            progress.item_done(i, result.is_err(), false);
-            result
-        });
-        progress.finish();
-        let mut bitmaps: HashMap<(usize, SegmentId), Result<Vec<u8>, KoshaError>> = vectors
-            .iter()
-            .zip(read)
-            .map(|(&(i, segment, _), bytes)| ((i, segment.clone()), bytes))
-            .collect();
-        let vector_count = bitmaps.len();
-
-        let mut manifests = Vec::with_capacity(namespaces.len());
-        for (i, (ns, mut manifest)) in namespaces.into_iter().enumerate() {
-            kosha_core::deletes::hydrate(&mut manifest, |segment, _| {
-                bitmaps
-                    .remove(&(i, segment.clone()))
-                    .unwrap_or_else(|| Err(KoshaError::NotFound(format!("{segment:?} not read"))))
-            })
-            .expect("cannot restore manifest deletion bitmaps");
-            manifests.push((ns, manifest));
-        }
+        #[cfg(not(feature = "s3"))]
+        let _ = (self.data_dir, concurrency);
 
         #[cfg(feature = "s3")]
         println!(
             "boot restore: done in {:.1}s: {} namespace(s), {segments} segment ref(s), \
              {checked} durability check(s), {reconciled_missing} re-upload(s), \
-             {reconcile_failed} failed re-upload(s), {vector_count} deletion vector(s)",
+             {reconcile_failed} failed re-upload(s)",
             start.elapsed().as_secs_f64(),
-            manifests.len(),
+            namespaces.len(),
         );
         #[cfg(not(feature = "s3"))]
         println!(
-            "boot restore: done in {:.1}s: {} namespace(s), {segments} segment ref(s), \
-             {vector_count} deletion vector(s)",
+            "boot restore: done in {:.1}s: {} namespace(s), {segments} segment ref(s)",
             start.elapsed().as_secs_f64(),
-            manifests.len(),
+            namespaces.len(),
         );
         Restored {
-            manifests,
+            manifests: namespaces,
             segments,
             #[cfg(feature = "s3")]
             synced,
@@ -171,27 +135,14 @@ impl BootRestore<'_> {
         }
     }
 
-    fn read_vector(
-        &self,
-        ns: &NamespaceId,
-        segment: &SegmentId,
-        vector: &DeletionVector,
-    ) -> Result<Vec<u8>, KoshaError> {
-        let path = vector.path(ns, segment)?;
-        #[cfg(feature = "s3")]
-        if let Some(s3) = self.s3 {
-            use kosha_core::StorageBackend;
-            return s3.read(&path);
-        }
-        Ok(std::fs::read(self.data_dir.join(path))?)
-    }
-
-    /// The boot-time S3 durability reconciliation. It closes the gap
-    /// `sync_unsynced_segments_to_s3`'s doc comment describes: a segment
-    /// this process never confirmed as uploaded (a fresh `synced_segments`
-    /// is always empty at boot) gets a ground-truth S3 check here rather
-    /// than waiting for its namespace's *next* flush to notice, which for
-    /// an idle namespace might be never.
+    /// The boot-time S3 durability reconciliation. Every segment a
+    /// committed manifest names was uploaded, `_COMMIT` last, before that
+    /// manifest was committed, so it is synced without asking S3. Only the
+    /// ones the pending-upload journal still lists (an upload this node
+    /// started and never saw commit) get a ground-truth check, or every
+    /// segment when `full` (#857). Journal entries no committed manifest
+    /// names are dropped: segment GC removes their prefix after
+    /// `KOSHA_GC_ORPHAN_GRACE`.
     ///
     /// Each segment prefix is checked once, even when several manifests
     /// list it (a branch and its parent, #208): the sequential sweep's
@@ -210,15 +161,39 @@ impl BootRestore<'_> {
         let Some(s3) = self.s3.filter(|_| self.reconcile) else {
             return (synced, 0, 0, 0);
         };
+        let referenced: HashSet<(NamespaceId, SegmentId)> = namespaces
+            .iter()
+            .flat_map(|(ns, manifest)| {
+                manifest
+                    .segments
+                    .iter()
+                    .map(|entry| crate::synced_key(manifest, ns, &entry.segment_id))
+            })
+            .collect();
+        let mut pending = HashSet::new();
+        for entry in self.journal.entries() {
+            let key = (entry.namespace, entry.segment);
+            if referenced.contains(&key) {
+                pending.insert(key);
+            } else {
+                self.journal.confirm(&key.0, &key.1);
+            }
+        }
         // A branch's inherited segment is checked (and keyed) where it
         // lives (#208).
         let mut seen = HashSet::new();
         let mut prefixes: Vec<(usize, String)> = Vec::new();
+        let mut checked_keys: Vec<(NamespaceId, SegmentId)> = Vec::new();
         for (i, (ns, manifest)) in namespaces.iter().enumerate() {
             for entry in &manifest.segments {
+                let key = crate::synced_key(manifest, ns, &entry.segment_id);
+                if !self.full && !pending.contains(&key) {
+                    continue;
+                }
                 let rel = manifest.segment_rel_dir(ns, &entry.segment_id);
                 if seen.insert(rel.clone()) {
                     prefixes.push((i, rel));
+                    checked_keys.push(key);
                 }
             }
         }
@@ -238,6 +213,11 @@ impl BootRestore<'_> {
             outcome
         });
         progress.finish();
+        for (key, outcome) in checked_keys.iter().zip(&outcomes) {
+            if *outcome != Reconciled::Failed {
+                self.journal.confirm(&key.0, &key.1);
+            }
+        }
         let outcomes: HashMap<&str, Reconciled> = prefixes
             .iter()
             .map(|(_, rel)| rel.as_str())

@@ -161,6 +161,8 @@ fn restore(fixture: &Fixture, concurrency: usize) -> (Restored, Duration) {
         data_dir: &fixture.data_dir,
         s3: Some(&fixture.storage),
         reconcile: true,
+        journal: &pending_uploads::PendingUploads::new(&fixture.data_dir),
+        full: true,
         concurrency,
     }
     .run(fixture.namespaces.clone());
@@ -186,8 +188,8 @@ fn reuploaded(s3: &FakeS3) -> BTreeSet<String> {
         .collect()
 }
 
-/// Everything the restore decides: the hydrated manifests, the synced
-/// set and the re-uploads.
+/// Everything the restore decides: the manifests (deletes not loaded,
+/// none read, #858), the synced set and the re-uploads.
 fn check(fixture: &Fixture, restored: &Restored) {
     assert_eq!(restored.manifests.len(), fixture.namespaces.len());
     let total: usize = fixture
@@ -200,11 +202,9 @@ fn check(fixture: &Fixture, restored: &Restored) {
         assert_eq!(ns, want_ns, "control-store order kept");
         for entry in &manifest.segments {
             let rel = manifest.segment_rel_dir(ns, &entry.segment_id);
-            let want = fixture.deleted.get(&rel);
-            assert_eq!(
-                manifest.tombstones.get(&entry.segment_id),
-                want,
-                "tombstones of {rel}"
+            assert!(
+                !manifest.tombstones.contains_key(&entry.segment_id),
+                "boot loads no tombstones of {rel}"
             );
             let key = synced_key(manifest, ns, &entry.segment_id);
             assert_eq!(
@@ -213,6 +213,15 @@ fn check(fixture: &Fixture, restored: &Restored) {
                 "synced state of {rel}"
             );
         }
+    }
+    let gets = fixture.s3.gets.lock().unwrap().clone();
+    for rel in fixture.deleted.keys() {
+        assert!(
+            !gets
+                .iter()
+                .any(|key| key.starts_with(rel.as_str()) && key.ends_with(".roaring")),
+            "boot read a deletion vector of {rel}"
+        );
     }
     assert_eq!(restored.reconciled_missing, fixture.local_only.len());
     assert_eq!(
@@ -257,17 +266,17 @@ fn parallel_restore_matches_sequential_and_is_faster() {
     );
 }
 
-/// A deletion vector that cannot be read still fails the boot, as it did
-/// when the restore ran one request at a time.
+/// A deletion vector that cannot be read no longer fails the boot: boot
+/// reads none, and the namespace fails on its first use instead (#858).
 #[test]
-#[should_panic(expected = "cannot restore manifest deletion bitmaps")]
-fn an_unreadable_deletion_vector_still_fails_the_boot() {
+fn an_unreadable_deletion_vector_does_not_fail_the_boot() {
     let template = template_segment();
     let fixture = fixture(&template, 2, 20, Duration::ZERO, false);
     let (ns, manifest) = &fixture.namespaces[1];
     let (segment, vector) = manifest.deletion_vectors.iter().next().unwrap();
     fs::remove_file(fixture.s3.root.join(vector.path(ns, segment).unwrap())).unwrap();
-    restore(&fixture, 16);
+    let (restored, _) = restore(&fixture, 16);
+    assert_eq!(restored.manifests.len(), 2);
 }
 
 /// The restore threads share the storage's one client: with an object

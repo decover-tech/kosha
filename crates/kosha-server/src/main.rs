@@ -88,6 +88,8 @@ mod id_index_fetch_tests;
 mod ingest_stats;
 mod internal_tls;
 mod ip_allowlist;
+#[cfg(all(test, feature = "s3"))]
+mod lazy_deletes_tests;
 mod mailer;
 mod manifest_follow;
 mod memory;
@@ -99,6 +101,10 @@ mod namespace_deletion;
 mod namespace_migrate;
 mod operator_admin;
 mod org_admin;
+#[cfg(feature = "s3")]
+mod pending_uploads;
+#[cfg(all(test, feature = "s3"))]
+mod pending_uploads_tests;
 #[cfg(all(test, feature = "s3"))]
 mod posting_presence_tests;
 mod posting_spans;
@@ -304,6 +310,13 @@ struct AppState {
     /// the manifest on every publish.
     #[cfg(feature = "s3")]
     synced_deletion_vectors: Mutex<std::collections::HashSet<String>>,
+    /// Segments whose upload started but has not been seen to commit, on
+    /// disk so a restart re-checks only those (#857).
+    #[cfg(feature = "s3")]
+    pending_uploads: pending_uploads::PendingUploads,
+    /// `KOSHA_BOOT_DURABILITY_SWEEP` (#857).
+    #[cfg(feature = "s3")]
+    boot_durability_sweep: BootDurabilitySweep,
     /// Segments (`synced_segments` keys) an upload is running for, so two
     /// publications of a namespace (one uploading ahead of its lock, one
     /// holding it) never upload the same segment twice. Paired with
@@ -1522,6 +1535,38 @@ fn synced_key(
     (manifest.segment_home(ns, segment).clone(), segment.clone())
 }
 
+/// `KOSHA_BOOT_DURABILITY_SWEEP` (#857): which segments a writer checks in
+/// S3 at boot.
+#[cfg(feature = "s3")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootDurabilitySweep {
+    /// Only the pending-upload journal's entries (the default).
+    Journal,
+    /// Every segment of every manifest, before serving (the pre-#857 sweep).
+    Full,
+    /// The journal before serving, then every segment in the background.
+    Background,
+}
+
+#[cfg(feature = "s3")]
+impl BootDurabilitySweep {
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim) {
+            None | Some("") | Some("journal") => Ok(Self::Journal),
+            Some("full") => Ok(Self::Full),
+            Some("background") => Ok(Self::Background),
+            Some(other) => Err(format!(
+                "KOSHA_BOOT_DURABILITY_SWEEP={other:?}: expected journal, full or background"
+            )),
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::parse(std::env::var("KOSHA_BOOT_DURABILITY_SWEEP").ok().as_deref())
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+}
+
 /// Files one background eviction pass removes (#854).
 const CACHE_EVICTOR_PASS_FILES: u64 = 64;
 /// Pause between background eviction passes while over budget.
@@ -2471,12 +2516,16 @@ impl AppState {
         // would work directly against the "gate readiness on actual
         // warmth" goal.
         //
-        // The per-segment S3 work (reconciliation on a writing role, the
-        // deletion-vector reads on every role) runs on
-        // `KOSHA_BOOT_RESTORE_CONCURRENCY` threads (#847); see
-        // `boot_restore`. It still completes before the listener starts.
+        // The durability reconciliation on a writing role (journal entries
+        // only by default, #857) runs on `KOSHA_BOOT_RESTORE_CONCURRENCY`
+        // threads (#847); see `boot_restore`. Deletion vectors are not read
+        // at boot: each namespace loads them on first use (#858).
         #[cfg(feature = "s3")]
         let is_ingest_role = role.accepts_writes();
+        #[cfg(feature = "s3")]
+        let boot_durability_sweep = BootDurabilitySweep::from_env();
+        #[cfg(feature = "s3")]
+        let pending_uploads = pending_uploads::PendingUploads::new(&data_dir);
         let namespaces: Vec<(NamespaceId, kosha_core::Manifest)> = control_store
             .list_namespaces()
             .into_iter()
@@ -2488,6 +2537,10 @@ impl AppState {
             s3: s3_storage.as_ref(),
             #[cfg(feature = "s3")]
             reconcile: is_ingest_role,
+            #[cfg(feature = "s3")]
+            journal: &pending_uploads,
+            #[cfg(feature = "s3")]
+            full: boot_durability_sweep == BootDurabilitySweep::Full,
             concurrency: options
                 .boot_restore_concurrency
                 .unwrap_or_else(boot_restore::concurrency_from_env),
@@ -2499,6 +2552,8 @@ impl AppState {
         #[cfg(feature = "s3")]
         let reconciled_missing = boot.reconciled_missing;
         let mut restored = 0usize;
+        #[cfg(feature = "s3")]
+        let mut boot_deletion_objects: Vec<String> = Vec::new();
         for (ns, manifest) in boot.manifests {
             // An indexer publishes compactions over manifests the ingest
             // writer committed: their segments are durable by the publish
@@ -2509,7 +2564,28 @@ impl AppState {
                     synced_segments.insert(synced_key(&manifest, &ns, &entry.segment_id));
                 }
             }
-            indexer.restore_manifest(ns, manifest);
+            // A committed manifest's deletion objects were uploaded before
+            // it was (#857), so the next publish skips them.
+            #[cfg(feature = "s3")]
+            if role.accepts_writes() || role == role::Role::Indexer {
+                for (segment, vector) in &manifest.deletion_vectors {
+                    if !vector.is_inherited(&ns) {
+                        if let Ok(path) = vector.path(&ns, segment) {
+                            boot_deletion_objects.push(path);
+                        }
+                    }
+                }
+                if let Some(path) = manifest
+                    .deletion_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.path(&ns).ok())
+                {
+                    boot_deletion_objects.push(path);
+                }
+            }
+            // Deletes load on the namespace's first use (#858): boot reads
+            // nothing per namespace beyond its manifest.
+            indexer.restore_manifest_unloaded(ns, manifest);
             restored += 1;
         }
         #[cfg(feature = "s3")]
@@ -2855,7 +2931,11 @@ impl AppState {
             #[cfg(feature = "s3")]
             synced_segments,
             #[cfg(feature = "s3")]
-            synced_deletion_vectors: Mutex::new(std::collections::HashSet::new()),
+            synced_deletion_vectors: Mutex::new(boot_deletion_objects.into_iter().collect()),
+            #[cfg(feature = "s3")]
+            pending_uploads,
+            #[cfg(feature = "s3")]
+            boot_durability_sweep,
             #[cfg(feature = "s3")]
             uploading_segments: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "s3")]
@@ -3013,6 +3093,15 @@ impl AppState {
     fn wire_self_ref(&mut self, weak: &Weak<AppState>) {
         self.self_ref = weak.clone();
         Self::install_doc_id_fetcher_weak(&self.indexer, weak.clone());
+        let weak = weak.clone();
+        self.indexer.set_deletes_loader(Arc::new(
+            move |ns: &NamespaceId, manifest: &mut kosha_core::Manifest| match weak.upgrade() {
+                Some(state) => state.hydrate_deletes(ns, manifest),
+                None => Err(KoshaError::Io(std::io::Error::other(
+                    "server shutting down",
+                ))),
+            },
+        ));
     }
 
     /// [`Self::new_shared`] with the role `main` already resolved.
@@ -3346,10 +3435,18 @@ impl AppState {
     /// ready-to-send 503 + `Retry-After`. Takes the lease when it is free,
     /// so the first write to a namespace claims it.
     fn ensure_writable(&self, ns: &NamespaceId) -> Result<(), String> {
-        match self.writer_token(ns) {
-            Ok(_) => Ok(()),
-            Err(error) => Err(self.write_refusal(&error)),
+        if let Err(error) = self.writer_token(ns) {
+            return Err(self.write_refusal(&error));
         }
+        // A write applies on top of the namespace's deletes (#858).
+        self.indexer.load_deletes(ns).map_err(|error| {
+            ApiError::new(
+                ErrorCode::Unavailable,
+                format!("cannot load the namespace's deletion data: {error}"),
+            )
+            .retry_after(Duration::from_secs(1))
+            .into_raw()
+        })
     }
 
     fn control_store_write_refusal(&self, request_line: &str) -> Option<String> {
@@ -3885,6 +3982,16 @@ impl AppState {
         ns: &NamespaceId,
         max_staleness: Option<Duration>,
     ) -> Result<(), KoshaError> {
+        self.follow_for_query(ns, max_staleness)?;
+        // First use since boot (#858): concurrent searches share the load.
+        self.indexer.load_deletes(ns)
+    }
+
+    fn follow_for_query(
+        &self,
+        ns: &NamespaceId,
+        max_staleness: Option<Duration>,
+    ) -> Result<(), KoshaError> {
         if self.ingest_host.is_none() {
             return Ok(());
         }
@@ -3981,14 +4088,12 @@ impl AppState {
             .manifest_version(ns)
             .is_none_or(|local| local < version)
         {
-            kosha_core::deletes::hydrate(&mut manifest, |segment, vector| {
-                let path = vector.path(ns, segment)?;
-                #[cfg(feature = "s3")]
-                if let Some(ref s3) = self.s3_storage {
-                    return s3.read(&path);
-                }
-                Ok(std::fs::read(self.data_dir.join(path))?)
-            })?;
+            // A namespace nothing has used since boot stays unloaded: the
+            // refresher must not read every namespace's deletes (#858).
+            let lazy = self.indexer.deletes_pending(ns);
+            if !lazy {
+                self.hydrate_deletes(ns, &mut manifest)?;
+            }
             if warm {
                 self.prewarm_followed_manifest(ns, &manifest);
             }
@@ -4008,7 +4113,11 @@ impl AppState {
             } else {
                 None
             };
-            self.indexer.restore_manifest(ns.clone(), manifest);
+            if lazy {
+                self.indexer.restore_manifest_unloaded(ns.clone(), manifest);
+            } else {
+                self.indexer.restore_manifest(ns.clone(), manifest);
+            }
             if let Some((origin, checkpoint)) = wal_reclaim {
                 if let Err(error) = self.indexer.reclaim_wal_through(ns, &origin, checkpoint) {
                     eprintln!(
@@ -4074,6 +4183,88 @@ impl AppState {
     /// namespace's stored version in one query and installs the ones that
     /// advanced (`follow_stored_version`). The ingest pod never starts it.
     /// The thread holds only a `Weak` and exits when the state is dropped.
+    /// `KOSHA_BOOT_DURABILITY_SWEEP=background` (#857): after boot, check
+    /// every committed segment in S3 and re-upload any that is not
+    /// durable, while serving.
+    #[cfg(feature = "s3")]
+    fn spawn_background_durability_sweep(self: &Arc<Self>) {
+        if self.boot_durability_sweep != BootDurabilitySweep::Background
+            || !self.role.accepts_writes()
+            || self.s3_storage.is_none()
+        {
+            return;
+        }
+        let state = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("kosha-durability-sweep".into())
+            .spawn(move || state.background_durability_sweep())
+            .expect("failed to spawn durability sweep thread");
+    }
+
+    #[cfg(feature = "s3")]
+    fn background_durability_sweep(&self) {
+        let Some(ref s3) = self.s3_storage else {
+            return;
+        };
+        let started = Instant::now();
+        let namespaces = self.controller.lock().unwrap().list_namespaces();
+        let mut seen = std::collections::HashSet::new();
+        let (mut checked, mut reuploaded) = (0usize, 0usize);
+        for ns in namespaces {
+            // A re-upload is an upload: a namespace or tenant erasure waits
+            // for it, and one that ended since this snapshot skips it.
+            let ticket = self.upload_gate.ticket();
+            let manifest = match self.controller.lock().unwrap().try_manifest_cloned(&ns) {
+                Ok(Some(manifest)) => manifest,
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("WARN: durability sweep: cannot read '{}': {e}", ns.0);
+                    continue;
+                }
+            };
+            for entry in &manifest.segments {
+                let key = synced_key(&manifest, &ns, &entry.segment_id);
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                checked += 1;
+                let rel = manifest.segment_rel_dir(&ns, &entry.segment_id);
+                let durability = s3.segment_durability(&rel);
+                if durability.is_durable() {
+                    continue;
+                }
+                let path = manifest.segment_dir(&self.data_dir, &ns, &entry.segment_id);
+                let Some(_upload) = self.upload_gate.begin(&ns, &ticket) else {
+                    // Erased meanwhile: an inherited segment is still the
+                    // parent's to repair when the sweep reaches it.
+                    seen.remove(&key);
+                    break;
+                };
+                // Not a copy of S3 until re-uploaded: the LRU keeps it.
+                self.synced_segments.lock().unwrap().remove(&key);
+                match sync_segment_dir_to_s3(s3, &self.data_dir, &path) {
+                    Ok(()) => {
+                        self.synced_segments.lock().unwrap().insert(key);
+                        reuploaded += 1;
+                        println!(
+                            "durability sweep: re-uploaded segment not durable in S3 \
+                             ({durability:?}): {rel}"
+                        );
+                    }
+                    Err(e) => eprintln!(
+                        "WARN: durability sweep found segment {rel} not durable in S3 \
+                         ({durability:?}) and could not re-upload it ({e}) — data loss unless \
+                         another copy exists"
+                    ),
+                }
+            }
+        }
+        println!(
+            "durability sweep: checked {checked} segment(s) in {:?}; re-uploaded {reuploaded}",
+            started.elapsed()
+        );
+    }
+
     fn spawn_manifest_refresher(self: &Arc<Self>) {
         let wal_offloaded_ingest =
             self.role == role::Role::Ingest && self.wal_indexing == role::WalIndexingMode::Indexer;
@@ -4920,6 +5111,14 @@ impl AppState {
                     paths.push(path);
                 }
             }
+            // Local only when this pod's `prepare_publication` wrote it
+            // (an imported manifest may name another deployment's).
+            if let Some(snapshot) = &manifest.deletion_snapshot {
+                let path = snapshot.path(ns)?;
+                if !synced.contains(&path) && self.data_dir.join(&path).is_file() {
+                    paths.push(path);
+                }
+            }
         }
         if paths.is_empty() {
             return Ok(());
@@ -4932,7 +5131,17 @@ impl AppState {
                 .lock()
                 .unwrap()
                 .insert(paths[i].clone());
-        })
+        })?;
+        // A snapshot is read once per namespace load, from S3 (#858);
+        // a local copy per publication would only fill the disk.
+        if let Some(path) = manifest
+            .deletion_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.path(ns).ok())
+        {
+            let _ = std::fs::remove_file(self.data_dir.join(path));
+        }
+        Ok(())
     }
 
     /// Upload the segments of `manifest` not yet in S3 as one pipelined
@@ -5008,16 +5217,28 @@ impl AppState {
                         }
                     }
                 }
+                let journal: Vec<pending_uploads::PendingUpload> = valid
+                    .iter()
+                    .zip(&dirs)
+                    .map(|(id, dir)| {
+                        let (namespace, segment) = synced_key(manifest, ns, id);
+                        pending_uploads::PendingUpload {
+                            namespace,
+                            segment,
+                            rel_dir: dir.to_string_lossy().replace('\\', "/"),
+                        }
+                    })
+                    .collect();
+                self.pending_uploads.record(&journal)?;
                 let started = Instant::now();
                 let mut committed = 0;
                 let mut durable = Vec::new();
                 let synced = s3.sync_segment_dirs(&dirs, |i| {
                     // Only now: a partial upload must be retried by a later
                     // publication, never treated as durable (#231).
-                    self.synced_segments
-                        .lock()
-                        .unwrap()
-                        .insert(synced_key(manifest, ns, valid[i]));
+                    let (home, segment) = synced_key(manifest, ns, valid[i]);
+                    self.pending_uploads.confirm(&home, &segment);
+                    self.synced_segments.lock().unwrap().insert((home, segment));
                     durable.push(i);
                     committed += 1;
                 });
@@ -8425,6 +8646,8 @@ fn main() {
     }
     state.spawn_writer_lease_renewer();
     state.spawn_manifest_refresher();
+    #[cfg(feature = "s3")]
+    state.spawn_background_durability_sweep();
     state.spawn_local_gc();
     state.spawn_cache_evictor();
     state.spawn_deletion_purge(deletion_purge_settings);
@@ -14989,6 +15212,7 @@ fn manifest_from_footers(footers: Vec<kosha_core::Footer>) -> kosha_core::Manife
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         branch: None,
         schema: None,
         retired: Default::default(),
@@ -15061,6 +15285,8 @@ fn handle_import_namespace(body: &[u8], _tenant: &str, state: &AppState) -> Stri
             Ok(l) => l,
             Err(e) => return server_error("S3 list failed", &e),
         };
+        // The namespace's deletion snapshots (#858) are not a segment.
+        seg_ids.retain(|seg| seg != kosha_core::deletes::SNAPSHOT_DIR);
         seg_ids.sort();
         seg_ids.dedup();
         if seg_ids.is_empty() {
@@ -18352,6 +18578,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
@@ -18780,6 +19007,17 @@ mod tests {
         let path = ingest.data_dir.join(vector.path(&ns, segment).unwrap());
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
+        // The namespace snapshot (#858) holds the same bitmap.
+        let snapshot = ingest.data_dir.join(
+            published
+                .deletion_snapshot
+                .as_ref()
+                .expect("published with a snapshot")
+                .path(&ns)
+                .unwrap(),
+        );
+        let snapshot_bytes = std::fs::read(&snapshot).unwrap();
+        std::fs::remove_file(&snapshot).unwrap();
         query
             .controller
             .lock()
@@ -18792,6 +19030,7 @@ mod tests {
             "missing deletion generation must fail closed: {failed}"
         );
         std::fs::write(&path, bytes).unwrap();
+        std::fs::write(&snapshot, snapshot_bytes).unwrap();
         assert!(handle_search_post(search, &query).contains("\"total_hits\":0"));
         let hits = query.result_cache.lock().unwrap().hits;
         assert!(handle_search_post(search, &query).contains("\"total_hits\":0"));
@@ -21496,6 +21735,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
@@ -24066,6 +24306,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
@@ -24348,6 +24589,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
@@ -24405,6 +24647,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),

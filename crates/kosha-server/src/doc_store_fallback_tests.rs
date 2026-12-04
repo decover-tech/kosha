@@ -35,6 +35,8 @@ pub(super) struct FakeS3 {
     pub(super) gets: Arc<Mutex<Vec<String>>>,
     /// Every key stored with PUT, in completion order.
     pub(super) puts: Arc<Mutex<Vec<String>>>,
+    /// The prefix of every ListObjectsV2 request, in order.
+    pub(super) lists: Arc<Mutex<Vec<String>>>,
     /// PUTs of keys containing this wait while it is set.
     hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
     /// GETs of a key ending with one of these suffixes answer only after
@@ -81,6 +83,7 @@ struct Serve {
     root: PathBuf,
     gets: Arc<Mutex<Vec<String>>>,
     puts: Arc<Mutex<Vec<String>>>,
+    lists: Arc<Mutex<Vec<String>>>,
     hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
     slow: Arc<Mutex<Vec<(String, std::time::Duration)>>>,
     latency: Arc<Mutex<std::time::Duration>>,
@@ -104,6 +107,7 @@ impl FakeS3 {
             root: root.clone(),
             gets: Arc::default(),
             puts: Arc::default(),
+            lists: Arc::default(),
             hold: Arc::default(),
             slow: Arc::default(),
             latency: Arc::default(),
@@ -128,6 +132,7 @@ impl FakeS3 {
             root,
             gets: serve.gets,
             puts: serve.puts,
+            lists: serve.lists,
             hold: serve.hold,
             slow: serve.slow,
             latency: serve.latency,
@@ -393,6 +398,7 @@ fn serve_one(
             .find_map(|kv| kv.strip_prefix("prefix="))
             .unwrap_or("")
             .replace("%2F", "/");
+        serve.lists.lock().unwrap().push(prefix.clone());
         let start: usize = query
             .split('&')
             .find_map(|kv| kv.strip_prefix("continuation-token="))
