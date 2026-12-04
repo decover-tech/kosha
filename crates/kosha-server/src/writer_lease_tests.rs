@@ -886,6 +886,82 @@ fn wal_indexer_turns_durable_wal_into_segments_and_ingest_reclaims_wal() {
     );
 }
 
+/// Two indexers on one stream: ingest reclaims the object indexer A's
+/// publish covers while indexer B has listed the stream and not yet read
+/// it. B's tick must still index the namespace that is pending, not lose
+/// the whole scan to the reclaimed object (staging 12-04: "failed to scan
+/// WAL stream: WAL object ... errors=1", more often with more indexers).
+#[test]
+fn an_object_reclaimed_mid_scan_does_not_cost_another_indexer_its_tick() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0")
+            .unwrap(),
+    );
+    let ttl = Duration::from_secs(30);
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let ingest = Arc::new(ingest);
+    let (indexer_a, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+    let (indexer_b, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+
+    assert_eq!(status(&write(&ingest, &["a"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
+    let first = wal_indexer::run_wal_indexer_tick(&indexer_a);
+    assert_eq!((first.indexed_namespaces, first.errors), (1, 0));
+    let covered = backend
+        .keys()
+        .into_iter()
+        .find(|k| k.ends_with(".bin"))
+        .unwrap();
+
+    let other = serde_json::json!({"documents": [{"id": "o", "fields": [
+        {"name": "title", "field_type": "Text", "value": "doc o"}
+    ]}]});
+    assert_eq!(
+        status(&call(&ingest, "POST /v1/namespaces/other/documents", other)),
+        200
+    );
+    ingest.indexer.sync_wal_frontier().unwrap();
+
+    let reclaimer = Arc::clone(&ingest);
+    backend.before_next_group_get(move || reclaimer.run_manifest_refresh_tick());
+    let report = wal_indexer::run_wal_indexer_tick(&indexer_b);
+    assert!(!backend.keys().contains(&covered), "the race happened");
+    assert_eq!(
+        report,
+        wal_indexer::WalIndexTickReport {
+            indexed_namespaces: 1,
+            indexed_records: 1,
+            ..Default::default()
+        }
+    );
+    let other_ns = NamespaceId("acme/other".into());
+    let manifest = shared.lock().unwrap().manifest(&other_ns).cloned().unwrap();
+    assert_eq!(
+        manifest.segments.iter().map(|e| e.doc_count).sum::<u32>(),
+        1
+    );
+}
+
 /// Acceptance (#254): two indexer pods on one namespace; killing the first
 /// mid-build (after taking the lease and writing local segments, before CAS)
 /// loses zero acknowledged writes. Once its lease lapses, the second indexer

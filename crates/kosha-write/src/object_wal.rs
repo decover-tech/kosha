@@ -325,6 +325,8 @@ struct MemoryInner {
     phantom_conflicts: AtomicUsize,
     /// The next N gets fail, like an unreachable store.
     fail_gets: AtomicUsize,
+    /// Runs once before the next get of a group object.
+    before_group_get: GroupGetHook,
     /// Injected put and get failures are transient
     /// ([`KoshaError::StorageUnavailable`], a throttled or 5xx store)
     /// rather than plain I/O errors.
@@ -333,6 +335,16 @@ struct MemoryInner {
     latency: Mutex<(Duration, u64)>,
     puts: AtomicU64,
     put_attempts: AtomicU64,
+}
+
+/// A one-shot callback; `Debug` so [`MemoryInner`] can derive it.
+#[derive(Default)]
+struct GroupGetHook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl std::fmt::Debug for GroupGetHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GroupGetHook")
+    }
 }
 
 impl MemoryObjectBackend {
@@ -384,6 +396,13 @@ impl MemoryObjectBackend {
     /// Fail the next `n` gets.
     pub fn fail_next_gets(&self, n: usize) {
         self.inner.fail_gets.store(n, Ordering::SeqCst);
+    }
+
+    /// Run `hook` once, right before the next get of a group object
+    /// (`{key:020}.bin`): a reader that has listed the stream and not yet
+    /// read what it listed, e.g. to reclaim objects in that window.
+    pub fn before_next_group_get(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.inner.before_group_get.0.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Every put sleeps `fixed + bytes * nanos_per_byte`.
@@ -477,6 +496,12 @@ impl WalObjectBackend for MemoryObjectBackend {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KoshaError> {
         if Self::take(&self.inner.fail_gets) {
             return Err(self.injected("get", false));
+        }
+        if key.ends_with(".bin") && !key.contains("/torn/") {
+            let hook = self.inner.before_group_get.0.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         Ok(self.inner.objects.lock().unwrap().get(key).cloned())
     }
@@ -651,6 +676,128 @@ mod tests {
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].0, lsn_a2);
         assert_eq!(tail[0].1.deleted_ids, vec![DocumentId("a1".into())]);
+    }
+
+    /// A stream holding one object of `t/a` (lsn_a) and then one of `t/b`
+    /// (lsn_b); the next group-object get first reclaims `t/a`'s object
+    /// through the writer, as an ingest pod does once an indexer's manifest
+    /// covers it, while the reader is between its list and its reads.
+    fn reclaimed_between_list_and_read() -> (MemoryObjectBackend, u64, u64) {
+        let backend = MemoryObjectBackend::new();
+        let (writer, _) = open(&backend);
+        let ns_a = NamespaceId("t/a".into());
+        let ns_b = NamespaceId("t/b".into());
+        let lsn_a = writer.append(&ns_a, &[doc("a")]).unwrap();
+        let lsn_b = writer.append(&ns_b, &[doc("b")]).unwrap();
+        writer.sync_frontier().unwrap();
+        let writer = Arc::new(writer);
+        backend.before_next_group_get(move || writer.clear_through(&ns_a, lsn_a).unwrap());
+        (backend, lsn_a, lsn_b)
+    }
+
+    #[test]
+    fn every_reader_skips_an_object_reclaimed_between_list_and_read() {
+        let ns_a = NamespaceId("t/a".into());
+        let ns_b = NamespaceId("t/b".into());
+
+        // Indexer discovery: `t/a` is checkpointed through its record, `t/b`
+        // is still pending and must be found in the same scan.
+        let (backend, lsn_a, lsn_b) = reclaimed_between_list_and_read();
+        let reclaimed = format!("_wal/ingest-0/{lsn_a:020}.bin");
+        let reader = WalReader::open(store(&backend, "ingest-0"))
+            .unwrap()
+            .unwrap();
+        let checkpoints = std::collections::HashMap::from([(ns_a.clone(), lsn_a)]);
+        assert_eq!(
+            reader.discover_pending(&checkpoints).unwrap(),
+            vec![(ns_b.clone(), lsn_b)]
+        );
+        assert!(!backend.keys().contains(&reclaimed), "the race happened");
+
+        // Indexer tail read: the reclaimed object starts the scan.
+        let (backend, _, lsn_b) = reclaimed_between_list_and_read();
+        let reader = WalReader::open(store(&backend, "ingest-0"))
+            .unwrap()
+            .unwrap();
+        let (max_lsn, tail) = reader.read_namespace_tail(&ns_b, 0).unwrap();
+        assert_eq!((max_lsn, tail.len()), (lsn_b, 1));
+        assert_eq!(tail[0].1.documents[0].id.0, "b");
+
+        let (backend, _, lsn_b) = reclaimed_between_list_and_read();
+        let reader = WalReader::open(store(&backend, "ingest-0"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reader.read_namespace(&ns_b, 0, lsn_b).unwrap().len(), 1);
+
+        // A writer opening the stream while its predecessor still reclaims.
+        let (backend, _, lsn_b) = reclaimed_between_list_and_read();
+        let (reopened, recovered) = open(&backend);
+        assert_eq!(recovered, vec!["b"]);
+        assert!(reopened.append(&ns_b, &[doc("c")]).unwrap() > lsn_b);
+
+        // The newest object reclaimed: its key is the high-water mark itself.
+        let backend = MemoryObjectBackend::new();
+        let (writer, _) = open(&backend);
+        let lsn_a = writer.append(&ns_a, &[doc("a")]).unwrap();
+        writer.sync_frontier().unwrap();
+        let writer = Arc::new(writer);
+        backend.before_next_group_get(move || writer.clear_through(&ns_a, lsn_a).unwrap());
+        let reader = WalReader::open(store(&backend, "ingest-0"))
+            .unwrap()
+            .unwrap();
+        assert!(reader
+            .discover_pending(&Default::default())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn an_object_missing_above_the_reclamation_mark_is_still_an_error() {
+        let backend = MemoryObjectBackend::new();
+        let (writer, _) = open(&backend);
+        let ns_a = NamespaceId("t/a".into());
+        let lsn_a = writer.append(&ns_a, &[doc("a")]).unwrap();
+        writer.clear_through(&ns_a, lsn_a).unwrap();
+        // Written after the last reclamation, so above `sequence`: it can
+        // only vanish by loss, never by reclamation.
+        let lsn = writer.append(&ns(), &[doc("unindexed")]).unwrap();
+        writer.sync_frontier().unwrap();
+        let key = format!("_wal/ingest-0/{lsn:020}.bin");
+        let lose = || {
+            let (backend, key) = (backend.clone(), key.clone());
+            backend
+                .clone()
+                .before_next_group_get(move || backend.delete(&[key]).unwrap());
+        };
+        let lost = |result: Result<(), KoshaError>| {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, KoshaError::NotFound(m) if m.contains("may be lost")),
+                "{error}"
+            );
+        };
+        let reader = WalReader::open(store(&backend, "ingest-0"))
+            .unwrap()
+            .unwrap();
+        lose();
+        lost(reader.discover_pending(&Default::default()).map(drop));
+        // Restore it for the next reader.
+        store(&backend, "ingest-0")
+            .append_batch(
+                lsn,
+                &encode_wal_file(&[(lsn, WalRecord::new(ns(), vec![doc("unindexed")]))]),
+            )
+            .unwrap();
+        lose();
+        lost(reader.read_namespace_tail(&ns(), 0).map(drop));
+        store(&backend, "ingest-0")
+            .append_batch(
+                lsn,
+                &encode_wal_file(&[(lsn, WalRecord::new(ns(), vec![doc("unindexed")]))]),
+            )
+            .unwrap();
+        lose();
+        lost(WalWriter::open(store(&backend, "ingest-0"), GroupCommitConfig::default()).map(drop));
     }
 
     #[test]
