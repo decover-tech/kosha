@@ -81,9 +81,22 @@ impl AppState {
         let mut bundled = std::collections::HashMap::new();
         if let Some(snapshot) = manifest.deletion_snapshot.clone() {
             if !manifest.deletion_vectors.is_empty() {
+                // Not kept on disk: it is outside the cache's budget, and
+                // each publication with deletes supersedes it (#858).
+                let read_snapshot = |path: &str| -> Result<Vec<u8>, KoshaError> {
+                    let local = self.data_dir.join(path);
+                    if local.is_file() {
+                        return Ok(std::fs::read(local)?);
+                    }
+                    #[cfg(feature = "s3")]
+                    if let Some(ref s3) = self.s3_storage {
+                        return s3.read_uncached(path);
+                    }
+                    Ok(std::fs::read(local)?)
+                };
                 match snapshot
                     .path(ns)
-                    .and_then(|path| read(&path))
+                    .and_then(|path| read_snapshot(&path))
                     .and_then(|bytes| snapshot.decode(&bytes))
                 {
                     Ok(bitmaps) => bundled = bitmaps,

@@ -4211,6 +4211,9 @@ impl AppState {
         let mut seen = std::collections::HashSet::new();
         let (mut checked, mut reuploaded) = (0usize, 0usize);
         for ns in namespaces {
+            // A re-upload is an upload: a namespace or tenant erasure waits
+            // for it, and one that ended since this snapshot skips it.
+            let ticket = self.upload_gate.ticket();
             let manifest = match self.controller.lock().unwrap().try_manifest_cloned(&ns) {
                 Ok(Some(manifest)) => manifest,
                 Ok(None) => continue,
@@ -4231,6 +4234,9 @@ impl AppState {
                     continue;
                 }
                 let path = manifest.segment_dir(&self.data_dir, &ns, &entry.segment_id);
+                let Some(_upload) = self.upload_gate.begin(&ns, &ticket) else {
+                    break;
+                };
                 // Not a copy of S3 until re-uploaded: the LRU keeps it.
                 self.synced_segments.lock().unwrap().remove(&key);
                 match sync_segment_dir_to_s3(s3, &self.data_dir, &path) {
@@ -5122,7 +5128,17 @@ impl AppState {
                 .lock()
                 .unwrap()
                 .insert(paths[i].clone());
-        })
+        })?;
+        // A snapshot is read once per namespace load, from S3 (#858);
+        // a local copy per publication would only fill the disk.
+        if let Some(path) = manifest
+            .deletion_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.path(ns).ok())
+        {
+            let _ = std::fs::remove_file(self.data_dir.join(path));
+        }
+        Ok(())
     }
 
     /// Upload the segments of `manifest` not yet in S3 as one pipelined
@@ -15266,6 +15282,8 @@ fn handle_import_namespace(body: &[u8], _tenant: &str, state: &AppState) -> Stri
             Ok(l) => l,
             Err(e) => return server_error("S3 list failed", &e),
         };
+        // The namespace's deletion snapshots (#858) are not a segment.
+        seg_ids.retain(|seg| seg != kosha_core::deletes::SNAPSHOT_DIR);
         seg_ids.sort();
         seg_ids.dedup();
         if seg_ids.is_empty() {
