@@ -79,12 +79,13 @@ const TIMEOUT_S3_CODES: &[&str] = &["RequestTimeout", "RequestTimeoutException"]
 /// succeed later — and if so whether the failed request may have taken
 /// effect (`Some(maybe_applied)`); `None` for a permanent failure.
 ///
-/// - Refused before acting, `Some(false)`: status 429 or 503, or a
-///   throttling code (`503 SlowDown`).
+/// - Refused before acting, `Some(false)`: status 429 or a throttling
+///   code (`503 SlowDown`).
 /// - Outcome unknown, `Some(true)`: a timeout (client or store side), a
 ///   connection that failed or dropped, a response that could not be read
-///   (unless its status is a 4xx), or status 500/502/504
-///   (`500 InternalError`: S3 may have stored a put).
+///   (unless its status is a 4xx), or status 500/502/503/504 without a
+///   throttling code (`500 InternalError`, a bare 503: S3 may have stored
+///   a put).
 /// - Permanent, `None`: every other answer — 403, 400, a missing key
 ///   (404 `NoSuchKey`), a failed precondition (412).
 ///
@@ -114,17 +115,22 @@ where
                 Some(ErrorKind::TransientError | ErrorKind::ThrottlingError)
             ))
         .then_some(true),
-        SdkError::ServiceError(_) => {
-            let code = e.code().unwrap_or_default();
-            if matches!(status, Some(429 | 503)) || THROTTLING_S3_CODES.contains(&code) {
-                Some(false)
-            } else if matches!(status, Some(500 | 502 | 504)) || TIMEOUT_S3_CODES.contains(&code) {
-                Some(true)
-            } else {
-                None
-            }
-        }
+        SdkError::ServiceError(_) => s3_answer_transient(status, e.code()),
         _ => None,
+    }
+}
+
+/// [`s3_transient`] for one answer of the store: its status and error
+/// code. Also judges each attempt the SDK made of a WAL put
+/// (`s3_wal::AttemptLog`).
+pub(crate) fn s3_answer_transient(status: Option<u16>, code: Option<&str>) -> Option<bool> {
+    let code = code.unwrap_or_default();
+    if status == Some(429) || THROTTLING_S3_CODES.contains(&code) {
+        Some(false)
+    } else if matches!(status, Some(500 | 502 | 503 | 504)) || TIMEOUT_S3_CODES.contains(&code) {
+        Some(true)
+    } else {
+        None
     }
 }
 

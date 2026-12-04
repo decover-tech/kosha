@@ -22,7 +22,9 @@ use std::time::Duration;
 use kosha_core::KoshaError;
 use kosha_write::object_wal::WalObjectBackend;
 
-use crate::s3_storage::{join_s3_key, log_s3_error, s3_transient, ApplySse, ObjectSse, S3Storage};
+use crate::s3_storage::{
+    join_s3_key, log_s3_error, s3_answer_transient, s3_transient, ApplySse, ObjectSse, S3Storage,
+};
 
 pub struct S3WalBackend {
     client: aws_sdk_s3::Client,
@@ -115,11 +117,15 @@ impl S3WalBackend {
         } else {
             request
         };
-        let request = request.customize().mutate_request(move |r| {
-            if conditional && gcs {
-                r.headers_mut().insert("x-goog-if-generation-match", "0");
-            }
-        });
+        let attempts = AttemptLog::default();
+        let request = request
+            .customize()
+            .interceptor(attempts.clone())
+            .mutate_request(move |r| {
+                if conditional && gcs {
+                    r.headers_mut().insert("x-goog-if-generation-match", "0");
+                }
+            });
         self.call("put", async move {
             match request.send().await {
                 Ok(_) => Ok(()),
@@ -143,14 +149,68 @@ impl S3WalBackend {
                     };
                     let message = format!("S3 put_object (status {status:?}): {short}");
                     match s3_transient(&error) {
+                        // The SDK's earlier attempts count too: one that
+                        // stored the object and lost its answer is
+                        // followed by a refusal (`SlowDown`) as easily as
+                        // by anything else.
                         Some(maybe_applied) if kind != std::io::ErrorKind::AlreadyExists => {
-                            Err(KoshaError::storage_unavailable(message, maybe_applied))
+                            Err(KoshaError::storage_unavailable(
+                                message,
+                                maybe_applied || attempts.any_maybe_applied(),
+                            ))
                         }
                         _ => Err(std::io::Error::new(kind, message).into()),
                     }
                 }
             }
         })
+    }
+}
+
+/// Whether each attempt the SDK made of one put may have stored it: an
+/// attempt refused before acting (429, a throttling code, a 4xx) did not;
+/// one that timed out, lost its connection or got a 5xx without a
+/// throttling code may have ([`s3_answer_transient`]). The SDK retries a
+/// put up to its attempt limit, so the request's outcome is unknown when
+/// any attempt's is, whatever the last attempt answered.
+#[derive(Debug, Clone, Default)]
+struct AttemptLog(std::sync::Arc<std::sync::Mutex<Vec<bool>>>);
+
+impl AttemptLog {
+    fn any_maybe_applied(&self) -> bool {
+        self.0.lock().unwrap().iter().any(|&maybe| maybe)
+    }
+}
+
+impl aws_sdk_s3::config::Intercept for AttemptLog {
+    fn name(&self) -> &'static str {
+        "AttemptLog"
+    }
+
+    fn read_after_attempt(
+        &self,
+        context: &aws_sdk_s3::config::interceptors::FinalizerInterceptorContextRef<'_>,
+        _runtime_components: &aws_sdk_s3::config::RuntimeComponents,
+        _cfg: &mut aws_sdk_s3::config::ConfigBag,
+    ) -> Result<(), aws_sdk_s3::error::BoxError> {
+        use aws_sdk_s3::error::ProvideErrorMetadata;
+        use aws_sdk_s3::operation::put_object::PutObjectError;
+        let Some(Err(error)) = context.output_or_error() else {
+            return Ok(());
+        };
+        let maybe_applied = match context.response() {
+            // No answer: the request may have reached the store.
+            None => true,
+            Some(response) => {
+                let code = error
+                    .as_operation_error()
+                    .and_then(|e| e.downcast_ref::<PutObjectError>())
+                    .and_then(|e| e.code());
+                s3_answer_transient(Some(response.status().as_u16()), code).unwrap_or(false)
+            }
+        };
+        self.0.lock().unwrap().push(maybe_applied);
+        Ok(())
     }
 }
 

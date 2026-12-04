@@ -6566,6 +6566,17 @@ impl KoshaError {
         }
     }
 
+    /// This error from a write whose records were already durable in the
+    /// WAL when it happened: a transient object-store failure says the
+    /// write may have taken effect (`maybe_applied`), whatever the failed
+    /// request itself did. Any other error is unchanged.
+    pub fn after_durable(self) -> Self {
+        match self {
+            Self::StorageUnavailable { message, .. } => Self::storage_unavailable(message, true),
+            other => other,
+        }
+    }
+
     /// An equal error for one more waiter on a shared failure
     /// (`KoshaError` is not `Clone`): an I/O error keeps its kind, a
     /// transient object-store failure stays

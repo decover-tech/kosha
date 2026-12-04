@@ -180,7 +180,8 @@ fn every_error_mapping_answers_storage_unavailable_alike() {
     assert_storage_unavailable(&server_error("flush error", &error));
     // A write route says what happened to the write: its records are
     // durable in the WAL once publication runs.
-    let published = write_publication_error("publication failed", &error, WriteMode::PLAIN);
+    let published =
+        write_publication_failure("publication failed", &error).render(WriteMode::PLAIN);
     assert_storage_unavailable(&published);
     assert_eq!(parts(&published).2["details"]["outcome"], "unknown");
 }
@@ -202,6 +203,8 @@ fn s3_errors_classify_from_the_typed_error() {
     };
     let cases: Vec<(&str, SdkError<GetObjectError, HttpResponse>, Option<bool>)> = vec![
         ("503 SlowDown", service(503, "SlowDown"), Some(false)),
+        // A 503 without a throttling code may have stored a put.
+        ("bare 503", service(503, "ServiceUnavailable"), Some(true)),
         ("429", service(429, "TooManyRequests"), Some(false)),
         ("400 SlowDown code", service(400, "SlowDown"), Some(false)),
         (
@@ -269,6 +272,31 @@ fn a_missing_key_stays_not_found() {
     assert_eq!(wal.get("absent-wal-key").unwrap(), None);
 }
 
+/// A write fanned out over shards: one shard applied and another was
+/// throttled. The write as a whole may have applied, so its outcome is
+/// `unknown`, not the throttled shard's `not_applied`.
+#[test]
+fn a_sharded_write_with_a_shard_applied_reports_unknown() {
+    let throttled = |maybe_applied| {
+        Err(WriteFailure::Storage {
+            context: "indexing error".into(),
+            error: KoshaError::storage_unavailable("S3 put_object: SlowDown", maybe_applied),
+            maybe_applied,
+        })
+    };
+    let outcome = |results| match combine_shard_writes(results) {
+        Err(WriteFailure::Storage { maybe_applied, .. }) => maybe_applied,
+        other => panic!("{other:?}"),
+    };
+    assert!(outcome(vec![Ok(3), throttled(false)]));
+    assert!(outcome(vec![throttled(false), Ok(3)]));
+    assert!(outcome(vec![throttled(false), throttled(true)]));
+    // Every shard refused: nothing applied.
+    assert!(!outcome(vec![throttled(false), throttled(false)]));
+    assert!(!outcome(vec![throttled(false)]));
+    assert_eq!(combine_shard_writes(vec![Ok(2), Ok(3)]).unwrap(), 5);
+}
+
 /// The S3 WAL's put says whether a transient failure may have stored
 /// the object: refused (`503 SlowDown`) no, `500 InternalError` or a
 /// dropped connection maybe; a refusal (403) is permanent.
@@ -279,16 +307,29 @@ fn an_s3_wal_put_reports_its_outcome() {
     let wal =
         s3_wal::S3WalBackend::new(state.s3_storage.as_ref().unwrap(), Duration::from_secs(10))
             .unwrap();
-    for (i, (fault, want)) in [
-        (SLOW_DOWN, Some(false)),
-        (INTERNAL, Some(true)),
-        (Fault::Reset, Some(true)),
-        (DENIED, None),
+    for (i, (first, fault, want)) in [
+        (None, SLOW_DOWN, Some(false)),
+        (None, INTERNAL, Some(true)),
+        (None, Fault::Reset, Some(true)),
+        (None, DENIED, None),
+        // The SDK's first attempt stored the object and answered 500; its
+        // retry was refused. The put may have landed: the WAL adopts it.
+        (
+            Some(Fault::StoredThen(
+                "500 Internal Server Error",
+                "InternalError",
+            )),
+            SLOW_DOWN,
+            Some(true),
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         s3.clear_faults();
+        if let Some(first) = first {
+            s3.fail("PUT", "", first, 1);
+        }
         s3.fail("PUT", "", fault, ALWAYS);
         let error = wal
             .put_if_absent(&format!("wal-{i}"), b"group")
@@ -359,6 +400,13 @@ fn a_write_reports_whether_a_transient_store_failure_applied_it() {
     bucket.lose_next_put_replies(1);
     let landed = handle_index(&upsert("t/w", "b", None), &state);
     assert_eq!(outcome(&landed), ("unknown".into(), true, true));
+
+    // `lt`: a retry finds the landed document, the condition fails and
+    // the write would be reported skipped.
+    let lt = Some(serde_json::json!({"field": "text", "op": "lt", "ref": "new"}));
+    bucket.lose_next_put_replies(1);
+    let landed = handle_index(&upsert("t/w", "lt-1", lt), &state);
+    assert_eq!(outcome(&landed), ("unknown".into(), false, false));
 
     let not_exists = Some(serde_json::json!({"not_exists": true}));
     bucket.fail_next_puts(1);
