@@ -7548,33 +7548,52 @@ impl AppState {
                 continue;
             };
             let rel = rel.to_string_lossy();
+            let id = seg.file_name().and_then(|name| ids.get(Path::new(name)));
+            let set = cached.get(rel.as_ref());
+            // This segment's names for the terms' shards, with the shard
+            // count its TOC header gave when the cache recorded it (no
+            // I/O): a sized segment keeps them in fewer files. Without one,
+            // the 256-space names, which a sized segment only fails to hold
+            // (a name it lacks is never present), never holds wrongly.
+            let mut files =
+                kosha_segment::segment_posting_blob_files(posting_files, cached_shard_count(set));
             // Every term confirmed (ranged segment), or every shard
             // confirmed (whole-shard segment): nothing to do, and no footer
             // read to find out which kind it is.
-            if cached.get(rel.as_ref()).is_some_and(|set| {
-                keys.iter().all(|k| set.contains(k))
-                    || posting_files.iter().all(|f| set.contains(f))
+            if set.is_some_and(|set| {
+                keys.iter().all(|k| set.contains(k)) || files.iter().all(|f| set.contains(f))
             }) {
                 presence_hits += 1;
                 continue;
             }
             presence_misses += 1;
+            // Not recorded yet, and the cached footer says sized: the
+            // header, the authority, gives the count (one header read, on a
+            // presence miss only). The footer alone never names files, so a
+            // footer that disagrees with its TOC cannot pass the check below.
+            let mut count_key = None;
+            if cached_shard_count(set) == kosha_segment::POSTING_BLOB_SHARDS
+                && id
+                    .and_then(|id| manifest.segment_footer(id))
+                    .is_some_and(|footer| footer.posting_blob_shards.is_some())
+            {
+                if let Some(shards) = kosha_segment::posting_blob_shard_count(seg) {
+                    files = kosha_segment::segment_posting_blob_files(posting_files, shards);
+                    count_key = shard_count_key(shards);
+                }
+            }
             // Every shard the terms hash to is already a whole local file
             // (warmed, promoted, or fetched whole): the postings are local,
             // confirmed by name with one stat per shard. Without this, a
             // presence miss sent the segment to `ranged`, which reads and
             // decodes the whole `inverted.idx` (8 MB decoded for one staging
             // segment) only to find the shards local.
-            if posting_files
-                .iter()
-                .all(|f| file_present_nonempty(&seg.join(f)))
-            {
-                shards_local.extend(posting_files.iter().map(|f| (rel.to_string(), f.clone())));
+            if files.iter().all(|f| file_present_nonempty(&seg.join(f))) {
+                shards_local.extend(files.iter().map(|f| (rel.to_string(), f.clone())));
+                shards_local.extend(count_key.map(|key| (rel.to_string(), key)));
                 continue;
             }
-            let raw = seg
-                .file_name()
-                .and_then(|name| ids.get(Path::new(name)))
+            let raw = id
                 .and_then(|id| {
                     manifest
                         .footer_or_read(id, || SegmentReader::read_footer(seg).ok())
@@ -7900,7 +7919,7 @@ impl AppState {
             posting_files,
             &self.data_dir,
             &cached,
-            kosha_segment::inverted_uses_posting_blobs,
+            kosha_segment::posting_blob_shard_count,
             file_present_nonempty,
         );
         let (hits, misses) = presence_lookup_counts(
@@ -8292,13 +8311,54 @@ fn file_present_nonempty(path: &Path) -> bool {
 /// `(namespace, manifest_version, eviction_generation)` (see
 /// `AppState::posting_blob_presence`). Free function, independent of
 /// `AppState`/`S3Storage` (mirrors `partition_for_hydration`), so it can be
-/// unit-tested with fake `is_split`/`is_present` predicates instead of real
+/// unit-tested with fake `shard_count`/`is_present` predicates instead of real
 /// segment files on disk.
 ///
 /// `(logical_paths_to_fetch, newly_confirmed_present)` — see
 /// `plan_posting_blob_fetch`'s doc comment for what each side means.
 #[cfg(feature = "s3")]
 type PostingBlobFetchPlan = (Vec<(String, u64)>, Vec<(String, String)>);
+
+/// Presence-cache entries recording a sized segment's posting shard count
+/// as its `inverted.idx` header states it (`shards:{n}`, one per sized
+/// segment, beside its confirmed shard names). The header is the authority
+/// on which file holds a term; with the count cached, a warm repeat names a
+/// sized segment's files without opening the TOC again. Never a file name
+/// (`postings-…`) or a term key (`term:…`). A 256-shard segment has none.
+#[cfg(feature = "s3")]
+const SHARD_COUNT_KEYS: [&str; 8] = [
+    "shards:1",
+    "shards:2",
+    "shards:4",
+    "shards:8",
+    "shards:16",
+    "shards:32",
+    "shards:64",
+    "shards:128",
+];
+
+/// The presence-cache entry for a header-read shard count; `None` for 256.
+#[cfg(feature = "s3")]
+fn shard_count_key(shards: usize) -> Option<String> {
+    SHARD_COUNT_KEYS
+        .iter()
+        .find(|key| key[7..].parse() == Ok(shards))
+        .map(|key| key.to_string())
+}
+
+/// The header-read shard count a segment's presence-cache set records, or
+/// 256 (fixed layout, or not read yet: a sized segment's 256-space names are
+/// then simply not all present, never wrongly present).
+#[cfg(feature = "s3")]
+fn cached_shard_count(set: Option<&std::collections::HashSet<String>>) -> usize {
+    set.and_then(|set| {
+        SHARD_COUNT_KEYS
+            .iter()
+            .position(|key| set.contains(*key))
+            .map(|i| 1 << i)
+    })
+    .unwrap_or(kosha_segment::POSTING_BLOB_SHARDS)
+}
 
 /// Returns `(logical_paths_to_fetch, newly_confirmed_present)`:
 /// `logical_paths_to_fetch` are `(s3_relative_path, 0)` pairs (size unknown
@@ -8312,7 +8372,7 @@ fn plan_posting_blob_fetch(
     posting_files: &[String],
     data_dir: &Path,
     cached: &HashMap<String, std::collections::HashSet<String>>,
-    is_split: impl Fn(&Path) -> bool,
+    shard_count: impl Fn(&Path) -> Option<usize>,
     is_present: impl Fn(&Path) -> bool,
 ) -> PostingBlobFetchPlan {
     let mut logical_paths: Vec<(String, u64)> = Vec::new();
@@ -8325,20 +8385,35 @@ fn plan_posting_blob_fetch(
         let s3_prefix = rel_path.to_string_lossy().into_owned();
         let cached_shards = cached.get(&s3_prefix);
         // Every shard this query needs is already confirmed for this
-        // segment: nothing to plan. Checked before `is_split`, which opens
-        // the segment's `inverted.idx` to read its format version. That
-        // probe ran for every candidate segment on every search, to learn
+        // segment: nothing to plan. Checked before `shard_count`, which opens
+        // the segment's `inverted.idx` to read its format version and shard
+        // count. That probe ran for every candidate segment on every search, to learn
         // something that cannot change: a segment with confirmed shards is
         // a split segment. On staging the stage it belongs to took 33 ms of
         // a 50 ms warm keyword search and 95 ms of a 117 ms phrase search,
         // growing with the number of candidate segments.
-        if cached_shards.is_some_and(|set| posting_files.iter().all(|f| set.contains(f.as_str()))) {
+        // Named with the shard count the cache recorded from the header.
+        let known = kosha_segment::segment_posting_blob_files(
+            posting_files,
+            cached_shard_count(cached_shards),
+        );
+        if cached_shards.is_some_and(|set| known.iter().all(|f| set.contains(f.as_str()))) {
             continue;
         }
-        if !is_split(seg_path) {
+        // `None`: not a split segment, so no shards. Otherwise the TOC
+        // header's shard count names the files: `posting_files` may be the
+        // 256-space names a query's terms hash to, which a sized segment
+        // keeps in fewer files (and already-translated names map to
+        // themselves). A sized count is cached for the next query.
+        let Some(shards) = shard_count(seg_path) else {
             continue;
+        };
+        if let Some(key) = shard_count_key(shards) {
+            if !cached_shards.is_some_and(|set| set.contains(&key)) {
+                newly_confirmed.push((s3_prefix.clone(), key));
+            }
         }
-        for file_name in posting_files {
+        for file_name in kosha_segment::segment_posting_blob_files(posting_files, shards).iter() {
             if cached_shards.is_some_and(|set| set.contains(file_name.as_str())) {
                 continue; // already confirmed present this (version, eviction_generation)
             }
@@ -8370,9 +8445,10 @@ fn presence_lookup_counts(
         .iter()
         .filter_map(|seg| seg.strip_prefix(data_dir).ok())
         .filter(|rel| {
-            cached
-                .get(rel.to_string_lossy().as_ref())
-                .is_some_and(|set| posting_files.iter().all(|f| set.contains(f.as_str())))
+            let set = cached.get(rel.to_string_lossy().as_ref());
+            let files =
+                kosha_segment::segment_posting_blob_files(posting_files, cached_shard_count(set));
+            set.is_some_and(|set| files.iter().all(|f| set.contains(f.as_str())))
         })
         .count() as u64;
     let planned: std::collections::HashSet<&str> = logical_paths
@@ -20226,6 +20302,7 @@ mod tests {
             text_filter_ignore_above: None,
             doc_vectors: false,
             posting_blobs_raw: false,
+            posting_blob_shards: None,
             filter_columns: None,
             analysis: None,
             field_index: None,
@@ -21946,7 +22023,7 @@ mod tests {
                 &cached,
                 |_| {
                     probes.set(probes.get() + 1);
-                    true
+                    Some(kosha_segment::POSTING_BLOB_SHARDS)
                 },
                 |_| false,
             )
@@ -21984,7 +22061,7 @@ mod tests {
             &posting_files,
             Path::new("/data"),
             &cached,
-            |_| true, // every segment is split-format
+            |_| Some(kosha_segment::POSTING_BLOB_SHARDS), // every segment is split-format
             |path| {
                 stat_calls.set(stat_calls.get() + 1);
                 path.ends_with("postings-01.bin") // only the uncached shard "exists"
@@ -22021,7 +22098,7 @@ mod tests {
             &posting_files,
             Path::new("/data"),
             &cached,
-            |_| true,
+            |_| Some(kosha_segment::POSTING_BLOB_SHARDS),
             |_| false, // nothing is present locally
         );
 
@@ -22031,6 +22108,111 @@ mod tests {
             "an absent, uncached shard must be queued for fetch"
         );
         assert!(newly_confirmed.is_empty());
+    }
+
+    /// A sized segment (fewer shards, per its TOC header) gets the query's
+    /// 256-space shard names translated to its own files: each needed file
+    /// planned once, and none of the names it does not have.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn plan_posting_blob_fetch_names_a_sized_segments_own_shards() {
+        let sized = PathBuf::from("/data/ns/seg-sized");
+        let fixed = PathBuf::from("/data/ns/seg-fixed");
+        let posting_files: Vec<String> = ["postings-01.bin", "postings-05.bin", "postings-ff.bin"]
+            .map(String::from)
+            .to_vec();
+        let (logical_paths, newly_confirmed) = plan_posting_blob_fetch(
+            &[sized.clone(), fixed.clone()],
+            &posting_files,
+            Path::new("/data"),
+            &HashMap::new(),
+            |seg| Some(if seg == sized.as_path() { 4 } else { 256 }),
+            |path| path.ends_with("postings-03.bin"),
+        );
+        assert_eq!(
+            logical_paths,
+            vec![
+                // 0x01 % 4 and 0x05 % 4: one file.
+                ("ns/seg-sized/postings-01.bin".to_string(), 0),
+                ("ns/seg-fixed/postings-01.bin".to_string(), 0),
+                ("ns/seg-fixed/postings-05.bin".to_string(), 0),
+                ("ns/seg-fixed/postings-ff.bin".to_string(), 0),
+            ]
+        );
+        // The header's count is recorded, and 0xff % 4 = 3 is already local.
+        assert_eq!(
+            newly_confirmed,
+            vec![
+                ("ns/seg-sized".to_string(), "shards:4".to_string()),
+                ("ns/seg-sized".to_string(), "postings-03.bin".to_string()),
+            ]
+        );
+    }
+
+    /// Review of #849: a warm repeat of a whole-shard query (read mode
+    /// `whole`, a failed range, a wildcard's all-shard list) on a sized
+    /// segment must be answered by the presence cache, as for a 256-shard
+    /// one: no `inverted.idx` header read, nothing planned, and counted as a
+    /// hit. Before, the cache was checked with the 256-space names, which a
+    /// sized segment never holds, so every repeat re-read the header.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn plan_posting_blob_fetch_answers_a_warm_sized_segment_from_the_cache() {
+        use std::cell::Cell;
+        let seg = PathBuf::from("/data/ns/seg-sized");
+        let segs = std::slice::from_ref(&seg);
+        let all = kosha_segment::all_posting_blob_files();
+        let probes = Cell::new(0);
+        let shard_count = |_: &Path| {
+            probes.set(probes.get() + 1);
+            Some(1)
+        };
+        // Cold: one header read, the one shard fetched.
+        let mut cached = HashMap::new();
+        let (fetch, confirmed) =
+            plan_posting_blob_fetch(segs, &all, Path::new("/data"), &cached, shard_count, |_| {
+                false
+            });
+        assert_eq!(probes.get(), 1);
+        assert_eq!(fetch, vec![("ns/seg-sized/postings-00.bin".to_string(), 0)]);
+        // What `ensure_posting_blobs_local` folds back after the fetch.
+        let set: std::collections::HashSet<String> = confirmed
+            .into_iter()
+            .map(|(_, f)| f)
+            .chain(["postings-00.bin".to_string()])
+            .collect();
+        cached.insert("ns/seg-sized".to_string(), set);
+        // Warm: the full 256-space list and a one-term list both hit.
+        for files in [
+            all.clone(),
+            vec![kosha_segment::posting_blob_file_for_term("w7")],
+        ] {
+            let (fetch, confirmed) = plan_posting_blob_fetch(
+                segs,
+                &files,
+                Path::new("/data"),
+                &cached,
+                shard_count,
+                |_| false,
+            );
+            assert!(fetch.is_empty() && confirmed.is_empty());
+            assert_eq!(probes.get(), 1, "a warm repeat opened inverted.idx");
+            assert_eq!(
+                presence_lookup_counts(segs, &files, Path::new("/data"), &cached, &[], &[]),
+                (1, 0)
+            );
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn shard_count_keys_round_trip() {
+        assert_eq!(shard_count_key(256), None);
+        assert_eq!(cached_shard_count(None), 256);
+        for n in [1, 2, 4, 8, 16, 32, 64, 128] {
+            let set = std::collections::HashSet::from([shard_count_key(n).unwrap()]);
+            assert_eq!(cached_shard_count(Some(&set)), n);
+        }
     }
 
     /// A non-split-format segment must be skipped entirely — no stat calls,
@@ -22089,7 +22271,7 @@ mod tests {
             &posting_files,
             Path::new("/data"),
             &cached,
-            |_| false, // not split-format
+            |_| None, // not split-format
             |_| {
                 stat_calls.set(stat_calls.get() + 1);
                 true
@@ -22343,6 +22525,7 @@ mod tests {
             filter_columns: Default::default(),
             fuzzy_bloom: Default::default(),
             posting_blobs_raw: Default::default(),
+            posting_blob_shards: None,
             vector_fields: Default::default(),
             multi_vectors: Default::default(),
             doc_store_compression: None,
@@ -28062,6 +28245,7 @@ mod tests {
             text_filter_ignore_above: None,
             doc_vectors: false,
             posting_blobs_raw: false,
+            posting_blob_shards: None,
             filter_columns: None,
             analysis: None,
             field_index: None,
