@@ -35,6 +35,9 @@ pub(super) struct FakeS3 {
     pub(super) puts: Arc<Mutex<Vec<String>>>,
     /// PUTs of keys containing this wait while it is set.
     hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
+    /// GETs of a key ending with one of these suffixes answer only after
+    /// the paired delay: a large object's download time.
+    pub(super) slow: Arc<Mutex<Vec<(String, std::time::Duration)>>>,
 }
 
 impl FakeS3 {
@@ -44,22 +47,25 @@ impl FakeS3 {
         let gets: Arc<Mutex<Vec<String>>> = Arc::default();
         let puts: Arc<Mutex<Vec<String>>> = Arc::default();
         let hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)> = Arc::default();
-        let (serve_root, serve_gets, serve_puts, serve_hold) = (
+        let slow: Arc<Mutex<Vec<(String, std::time::Duration)>>> = Arc::default();
+        let (serve_root, serve_gets, serve_puts, serve_hold, serve_slow) = (
             root.clone(),
             Arc::clone(&gets),
             Arc::clone(&puts),
             Arc::clone(&hold),
+            Arc::clone(&slow),
         );
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (root, gets, puts, hold) = (
+                let (root, gets, puts, hold, slow) = (
                     serve_root.clone(),
                     Arc::clone(&serve_gets),
                     Arc::clone(&serve_puts),
                     Arc::clone(&serve_hold),
+                    Arc::clone(&serve_slow),
                 );
                 std::thread::spawn(move || {
-                    let _ = serve_one(stream, &root, &gets, &puts, &hold);
+                    let _ = serve_one(stream, &root, &gets, &puts, &hold, &slow);
                 });
             }
         });
@@ -69,6 +75,7 @@ impl FakeS3 {
             gets,
             puts,
             hold,
+            slow,
         }
     }
 
@@ -171,6 +178,7 @@ fn serve_one(
     gets: &Mutex<Vec<String>>,
     puts: &Mutex<Vec<String>>,
     hold: &(Mutex<Option<String>>, std::sync::Condvar),
+    slow: &Mutex<Vec<(String, std::time::Duration)>>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
@@ -362,6 +370,15 @@ fn serve_one(
     let send_body = method != "HEAD";
     if method == "GET" {
         gets.lock().unwrap().push(path.clone());
+        let delay = slow
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(suffix, _)| path.ends_with(suffix.as_str()))
+            .map(|(_, delay)| *delay);
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
     }
     match fs::read(root.join(&path)) {
         Ok(bytes) => respond(
