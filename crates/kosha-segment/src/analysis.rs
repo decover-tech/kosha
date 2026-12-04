@@ -22,6 +22,7 @@ enum Filter {
     Lowercase,
     Stop(HashSet<String>),
     Stem(rust_stemmers::Stemmer),
+    AsciiFolding,
     MaxLength(usize),
 }
 
@@ -67,6 +68,7 @@ impl Analyzer {
             .iter()
             .map(|filter| match filter {
                 TokenFilterSpec::Lowercase => Filter::Lowercase,
+                TokenFilterSpec::AsciiFolding => Filter::AsciiFolding,
                 TokenFilterSpec::Stop { words } => Filter::Stop(words.iter().cloned().collect()),
                 TokenFilterSpec::Stem { language } => {
                     Filter::Stem(rust_stemmers::Stemmer::create(stem_algorithm(language)))
@@ -119,6 +121,11 @@ impl Analyzer {
                     emit(text, 0);
                 }
             }
+            TokenizerKind::Cjk => {
+                for (position, token) in cjk_tokens(text).iter().enumerate() {
+                    emit(token, position as u32);
+                }
+            }
         }
         out
     }
@@ -156,6 +163,11 @@ impl Analyzer {
                         token = Cow::Owned(stemmed);
                     }
                 }
+                Filter::AsciiFolding => {
+                    if !token.is_ascii() {
+                        token = Cow::Owned(ascii_fold(&token));
+                    }
+                }
                 Filter::MaxLength(max) => {
                     if token.len() > *max && token.chars().count() > *max {
                         return None;
@@ -168,6 +180,71 @@ impl Analyzer {
         }
         Some(token.into_owned())
     }
+}
+
+/// `asciifolding`: letters that don't decompose to ASCII get an explicit
+/// mapping; everything else is NFKD-decomposed with its combining marks
+/// dropped, kept only when that leaves ASCII (so Greek, Cyrillic and CJK
+/// letters are unchanged, as in Lucene).
+pub(crate) fn ascii_fold(token: &str) -> String {
+    use unicode_normalization::char::{decompose_compatible, is_combining_mark};
+    let mut out = String::with_capacity(token.len());
+    for c in token.chars() {
+        if c.is_ascii() {
+            out.push(c);
+            continue;
+        }
+        // A decomposed accent on a Latin letter (`e` + U+0301) folds like
+        // its precomposed form (`é`); marks on other scripts (Devanagari
+        // vowel signs) are part of the word and stay.
+        if is_combining_mark(c) && out.chars().last().is_some_and(|p| p.is_ascii_alphabetic()) {
+            continue;
+        }
+        let mapped = match c {
+            'ß' => "ss",
+            'ẞ' => "SS",
+            'æ' | 'ǽ' | 'ǣ' => "ae",
+            'Æ' | 'Ǽ' | 'Ǣ' => "AE",
+            'œ' => "oe",
+            'Œ' => "OE",
+            'ø' | 'ǿ' => "o",
+            'Ø' | 'Ǿ' => "O",
+            'đ' | 'ð' => "d",
+            'Đ' | 'Ð' => "D",
+            'ł' => "l",
+            'Ł' => "L",
+            'þ' => "th",
+            'Þ' => "TH",
+            'ı' => "i",
+            'ħ' => "h",
+            'Ħ' => "H",
+            'ŧ' => "t",
+            'Ŧ' => "T",
+            'ŋ' => "n",
+            'Ŋ' => "N",
+            'ĸ' => "q",
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' => "'",
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' => "\"",
+            '\u{2010}'..='\u{2015}' => "-",
+            _ => "",
+        };
+        if !mapped.is_empty() {
+            out.push_str(mapped);
+            continue;
+        }
+        let mut base = String::new();
+        decompose_compatible(c, |d| {
+            if !is_combining_mark(d) {
+                base.push(d);
+            }
+        });
+        if !base.is_empty() && base.is_ascii() {
+            out.push_str(&base);
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Legacy (`standard@1`) words: whitespace split, ASCII punctuation
@@ -241,6 +318,81 @@ where
 }
 
 /// The reference implementation [`unicode_words`] must agree with.
+/// Han, Hiragana, Katakana and Hangul: the scripts `cjk` bigrams.
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x11FF       // Hangul Jamo
+        | 0x3005..=0x3007     // 々 〆 〇
+        | 0x3040..=0x30FF     // Hiragana, Katakana
+        | 0x3130..=0x318F     // Hangul compatibility Jamo
+        | 0x31F0..=0x31FF     // Katakana phonetic extensions
+        | 0x3400..=0x4DBF     // CJK extension A
+        | 0x4E00..=0x9FFF     // CJK unified ideographs
+        | 0xAC00..=0xD7AF     // Hangul syllables
+        | 0xF900..=0xFAFF     // CJK compatibility ideographs
+        | 0xFF66..=0xFF9F     // Halfwidth Katakana
+        | 0x20000..=0x3134F) // CJK extensions B-G
+}
+
+/// The `cjk` tokenizer: UAX #29 words, except that each run of adjacent
+/// CJK words becomes overlapping character bigrams (a one-character run
+/// stays a unigram).
+fn cjk_tokens(text: &str) -> Vec<String> {
+    fn flush(run: &mut Vec<char>, out: &mut Vec<String>) {
+        match run.len() {
+            0 => {}
+            1 => out.push(run[0].to_string()),
+            _ => out.extend(run.windows(2).map(|w| w.iter().collect())),
+        }
+        run.clear();
+    }
+    let mut out = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+    let mut run_end = 0;
+    let base = text.as_ptr() as usize;
+    // `standard@2` words, each cut further where it switches between CJK
+    // and other characters (`서울2026` is `서울` then `2026`).
+    for word in unicode_words(text) {
+        let word_start = word.as_ptr() as usize - base;
+        let mut at = word_start;
+        let mut rest = word;
+        while let Some(first) = rest.chars().next() {
+            let cjk = is_cjk(first);
+            let len = rest
+                .char_indices()
+                .find(|&(_, c)| is_cjk(c) != cjk)
+                .map_or(rest.len(), |(i, _)| i);
+            let (piece, tail) = rest.split_at(len);
+            if cjk {
+                if at != run_end {
+                    flush(&mut run, &mut out);
+                }
+                run.extend(piece.chars());
+                run_end = at + len;
+            } else {
+                flush(&mut run, &mut out);
+                // A UAX #29 mid-word mark (`서울’Jazz`) is left at a CJK
+                // cut; the word's own edges (`_status`) are kept.
+                let mark = |c: char| !c.is_alphanumeric();
+                let mut piece = piece;
+                if at != word_start {
+                    piece = piece.trim_start_matches(mark);
+                }
+                if !tail.is_empty() {
+                    piece = piece.trim_end_matches(mark);
+                }
+                if !piece.is_empty() {
+                    out.push(piece.to_string());
+                }
+            }
+            at += len;
+            rest = tail;
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
 #[cfg(test)]
 fn unicode_words_reference(text: &str) -> impl Iterator<Item = &str> {
     text.unicode_words().flat_map(split_interior_separators)
@@ -365,6 +517,46 @@ mod tests {
         Analyzer::new(&spec(names)).analyze(text)
     }
 
+    #[test]
+    fn asciifolding_drops_decomposed_accents() {
+        assert_eq!(ascii_fold("cafe\u{301}"), "cafe");
+        assert_eq!(ascii_fold("Mu\u{308}ller"), "Muller");
+        assert_eq!(ascii_fold("\u{3b1}\u{301}"), "\u{3b1}\u{301}");
+        assert_eq!(ascii_fold("o\u{301}\u{323}"), "o");
+        // Devanagari vowel signs are combining marks but not accents.
+        assert_ne!(ascii_fold("दिन"), ascii_fold("दीन"));
+        assert_eq!(ascii_fold("दिन"), "दिन");
+    }
+
+    #[test]
+    fn asciifolding_folds_to_ascii() {
+        let chain = ["standard@2", "lowercase", "asciifolding"];
+        assert_eq!(
+            tokens(
+                &chain,
+                "Café Müller naïve Ångström Straße Æon ﬁle Øresund Łódź"
+            ),
+            ["cafe", "muller", "naive", "angstrom", "strasse", "aeon", "file", "oresund", "lodz"]
+        );
+        // Plain ASCII and letters with no ASCII form are unchanged.
+        assert_eq!(tokens(&chain, "plain words"), ["plain", "words"]);
+        assert_eq!(
+            tokens(&chain, "ελληνικά 東京 москва"),
+            ["ελληνικά", "東", "京", "москва"]
+        );
+        assert_eq!(ascii_fold("ＡＢＣ"), "ABC");
+        // Positions are the tokenizer's, so phrases still line up.
+        let positions = Analyzer::new(&spec(&chain)).analyze_with_positions("le café noir");
+        assert_eq!(
+            positions,
+            [("le".into(), 0), ("cafe".into(), 1), ("noir".into(), 2)]
+        );
+        // Index-time and query-time analysis agree.
+        assert_eq!(tokens(&chain, "CAFÉ"), tokens(&chain, "cafe"));
+        // Without the filter, accents are kept (existing chains unchanged).
+        assert_eq!(tokens(&["standard@2"], "café"), ["café"]);
+    }
+
     /// The #221 table.
     #[test]
     fn unicode_standard_tokenizer_table() {
@@ -387,6 +579,43 @@ mod tests {
         assert_eq!(tokens(&["standard"], "hello,world"), ["hello,world"]);
         assert_eq!(tokens(&["standard"], "foo(bar)"), ["foo(bar"]);
         assert_eq!(tokens(&["standard"], "naïve.café"), ["naïve.café"]);
+    }
+
+    #[test]
+    fn cjk_bigrams_runs_and_keeps_other_scripts_as_words() {
+        assert_eq!(
+            tokens(&["cjk"], "東京都に住んでいる"),
+            ["東京", "京都", "都に", "に住", "住ん", "んで", "でい", "いる"]
+        );
+        assert_eq!(
+            tokens(&["cjk"], "Kosha 検索エンジン v2!"),
+            ["kosha", "検索", "索エ", "エン", "ンジ", "ジン", "v2"]
+        );
+        assert_eq!(tokens(&["cjk"], "猫 and 犬"), ["猫", "and", "犬"]);
+        assert_eq!(
+            tokens(&["cjk"], "안녕하세요"),
+            ["안녕", "녕하", "하세", "세요"]
+        );
+        assert_eq!(tokens(&["cjk"], "我爱北京"), ["我爱", "爱北", "北京"]);
+        assert!(tokens(&["cjk"], "").is_empty());
+        assert_eq!(tokens(&["cjk"], "서울2026"), ["서울", "2026"]);
+        assert_eq!(
+            tokens(&["cjk"], "naïve.café 東京"),
+            ["naïve", "café", "東京"]
+        );
+        assert_eq!(tokens(&["cjk"], "時々"), ["時々"]);
+        assert_eq!(tokens(&["cjk"], "서울’Jazz"), ["서울", "jazz"]);
+        assert_eq!(tokens(&["cjk"], "_status status"), ["_status", "status"]);
+        let analyzer = Analyzer::new(&spec(&["cjk"]));
+        let doc = analyzer.analyze_with_positions("私は東京都に住む");
+        assert!(doc.windows(2).all(|w| w[1].1 == w[0].1 + 1), "{doc:?}");
+        // A phrase is its bigrams at consecutive positions.
+        let phrase = analyzer.analyze("東京都");
+        assert_eq!(phrase, ["東京", "京都"]);
+        let at = doc.iter().position(|(t, _)| t == "東京").unwrap();
+        assert_eq!(doc[at + 1].0, "京都");
+        // No single-character term, so one character does not match a word.
+        assert!(!doc.iter().any(|(t, _)| t == "京"));
     }
 
     #[test]

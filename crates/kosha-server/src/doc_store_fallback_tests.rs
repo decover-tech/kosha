@@ -92,6 +92,7 @@ impl FakeS3 {
     /// An [`AppState`] in `dir` whose S3 is this bucket.
     pub(super) fn attach(&self, mut state: AppState) -> AppState {
         let cfg = s3_storage::S3Config {
+            gcs: false,
             bucket: BUCKET.into(),
             prefix: String::new(),
             endpoint: Some(self.endpoint.clone()),
@@ -749,6 +750,7 @@ fn list_remote_with_sizes_follows_continuation_pages() {
         secret_key: Some("test".into()),
         region: Some("us-east-1".into()),
         sse: Default::default(),
+        gcs: false,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -35,7 +35,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | --- | ---: | ---: | ---: |
 | [Query DSL](#query-dsl) | 17 | 6 | 8 |
 | [Filters (bool filter context)](#filters-bool-filter-context) | 13 | 1 | 2 |
-| [Aggregations](#aggregations) | 7 | 1 | 3 |
+| [Aggregations](#aggregations) | 10 | 1 | 3 |
 | [Sort](#sort) | 2 | 2 | 0 |
 | [Paging and totals](#paging-and-totals) | 3 | 0 | 0 |
 | [Top-level search body keys](#top-level-search-body-keys) | 7 | 4 | 0 |
@@ -103,7 +103,10 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | Construct | Status | Notes | Checked | Case |
 | --- | --- | --- | --- | --- |
 | terms | supported | Buckets over keyword values. | live | `aggregation.terms` |
-| metric sub-aggregations under a bucket aggregation | supported | min, max, sum, avg and value_count can be nested under terms, composite, histogram and date_histogram. | live | `aggregation.terms.metric_sub` |
+| metric sub-aggregations under a bucket aggregation | supported | min, max, sum, avg, value_count, percentiles and cardinality can be nested under terms, composite, histogram and date_histogram. | live | `aggregation.terms.metric_sub` |
+| cardinality under a bucket aggregation | supported | Distinct values per bucket, counted exactly like the top-level `cardinality`. | live | `aggregation.terms.cardinality_sub` |
+| top_hits at the top level | supported | Run by the client as a second search with the aggregation's size, from, sort and _source. | live | `aggregation.top_hits` |
+| top_hits under terms | supported | Run by the client as one search per bucket; terms size x (from + size) is capped at 10,000 documents and refused above that. Under composite or histogram it is refused. | live | `aggregation.terms.top_hits` |
 | bucket sub-aggregations (terms under terms, ...) | rejected (client) | Refused rather than ignored; the caller would read buckets that are not there. | client | `aggregation.bucket_sub` |
 | composite | partial | Paginate with `after`. **Divergence:** `size` is required; Elasticsearch defaults it to 10. | live | `aggregation.composite` |
 | composite without size | rejected (server) | The server answers 400 (missing field `size`). | live | `aggregation.composite.no_size` |
@@ -112,7 +115,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | cardinality | supported | Top level only; it takes no sub-aggregations. | live | `aggregation.cardinality` |
 | min, max, sum, avg, value_count | supported | Single-value metrics. | live | `aggregation.metrics` |
 | percentiles (percents, keyed) | supported | Top level or under a bucket aggregation. Exact up to 4,096 values per aggregation or bucket, then a DDSketch within 1% relative error. | live | `aggregation.percentiles` |
-| stats, top_hits, filter(s), range, significant_terms, nested, ... | rejected (client) | Any other aggregation type is refused by name. | client | `aggregation.unsupported` |
+| stats, filter(s), range, significant_terms, nested, ... | rejected (client) | Any other aggregation type is refused by name. | client | `aggregation.unsupported` |
 
 ## Sort
 

@@ -424,6 +424,30 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     admin(
         "GET",
+        "/v1/admin/tenants/{tenant}/ip-allowlist",
+        "AdminService_GetTenantIpAllowlist",
+        Read,
+    ),
+    admin(
+        "POST",
+        "/v1/admin/tenants/{tenant}/ip-allowlist",
+        "AdminService_SetTenantIpAllowlist",
+        Write,
+    ),
+    admin(
+        "GET",
+        "/v1/admin/api-keys/{key_id}/ip-allowlist",
+        "AdminService_GetApiKeyIpAllowlist",
+        Read,
+    ),
+    admin(
+        "POST",
+        "/v1/admin/api-keys/{key_id}/ip-allowlist",
+        "AdminService_SetApiKeyIpAllowlist",
+        Write,
+    ),
+    admin(
+        "GET",
         "/v1/admin/deletions",
         "AdminService_ListDeletions",
         Read,
@@ -758,6 +782,26 @@ mod tests {
         ("POST /v1/admin/operators/revoke HTTP/1.1", true, false),
         ("POST /v1/admin/operators/rotate HTTP/1.1", true, false),
         ("DELETE /v1/admin/tenants/acme HTTP/1.1", true, false),
+        (
+            "GET /v1/admin/tenants/acme/ip-allowlist HTTP/1.1",
+            false,
+            false,
+        ),
+        (
+            "POST /v1/admin/tenants/acme/ip-allowlist HTTP/1.1",
+            true,
+            false,
+        ),
+        (
+            "GET /v1/admin/api-keys/k1/ip-allowlist HTTP/1.1",
+            false,
+            false,
+        ),
+        (
+            "POST /v1/admin/api-keys/k1/ip-allowlist HTTP/1.1",
+            true,
+            false,
+        ),
         ("GET /v1/admin/deletions HTTP/1.1", false, false),
         ("GET /v1/admin/deletions/d1 HTTP/1.1", false, false),
         ("POST /v1/admin/deletions/resume HTTP/1.1", true, false),

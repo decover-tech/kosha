@@ -14,7 +14,7 @@
       "rejected": 2
     },
     "aggregation": {
-      "supported": 7,
+      "supported": 10,
       "partial": 1,
       "rejected": 3
     },
@@ -1217,7 +1217,7 @@
       "category": "aggregation",
       "construct": "metric sub-aggregations under a bucket aggregation",
       "outcome": "supported",
-      "note": "min, max, sum, avg and value_count can be nested under terms, composite, histogram and date_histogram.",
+      "note": "min, max, sum, avg, value_count, percentiles and cardinality can be nested under terms, composite, histogram and date_histogram.",
       "verified": "live",
       "es_body": {
         "size": 0,
@@ -1246,6 +1246,124 @@
               "mean_priority": {
                 "avg": {
                   "field": "priority"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "aggregation.terms.cardinality_sub",
+      "category": "aggregation",
+      "construct": "cardinality under a bucket aggregation",
+      "outcome": "supported",
+      "note": "Distinct values per bucket, counted exactly like the top-level `cardinality`.",
+      "verified": "live",
+      "es_body": {
+        "size": 0,
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "exists": {
+                  "field": "status"
+                }
+              }
+            ]
+          }
+        },
+        "aggs": {
+          "by_status": {
+            "terms": {
+              "field": "status"
+            },
+            "aggs": {
+              "owners": {
+                "cardinality": {
+                  "field": "owner"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "aggregation.top_hits",
+      "category": "aggregation",
+      "construct": "top_hits at the top level",
+      "outcome": "supported",
+      "note": "Run by the client as a second search with the aggregation's size, from, sort and _source.",
+      "verified": "live",
+      "es_body": {
+        "size": 0,
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "exists": {
+                  "field": "status"
+                }
+              }
+            ]
+          }
+        },
+        "aggs": {
+          "latest": {
+            "top_hits": {
+              "size": 2,
+              "sort": [
+                {
+                  "amount": "desc"
+                }
+              ],
+              "_source": [
+                "status",
+                "amount"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "aggregation.terms.top_hits",
+      "category": "aggregation",
+      "construct": "top_hits under terms",
+      "outcome": "supported",
+      "note": "Run by the client as one search per bucket; terms size x (from + size) is capped at 10,000 documents and refused above that. Under composite or histogram it is refused.",
+      "verified": "live",
+      "es_body": {
+        "size": 0,
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "exists": {
+                  "field": "status"
+                }
+              }
+            ]
+          }
+        },
+        "aggs": {
+          "by_status": {
+            "terms": {
+              "field": "status"
+            },
+            "aggs": {
+              "top": {
+                "top_hits": {
+                  "size": 1,
+                  "sort": [
+                    {
+                      "amount": "desc"
+                    }
+                  ],
+                  "_source": [
+                    "amount"
+                  ]
                 }
               }
             }
@@ -1541,7 +1659,7 @@
     {
       "id": "aggregation.unsupported",
       "category": "aggregation",
-      "construct": "stats, top_hits, filter(s), range, significant_terms, nested, ...",
+      "construct": "stats, filter(s), range, significant_terms, nested, ...",
       "outcome": "rejected",
       "note": "Any other aggregation type is refused by name.",
       "rejected_by": "client",

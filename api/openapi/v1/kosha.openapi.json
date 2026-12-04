@@ -79,23 +79,32 @@
       },
       "KoshaServiceIndexDocumentsBody": {
         "properties": {
+          "columns": {
+            "description": "Column-oriented form (#811), instead of `documents`: field name to an\narray with one value per document, aligned by index. `id` is required\nand holds unique, non-empty string ids; a `null` value leaves that\nfield out of its document. Equivalent to the same rows in `documents`.",
+            "type": "object"
+          },
           "condition": {
             "$ref": "#/components/schemas/v1WriteCondition"
           },
           "disable_backpressure": {
-            "description": "eventual consistency. Body-size and storage limits still apply.",
+            "description": "Skip the unindexed-backlog 429 (#819): for bulk loaders that accept\neventual consistency. Body-size and storage limits still apply.",
             "type": "boolean"
           },
           "documents": {
+            "description": "The documents, one per row. Required unless `columns` is given.",
             "items": {
               "$ref": "#/components/schemas/v1Document"
             },
             "type": "array"
+          },
+          "types": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The field type of every non-`id` column in `columns`.",
+            "type": "object"
           }
         },
-        "required": [
-          "documents"
-        ],
         "type": "object"
       },
       "KoshaServiceMultiSearchBody": {
@@ -794,6 +803,7 @@
               "unauthenticated",
               "payment_required",
               "permission_denied",
+              "ip_not_allowed",
               "namespace_quota_exceeded",
               "doc_quota_exceeded",
               "vector_dims_exceeded",
@@ -1225,10 +1235,11 @@
             "type": "string"
           },
           "scoring": {
-            "description": "\"cosine\" (default) or \"late_interaction\".",
+            "description": "\"cosine\" (default), \"late_interaction\" or \"euclidean_squared\".",
             "enum": [
               "cosine",
-              "late_interaction"
+              "late_interaction",
+              "euclidean_squared"
             ],
             "type": "string"
           },
@@ -2257,7 +2268,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.8.0"
+    "version": "1.9.0"
   },
   "openapi": "3.0.3",
   "paths": {

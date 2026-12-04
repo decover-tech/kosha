@@ -776,6 +776,11 @@ pub enum FilterClause {
     Glob {
         glob: GlobFilter,
     },
+    /// The field's value (or one of its list elements) matches a regular
+    /// expression (#813). See [`RegexFilter`].
+    Regex {
+        regex: RegexFilter,
+    },
     /// A `GeoPoint` field within `distance` of a point (issue #212).
     GeoDistance {
         geo_distance: GeoDistanceFilter,
@@ -993,7 +998,10 @@ impl FilterClause {
             Self::Exists { exists } => f(&exists.field),
             Self::GeoDistance { geo_distance } => f(&geo_distance.field),
             Self::Prefix { prefix } => f(&prefix.field),
-            Self::Glob { glob } => f(&glob.field),
+            Self::Glob { glob }
+            | Self::Regex {
+                regex: RegexFilter(glob),
+            } => f(&glob.field),
             // Token clauses read postings, never filter columns.
             Self::MatchAll { .. }
             | Self::Ids { .. }
@@ -1314,6 +1322,39 @@ impl GlobFilter {
         })
     }
 
+    /// A `regex` filter's matcher (see [`RegexFilter`]).
+    pub fn regex(
+        field: impl Into<String>,
+        pattern: impl Into<String>,
+        case_insensitive: bool,
+    ) -> Result<Self, String> {
+        let field = field.into();
+        let pattern = pattern.into();
+        if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+            return Err(format!(
+                "regex `{field}`: pattern longer than {MAX_REGEX_PATTERN_BYTES} bytes"
+            ));
+        }
+        let matcher = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(case_insensitive)
+            .size_limit(REGEX_SIZE_LIMIT)
+            .dfa_size_limit(REGEX_SIZE_LIMIT)
+            .build()
+            .map_err(|e| format!("regex `{field}`: invalid pattern {pattern:?}: {e}"))?;
+        let literal_prefix = if case_insensitive {
+            String::new()
+        } else {
+            regex_literal_prefix(&pattern)
+        };
+        Ok(Self {
+            field,
+            pattern,
+            case_insensitive,
+            matcher,
+            literal_prefix,
+        })
+    }
+
     /// Whether one value (not a list's JSON text) matches the whole glob.
     pub fn is_match(&self, value: &str) -> bool {
         self.matcher.is_match(value)
@@ -1324,6 +1365,77 @@ impl GlobFilter {
     pub fn literal_prefix(&self) -> &str {
         &self.literal_prefix
     }
+}
+
+/// A `regex` filter (#813):
+///
+/// ```json
+/// {"regex": {"path": "^src/.*\\.rs$"}}
+/// {"regex": {"title": {"value": "kosha|turbopuffer", "case_insensitive": true}}}
+/// ```
+///
+/// Rust `regex` syntax, unanchored (use `^`/`$`), so it runs in linear time:
+/// look-around and backreferences are rejected. A pattern longer than
+/// [`MAX_REGEX_PATTERN_BYTES`], or one that compiles past the size limit,
+/// is a parse error (a 400). It is evaluated like [`GlobFilter`]: each
+/// distinct dictionary value once, seeking to the literal prefix of a
+/// `^`-anchored pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegexFilter(pub GlobFilter);
+
+impl std::ops::Deref for RegexFilter {
+    type Target = GlobFilter;
+    fn deref(&self) -> &GlobFilter {
+        &self.0
+    }
+}
+
+impl Serialize for RegexFilter {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RegexFilter {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let (field, pattern, case_insensitive) =
+            parse_field_pattern(&value, "regex", "^src/.*\\.rs$")
+                .map_err(serde::de::Error::custom)?;
+        GlobFilter::regex(field, pattern, case_insensitive)
+            .map(RegexFilter)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// The longest `regex` pattern accepted.
+pub const MAX_REGEX_PATTERN_BYTES: usize = 1024;
+/// The compiled-program size limit of a `regex` filter.
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+/// The text every match of a `^`-anchored, case-sensitive regex starts
+/// with; empty when there is none to use.
+fn regex_literal_prefix(pattern: &str) -> String {
+    let Some(rest) = pattern.strip_prefix('^') else {
+        return String::new();
+    };
+    if pattern.contains('|') {
+        return String::new();
+    }
+    let mut prefix = String::new();
+    for c in rest.chars() {
+        match c {
+            // The character before a quantifier may be absent (`c+*`,
+            // `c{0}`), so it is not part of the prefix.
+            '?' | '*' | '{' | '+' => {
+                prefix.pop();
+                break;
+            }
+            '.' | '^' | '$' | '(' | ')' | '[' | ']' | '}' | '|' | '\\' => break,
+            c => prefix.push(c),
+        }
+    }
+    prefix
 }
 
 /// The longest `glob` pattern accepted.
@@ -1541,7 +1653,7 @@ impl<'de> Deserialize<'de> for FilterValue {
 }
 
 /// Clause keys `FilterClause` accepts, as reported in parse errors.
-const FILTER_CLAUSE_KEYS: [&str; 11] = [
+const FILTER_CLAUSE_KEYS: [&str; 12] = [
     "term",
     "terms",
     "range",
@@ -1551,6 +1663,7 @@ const FILTER_CLAUSE_KEYS: [&str; 11] = [
     "geo_distance",
     "prefix",
     "glob",
+    "regex",
     "contains_tokens",
     "contains_token_sequence",
 ];
@@ -1654,6 +1767,9 @@ impl<'de> Deserialize<'de> for FilterClause {
                 prefix: body(inner)?,
             }),
             "glob" => Ok(FilterClause::Glob { glob: body(inner)? }),
+            "regex" => Ok(FilterClause::Regex {
+                regex: body(inner)?,
+            }),
             "contains_tokens" => {
                 let body: ContainsTokensFilter = body(inner)?;
                 check_token_clause(
@@ -2381,7 +2497,7 @@ impl Aggregation {
         }
         if let Some(subs) = self.sub_aggregations() {
             for (sub_name, sub) in subs {
-                if sub.metric().is_none() {
+                if sub.metric().is_none() && !matches!(sub, Aggregation::Cardinality { .. }) {
                     return Err(nested_bucket_error(name, sub_name, sub.type_name()));
                 }
                 sub.validate(sub_name)?;
@@ -2432,8 +2548,8 @@ fn reject_unsupported_histogram_options(
 fn nested_bucket_error(parent: &str, name: &str, kind: &str) -> String {
     format!(
         "sub-aggregation `{name}` of `{parent}` is a `{kind}` aggregation; only metric \
-         aggregations (min, max, sum, avg, value_count, percentiles) can be nested under a \
-         bucket aggregation"
+         aggregations (min, max, sum, avg, value_count, percentiles, cardinality) can be nested \
+         under a bucket aggregation"
     )
 }
 
@@ -2512,7 +2628,7 @@ impl<'de> Deserialize<'de> for Aggregation {
                 let map: std::collections::HashMap<String, Aggregation> =
                     serde_json::from_value(v).map_err(D::Error::custom)?;
                 for (name, sub) in &map {
-                    if sub.metric().is_none() {
+                    if sub.metric().is_none() && !matches!(sub, Aggregation::Cardinality { .. }) {
                         return Err(D::Error::custom(nested_bucket_error(
                             &key,
                             name,
@@ -3835,7 +3951,10 @@ pub fn footer_stats_may_match(filter: &FilterClause, footer: &Footer) -> bool {
 fn has_numeric_pattern(filter: &FilterClause, columns: &[FilterColumnMeta]) -> bool {
     let field = match filter {
         FilterClause::Prefix { prefix } => &prefix.field,
-        FilterClause::Glob { glob } => &glob.field,
+        FilterClause::Glob { glob }
+        | FilterClause::Regex {
+            regex: RegexFilter(glob),
+        } => &glob.field,
         FilterClause::Bool { bool: b } => {
             return b
                 .must
@@ -3938,6 +4057,7 @@ fn segment_filter_may_match(
         | FilterClause::GeoDistance { .. }
         | FilterClause::Prefix { .. }
         | FilterClause::Glob { .. }
+        | FilterClause::Regex { .. }
         | FilterClause::ContainsTokens { .. }
         | FilterClause::ContainsTokenSequence { .. } => true,
     }
@@ -4442,14 +4562,23 @@ pub enum KnnScoring {
     /// of token vectors, and the score is the sum over query tokens of the
     /// best cosine similarity against any of the document's tokens.
     LateInteraction,
+    /// Squared Euclidean distance on the raw vectors (#815): candidates
+    /// come from the cosine index and are rescored exactly from
+    /// `doc_vectors.bin`, `_score = 1 / (1 + d²)`.
+    EuclideanSquared,
 }
 
 impl KnnQuery {
+    /// Whether this query is ranked by Euclidean distance (#815).
+    pub fn is_euclidean(&self) -> bool {
+        self.scoring == Some(KnnScoring::EuclideanSquared)
+    }
+
     /// Whether this query is scored with late interaction (MaxSim).
     pub fn is_late_interaction(&self) -> bool {
         match self.scoring {
             Some(KnnScoring::LateInteraction) => true,
-            Some(KnnScoring::Cosine) => false,
+            Some(KnnScoring::Cosine | KnnScoring::EuclideanSquared) => false,
             None => self.vectors.is_some(),
         }
     }
@@ -4482,7 +4611,11 @@ impl KnnQuery {
         if self.vectors.is_some() && !self.vector.is_empty() {
             return Err("knn takes either vector or vectors, not both".into());
         }
-        if self.scoring == Some(KnnScoring::Cosine) && self.vectors.is_some() {
+        if matches!(
+            self.scoring,
+            Some(KnnScoring::Cosine | KnnScoring::EuclideanSquared)
+        ) && self.vectors.is_some()
+        {
             return Err(
                 "knn.vectors is a bag of token vectors and needs scoring \"late_interaction\""
                     .into(),
@@ -7780,11 +7913,12 @@ mod aggregation_parsing {
                 },
                 aggs: Some(HashMap::from([(
                     "inner".into(),
-                    Aggregation::Cardinality {
-                        cardinality: AggCardinality {
+                    Aggregation::Terms {
+                        terms: AggTerms {
                             field: "b".into(),
-                            precision_threshold: 10,
+                            size: 10,
                         },
+                        aggs: None,
                     },
                 )])),
             },
@@ -8119,6 +8253,26 @@ mod multi_rrf_validation {
         .validate()
         .unwrap_err();
         assert!(err.to_string().contains("queries[0]"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod euclidean_knn_tests {
+    use super::*;
+
+    #[test]
+    fn euclidean_scoring_parses_and_validates() {
+        let q: KnnQuery = serde_json::from_value(serde_json::json!({
+            "field": "v", "vector": [1.0, 0.0], "k": 3, "scoring": "euclidean_squared"
+        }))
+        .unwrap();
+        assert!(q.is_euclidean() && !q.is_late_interaction());
+        assert!(q.validate().is_ok());
+        let bag: KnnQuery = serde_json::from_value(serde_json::json!({
+            "field": "v", "vectors": [[1.0]], "scoring": "euclidean_squared"
+        }))
+        .unwrap();
+        assert!(bag.validate().is_err());
     }
 }
 

@@ -1,3 +1,4 @@
+import json
 """OpenSearch search body -> Kosha request.
 
 The rule under test throughout: a clause is either translated faithfully or
@@ -679,13 +680,13 @@ def test_aggregations_pass_through_and_sub_aggregations_are_refused():
             "aggs": {
                 "a": {
                     "terms": {"field": "authorEmail"},
-                    "aggs": {"docs": {"cardinality": {"field": "documentId"}}},
+                    "aggs": {"docs": {"terms": {"field": "documentId"}}},
                 }
             }
         }
     )
     assert "sub-aggregations" in message
-    assert "top_hits" in refused({"aggs": {"one": {"top_hits": {"size": 1}}}})
+    assert "top_hits options" in refused({"aggs": {"one": {"top_hits": {"explain": True}}}})
     assert "stats" in refused({"aggs": {"s": {"stats": {"field": "pageNumber"}}}})
     assert "sub-aggregations under 'max'" in refused(
         {"aggs": {"m": {"max": {"field": "a"}, "aggs": {"x": {"min": {"field": "b"}}}}}}
@@ -1064,6 +1065,13 @@ def test_cosine_script_score_becomes_filtered_knn():
         KoshaClient._translate_search({"query": {"script_score": {"query": {"match_all": {}}, "script": {"source": "_score * 2"}}}})
 
 
+def test_cardinality_nests_under_terms():
+    # #718
+    aggs = {"t": {"terms": {"field": "tag"}, "aggs": {"docs": {"cardinality": {"field": "docId"}}}}}
+    assert KoshaClient._translate_search({"size": 0, "aggs": aggs})[0]["aggs"] == aggs
+
+
+
 def test_lower_day_bounds_stay_bare_dates():
     # A stored `2024-02-01` must not sort before an exclusive `lt` at that midnight.
     assert KoshaClient._date_bound("2024-02-01||/d", "lt", None) == "2024-02-01"
@@ -1091,6 +1099,70 @@ def test_bulk_items_keep_request_order(monkeypatch):
     assert out["items"][0]["update"]["status"] == 400
     assert out["items"][1]["index"]["_id"] == "2"
     assert out["errors"] is True
+
+
+
+class _TopHitsServer:
+    """Answers the aggregation search with two buckets, and each top_hits
+    search with the documents of the bucket its filter names."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, method, path, body=None, **_):
+        self.calls.append(body)
+        if "aggs" in body:
+            buckets = [{"key": "a", "doc_count": 2}, {"key": "b", "doc_count": 1}]
+            return {"results": [], "total_hits": 3, "aggregations": {"t": {"buckets": buckets}}}
+        key = body["filter"]["bool"]["must"][1]["term"]["tag"] if "bool" in body["filter"] else "*"
+        hit = {"doc_id": f"{key}1", "score": 1.0, "fields": [{"name": "tag", "value": key}]}
+        return {"results": [hit], "total_hits": 1}
+
+
+def test_top_hits_runs_one_search_per_terms_bucket(monkeypatch):
+    # #718
+    client = KoshaClient("http://x", namespace="ns")
+    server = _TopHitsServer()
+    monkeypatch.setattr(client, "_request", server)
+    out = client.search(
+        body={
+            "size": 0,
+            "query": {"term": {"kind": "mail"}},
+            "aggs": {
+                "t": {
+                    "terms": {"field": "tag"},
+                    "aggs": {"top": {"top_hits": {"size": 1, "sort": [{"sentAt": "desc"}], "_source": ["tag"]}}},
+                },
+                "latest": {"top_hits": {"size": 2}},
+            },
+        }
+    )
+    first, *rest = server.calls
+    assert first["aggs"] == {"t": {"terms": {"field": "tag"}}}
+    assert len(rest) == 3
+    per_bucket = [c for c in rest if "bool" in c["filter"]]
+    assert per_bucket[0]["filter"]["bool"]["must"] == [{"term": {"kind": "mail"}}, {"term": {"tag": "a"}}]
+    assert per_bucket[0]["max_results"] == 1
+    assert per_bucket[0]["sort"] == [{"sentAt": {"order": "desc", "missing": "_last"}}]
+    assert per_bucket[0]["source_includes"] == ["tag"]
+    buckets = out["aggregations"]["t"]["buckets"]
+    assert buckets[0]["top"]["hits"]["hits"][0]["_id"] == "a1"
+    assert buckets[1]["top"]["hits"]["hits"][0]["_id"] == "b1"
+    assert out["aggregations"]["latest"]["hits"]["total"]["value"] == 1
+
+
+def test_top_hits_is_bounded_and_refuses_unknown_options():
+    with pytest.raises(KoshaRequestError, match="fetch budget"):
+        KoshaClient._translate_search(
+            {"aggs": {"t": {"terms": {"field": "f", "size": 5000}, "aggs": {"h": {"top_hits": {"size": 3}}}}}}
+        )
+    with pytest.raises(KoshaRequestError, match="top_hits options"):
+        KoshaClient._translate_search({"aggs": {"h": {"top_hits": {"script_fields": {}}}}})
+    with pytest.raises(KoshaRequestError, match="top_hits under"):
+        KoshaClient._translate_search(
+            {"aggs": {"d": {"histogram": {"field": "n", "interval": 1}, "aggs": {"h": {"top_hits": {}}}}}}
+        )
+
 
 
 def test_update_by_query_drops_function_score_ordering():
@@ -1132,3 +1204,35 @@ def test_zero_minimum_should_match_without_required_clauses_still_needs_one():
     assert shape.get("filter") or shape.get("text") or shape.get("query"), shape
     assert KoshaClient._should_need({"minimum_should_match": 0}, has_required=False) == 1
     assert KoshaClient._should_need({"minimum_should_match": 0}, has_required=True) == 0
+
+
+def test_top_hits_refuses_knn_searches():
+    client = KoshaClient("http://x", namespace="ns")
+    with pytest.raises(KoshaRequestError):
+        client._run_top_hits({"knn": {"field": "emb", "vector": [1.0], "k": 3}}, [], {})
+
+
+def test_top_hits_keep_the_post_filter():
+    client = KoshaClient("http://x", namespace="ns")
+    sent = []
+    client._request = lambda method, path, body=None, **kw: sent.append(body) or {"results": [], "total_hits": 0}
+    search = {"query": {"match_all": {}}, "post_filter": {"term": {"s": "x"}}}
+    client._top_hits({"namespace": "ns"}, {"size": 1}, None, None, search)
+    assert "s" in json.dumps(sent[0]["filter"]), sent[0]
+
+
+def test_explicit_score_sort_keeps_optional_boosts():
+    query = {"bool": {"must": [{"match": {"t": "a"}}],
+                      "should": [{"match": {"t": {"query": "b", "boost": 3}}}]}}
+    implicit, _ = KoshaClient._translate_search({"query": query})
+    explicit, _ = KoshaClient._translate_search({"query": query, "sort": [{"_score": "desc"}]})
+    assert "rank_by" in implicit
+    assert explicit.get("rank_by") == implicit["rank_by"]
+
+
+def test_top_hits_keep_the_cache_bypass():
+    client = KoshaClient("http://x", namespace="ns")
+    sent = []
+    client._request = lambda method, path, body=None, **kw: sent.append(body) or {"results": [], "total_hits": 0}
+    client._top_hits({"namespace": "ns", "no_cache": True}, {"size": 1}, None, None, {})
+    assert sent[0]["no_cache"] is True

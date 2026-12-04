@@ -56,12 +56,24 @@ pub struct KoshaServiceHintCacheWarmBody {}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceIndexDocumentsBody {
+    /// Column-oriented form (#811), instead of `documents`: field name to an
+    /// array with one value per document, aligned by index. `id` is required
+    /// and holds unique, non-empty string ids; a `null` value leaves that
+    /// field out of its document. Equivalent to the same rows in `documents`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<V1WriteCondition>,
+    /// Skip the unindexed-backlog 429 (#819): for bulk loaders that accept
     /// eventual consistency. Body-size and storage limits still apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disable_backpressure: Option<bool>,
-    pub documents: Vec<V1Document>,
+    /// The documents, one per row. Required unless `columns` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documents: Option<Vec<V1Document>>,
+    /// The field type of every non-`id` column in `columns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub types: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -779,7 +791,7 @@ pub struct V1KnnQuery {
     /// Text the server embeds into `vector`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_text: Option<String>,
-    /// "cosine" (default) or "late_interaction".
+    /// "cosine" (default), "late_interaction" or "euclidean_squared".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoring: Option<String>,
     /// The query vector. Omit it and set `query_text` to have the server
@@ -1442,6 +1454,7 @@ pub const V1_ERROR_RESPONSE_CODE_INVALID_QUERY: &str = "invalid_query";
 pub const V1_ERROR_RESPONSE_CODE_UNAUTHENTICATED: &str = "unauthenticated";
 pub const V1_ERROR_RESPONSE_CODE_PAYMENT_REQUIRED: &str = "payment_required";
 pub const V1_ERROR_RESPONSE_CODE_PERMISSION_DENIED: &str = "permission_denied";
+pub const V1_ERROR_RESPONSE_CODE_IP_NOT_ALLOWED: &str = "ip_not_allowed";
 pub const V1_ERROR_RESPONSE_CODE_NAMESPACE_QUOTA_EXCEEDED: &str = "namespace_quota_exceeded";
 pub const V1_ERROR_RESPONSE_CODE_DOC_QUOTA_EXCEEDED: &str = "doc_quota_exceeded";
 pub const V1_ERROR_RESPONSE_CODE_VECTOR_DIMS_EXCEEDED: &str = "vector_dims_exceeded";
@@ -1474,6 +1487,7 @@ pub const V1_FIELD_FIELD_TYPE_GEO_POINT: &str = "GeoPoint";
 pub const V1_FIELD_FIELD_TYPE_UUID: &str = "Uuid";
 pub const V1_KNN_QUERY_SCORING_COSINE: &str = "cosine";
 pub const V1_KNN_QUERY_SCORING_LATE_INTERACTION: &str = "late_interaction";
+pub const V1_KNN_QUERY_SCORING_EUCLIDEAN_SQUARED: &str = "euclidean_squared";
 pub const V1_NAMESPACE_SCHEMA_DEFAULT_OPERATOR_AND: &str = "and";
 pub const V1_NAMESPACE_SCHEMA_DEFAULT_OPERATOR_OR: &str = "or";
 pub const V1_SEARCH_REQUEST_CONSISTENCY_STRONG: &str = "strong";

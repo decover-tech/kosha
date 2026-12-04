@@ -122,6 +122,11 @@ pub enum TokenizerKind {
     Whitespace,
     /// The whole value is one token, untouched.
     Keyword,
+    /// UAX #29 words, with each run of Han, Hiragana, Katakana or Hangul
+    /// split into overlapping bigrams (a lone character is a unigram), like
+    /// Lucene's `CJKBigramFilter` (#814). Dictionary-free, so it needs no
+    /// per-language data.
+    Cjk,
 }
 
 /// One token filter, applied in order after the tokenizer.
@@ -136,6 +141,10 @@ pub enum TokenFilterSpec {
     Stop { words: Vec<String> },
     /// Snowball stemmer (`rust-stemmers`), one of [`STEM_LANGUAGES`].
     Stem { language: String },
+    /// Fold letters with diacritics and ligatures to their ASCII form
+    /// (`café` to `cafe`, `straße` to `strasse`), like Lucene's
+    /// `ASCIIFoldingFilter`. Characters with no ASCII form are kept.
+    AsciiFolding,
     /// Drop tokens longer than `max` characters (#820), like Lucene's
     /// `max_token_length`. A dropped token still consumes a position.
     Length { max: u32 },
@@ -178,9 +187,9 @@ impl AnalyzerSpec {
 
     /// Resolve a schema `analyzer` list: the first name picks the analyzer
     /// (`standard`, `standard@1`, `standard@2`, `keyword`, `lowercase`,
-    /// `whitespace`, or a language from [`STEM_LANGUAGES`]: `standard@2`,
+    /// `whitespace`, `cjk`, or a language from [`STEM_LANGUAGES`]: `standard@2`,
     /// `lowercase`, that language's stopwords and stemmer), every later
-    /// name appends a filter (`lowercase`, `stop`, `stem`,
+    /// name appends a filter (`lowercase`, `asciifolding`, `stop`, `stem`,
     /// `stop_<language>`, `stem_<language>`). An empty list is `standard`.
     /// `stopwords`, when given, replaces the built-in list for `stop`.
     pub fn resolve(names: &[String], stopwords: Option<&[String]>) -> Result<Self, String> {
@@ -199,6 +208,12 @@ impl AnalyzerSpec {
             // Whole value, lowercased: case-insensitive exact match.
             Some("lowercase") => Self {
                 tokenizer: TokenizerKind::Keyword,
+                version: 0,
+                filters: vec![TokenFilterSpec::Lowercase],
+            },
+            // CJK bigrams, other scripts as `standard@2` words; lowercased.
+            Some("cjk") => Self {
+                tokenizer: TokenizerKind::Cjk,
                 version: 0,
                 filters: vec![TokenFilterSpec::Lowercase],
             },
@@ -223,7 +238,7 @@ impl AnalyzerSpec {
             Some(other) => {
                 return Err(format!(
                     "unknown analyzer {other:?}; expected one of standard, standard@1, \
-                     standard@2, keyword, lowercase, whitespace, or a language ({})",
+                     standard@2, keyword, lowercase, whitespace, cjk, or a language ({})",
                     STEM_LANGUAGES.join(", ")
                 ))
             }
@@ -231,6 +246,7 @@ impl AnalyzerSpec {
         for name in names {
             let filter = match name {
                 "lowercase" => TokenFilterSpec::Lowercase,
+                "asciifolding" => TokenFilterSpec::AsciiFolding,
                 "stop" => stop_filter("english", stopwords),
                 "stem" => TokenFilterSpec::Stem {
                     language: "english".into(),
@@ -258,7 +274,7 @@ impl AnalyzerSpec {
                         },
                         None => {
                             return Err(format!(
-                            "unknown token filter {other:?}; expected lowercase, stop, stem, \
+                            "unknown token filter {other:?}; expected lowercase, asciifolding, stop, stem, \
                              stem_<language>, stop_<language> or max_token_length:N (languages: {}; no built-in \
                              stopword list for tamil)",
                             STEM_LANGUAGES.join(", ")
@@ -665,6 +681,21 @@ mod tests {
             let schema: NamespaceSchema = serde_json::from_str(&json).unwrap();
             assert!(schema.resolve().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn asciifolding_resolves_and_round_trips() {
+        let names: Vec<String> = ["standard@2", "lowercase", "asciifolding", "stop"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let spec = AnalyzerSpec::resolve(&names, None).unwrap();
+        assert!(spec.filters.contains(&TokenFilterSpec::AsciiFolding));
+        let json = serde_json::to_string(&spec).unwrap();
+        assert!(json.contains(r#"{"type":"asciifolding"}"#), "{json}");
+        assert_eq!(serde_json::from_str::<AnalyzerSpec>(&json).unwrap(), spec);
+        let err = AnalyzerSpec::resolve(&["standard".into(), "ascii".into()], None).unwrap_err();
+        assert!(err.contains("asciifolding"), "{err}");
     }
 
     #[test]
