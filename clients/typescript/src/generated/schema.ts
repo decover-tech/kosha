@@ -622,10 +622,25 @@ export interface components {
         };
         KoshaServiceFlushBody: Record<string, unknown>;
         KoshaServiceIndexDocumentsBody: {
+            /**
+             * @description Column-oriented form (#811), instead of `documents`: field name to an
+             *     array with one value per document, aligned by index. `id` is required
+             *     and holds unique, non-empty string ids; a `null` value leaves that
+             *     field out of its document. Equivalent to the same rows in `documents`.
+             */
+            columns?: Record<string, unknown>;
             condition?: components["schemas"]["v1WriteCondition"];
-            /** @description eventual consistency. Body-size and storage limits still apply. */
+            /**
+             * @description Skip the unindexed-backlog 429 (#819): for bulk loaders that accept
+             *     eventual consistency. Body-size and storage limits still apply.
+             */
             disable_backpressure?: boolean;
-            documents: components["schemas"]["v1Document"][];
+            /** @description The documents, one per row. Required unless `columns` is given. */
+            documents?: components["schemas"]["v1Document"][];
+            /** @description The field type of every non-`id` column in `columns`. */
+            types?: {
+                [key: string]: string;
+            };
         };
         KoshaServiceMultiSearchBody: {
             /**
@@ -1027,7 +1042,7 @@ export interface components {
              *     `retryable`: codes are added without a new API version.
              * @enum {string}
              */
-            code?: "invalid_argument" | "invalid_query" | "unauthenticated" | "payment_required" | "permission_denied" | "namespace_quota_exceeded" | "doc_quota_exceeded" | "vector_dims_exceeded" | "not_found" | "namespace_not_found" | "method_not_allowed" | "request_timeout" | "already_exists" | "conflict" | "write_conflict" | "legacy_route_disabled" | "payload_too_large" | "tenant_qps_exceeded" | "tenant_concurrency_exceeded" | "tenant_write_rate_exceeded" | "tenant_queue_full" | "overloaded" | "internal" | "not_implemented" | "upstream_error" | "unavailable";
+            code?: "invalid_argument" | "invalid_query" | "unauthenticated" | "payment_required" | "permission_denied" | "ip_not_allowed" | "namespace_quota_exceeded" | "doc_quota_exceeded" | "vector_dims_exceeded" | "not_found" | "namespace_not_found" | "method_not_allowed" | "request_timeout" | "already_exists" | "conflict" | "write_conflict" | "legacy_route_disabled" | "payload_too_large" | "tenant_qps_exceeded" | "tenant_concurrency_exceeded" | "tenant_write_rate_exceeded" | "tenant_queue_full" | "overloaded" | "internal" | "not_implemented" | "upstream_error" | "unavailable";
             /** @description Code-specific detail. Keys are only ever added. */
             details?: Record<string, unknown>;
             /** @description Human-readable. Not stable: never parse it. */
@@ -1245,10 +1260,10 @@ export interface components {
             /** @description Text the server embeds into `vector`. */
             query_text?: string;
             /**
-             * @description "cosine" (default) or "late_interaction".
+             * @description "cosine" (default), "late_interaction" or "euclidean_squared".
              * @enum {string}
              */
-            scoring?: "cosine" | "late_interaction";
+            scoring?: "cosine" | "late_interaction" | "euclidean_squared";
             /**
              * @description The query vector. Omit it and set `query_text` to have the server
              *     embed the text with the field's schema model (#209).

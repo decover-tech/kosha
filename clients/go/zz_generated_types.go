@@ -61,6 +61,7 @@ const (
 	V1ErrorResponseCodeInternal                  V1ErrorResponseCode = "internal"
 	V1ErrorResponseCodeInvalidArgument           V1ErrorResponseCode = "invalid_argument"
 	V1ErrorResponseCodeInvalidQuery              V1ErrorResponseCode = "invalid_query"
+	V1ErrorResponseCodeIpNotAllowed              V1ErrorResponseCode = "ip_not_allowed"
 	V1ErrorResponseCodeLegacyRouteDisabled       V1ErrorResponseCode = "legacy_route_disabled"
 	V1ErrorResponseCodeMethodNotAllowed          V1ErrorResponseCode = "method_not_allowed"
 	V1ErrorResponseCodeNamespaceNotFound         V1ErrorResponseCode = "namespace_not_found"
@@ -98,8 +99,9 @@ const (
 
 // Defines values for V1KnnQueryScoring.
 const (
-	V1KnnQueryScoringCosine          V1KnnQueryScoring = "cosine"
-	V1KnnQueryScoringLateInteraction V1KnnQueryScoring = "late_interaction"
+	V1KnnQueryScoringCosine           V1KnnQueryScoring = "cosine"
+	V1KnnQueryScoringEuclideanSquared V1KnnQueryScoring = "euclidean_squared"
+	V1KnnQueryScoringLateInteraction  V1KnnQueryScoring = "late_interaction"
 )
 
 // Defines values for V1NamespaceSchemaDefaultOperator.
@@ -186,14 +188,26 @@ type KoshaServiceFlushBody = map[string]interface{}
 
 // KoshaServiceIndexDocumentsBody defines model for KoshaServiceIndexDocumentsBody.
 type KoshaServiceIndexDocumentsBody struct {
+	// Columns Column-oriented form (#811), instead of `documents`: field name to an
+	// array with one value per document, aligned by index. `id` is required
+	// and holds unique, non-empty string ids; a `null` value leaves that
+	// field out of its document. Equivalent to the same rows in `documents`.
+	Columns *map[string]interface{} `json:"columns,omitempty"`
+
 	// Condition A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
 	// stored document's `field` with the incoming one's (`stored op new`), or
 	// `{"not_exists": true}` requires that no live document has the id.
 	Condition *V1WriteCondition `json:"condition,omitempty"`
 
-	// DisableBackpressure eventual consistency. Body-size and storage limits still apply.
-	DisableBackpressure *bool        `json:"disable_backpressure,omitempty"`
-	Documents           []V1Document `json:"documents"`
+	// DisableBackpressure Skip the unindexed-backlog 429 (#819): for bulk loaders that accept
+	// eventual consistency. Body-size and storage limits still apply.
+	DisableBackpressure *bool `json:"disable_backpressure,omitempty"`
+
+	// Documents The documents, one per row. Required unless `columns` is given.
+	Documents *[]V1Document `json:"documents,omitempty"`
+
+	// Types The field type of every non-`id` column in `columns`.
+	Types *map[string]string `json:"types,omitempty"`
 }
 
 // KoshaServiceMultiSearchBody defines model for KoshaServiceMultiSearchBody.
@@ -851,7 +865,7 @@ type V1KnnQuery struct {
 	// QueryText Text the server embeds into `vector`.
 	QueryText *string `json:"query_text,omitempty"`
 
-	// Scoring "cosine" (default) or "late_interaction".
+	// Scoring "cosine" (default), "late_interaction" or "euclidean_squared".
 	Scoring *V1KnnQueryScoring `json:"scoring,omitempty"`
 
 	// Vector The query vector. Omit it and set `query_text` to have the server
@@ -863,7 +877,7 @@ type V1KnnQuery struct {
 	Vectors interface{} `json:"vectors,omitempty"`
 }
 
-// V1KnnQueryScoring "cosine" (default) or "late_interaction".
+// V1KnnQueryScoring "cosine" (default), "late_interaction" or "euclidean_squared".
 type V1KnnQueryScoring string
 
 // V1LimitPer defines model for v1LimitPer.

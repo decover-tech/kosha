@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// The contract revision (`info.version` of the checked-in OpenAPI
 /// documents), sent as `Kosha-Api-Version` on every response. A test keeps
 /// it equal to the spec.
-pub(crate) const API_VERSION: &str = "1.7.1";
+pub(crate) const API_VERSION: &str = "1.8.1";
 
 /// The delay a retryable error advertises when its call site knows no
 /// better one.
@@ -43,6 +43,7 @@ pub(crate) enum ErrorCode {
     Unauthenticated,
     PaymentRequired,
     PermissionDenied,
+    IpNotAllowed,
     NamespaceQuotaExceeded,
     DocQuotaExceeded,
     VectorDimsExceeded,
@@ -69,12 +70,13 @@ pub(crate) enum ErrorCode {
 impl ErrorCode {
     /// Every code, in the order docs/api/errors.md lists them.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const ALL: [ErrorCode; 26] = [
+    pub(crate) const ALL: [ErrorCode; 27] = [
         Self::InvalidArgument,
         Self::InvalidQuery,
         Self::Unauthenticated,
         Self::PaymentRequired,
         Self::PermissionDenied,
+        Self::IpNotAllowed,
         Self::NamespaceQuotaExceeded,
         Self::DocQuotaExceeded,
         Self::VectorDimsExceeded,
@@ -105,6 +107,7 @@ impl ErrorCode {
             Self::Unauthenticated => "unauthenticated",
             Self::PaymentRequired => "payment_required",
             Self::PermissionDenied => "permission_denied",
+            Self::IpNotAllowed => "ip_not_allowed",
             Self::NamespaceQuotaExceeded => "namespace_quota_exceeded",
             Self::DocQuotaExceeded => "doc_quota_exceeded",
             Self::VectorDimsExceeded => "vector_dims_exceeded",
@@ -135,6 +138,7 @@ impl ErrorCode {
             Self::Unauthenticated => 401,
             Self::PaymentRequired => 402,
             Self::PermissionDenied
+            | Self::IpNotAllowed
             | Self::NamespaceQuotaExceeded
             | Self::DocQuotaExceeded
             | Self::VectorDimsExceeded => 403,
@@ -185,6 +189,9 @@ impl ErrorCode {
             }
             Self::PaymentRequired => {
                 "Billing (#349) refuses this operation for the tenant's account standing."
+            }
+            Self::IpNotAllowed => {
+                "The client address is outside the tenant's or the API key's IP allowlist (`/v1/admin/tenants/{tenant}/ip-allowlist`, `/v1/admin/api-keys/{key_id}/ip-allowlist`)."
             }
             Self::PermissionDenied => {
                 "The key may not do this: the admin or internal credential is required, or a scoped key lacks the scope or namespace."
