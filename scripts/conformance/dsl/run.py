@@ -305,6 +305,12 @@ class Live:
             rng = random.Random("emb/%s" % doc["id"])
             vector = [round(rng.uniform(-1, 1), 4) for _ in range(VECTOR_DIMS)]
             doc["fields"].append({"name": "emb", "field_type": "Vector", "value": json.dumps(vector)})
+            n = int(doc["id"][1:])
+            contacts = [
+                {"role": "lead", "owner": corpus.OWNERS[n % 20]},
+                {"role": "reviewer", "owner": corpus.OWNERS[(n + 1) % 20]},
+            ]
+            doc["fields"].append({"name": "contacts", "field_type": "Keyword", "value": json.dumps(contacts)})
         self.kosha.index(docs)
         self.kosha.flush()
         self.oracle.index(docs)
@@ -414,8 +420,13 @@ def api_indices_create(ctx: ApiContext) -> str:
     out = ctx.client.indices.create(ns, body={"settings": {"number_of_shards": 3}, "mappings": MAPPINGS})
     _require(out.get("acknowledged") is True, "create returned %s" % out)
     props = ctx.client.indices.get_mapping(ns)[ns]["mappings"]["properties"]
-    want = {"title": {"type": "text"}, "status": {"type": "keyword"}, "priority": {"type": "long"}}
-    _require(props == want, "mapping after create is %s, want %s (the object field left out)" % (props, want))
+    want = {
+        "title": {"type": "text"},
+        "status": {"type": "keyword"},
+        "priority": {"type": "long"},
+        "author": {"type": "keyword"},
+    }
+    _require(props == want, "mapping after create is %s, want %s (the object field as keyword JSON)" % (props, want))
     try:
         ctx.client.indices.create(ns)
         raise CaseFailed("creating an existing index did not fail")

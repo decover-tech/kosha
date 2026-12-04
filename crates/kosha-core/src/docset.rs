@@ -284,6 +284,26 @@ pub fn evaluate_filter(clause: &FilterClause, store: &FilterStore, doc_count: u3
             }
             set
         }
+        FilterClause::Nested { nested } => {
+            let mut set = DocSet::empty(doc_count);
+            for (container, rest) in crate::nested::container_splits(&nested.path) {
+                if let Some(entries) = store.string_fields.get(container) {
+                    for (doc_seq, value) in entries {
+                        if !set.contains(*doc_seq)
+                            && crate::nested::container_matches(
+                                value,
+                                rest,
+                                &nested.path,
+                                &nested.query,
+                            )
+                        {
+                            set.insert(*doc_seq);
+                        }
+                    }
+                }
+            }
+            set
+        }
         // Answered from a segment's postings (`SegmentReader::evaluate_filter`),
         // never from a filter store; [`check_filter`] rejects them here.
         FilterClause::ContainsTokens { .. }
@@ -338,6 +358,24 @@ pub fn check_filter(clause: &FilterClause, store: &FilterStore) -> Result<(), St
         | FilterClause::MatchAll { .. }
         | FilterClause::Exists { .. }
         | FilterClause::GeoDistance { .. } => Ok(()),
+        FilterClause::Nested { nested } if nested.query.has_token_clause() => {
+            Err(TOKEN_CLAUSE_NEEDS_POSTINGS.to_string())
+        }
+        // A `prefix` or `glob` on a numeric nested leaf is a client error,
+        // not a non-match a `must_not` would negate.
+        FilterClause::Nested { nested } => {
+            let containers: Vec<(&str, &str)> = crate::nested::container_splits(&nested.path)
+                .flat_map(|(container, rest)| {
+                    store
+                        .string_fields
+                        .get(container)
+                        .into_iter()
+                        .flatten()
+                        .map(move |(_, value)| (rest, value.as_str()))
+                })
+                .collect();
+            crate::nested::check_nested(nested, &containers)
+        }
         FilterClause::ContainsTokens { .. }
         | FilterClause::ContainsTokenSequence { .. }
         | FilterClause::Spans { .. }
@@ -835,6 +873,69 @@ mod tests {
         );
         assert_eq!(eval(r#"{"exists": {"field": "authors"}}"#), vec![0]);
         assert_eq!(eval(r#"{"exists": {"field": "authors.n"}}"#), vec![0, 1]);
+    }
+
+    #[test]
+    fn nested_matches_one_element_of_a_container() {
+        let mut store = FilterStore::default();
+        store.string_fields.insert(
+            "authors".into(),
+            vec![
+                (
+                    0,
+                    r#"[{"name":"Ada","org":"acme"},{"name":"Bob","org":"beta"}]"#.into(),
+                ),
+                (
+                    1,
+                    r#"{"name":"Ada","org":"beta","tags":[{"k":"x","v":1}]}"#.into(),
+                ),
+            ],
+        );
+        store.string_fields.insert(
+            "x".into(),
+            vec![(0, r#"[{"name":"Cy","org":"acme"}]"#.into())],
+        );
+        let eval = |json: &str| -> Vec<u32> {
+            let clause: FilterClause = serde_json::from_str(json).unwrap();
+            check_filter(&clause, &store).unwrap();
+            evaluate_filter(&clause, &store, 2).iter().collect()
+        };
+        let both = |name: &str, org: &str| {
+            format!(
+                r#"{{"nested": {{"path": "authors", "query": {{"bool": {{"must": [
+                    {{"term": {{"authors.name": "{name}"}}}},
+                    {{"term": {{"authors.org": "{org}"}}}}]}}}}}}}}"#
+            )
+        };
+        assert_eq!(eval(&both("Ada", "beta")), vec![1]);
+        assert_eq!(eval(&both("Bob", "beta")), vec![0]);
+        assert!(eval(&both("Bob", "acme")).is_empty());
+        let dbg: FilterClause = serde_json::from_str(r#"{"nested": {"path": "x", "query": {"bool": {"must": [{"range": {"x.score": {"gte": "4", "lte": "6"}}}, {"term": {"x.name": "Bob"}}]}}}}"#).unwrap();
+        assert!(evaluate_filter(&dbg, &store, 2).is_empty());
+        let dbg: FilterClause = serde_json::from_str(r#"{"nested": {"path": "x", "query": {"range": {"x.score": {"gte": "4", "lte": "6"}}}}}"#).unwrap();
+        assert!(evaluate_filter(&dbg, &store, 2).is_empty(), "range alone");
+        // A path inside the container, and a nested inside a nested.
+        assert_eq!(
+            eval(
+                r#"{"nested": {"path": "authors.tags", "query": {"bool": {"must": [
+                {"term": {"authors.tags.k": "x"}}, {"range": {"authors.tags.v": {"gte": "1"}}}]}}}}"#
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            eval(
+                r#"{"nested": {"path": "authors", "query": {"nested": {"path": "authors.tags",
+                "query": {"term": {"authors.tags.k": "x"}}}}}}"#
+            ),
+            vec![1]
+        );
+        for bad in [
+            r#"{"nested": {"path": "", "query": {"match_all": {}}}}"#,
+            r#"{"nested": {"path": "a", "query": {"contains_tokens": {"field": "a.b", "tokens": ["x"]}}}}"#,
+            r#"{"nested": {"path": "a"}}"#,
+        ] {
+            assert!(serde_json::from_str::<FilterClause>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -796,6 +796,11 @@ pub enum FilterClause {
     Spans {
         spans: SpansFilter,
     },
+    /// One element of an array of objects passes a clause (#717). See
+    /// [`NestedFilter`].
+    Nested {
+        nested: NestedFilter,
+    },
 }
 
 /// Whether a [`ContainsTokensFilter`] needs every token or any one of them.
@@ -904,6 +909,27 @@ fn is_zero_u32(v: &u32) -> bool {
 pub struct SpansFilter {
     pub field: String,
     pub query: SpanQuery,
+}
+
+/// Body of a `nested` clause: some one element of the objects at `path`
+/// passes `query` on its own, as OpenSearch's `nested` query requires
+/// (#717). `query` names the element's leaves by their full dotted path.
+///
+/// ```json
+/// {"nested": {"path": "numbers", "query": {"bool": {"must": [
+///     {"term": {"numbers.prefix": "415"}},
+///     {"range": {"numbers.start": {"lte": 2000}}},
+///     {"range": {"numbers.end": {"gte": 2000}}}]}}}}
+/// ```
+///
+/// `path` is a nested container field (see [`crate::nested`]) or a path
+/// inside one. `query` is evaluated against each element's leaves, so
+/// text, `ids` and `spans` clauses (which read postings) are refused.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NestedFilter {
+    pub path: String,
+    pub query: Box<FilterClause>,
 }
 
 /// Most terms a `prefix` / `wildcard` span expands to in one segment when
@@ -1187,6 +1213,14 @@ impl FilterClause {
                 for clause in bool.must.iter().chain(&bool.must_not).chain(&bool.should) {
                     clause.for_each_field(f);
                 }
+            }
+            // The container column, under whichever prefix of the path
+            // names it, and the element leaves the query reads.
+            Self::Nested { nested } => {
+                for (container, _) in crate::nested::container_splits(&nested.path) {
+                    f(container);
+                }
+                nested.query.for_each_field(f);
             }
         }
     }
@@ -1832,7 +1866,7 @@ impl<'de> Deserialize<'de> for FilterValue {
 }
 
 /// Clause keys `FilterClause` accepts, as reported in parse errors.
-const FILTER_CLAUSE_KEYS: [&str; 13] = [
+const FILTER_CLAUSE_KEYS: [&str; 14] = [
     "term",
     "terms",
     "range",
@@ -1846,6 +1880,7 @@ const FILTER_CLAUSE_KEYS: [&str; 13] = [
     "contains_tokens",
     "contains_token_sequence",
     "spans",
+    "nested",
 ];
 
 /// Deserialized by dispatching on the clause's single key rather than with
@@ -1988,6 +2023,20 @@ impl<'de> Deserialize<'de> for FilterClause {
                 }
                 body.query.check().map_err(D::Error::custom)?;
                 Ok(FilterClause::Spans { spans: body })
+            }
+            "nested" => {
+                let body: NestedFilter = body(inner)?;
+                if body.path.is_empty() || body.path.contains('\0') {
+                    return Err(D::Error::custom("`nested` needs a non-empty `path`"));
+                }
+                if body.query.has_token_clause() {
+                    return Err(D::Error::custom(
+                        "a `nested` query is matched against each element's values, so it \
+                         cannot hold `contains_tokens`, `contains_token_sequence`, `spans` or \
+                         `ids`",
+                    ));
+                }
+                Ok(FilterClause::Nested { nested: body })
             }
             other => {
                 let hint = match other {
@@ -2507,7 +2556,33 @@ pub enum Aggregation {
         #[serde(skip_serializing_if = "Option::is_none")]
         aggs: Option<std::collections::HashMap<String, Aggregation>>,
     },
+    /// The elements of the object arrays at `path` of the matched
+    /// documents (#717): `doc_count` is how many there are, and `aggs`
+    /// run over them, each element counting as one document.
+    Nested {
+        nested: AggNested,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        aggs: Option<std::collections::HashMap<String, Aggregation>>,
+    },
+    /// Inside a `nested` aggregation: how many root documents the
+    /// elements (of the enclosing bucket) belong to (#717).
+    ReverseNested {
+        reverse_nested: AggReverseNested,
+    },
 }
+
+/// Body of a `nested` aggregation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggNested {
+    pub path: String,
+}
+
+/// Body of a `reverse_nested` aggregation: always back to the root
+/// document (an OpenSearch `path` to an intermediate level is refused).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggReverseNested {}
 
 /// The single-value metric aggregations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2620,8 +2695,10 @@ fn reject_unsupported_percentiles_options(body: &serde_json::Value) -> Result<()
 }
 
 /// Aggregation type keys `Aggregation` accepts, as reported in parse errors.
-const AGGREGATION_KEYS: [&str; 11] = [
+const AGGREGATION_KEYS: [&str; 13] = [
     "terms",
+    "nested",
+    "reverse_nested",
     "cardinality",
     "composite",
     "histogram",
@@ -2660,6 +2737,8 @@ impl Aggregation {
             Aggregation::Composite { .. } => "composite",
             Aggregation::Histogram { .. } => "histogram",
             Aggregation::DateHistogram { .. } => "date_histogram",
+            Aggregation::Nested { .. } => "nested",
+            Aggregation::ReverseNested { .. } => "reverse_nested",
             other => other.metric().map(|(kind, _)| kind.name()).unwrap_or(""),
         }
     }
@@ -2670,7 +2749,8 @@ impl Aggregation {
             Aggregation::Terms { aggs, .. }
             | Aggregation::Composite { aggs, .. }
             | Aggregation::Histogram { aggs, .. }
-            | Aggregation::DateHistogram { aggs, .. } => aggs.as_ref(),
+            | Aggregation::DateHistogram { aggs, .. }
+            | Aggregation::Nested { aggs, .. } => aggs.as_ref(),
             _ => None,
         }
     }
@@ -2679,7 +2759,33 @@ impl Aggregation {
     /// metric aggregations may be nested, and only under a bucket
     /// aggregation.
     pub fn validate(&self, name: &str) -> Result<(), String> {
+        self.validate_in(name, false)
+    }
+
+    /// Whether `sub` may sit directly under this aggregation: anything
+    /// under `nested`; a metric, `cardinality` or (inside a `nested`)
+    /// `reverse_nested` under a bucket aggregation.
+    fn allows_sub(&self, sub: &Aggregation, in_nested: bool) -> bool {
+        matches!(self, Aggregation::Nested { .. })
+            || sub.metric().is_some()
+            || matches!(sub, Aggregation::Cardinality { .. })
+            || (in_nested && matches!(sub, Aggregation::ReverseNested { .. }))
+    }
+
+    fn validate_in(&self, name: &str, in_nested: bool) -> Result<(), String> {
         let in_agg = |e: String| format!("in aggregation `{name}`: {e}");
+        if matches!(self, Aggregation::ReverseNested { .. }) && !in_nested {
+            return Err(format!(
+                "`reverse_nested` aggregation `{name}` can only be used inside a `nested` \
+                 aggregation"
+            ));
+        }
+        if let Aggregation::Nested { nested, .. } = self {
+            if nested.path.is_empty() || nested.path.contains('\0') {
+                return Err(in_agg("`nested` needs a non-empty `path`".into()));
+            }
+        }
+        let in_nested = in_nested || matches!(self, Aggregation::Nested { .. });
         match self {
             Aggregation::Histogram { histogram, .. } => histogram.validate().map_err(in_agg)?,
             Aggregation::DateHistogram { date_histogram, .. } => {
@@ -2690,10 +2796,10 @@ impl Aggregation {
         }
         if let Some(subs) = self.sub_aggregations() {
             for (sub_name, sub) in subs {
-                if sub.metric().is_none() && !matches!(sub, Aggregation::Cardinality { .. }) {
+                if !self.allows_sub(sub, in_nested) {
                     return Err(nested_bucket_error(name, sub_name, sub.type_name()));
                 }
-                sub.validate(sub_name)?;
+                sub.validate_in(sub_name, in_nested)?;
             }
         }
         Ok(())
@@ -2701,7 +2807,13 @@ impl Aggregation {
 }
 
 /// Aggregation types that produce buckets and so may carry `aggs`.
-const BUCKET_AGGREGATION_KEYS: [&str; 4] = ["terms", "composite", "histogram", "date_histogram"];
+const BUCKET_AGGREGATION_KEYS: [&str; 5] = [
+    "terms",
+    "composite",
+    "histogram",
+    "date_histogram",
+    "nested",
+];
 
 /// Elasticsearch histogram options Kosha does not implement yet. They get
 /// a specific message instead of serde's generic unknown-field one, so a
@@ -2741,8 +2853,9 @@ fn reject_unsupported_histogram_options(
 fn nested_bucket_error(parent: &str, name: &str, kind: &str) -> String {
     format!(
         "sub-aggregation `{name}` of `{parent}` is a `{kind}` aggregation; only metric \
-         aggregations (min, max, sum, avg, value_count, percentiles, cardinality) can be nested \
-         under a bucket aggregation"
+         aggregations (min, max, sum, avg, value_count, percentiles, cardinality), and \
+         `reverse_nested` inside a `nested` aggregation, can be nested under a bucket \
+         aggregation; any aggregation can be nested under `nested`"
     )
 }
 
@@ -2821,7 +2934,13 @@ impl<'de> Deserialize<'de> for Aggregation {
                 let map: std::collections::HashMap<String, Aggregation> =
                     serde_json::from_value(v).map_err(D::Error::custom)?;
                 for (name, sub) in &map {
-                    if sub.metric().is_none() && !matches!(sub, Aggregation::Cardinality { .. }) {
+                    let allowed = key == "nested"
+                        || sub.metric().is_some()
+                        || matches!(
+                            sub,
+                            Aggregation::Cardinality { .. } | Aggregation::ReverseNested { .. }
+                        );
+                    if !allowed {
                         return Err(D::Error::custom(nested_bucket_error(
                             &key,
                             name,
@@ -2841,6 +2960,31 @@ impl<'de> Deserialize<'de> for Aggregation {
             "cardinality" => Ok(Aggregation::Cardinality {
                 cardinality: body(&key, inner)?,
             }),
+            "nested" => {
+                let nested: AggNested = body(&key, inner)?;
+                if nested.path.is_empty() || nested.path.contains('\0') {
+                    return Err(D::Error::custom(
+                        "`nested` aggregation needs a non-empty `path`",
+                    ));
+                }
+                Ok(Aggregation::Nested { nested, aggs: subs })
+            }
+            "reverse_nested" => {
+                if inner.get("path").is_some() {
+                    return Err(D::Error::custom(
+                        "in `reverse_nested` aggregation: `path` is not supported; it always \
+                         joins back to the root document",
+                    ));
+                }
+                let inner = if inner.is_null() {
+                    serde_json::json!({})
+                } else {
+                    inner
+                };
+                Ok(Aggregation::ReverseNested {
+                    reverse_nested: body(&key, inner)?,
+                })
+            }
             "composite" => Ok(Aggregation::Composite {
                 composite: body(&key, inner)?,
                 aggs: subs,
@@ -4253,7 +4397,8 @@ fn segment_filter_may_match(
         | FilterClause::Regex { .. }
         | FilterClause::ContainsTokens { .. }
         | FilterClause::ContainsTokenSequence { .. }
-        | FilterClause::Spans { .. } => true,
+        | FilterClause::Spans { .. }
+        | FilterClause::Nested { .. } => true,
     }
 }
 
@@ -5935,6 +6080,13 @@ impl SearchQuery {
                 }
                 Aggregation::Histogram { histogram, .. } => add(&histogram.field),
                 Aggregation::DateHistogram { date_histogram, .. } => add(&date_histogram.field),
+                // The containers the elements are read from; the
+                // sub-aggregations read the elements, not columns.
+                Aggregation::Nested { nested, .. } => {
+                    for (container, _) in nested::container_splits(&nested.path) {
+                        add(container);
+                    }
+                }
                 _ => {
                     if let Some((_, field)) = agg.metric() {
                         add(field);
