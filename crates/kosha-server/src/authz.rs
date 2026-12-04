@@ -160,7 +160,13 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
             // index of each item themselves.
             crate::opensearch_routes::Op::Info => scoped(Read, Target::Filtered),
             op => scoped(
-                if op.writes() { Write } else { Read },
+                if op.admin() {
+                    Admin
+                } else if op.writes() {
+                    Write
+                } else {
+                    Read
+                },
                 if index.is_empty() {
                     Target::Filtered
                 } else {
@@ -346,9 +352,23 @@ mod tests {
         ("GET", "/opensearch/docs/_refresh", Scope::Write),
         ("POST", "/opensearch/_refresh", Scope::Write),
         ("GET", "/opensearch/_refresh", Scope::Write),
+        ("HEAD", "/opensearch/docs/_doc/d1", Scope::Read),
+        ("PUT", "/opensearch/docs", Scope::Admin),
+        ("HEAD", "/opensearch/docs", Scope::Read),
+        ("GET", "/opensearch/docs", Scope::Read),
+        ("DELETE", "/opensearch/docs", Scope::Admin),
+        ("GET", "/opensearch/docs/_mapping", Scope::Read),
+        ("PUT", "/opensearch/docs/_mapping", Scope::Admin),
+        ("GET", "/opensearch/docs/_settings", Scope::Read),
+        ("PUT", "/opensearch/docs/_settings", Scope::Admin),
+        ("POST", "/opensearch/docs/_flush", Scope::Write),
+        ("POST", "/opensearch/_flush", Scope::Write),
+        ("POST", "/opensearch/docs/_close", Scope::Admin),
+        ("POST", "/opensearch/docs/_open", Scope::Admin),
         ("GET", "/opensearch/docs/_doc/d1?refresh=true", Scope::Read),
         ("GET", "/opensearch/docs/_mget?refresh", Scope::Read),
         ("GET", "/opensearch/docs/_doc/d1?refresh=false", Scope::Read),
+        ("HEAD", "/opensearch/docs/_doc/d1?refresh=true", Scope::Read),
         ("POST", "/v1/namespaces/docs/read", Scope::Read),
         ("POST", "/v1/namespaces/docs/exists", Scope::Read),
         ("GET", "/v1/namespaces/docs/schema", Scope::Read),
@@ -411,6 +431,7 @@ mod tests {
         ("GET", "/opensearch"),
         ("POST", "/opensearch/_mget"),
         ("POST", "/opensearch/_bulk"),
+        ("POST", "/opensearch/_flush"),
         ("POST", "/opensearch/_refresh"),
         ("GET", "/opensearch/_refresh"),
         ("GET", "/v1/namespaces"),

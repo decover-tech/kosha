@@ -43,6 +43,15 @@ Phase T OpenSearch application compatibility, continued.
 - `source_includes` / `source_excludes` entries may use `*` wildcards
   (`meta.*`, `*_at`), as OpenSearch `_source` filters do; before, they matched
   field names literally (#722).
+- OpenSearch-shaped index routes: `PUT|HEAD|GET|DELETE /opensearch/{index}`,
+  `GET|PUT /opensearch/{index}/_mapping`, `GET|PUT /opensearch/{index}/_settings`,
+  `POST /opensearch[/{index}]/_flush`, `POST /opensearch/{index}/_open|_close`
+  and `HEAD /opensearch/{index}/_doc/{id}`. `mappings` become the namespace
+  schema as `KoshaClient`'s `indices.create` builds it; an existing index is
+  400 `resource_already_exists_exception`; put-mapping and analysis settings
+  are answered `acknowledged: false` (not applied); open/close are no-ops.
+  Creating, deleting and changing an index needs the admin scope, as
+  `POST /v1/namespaces` does (#722).
 
 ## [1.8.1]
 
