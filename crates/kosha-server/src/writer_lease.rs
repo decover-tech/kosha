@@ -200,7 +200,6 @@ impl WriterLeases {
     /// Whether writes to `ns` may go ahead under a lease this process
     /// already holds and that has not expired: always with leases off.
     /// Takes nothing and asks no store.
-    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
     pub(crate) fn holds_live(&self, ns: &NamespaceId) -> bool {
         !self.enabled
             || self

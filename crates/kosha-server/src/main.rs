@@ -4119,9 +4119,10 @@ impl AppState {
     /// writes to it ([`registered`]). A failed registration is retried by
     /// the next write; the manifest compare-and-swap creates the rows of a
     /// new namespace on its own, so the write itself does not depend on it.
-    fn ensure_namespace_registered(&self, ns: &NamespaceId) {
+    /// Returns whether `ns` is registered.
+    fn ensure_namespace_registered(&self, ns: &NamespaceId) -> bool {
         let Some(generation) = self.registered.lookup(ns) else {
-            return;
+            return true;
         };
         let ensured = self
             .controller
@@ -4129,12 +4130,18 @@ impl AppState {
             .unwrap()
             .try_ensure_namespace(ns.clone());
         match ensured {
-            Ok(()) => self.registered.insert(ns.clone(), generation),
-            Err(error) => eprintln!(
-                "WARN: registering namespace {} in the control store failed: {error}; the next \
-                 write to it retries",
-                ns.0
-            ),
+            Ok(()) => {
+                self.registered.insert(ns.clone(), generation);
+                true
+            }
+            Err(error) => {
+                eprintln!(
+                    "WARN: registering namespace {} in the control store failed: {error}; the \
+                     next write to it retries",
+                    ns.0
+                );
+                false
+            }
         }
     }
 
@@ -4493,9 +4500,21 @@ impl AppState {
                 {
                     rebases += 1;
                     let Some(remote) = self.hydrated_remote_manifest(ns)? else {
-                        // Deleted by a process this one did not hear from:
-                        // the next write registers it again.
+                        // Deleted by a process this one did not hear from.
+                        // A writer holding acknowledged, unpublished writes
+                        // registers the namespace again and rebases onto
+                        // the new, empty incarnation, as the registration
+                        // every write used to make did: those writes are
+                        // published, not stranded. A compaction (unfenced)
+                        // or a writer with nothing to publish leaves the
+                        // namespace deleted.
                         self.registered.forget(|cached| cached == ns);
+                        if fenced
+                            && self.publication_behind(ns)
+                            && self.ensure_namespace_registered(ns)
+                        {
+                            continue;
+                        }
                         return Err(conflict);
                     };
                     eprintln!(
@@ -10535,6 +10554,16 @@ fn index_into_with(
     };
 
     state.ensure_namespace_registered(&ns);
+
+    // Ownership at acknowledgement (#254), which the same-version
+    // compare-and-swap used to check on every write. A lease still live
+    // here proves it at no cost: its local expiry is taken before the
+    // store's, and only this process releases it. One that lapsed during
+    // the write (a long inline flush, a pause) is re-taken now, or the
+    // write is refused and the namespace fenced, as that CAS refused it.
+    if !state.writer_leases.holds_live(&ns) {
+        state.ensure_writable(&ns)?;
+    }
 
     // An auto-flush updated the segment list — publish manifest + S3 so the
     // write survives restarts (explicit flushes go through publish_namespace too).
@@ -20546,9 +20575,11 @@ mod tests {
     }
 
     /// A namespace another process deleted: this writer's memo goes when
-    /// the deletion record (here of the whole tenant) is purged here, or,
-    /// without a purge, when a publication finds no stored manifest. The
-    /// write after either registers it again.
+    /// the deletion record (here of the whole tenant) is purged here, and
+    /// the next write registers it again. Without a purge, the publication
+    /// of the acknowledged writes finds no stored manifest and registers it
+    /// itself, so those writes are published, not stranded (review of #845:
+    /// the first version refused that flush forever).
     #[test]
     fn a_namespace_another_process_deleted_is_registered_again() {
         let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
@@ -20572,12 +20603,24 @@ mod tests {
         other.delete_namespace_recorded(&ns, None).ok().unwrap();
         write_one(&writer, &ns, "d2");
         assert!(!registered(), "the memo still holds without a purge");
-        assert!(flush_and_publish_namespace(&writer, &ns).is_err());
-        write_one(&writer, &ns, "d3");
+        flush_and_publish_namespace(&writer, &ns).unwrap();
         assert!(
             registered(),
-            "not registered again after a publication found no stored manifest"
+            "not registered again by a publication that found no stored manifest"
         );
+        let live: u32 = shared
+            .lock()
+            .unwrap()
+            .manifest(&ns)
+            .unwrap()
+            .segments
+            .iter()
+            .map(|e| e.doc_count)
+            .sum();
+        // d1 (acknowledged into the second incarnation, never flushed) and
+        // d2, as on main: a delete elsewhere does not drop this writer's
+        // unpublished writes; they go to the incarnation that follows.
+        assert_eq!(live, 2);
     }
 
     /// Publish wedge (12-03): a publication that failed or was deferred

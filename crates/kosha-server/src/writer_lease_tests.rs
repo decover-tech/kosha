@@ -12,13 +12,19 @@ use super::*;
 struct LeasedStore {
     inner: Arc<Mutex<kosha_control::Controller>>,
     takeover_before_next_cas: Arc<Mutex<Option<(String, String)>>>,
+    /// Runs once, inside the next `ensure_namespace`: something happening
+    /// while a write is in flight.
+    on_ensure: Arc<Mutex<Option<Hook>>>,
 }
+
+type Hook = Box<dyn FnOnce() + Send>;
 
 impl LeasedStore {
     fn new(inner: Arc<Mutex<kosha_control::Controller>>) -> Self {
         Self {
             inner,
             takeover_before_next_cas: Default::default(),
+            on_ensure: Default::default(),
         }
     }
 }
@@ -28,6 +34,9 @@ impl ControlStore for LeasedStore {
         self.inner.lock().unwrap().create_namespace(id)
     }
     fn ensure_namespace(&mut self, id: NamespaceId) {
+        if let Some(hook) = self.on_ensure.lock().unwrap().take() {
+            hook();
+        }
         self.inner.lock().unwrap().ensure_namespace(id);
     }
     fn has_namespace(&self, id: &NamespaceId) -> bool {
@@ -198,6 +207,15 @@ fn state(
     role: role::Role,
     lease: bool,
 ) -> (AppState, LeasedStore) {
+    state_with_ttl(shared, role, lease, Duration::from_secs(60))
+}
+
+fn state_with_ttl(
+    shared: &Arc<Mutex<kosha_control::Controller>>,
+    role: role::Role,
+    lease: bool,
+    ttl: Duration,
+) -> (AppState, LeasedStore) {
     // The clock alone collides between tests running in parallel (macOS
     // reports microseconds), and a test deleting its dir would take another
     // test's WAL with it.
@@ -217,7 +235,7 @@ fn state(
         StateOptions {
             control_store: Some(Box::new(store.clone())),
             role: Some(role),
-            writer_lease_ttl: Some(Duration::from_secs(60)),
+            writer_lease_ttl: Some(ttl),
             writer_lease: Some(lease),
             ..Default::default()
         },
@@ -982,4 +1000,176 @@ fn two_indexers_coordinate_compaction_with_per_namespace_compaction_leases() {
     assert!(indexer_b
         .writer_leases
         .try_acquire_compaction_lease(&ns(), &indexer_b.controller));
+}
+
+// ── Review of #845: what the per-write same-version CAS used to do ────────
+
+fn committed_docs_or_none(shared: &Arc<Mutex<kosha_control::Controller>>) -> Option<u32> {
+    shared
+        .lock()
+        .unwrap()
+        .manifest(&ns())
+        .map(|m| m.segments.iter().map(|e| e.doc_count).sum())
+}
+
+/// The lease lapses while a write is in flight and another writer takes it
+/// over. Main refused that write at its same-version CAS (fenced, 503);
+/// acknowledging it instead would let the next renewal fence the namespace
+/// and drop the write. The end-of-write ownership check refuses it.
+#[test]
+fn a_lease_lost_during_a_write_refuses_the_write() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let ttl = Duration::from_millis(300);
+    let (a, store) = state_with_ttl(&shared, role::Role::Ingest, true, ttl);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    // A registration miss, so the write reaches the store mid-flight.
+    a.registered.forget(|_| true);
+    let other = shared.clone();
+    *store.on_ensure.lock().unwrap() = Some(Box::new(move || {
+        std::thread::sleep(ttl + Duration::from_millis(200));
+        let taken = other.lock().unwrap().acquire_writer_lease(
+            &ns(),
+            "someone-else",
+            Duration::from_secs(60),
+        );
+        assert!(taken.is_some());
+    }));
+    let refused = write(&a, &["a2"]);
+    assert_eq!(status(&refused), 503, "{refused}");
+    assert!(a.writer_leases.is_fenced(&ns()));
+    assert_eq!(committed_docs(&shared), 1);
+}
+
+/// Deleted by another process, then written here (registration memo hit):
+/// the flush publishes the acknowledged write into a new incarnation, as
+/// main's per-write registration made it, instead of a 409 forever.
+#[test]
+fn a_write_after_a_delete_elsewhere_is_published_by_its_flush() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    let (b, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
+    assert_eq!(status(&write(&a, &["a2"])), 200);
+    let flushed = flush(&a);
+    assert_eq!(status(&flushed), 200, "{flushed}");
+    assert_eq!(committed_docs_or_none(&shared), Some(1));
+}
+
+/// The same, when the last write's records reach a segment through a
+/// background publication (flush worker, idle timer) and no write follows.
+#[test]
+fn a_last_write_after_a_delete_elsewhere_is_published_in_the_background() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    let (b, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
+    assert_eq!(status(&write(&a, &["a2"])), 200);
+    a.indexer.flush_namespace(&ns()).unwrap();
+    assert!(a.try_publish_namespace(&ns()).unwrap());
+    assert_eq!(
+        committed_docs_or_none(&shared),
+        Some(1),
+        "acknowledged a2 never published"
+    );
+}
+
+/// Copy the segment directories of `ns()` under `from` that `to` lacks.
+fn copy_missing_segments(from: &std::path::Path, to: &std::path::Path) {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            if entry.path().is_dir() {
+                copy(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    for segment in std::fs::read_dir(from.join(&ns().0)).unwrap().flatten() {
+        let target = to.join(&ns().0).join(segment.file_name());
+        if segment.path().is_dir() && !target.exists() {
+            copy(&segment.path(), &target);
+        }
+    }
+}
+
+/// A compaction the ingest writer no longer adopts on its next write (no
+/// same-version CAS) is adopted by its next real publication, however many
+/// writes come first: overwrites of documents the compaction merged, made
+/// against the pre-compaction manifest, still supersede them (the rebase
+/// re-applies those deletes by id to the compaction output).
+#[test]
+fn a_compaction_is_adopted_at_the_next_publication_after_many_writes() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    for batch in [["a", "b"], ["c", "d"], ["e", "f"], ["g", "h"]] {
+        assert_eq!(status(&write(&ingest, &batch)), 200);
+        assert_eq!(status(&flush(&ingest)), 200);
+    }
+    let (indexer, _) = state(&shared, role::Role::Indexer, true);
+    let storage = IngestDirStorage {
+        remote: ingest.data_dir.clone(),
+        local: indexer.data_dir.clone(),
+        requested: Mutex::default(),
+        on_hydrate: Mutex::new(None),
+    };
+    let opts = compact_options(&indexer, kosha_write::CompactMode::Full, None);
+    assert!(
+        compaction_pass_with(&indexer, &storage, &ns(), opts, |_| {})
+            .unwrap()
+            .merged
+    );
+    // Stand-in for S3: the compaction output the ingest writer hydrates.
+    copy_missing_segments(&indexer.data_dir, &ingest.data_dir);
+    let compacted = committed(&shared).version;
+    let before = ingest.indexer.published_version(&ns()).unwrap();
+    assert!(compacted > before);
+
+    // New documents, buffered: no publication, so no adoption yet.
+    for id in ["i", "j", "k", "l", "m"] {
+        assert_eq!(status(&write(&ingest, &[id])), 200);
+    }
+    assert_eq!(ingest.indexer.published_version(&ns()), Some(before));
+    // Overwrites of merged documents: the writer still sees the
+    // pre-compaction segments, publishes, and rebases onto the compaction.
+    assert_eq!(status(&write(&ingest, &["a", "c"])), 200);
+    assert_eq!(status(&flush(&ingest)), 200);
+    assert!(ingest.indexer.published_version(&ns()).unwrap() > compacted);
+
+    let search = |text: &str| -> serde_json::Value {
+        let result = call(
+            &ingest,
+            "POST /v1/namespaces/docs/search",
+            serde_json::json!({"query_text": text}),
+        );
+        assert_eq!(status(&result), 200, "{result}");
+        serde_json::from_str(&result[result.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+    };
+    // Every document once: the merged originals of a and c are superseded.
+    assert_eq!(search("doc")["total_hits"], 13);
+    for id in ["a", "c"] {
+        let hits = search(id);
+        assert_eq!(hits["total_hits"], 1, "{id}: {hits}");
+        assert_eq!(hits["results"][0]["doc_id"], id);
+    }
+}
+
+/// A writer with nothing unpublished does not re-create a namespace another
+/// process deleted: only acknowledged writes do (main refused this flush
+/// the same way).
+#[test]
+fn a_flush_with_nothing_to_publish_leaves_a_deleted_namespace_deleted() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    let (b, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
+    assert_eq!(status(&flush(&a)), 409);
+    assert_eq!(committed_docs_or_none(&shared), None);
 }
