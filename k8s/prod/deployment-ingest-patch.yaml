@@ -30,12 +30,30 @@ spec:
               value: prod-ingest
             - name: KOSHA_HTTP_SHUTDOWN_GRACE_SECS
               value: "60"
+            # Flush every 50,000 docs or 30 s (defaults 1,000 / 1 s); the
+            # KOSHA_FLUSH_BYTES cap (64 MiB default) still cuts segments of
+            # large-vector documents at a few thousand docs. During a bulk
+            # backfill (#785), 5,000 / 5 s cut tiny segments for small-row
+            # namespaces: one reached ~1,800 segments, growing ~40/min, faster
+            # than compaction could merge, and writes slowed as each loaded
+            # more segments. 50,000 / 30 s cut new segments from ~61/min to
+            # ~27/min and let compaction catch up. Writes are durable in the
+            # S3 WAL either way; this only delays visibility by up to 30 s.
+            - name: KOSHA_FLUSH_THRESHOLD
+              value: "50000"
+            - name: KOSHA_FLUSH_MAX_AGE_MS
+              value: "30000"
+          # Sized for an i4i.2xlarge (8 vCPU, 64 GiB) ingest node. Ingest
+          # keeps an in-memory id index per namespace (~200-280 B per
+          # document); a ~62M-document namespace did not fit in 28Gi (#785).
+          # The node also runs the SaaS cell's ingest pod, so this leaves it
+          # room.
           resources:
             requests:
-              cpu: "1"
-              memory: "16Gi"
+              cpu: "2"
+              memory: "32Gi"
               ephemeral-storage: "5Gi"
             limits:
-              cpu: "4"
-              memory: "28Gi"
+              cpu: "6"
+              memory: "48Gi"
               ephemeral-storage: "50Gi"
