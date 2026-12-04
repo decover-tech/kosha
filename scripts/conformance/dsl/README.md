@@ -45,6 +45,10 @@ python3 scripts/conformance/dsl/run.py --host http://localhost:8080 --api-key sk
 python3 scripts/conformance/dsl/run.py --offline     # or: make compat-matrix
 ```
 
+`--opensearch-py` (needs `pip install opensearch-py`) also sends every search
+case through stock opensearch-py to the server's `/opensearch` routes (#722)
+and fails unless the response equals the one `KoshaClient` builds.
+
 `--no-write` checks without writing; `--out report.json` saves the per-case
 results.
 

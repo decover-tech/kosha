@@ -130,6 +130,7 @@ fn decode_manifest(version: u64, segments_json: &str) -> Option<Manifest> {
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         branch: None,
         schema: None,
         retired: Default::default(),
@@ -191,11 +192,66 @@ fn is_migration_race(e: &sqlx::Error) -> bool {
 /// failure with one of `MIGRATION_RACE_SQLSTATES` is retried once: by then
 /// the other side has committed and the retry is all no-ops.
 async fn run_migrations(pool: &sqlx::PgPool) -> Result<(), String> {
-    match migrate_once(pool).await {
-        Err((e, _)) if is_migration_race(&e) => migrate_once(pool).await,
+    let lock_timeout = migration_lock_timeout();
+    match migrate_once(pool, lock_timeout).await {
+        Err((e, _)) if is_migration_race(&e) => migrate_once(pool, lock_timeout).await,
         other => other,
     }
-    .map_err(|(e, which)| format!("{which}: {e}"))
+    .map_err(|(e, which)| {
+        if is_lock_timeout(&e) {
+            format!(
+                "{which}: waited {lock_timeout:?} (KOSHA_PG_MIGRATION_LOCK_TIMEOUT_SECS) for the \
+                 schema migration lock or a table lock it needs; another session holds it \
+                 (look in pg_locks / pg_stat_activity, e.g. for a connection left open by a \
+                 pod on a lost node): {e}"
+            )
+        } else {
+            format!("{which}: {e}")
+        }
+    })
+}
+
+/// SQLSTATE of a statement cancelled by `lock_timeout`.
+const LOCK_NOT_AVAILABLE: &str = "55P03";
+
+fn is_lock_timeout(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| code == LOCK_NOT_AVAILABLE)
+}
+
+/// Default bound on how long the startup migration waits for a lock.
+const DEFAULT_MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long the startup migration waits for the migration lock or a table
+/// lock before failing (#854): `KOSHA_PG_MIGRATION_LOCK_TIMEOUT_SECS`,
+/// default 60 s, `0` = wait forever (the old behaviour). The migration
+/// itself takes well under a second; without a bound, one session that
+/// holds the lock and never ends (an idle connection of a pod on a lost
+/// node that Postgres has not noticed is gone) stalls every booting pod in
+/// `PgStore::new` silently, with nothing in its log after the API-key line.
+fn migration_lock_timeout() -> Duration {
+    parse_migration_lock_timeout(
+        std::env::var("KOSHA_PG_MIGRATION_LOCK_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_migration_lock_timeout(value: Option<&str>) -> Duration {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        None => DEFAULT_MIGRATION_LOCK_TIMEOUT,
+        Some(v) => match v.parse::<u64>() {
+            Ok(secs) => Duration::from_secs(secs),
+            Err(_) => {
+                eprintln!(
+                    "WARN: invalid KOSHA_PG_MIGRATION_LOCK_TIMEOUT_SECS={v:?} (expected whole \
+                     seconds); using {DEFAULT_MIGRATION_LOCK_TIMEOUT:?}"
+                );
+                DEFAULT_MIGRATION_LOCK_TIMEOUT
+            }
+        },
+    }
 }
 
 /// One locked migration attempt. The error carries the message prefix the
@@ -206,9 +262,21 @@ async fn run_migrations(pool: &sqlx::PgPool) -> Result<(), String> {
 /// "migration 006 failed" for 006, "migration 007 failed" for 007,
 /// "migration 008 failed" for 008, "migration 009 failed" for 009,
 /// "migration 010 failed" for 010, "migration 011 failed" for 011.
-async fn migrate_once(pool: &sqlx::PgPool) -> Result<(), (sqlx::Error, &'static str)> {
+async fn migrate_once(
+    pool: &sqlx::PgPool,
+    lock_timeout: Duration,
+) -> Result<(), (sqlx::Error, &'static str)> {
     const FAILED: &str = "migration failed";
     let mut tx = pool.begin().await.map_err(|e| (e, FAILED))?;
+    // Bounds the advisory lock below and every DDL lock after it, for this
+    // transaction only (`SET LOCAL`); 0 disables the bound.
+    sqlx::query(&format!(
+        "SET LOCAL lock_timeout = {}",
+        lock_timeout.as_millis()
+    ))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| (e, FAILED))?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(MIGRATION_LOCK_KEY)
         .execute(&mut *tx)
@@ -645,19 +713,30 @@ impl ControlStore for PgStore {
     }
 
     fn ensure_namespace(&mut self, id: NamespaceId) {
-        let id_str = id.0.clone();
+        if let Err(error) = self.try_ensure_namespace(id.clone()) {
+            eprintln!(
+                "WARN: registering namespace {} in the control store failed: {error}",
+                id.0
+            );
+        }
+    }
+
+    fn try_ensure_namespace(&mut self, id: NamespaceId) -> Result<bool, KoshaError> {
+        let id_str = id.0;
         self.pg.rt.block_on(async {
-            let _ =
+            let inserted =
                 sqlx::query("INSERT INTO kosha.namespaces (id) VALUES ($1) ON CONFLICT DO NOTHING")
                     .bind(&id_str)
                     .execute(&self.pg.pool)
-                    .await;
-
-            let _ = sqlx::query(INSERT_INITIAL_MANIFEST)
+                    .await
+                    .map_err(control_plane_error)?;
+            sqlx::query(INSERT_INITIAL_MANIFEST)
                 .bind(&id_str)
                 .execute(&self.pg.pool)
-                .await;
-        });
+                .await
+                .map_err(control_plane_error)?;
+            Ok(inserted.rows_affected() > 0)
+        })
     }
 
     fn has_namespace(&self, id: &NamespaceId) -> bool {
@@ -1169,6 +1248,73 @@ impl PgStore {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+
+    #[test]
+    fn migration_lock_timeout_defaults_to_a_minute_and_zero_waits_forever() {
+        assert_eq!(parse_migration_lock_timeout(None), Duration::from_secs(60));
+        assert_eq!(
+            parse_migration_lock_timeout(Some(" ")),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            parse_migration_lock_timeout(Some("5")),
+            Duration::from_secs(5)
+        );
+        assert_eq!(parse_migration_lock_timeout(Some("0")), Duration::ZERO);
+        assert_eq!(
+            parse_migration_lock_timeout(Some("soon")),
+            Duration::from_secs(60)
+        );
+    }
+
+    /// #854: a session that holds the migration lock and never ends (a
+    /// connection of a pod on a lost node) used to stall every booting pod
+    /// in `PgStore::new`, which waited for the lock without a bound. The
+    /// migration now gives up after its lock timeout with an error that
+    /// says what it waited for, and succeeds once the holder is gone.
+    #[test]
+    #[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
+    fn migration_gives_up_on_a_lock_held_by_a_session_that_never_ends() {
+        let url =
+            std::env::var("KOSHA_TEST_DATABASE_URL").expect("set a dedicated test database URL");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let pool = writer_pool_options()
+                .max_connections(2)
+                .connect(&url)
+                .await
+                .unwrap();
+            // The stale session: holds the migration lock in an open
+            // transaction.
+            let mut stale = pool.begin().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(MIGRATION_LOCK_KEY)
+                .execute(&mut *stale)
+                .await
+                .unwrap();
+
+            let started = std::time::Instant::now();
+            let (e, _) = migrate_once(&pool, Duration::from_millis(300))
+                .await
+                .expect_err("the lock is held");
+            assert!(is_lock_timeout(&e), "{e}");
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "waited {:?}",
+                started.elapsed()
+            );
+
+            stale.rollback().await.unwrap();
+            migrate_once(&pool, Duration::from_millis(300))
+                .await
+                .map_err(|(e, which)| format!("{which}: {e}"))
+                .unwrap();
+        });
+    }
 
     #[test]
     #[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
