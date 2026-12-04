@@ -3168,6 +3168,16 @@ pub struct Footer {
     /// optional), so a rollback still reads these segments.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub posting_blobs_raw: bool,
+    /// Number of `postings-*.bin` shards when the writer sized it to the
+    /// segment (`KOSHA_POSTING_SHARD_LAYOUT=sized`); `None` means the fixed
+    /// 256. A copy of the `inverted.idx` header's count, which stays the
+    /// authority: hydration uses this one only to name a query's shards
+    /// without opening the TOC, and a footer without it (written before the
+    /// field, or rewritten by a binary that drops it) costs a TOC header
+    /// read, never a wrong answer. Older readers ignore it, and reject the
+    /// sized TOC itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posting_blob_shards: Option<u32>,
     /// The columnar filter index directory (#244): one entry per filter
     /// column, naming the `filters-NNN.col` file that holds it, plus its
     /// per-segment stats. `Some` means the segment's filter values live in
@@ -6773,6 +6783,7 @@ mod tests {
             text_filter_ignore_above: Some(256),
             doc_vectors: false,
             posting_blobs_raw: false,
+            posting_blob_shards: None,
             filter_columns: None,
             analysis: None,
             field_index: None,
