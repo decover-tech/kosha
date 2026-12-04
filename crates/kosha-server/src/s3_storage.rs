@@ -1347,31 +1347,40 @@ impl S3Storage {
         let prefix_for_strip = prefix.clone();
 
         self.rt.block_on(async move {
-            let resp = client
-                .list_objects_v2()
-                .bucket(&bucket)
-                .prefix(&prefix)
-                .send()
-                .await
-                .map_err(|e| {
+            // Fully paginated: ListObjectsV2 returns at most 1,000 keys per
+            // page. A segment that has collected many deletion generations
+            // (`deletes-*.roaring`, one per upsert batch that tombstones its
+            // rows) can hold more than that, and a single page silently
+            // dropped the rest, so hydration could never load the segment.
+            let mut out = Vec::new();
+            let mut continuation: Option<String> = None;
+            loop {
+                let mut req = client.list_objects_v2().bucket(&bucket).prefix(&prefix);
+                if let Some(token) = continuation.take() {
+                    req = req.continuation_token(token);
+                }
+                let resp = req.send().await.map_err(|e| {
                     KoshaError::NotFound(format!(
                         "S3 list_objects_v2: {}",
                         log_s3_error("list_objects_v2", &prefix, &e)
                     ))
                 })?;
-
-            let mut out = Vec::new();
-            for obj in resp.contents() {
-                if let Some(key) = obj.key() {
-                    let relative = key
-                        .strip_prefix(&prefix_for_strip)
-                        .unwrap_or(key)
-                        .trim_start_matches('/');
-                    // Only immediate children (files), not nested paths.
-                    if !relative.is_empty() && !relative.contains('/') {
-                        let size = obj.size().unwrap_or(0).max(0) as u64;
-                        out.push((relative.to_string(), size));
+                for obj in resp.contents() {
+                    if let Some(key) = obj.key() {
+                        let relative = key
+                            .strip_prefix(&prefix_for_strip)
+                            .unwrap_or(key)
+                            .trim_start_matches('/');
+                        // Only immediate children (files), not nested paths.
+                        if !relative.is_empty() && !relative.contains('/') {
+                            let size = obj.size().unwrap_or(0).max(0) as u64;
+                            out.push((relative.to_string(), size));
+                        }
                     }
+                }
+                match resp.next_continuation_token() {
+                    Some(t) => continuation = Some(t.to_string()),
+                    None => break,
                 }
             }
             Ok(out)
@@ -1382,8 +1391,7 @@ impl S3Storage {
     /// common-prefix listing (delimiter `/`), fully paginated. For a
     /// namespace path this returns its segment ids. `list_with_sizes`
     /// cannot serve this purpose: it returns only immediate child *files*
-    /// (nested keys are filtered out) and reads a single unpaginated page —
-    /// the import-namespace endpoint's original listing bug.
+    /// (nested keys are filtered out).
     pub fn list_child_dirs(&self, path: &str) -> Result<Vec<String>, KoshaError> {
         let mut prefix = self.s3_key(path);
         if !prefix.is_empty() && !prefix.ends_with('/') {

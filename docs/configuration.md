@@ -324,7 +324,7 @@ Read once in `crates/kosha-query/src/lib.rs`.
 | `KOSHA_DEFAULT_CONSISTENCY` | Consistency of a search that does not ask for one: `strong` (also search acknowledged but unindexed writes) or `eventual` (indexed segments only), #255. Unset: `strong`, except on a query pod without `KOSHA_INTERNAL_API_KEY`, which defaults to `eventual` | unset | enum |
 | `KOSHA_STRONG_PUBLICATION_WAIT_MS` | How long a strong search waits for the writer's unindexed tail and the node's manifest to agree on a version (a publication in flight) before it serves the published manifest and sets `diagnostics.consistency_fallback`, #690 | `2000` | u64 |
 | `KOSHA_TAIL_FETCH_TIMEOUT_MS` | Query pods: timeout of the fetch of the ingest pod's unindexed tail for a strong search (#255) | `10000` | ms |
-| `KOSHA_MAX_UNINDEXED_BYTES` | Per-namespace cap on acknowledged but unindexed writes; past it `/index` and `/replace` return 429 with `retry-after` (#255). `0` disables | `2147483648` (2 GiB) | bytes |
+| `KOSHA_MAX_UNINDEXED_BYTES` | Per-namespace cap on acknowledged but unindexed writes; past it `/index` and `/replace` return 429 with `retry-after` (#255), unless the write sets `"disable_backpressure": true` (#819). `0` disables | `2147483648` (2 GiB) | bytes |
 | `KOSHA_MAX_UNINDEXED_DOCS` | Per-namespace cap on unindexed documents, as above (#255) | unset | documents |
 
 ## Warmup

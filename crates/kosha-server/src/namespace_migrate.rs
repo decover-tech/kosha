@@ -2251,6 +2251,7 @@ mod tests {
         let state = AppState::with_options(dir.clone(), options(Controller::new()));
         for batch in [["d1", "d2", "d3"], ["d4", "d5", "d6"]] {
             let body = serde_json::to_vec(&kosha_core::IndexRequest {
+                disable_backpressure: false,
                 condition: None,
                 namespace: bare.clone(),
                 documents: batch

@@ -121,6 +121,7 @@ impl NativeNamespace {
     ) -> Result<ReplaceDocumentsResponse> {
         let body = ReplaceDocumentsBody {
             condition: None,
+            disable_backpressure: None,
             documents: docs,
         };
         self.do_request(Method::POST, "replace", Some(&body), opts)

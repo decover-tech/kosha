@@ -93,6 +93,7 @@ const (
 	V1FieldFieldTypeInteger  V1FieldFieldType = "Integer"
 	V1FieldFieldTypeKeyword  V1FieldFieldType = "Keyword"
 	V1FieldFieldTypeText     V1FieldFieldType = "Text"
+	V1FieldFieldTypeUuid     V1FieldFieldType = "Uuid"
 	V1FieldFieldTypeVector   V1FieldFieldType = "Vector"
 )
 
@@ -190,6 +191,10 @@ type KoshaServiceIndexDocumentsBody struct {
 	// `{"not_exists": true}` requires that no live document has the id.
 	Condition *V1WriteCondition `json:"condition,omitempty"`
 
+	// DisableBackpressure Skip the unindexed-backlog 429 (#819): for bulk loaders that accept
+	// eventual consistency. Body-size and storage limits still apply.
+	DisableBackpressure *bool `json:"disable_backpressure,omitempty"`
+
 	// Documents The documents, one per row. Required unless `columns` is given.
 	Documents *[]V1Document `json:"documents,omitempty"`
 
@@ -255,6 +260,9 @@ type KoshaServiceReplaceDocumentsBody struct {
 	// `{"not_exists": true}` requires that no live document has the id.
 	Condition *V1WriteCondition `json:"condition,omitempty"`
 
+	// DisableBackpressure eventual consistency. Body-size and storage limits still apply.
+	DisableBackpressure *bool `json:"disable_backpressure,omitempty"`
+
 	// Documents Full or partial documents, matched by `id`.
 	Documents []V1Document `json:"documents"`
 }
@@ -267,6 +275,11 @@ type KoshaServiceSearchBody struct {
 	Bm25Params *V1Bm25Params                      `json:"bm25_params,omitempty"`
 	Collapse   *V1CollapseSpec                    `json:"collapse,omitempty"`
 
+	// Compute Per-hit computed values on the returned page (#824), at most 256:
+	// `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+	// metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+	Compute *map[string]interface{} `json:"compute,omitempty"`
+
 	// Consistency Read-your-writes (#255): "strong" also scans the namespace's
 	// acknowledged-but-unindexed writes; "eventual" searches indexed segments
 	// only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself
@@ -275,6 +288,11 @@ type KoshaServiceSearchBody struct {
 
 	// ExactTotalHits Count every match instead of stopping at `total_hits_cap`.
 	ExactTotalHits *bool `json:"exact_total_hits,omitempty"`
+
+	// Explain Add the planner's decisions as `plan` to the response (#821): WAND vs
+	// exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+	// unchanged, and the answer is never served from the result cache.
+	Explain *bool `json:"explain,omitempty"`
 
 	// Fields Restrict query_text to these Text fields, each optionally boosted:
 	// ["title^2", "content"]. Empty = every Text field; "_all" names that
@@ -632,7 +650,8 @@ type V1Field struct {
 	// FieldType The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
 	// "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
 	// "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-	// [lon, lat]).
+	// [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
+	// a "Keyword").
 	FieldType V1FieldFieldType `json:"field_type"`
 	Name      string           `json:"name"`
 
@@ -643,7 +662,8 @@ type V1Field struct {
 // V1FieldFieldType The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
 // "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
 // "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-// [lon, lat]).
+// [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
+// a "Keyword").
 type V1FieldFieldType string
 
 // V1FieldSchema defines model for v1FieldSchema.
@@ -969,6 +989,9 @@ type V1NamespaceSchema struct {
 	// predates that, and its `indexed` flags are ignored. Clients may send
 	// it back; it has no effect on a request.
 	HonoursIndexed *bool `json:"honours_indexed,omitempty"`
+
+	// ReadOnly Refuse writes and deletes with 403 while reads keep working (#823).
+	ReadOnly *bool `json:"read_only,omitempty"`
 }
 
 // V1NamespaceSchemaDefaultOperator How query_text terms combine when a search names no `operator`:
@@ -1103,8 +1126,11 @@ type V1SchemaChange struct {
 
 // V1ScoredDocument defines model for v1ScoredDocument.
 type V1ScoredDocument struct {
-	DocId  *string    `json:"doc_id,omitempty"`
-	Fields *[]V1Field `json:"fields,omitempty"`
+	// Computed The request's `compute` values for this hit (#824); null when the hit
+	// has no vector of that name and width.
+	Computed *map[string]interface{} `json:"computed,omitempty"`
+	DocId    *string                 `json:"doc_id,omitempty"`
+	Fields   *[]V1Field              `json:"fields,omitempty"`
 
 	// FusedScore Reranked requests only: the first-stage (fused) score, and the
 	// provider's score (= score; unset when the rerank degraded).
@@ -1135,6 +1161,11 @@ type V1SearchRequest struct {
 	Bm25Params *V1Bm25Params                      `json:"bm25_params,omitempty"`
 	Collapse   *V1CollapseSpec                    `json:"collapse,omitempty"`
 
+	// Compute Per-hit computed values on the returned page (#824), at most 256:
+	// `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+	// metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+	Compute *map[string]interface{} `json:"compute,omitempty"`
+
 	// Consistency Read-your-writes (#255): "strong" also scans the namespace's
 	// acknowledged-but-unindexed writes; "eventual" searches indexed segments
 	// only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself
@@ -1143,6 +1174,11 @@ type V1SearchRequest struct {
 
 	// ExactTotalHits Count every match instead of stopping at `total_hits_cap`.
 	ExactTotalHits *bool `json:"exact_total_hits,omitempty"`
+
+	// Explain Add the planner's decisions as `plan` to the response (#821): WAND vs
+	// exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+	// unchanged, and the answer is never served from the result cache.
+	Explain *bool `json:"explain,omitempty"`
 
 	// Fields Restrict query_text to these Text fields, each optionally boosted:
 	// ["title^2", "content"]. Empty = every Text field; "_all" names that
@@ -1253,6 +1289,9 @@ type V1SearchResponse struct {
 
 	// KnnMode Filtered kNN: "ann", "exact" or "mixed".
 	KnnMode *V1SearchResponseKnnMode `json:"knn_mode,omitempty"`
+
+	// Plan `"explain": true` requests (#821).
+	Plan *map[string]interface{} `json:"plan,omitempty"`
 
 	// RerankDegraded Reranked requests only: true when the provider timed out or failed and
 	// results are in first-stage order.

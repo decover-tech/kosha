@@ -69,7 +69,7 @@ impl WriteMetrics {
         registry.register(
             "kosha_write_stage_seconds",
             "Time index requests spent in each stage of the write path: hydrate, \
-             lock_wait, wal_append, flush and publish, plus the total",
+             id_index, lock_wait, wal_append, flush and publish, plus the total",
             stages.clone(),
         );
         let lib_stages =
