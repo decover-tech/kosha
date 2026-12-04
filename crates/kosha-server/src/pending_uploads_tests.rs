@@ -30,18 +30,35 @@ fn flush(state: &AppState, ns: &NamespaceId, round: usize) {
     state.indexer.flush_namespace(ns).unwrap();
 }
 
-/// What boot hands `reconcile_boot_durability` for `ns`'s manifest.
-fn boot_segments(state: &AppState, ns: &NamespaceId) -> Vec<BootSegment> {
+/// `ns`'s committed segments: their `synced_segments` key and directory.
+fn boot_segments(state: &AppState, ns: &NamespaceId) -> Vec<(SyncedKey, String)> {
     let manifest = state.indexer.manifest_cloned(ns).unwrap();
     manifest
         .segments
         .iter()
-        .map(|e| BootSegment {
-            key: synced_key(&manifest, ns, &e.segment_id),
-            rel: manifest.segment_rel_dir(ns, &e.segment_id),
-            path: manifest.segment_dir(&state.data_dir, ns, &e.segment_id),
+        .map(|e| {
+            (
+                synced_key(&manifest, ns, &e.segment_id),
+                manifest.segment_rel_dir(ns, &e.segment_id),
+            )
         })
         .collect()
+}
+
+type SyncedKey = (NamespaceId, kosha_core::SegmentId);
+
+/// The boot restore of `ns` on a writer, journal-only or `full`.
+fn boot(state: &AppState, ns: &NamespaceId, full: bool) -> boot_restore::Restored {
+    let manifest = state.indexer.manifest_cloned(ns).unwrap();
+    boot_restore::BootRestore {
+        data_dir: &state.data_dir,
+        s3: state.s3_storage.as_ref(),
+        reconcile: true,
+        journal: &pending_uploads::PendingUploads::new(&state.data_dir),
+        full,
+        concurrency: 1,
+    }
+    .run(vec![(ns.clone(), manifest)])
 }
 
 fn s3_requests(s3: &FakeS3) -> usize {
@@ -120,41 +137,24 @@ fn a_clean_boot_makes_no_per_segment_s3_calls() {
     flush(&state, &ns, 0);
     flush(&state, &ns, 1);
     state.publish_namespace(&ns).unwrap();
-    let journal = pending_uploads::PendingUploads::new(&state.data_dir);
-    let segments = boot_segments(&state, &ns);
-    let keys: std::collections::HashSet<_> = segments.iter().map(|s| s.key.clone()).collect();
+    let keys: SyncedSegments = boot_segments(&state, &ns)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
     let before = s3_requests(&s3);
-    let mut synced = SyncedSegments::new();
-    let s3_storage = state.s3_storage.as_ref();
-    let reuploaded = reconcile_boot_durability(
-        s3_storage,
-        &state.data_dir,
-        &journal,
-        false,
-        segments,
-        &mut synced,
-    );
-    assert_eq!(reuploaded, 0);
+    let restored = boot(&state, &ns, false);
+    assert_eq!(restored.reconciled_missing, 0);
     assert_eq!(s3_requests(&s3), before, "no S3 request at boot");
-    assert_eq!(synced, keys, "every committed segment is synced");
+    assert_eq!(restored.synced, keys, "every committed segment is synced");
 
     let lists = s3.lists.lock().unwrap().len();
-    let mut synced = SyncedSegments::new();
-    let segments = boot_segments(&state, &ns);
-    reconcile_boot_durability(
-        s3_storage,
-        &state.data_dir,
-        &journal,
-        true,
-        segments,
-        &mut synced,
-    );
+    let restored = boot(&state, &ns, true);
     assert_eq!(
         s3.lists.lock().unwrap().len(),
         lists + keys.len(),
         "full checks each segment"
     );
-    assert_eq!(synced, keys);
+    assert_eq!(restored.synced, keys);
 }
 
 /// A crash after a segment was built but before its upload committed
@@ -168,16 +168,16 @@ fn a_crash_before_the_upload_committed_is_repaired_at_boot() {
     flush(&state, &ns, 1);
     state.publish_namespace(&ns).unwrap();
     let segments = boot_segments(&state, &ns);
-    let lost = &segments[0];
-    std::fs::remove_dir_all(s3.root.join(&lost.rel)).unwrap();
-    assert!(!committed_in_bucket(&s3, &lost.rel));
+    let (lost_key, lost_rel) = segments[0].clone();
+    std::fs::remove_dir_all(s3.root.join(&lost_rel)).unwrap();
+    assert!(!committed_in_bucket(&s3, &lost_rel));
     let journal = pending_uploads::PendingUploads::new(&state.data_dir);
     journal
         .record(&[
             pending_uploads::PendingUpload {
-                namespace: lost.key.0.clone(),
-                segment: lost.key.1.clone(),
-                rel_dir: lost.rel.clone(),
+                namespace: lost_key.0.clone(),
+                segment: lost_key.1.clone(),
+                rel_dir: lost_rel.clone(),
             },
             pending_uploads::PendingUpload {
                 namespace: ns.clone(),
@@ -193,19 +193,10 @@ fn a_crash_before_the_upload_committed_is_repaired_at_boot() {
         2,
         "the journal survives the restart"
     );
-    let lost_rel = lost.rel.clone();
-    let keys: std::collections::HashSet<_> = segments.iter().map(|s| s.key.clone()).collect();
+    let keys: SyncedSegments = segments.into_iter().map(|(key, _)| key).collect();
     let lists = s3.lists.lock().unwrap().len();
-    let mut synced = SyncedSegments::new();
-    let reuploaded = reconcile_boot_durability(
-        state.s3_storage.as_ref(),
-        &state.data_dir,
-        &journal,
-        false,
-        segments,
-        &mut synced,
-    );
-    assert_eq!(reuploaded, 1);
+    let restored = boot(&state, &ns, false);
+    assert_eq!(restored.reconciled_missing, 1);
     assert!(committed_in_bucket(&s3, &lost_rel), "re-uploaded");
     assert_eq!(
         s3.lists.lock().unwrap().len(),
@@ -213,5 +204,5 @@ fn a_crash_before_the_upload_committed_is_repaired_at_boot() {
         "only the journaled segment checked"
     );
     assert!(journal.entries().is_empty());
-    assert_eq!(synced, keys);
+    assert_eq!(restored.synced, keys);
 }

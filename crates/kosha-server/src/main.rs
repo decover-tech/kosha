@@ -48,6 +48,9 @@ mod api_spec_tests;
 mod auth;
 mod authz;
 mod bg_flush;
+mod boot_restore;
+#[cfg(all(test, feature = "s3"))]
+mod boot_restore_tests;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
@@ -1564,74 +1567,6 @@ impl BootDurabilitySweep {
     }
 }
 
-/// A segment a committed manifest names, for the boot durability check.
-#[cfg(feature = "s3")]
-struct BootSegment {
-    key: (NamespaceId, kosha_core::SegmentId),
-    /// Segment directory relative to `data_dir` (and the S3 prefix).
-    rel: String,
-    path: PathBuf,
-}
-
-/// Seed `synced` with every committed segment, checking in S3 (and
-/// re-uploading from local disk when it is not durable) only those the
-/// pending-upload journal lists, or all of them when `full` (#857).
-/// Journal entries no committed manifest names are dropped: segment GC
-/// removes their prefix after `KOSHA_GC_ORPHAN_GRACE`. Returns how many
-/// segments were re-uploaded.
-#[cfg(feature = "s3")]
-fn reconcile_boot_durability(
-    s3: Option<&s3_storage::S3Storage>,
-    data_dir: &Path,
-    journal: &pending_uploads::PendingUploads,
-    full: bool,
-    segments: Vec<BootSegment>,
-    synced: &mut SyncedSegments,
-) -> usize {
-    let Some(s3) = s3 else {
-        return 0;
-    };
-    let referenced: std::collections::HashSet<_> = segments.iter().map(|s| &s.key).collect();
-    let mut pending = std::collections::HashSet::new();
-    for entry in journal.entries() {
-        let key = (entry.namespace, entry.segment);
-        if referenced.contains(&key) {
-            pending.insert(key);
-        } else {
-            journal.confirm(&key.0, &key.1);
-        }
-    }
-    let mut reconciled = 0;
-    for segment in segments {
-        if synced.contains(&segment.key) {
-            continue;
-        }
-        if !full && !pending.contains(&segment.key) {
-            synced.insert(segment.key);
-            continue;
-        }
-        let rel = &segment.rel;
-        let durability = s3.segment_durability(rel);
-        if !durability.is_durable() {
-            if let Err(e) = sync_segment_dir_to_s3(s3, data_dir, &segment.path) {
-                eprintln!(
-                    "WARN: reconciliation found segment {rel} not durable in S3 \
-                     ({durability:?}) and could not re-upload it ({e}) — data loss unless \
-                     another copy exists"
-                );
-                continue;
-            }
-            reconciled += 1;
-            println!(
-                "reconciliation: re-uploaded segment not durable in S3 ({durability:?}): {rel}"
-            );
-        }
-        journal.confirm(&segment.key.0, &segment.key.1);
-        synced.insert(segment.key);
-    }
-    reconciled
-}
-
 /// Files one background eviction pass removes (#854).
 const CACHE_EVICTOR_PASS_FILES: u64 = 64;
 /// Pause between background eviction passes while over budget.
@@ -2090,6 +2025,8 @@ struct StateOptions {
     billing: Option<billing::Billing>,
     /// Disk cache bound instead of `KOSHA_CACHE_MAX_BYTES`.
     cache_max_bytes: Option<u64>,
+    /// Boot restore threads instead of `KOSHA_BOOT_RESTORE_CONCURRENCY`.
+    boot_restore_concurrency: Option<usize>,
 }
 
 fn fatal(message: &str) -> ! {
@@ -2578,79 +2515,79 @@ impl AppState {
         // calls per segment to every query-pod boot/HPA scale-out, which
         // would work directly against the "gate readiness on actual
         // warmth" goal.
+        //
+        // The durability reconciliation on a writing role (journal entries
+        // only by default, #857) runs on `KOSHA_BOOT_RESTORE_CONCURRENCY`
+        // threads (#847); see `boot_restore`. Deletion vectors are not read
+        // at boot: each namespace loads them on first use (#858).
         #[cfg(feature = "s3")]
         let is_ingest_role = role.accepts_writes();
-        #[cfg(feature = "s3")]
-        let mut synced_segments = std::collections::HashSet::new();
-        let mut restored = 0usize;
-        let mut restored_segments = 0usize;
-        #[cfg(feature = "s3")]
-        let mut boot_segments = Vec::new();
-        #[cfg(feature = "s3")]
-        let mut boot_deletion_objects: Vec<String> = Vec::new();
         #[cfg(feature = "s3")]
         let boot_durability_sweep = BootDurabilitySweep::from_env();
         #[cfg(feature = "s3")]
         let pending_uploads = pending_uploads::PendingUploads::new(&data_dir);
-        for ns in control_store.list_namespaces() {
-            if let Some(manifest) = control_store.manifest_cloned(&ns) {
-                if !manifest.segments.is_empty() {
-                    restored_segments += manifest.segments.len();
-
-                    // Every segment a committed manifest names was uploaded,
-                    // `_COMMIT` last, before that manifest was committed, so
-                    // it is synced without asking S3. Only the ones the
-                    // pending-upload journal still lists (an upload this node
-                    // started and never saw commit) get a ground-truth check
-                    // (#857); `KOSHA_BOOT_DURABILITY_SWEEP=full` checks all.
-                    // A branch's inherited segment is checked (and keyed)
-                    // where it lives (#208). Query pods never upload, so
-                    // they need no `synced_segments` at all.
-                    #[cfg(feature = "s3")]
-                    if is_ingest_role || role == role::Role::Indexer {
-                        for entry in &manifest.segments {
-                            boot_segments.push(BootSegment {
-                                key: synced_key(&manifest, &ns, &entry.segment_id),
-                                rel: manifest.segment_rel_dir(&ns, &entry.segment_id),
-                                path: manifest.segment_dir(&data_dir, &ns, &entry.segment_id),
-                            });
-                        }
-                    }
-                }
-                // A committed manifest's deletion objects were uploaded
-                // before it was (#857), so the next publish skips them.
-                #[cfg(feature = "s3")]
-                if role.accepts_writes() || role == role::Role::Indexer {
-                    for (segment, vector) in &manifest.deletion_vectors {
-                        if !vector.is_inherited(&ns) {
-                            if let Ok(path) = vector.path(&ns, segment) {
-                                boot_deletion_objects.push(path);
-                            }
-                        }
-                    }
-                    if let Some(path) = manifest
-                        .deletion_snapshot
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.path(&ns).ok())
-                    {
-                        boot_deletion_objects.push(path);
-                    }
-                }
-                // Deletes load on the namespace's first use (#858): boot
-                // reads nothing per namespace beyond its manifest.
-                indexer.restore_manifest_unloaded(ns, manifest);
-                restored += 1;
-            }
+        let namespaces: Vec<(NamespaceId, kosha_core::Manifest)> = control_store
+            .list_namespaces()
+            .into_iter()
+            .filter_map(|ns| control_store.manifest_cloned(&ns).map(|m| (ns, m)))
+            .collect();
+        let boot = boot_restore::BootRestore {
+            data_dir: &data_dir,
+            #[cfg(feature = "s3")]
+            s3: s3_storage.as_ref(),
+            #[cfg(feature = "s3")]
+            reconcile: is_ingest_role,
+            #[cfg(feature = "s3")]
+            journal: &pending_uploads,
+            #[cfg(feature = "s3")]
+            full: boot_durability_sweep == BootDurabilitySweep::Full,
+            concurrency: options
+                .boot_restore_concurrency
+                .unwrap_or_else(boot_restore::concurrency_from_env),
         }
+        .run(namespaces);
+        let restored_segments = boot.segments;
         #[cfg(feature = "s3")]
-        let reconciled_missing = reconcile_boot_durability(
-            s3_storage.as_ref(),
-            &data_dir,
-            &pending_uploads,
-            boot_durability_sweep == BootDurabilitySweep::Full && is_ingest_role,
-            boot_segments,
-            &mut synced_segments,
-        );
+        let mut synced_segments = boot.synced;
+        #[cfg(feature = "s3")]
+        let reconciled_missing = boot.reconciled_missing;
+        let mut restored = 0usize;
+        #[cfg(feature = "s3")]
+        let mut boot_deletion_objects: Vec<String> = Vec::new();
+        for (ns, manifest) in boot.manifests {
+            // An indexer publishes compactions over manifests the ingest
+            // writer committed: their segments are durable by the publish
+            // protocol, and reconciling them is the ingest pod's job.
+            #[cfg(feature = "s3")]
+            if role == role::Role::Indexer {
+                for entry in &manifest.segments {
+                    synced_segments.insert(synced_key(&manifest, &ns, &entry.segment_id));
+                }
+            }
+            // A committed manifest's deletion objects were uploaded before
+            // it was (#857), so the next publish skips them.
+            #[cfg(feature = "s3")]
+            if role.accepts_writes() || role == role::Role::Indexer {
+                for (segment, vector) in &manifest.deletion_vectors {
+                    if !vector.is_inherited(&ns) {
+                        if let Ok(path) = vector.path(&ns, segment) {
+                            boot_deletion_objects.push(path);
+                        }
+                    }
+                }
+                if let Some(path) = manifest
+                    .deletion_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.path(&ns).ok())
+                {
+                    boot_deletion_objects.push(path);
+                }
+            }
+            // Deletes load on the namespace's first use (#858): boot reads
+            // nothing per namespace beyond its manifest.
+            indexer.restore_manifest_unloaded(ns, manifest);
+            restored += 1;
+        }
         #[cfg(feature = "s3")]
         let synced_segments = Arc::new(Mutex::new(synced_segments));
         // #854: on a role that writes segments, a local file whose segment
