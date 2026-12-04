@@ -79,6 +79,7 @@ mod hydration_budget;
 mod id_index_fetch_tests;
 mod ingest_stats;
 mod internal_tls;
+mod ip_allowlist;
 mod mailer;
 mod manifest_follow;
 mod memory;
@@ -8218,6 +8219,25 @@ fn dispatch_request(state: &AppState, request: http::Request) -> http::Response 
         tenant_key,
         acting_for,
     } = request_caller(state, &headers, &mut request_line, &body);
+    // Client IP allowlists (#812) bind tenant keys, not admin credentials.
+    if let (Some(principal), None) = (&tenant_key, &acting_for) {
+        if let Err(response) = ip_allowlist::check(
+            &state.orgs,
+            &principal.tenant,
+            principal.key_id.as_deref(),
+            &headers,
+        ) {
+            let response = http::Response::from_raw(response);
+            log_request(
+                &request_line,
+                &principal.tenant,
+                body.len(),
+                &response,
+                started,
+            );
+            return response;
+        }
+    }
     // The key's grant, for the handlers that narrow their answer to it
     // (namespace listing, `/v1/api-keys`): `authz::current_principal`.
     let response = authz::with_principal(tenant_key, || {
@@ -9300,10 +9320,16 @@ fn forward_to_ingest(
         if k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("content-length")
             || k.eq_ignore_ascii_case("x-request-id")
+            || k.eq_ignore_ascii_case("x-forwarded-for")
         {
             continue;
         }
         req = req.header(k, v);
+    }
+    // The client's address as this pod resolved it, for ingest's IP
+    // allowlist check (#812); ingest believes it when it trusts this pod.
+    if let Some(client) = ip_allowlist::forwarded_client(headers) {
+        req = req.header("x-forwarded-for", client.to_string());
     }
     req = req.header("x-request-id", api_error::current_request_id());
     if !body.is_empty() {
@@ -12724,11 +12750,124 @@ fn handle_index_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppS
         Ok(v) => v,
         Err(_) => body_val_fallback(body),
     };
+    let body_val = match columns_to_documents(body_val) {
+        Ok(v) => v,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
     let modified_body = match scope_body_to_namespace(body_val, &scoped_ns) {
         Ok(b) => b,
         Err(resp) => return resp,
     };
     handle_index(&modified_body, state)
+}
+
+/// Column-oriented upserts (G04, #811): `{"columns": {"id": [..], "f":
+/// [..]}, "types": {"f": "Text"}}` is rewritten to the equivalent
+/// `documents` rows, so everything after parsing is the row path. A `null`
+/// cell leaves that field out of its document. A body without `columns`
+/// is returned unchanged.
+/// Upper bound on the row form of a columnar upsert (see
+/// [`columns_to_documents`]).
+const COLUMNAR_EXPANDED_MAX_BYTES: usize = 64 << 20;
+const COLUMNAR_CELL_OVERHEAD: usize = 48;
+
+fn columns_to_documents(mut body: serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    let Some(obj) = body.as_object_mut() else {
+        return Ok(body);
+    };
+    let Some(columns) = obj.remove("columns") else {
+        return Ok(body);
+    };
+    if obj.contains_key("documents") {
+        return Err("give either `documents` or `columns`, not both".into());
+    }
+    let types = obj.remove("types").unwrap_or(Value::Null);
+    let Value::Object(columns) = columns else {
+        return Err("`columns` must be an object of field name to value array".into());
+    };
+    let types = match types {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(types) => types,
+        _ => return Err("`types` must be an object of field name to type".into()),
+    };
+    let Some(Value::Array(ids)) = columns.get("id") else {
+        return Err("`columns` must have an `id` array".into());
+    };
+    let rows = ids.len();
+    let mut seen = std::collections::HashSet::with_capacity(rows);
+    for id in ids {
+        match id.as_str() {
+            Some(id) if !id.is_empty() => {
+                if !seen.insert(id) {
+                    return Err(format!("duplicate id {id:?} in `columns`"));
+                }
+            }
+            _ => return Err("every `columns.id` must be a non-empty string".into()),
+        }
+    }
+    let mut fields = Vec::new();
+    for (name, values) in &columns {
+        if name == "id" {
+            continue;
+        }
+        let Value::Array(values) = values else {
+            return Err(format!("column {name:?} must be an array"));
+        };
+        if values.len() != rows {
+            return Err(format!(
+                "column {name:?} has {} values, `id` has {rows}",
+                values.len()
+            ));
+        }
+        let Some(field_type) = types.get(name).and_then(Value::as_str) else {
+            return Err(format!("column {name:?} needs a type in `types`"));
+        };
+        fields.push((name, field_type, values));
+    }
+    if let Some(name) = types.keys().find(|name| !columns.contains_key(*name)) {
+        return Err(format!("`types` names {name:?}, which is not a column"));
+    }
+    // Each cell becomes an object repeating its column's name and type, so
+    // a body under the request limit could expand many times over; bound
+    // the rows before building them.
+    let expanded: usize = fields
+        .iter()
+        .map(|(name, field_type, values)| {
+            let overhead = name.len() + field_type.len() + COLUMNAR_CELL_OVERHEAD;
+            values
+                .iter()
+                .filter(|v| !v.is_null())
+                .map(|v| overhead + v.as_str().map_or(16, str::len))
+                .sum::<usize>()
+        })
+        .sum();
+    if expanded > COLUMNAR_EXPANDED_MAX_BYTES {
+        return Err(format!(
+            "`columns` expands to about {expanded} bytes of documents, over the \
+             {COLUMNAR_EXPANDED_MAX_BYTES}-byte limit; split the request"
+        ));
+    }
+    let documents: Vec<Value> = (0..rows)
+        .map(|row| {
+            let fields: Vec<Value> = fields
+                .iter()
+                .filter_map(|(name, field_type, values)| {
+                    let value = match &values[row] {
+                        Value::Null => return None,
+                        Value::String(v) => v.clone(),
+                        other => other.to_string(),
+                    };
+                    Some(
+                        serde_json::json!({"name": name, "field_type": field_type, "value": value}),
+                    )
+                })
+                .collect();
+            serde_json::json!({"id": ids[row], "fields": fields})
+        })
+        .collect();
+    obj.insert("documents".into(), Value::Array(documents));
+    Ok(body)
 }
 
 /// `POST /v1/namespaces/{ns}/replace` (#350): the `/v1` form of legacy
@@ -27333,6 +27472,109 @@ mod tests {
             Ok(serde_json::from_str(body).unwrap())
         }));
         (ingest, query)
+    }
+
+    #[test]
+    fn columnar_upsert_bounds_expansion() {
+        let rows = 70_000;
+        let name = "n".repeat(1_000);
+        let body = serde_json::json!({
+            "columns": {
+                "id": (0..rows).map(|i| i.to_string()).collect::<Vec<_>>(),
+                name.clone(): vec![0; rows],
+            },
+            "types": {name: "Integer"},
+        });
+        let err = columns_to_documents(body).unwrap_err();
+        assert!(err.contains("split the request"), "{err}");
+    }
+
+    #[test]
+    fn columnar_upsert_transposes_to_rows() {
+        let columnar = serde_json::json!({
+            "columns": {
+                "id": ["a", "b"],
+                "title": ["hello", null],
+                "year": [2020, 2021],
+                "emb": [[0.5, 1.0], [1.0, 0.5]]
+            },
+            "types": {"title": "Text", "year": "Integer", "emb": "Vector"},
+            "condition": {"not_exists": true}
+        });
+        let rows = columns_to_documents(columnar).unwrap();
+        assert_eq!(
+            rows,
+            serde_json::json!({
+                "condition": {"not_exists": true},
+                "documents": [
+                    {"id": "a", "fields": [
+                        {"name": "emb", "field_type": "Vector", "value": "[0.5,1.0]"},
+                        {"name": "title", "field_type": "Text", "value": "hello"},
+                        {"name": "year", "field_type": "Integer", "value": "2020"}
+                    ]},
+                    {"id": "b", "fields": [
+                        {"name": "emb", "field_type": "Vector", "value": "[1.0,0.5]"},
+                        {"name": "year", "field_type": "Integer", "value": "2021"}
+                    ]}
+                ]
+            })
+        );
+        // Row bodies pass through untouched.
+        let row = serde_json::json!({"documents": []});
+        assert_eq!(columns_to_documents(row.clone()).unwrap(), row);
+        for (bad, why) in [
+            (
+                serde_json::json!({"columns": {"id": ["a"], "t": ["x", "y"]}, "types": {"t": "Text"}}),
+                "has 2 values",
+            ),
+            (
+                serde_json::json!({"columns": {"id": ["a", "a"]}}),
+                "duplicate id",
+            ),
+            (
+                serde_json::json!({"columns": {"id": ["a"], "t": ["x"]}}),
+                "needs a type",
+            ),
+            (
+                serde_json::json!({"columns": {"t": ["x"]}, "types": {"t": "Text"}}),
+                "`id` array",
+            ),
+            (
+                serde_json::json!({"columns": {"id": [1]}}),
+                "non-empty string",
+            ),
+            (
+                serde_json::json!({"columns": {"id": ["a"]}, "types": {"t": "Text"}}),
+                "not a column",
+            ),
+            (
+                serde_json::json!({"columns": {"id": ["a"]}, "documents": []}),
+                "not both",
+            ),
+            (
+                serde_json::json!({"columns": {"id": ["a"], "t": "x"}, "types": {"t": "Text"}}),
+                "must be an array",
+            ),
+        ] {
+            let err = columns_to_documents(bad.clone()).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn columnar_upsert_indexes_like_rows() {
+        let state = test_state();
+        let columnar = serde_json::json!({
+            "columns": {"id": ["a", "b"], "text": ["hello world", "goodbye"]},
+            "types": {"text": "Text"}
+        });
+        let response = handle_index_with_ns("cols", "t", columnar.to_string().as_bytes(), &state);
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("\"indexed_count\":2"), "{response}");
+        let bad =
+            serde_json::json!({"columns": {"id": ["a"], "text": []}, "types": {"text": "Text"}});
+        let response = handle_index_with_ns("cols", "t", bad.to_string().as_bytes(), &state);
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
     }
 
     fn ryw_doc(id: &str, text: &str, status: &str) -> Document {
