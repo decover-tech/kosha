@@ -264,6 +264,7 @@ fn run_multi_ns_increment(
         max_delay: Duration::from_millis(2),
         max_bytes: cfg.wal_group_bytes,
         compression: cfg.compression,
+        ..GroupCommitConfig::default()
     };
     let indexer = Arc::new(
         Indexer::with_wal_stores_and_config(dir.clone(), stores.clone(), wal_cfg)
@@ -370,6 +371,8 @@ fn run_multi_ns_increment(
 
     if let Some(drain_workers) = measure_drain {
         let dir_idx = temp_dir(&format!("{}-drain", cfg.label));
+        // Readers stop at the WAL frontier, which advances in the background.
+        indexer.sync_wal_frontier().unwrap();
         let drain_start = Instant::now();
         if drain_workers == 1 && cfg.stripes == 1 {
             let reader = WalReader::open(Arc::clone(&stores[0])).unwrap().unwrap();
@@ -449,6 +452,7 @@ fn bench_flushed_update_compare(
         max_delay: Duration::from_millis(2),
         max_bytes: 16 * 1024 * 1024,
         compression,
+        ..GroupCommitConfig::default()
     };
     let indexer = Arc::new(
         Indexer::with_wal_stores_and_config(dir.clone(), vec![store], wal_cfg)

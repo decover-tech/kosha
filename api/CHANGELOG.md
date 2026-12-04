@@ -7,6 +7,66 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.9.0]
+
+Phase T OpenSearch application compatibility, continued.
+
+### Added
+
+- The `spans` filter clause: positional span queries (`term`, `match`,
+  `prefix`, `wildcard`, `near`, `or`, `not`, `first`) over a text field's
+  positions, OpenSearch's `span_*` and `intervals` queries (#716).
+- The `nested` filter clause, `{"nested": {"path": ..., "query": ...}}`:
+  one element of the object array at `path` has to pass the whole inner
+  filter, OpenSearch's `nested` query (#717).
+- The `nested` aggregation, `{"nested": {"path": ...}, "aggs": {...}}`,
+  running any aggregation over the elements of the object arrays at
+  `path`, and `reverse_nested` (`{}`) inside it, counting root documents
+  (#717).
+- `POST /v1/namespaces/{namespace}/update` (`UpdateDocuments`): update
+  documents by id with a script (a sandboxed Painless subset) or a partial
+  `doc`, with `upsert`, `scripted_upsert` and `doc_as_upsert`, executed on
+  the server in one all-or-nothing write; `ctx.op = 'noop'` writes nothing
+  (#719).
+- OpenSearch-shaped search routes outside `/v1`: `GET|POST
+  /opensearch/{index}/_search`, `_count` and `_msearch`, and `GET /opensearch`
+  (cluster info). They take OpenSearch request bodies and answer OpenSearch
+  responses, so a stock client works with `url_prefix="opensearch"`. The API
+  key may be sent as the HTTP Basic password (#722).
+- OpenSearch-shaped document routes: `PUT|POST /opensearch/{index}/_doc[/{id}]`,
+  `PUT|POST /opensearch/{index}/_create/{id}`, `GET|HEAD|DELETE
+  /opensearch/{index}/_doc/{id}`, `POST /opensearch/{index}/_update/{id}`,
+  `GET|POST /opensearch[/{index}]/_mget`, `POST /opensearch[/{index}]/_bulk`
+  and `POST /opensearch[/{index}]/_refresh`, answered as OpenSearch does
+  (`created` / `updated` / `deleted`, 404 for a missing document, 409 for an
+  existing `_create` id, per-item `_bulk` statuses) (#722).
+- `source_includes` / `source_excludes` entries may use `*` wildcards
+  (`meta.*`, `*_at`), as OpenSearch `_source` filters do; before, they matched
+  field names literally (#722).
+- OpenSearch-shaped index routes: `PUT|HEAD|GET|DELETE /opensearch/{index}`,
+  `GET|PUT /opensearch/{index}/_mapping`, `GET|PUT /opensearch/{index}/_settings`,
+  `POST /opensearch[/{index}]/_flush`, `POST /opensearch/{index}/_open|_close`
+  and `HEAD /opensearch/{index}/_doc/{id}`. `mappings` become the namespace
+  schema as `KoshaClient`'s `indices.create` builds it; an existing index is
+  400 `resource_already_exists_exception`; put-mapping and analysis settings
+  are answered `acknowledged: false` (not applied); open/close are no-ops.
+  Creating, deleting and changing an index needs the admin scope, as
+  `POST /v1/namespaces` does (#722).
+- OpenSearch-shaped `POST /opensearch/{index}/_delete_by_query`,
+  `POST /opensearch/{index}/_update_by_query` and `GET /opensearch/_tasks/{id}`.
+  A delete needs a query that translates as a filter; an update runs its
+  script on the server in batches of 1,000 over a snapshot of the matches.
+  `wait_for_completion=false` answers once the update has run, with a task
+  id whose result `_tasks` returns from the writer pod. `max_docs`, `routing`
+  and `slices` are refused (#722).
+- OpenSearch-shaped scroll and point in time: `_search?scroll=`,
+  `POST`/`DELETE /opensearch/_search/scroll`,
+  `POST /opensearch/{index}/_search/point_in_time`, a `pit` search on
+  `POST /opensearch/_search`, and `DELETE /opensearch/_search/point_in_time`
+  (and `/_all`). The id carries the cursor, so it works on any server until
+  its keep-alive (at most `1d`) runs out. Pages see writes made since the
+  cursor opened, and clearing an id does not revoke it (#722).
+
 ## [1.8.1]
 
 ### Changed

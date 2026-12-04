@@ -73,6 +73,7 @@ fn build(root: &Path, ns: &NamespaceId, sizes: &[usize]) -> Manifest {
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         branch: None,
         schema: None,
         retired: Default::default(),

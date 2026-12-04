@@ -2228,6 +2228,7 @@ mod tests {
         };
         let flushed = writer.append(&ns("other"), &[doc("a")]).unwrap();
         let tail = writer.append(&ns("corpus"), &[doc("b")]).unwrap();
+        writer.sync_frontier().unwrap();
         let mut manifest = manifest_with(1, &[]);
         manifest.wal_origin = Some(writer.origin().to_owned());
         backend.before_next_group_get(move || writer.clear_through(&ns("other"), flushed).unwrap());
@@ -2238,14 +2239,9 @@ mod tests {
                 high: tail
             }
         );
-        assert_eq!(
-            backend
-                .keys()
-                .iter()
-                .filter(|k| k.ends_with(".bin"))
-                .count(),
-            1
-        );
+        let keys = backend.keys();
+        assert!(!keys.contains(&format!("_wal/ingest-0/{flushed:020}.bin")));
+        assert!(keys.contains(&format!("_wal/ingest-0/{tail:020}.bin")));
     }
 
     /// The whole flow over the local data directory, with an in-memory

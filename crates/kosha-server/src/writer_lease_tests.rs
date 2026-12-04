@@ -830,9 +830,13 @@ fn wal_indexer_turns_durable_wal_into_segments_and_ingest_reclaims_wal() {
         "WAL-only ingest does not flush segments locally"
     );
     assert!(
-        backend.keys().iter().any(|k| k.ends_with(".bin")),
+        backend
+            .keys()
+            .iter()
+            .any(|k| kosha_write::object_wal::is_group_object(k)),
         "write is durable in the object WAL"
     );
+    ingest.indexer.sync_wal_frontier().unwrap();
 
     // Indexer consumes the WAL tail under a writer lease and commits.
     let report = wal_indexer::run_wal_indexer_tick(&indexer);
@@ -855,7 +859,10 @@ fn wal_indexer_turns_durable_wal_into_segments_and_ingest_reclaims_wal() {
     // the WAL object covered by the indexer's published checkpoint.
     ingest.run_manifest_refresh_tick();
     assert!(
-        !backend.keys().iter().any(|k| k.ends_with(".bin")),
+        !backend
+            .keys()
+            .iter()
+            .any(|k| kosha_write::object_wal::is_group_object(k)),
         "covered WAL objects reclaimed after indexer commit: {:?}",
         backend.keys()
     );
@@ -899,6 +906,7 @@ fn an_object_reclaimed_mid_scan_does_not_cost_another_indexer_its_tick() {
     );
 
     assert_eq!(status(&write(&ingest, &["a"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
     let first = wal_indexer::run_wal_indexer_tick(&indexer_a);
     assert_eq!((first.indexed_namespaces, first.errors), (1, 0));
     let covered = backend
@@ -914,6 +922,7 @@ fn an_object_reclaimed_mid_scan_does_not_cost_another_indexer_its_tick() {
         status(&call(&ingest, "POST /v1/namespaces/other/documents", other)),
         200
     );
+    ingest.indexer.sync_wal_frontier().unwrap();
 
     let reclaimer = Arc::clone(&ingest);
     backend.before_next_group_get(move || reclaimer.run_manifest_refresh_tick());
@@ -973,6 +982,7 @@ fn wal_indexer_killed_mid_build_loses_no_acknowledged_writes_and_replacement_fen
     );
 
     assert_eq!(status(&write(&ingest, &["a", "b", "c"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
 
     // Indexer A acquires the writer lease, reads the WAL, and builds the
     // segment locally — then stalls/dies before publishing the manifest.

@@ -142,6 +142,14 @@ const (
 	V1SearchResponseTotalHitsRelationGte V1SearchResponseTotalHitsRelation = "gte"
 )
 
+// Defines values for V1UpdateItemResultStatus.
+const (
+	V1UpdateItemResultStatusCreated  V1UpdateItemResultStatus = "created"
+	V1UpdateItemResultStatusNoop     V1UpdateItemResultStatus = "noop"
+	V1UpdateItemResultStatusNotFound V1UpdateItemResultStatus = "not_found"
+	V1UpdateItemResultStatusUpdated  V1UpdateItemResultStatus = "updated"
+)
+
 // Defines values for V1WriteConditionOp.
 const (
 	V1WriteConditionOpEq  V1WriteConditionOp = "eq"
@@ -381,6 +389,23 @@ type KoshaServiceSearchBodyMode string
 // (any term matches; more matching terms rank higher). Unset uses the
 // namespace schema's `default_operator`, else "and".
 type KoshaServiceSearchBodyOperator string
+
+// KoshaServiceUpdateDocumentsBody defines model for KoshaServiceUpdateDocumentsBody.
+type KoshaServiceUpdateDocumentsBody struct {
+	// Doc A partial document merged onto the stored one (objects merge by key).
+	Doc *map[string]interface{} `json:"doc,omitempty"`
+
+	// DocAsUpsert Insert `doc` when an id is not stored.
+	DocAsUpsert *bool           `json:"doc_as_upsert,omitempty"`
+	Ids         []string        `json:"ids"`
+	Script      *V1UpdateScript `json:"script,omitempty"`
+
+	// ScriptedUpsert Run the script on `upsert` (or `{}`) when an id is not stored.
+	ScriptedUpsert *bool `json:"scripted_upsert,omitempty"`
+
+	// Upsert The document to insert when an id is not stored.
+	Upsert *map[string]interface{} `json:"upsert,omitempty"`
+}
 
 // ProtobufNullValue `NullValue` is a singleton enumeration to represent the null value for the
 // `Value` type union.
@@ -1321,6 +1346,37 @@ type V1ShardStats struct {
 	Shard           *int64 `json:"shard,omitempty"`
 }
 
+// V1UpdateDocumentsResponse defines model for v1UpdateDocumentsResponse.
+type V1UpdateDocumentsResponse struct {
+	Created   *int64  `json:"created,omitempty"`
+	Namespace *string `json:"namespace,omitempty"`
+	Noop      *int64  `json:"noop,omitempty"`
+	NotFound  *int64  `json:"not_found,omitempty"`
+
+	// Results Each id, in request order.
+	Results *[]V1UpdateItemResult `json:"results,omitempty"`
+	Updated *int64                `json:"updated,omitempty"`
+}
+
+// V1UpdateItemResult defines model for v1UpdateItemResult.
+type V1UpdateItemResult struct {
+	Id     *string                   `json:"id,omitempty"`
+	Status *V1UpdateItemResultStatus `json:"status,omitempty"`
+}
+
+// V1UpdateItemResultStatus defines model for V1UpdateItemResult.Status.
+type V1UpdateItemResultStatus string
+
+// V1UpdateScript defines model for v1UpdateScript.
+type V1UpdateScript struct {
+	// Lang Only `painless`.
+	Lang   *string                 `json:"lang,omitempty"`
+	Params *map[string]interface{} `json:"params,omitempty"`
+
+	// Source Painless (the supported subset) source.
+	Source string `json:"source"`
+}
+
 // V1WhoAmIKey defines model for v1WhoAmIKey.
 type V1WhoAmIKey struct {
 	Description *string `json:"description,omitempty"`
@@ -1488,3 +1544,6 @@ type KoshaServiceSearchJSONRequestBody = KoshaServiceSearchBody
 
 // KoshaServicePutShardsJSONRequestBody defines body for KoshaServicePutShards for application/json ContentType.
 type KoshaServicePutShardsJSONRequestBody = KoshaServicePutShardsBody
+
+// KoshaServiceUpdateDocumentsJSONRequestBody defines body for KoshaServiceUpdateDocuments for application/json ContentType.
+type KoshaServiceUpdateDocumentsJSONRequestBody = KoshaServiceUpdateDocumentsBody

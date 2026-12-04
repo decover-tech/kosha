@@ -22,6 +22,7 @@ pub use histogram::{
 };
 pub mod docset;
 pub mod nested;
+pub mod painless;
 pub mod sharding;
 pub mod tenancy;
 pub use analysis::{
@@ -791,6 +792,16 @@ pub enum FilterClause {
     ContainsTokenSequence {
         contains_token_sequence: ContainsTokenSequenceFilter,
     },
+    /// A `Text` field holds tokens at positions that satisfy a span query
+    /// (#716). See [`SpansFilter`].
+    Spans {
+        spans: SpansFilter,
+    },
+    /// One element of an array of objects passes a clause (#717). See
+    /// [`NestedFilter`].
+    Nested {
+        nested: NestedFilter,
+    },
 }
 
 /// Whether a [`ContainsTokensFilter`] needs every token or any one of them.
@@ -872,6 +883,201 @@ pub struct ContainsTokenSequenceFilter {
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
+}
+
+/// Body of a `spans` clause (#716): the document's `field` holds tokens
+/// at positions that satisfy `query`, OpenSearch's `span_*` and
+/// `intervals` queries as a filter.
+///
+/// ```json
+/// {"spans": {"field": "body", "query": {"near": {
+///     "clauses": [{"term": "breach"}, {"prefix": {"value": "contract"}}],
+///     "slop": 3, "in_order": true}}}}
+/// ```
+///
+/// A span is a run of positions. `term`, `prefix` and `wildcard` match
+/// indexed terms without analysis, one position each; `match` is text
+/// run through the field's analyzer and matched as a `near` of its
+/// tokens. `near` matches one span of each clause with at most `slop`
+/// positions between them in total (no limit when absent), in clause
+/// order and without overlap when `in_order`, as Lucene's span near
+/// does; `or` matches any clause; `not` an `include` span that no
+/// `exclude` span overlaps (with `pre` / `post` positions around it);
+/// `first` a span ending at or before position `end`. Spans never join
+/// two values of a field. The clause does not score.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpansFilter {
+    pub field: String,
+    pub query: SpanQuery,
+}
+
+/// Body of a `nested` clause: some one element of the objects at `path`
+/// passes `query` on its own, as OpenSearch's `nested` query requires
+/// (#717). `query` names the element's leaves by their full dotted path.
+///
+/// ```json
+/// {"nested": {"path": "numbers", "query": {"bool": {"must": [
+///     {"term": {"numbers.prefix": "415"}},
+///     {"range": {"numbers.start": {"lte": 2000}}},
+///     {"range": {"numbers.end": {"gte": 2000}}}]}}}}
+/// ```
+///
+/// `path` is a nested container field (see [`crate::nested`]) or a path
+/// inside one. `query` is evaluated against each element's leaves, so
+/// text, `ids` and `spans` clauses (which read postings) are refused.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NestedFilter {
+    pub path: String,
+    pub query: Box<FilterClause>,
+}
+
+/// Most terms a `prefix` / `wildcard` span expands to in one segment when
+/// it sets no `max_expansions` (OpenSearch's clause limit). Past it the
+/// clause is refused.
+pub const DEFAULT_SPAN_EXPANSIONS: usize = 1024;
+
+/// Most clauses, at every depth, in one `spans` query.
+pub const MAX_SPAN_CLAUSES: usize = 1024;
+
+/// One node of a [`SpansFilter`] query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanQuery {
+    Term(String),
+    Match(SpanMatch),
+    Prefix(SpanMultiTerm),
+    Wildcard(SpanMultiTerm),
+    Near(SpanNear),
+    Or(Vec<SpanQuery>),
+    Not(SpanNot),
+    First(SpanFirst),
+}
+
+/// `match`: analyzed text, its tokens within `slop` positions of each
+/// other (no limit when absent), in order when `ordered`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanMatch {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slop: Option<u32>,
+}
+
+/// `prefix` / `wildcard` (`*` any run, `?` one character, `\` escapes):
+/// every indexed term the value matches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanMultiTerm {
+    pub value: String,
+    /// Lower-case `value` first when the field's analyzer lower-cases,
+    /// as OpenSearch's intervals `prefix` and `wildcard` do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub normalize: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expansions: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanNear {
+    pub clauses: Vec<SpanQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slop: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_order: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanNot {
+    pub include: Box<SpanQuery>,
+    pub exclude: Box<SpanQuery>,
+    /// Positions before `include` that `exclude` may not reach; negative
+    /// lets it overlap `include`'s start by that many.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub pre: i32,
+    /// As `pre`, after `include`'s end.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub post: i32,
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanFirst {
+    pub query: Box<SpanQuery>,
+    pub end: u32,
+}
+
+impl SpanQuery {
+    /// Reject an empty term or group, and a query over
+    /// [`MAX_SPAN_CLAUSES`] clauses.
+    pub fn check(&self) -> Result<(), String> {
+        self.check_counted(&mut 0)
+    }
+
+    fn check_counted(&self, seen: &mut usize) -> Result<(), String> {
+        *seen += 1;
+        if *seen > MAX_SPAN_CLAUSES {
+            return Err(format!(
+                "a `spans` query has more than {MAX_SPAN_CLAUSES} clauses"
+            ));
+        }
+        match self {
+            Self::Term(t) if t.is_empty() => Err("`spans` term must be non-empty".into()),
+            Self::Term(_) | Self::Match(_) => Ok(()),
+            Self::Prefix(m) | Self::Wildcard(m) => {
+                if m.value.is_empty() {
+                    Err("`spans` prefix / wildcard value must be non-empty".into())
+                } else if m.max_expansions == Some(0) {
+                    Err("`spans` max_expansions must be >= 1".into())
+                } else {
+                    Ok(())
+                }
+            }
+            Self::Near(SpanNear { clauses, .. }) | Self::Or(clauses) => {
+                if clauses.is_empty() {
+                    return Err("`spans` near / or needs at least one clause".into());
+                }
+                clauses.iter().try_for_each(|c| c.check_counted(seen))
+            }
+            Self::Not(n) => {
+                n.include.check_counted(seen)?;
+                n.exclude.check_counted(seen)
+            }
+            Self::First(f) => f.query.check_counted(seen),
+        }
+    }
+
+    /// Push the inverted-index keys of every `term` (see
+    /// [`FilterClause::token_filter_terms`]); `false` when a clause's
+    /// terms are only known per segment.
+    fn collect_terms(&self, field: &str, out: &mut Vec<String>) -> bool {
+        match self {
+            Self::Term(t) => {
+                out.push(token_filter_key(field, t));
+                if !is_all_field(field) {
+                    out.push(t.clone());
+                }
+                true
+            }
+            Self::Match(_) | Self::Prefix(_) | Self::Wildcard(_) => false,
+            Self::Near(SpanNear { clauses, .. }) | Self::Or(clauses) => {
+                clauses.iter().all(|c| c.collect_terms(field, out))
+            }
+            Self::Not(n) => {
+                n.include.collect_terms(field, out) && n.exclude.collect_terms(field, out)
+            }
+            Self::First(f) => f.query.collect_terms(field, out),
+        }
+    }
 }
 
 /// The inverted-index key of `token` in `field`: its per-field key, or the
@@ -1002,11 +1208,20 @@ impl FilterClause {
             Self::MatchAll { .. }
             | Self::Ids { .. }
             | Self::ContainsTokens { .. }
-            | Self::ContainsTokenSequence { .. } => {}
+            | Self::ContainsTokenSequence { .. }
+            | Self::Spans { .. } => {}
             Self::Bool { bool } => {
                 for clause in bool.must.iter().chain(&bool.must_not).chain(&bool.should) {
                     clause.for_each_field(f);
                 }
+            }
+            // The container column, under whichever prefix of the path
+            // names it, and the element leaves the query reads.
+            Self::Nested { nested } => {
+                for (container, _) in crate::nested::container_splits(&nested.path) {
+                    f(container);
+                }
+                nested.query.for_each_field(f);
             }
         }
     }
@@ -1019,6 +1234,7 @@ impl FilterClause {
             Self::ContainsTokenSequence {
                 contains_token_sequence,
             } => f(&contains_token_sequence.field),
+            Self::Spans { spans } => f(&spans.field),
             Self::Bool { bool } => {
                 for clause in bool.must.iter().chain(&bool.must_not).chain(&bool.should) {
                     clause.for_each_token_field(f);
@@ -1055,9 +1271,10 @@ impl FilterClause {
         match self {
             // `ids` reads the segment's document ids, which only the
             // segment reader has, so it takes the same path.
-            Self::ContainsTokens { .. } | Self::ContainsTokenSequence { .. } | Self::Ids { .. } => {
-                true
-            }
+            Self::ContainsTokens { .. }
+            | Self::ContainsTokenSequence { .. }
+            | Self::Spans { .. }
+            | Self::Ids { .. } => true,
             Self::Bool { bool } => bool
                 .must
                 .iter()
@@ -1096,6 +1313,7 @@ impl FilterClause {
                 }
                 (&c.field, &c.tokens)
             }
+            Self::Spans { spans } => return spans.query.collect_terms(&spans.field, out),
             Self::Bool { bool } => {
                 return bool
                     .must
@@ -1649,7 +1867,7 @@ impl<'de> Deserialize<'de> for FilterValue {
 }
 
 /// Clause keys `FilterClause` accepts, as reported in parse errors.
-const FILTER_CLAUSE_KEYS: [&str; 12] = [
+const FILTER_CLAUSE_KEYS: [&str; 14] = [
     "term",
     "terms",
     "range",
@@ -1662,6 +1880,8 @@ const FILTER_CLAUSE_KEYS: [&str; 12] = [
     "regex",
     "contains_tokens",
     "contains_token_sequence",
+    "spans",
+    "nested",
 ];
 
 /// Deserialized by dispatching on the clause's single key rather than with
@@ -1797,6 +2017,28 @@ impl<'de> Deserialize<'de> for FilterClause {
                     contains_token_sequence: body,
                 })
             }
+            "spans" => {
+                let body: SpansFilter = body(inner)?;
+                if body.field.is_empty() || body.field.contains('\0') {
+                    return Err(D::Error::custom("`spans` needs a non-empty `field`"));
+                }
+                body.query.check().map_err(D::Error::custom)?;
+                Ok(FilterClause::Spans { spans: body })
+            }
+            "nested" => {
+                let body: NestedFilter = body(inner)?;
+                if body.path.is_empty() || body.path.contains('\0') {
+                    return Err(D::Error::custom("`nested` needs a non-empty `path`"));
+                }
+                if body.query.has_token_clause() {
+                    return Err(D::Error::custom(
+                        "a `nested` query is matched against each element's values, so it \
+                         cannot hold `contains_tokens`, `contains_token_sequence`, `spans` or \
+                         `ids`",
+                    ));
+                }
+                Ok(FilterClause::Nested { nested: body })
+            }
             other => {
                 let hint = match other {
                     "filter" | "must" | "must_not" | "should" | "minimum_should_match" => {
@@ -1809,6 +2051,11 @@ impl<'de> Deserialize<'de> for FilterClause {
                          filter on indexed tokens use `contains_tokens` or \
                          `contains_token_sequence`; for a keyword prefix or \
                          path pattern, use `prefix` or `glob`"
+                    }
+                    "span_near" | "span_term" | "span_or" | "intervals" => {
+                        " — positional queries are the `spans` clause, e.g. \
+                         {\"spans\": {\"field\": \"body\", \"query\": \
+                         {\"near\": {\"clauses\": [...], \"slop\": 2}}}}"
                     }
                     _ => "",
                 };
@@ -2310,7 +2557,33 @@ pub enum Aggregation {
         #[serde(skip_serializing_if = "Option::is_none")]
         aggs: Option<std::collections::HashMap<String, Aggregation>>,
     },
+    /// The elements of the object arrays at `path` of the matched
+    /// documents (#717): `doc_count` is how many there are, and `aggs`
+    /// run over them, each element counting as one document.
+    Nested {
+        nested: AggNested,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        aggs: Option<std::collections::HashMap<String, Aggregation>>,
+    },
+    /// Inside a `nested` aggregation: how many root documents the
+    /// elements (of the enclosing bucket) belong to (#717).
+    ReverseNested {
+        reverse_nested: AggReverseNested,
+    },
 }
+
+/// Body of a `nested` aggregation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggNested {
+    pub path: String,
+}
+
+/// Body of a `reverse_nested` aggregation: always back to the root
+/// document (an OpenSearch `path` to an intermediate level is refused).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggReverseNested {}
 
 /// The single-value metric aggregations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2423,8 +2696,10 @@ fn reject_unsupported_percentiles_options(body: &serde_json::Value) -> Result<()
 }
 
 /// Aggregation type keys `Aggregation` accepts, as reported in parse errors.
-const AGGREGATION_KEYS: [&str; 11] = [
+const AGGREGATION_KEYS: [&str; 13] = [
     "terms",
+    "nested",
+    "reverse_nested",
     "cardinality",
     "composite",
     "histogram",
@@ -2463,6 +2738,8 @@ impl Aggregation {
             Aggregation::Composite { .. } => "composite",
             Aggregation::Histogram { .. } => "histogram",
             Aggregation::DateHistogram { .. } => "date_histogram",
+            Aggregation::Nested { .. } => "nested",
+            Aggregation::ReverseNested { .. } => "reverse_nested",
             other => other.metric().map(|(kind, _)| kind.name()).unwrap_or(""),
         }
     }
@@ -2473,7 +2750,8 @@ impl Aggregation {
             Aggregation::Terms { aggs, .. }
             | Aggregation::Composite { aggs, .. }
             | Aggregation::Histogram { aggs, .. }
-            | Aggregation::DateHistogram { aggs, .. } => aggs.as_ref(),
+            | Aggregation::DateHistogram { aggs, .. }
+            | Aggregation::Nested { aggs, .. } => aggs.as_ref(),
             _ => None,
         }
     }
@@ -2482,7 +2760,33 @@ impl Aggregation {
     /// metric aggregations may be nested, and only under a bucket
     /// aggregation.
     pub fn validate(&self, name: &str) -> Result<(), String> {
+        self.validate_in(name, false)
+    }
+
+    /// Whether `sub` may sit directly under this aggregation: anything
+    /// under `nested`; a metric, `cardinality` or (inside a `nested`)
+    /// `reverse_nested` under a bucket aggregation.
+    fn allows_sub(&self, sub: &Aggregation, in_nested: bool) -> bool {
+        matches!(self, Aggregation::Nested { .. })
+            || sub.metric().is_some()
+            || matches!(sub, Aggregation::Cardinality { .. })
+            || (in_nested && matches!(sub, Aggregation::ReverseNested { .. }))
+    }
+
+    fn validate_in(&self, name: &str, in_nested: bool) -> Result<(), String> {
         let in_agg = |e: String| format!("in aggregation `{name}`: {e}");
+        if matches!(self, Aggregation::ReverseNested { .. }) && !in_nested {
+            return Err(format!(
+                "`reverse_nested` aggregation `{name}` can only be used inside a `nested` \
+                 aggregation"
+            ));
+        }
+        if let Aggregation::Nested { nested, .. } = self {
+            if nested.path.is_empty() || nested.path.contains('\0') {
+                return Err(in_agg("`nested` needs a non-empty `path`".into()));
+            }
+        }
+        let in_nested = in_nested || matches!(self, Aggregation::Nested { .. });
         match self {
             Aggregation::Histogram { histogram, .. } => histogram.validate().map_err(in_agg)?,
             Aggregation::DateHistogram { date_histogram, .. } => {
@@ -2493,10 +2797,10 @@ impl Aggregation {
         }
         if let Some(subs) = self.sub_aggregations() {
             for (sub_name, sub) in subs {
-                if sub.metric().is_none() && !matches!(sub, Aggregation::Cardinality { .. }) {
+                if !self.allows_sub(sub, in_nested) {
                     return Err(nested_bucket_error(name, sub_name, sub.type_name()));
                 }
-                sub.validate(sub_name)?;
+                sub.validate_in(sub_name, in_nested)?;
             }
         }
         Ok(())
@@ -2504,7 +2808,13 @@ impl Aggregation {
 }
 
 /// Aggregation types that produce buckets and so may carry `aggs`.
-const BUCKET_AGGREGATION_KEYS: [&str; 4] = ["terms", "composite", "histogram", "date_histogram"];
+const BUCKET_AGGREGATION_KEYS: [&str; 5] = [
+    "terms",
+    "composite",
+    "histogram",
+    "date_histogram",
+    "nested",
+];
 
 /// Elasticsearch histogram options Kosha does not implement yet. They get
 /// a specific message instead of serde's generic unknown-field one, so a
@@ -2544,8 +2854,9 @@ fn reject_unsupported_histogram_options(
 fn nested_bucket_error(parent: &str, name: &str, kind: &str) -> String {
     format!(
         "sub-aggregation `{name}` of `{parent}` is a `{kind}` aggregation; only metric \
-         aggregations (min, max, sum, avg, value_count, percentiles, cardinality) can be nested \
-         under a bucket aggregation"
+         aggregations (min, max, sum, avg, value_count, percentiles, cardinality), and \
+         `reverse_nested` inside a `nested` aggregation, can be nested under a bucket \
+         aggregation; any aggregation can be nested under `nested`"
     )
 }
 
@@ -2624,7 +2935,13 @@ impl<'de> Deserialize<'de> for Aggregation {
                 let map: std::collections::HashMap<String, Aggregation> =
                     serde_json::from_value(v).map_err(D::Error::custom)?;
                 for (name, sub) in &map {
-                    if sub.metric().is_none() && !matches!(sub, Aggregation::Cardinality { .. }) {
+                    let allowed = key == "nested"
+                        || sub.metric().is_some()
+                        || matches!(
+                            sub,
+                            Aggregation::Cardinality { .. } | Aggregation::ReverseNested { .. }
+                        );
+                    if !allowed {
                         return Err(D::Error::custom(nested_bucket_error(
                             &key,
                             name,
@@ -2644,6 +2961,31 @@ impl<'de> Deserialize<'de> for Aggregation {
             "cardinality" => Ok(Aggregation::Cardinality {
                 cardinality: body(&key, inner)?,
             }),
+            "nested" => {
+                let nested: AggNested = body(&key, inner)?;
+                if nested.path.is_empty() || nested.path.contains('\0') {
+                    return Err(D::Error::custom(
+                        "`nested` aggregation needs a non-empty `path`",
+                    ));
+                }
+                Ok(Aggregation::Nested { nested, aggs: subs })
+            }
+            "reverse_nested" => {
+                if inner.get("path").is_some() {
+                    return Err(D::Error::custom(
+                        "in `reverse_nested` aggregation: `path` is not supported; it always \
+                         joins back to the root document",
+                    ));
+                }
+                let inner = if inner.is_null() {
+                    serde_json::json!({})
+                } else {
+                    inner
+                };
+                Ok(Aggregation::ReverseNested {
+                    reverse_nested: body(&key, inner)?,
+                })
+            }
             "composite" => Ok(Aggregation::Composite {
                 composite: body(&key, inner)?,
                 aggs: subs,
@@ -4055,7 +4397,9 @@ fn segment_filter_may_match(
         | FilterClause::Glob { .. }
         | FilterClause::Regex { .. }
         | FilterClause::ContainsTokens { .. }
-        | FilterClause::ContainsTokenSequence { .. } => true,
+        | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Spans { .. }
+        | FilterClause::Nested { .. } => true,
     }
 }
 
@@ -4219,6 +4563,10 @@ pub struct Manifest {
     /// readable for legacy manifests and is populated in memory by readers.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub deletion_vectors: HashMap<SegmentId, deletes::DeletionVector>,
+    /// All of `deletion_vectors` in one object, written with the manifest
+    /// so a reader loads a namespace's deletes with one read (#858).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_snapshot: Option<deletes::DeletionSnapshot>,
     /// Namespace schema (`POST /v1/namespaces/{ns}/schema`). Read by the
     /// segment writers (flush and compaction) for each field's analyzer
     /// and persisted embedding model id.
@@ -4332,6 +4680,7 @@ impl Manifest {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
@@ -5531,7 +5880,7 @@ impl SearchQuery {
             }
         }
         if let Some(ref mut excludes) = first.source_excludes {
-            excludes.retain(|f| f != &rerank.field);
+            excludes.retain(|f| !field_pattern_matches(f, &rerank.field));
         }
         Some(first)
     }
@@ -5737,6 +6086,13 @@ impl SearchQuery {
                 }
                 Aggregation::Histogram { histogram, .. } => add(&histogram.field),
                 Aggregation::DateHistogram { date_histogram, .. } => add(&date_histogram.field),
+                // The containers the elements are read from; the
+                // sub-aggregations read the elements, not columns.
+                Aggregation::Nested { nested, .. } => {
+                    for (container, _) in nested::container_splits(&nested.path) {
+                        add(container);
+                    }
+                }
                 _ => {
                     if let Some((_, field)) = agg.metric() {
                         add(field);
@@ -5804,14 +6160,54 @@ impl SearchQuery {
 
     /// Whether `field` should be returned with a hit, per
     /// `source_includes` / `source_excludes`.
+    /// A pattern may use `*` for any run of characters, as OpenSearch
+    /// `_source` filters do.
     pub fn returns_field(&self, field: &str) -> bool {
         self.source_includes
             .as_ref()
-            .is_none_or(|wanted| wanted.iter().any(|f| f == field))
+            .is_none_or(|wanted| wanted.iter().any(|p| field_pattern_matches(p, field)))
             && !self
                 .source_excludes
                 .as_ref()
-                .is_some_and(|unwanted| unwanted.iter().any(|f| f == field))
+                .is_some_and(|unwanted| unwanted.iter().any(|p| field_pattern_matches(p, field)))
+    }
+}
+
+/// Whether `field` matches a `_source` pattern, where `*` matches any run
+/// of characters.
+pub fn field_pattern_matches(pattern: &str, field: &str) -> bool {
+    let Some((first, rest)) = pattern.split_once('*') else {
+        return pattern == field;
+    };
+    let Some(mut tail) = field.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = rest.split('*').collect();
+    let last = parts.pop().unwrap_or("");
+    for part in parts {
+        match tail.find(part) {
+            Some(at) => tail = &tail[at + part.len()..],
+            None => return false,
+        }
+    }
+    tail.len() >= last.len() && tail.ends_with(last)
+}
+
+#[cfg(test)]
+mod field_pattern_tests {
+    use super::field_pattern_matches as m;
+
+    #[test]
+    fn source_patterns_match_wildcards() {
+        assert!(m("title", "title"));
+        assert!(!m("title", "title.keyword"));
+        assert!(m("meta.*", "meta.author"));
+        assert!(!m("meta.*", "metadata"));
+        assert!(m("*_at", "created_at"));
+        assert!(m("a*b*c", "aXbYc"));
+        assert!(!m("a*b*c", "aXcYb"));
+        assert!(!m("ab*ba", "aba"));
+        assert!(m("*", "anything"));
     }
 }
 
@@ -6117,6 +6513,25 @@ pub enum KoshaError {
         /// The lease's current token (0: unknown).
         current: u64,
     },
+    /// The object store failed transiently: a 5xx or throttling answer
+    /// (`503 SlowDown`, `500 InternalError`), a timeout, or a connection
+    /// that failed or dropped mid-body — after the SDK's own retries.
+    /// Classified where the S3 SDK error is still typed
+    /// (`s3_storage::s3_error`), never from message text. The identical
+    /// request may succeed later: maps to HTTP 503 `unavailable` with
+    /// `details.reason: "object_store"`, `retryable: true` and
+    /// `Retry-After`. A permanent store answer (403, 400, a missing key)
+    /// stays [`KoshaError::NotFound`] or [`KoshaError::Io`].
+    StorageUnavailable {
+        message: String,
+        /// Whether the failed request may have taken effect in the store:
+        /// a put that timed out, lost its connection mid-request or got a
+        /// 5xx other than 503 after sending its body. `false` when the
+        /// store refused it before acting (429, `503 SlowDown`, throttling
+        /// codes) or it was never sent. Write routes report it as
+        /// `details.outcome` (`not_applied` / `unknown`).
+        maybe_applied: bool,
+    },
 }
 
 impl std::fmt::Display for KoshaError {
@@ -6139,10 +6554,50 @@ impl std::fmt::Display for KoshaError {
             Self::Fenced { namespace, token, current } => write!(f,
                 "writer fenced for {}: presented fencing token {token}, current token {current}; \
                  another writer owns this namespace", namespace.0),
+            Self::StorageUnavailable { message, .. } => {
+                write!(f, "object store unavailable: {message}")
+            }
         }
     }
 }
 impl std::error::Error for KoshaError {}
+
+impl KoshaError {
+    /// A transient object-store failure ([`KoshaError::StorageUnavailable`]).
+    pub fn storage_unavailable(message: impl Into<String>, maybe_applied: bool) -> Self {
+        Self::StorageUnavailable {
+            message: message.into(),
+            maybe_applied,
+        }
+    }
+
+    /// This error from a write whose records were already durable in the
+    /// WAL when it happened: a transient object-store failure says the
+    /// write may have taken effect (`maybe_applied`), whatever the failed
+    /// request itself did. Any other error is unchanged.
+    pub fn after_durable(self) -> Self {
+        match self {
+            Self::StorageUnavailable { message, .. } => Self::storage_unavailable(message, true),
+            other => other,
+        }
+    }
+
+    /// An equal error for one more waiter on a shared failure
+    /// (`KoshaError` is not `Clone`): an I/O error keeps its kind, a
+    /// transient object-store failure stays
+    /// [`KoshaError::StorageUnavailable`] with its outcome, anything else
+    /// becomes an I/O error carrying its text.
+    pub fn replica(&self) -> Self {
+        match self {
+            Self::StorageUnavailable {
+                message,
+                maybe_applied,
+            } => Self::storage_unavailable(message.clone(), *maybe_applied),
+            Self::Io(io) => std::io::Error::new(io.kind(), io.to_string()).into(),
+            other => std::io::Error::other(other.to_string()).into(),
+        }
+    }
+}
 impl From<std::io::Error> for KoshaError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
@@ -6799,6 +7254,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
@@ -7993,6 +8449,12 @@ mod rerank_spec {
         // The field is fetched for the reranker even when the caller's
         // source filter drops it.
         assert_eq!(first.source_includes.unwrap(), vec!["title", "body"]);
+        assert_eq!(first.source_excludes.unwrap(), vec!["emb"]);
+        let wildcard = query(
+            r#"{"query_text": "breach", "source_excludes": ["bo*", "emb"],
+                "rerank": {"provider": "cohere", "field": "body"}}"#,
+        );
+        let first = wildcard.first_stage_query().unwrap();
         assert_eq!(first.source_excludes.unwrap(), vec!["emb"]);
         assert!(query(r#"{"query_text": "x"}"#)
             .first_stage_query()
