@@ -623,6 +623,8 @@ export interface components {
         KoshaServiceFlushBody: Record<string, unknown>;
         KoshaServiceIndexDocumentsBody: {
             condition?: components["schemas"]["v1WriteCondition"];
+            /** @description eventual consistency. Body-size and storage limits still apply. */
+            disable_backpressure?: boolean;
             documents: components["schemas"]["v1Document"][];
         };
         KoshaServiceMultiSearchBody: {
@@ -674,6 +676,8 @@ export interface components {
         };
         KoshaServiceReplaceDocumentsBody: {
             condition?: components["schemas"]["v1WriteCondition"];
+            /** @description eventual consistency. Body-size and storage limits still apply. */
+            disable_backpressure?: boolean;
             /** @description Full or partial documents, matched by `id`. */
             documents: components["schemas"]["v1Document"][];
         };
@@ -688,6 +692,12 @@ export interface components {
             bm25_params?: components["schemas"]["v1Bm25Params"];
             collapse?: components["schemas"]["v1CollapseSpec"];
             /**
+             * @description Per-hit computed values on the returned page (#824), at most 256:
+             *     `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+             *     metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+             */
+            compute?: Record<string, unknown>;
+            /**
              * @description Read-your-writes (#255): "strong" also scans the namespace's
              *     acknowledged-but-unindexed writes; "eventual" searches indexed segments
              *     only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself
@@ -697,6 +707,12 @@ export interface components {
             consistency?: "strong" | "eventual";
             /** @description Count every match instead of stopping at `total_hits_cap`. */
             exact_total_hits?: boolean;
+            /**
+             * @description Add the planner's decisions as `plan` to the response (#821): WAND vs
+             *     exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+             *     unchanged, and the answer is never served from the result cache.
+             */
+            explain?: boolean;
             /**
              * @description Restrict query_text to these Text fields, each optionally boosted:
              *     ["title^2", "content"]. Empty = every Text field; "_all" names that
@@ -1053,10 +1069,11 @@ export interface components {
              * @description The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
              *     "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
              *     "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-             *     [lon, lat]).
+             *     [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
+             *     a "Keyword").
              * @enum {string}
              */
-            field_type: "Text" | "Keyword" | "Integer" | "Float" | "Date" | "Boolean" | "Vector" | "GeoPoint";
+            field_type: "Text" | "Keyword" | "Integer" | "Float" | "Date" | "Boolean" | "Vector" | "GeoPoint" | "Uuid";
             name: string;
             /** @description Every value is sent as a string. */
             value: string;
@@ -1383,6 +1400,8 @@ export interface components {
              *     it back; it has no effect on a request.
              */
             honours_indexed?: boolean;
+            /** @description Refuse writes and deletes with 403 while reads keep working (#823). */
+            read_only?: boolean;
         };
         v1PutNamespaceSchemaResponse: {
             /** @description False when the stored schema was already identical. */
@@ -1513,6 +1532,11 @@ export interface components {
             field?: string;
         };
         v1ScoredDocument: {
+            /**
+             * @description The request's `compute` values for this hit (#824); null when the hit
+             *     has no vector of that name and width.
+             */
+            computed?: Record<string, unknown>;
             doc_id?: string;
             fields?: components["schemas"]["v1Field"][];
             /**
@@ -1551,6 +1575,12 @@ export interface components {
             bm25_params?: components["schemas"]["v1Bm25Params"];
             collapse?: components["schemas"]["v1CollapseSpec"];
             /**
+             * @description Per-hit computed values on the returned page (#824), at most 256:
+             *     `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+             *     metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+             */
+            compute?: Record<string, unknown>;
+            /**
              * @description Read-your-writes (#255): "strong" also scans the namespace's
              *     acknowledged-but-unindexed writes; "eventual" searches indexed segments
              *     only. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself
@@ -1560,6 +1590,12 @@ export interface components {
             consistency?: "strong" | "eventual";
             /** @description Count every match instead of stopping at `total_hits_cap`. */
             exact_total_hits?: boolean;
+            /**
+             * @description Add the planner's decisions as `plan` to the response (#821): WAND vs
+             *     exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+             *     unchanged, and the answer is never served from the result cache.
+             */
+            explain?: boolean;
             /**
              * @description Restrict query_text to these Text fields, each optionally boosted:
              *     ["title^2", "content"]. Empty = every Text field; "_all" names that
@@ -1673,6 +1709,8 @@ export interface components {
              * @enum {string}
              */
             knn_mode?: "ann" | "exact" | "mixed";
+            /** @description `"explain": true` requests (#821). */
+            plan?: Record<string, unknown>;
             /**
              * @description Reranked requests only: true when the provider timed out or failed and
              *     results are in first-stage order.

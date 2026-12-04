@@ -8,8 +8,9 @@
 //! `KOSHA_BENCH_S3_PUT_MS` (default 25) plus the body at
 //! `KOSHA_BENCH_S3_MBPS` (default 100 MB/s); real S3 adds its own variance,
 //! so these numbers isolate what group commit does with a given PUT cost.
-//! Prints one row per writer count (1, 4, 16; one namespace per writer,
-//! since writes to one namespace serialize) and group-commit window
+//! Prints one row per writer count (1, 4, 16; one namespace per writer:
+//! this drives the bare `WalWriter`, see `bulk_load_s3_wal` for writes
+//! through the `Indexer`) and group-commit window
 //! (`KOSHA_WAL_GROUP_COMMIT_MS` 0 and 2): writes/s, MB/s, p50/p99 ack
 //! latency and PUTs per write. `KOSHA_BENCH_S3_WRITES` sets writes per row
 //! (default 160).
