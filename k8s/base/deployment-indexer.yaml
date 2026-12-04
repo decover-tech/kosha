@@ -53,11 +53,12 @@ spec:
         # the WAL) are untouched, so nothing acknowledged is lost; the cost
         # is wasted work and churn. This keeps the node the indexer is
         # on out of consolidation and drift, as on the query pods. Not a
-        # PodDisruptionBudget: with one replica a PDB either allows the
-        # eviction (maxUnavailable 1) or also blocks `kubectl drain` and the
-        # expiry drain (minAvailable 1). Deploys, HPA scale-down and spot
-        # interruptions still stop the pod. See k8s/README.md
-        # ("Voluntary disruption").
+        # PodDisruptionBudget: a PDB limits how many indexer pods are
+        # evicted at once, not which, so at any replica count (HPA 1-4)
+        # Karpenter still evicts them one by one and each eviction still
+        # discards that pod's build. Deploys, HPA scale-down, node expiry,
+        # node repair and spot interruptions still stop the pod. See
+        # k8s/README.md ("Voluntary disruption").
         karpenter.sh/do-not-disrupt: "true"
         # Scraped by annotation-based Prometheus pod discovery (#223). See
         # docs/metrics.md.
