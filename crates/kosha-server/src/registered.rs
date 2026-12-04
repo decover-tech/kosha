@@ -15,7 +15,14 @@
 //!   the deleting pod in the request and on every other pod from the
 //!   record (`AppState::purge_deleted_from_memory`);
 //! - a publication found no stored manifest for it (`publish_locked`),
-//!   which is how a writer that did not see the delete finds out.
+//!   which is how a writer that did not see the delete finds out. The
+//!   delete wins: that writer also discards its state of the deleted
+//!   incarnation (`AppState::discard_deleted_incarnation`).
+//!
+//! A registration that *creates* the namespace while this writer still
+//! holds a published incarnation of it means another process deleted that
+//! incarnation; the write path discards it before applying the write, which
+//! starts the new one.
 //!
 //! A forget that lands between a registration's `INSERT`s and its
 //! [`Registered::insert`] would leave an entry for rows that are gone;
@@ -28,6 +35,17 @@ use kosha_core::NamespaceId;
 
 #[derive(Default)]
 pub(crate) struct Registered(Mutex<Inner>);
+
+/// What registering a namespace found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Registration {
+    /// Registered before (by this process, or the rows existed).
+    Known,
+    /// This registration created the namespace's rows.
+    Created,
+    /// The control store could not be written; the next write retries.
+    Failed,
+}
 
 #[derive(Default)]
 struct Inner {

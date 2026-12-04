@@ -77,6 +77,26 @@ fsync per 16 appends. They are not production numbers.
   comes from a simulated PUT model (`crates/kosha-write/benches/s3_wal_ack.rs`),
   not from a bucket.
 
+### Writes that race a namespace delete
+
+A delete wins over writes it races. When a namespace (or its tenant) is
+deleted by one pod while another writer still holds acknowledged writes to
+it that it has not published, those writes are discarded, not published
+into a new incarnation. The writer finds out when its next publication
+finds no stored manifest for the namespace, or when it purges the deletion
+record (`KOSHA_DELETION_PURGE_INTERVAL_MS`), whichever comes first. It then
+drops its whole state of the deleted incarnation (write buffer, unpublished
+segments, WAL records, local segment files) and logs a WARN naming the
+namespace and how many acknowledged documents it discarded. Until it finds
+out, writes to the namespace are still acknowledged, and they are
+discarded too.
+
+A write that arrives after the writer found out starts a new incarnation
+of the namespace, holding only what is written from then on. A delete
+handled by the namespace's own writer (the usual case: writes and deletes
+go to the single ingest pod) has no such window: the writer drops its
+state in the delete request itself.
+
 ### Consistency
 
 - **Read-your-writes is the default.** A search with no `consistency` field

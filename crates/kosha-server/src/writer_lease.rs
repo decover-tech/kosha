@@ -58,6 +58,25 @@ struct Held {
     valid_until: Instant,
 }
 
+/// Whether a lease held until `valid_until` still counts as live at `now`:
+/// until `valid_until` less a tenth of the TTL (3 s at the default 30 s).
+///
+/// `valid_until` is already taken before the store call, so it is never
+/// later than the store's expiry while the two clocks run at the same
+/// rate. The margin covers them not quite doing so: the database host's
+/// clock slewing ahead of this pod's monotonic clock. It must stay below
+/// TTL less the renewal interval (TTL/3), or a lease renewed on time would
+/// read as lapsed; TTL/10 leaves most of the TTL. Not covered: a database
+/// clock *step* larger than the margin, this host suspending (the monotonic
+/// clock stops), or an operator editing the lease row. In those cases the
+/// renewer still fences the namespace within one renewal interval, and
+/// every manifest compare-and-swap is fenced.
+fn live(valid_until: Instant, ttl: Duration, now: Instant) -> bool {
+    valid_until
+        .checked_sub(ttl / 10)
+        .is_some_and(|until| until > now)
+}
+
 /// Leases this process holds and namespaces it was fenced from.
 pub(crate) struct WriterLeases {
     enabled: bool,
@@ -139,7 +158,7 @@ impl WriterLeases {
         }
         let now = Instant::now();
         let previous = self.held.lock().unwrap().get(ns).copied();
-        if let Some(held) = previous.filter(|h| h.valid_until > now) {
+        if let Some(held) = previous.filter(|h| live(h.valid_until, self.ttl, now)) {
             return Ok(Some(held.token));
         }
         let granted = match &self.backend {
@@ -207,7 +226,7 @@ impl WriterLeases {
                 .lock()
                 .unwrap()
                 .get(ns)
-                .is_some_and(|held| held.valid_until > Instant::now())
+                .is_some_and(|held| live(held.valid_until, self.ttl, Instant::now()))
     }
 
     /// The token this process last held for `ns`, if any (even if locally
@@ -402,5 +421,19 @@ mod tests {
         assert!(a.is_fenced(&ns));
         let off = WriterLeases::new(false, ttl, LeaseBackend::ControlStore);
         assert_eq!(off.token(&ns, &controller).unwrap(), None);
+    }
+
+    /// A lease within the clock-skew margin of its expiry is not live: the
+    /// writer re-takes it before relying on it.
+    #[test]
+    fn a_lease_within_the_skew_margin_is_not_live() {
+        let ttl = Duration::from_secs(30);
+        let now = Instant::now();
+        assert!(live(now + Duration::from_secs(10), ttl, now));
+        assert!(!live(now + Duration::from_secs(2), ttl, now));
+        assert!(!live(now + Duration::from_secs(3), ttl, now));
+        assert!(!live(now, ttl, now));
+        // The margin stays below TTL less the renewal interval.
+        assert!(ttl / 10 < ttl - ttl / 3);
     }
 }

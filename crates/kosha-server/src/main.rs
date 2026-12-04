@@ -4115,14 +4115,96 @@ impl AppState {
         self.publication_lag.forget(ns);
     }
 
+    /// The fencing token this writer presents for `ns`, refusing one it
+    /// re-took under a different token: another writer owned the namespace
+    /// in between (and may have released it already), and this writer's
+    /// unpublished work was built without seeing what that writer
+    /// committed, so it is never published under the new token. Refused
+    /// or re-taken under a new token, the namespace is fenced (its
+    /// unpublished local state dropped) and the error is `Fenced`.
+    /// `locked`: the caller holds `ns`'s publication lock.
+    fn owned_writer_token(
+        &self,
+        ns: &NamespaceId,
+        locked: bool,
+    ) -> Result<Option<u64>, KoshaError> {
+        let fence = |why: &str| {
+            if locked {
+                self.fence_namespace(ns, why);
+            } else {
+                let lock = self.publication_lock(ns);
+                let _guard = lock.lock().unwrap();
+                self.fence_namespace(ns, why);
+            }
+        };
+        let prev_token = self.writer_leases.held_token(ns);
+        match self.writer_leases.token(ns, &self.controller) {
+            Ok(Some(new_token)) if prev_token.is_some_and(|old| old != new_token) => {
+                self.writer_leases.release(ns, &self.controller);
+                fence("another writer held the lease while this writer was paused");
+                Err(KoshaError::Fenced {
+                    namespace: ns.clone(),
+                    token: prev_token.unwrap_or_default(),
+                    current: new_token,
+                })
+            }
+            Err(fenced @ KoshaError::Fenced { .. }) => {
+                if prev_token.is_some() {
+                    fence("another writer took its lease over");
+                }
+                Err(fenced)
+            }
+            other => other,
+        }
+    }
+
+    /// Drop this writer's state of a namespace the control store no longer
+    /// has: another process deleted it (or its tenant) after this writer
+    /// last saw it. The delete wins, as on the deleting pod
+    /// (`delete_namespace_recorded`): the buffer, unpublished segments,
+    /// WAL records and local segment files go, and a later write starts a
+    /// new incarnation (version 0 here; its first compare-and-swap
+    /// bootstraps at the version the store allots and rebases onto it).
+    /// Writes this writer acknowledged and had not published are
+    /// discarded: they raced the delete. Logged at WARN with how many. The
+    /// caller holds `ns`'s publication lock.
+    fn discard_deleted_incarnation(&self, ns: &NamespaceId, why: &str) {
+        let buffered = self.indexer.pending_doc_count(ns);
+        let unpublished = match (
+            self.indexer.published_version(ns),
+            self.indexer.manifest_version(ns),
+        ) {
+            (Some(published), Some(local)) => local.saturating_sub(published),
+            _ => 0,
+        };
+        let mut local_cleanup = Ok(());
+        let dropped = self.indexer.drop_namespace(ns, 0, || {
+            local_cleanup = self.cache.evict_prefix(&ns.0);
+        });
+        self.forget_namespace_caches(ns);
+        self.purge_deleted_from_memory(&ns.0);
+        eprintln!(
+            "WARN: namespace {} is gone from the control store ({why}): discarded this writer's \
+             state of the deleted incarnation, including {buffered} acknowledged unflushed \
+             document(s) and {unpublished} unpublished manifest change(s); acknowledged writes \
+             that race a delete on another pod are discarded{}{}",
+            ns.0,
+            dropped.err().map_or(String::new(), |e| format!(
+                "; discarding its WAL records failed: {e}"
+            )),
+            local_cleanup.err().map_or(String::new(), |e| format!(
+                "; local segment cleanup failed: {e}"
+            )),
+        );
+    }
+
     /// Register `ns` in the control store the first time this process
     /// writes to it ([`registered`]). A failed registration is retried by
     /// the next write; the manifest compare-and-swap creates the rows of a
     /// new namespace on its own, so the write itself does not depend on it.
-    /// Returns whether `ns` is registered.
-    fn ensure_namespace_registered(&self, ns: &NamespaceId) -> bool {
+    fn ensure_namespace_registered(&self, ns: &NamespaceId) -> registered::Registration {
         let Some(generation) = self.registered.lookup(ns) else {
-            return true;
+            return registered::Registration::Known;
         };
         let ensured = self
             .controller
@@ -4130,9 +4212,13 @@ impl AppState {
             .unwrap()
             .try_ensure_namespace(ns.clone());
         match ensured {
-            Ok(()) => {
+            Ok(created) => {
                 self.registered.insert(ns.clone(), generation);
-                true
+                if created {
+                    registered::Registration::Created
+                } else {
+                    registered::Registration::Known
+                }
             }
             Err(error) => {
                 eprintln!(
@@ -4140,7 +4226,7 @@ impl AppState {
                      next write to it retries",
                     ns.0
                 );
-                false
+                registered::Registration::Failed
             }
         }
     }
@@ -4427,33 +4513,7 @@ impl AppState {
             // Before the upload: a writer that cannot own the namespace
             // uploads nothing.
             let token = if fenced {
-                let prev_token = self.writer_leases.held_token(ns);
-                match self.writer_leases.token(ns, &self.controller) {
-                    Ok(Some(new_token)) if prev_token.is_some_and(|old| old != new_token) => {
-                        let old = prev_token.unwrap();
-                        // Another writer took the lease (and may have already
-                        // released it) while this process was paused: never
-                        // publish stale work under the new token.
-                        self.writer_leases.release(ns, &self.controller);
-                        self.fence_namespace(
-                            ns,
-                            "another writer held the lease while this writer was paused",
-                        );
-                        return Err(KoshaError::Fenced {
-                            namespace: ns.clone(),
-                            token: old,
-                            current: new_token,
-                        });
-                    }
-                    Ok(token) => token,
-                    Err(fenced_err @ KoshaError::Fenced { .. }) => {
-                        if prev_token.is_some() {
-                            self.fence_namespace(ns, "another writer took its lease over");
-                        }
-                        return Err(fenced_err);
-                    }
-                    Err(error) => return Err(error),
-                }
+                self.owned_writer_token(ns, true)?
             } else {
                 None
             };
@@ -4501,19 +4561,16 @@ impl AppState {
                     rebases += 1;
                     let Some(remote) = self.hydrated_remote_manifest(ns)? else {
                         // Deleted by a process this one did not hear from.
-                        // A writer holding acknowledged, unpublished writes
-                        // registers the namespace again and rebases onto
-                        // the new, empty incarnation, as the registration
-                        // every write used to make did: those writes are
-                        // published, not stranded. A compaction (unfenced)
-                        // or a writer with nothing to publish leaves the
-                        // namespace deleted.
+                        // The delete wins: this writer's state of the
+                        // deleted incarnation goes, and the next write
+                        // registers a new one. A compaction (unfenced)
+                        // leaves that to the writer.
                         self.registered.forget(|cached| cached == ns);
-                        if fenced
-                            && self.publication_behind(ns)
-                            && self.ensure_namespace_registered(ns)
-                        {
-                            continue;
+                        if fenced {
+                            self.discard_deleted_incarnation(
+                                ns,
+                                "a publication found no stored manifest",
+                            );
                         }
                         return Err(conflict);
                     };
@@ -10484,6 +10541,22 @@ fn index_into_with(
         return Err(response);
     }
 
+    // Registered before the documents are applied: when this registration
+    // creates the namespace while this writer still holds a published
+    // incarnation of it, another process deleted that incarnation and the
+    // delete wins (`discard_deleted_incarnation`); this write starts the
+    // new one.
+    if state.ensure_namespace_registered(&ns) == registered::Registration::Created
+        && state.indexer.published_version(&ns).is_some_and(|v| v > 0)
+    {
+        let lock = state.publication_lock(&ns);
+        let _guard = lock.lock().unwrap();
+        state.discard_deleted_incarnation(&ns, "a write re-created it");
+        // The discard forgot the registration with the rest; the rows this
+        // write created exist.
+        state.ensure_namespace_registered(&ns);
+    }
+
     // Upsert may rewrite immutable segments that hold prior versions of the
     // same ids, so materialize any S3-backed segment directories first.
     // Batched across the whole manifest in one fanned-out call rather than
@@ -10553,16 +10626,20 @@ fn index_into_with(
         (count, manifest_changed, flushed_here)
     };
 
-    state.ensure_namespace_registered(&ns);
-
     // Ownership at acknowledgement (#254), which the same-version
     // compare-and-swap used to check on every write. A lease still live
     // here proves it at no cost: its local expiry is taken before the
-    // store's, and only this process releases it. One that lapsed during
-    // the write (a long inline flush, a pause) is re-taken now, or the
-    // write is refused and the namespace fenced, as that CAS refused it.
+    // store's (less a clock-skew margin, `writer_lease`), and only this
+    // process releases it. One that lapsed during the write (a long inline
+    // flush, a pause) is re-taken now under the same token, or the write is
+    // refused (503) and the namespace fenced, as that CAS refused it:
+    // refused when another writer holds it, and when it comes back under a
+    // new token (another writer owned and released it meanwhile, and this
+    // write was applied without seeing that writer's commits).
     if !state.writer_leases.holds_live(&ns) {
-        state.ensure_writable(&ns)?;
+        state
+            .owned_writer_token(&ns, false)
+            .map_err(|error| state.write_refusal(&error))?;
     }
 
     // An auto-flush updated the segment list — publish manifest + S3 so the
@@ -20574,12 +20651,13 @@ mod tests {
         assert!(state.registered.lookup(&ns).is_some());
     }
 
-    /// A namespace another process deleted: this writer's memo goes when
-    /// the deletion record (here of the whole tenant) is purged here, and
-    /// the next write registers it again. Without a purge, the publication
-    /// of the acknowledged writes finds no stored manifest and registers it
-    /// itself, so those writes are published, not stranded (review of #845:
-    /// the first version refused that flush forever).
+    /// A namespace another process deleted. The delete wins: writes this
+    /// writer acknowledged before it learns of the delete are discarded
+    /// with the deleted incarnation, and a write after it learns starts a
+    /// new incarnation holding only what was written from then on. It
+    /// learns from the deletion record's purge (here of the whole tenant)
+    /// or, without a purge, from a publication that finds no stored
+    /// manifest.
     #[test]
     fn a_namespace_another_process_deleted_is_registered_again() {
         let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
@@ -20589,9 +20667,18 @@ mod tests {
         *other.controller.lock().unwrap() = Box::new(SharedManifestStore::new(shared.clone()));
         let ns = NamespaceId("t/docs".into());
         let registered = || shared.lock().unwrap().has_namespace(&ns);
+        let live = || -> Option<u32> {
+            shared
+                .lock()
+                .unwrap()
+                .manifest(&ns)
+                .map(|m| m.segments.iter().map(|e| e.doc_count).sum())
+        };
         write_one(&writer, &ns, "d0");
         flush_and_publish_namespace(&writer, &ns).unwrap();
 
+        // Purged here: the next write registers a new incarnation and the
+        // published d0 of the deleted one does not come back.
         other.delete_namespace_recorded(&ns, None).ok().unwrap();
         writer.purge_deleted_from_memory("t");
         write_one(&writer, &ns, "d1");
@@ -20599,28 +20686,22 @@ mod tests {
             registered(),
             "not registered again after the tenant's purge"
         );
+        flush_and_publish_namespace(&writer, &ns).unwrap();
+        assert_eq!(live(), Some(1), "only d1");
 
+        // Not purged: d2 lands on the deleted incarnation (the memo still
+        // holds), and its publication finds the namespace gone and
+        // discards it. The write after that registers it again.
         other.delete_namespace_recorded(&ns, None).ok().unwrap();
         write_one(&writer, &ns, "d2");
         assert!(!registered(), "the memo still holds without a purge");
+        assert!(flush_and_publish_namespace(&writer, &ns).is_err());
+        assert!(!registered(), "a delete is not undone by a publication");
+        assert_eq!(writer.indexer.pending_doc_count(&ns), 0);
+        write_one(&writer, &ns, "d3");
+        assert!(registered());
         flush_and_publish_namespace(&writer, &ns).unwrap();
-        assert!(
-            registered(),
-            "not registered again by a publication that found no stored manifest"
-        );
-        let live: u32 = shared
-            .lock()
-            .unwrap()
-            .manifest(&ns)
-            .unwrap()
-            .segments
-            .iter()
-            .map(|e| e.doc_count)
-            .sum();
-        // d1 (acknowledged into the second incarnation, never flushed) and
-        // d2, as on main: a delete elsewhere does not drop this writer's
-        // unpublished writes; they go to the incarnation that follows.
-        assert_eq!(live, 2);
+        assert_eq!(live(), Some(1), "only d3");
     }
 
     /// Publish wedge (12-03): a publication that failed or was deferred

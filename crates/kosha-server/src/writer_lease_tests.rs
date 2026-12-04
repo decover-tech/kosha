@@ -1041,41 +1041,73 @@ fn a_lease_lost_during_a_write_refuses_the_write() {
     assert_eq!(committed_docs(&shared), 1);
 }
 
-/// Deleted by another process, then written here (registration memo hit):
-/// the flush publishes the acknowledged write into a new incarnation, as
-/// main's per-write registration made it, instead of a 409 forever.
+/// "Delete wins" (review of #845): another process deletes the namespace
+/// while this writer still holds acknowledged writes it has not published
+/// (here a2, acknowledged before the delete; one acknowledged after it,
+/// before this writer learns of the delete, is the same case). Its next
+/// publication finds the namespace gone: the writes are discarded with the
+/// deleted incarnation, and the namespace stays deleted.
 #[test]
-fn a_write_after_a_delete_elsewhere_is_published_by_its_flush() {
+fn writes_acknowledged_before_this_writer_learns_of_a_delete_are_discarded() {
     let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
     let (a, _) = state(&shared, role::Role::Ingest, true);
     let (b, _) = state(&shared, role::Role::Ingest, true);
     assert_eq!(status(&write(&a, &["a1"])), 200);
     assert_eq!(status(&flush(&a)), 200);
-    assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
     assert_eq!(status(&write(&a, &["a2"])), 200);
+    assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
+    assert_eq!(status(&write(&a, &["a3"])), 200);
     let flushed = flush(&a);
-    assert_eq!(status(&flushed), 200, "{flushed}");
+    assert_eq!(status(&flushed), 409, "{flushed}");
+    assert_eq!(committed_docs_or_none(&shared), None);
+    assert_eq!(a.indexer.pending_doc_count(&ns()), 0);
+    // The next write starts a new incarnation holding only itself.
+    assert_eq!(status(&write(&a, &["a4"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
     assert_eq!(committed_docs_or_none(&shared), Some(1));
 }
 
-/// The same, when the last write's records reach a segment through a
-/// background publication (flush worker, idle timer) and no write follows.
+/// The reviewer's round-2 probe: a write acknowledged before a delete on
+/// another pod (here part of a tenant deletion) must not come back through
+/// a background publication (flush worker, idle timer) with no write
+/// after it.
 #[test]
-fn a_last_write_after_a_delete_elsewhere_is_published_in_the_background() {
+fn r2_write_acked_before_delete_is_not_resurrected() {
     let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
     let (a, _) = state(&shared, role::Role::Ingest, true);
     let (b, _) = state(&shared, role::Role::Ingest, true);
     assert_eq!(status(&write(&a, &["a1"])), 200);
     assert_eq!(status(&flush(&a)), 200);
-    assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
     assert_eq!(status(&write(&a, &["a2"])), 200);
+    assert!(b
+        .delete_namespace_recorded(&ns(), Some("tenant-del-1"))
+        .is_ok());
     a.indexer.flush_namespace(&ns()).unwrap();
-    assert!(a.try_publish_namespace(&ns()).unwrap());
+    assert!(a.try_publish_namespace(&ns()).is_err());
     assert_eq!(
         committed_docs_or_none(&shared),
-        Some(1),
-        "acknowledged a2 never published"
+        None,
+        "a write acknowledged before the delete was published after it"
     );
+    assert!(!a.publication_behind(&ns()), "nothing left to retry");
+}
+
+/// Once this writer learns of the delete (the deletion record's purge),
+/// a new write starts a new incarnation: the deleted one's published
+/// documents and its unpublished writes stay gone.
+#[test]
+fn a_write_after_the_purge_starts_a_new_incarnation() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    let (b, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(status(&write(&a, &["a2"])), 200);
+    assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
+    a.purge_deleted_from_memory("acme");
+    assert_eq!(status(&write(&a, &["a3"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(committed_docs_or_none(&shared), Some(1), "only a3");
 }
 
 /// Copy the segment directories of `ns()` under `from` that `to` lacks.
@@ -1159,9 +1191,8 @@ fn a_compaction_is_adopted_at_the_next_publication_after_many_writes() {
     }
 }
 
-/// A writer with nothing unpublished does not re-create a namespace another
-/// process deleted: only acknowledged writes do (main refused this flush
-/// the same way).
+/// A flush with nothing unpublished does not re-create a namespace another
+/// process deleted (main refused this flush the same way).
 #[test]
 fn a_flush_with_nothing_to_publish_leaves_a_deleted_namespace_deleted() {
     let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
@@ -1172,4 +1203,45 @@ fn a_flush_with_nothing_to_publish_leaves_a_deleted_namespace_deleted() {
     assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
     assert_eq!(status(&flush(&a)), 409);
     assert_eq!(committed_docs_or_none(&shared), None);
+}
+
+/// The reviewer's round-2 probe: the lease lapses mid-write; another
+/// writer takes it, overwrites a1, commits and releases it. Re-taking it at
+/// the end of the write would come back under a new token, and the write
+/// (applied without seeing the other writer's commit) would be published
+/// over it. Main refused it at its same-version CAS; so does this.
+#[test]
+fn r2_retake_under_new_token_after_takeover_and_release() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let ttl = Duration::from_millis(300);
+    let (a, store) = state_with_ttl(&shared, role::Role::Ingest, true, ttl);
+    let (b, _) = state(&shared, role::Role::Ingest, true);
+    let b = Arc::new(b);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    // A registration miss, so the write reaches the store mid-flight.
+    a.registered.forget(|_| true);
+    let b2 = b.clone();
+    *store.on_ensure.lock().unwrap() = Some(Box::new(move || {
+        std::thread::sleep(ttl + Duration::from_millis(200));
+        assert_eq!(status(&write(&b2, &["a1"])), 200);
+        assert_eq!(status(&flush(&b2)), 200);
+        b2.writer_leases.release(&ns(), &b2.controller);
+    }));
+    let acked = write(&a, &["a1"]);
+    assert_eq!(
+        status(&acked),
+        503,
+        "write acked under a re-taken token: {acked}"
+    );
+    assert!(a.writer_leases.is_fenced(&ns()));
+    // A takes the lease again afterwards (B released it), with nothing of
+    // the refused write left to publish.
+    let committed_before = committed(&shared).version;
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(
+        committed(&shared).version,
+        committed_before,
+        "A published nothing"
+    );
 }

@@ -574,20 +574,21 @@ impl ControlStore for PgStore {
         }
     }
 
-    fn try_ensure_namespace(&mut self, id: NamespaceId) -> Result<(), KoshaError> {
+    fn try_ensure_namespace(&mut self, id: NamespaceId) -> Result<bool, KoshaError> {
         let id_str = id.0;
         self.rt.block_on(async {
-            sqlx::query("INSERT INTO kosha.namespaces (id) VALUES ($1) ON CONFLICT DO NOTHING")
-                .bind(&id_str)
-                .execute(&self.pool)
-                .await
-                .map_err(control_plane_error)?;
+            let inserted =
+                sqlx::query("INSERT INTO kosha.namespaces (id) VALUES ($1) ON CONFLICT DO NOTHING")
+                    .bind(&id_str)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(control_plane_error)?;
             sqlx::query(INSERT_INITIAL_MANIFEST)
                 .bind(&id_str)
                 .execute(&self.pool)
                 .await
                 .map_err(control_plane_error)?;
-            Ok(())
+            Ok(inserted.rows_affected() > 0)
         })
     }
 
