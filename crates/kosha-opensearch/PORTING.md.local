@@ -1,0 +1,5 @@
+Ported so far (crates/kosha-opensearch/src): util.rs, dates.rs (offset tz only; named zones refused), query.rs
+(to_filter, span_filter, fuzzy_leaf, text_leaf, plan_query, plan_or_tree, tree_filter, rank_clauses, absorb, resolve_text),
+scoring.rs (function_score, script_score_knn, knn).
+Next: client.py _translate_search (1578-1740), highlight (483-600), aggs (1740-1915), sort (1915-1959),
+_build_search_response (1959-2057), then server routes /opensearch/{index}/_search,_count,_msearch.

@@ -1,5 +1,5 @@
 {
-  "describes": "kosha-client (Python): its translation of OpenSearch / Elasticsearch request bodies into Kosha's native /v1 API, and how that API answers them. Kosha has no server-side OpenSearch endpoint (_search, _bulk). The TypeScript and Go SDKs send native /v1 bodies only and do not translate the DSL.",
+  "describes": "kosha-client (Python): its translation of OpenSearch / Elasticsearch request bodies into Kosha's native /v1 API, and how that API answers them. The server's /opensearch/{index}/_search, _count and _msearch routes translate the same way (checked with stock opensearch-py). The TypeScript and Go SDKs send native /v1 bodies only and do not translate the DSL.",
   "generated_from": "scripts/conformance/dsl/cases.yaml",
   "generated_by": "scripts/conformance/dsl/run.py",
   "summary": {

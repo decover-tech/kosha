@@ -3,10 +3,11 @@
 <!-- GENERATED FILE: do not edit by hand. Source: scripts/conformance/dsl/cases.yaml.
      Regenerate with `make compat-matrix`; CI fails when this file is stale. -->
 
-**What this describes:** kosha-client (Python) and the native `/v1` API. Kosha has no
-server-side OpenSearch endpoint (`_search`, `_bulk`). `KoshaClient` (`clients/python`)
-translates OpenSearch and Elasticsearch request bodies into native `/v1` requests, and this
-matrix says what that translation does with each construct. The TypeScript and Go SDKs send
+**What this describes:** kosha-client (Python) and the native `/v1` API. `KoshaClient`
+(`clients/python`) translates OpenSearch and Elasticsearch request bodies into native `/v1`
+requests, and this matrix says what that translation does with each construct. The server's
+`/opensearch/{index}/_search`, `_count` and `_msearch` routes translate the same way: CI runs
+every search row through stock `opensearch-py` against them too. The TypeScript and Go SDKs send
 native `/v1` bodies only; they do not translate the DSL, so this matrix does not apply to them.
 
 Every row is a case in [`scripts/conformance/dsl/cases.yaml`](../../scripts/conformance/dsl/cases.yaml).
