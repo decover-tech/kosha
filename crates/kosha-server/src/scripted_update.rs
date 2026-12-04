@@ -254,7 +254,7 @@ fn latest_documents(
                     "update lookup",
                     &e,
                     crate::WriteMode::PLAIN,
-                    false,
+                    crate::WriteStage::Lookup,
                 )
             })?;
         latest.extend(found);

@@ -1544,17 +1544,76 @@ fn rebase_backoff(attempt: u32) -> Duration {
 /// exist. Writes are id-keyed and last-write-wins, so a retry of a batch
 /// that partly landed (its WAL record is durable) converges. A transient
 /// object-store failure is the store's 503 with the write's outcome
-/// ([`write_storage_unavailable`]); `appended`: the request's records were
-/// already durable in the WAL when it failed. Anything else is a server
-/// error.
+/// ([`write_storage_unavailable`]), judged by `stage`. Anything else is a
+/// server error.
 fn write_error(
     state: &AppState,
     ns: &NamespaceId,
     context: &str,
     error: &KoshaError,
     mode: WriteMode,
-    appended: bool,
+    stage: WriteStage,
 ) -> String {
+    write_failure(state, ns, context, error, stage).render(mode)
+}
+
+/// Where in a write a failure happened, which bounds what it can have
+/// applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteStage {
+    /// Reading what is there before writing (a condition or update
+    /// lookup): nothing of the request was written.
+    Lookup,
+    /// Appending the request's records: the failure says whether they may
+    /// have landed (`maybe_applied`).
+    Append,
+    /// The records were already durable in the WAL.
+    Durable,
+}
+
+/// A failed write before it is rendered: a transient store failure keeps
+/// its outcome, so a sharded write can combine its shards' outcomes
+/// ([`combine_shard_writes`]) before answering.
+#[derive(Debug)]
+pub(crate) enum WriteFailure {
+    /// A transient object-store failure, rendered by
+    /// [`write_storage_unavailable`].
+    Storage {
+        context: String,
+        error: KoshaError,
+        maybe_applied: bool,
+    },
+    /// Any other failure, as a ready-to-send response.
+    Response(String),
+}
+
+impl From<String> for WriteFailure {
+    fn from(response: String) -> Self {
+        Self::Response(response)
+    }
+}
+
+impl WriteFailure {
+    fn render(self, mode: WriteMode) -> String {
+        match self {
+            Self::Storage {
+                context,
+                error,
+                maybe_applied,
+            } => write_storage_unavailable(&context, &error, mode, maybe_applied),
+            Self::Response(response) => response,
+        }
+    }
+}
+
+/// [`write_error`] before rendering.
+fn write_failure(
+    state: &AppState,
+    ns: &NamespaceId,
+    context: &str,
+    error: &KoshaError,
+    stage: WriteStage,
+) -> WriteFailure {
     if let KoshaError::SegmentNotFound(segment) = error {
         if state.ingest_host.is_none() {
             if let Err(e) = state.refresh_write_manifest(ns) {
@@ -1564,17 +1623,79 @@ fn write_error(
                 );
             }
         }
-        return ApiError::new(ErrorCode::WriteConflict, format!("{context}: {error}"))
-            .redact(format!(
-                "{context}: a compaction replaced a segment this write read; retry"
-            ))
-            .detail("reason", "segment_retired")
-            .into_raw();
+        return WriteFailure::Response(
+            ApiError::new(ErrorCode::WriteConflict, format!("{context}: {error}"))
+                .redact(format!(
+                    "{context}: a compaction replaced a segment this write read; retry"
+                ))
+                .detail("reason", "segment_retired")
+                .into_raw(),
+        );
     }
     if let KoshaError::StorageUnavailable { maybe_applied, .. } = error {
-        return write_storage_unavailable(context, error, mode, appended || *maybe_applied);
+        return WriteFailure::Storage {
+            context: context.to_string(),
+            error: error.replica(),
+            maybe_applied: match stage {
+                WriteStage::Lookup => false,
+                WriteStage::Append => *maybe_applied,
+                WriteStage::Durable => true,
+            },
+        };
     }
-    server_error(context, error)
+    WriteFailure::Response(server_error(context, error))
+}
+
+/// [`publication_error`] for a write route whose records are already
+/// durable in the WAL: a transient store failure has outcome `unknown`.
+fn write_publication_failure(context: &str, error: &KoshaError) -> WriteFailure {
+    match error {
+        KoshaError::StorageUnavailable { .. } => WriteFailure::Storage {
+            context: context.to_string(),
+            error: error.replica(),
+            maybe_applied: true,
+        },
+        _ => WriteFailure::Response(publication_error(context, error)),
+    }
+}
+
+/// One answer for a write fanned out over shards. A transient store
+/// failure on one shard while another shard applied its part (or may
+/// have) leaves the write as a whole possibly applied: its outcome is
+/// `unknown`, whatever the failing shard's own was. Otherwise the first
+/// failure answers, as before.
+fn combine_shard_writes(results: Vec<Result<usize, WriteFailure>>) -> Result<usize, WriteFailure> {
+    let partly_applied = results.iter().any(|r| {
+        matches!(
+            r,
+            Ok(_)
+                | Err(WriteFailure::Storage {
+                    maybe_applied: true,
+                    ..
+                })
+        )
+    });
+    let mut total = 0;
+    let mut failure = None;
+    for result in results {
+        match result {
+            Ok(count) => total += count,
+            Err(e) => {
+                failure.get_or_insert(e);
+            }
+        }
+    }
+    match failure {
+        None => Ok(total),
+        Some(WriteFailure::Storage { context, error, .. }) if partly_applied => {
+            Err(WriteFailure::Storage {
+                context,
+                error,
+                maybe_applied: true,
+            })
+        }
+        Some(failure) => Err(failure),
+    }
 }
 
 /// How a write was asked for, which decides what its error responses
@@ -1585,10 +1706,12 @@ pub(crate) struct WriteMode {
     pub(crate) skip_backpressure: bool,
     /// Replaying the identical request after it may already have taken
     /// effect is harmless: plain upserts and deletes (id-keyed,
-    /// last-write-wins) and `doc` merges. Not a scripted update (it would
-    /// apply twice) or a `not_exists` conditional write (its retry would
-    /// find its own document and skip, reporting the write as not
-    /// applied).
+    /// last-write-wins), `doc` merges, and `lte`/`eq` conditional writes
+    /// (the retry finds its own document, which satisfies the condition,
+    /// and writes it again). Not a scripted update (it would apply twice)
+    /// or a `not_exists` or `lt` conditional write (the retry finds its
+    /// own landed document, the condition fails, and the write is
+    /// reported `skipped`).
     pub(crate) replay_safe: bool,
 }
 
@@ -1603,12 +1726,13 @@ impl WriteMode {
 /// The 503 for a write route's transient object-store failure, saying
 /// whether the write took effect (`details.outcome`):
 /// - `not_applied`: the store refused the request before acting on it
-///   (429, `503 SlowDown`) or nothing was sent. Retryable.
+///   (429, a throttling code such as `503 SlowDown`) on every attempt, or
+///   nothing was sent. Retryable.
 /// - `unknown` (`maybe_applied`): a put timed out, lost its connection or
-///   got a 500 after sending, or the records were already durable in the
-///   WAL. Retryable only for a replay-safe write ([`WriteMode`]);
-///   otherwise `retryable: false`, like a forwarded write whose outcome is
-///   unknown.
+///   got a 5xx without a throttling code on any attempt, the records were
+///   already durable in the WAL, or another shard of the write applied.
+///   Retryable only for a replay-safe write ([`WriteMode`]); otherwise
+///   `retryable: false`, like a forwarded write whose outcome is unknown.
 fn write_storage_unavailable(
     context: &str,
     error: &KoshaError,
@@ -1630,27 +1754,16 @@ fn write_storage_unavailable(
     }
 }
 
-/// [`publication_error`] for a write route whose records are already
-/// durable in the WAL: a transient store failure has outcome `unknown`
-/// ([`write_storage_unavailable`]).
-fn write_publication_error(context: &str, error: &KoshaError, mode: WriteMode) -> String {
-    match error {
-        KoshaError::StorageUnavailable { .. } => {
-            write_storage_unavailable(context, error, mode, true)
-        }
-        _ => publication_error(context, error),
-    }
-}
-
 /// The [`WriteMode`] of an upsert or replace with `condition`: a
-/// `not_exists` write is not replay-safe.
+/// `not_exists` or `lt` write is not replay-safe.
 fn write_mode(
     skip_backpressure: bool,
     condition: Option<&kosha_core::WriteCondition>,
 ) -> WriteMode {
     WriteMode {
         skip_backpressure,
-        replay_safe: !condition.is_some_and(|c| c.not_exists),
+        replay_safe: !condition
+            .is_some_and(|c| c.not_exists || c.op == Some(kosha_core::ConditionOp::Lt)),
     }
 }
 
@@ -10541,11 +10654,11 @@ fn write_routed(
         if let Some(max) = limits.bytes_per_namespace {
             return state.tenant_limits.with_storage_admission(&tenant, || {
                 check_namespace_storage(state, ns, &tenant, max, &documents, replace)?;
-                write_to_shards(state, ns, documents, write, mode)
+                write_to_shards(state, ns, documents, write, mode).map_err(|f| f.render(mode))
             });
         }
     }
-    write_to_shards(state, ns, documents, write, mode)
+    write_to_shards(state, ns, documents, write, mode).map_err(|f| f.render(mode))
 }
 
 fn write_to_shards(
@@ -10557,9 +10670,9 @@ fn write_to_shards(
         &NamespaceId,
         Vec<kosha_core::Document>,
         WriteMode,
-    ) -> Result<usize, String>,
+    ) -> Result<usize, WriteFailure>,
     mode: WriteMode,
-) -> Result<usize, String> {
+) -> Result<usize, WriteFailure> {
     let Some(shards) = state.indexer.shard_count(ns) else {
         return write(state, ns, documents, mode);
     };
@@ -10572,7 +10685,7 @@ fn write_to_shards(
         return Ok(total);
     }
     // Phase V.1: fan out writes across shards concurrently.
-    let results: Vec<Result<usize, String>> = std::thread::scope(|scope| {
+    let results: Vec<Result<usize, WriteFailure>> = std::thread::scope(|scope| {
         let handles: Vec<_> = routed
             .into_iter()
             .map(|(shard, docs)| scope.spawn(move || write(state, &shard, docs, mode)))
@@ -10582,11 +10695,7 @@ fn write_to_shards(
             .map(|h| h.join().expect("shard writer thread panicked"))
             .collect()
     });
-    let mut total = 0;
-    for res in results {
-        total += res?;
-    }
-    Ok(total)
+    combine_shard_writes(results)
 }
 
 #[cfg(test)]
@@ -10596,6 +10705,7 @@ fn index_into(
     documents: Vec<kosha_core::Document>,
 ) -> Result<usize, String> {
     index_into_with(state, ns, documents, WriteMode::PLAIN)
+        .map_err(|failure| failure.render(WriteMode::PLAIN))
 }
 
 /// `POST /index` for one (unsharded or shard) namespace. `Err` carries a
@@ -10605,7 +10715,7 @@ fn index_into_with(
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
     mode: WriteMode,
-) -> Result<usize, String> {
+) -> Result<usize, WriteFailure> {
     let started = Instant::now();
     let write_metrics = state.ingest_stats.metrics();
     let ns = ns.clone();
@@ -10617,7 +10727,7 @@ fn index_into_with(
         .unindexed_backpressure(&ns)
         .filter(|_| !mode.skip_backpressure)
     {
-        return Err(response);
+        return Err(response.into());
     }
 
     // Upsert may rewrite immutable segments that hold prior versions of the
@@ -10651,7 +10761,7 @@ fn index_into_with(
             let outcome = state.ensure_segments_local(&paths, true);
             write_metrics.server_stage(ingest_stats::ServerStage::Hydrate, hydrating.elapsed());
             if let Some(error) = hydration_error_response(&outcome) {
-                return Err(error);
+                return Err(error.into());
             }
         }
     }
@@ -10665,9 +10775,17 @@ fn index_into_with(
             // A rejected document (e.g. a vector of the wrong dimension
             // for its field, #204) is the client's error.
             Err(KoshaError::InvalidQuery(message)) => {
-                return Err(api_error(ErrorCode::InvalidArgument, &message))
+                return Err(api_error(ErrorCode::InvalidArgument, &message).into())
             }
-            Err(e) => return Err(write_error(state, &ns, "indexing error", &e, mode, false)),
+            Err(e) => {
+                return Err(write_failure(
+                    state,
+                    &ns,
+                    "indexing error",
+                    &e,
+                    WriteStage::Append,
+                ))
+            }
         };
         // A buffer past its flush trigger is flushed by a background
         // worker (#785), or here when none runs or the namespace is already
@@ -10680,7 +10798,13 @@ fn index_into_with(
                 state.flush_queue.push(&ns);
             } else {
                 if let Err(e) = indexer.flush_for_write(&ns) {
-                    return Err(write_error(state, &ns, "indexing error", &e, mode, true));
+                    return Err(write_failure(
+                        state,
+                        &ns,
+                        "indexing error",
+                        &e,
+                        WriteStage::Durable,
+                    ));
                 }
                 flushed_here = true;
             }
@@ -10725,7 +10849,7 @@ fn index_into_with(
     };
     write_metrics.server_stage(ingest_stats::ServerStage::Publish, publishing.elapsed());
     if let Err(e) = published {
-        return Err(write_publication_error("publication failed", &e, mode));
+        return Err(write_publication_failure("publication failed", &e));
     }
 
     write_metrics.server_stage(ingest_stats::ServerStage::Total, started.elapsed());
@@ -10880,7 +11004,7 @@ fn apply_condition(
                     "condition lookup",
                     &e,
                     WriteMode::PLAIN,
-                    false,
+                    WriteStage::Lookup,
                 )
             })?;
         latest.extend(found);
@@ -11035,14 +11159,14 @@ fn replace_into(
     namespace: &NamespaceId,
     documents: Vec<kosha_core::Document>,
     mode: WriteMode,
-) -> Result<usize, String> {
+) -> Result<usize, WriteFailure> {
     let namespace = namespace.clone();
     state.ensure_writable(&namespace)?;
     if let Some(response) = state
         .unindexed_backpressure(&namespace)
         .filter(|_| !mode.skip_backpressure)
     {
-        return Err(response);
+        return Err(response.into());
     }
 
     hydrate_replacement_segments(state, &namespace)?;
@@ -11052,16 +11176,15 @@ fn replace_into(
         match indexer.replace_documents(namespace.clone(), documents) {
             Ok(count) => count,
             Err(KoshaError::InvalidQuery(message)) => {
-                return Err(api_error(ErrorCode::InvalidArgument, &message))
+                return Err(api_error(ErrorCode::InvalidArgument, &message).into())
             }
             Err(error) => {
-                return Err(write_error(
+                return Err(write_failure(
                     state,
                     &namespace,
                     "replacement error",
                     &error,
-                    mode,
-                    false,
+                    WriteStage::Append,
                 ))
             }
         }
@@ -11071,7 +11194,7 @@ fn replace_into(
         controller.ensure_namespace(namespace.clone());
     }
     if let Err(e) = state.publish_namespace(&namespace) {
-        return Err(write_publication_error("publication failed", &e, mode));
+        return Err(write_publication_failure("publication failed", &e));
     }
 
     Ok(count)

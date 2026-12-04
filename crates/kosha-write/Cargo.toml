@@ -34,6 +34,10 @@ proptest = "1"
 name = "interleavings"
 required-features = ["failpoints"]
 
+[[test]]
+name = "after_durable"
+required-features = ["failpoints"]
+
 [[bench]]
 name = "sustained_concurrent_flush"
 harness = false

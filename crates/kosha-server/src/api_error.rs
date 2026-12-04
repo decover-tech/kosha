@@ -790,13 +790,18 @@ mod tests {
              write route (index, replace, update) `details.outcome` says what happened \
              to the write:\n\n\
              | `outcome` | meaning | `retryable` |\n|---|---|---|\n\
-             | `not_applied` | The store refused the request before acting on it \
-             (429, `503 SlowDown`), or nothing was sent. | yes |\n\
-             | `unknown` | A put timed out, lost its connection or got a 500 after sending, \
-             or the records were already durable in the write-ahead log when publication \
-             failed: the write may have taken effect. | yes for plain upserts, deletes and \
-             `doc` merges (a replay converges); no for a scripted update or a \
-             `{\"not_exists\": true}` conditional write, whose replay is not harmless |\n",
+             | `not_applied` | Nothing of the write took effect: the store refused every \
+             attempt before acting on it (429, or a throttling code such as \
+             `503 SlowDown`), or the request failed before anything was written (a \
+             condition or update lookup). | yes |\n\
+             | `unknown` | The write may have taken effect: an attempt timed out, lost its \
+             connection or got a 5xx without a throttling code (a bare 503 included), the \
+             records were already durable in the write-ahead log when a later step \
+             failed, or another shard of a sharded write applied its part. | yes for plain \
+             upserts, deletes, `doc` merges and `lte`/`eq` conditional writes (a replay \
+             converges); no for a scripted update or a `{\"not_exists\": true}` or `lt` \
+             conditional write, whose replay finds the landed document and is not \
+             harmless |\n",
         );
         out
     }

@@ -1895,15 +1895,26 @@ impl Indexer {
                 break state;
             }
             drop(state);
-            self.ensure_id_index(&namespace, &handle)?;
+            // From here on the record is durable: an error says so
+            // (`after_durable`), the write may have taken effect.
+            self.ensure_id_index(&namespace, &handle)
+                .map_err(KoshaError::after_durable)?;
         };
         let applied = durable.and_then(|_| {
-            state.wal_sequence = state.wal_sequence.max(lsn);
-            // A flush may have taken a buffered copy of one of these ids
-            // meanwhile. The record is durable (replay is last-write-wins),
-            // so either publish through the upsert path or mark buffered
-            // upserts pending for the next flush pass.
-            Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)
+            let mut after_durable = || {
+                // Seam: a failure once the record is durable.
+                fail::fail_point!("write.after_durable", |_| Err(
+                    KoshaError::storage_unavailable("injected failure after the WAL append", false)
+                ));
+                state.wal_sequence = state.wal_sequence.max(lsn);
+                // A flush may have taken a buffered copy of one of these
+                // ids meanwhile. The record is durable (replay is
+                // last-write-wins), so either publish through the upsert
+                // path or mark buffered upserts pending for the next flush
+                // pass.
+                Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)
+            };
+            after_durable().map_err(KoshaError::after_durable)
         });
         let mut documents = Some(documents);
         let outcome = match applied {
@@ -1922,7 +1933,8 @@ impl Indexer {
             (Some(needs_flush), _) => Ok((count, needs_flush)),
             // Out of `inflight` first: the upsert path drains it.
             (None, documents) => Ok((
-                self.upsert_documents(namespace, documents.unwrap_or_default(), false)?,
+                self.upsert_documents(namespace, documents.unwrap_or_default(), false)
+                    .map_err(KoshaError::after_durable)?,
                 false,
             )),
         }

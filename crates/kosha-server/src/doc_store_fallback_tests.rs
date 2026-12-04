@@ -50,6 +50,9 @@ pub(super) enum Fault {
     Status(&'static str, &'static str),
     /// The connection is closed without an answer.
     Reset,
+    /// A PUT that stores the object and then answers with an S3 error:
+    /// a put that landed although its answer says otherwise.
+    StoredThen(&'static str, &'static str),
 }
 
 /// `(method, key substring, fault, answers left)`.
@@ -296,9 +299,14 @@ fn serve_one(
     match take_fault(faults, &method, &path) {
         // Dropped unread: the client sees the connection close or reset.
         Some(Fault::Reset) => return Ok(()),
-        Some(Fault::Status(status, code)) => {
+        Some(fault @ (Fault::Status(status, code) | Fault::StoredThen(status, code))) => {
             if method == "PUT" || method == "POST" {
-                read_body(&mut stream, &mut reader, &headers)?;
+                let body = read_body(&mut stream, &mut reader, &headers)?;
+                if matches!(fault, Fault::StoredThen(..)) {
+                    let dest = root.join(&path);
+                    fs::create_dir_all(dest.parent().unwrap())?;
+                    fs::write(&dest, &body)?;
+                }
             }
             let body = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code>\
