@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.6.0"
+    version: "1.7.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -3333,6 +3333,8 @@ message NamespaceSchema {
   // predates that, and its `indexed` flags are ignored. Clients may send
   // it back; it has no effect on a request.
   bool honours_indexed = 5;
+  // Refuse writes and deletes with 403 while reads keep working (#823).
+  bool read_only = 6;
 }
 
 message FieldSchema {
@@ -3644,7 +3646,8 @@ message Field {
   // The value's type, PascalCase: "Text", "Keyword", "Integer", "Float",
   // "Date", "Boolean", "Vector" (value: a JSON array of numbers), or
   // "GeoPoint" (value: "lat,lon", {"lat": .., "lon": ..} or GeoJSON
-  // [lon, lat]).
+  // [lon, lat]), or, on writes, "Uuid" (#825: canonicalized and stored as
+  // a "Keyword").
   string field_type = 2 [
     (google.api.field_behavior) = REQUIRED,
     (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_field) = {
@@ -3656,7 +3659,8 @@ message Field {
         "Date",
         "Boolean",
         "Vector",
-        "GeoPoint"
+        "GeoPoint",
+        "Uuid"
       ]
     }
   ];
@@ -3676,7 +3680,9 @@ message IndexDocumentsRequest {
   repeated Document documents = 2 [(google.api.field_behavior) = REQUIRED];
   // Write each document only when this holds against its latest version
   // (#729); the others are skipped and reported in `results`.
-  WriteCondition condition = 3;
+  WriteCondition condition = 3;  // Skip the unindexed-backlog 429 (#819): for bulk loaders that accept
+  // eventual consistency. Body-size and storage limits still apply.
+  bool disable_backpressure = 4;
 }
 
 // A conditional write (#729): `{"field", "op", "ref": "new"}` compares the
@@ -3712,7 +3718,9 @@ message ReplaceDocumentsRequest {
   // Full or partial documents, matched by `id`.
   repeated Document documents = 2 [(google.api.field_behavior) = REQUIRED];
   // As IndexDocumentsRequest.condition (#729).
-  WriteCondition condition = 3;
+  WriteCondition condition = 3;  // Skip the unindexed-backlog 429 (#819): for bulk loaders that accept
+  // eventual consistency. Body-size and storage limits still apply.
+  bool disable_backpressure = 4;
 }
 
 message ReplaceDocumentsResponse {
@@ -3927,6 +3935,14 @@ message SearchRequest {
   // With the dashboard on (#214): add the phase breakdown `timings` to the
   // response.
   optional bool timings = 30;
+  // Add the planner's decisions as `plan` to the response (#821): WAND vs
+  // exhaustive BM25, kNN mode and cutoff, segments pruned. Results are
+  // unchanged, and the answer is never served from the result cache.
+  optional bool explain = 31;
+  // Per-hit computed values on the returned page (#824), at most 256:
+  // `{"name": {"vector_dist": {"field", "vector", "metric"}}}` where
+  // metric is `cosine` (default, 1 - cos) or `euclidean_squared`.
+  google.protobuf.Struct compute = 32;
 }
 
 message Bm25Params {
@@ -4078,6 +4094,8 @@ message SearchResponse {
   optional string consistency_fallback = 11;
   // `"timings": true` requests with the dashboard on (#214).
   google.protobuf.Struct timings = 12;
+  // `"explain": true` requests (#821).
+  google.protobuf.Struct plan = 13;
 }
 
 message MultiSearchRequest {
@@ -4125,6 +4143,9 @@ message ScoredDocument {
   // provider's score (= score; unset when the rerank degraded).
   optional double fused_score = 7;
   optional double rerank_score = 8;
+  // The request's `compute` values for this hit (#824); null when the hit
+  // has no vector of that name and width.
+  google.protobuf.Struct computed = 9;
 }
 
 // 1-based ranks in each retriever's namespace-wide list; unset when the hit
