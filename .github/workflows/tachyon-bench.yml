@@ -1,0 +1,194 @@
+# tachyon-bench (never merged): GitHub-hosted vs Blacksmith vs Tachyon on
+# kosha's own CI jobs. Runs on every push to this branch:
+#
+#   up       start the Tachyon staging host and deploy decover-tech/tachyon's
+#            perf/instrumentation build (spans and per-job breakdowns on)
+#   bench    test, clippy, docker build on ubuntu-24.04,
+#            blacksmith-2vcpu-ubuntu-2404 and tachyon-ubuntu-24.04-2x (all
+#            2 vCPU; on the Hetzner host Tachyon runs all three at once)
+#   report   timings of every job from GitHub's API, Tachyon's breakdown of
+#            each of its jobs, in the run summary; stops the host
+#
+# The scripts come from decover-tech/tachyon (ops/loop/, cmd/tachyon-eval),
+# read with the Tachyon Perf Staging App's token.
+name: tachyon-bench
+
+on:
+  push:
+    branches: [tachyon-bench]
+
+concurrency:
+  group: tachyon-bench
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+
+env:
+  TACHYON_REF: perf/instrumentation
+  # The Hetzner bench host (AX102: Ryzen 9 7950X3D, 16c/32t, 128 GB, 2x NVMe),
+  # always on: eval.sh's EVAL_HOST mode, no AWS. Clear it to go back to the
+  # EC2 staging host.
+  EVAL_HOST: 2.29.252.89
+  EVAL_USER: ubuntu
+  EVAL_MAX_UP_HOURS: "0"
+  EVAL_DNS: 185.12.64.1
+  EVAL_FAILURE_DOMAIN: hetzner-hel1
+  EVAL_DATA_DEVS: /dev/nvme0n1p5 /dev/nvme1n1p5
+  # Room for all three of Tachyon's 2-vCPU jobs at once, like GitHub-hosted
+  # and Blacksmith, each from a warm VM.
+  EVAL_VCPU: "24"
+  EVAL_MEMORY_GB: "96"
+  EVAL_WARM: "2:3"
+
+jobs:
+  up:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/create-github-app-token@v1
+        id: app
+        with:
+          app-id: ${{ secrets.TACHYON_BENCH_APP_ID }}
+          private-key: ${{ secrets.TACHYON_BENCH_APP_KEY }}
+          owner: decover-tech
+          repositories: tachyon
+      - uses: actions/checkout@v4
+        with:
+          repository: decover-tech/tachyon
+          ref: ${{ env.TACHYON_REF }}
+          token: ${{ steps.app.outputs.token }}
+          path: tachyon
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: env.EVAL_HOST == ''
+        with:
+          role-to-assume: ${{ secrets.TACHYON_PERF_ROLE_ARN }}
+          aws-region: us-east-1
+          role-duration-seconds: 14400
+      - name: Start and deploy
+        working-directory: tachyon
+        env:
+          TACHYON_PERF_SSH_KEY: ${{ env.EVAL_HOST != '' && secrets.TACHYON_BENCH_HOST_SSH_KEY || secrets.TACHYON_PERF_SSH_KEY }}
+          TACHYON_BENCH_APP_KEY: ${{ secrets.TACHYON_BENCH_APP_KEY }}
+          EVAL_APP_ID: ${{ secrets.TACHYON_BENCH_APP_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$TACHYON_PERF_SSH_KEY" > "$RUNNER_TEMP/host.pem"
+          printf '%s\n' "$TACHYON_BENCH_APP_KEY" > "$RUNNER_TEMP/app.pem"
+          set -a; . ops/loop/eval.conf; set +a
+          cp ops/loop/eval.sh "$RUNNER_TEMP/eval.sh"
+          EVAL_GITHUB=real EVAL_SSH_KEY="$RUNNER_TEMP/host.pem" EVAL_APP_KEY_FILE="$RUNNER_TEMP/app.pem" \
+            EVAL_OPEN_SSH=1 EVAL_OUT=eval-out bash "$RUNNER_TEMP/eval.sh" up
+
+  github:
+    needs: up
+    uses: ./.github/workflows/tachyon-bench-jobs.yml
+    with: { provider: github, runner: ubuntu-24.04 }
+  blacksmith:
+    needs: up
+    uses: ./.github/workflows/tachyon-bench-jobs.yml
+    with: { provider: blacksmith, runner: blacksmith-2vcpu-ubuntu-2404 }
+
+  # All of Tachyon's jobs at once, as one matrix, like GitHub-hosted and
+  # Blacksmith: GitHub announces every job as queued together, more than the
+  # one-slot staging host can run. Tachyon must keep the others waiting and
+  # run each once room frees (finding F16, PR on the test branch).
+  tachyon-matrix:
+    needs: up
+    uses: ./.github/workflows/tachyon-bench-jobs.yml
+    with: { provider: tachyon, runner: tachyon-ubuntu-24.04-2x }
+
+  report:
+    needs: up
+    if: always() && needs.up.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+      actions: write # read job timings; cancel jobs left queued
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        working-directory: tachyon
+    steps:
+      - uses: actions/create-github-app-token@v1
+        id: app
+        with:
+          app-id: ${{ secrets.TACHYON_BENCH_APP_ID }}
+          private-key: ${{ secrets.TACHYON_BENCH_APP_KEY }}
+          owner: decover-tech
+          repositories: tachyon
+      - uses: actions/checkout@v4
+        with:
+          repository: decover-tech/tachyon
+          ref: ${{ env.TACHYON_REF }}
+          token: ${{ steps.app.outputs.token }}
+          path: tachyon
+      - name: Wait for Tachyon's jobs
+        if: needs.up.result == 'success'
+        run: |
+          set -a; . ops/loop/eval.conf; set +a
+          bash ops/loop/wait-bench.sh '^tachyon-[a-z]+ /' 3 "$RUNNER_TEMP/jobs.json"
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: env.EVAL_HOST == ''
+        with:
+          role-to-assume: ${{ secrets.TACHYON_PERF_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Collect Tachyon's breakdowns
+        if: needs.up.result == 'success'
+        env:
+          TACHYON_PERF_SSH_KEY: ${{ env.EVAL_HOST != '' && secrets.TACHYON_BENCH_HOST_SSH_KEY || secrets.TACHYON_PERF_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$TACHYON_PERF_SSH_KEY" > "$RUNNER_TEMP/host.pem"
+          cp ops/loop/eval.sh "$RUNNER_TEMP/eval.sh"
+          EVAL_SSH_KEY="$RUNNER_TEMP/host.pem" EVAL_OPEN_SSH=1 EVAL_OUT=eval-out \
+            bash "$RUNNER_TEMP/eval.sh" collect "$RUNNER_TEMP/jobs.json"
+      - name: Stop host
+        if: always()
+        env:
+          TACHYON_PERF_SSH_KEY: ${{ env.EVAL_HOST != '' && secrets.TACHYON_BENCH_HOST_SSH_KEY || secrets.TACHYON_PERF_SSH_KEY }}
+        run: |
+          set -a; . ops/loop/eval.conf; set +a
+          printf '%s\n' "$TACHYON_PERF_SSH_KEY" > "$RUNNER_TEMP/host.pem"
+          EVAL_SSH_KEY="$RUNNER_TEMP/host.pem" bash ops/loop/eval.sh down
+      - name: Wait for GitHub-hosted and Blacksmith jobs
+        if: needs.up.result == 'success'
+        run: |
+          set -a; . ops/loop/eval.conf; set +a
+          bash ops/loop/wait-bench.sh '^(github|blacksmith) /' 6 "$RUNNER_TEMP/jobs.json"
+      - uses: actions/setup-go@v5
+        if: needs.up.result == 'success'
+        with:
+          go-version-file: tachyon/go.mod
+          cache-dependency-path: tachyon/go.sum
+      - name: Compare
+        if: needs.up.result == 'success'
+        run: |
+          set -euo pipefail
+          records=()
+          [ ! -f eval-out/bench.json ] || records=(-records eval-out/bench.json)
+          go run ./cmd/tachyon-eval compare -jobs "$RUNNER_TEMP/jobs.json" "${records[@]}" \
+            -ref "kosha@${GITHUB_SHA::7} on tachyon $(git rev-parse --short HEAD)" \
+            -out eval-out/bench-final.json -summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tachyon-bench-${{ github.sha }}
+          path: |
+            tachyon/eval-out/bench-final.json
+            tachyon/eval-out/bench.json
+            tachyon/eval-out/services.log
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Cancel unfinished bench jobs
+        if: always() && needs.up.result == 'success'
+        run: |
+          left=$(jq '[.[].jobs[] | select(.name | test("^(github|blacksmith|tachyon)[a-z-]* /")) | select(.status != "completed")] | length' "$RUNNER_TEMP/jobs.json" 2>/dev/null || echo 0)
+          if [ "$left" != 0 ]; then gh run cancel "$GITHUB_RUN_ID"; fi
