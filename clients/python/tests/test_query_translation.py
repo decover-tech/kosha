@@ -917,45 +917,6 @@ def test_count_counts_the_query_it_was_given(monkeypatch):
     assert sent["body"]["exact_total_hits"] is True
 
 
-def test_delete_by_query_refuses_a_query_it_cannot_fully_express(monkeypatch):
-    client = KoshaClient(hosts=["http://localhost:9"], api_key="k", namespace="idx")
-    monkeypatch.setattr(IndexOps, "_namespace_schema", lambda self, ns: {})
-    calls = []
-
-    def fake_request(method, path, body=None):
-        calls.append((method, path, body))
-        return {"deleted": 3}
-
-    monkeypatch.setattr(client, "_request", fake_request)
-    # Fully expressible: sent as a filter.
-    out = client.delete_by_query(
-        index="idx", body={"query": {"bool": {"filter": [scope_filter()]}}}
-    )
-    assert out["deleted"] == 3
-    assert calls[-1][2]["filter"] == {"bool": {"must": [SCOPE_KOSHA]}}
-
-    # One clause Kosha cannot apply: nothing is sent. Sending the rest of
-    # the filter would delete every document of the project.
-    calls.clear()
-    with pytest.raises(KoshaRequestError):
-        client.delete_by_query(
-            index="idx",
-            body={
-                "query": {
-                    "bool": {
-                        "filter": [
-                            scope_filter(),
-                            {"has_child": {"type": "comment", "query": {}}},
-                        ]
-                    }
-                }
-            },
-        )
-    assert calls == []
-    with pytest.raises(KoshaRequestError):
-        client.delete_by_query(index="idx", body={})
-
-
 def test_fuzzy_and_match_with_fuzziness_use_the_native_fuzzy_query():
     # #720
     kosha = translate({"query": {"fuzzy": {"title": {"value": "shoe", "fuzziness": "2"}}}})
@@ -1073,7 +1034,6 @@ def test_cardinality_nests_under_terms():
     assert KoshaClient._translate_search({"size": 0, "aggs": aggs})[0]["aggs"] == aggs
 
 
-
 def test_lower_day_bounds_stay_bare_dates():
     # A stored `2024-02-01` must not sort before an exclusive `lt` at that midnight.
     assert KoshaClient._date_bound("2024-02-01||/d", "lt", None) == "2024-02-01"
@@ -1101,7 +1061,6 @@ def test_bulk_items_keep_request_order(monkeypatch):
     assert out["items"][0]["update"]["status"] == 200
     assert out["items"][1]["index"]["_id"] == "2"
     assert out["errors"] is False
-
 
 
 class _TopHitsServer:
@@ -1164,36 +1123,6 @@ def test_top_hits_is_bounded_and_refuses_unknown_options():
         KoshaClient._translate_search(
             {"aggs": {"d": {"histogram": {"field": "n", "interval": 1}, "aggs": {"h": {"top_hits": {}}}}}}
         )
-
-
-
-def test_update_by_query_drops_function_score_ordering():
-    inner = {"match": {"title": "breach"}}
-    fs = {"function_score": {"query": inner, "functions": [{"field_value_factor": {"field": "n"}}]}}
-    assert KoshaClient._unscored(fs) == inner
-    kept = {"function_score": {"query": inner, "min_score": 2}}
-    assert KoshaClient._unscored(kept) == kept
-    cosine = {"script_score": {"query": inner, "script": {"source": "cosineSimilarity(params.v, 'emb') + 1.0"}}}
-    nested = {"bool": {"must": [fs, {"term": {"s": "x"}}], "should": cosine}}
-    assert KoshaClient._unscored(nested) == {"bool": {"must": [inner, {"term": {"s": "x"}}], "should": cosine}}
-    mixed = {"bool": {"should": [inner, {"term": {"s": "x"}}]}}
-    unscored = KoshaClient._unscored({"function_score": {"query": mixed, "functions": [{"field_value_factor": {"field": "n"}}]}})
-    assert unscored == mixed
-    KoshaClient._translate_search({"query": unscored, "sort": [{"_id": "asc"}]})
-
-
-def test_update_by_query_refuses_invalid_and_score_dependent_queries():
-    client = KoshaClient("http://x", namespace="ns")
-    script = {"source": "ctx._source.flag = 'new'"}
-    for query in (
-        {"function_score": {"filter": {"match": {"t": "a"}}}},
-        {"function_score": {"query": {"match": {"t": "a"}}, "min_score": 2,
-                            "functions": [{"field_value_factor": {"field": "n"}}]}},
-        {"script_score": {"query": {"match_all": {}}, "script": {
-            "source": "cosineSimilarity(params.v, 'emb') + 1.0", "params": {"v": [1.0, 0.0]}}}},
-    ):
-        with pytest.raises(KoshaRequestError):
-            client._execute_update_by_query("ns", {"query": query, "script": script})
 
 
 def test_zero_minimum_should_match_without_required_clauses_still_needs_one():

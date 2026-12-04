@@ -35,8 +35,8 @@
     },
     "index_api": {
       "supported": 11,
-      "partial": 8,
-      "rejected": 2
+      "partial": 9,
+      "rejected": 1
     }
   },
   "cases": [
@@ -2585,17 +2585,17 @@
       "construct": "update_by_query, tasks.get",
       "outcome": "partial",
       "note": "The script runs on the server per document, in batches of 1,000 written all-or-nothing; runs synchronously, or as a task polled with `tasks.get`.",
-      "divergence": "The same Painless subset as `update`. Tasks live in the client process.",
+      "divergence": "The same Painless subset as `update`. `wait_for_completion=false` runs the update before answering; the task result is kept in memory on the writer and lost on restart.",
       "verified": "live",
       "api": "update_by_query"
     },
     {
       "id": "api.scroll",
       "category": "index_api",
-      "construct": "scroll, clear_scroll",
-      "outcome": "rejected",
-      "note": "`scroll` raises NotImplementedError; walk results with `search_after` (or from / size). `clear_scroll` is a no-op.",
-      "rejected_by": "client",
+      "construct": "scroll, clear_scroll, create_pit, delete_pit, delete_all_pits",
+      "outcome": "partial",
+      "note": "Scroll and point-in-time ids carry their cursor, so they work on any server until their keep-alive (at most 1d) runs out.",
+      "divergence": "Not a snapshot: later pages see writes made since the cursor opened. `clear_scroll` and `delete_pit` cannot revoke an id before it expires.",
       "verified": "live",
       "api": "scroll"
     },

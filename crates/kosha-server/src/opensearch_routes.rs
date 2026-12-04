@@ -76,6 +76,14 @@ pub(crate) enum Op {
     DeleteByQuery,
     /// `GET /_tasks/{id}`.
     Task,
+    /// `POST /_search/scroll`.
+    Scroll,
+    /// `DELETE /_search/scroll`.
+    ClearScroll,
+    /// `POST /{index}/_search/point_in_time`.
+    CreatePit,
+    /// `DELETE /_search/point_in_time[/_all]`.
+    DeletePit,
 }
 
 impl Op {
@@ -128,6 +136,25 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
     if let ["_tasks", id] = parts.as_slice() {
         return (method == "GET" && !id.is_empty())
             .then(|| (Op::Task, String::new(), Some(crate::path_decode(id))));
+    }
+    let root = |op| Some((op, String::new(), None));
+    match (method, parts.as_slice()) {
+        // A search in a point in time names no index.
+        ("GET" | "POST", ["_search"]) => return root(Op::Search),
+        ("GET" | "POST", ["_search", "scroll"]) => return root(Op::Scroll),
+        ("DELETE", ["_search", "scroll"]) => return root(Op::ClearScroll),
+        // No `/_search/scroll/{id}`: the id carries the query, and request
+        // paths are logged.
+        ("DELETE", ["_search", "point_in_time"]) => return root(Op::DeletePit),
+        ("DELETE", ["_search", "point_in_time", "_all"]) => {
+            return Some((Op::DeletePit, String::new(), Some("_all".into())))
+        }
+        ("POST", [index, "_search", "point_in_time"])
+            if !index.is_empty() && !index.starts_with('_') && !index.contains(['*', ',']) =>
+        {
+            return Some((Op::CreatePit, crate::path_decode(index), None));
+        }
+        _ => {}
     }
     let (index, action, id) = match parts.as_slice() {
         [action] if action.starts_with('_') => ("", *action, None),
@@ -193,10 +220,11 @@ pub(crate) fn route(
     };
     use crate::opensearch_docs as docs;
     use crate::opensearch_indices as indices;
+    use crate::opensearch_scroll as scroll;
     Some(match op {
         Op::Info => respond(200, &info()),
         Op::Search => match body_json(body) {
-            Ok(b) => match search(&index, &b, &params, tenant, state) {
+            Ok(b) => match scroll::search_request(&index, b, &params, tenant, state) {
                 Ok(v) => respond(200, &v),
                 Err(e) => error_response(&e),
             },
@@ -250,6 +278,14 @@ pub(crate) fn route(
             crate::opensearch_byquery::delete_by_query(&index, &b, &params, tenant, state)
         })),
         Op::Task => done(crate::opensearch_byquery::get_task(&id, tenant, state)),
+        Op::Scroll => {
+            done(body_json(body).and_then(|b| scroll::scroll(&b, &params, &id, tenant, state)))
+        }
+        Op::ClearScroll => {
+            done(body_json(body).and_then(|b| scroll::clear_scroll(&b, &params, &id)))
+        }
+        Op::CreatePit => done(scroll::create_pit(&index, &params, tenant, state)),
+        Op::DeletePit => done(body_json(body).and_then(|b| scroll::delete_pit(&b, id == "_all"))),
         Op::IndexExists => head(indices::exists(&index, tenant, state)),
         Op::CreateIndex => done(
             body_json(body).and_then(|b| indices::create(&index, &Value::Object(b), tenant, state)),
@@ -724,6 +760,30 @@ mod tests {
             Some((Op::Task, String::new(), Some("kosha:ab".into())))
         );
         assert_eq!(parse("DELETE", "/opensearch/_tasks/kosha:ab"), None);
+        assert_eq!(
+            parse("POST", "/opensearch/_search"),
+            Some((Op::Search, String::new()))
+        );
+        assert_eq!(
+            parse_full("POST", "/opensearch/_search/scroll?scroll=1m"),
+            Some((Op::Scroll, String::new(), None))
+        );
+        assert_eq!(parse_full("DELETE", "/opensearch/_search/scroll/abc"), None);
+        assert_eq!(
+            parse(
+                "POST",
+                "/opensearch/docs/_search/point_in_time?keep_alive=1m"
+            ),
+            Some((Op::CreatePit, "docs".into()))
+        );
+        assert_eq!(
+            parse_full("DELETE", "/opensearch/_search/point_in_time/_all"),
+            Some((Op::DeletePit, String::new(), Some("_all".into())))
+        );
+        assert_eq!(
+            parse("POST", "/opensearch/_all/_search/point_in_time"),
+            None
+        );
         assert_eq!(parse("POST", "/opensearch/_update_by_query"), None);
         assert_eq!(
             parse("POST", "/opensearch/docs/_search?size=3"),
@@ -763,7 +823,6 @@ mod tests {
             Some((Op::Mget, String::new()))
         );
         assert_eq!(parse("POST", "/opensearch/_update/1"), None);
-        assert_eq!(parse("POST", "/opensearch/_search"), None);
         assert_eq!(parse("GET", "/opensearch/docs/_doc"), None);
         assert_eq!(parse("POST", "/opensearch/docs/_update"), None);
         assert_eq!(parse("POST", "/opensearch/docs/_doc/1/x"), None);

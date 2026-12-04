@@ -880,13 +880,47 @@ def api_update_by_query(ctx: ApiContext) -> str:
 
 
 def api_scroll(ctx: ApiContext) -> str:
+    ns = _fresh(ctx, "scroll")
+    ctx.docs.bulk(
+        body=[x for i in range(5) for x in ({"index": {"_id": "s%d" % i}}, {"n": i})],
+        index=ns,
+        refresh=True,
+    )
+    page = ctx.docs.search(index=ns, body={"size": 2, "sort": [{"n": "asc"}]}, scroll="1m")
+    _require(page["hits"]["total"]["value"] == 5, "a scroll's first page counted %s" % page["hits"]["total"])
+    seen = [h["_id"] for h in page["hits"]["hits"]]
+    sid = page["_scroll_id"]
+    for _ in range(5):
+        page = ctx.docs.scroll(body={"scroll_id": sid, "scroll": "1m"})
+        if not page["hits"]["hits"]:
+            break
+        seen += [h["_id"] for h in page["hits"]["hits"]]
+        sid = page["_scroll_id"]
+    _require(seen == ["s%d" % i for i in range(5)], "scroll pages returned %s" % seen)
+    _require(ctx.docs.clear_scroll(body={"scroll_id": [sid]}).get("succeeded") is True, "clear_scroll did not succeed")
     try:
-        ctx.client.scroll(scroll_id="x")
-        raise CaseFailed("scroll did not raise")
-    except NotImplementedError:
-        pass
-    ctx.client.clear_scroll(scroll_id="x")
-    return "NotImplementedError; clear_scroll no-op"
+        ctx.docs.scroll(body={"scroll_id": "x", "scroll": "1m"})
+        raise CaseFailed("a malformed scroll id was accepted")
+    except ctx.errors as e:
+        _require(e.status_code in (400, 404), "a malformed scroll id answered %s" % e.status_code)
+
+    pit = ctx.docs.create_pit(index=ns, keep_alive="1m")["pit_id"]
+    seen, after = [], None
+    for _ in range(5):
+        body = {"size": 2, "sort": [{"n": "asc"}], "pit": {"id": pit, "keep_alive": "1m"}}
+        if after is not None:
+            body["search_after"] = after
+        page = ctx.docs.search(body=body)
+        hits = page["hits"]["hits"]
+        if not hits:
+            break
+        seen += [h["_id"] for h in hits]
+        pit, after = page["pit_id"], hits[-1]["sort"]
+    _require(seen == ["s%d" % i for i in range(5)], "point-in-time pages returned %s" % seen)
+    out = ctx.docs.delete_pit(body={"pit_id": [pit]})
+    _require(out["pits"][0]["successful"] is True, "delete_pit returned %s" % out)
+    _require("pits" in ctx.docs.delete_all_pits(), "delete_all_pits has no pits")
+    return "scroll and point-in-time pages walk every match once; malformed ids refused"
 
 
 def api_ping(ctx: ApiContext) -> str:
