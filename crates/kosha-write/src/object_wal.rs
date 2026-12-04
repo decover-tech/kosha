@@ -852,12 +852,21 @@ mod tests {
         let (other, recovered) = open(&backend);
         assert_eq!(recovered, vec!["a"]);
         other.append(&ns(), &[doc("foreign")]).unwrap();
-        let before = backend.keys();
+        // The fenced writer's own frontier entry may still be written in
+        // the background (readers take the newest epoch's): not compared.
+        let keys = || -> Vec<String> {
+            backend
+                .keys()
+                .into_iter()
+                .filter(|k| !k.contains("/meta/frontier-"))
+                .collect()
+        };
+        let before = keys();
         let err = writer.append(&ns(), &[doc("late")]).unwrap_err();
         assert!(err.to_string().contains("fenced"), "{err}");
         let err = writer.append(&ns(), &[doc("later")]).unwrap_err();
         assert!(err.to_string().contains("fenced"), "{err}");
-        assert_eq!(backend.keys(), before);
+        assert_eq!(keys(), before);
         other.append(&ns(), &[doc("foreign-2")]).unwrap();
         drop((writer, other));
         assert_eq!(open(&backend).1, vec!["a", "foreign", "foreign-2"]);
