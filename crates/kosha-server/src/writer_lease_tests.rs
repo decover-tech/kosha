@@ -983,3 +983,336 @@ fn two_indexers_coordinate_compaction_with_per_namespace_compaction_leases() {
         .writer_leases
         .try_acquire_compaction_lease(&ns(), &indexer_b.controller));
 }
+
+/// A WAL object backend whose object PUTs can be slowed down, to hold a
+/// split-mode write between its WAL enqueue and its apply.
+#[cfg(feature = "s3")]
+#[derive(Debug, Clone)]
+struct SlowPutBackend {
+    inner: kosha_write::object_wal::MemoryObjectBackend,
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(feature = "s3")]
+impl kosha_write::object_wal::WalObjectBackend for SlowPutBackend {
+    fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+        let delay = self.delay_ms.load(std::sync::atomic::Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        self.inner.put_if_absent(key, bytes)
+    }
+    fn put(&self, key: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+        self.inner.put(key, bytes)
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KoshaError> {
+        self.inner.get(key)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>, KoshaError> {
+        self.inner.list(prefix)
+    }
+    fn delete(&self, keys: &[String]) -> Result<(), KoshaError> {
+        self.inner.delete(keys)
+    }
+}
+
+/// Split-mode fixture: ingest + indexer + a query reader, sharing one
+/// controller, one in-memory object WAL and one FakeS3 bucket.
+#[cfg(feature = "s3")]
+struct SplitFixture {
+    shared: Arc<Mutex<kosha_control::Controller>>,
+    backend: kosha_write::object_wal::MemoryObjectBackend,
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    _s3: crate::doc_store_fallback_tests::FakeS3,
+    ingest: Arc<AppState>,
+    indexer: AppState,
+    reader: AppState,
+}
+
+#[cfg(feature = "s3")]
+impl SplitFixture {
+    fn new(name: &str) -> Self {
+        use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+        let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+        let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+        let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let slow = SlowPutBackend {
+            inner: backend.clone(),
+            delay_ms: Arc::clone(&delay_ms),
+        };
+        let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+            kosha_write::object_wal::ObjectWalStore::new(Arc::new(slow), "ingest-0").unwrap(),
+        );
+        let s3 = FakeS3::start(temp_dir(name));
+        let (ingest, _) = wal_state(
+            &shared,
+            role::Role::Ingest,
+            Some(Arc::clone(&wal)),
+            None,
+            Duration::from_secs(30),
+        );
+        let ingest = Arc::new(s3.attach(ingest));
+        let (indexer, _) = wal_state(
+            &shared,
+            role::Role::Indexer,
+            None,
+            Some(Arc::clone(&wal)),
+            Duration::from_secs(30),
+        );
+        let indexer = s3.attach(indexer);
+        // Built before anything is committed: a query pod that follows the
+        // control store.
+        let (reader, _) = wal_state(
+            &shared,
+            role::Role::Query,
+            None,
+            None,
+            Duration::from_secs(30),
+        );
+        let reader = s3.attach(reader);
+        Self {
+            shared,
+            backend,
+            delay_ms,
+            _s3: s3,
+            ingest,
+            indexer,
+            reader,
+        }
+    }
+
+    fn tick(&self) -> wal_indexer::WalIndexTickReport {
+        wal_indexer::run_wal_indexer_tick(&self.indexer)
+    }
+
+    /// Live ids of the committed manifest, read the way a fresh query pod
+    /// would: a new reader that follows the control store and searches.
+    fn committed_ids(&self) -> Vec<String> {
+        let reader = &self.reader;
+        reader.run_manifest_refresh_tick();
+        let response = call(
+            reader,
+            "POST /v1/namespaces/docs/search",
+            serde_json::json!({"query_text": "doc", "top_k": 100}),
+        );
+        assert_eq!(status(&response), 200, "{response}");
+        let body: serde_json::Value =
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let mut ids: Vec<String> = body["results"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .iter()
+            .map(|hit| hit["doc_id"].as_str().unwrap_or_default().to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn describe(&self) -> String {
+        let m = committed(&self.shared);
+        format!(
+            "committed v{} checkpoint={} origin={:?} segments={:?} wal_keys={:?}",
+            m.version,
+            m.wal_checkpoint,
+            m.wal_origin,
+            m.segments
+                .iter()
+                .map(|s| (s.segment_id.0.clone(), s.doc_count))
+                .collect::<Vec<_>>(),
+            self.backend.keys()
+        )
+    }
+}
+
+#[cfg(feature = "s3")]
+fn delete_id(state: &AppState, id: &str) -> String {
+    call(
+        state,
+        "POST /v1/namespaces/docs/delete",
+        serde_json::json!({"filter": {"ids": {"values": [id]}}}),
+    )
+}
+
+/// Split mode: an acknowledged write the indexer has not read yet, then a
+/// delete of another (committed) document on the ingest, published before
+/// the next indexer tick. The acknowledged write must end up committed
+/// exactly once.
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_delete_on_ingest_keeps_an_unindexed_acked_write() {
+    let f = SplitFixture::new("split-delete-seq");
+    assert_eq!(status(&write(&f.ingest, &["x"])), 200);
+    assert_eq!(f.tick().indexed_records, 1);
+    f.ingest.run_manifest_refresh_tick();
+    eprintln!(
+        "after x: {} ingest_pending={}",
+        f.describe(),
+        f.ingest.indexer.pending_doc_count(&ns())
+    );
+
+    // Acked, durable in the WAL, not read by the indexer yet.
+    assert_eq!(status(&write(&f.ingest, &["a"])), 200);
+    eprintln!(
+        "after a: {} ingest_pending={}",
+        f.describe(),
+        f.ingest.indexer.pending_doc_count(&ns())
+    );
+
+    let response = delete_id(&f.ingest, "x");
+    eprintln!("delete x: {response}");
+    assert_eq!(status(&response), 200, "{response}");
+    eprintln!("after delete: {}", f.describe());
+
+    let report = f.tick();
+    eprintln!("tick: {report:?}; {}", f.describe());
+    assert_eq!(f.committed_ids(), vec!["a".to_string()], "{}", f.describe());
+}
+
+/// The same with the acknowledged write still between its WAL enqueue and
+/// its apply when the delete starts (its S3 WAL PUT held for 400 ms). The
+/// delete's checkpoint is its own LSN, above the write's, so the write must
+/// be in what the delete publishes. `lock_writes` (kosha-write lib.rs:831)
+/// waits for in-flight appends to land in the buffer, and the delete's
+/// `flush_namespace_in` then writes it into a segment.
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_delete_racing_an_inflight_write_keeps_the_write() {
+    let f = SplitFixture::new("split-delete-race");
+    assert_eq!(status(&write(&f.ingest, &["x"])), 200);
+    assert_eq!(f.tick().indexed_records, 1);
+    f.ingest.run_manifest_refresh_tick();
+
+    f.delay_ms.store(400, std::sync::atomic::Ordering::SeqCst);
+    let ingest = Arc::clone(&f.ingest);
+    let writer = std::thread::spawn(move || {
+        let started = Instant::now();
+        (write(&ingest, &["a"]), started.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    f.delay_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+    let started = Instant::now();
+    let response = delete_id(&f.ingest, "x");
+    let delete_took = started.elapsed();
+    let (written, write_took) = writer.join().unwrap();
+    eprintln!("write took {write_took:?}; delete took {delete_took:?}");
+    assert_eq!(status(&written), 200, "{written}");
+    assert_eq!(status(&response), 200, "{response}");
+    assert!(
+        write_took >= Duration::from_millis(400) && delete_took >= Duration::from_millis(150),
+        "the delete ran while the write was in flight"
+    );
+    f.tick();
+    assert_eq!(f.committed_ids(), vec!["a".to_string()], "{}", f.describe());
+}
+
+/// Split mode: once an indexer has committed a document the ingest
+/// buffered, the ingest must stop holding it as unindexed. Untrimmed by
+/// the committed checkpoint, the ingest's buffer grew with every write
+/// until a flush path on the ingest drained it, and `unindexed_usage`
+/// (the #255 backpressure input) counted all of it.
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_ingest_forgets_documents_the_indexer_committed() {
+    let f = SplitFixture::new("split-buffer-trim");
+    assert_eq!(status(&write(&f.ingest, &["a", "b"])), 200);
+    assert_eq!(status(&write(&f.ingest, &["c"])), 200);
+    let report = f.tick();
+    assert_eq!((report.indexed_records, report.errors), (2, 0));
+    f.ingest.run_manifest_refresh_tick();
+    assert_eq!(
+        f.ingest.indexer.manifest_version(&ns()),
+        Some(committed(&f.shared).version)
+    );
+    assert_eq!(
+        f.ingest.indexer.unindexed_usage(&ns()).0,
+        0,
+        "ingest still buffers {} document(s) the indexer committed through checkpoint {}",
+        f.ingest.indexer.pending_doc_count(&ns()),
+        committed(&f.shared).wal_checkpoint
+    );
+}
+
+/// Split mode: a flush on the ingest (`POST .../flush`, and the flush every
+/// delete-by-query, replace, export and branch does first) must not write
+/// documents the indexer already committed into a second segment. Before
+/// the buffer was trimmed by the committed checkpoint it flushed the whole
+/// buffer, so every such document had two live copies and was returned
+/// twice. Here through a delete-by-query that matches nothing.
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_flush_on_ingest_does_not_duplicate_indexed_documents() {
+    // A delete of an id that matches nothing: it still flushes first.
+    let f = SplitFixture::new("split-delete-dup");
+    assert_eq!(status(&write(&f.ingest, &["a", "b"])), 200);
+    assert_eq!(f.tick().indexed_records, 1);
+    f.ingest.run_manifest_refresh_tick();
+    let response = delete_id(&f.ingest, "zzz");
+    assert_eq!(status(&response), 200, "{response}");
+    assert_eq!(
+        f.committed_ids(),
+        vec!["a".to_string(), "b".to_string()],
+        "{}",
+        f.describe()
+    );
+}
+
+/// The same through an explicit `POST .../flush`. On main the flush's
+/// publication fails first ("segment ... not on local disk": the ingest
+/// does not hydrate the indexer's segments it adopted), which
+/// fix/split-refresher-adoption (#852) fixes; ignored until that is in.
+#[cfg(feature = "s3")]
+#[test]
+#[ignore = "needs #852 (fix/split-refresher-adoption): the flush's publication fails first"]
+fn split_mode_explicit_flush_on_ingest_does_not_duplicate_indexed_documents() {
+    let f = SplitFixture::new("split-flush-dup");
+    assert_eq!(status(&write(&f.ingest, &["a", "b"])), 200);
+    assert_eq!(f.tick().indexed_records, 1);
+    f.ingest.run_manifest_refresh_tick();
+    assert_eq!(f.committed_ids(), vec!["a".to_string(), "b".to_string()]);
+
+    let response = call(
+        &f.ingest,
+        "POST /v1/namespaces/docs/flush",
+        serde_json::Value::Null,
+    );
+    assert_eq!(status(&response), 200, "{response}");
+    assert_eq!(
+        f.committed_ids(),
+        vec!["a".to_string(), "b".to_string()],
+        "{}",
+        f.describe()
+    );
+}
+
+/// Split mode: the ingest's unindexed backlog (the #255 backpressure input)
+/// tracks what the indexer has not committed yet, not every write the
+/// ingest ever accepted. With a cap of 3 documents, writes of 2 documents
+/// a round, each committed by the indexer before the next, never reach it;
+/// every document ends up committed exactly once.
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_unindexed_backlog_stays_bounded_while_the_indexer_keeps_up() {
+    let mut f = SplitFixture::new("split-backlog");
+    Arc::get_mut(&mut f.ingest).unwrap().unindexed_cap = unindexed::UnindexedCap {
+        max_bytes: 0,
+        max_docs: Some(3),
+    };
+    let mut expected = Vec::new();
+    for round in 0..5 {
+        let ids = [format!("r{round}a"), format!("r{round}b")];
+        let response = write(&f.ingest, &[ids[0].as_str(), ids[1].as_str()]);
+        assert_eq!(status(&response), 200, "round {round}: {response}");
+        expected.extend(ids);
+        let report = f.tick();
+        assert_eq!((report.indexed_records, report.errors), (1, 0));
+        f.ingest.run_manifest_refresh_tick();
+        assert_eq!(
+            f.ingest.indexer.unindexed_usage(&ns()),
+            (0, 0),
+            "round {round}: {}",
+            f.describe()
+        );
+    }
+    expected.sort();
+    assert_eq!(f.committed_ids(), expected, "{}", f.describe());
+}
