@@ -394,6 +394,20 @@ def test_bulk_scripted_update_error_is_an_item_error(monkeypatch):
     assert good["index"]["status"] == 201
 
 
+def test_bulk_scripted_update_preserves_order_with_index(monkeypatch):
+    client, requests = _recording_client(monkeypatch)
+    response = client.bulk(
+        body=[
+            {"update": {"_index": "a", "_id": "d1"}},
+            {"script": {"source": "ctx._source.n += 1"}},
+            {"index": {"_index": "a", "_id": "d1"}},
+            {"n": 10},
+        ]
+    )
+    assert response["errors"] is False
+    assert [path for _, path, _ in requests] == ["update", "index"]
+
+
 def test_update_with_script_runs_on_the_server(monkeypatch):
     client, requests = _recording_client(monkeypatch)
     out = client.update(

@@ -2279,11 +2279,27 @@ class KoshaClient:
         # (namespace, op, doc) triples in original order — response items must
         # stay aligned with the request actions for opensearchpy parsing.
         actions: list[tuple[str, str, dict]] = []
-        # Per action, in request order: its error item, or its index in
+        # Per action, in request order: its response item, or its index in
         # `actions` once written.
         items: list = []
-        # (position in items, namespace, id, body) of each scripted update.
-        scripted: list[tuple[int, str, str, dict]] = []
+        # Pending non-scripted actions buffered since the last scripted update.
+        pending_docs: dict[str, list[dict]] = {}
+        pending_updates: dict[str, list[dict]] = {}
+        touched: list[str] = []
+
+        def flush_pending() -> None:
+            for doc_ns, docs in pending_docs.items():
+                self._request(
+                    "POST", "index", body={"namespace": doc_ns, "documents": docs}
+                )
+                touched.append(doc_ns)
+            pending_docs.clear()
+            for doc_ns, docs in pending_updates.items():
+                self._request(
+                    "POST", "replace", body={"namespace": doc_ns, "documents": docs}
+                )
+                touched.append(doc_ns)
+            pending_updates.clear()
 
         # Parse the bulk body.
         lines = body if isinstance(body, list) else body.strip().split("\n")
@@ -2336,14 +2352,18 @@ class KoshaClient:
                 source = {}
             i += 2
 
+            target_ns = doc_index or default_ns
             if op_type == "update" and isinstance(source, dict):
                 if any(k in source for k in self._SCRIPTED_UPDATE_KEYS):
+                    # Flush earlier buffered writes so scripted updates run in
+                    # request order relative to index/replace actions.
+                    flush_pending()
                     # Run on the server (#719), never stored as a partial
                     # document with `script` / `upsert` fields (#724).
-                    scripted.append(
-                        (len(items), doc_index or default_ns, doc_id or "", source)
+                    items.append(
+                        self._bulk_scripted_item(target_ns, doc_id or "", source)
                     )
-                    items.append(None)
+                    touched.append(target_ns)
                     continue
 
             # helpers.bulk update actions send {"doc": {...}} — unwrap + keep
@@ -2354,29 +2374,14 @@ class KoshaClient:
                 "fields": fields,
             }
             items.append(len(actions))
-            actions.append((doc_index or default_ns, op_type or "index", doc))
-
-        # Route each document to the namespace named by its action's _index.
-        # `index` upserts full docs; `update` merges partial docs.
-        docs_by_ns: dict[str, list[dict]] = {}
-        updates_by_ns: dict[str, list[dict]] = {}
-        for doc_ns, op_type, doc in actions:
+            actions.append((target_ns, op_type or "index", doc))
             if op_type == "update":
-                updates_by_ns.setdefault(doc_ns, []).append(doc)
+                pending_updates.setdefault(target_ns, []).append(doc)
             else:
-                docs_by_ns.setdefault(doc_ns, []).append(doc)
-        for doc_ns, docs in docs_by_ns.items():
-            self._request(
-                "POST", "index", body={"namespace": doc_ns, "documents": docs}
-            )
-        for doc_ns, docs in updates_by_ns.items():
-            self._request(
-                "POST", "replace", body={"namespace": doc_ns, "documents": docs}
-            )
-        for position, doc_ns, doc_id, source in scripted:
-            items[position] = self._bulk_scripted_item(doc_ns, doc_id, source)
+                pending_docs.setdefault(target_ns, []).append(doc)
+
+        flush_pending()
         if self._wants_refresh(params):
-            touched = [*docs_by_ns, *updates_by_ns, *(ns for _, ns, _, _ in scripted)]
             for doc_ns in dict.fromkeys(touched):
                 self._flush(doc_ns)
 
