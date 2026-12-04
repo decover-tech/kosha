@@ -1230,6 +1230,16 @@ impl Cache {
             kosha_core::note_local_removal(path);
         }
         let mut removed_bytes: u64 = moved.iter().map(|(_, _, len)| len).sum();
+        // Unlinked before they are forgotten, so the files stay counted
+        // until they have left the disk: forgetting first under-counts by
+        // what is still being unlinked, and the cache admits that much over
+        // `max_bytes`. Also when every rename failed: the tombstone exists,
+        // empty.
+        let (left, emptied) = self.empty_tombstone(&tomb);
+        removed_bytes = removed_bytes.saturating_sub(left);
+        if let Err(e) = emptied {
+            result = Err(e.into());
+        }
         if !moved.is_empty() {
             self.note_eviction(tenant_of_dir_key(&key));
             let keys: Vec<Arc<str>> = moved
@@ -1240,12 +1250,6 @@ impl Cache {
             self.forget_gone("evict_files_unless_pinned", |_| {
                 batches.next().map(<[_]>::to_vec).unwrap_or_default()
             });
-        }
-        // Also when every rename failed: the tombstone exists, empty.
-        let (left, emptied) = self.empty_tombstone(&tomb);
-        removed_bytes = removed_bytes.saturating_sub(left);
-        if let Err(e) = emptied {
-            result = Err(e.into());
         }
         result?;
         Ok(Some(removed_bytes))
@@ -1305,14 +1309,18 @@ impl Cache {
             }
             Err((on_disk, removed)) => (on_disk, Some(removed)),
         };
+        // Unlinked before they are forgotten (see
+        // `evict_files_unless_pinned`); survivors are counted again under
+        // their tombstone key, briefly alongside their old one.
+        let removed = match result {
+            None => self.empty_tombstone(&tomb).1,
+            Some(removed) => removed,
+        };
         if is_eviction {
             self.note_eviction(tenant_of_dir_key(&key));
         }
         self.forget_gone_under("evict_dir_unless_pinned", &key);
-        match result {
-            None => self.empty_tombstone(&tomb).1?,
-            Some(removed) => removed?,
-        }
+        removed?;
         Ok(Some(on_disk))
     }
 
@@ -3354,6 +3362,54 @@ mod tests {
         cache.account("t/ns/seg/keep.bin", 7);
         assert_eq!(cache.total_size(), 0);
         assert_eq!(cache.tenant_bytes("t"), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A directory eviction keeps counting the files it moved aside until
+    /// they have left the disk: forgetting them first under-counted by up
+    /// to a segment while it was unlinked, and the cache admitted that much
+    /// over `max_bytes`. A sample of the total is compared with the bytes
+    /// still on disk counted after it (disk only shrinks meanwhile).
+    #[test]
+    fn a_directory_eviction_never_counts_less_than_is_on_disk() {
+        const FILES: usize = 3_000;
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-cache-undercount-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = std::sync::Arc::new(Cache::new(dir.clone()));
+        for round in 0..3 {
+            for f in 0..FILES {
+                cache
+                    .put_bytes(&format!("t/ns/seg/f{f}.bin"), &[0u8; 100])
+                    .unwrap();
+            }
+            let evicting = {
+                let cache = std::sync::Arc::clone(&cache);
+                std::thread::spawn(move || {
+                    if round % 2 == 0 {
+                        cache.evict_dir_unless_pinned("t/ns/seg").unwrap();
+                    } else {
+                        cache
+                            .evict_files_unless_pinned("t/ns/seg", |_| true)
+                            .unwrap();
+                    }
+                })
+            };
+            while !evicting.is_finished() {
+                let counted = cache.total_size();
+                let mut files = Vec::new();
+                collect_files(&dir, &mut files);
+                let on_disk: u64 = files.iter().map(|(_, len)| len).sum();
+                assert!(
+                    counted >= on_disk,
+                    "counted {counted} bytes with {on_disk} still on disk"
+                );
+            }
+            evicting.join().unwrap();
+            assert_eq!(cache.total_size(), 0);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
