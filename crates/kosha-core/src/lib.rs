@@ -47,6 +47,16 @@ pub trait ControlStore: Send + Sync {
 
     fn create_namespace(&mut self, id: NamespaceId) -> Result<(), KoshaError>;
     fn ensure_namespace(&mut self, id: NamespaceId);
+
+    /// [`ControlStore::ensure_namespace`] that says whether it worked, and
+    /// whether this call created the namespace (`Ok(true)`), for a caller
+    /// that remembers the namespace as registered afterwards. The default
+    /// cannot fail; stores that talk to a database override it.
+    fn try_ensure_namespace(&mut self, id: NamespaceId) -> Result<bool, KoshaError> {
+        let existed = self.has_namespace(&id);
+        self.ensure_namespace(id);
+        Ok(!existed)
+    }
     fn has_namespace(&self, id: &NamespaceId) -> bool;
     fn manifest(&self, id: &NamespaceId) -> Option<&Manifest>;
     fn manifest_mut(&mut self, id: &NamespaceId) -> Option<&mut Manifest>;
@@ -3510,6 +3520,15 @@ pub struct Footer {
     /// optional), so a rollback still reads these segments.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub posting_blobs_raw: bool,
+    /// Number of `postings-*.bin` shards when the writer sized it to the
+    /// segment (`KOSHA_POSTING_SHARD_LAYOUT=sized`); `None` means the fixed
+    /// 256. A copy of the `inverted.idx` header's count, which stays the
+    /// authority: hydration never names files from this one, it only tells
+    /// a presence miss that the header is worth reading (and the cache
+    /// policy's read hints, #389, which file a query touched). Older readers
+    /// ignore it, and reject the sized TOC itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posting_blob_shards: Option<u32>,
     /// The columnar filter index directory (#244): one entry per filter
     /// column, naming the `filters-NNN.col` file that holds it, plus its
     /// per-segment stats. `Some` means the segment's filter values live in
@@ -4563,6 +4582,10 @@ pub struct Manifest {
     /// readable for legacy manifests and is populated in memory by readers.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub deletion_vectors: HashMap<SegmentId, deletes::DeletionVector>,
+    /// All of `deletion_vectors` in one object, written with the manifest
+    /// so a reader loads a namespace's deletes with one read (#858).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_snapshot: Option<deletes::DeletionSnapshot>,
     /// Namespace schema (`POST /v1/namespaces/{ns}/schema`). Read by the
     /// segment writers (flush and compaction) for each field's analyzer
     /// and persisted embedding model id.
@@ -4676,6 +4699,7 @@ impl Manifest {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
@@ -6508,6 +6532,25 @@ pub enum KoshaError {
         /// The lease's current token (0: unknown).
         current: u64,
     },
+    /// The object store failed transiently: a 5xx or throttling answer
+    /// (`503 SlowDown`, `500 InternalError`), a timeout, or a connection
+    /// that failed or dropped mid-body — after the SDK's own retries.
+    /// Classified where the S3 SDK error is still typed
+    /// (`s3_storage::s3_error`), never from message text. The identical
+    /// request may succeed later: maps to HTTP 503 `unavailable` with
+    /// `details.reason: "object_store"`, `retryable: true` and
+    /// `Retry-After`. A permanent store answer (403, 400, a missing key)
+    /// stays [`KoshaError::NotFound`] or [`KoshaError::Io`].
+    StorageUnavailable {
+        message: String,
+        /// Whether the failed request may have taken effect in the store:
+        /// a put that timed out, lost its connection mid-request or got a
+        /// 5xx other than 503 after sending its body. `false` when the
+        /// store refused it before acting (429, `503 SlowDown`, throttling
+        /// codes) or it was never sent. Write routes report it as
+        /// `details.outcome` (`not_applied` / `unknown`).
+        maybe_applied: bool,
+    },
 }
 
 impl std::fmt::Display for KoshaError {
@@ -6530,10 +6573,50 @@ impl std::fmt::Display for KoshaError {
             Self::Fenced { namespace, token, current } => write!(f,
                 "writer fenced for {}: presented fencing token {token}, current token {current}; \
                  another writer owns this namespace", namespace.0),
+            Self::StorageUnavailable { message, .. } => {
+                write!(f, "object store unavailable: {message}")
+            }
         }
     }
 }
 impl std::error::Error for KoshaError {}
+
+impl KoshaError {
+    /// A transient object-store failure ([`KoshaError::StorageUnavailable`]).
+    pub fn storage_unavailable(message: impl Into<String>, maybe_applied: bool) -> Self {
+        Self::StorageUnavailable {
+            message: message.into(),
+            maybe_applied,
+        }
+    }
+
+    /// This error from a write whose records were already durable in the
+    /// WAL when it happened: a transient object-store failure says the
+    /// write may have taken effect (`maybe_applied`), whatever the failed
+    /// request itself did. Any other error is unchanged.
+    pub fn after_durable(self) -> Self {
+        match self {
+            Self::StorageUnavailable { message, .. } => Self::storage_unavailable(message, true),
+            other => other,
+        }
+    }
+
+    /// An equal error for one more waiter on a shared failure
+    /// (`KoshaError` is not `Clone`): an I/O error keeps its kind, a
+    /// transient object-store failure stays
+    /// [`KoshaError::StorageUnavailable`] with its outcome, anything else
+    /// becomes an I/O error carrying its text.
+    pub fn replica(&self) -> Self {
+        match self {
+            Self::StorageUnavailable {
+                message,
+                maybe_applied,
+            } => Self::storage_unavailable(message.clone(), *maybe_applied),
+            Self::Io(io) => std::io::Error::new(io.kind(), io.to_string()).into(),
+            other => std::io::Error::other(other.to_string()).into(),
+        }
+    }
+}
 impl From<std::io::Error> for KoshaError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
@@ -7164,6 +7247,7 @@ mod tests {
             text_filter_ignore_above: Some(256),
             doc_vectors: false,
             posting_blobs_raw: false,
+            posting_blob_shards: None,
             filter_columns: None,
             analysis: None,
             field_index: None,
@@ -7190,6 +7274,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),

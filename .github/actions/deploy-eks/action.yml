@@ -316,6 +316,16 @@ runs:
         done
         for d in kosha kosha-query kosha-indexer; do
           # A query pod is ready only after warming its namespaces (minutes for
-          # a few GB), and pods roll one at a time.
-          kubectl -n "$NAMESPACE" rollout status "deployment/$d" --timeout=20m
+          # a few GB), and pods roll one at a time. An ingest pod restores every
+          # manifest before it listens, which takes tens of minutes on a large
+          # cell (#847); its overlay raises progressDeadlineSeconds to match.
+          # Wait at least 20m, or the deployment's own progress deadline plus
+          # 5m, so the job doesn't report failure while a slow but healthy
+          # rollout is still going (kubectl fails earlier anyway if the
+          # deployment itself exceeds its deadline).
+          deadline=$(kubectl -n "$NAMESPACE" get "deployment/$d" -o jsonpath='{.spec.progressDeadlineSeconds}')
+          wait=$(( ${deadline:-600} + 300 ))
+          [ "$wait" -lt 1200 ] && wait=1200
+          echo "waiting up to ${wait}s for deployment/$d"
+          kubectl -n "$NAMESPACE" rollout status "deployment/$d" --timeout="${wait}s"
         done

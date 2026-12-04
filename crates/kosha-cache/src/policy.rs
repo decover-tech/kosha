@@ -373,12 +373,9 @@ impl PolicyState {
         }
     }
 
-    /// Drop every tracked key `remove` selects (external eviction, clear).
-    pub(crate) fn forget(&mut self, remove: impl Fn(&str) -> bool) {
-        let keys: Vec<String> = self.entries.keys().filter(|k| remove(k)).cloned().collect();
-        for key in keys {
-            self.remove_entry(&key);
-        }
+    /// Drop `key` if tracked (an external eviction).
+    pub(crate) fn forget_key(&mut self, key: &str) {
+        self.remove_entry(key);
     }
 
     fn remove_entry(&mut self, key: &str) -> Option<Entry> {
@@ -411,10 +408,10 @@ impl PolicyState {
     /// `None` when nothing evictable is left (everything held, or empty).
     pub(crate) fn pick_victim(
         &mut self,
-        pinned: &HashMap<String, usize>,
+        held: &dyn Fn(&str) -> bool,
         protect: Option<&str>,
     ) -> Option<String> {
-        let held = |key: &str| crate::held(pinned, key) || protect == Some(key);
+        let held = |key: &str| held(key) || protect == Some(key);
         match self.kind {
             CachePolicy::Sieve => self.pick_sieve(held),
             CachePolicy::S3Fifo => self.pick_s3fifo(held),

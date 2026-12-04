@@ -351,6 +351,7 @@ impl NamespaceState {
                 wal_origin: None,
                 tombstones: Default::default(),
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 branch: None,
                 schema: None,
                 retired: Default::default(),
@@ -392,8 +393,21 @@ struct FlushCoord {
     generation: u64,
     /// Set (alongside bumping `generation`) if the round that just finished
     /// failed, so waiters who piggybacked on it know not to treat it as a
-    /// silent success. Cleared at the start of the next round.
-    last_round_error: Option<String>,
+    /// silent success. Cleared at the start of the next round. Kept as an
+    /// error ([`KoshaError::replica`]) so a transient object-store failure
+    /// ([`KoshaError::StorageUnavailable`]) fails its waiters the same way.
+    last_round_error: Option<KoshaError>,
+}
+
+impl FlushCoord {
+    /// End the running round with `result` and release its waiters' wait
+    /// (the caller notifies `flush_done`).
+    fn finish_round(&mut self, result: &Result<(), KoshaError>) {
+        self.in_progress = false;
+        self.pending = false;
+        self.generation += 1;
+        self.last_round_error = result.as_ref().err().map(KoshaError::replica);
+    }
 }
 
 /// `(field name, is a late-interaction bag)`: see
@@ -439,7 +453,20 @@ pub struct LocalNamespace {
     pub unpublished: bool,
 }
 
+/// Fills a restored manifest's `tombstones` from its `deletion_vectors`
+/// ([`Indexer::set_deletes_loader`], #858).
+pub type DeletesLoader =
+    dyn Fn(&NamespaceId, &mut Manifest) -> Result<(), KoshaError> + Send + Sync;
+
 struct NamespaceHandle {
+    /// Restored without its deletion data (#858): the first access loads
+    /// it, through [`Indexer::set_deletes_loader`].
+    deletes_pending: std::sync::atomic::AtomicBool,
+    /// One load at a time; concurrent first accesses wait for it.
+    deletes_load: Mutex<()>,
+    /// After a failed load, implicit accesses wait until then before
+    /// retrying, so one failing request does not retry inside itself.
+    deletes_retry_at: Mutex<Option<Instant>>,
     mutation: Mutex<()>,
     /// Orders writes to the namespace. `index_documents` holds it only to
     /// validate a batch and queue its WAL record, not across the WAL
@@ -665,6 +692,8 @@ pub struct Indexer {
     /// Fetches the id files of remote segments for id index builds; unset
     /// when every segment is local (tests, tools, local storage).
     doc_id_fetcher: OnceLock<Arc<dyn DocIdFetcher>>,
+    deletes_loader: Mutex<Option<Arc<DeletesLoader>>>,
+    deletes_loads: std::sync::atomic::AtomicU64,
 }
 
 impl Indexer {
@@ -753,6 +782,8 @@ impl Indexer {
             buffered_upserts: false,
             observer: write_stats::ObserverSlot::default(),
             doc_id_fetcher: OnceLock::new(),
+            deletes_loader: Mutex::new(None),
+            deletes_loads: std::sync::atomic::AtomicU64::new(0),
         };
 
         // Recover un-flushed documents from WAL on startup.
@@ -879,11 +910,147 @@ impl Indexer {
         self
     }
 
+    /// The namespace's handle, created if absent, with its deletion data
+    /// loaded first if it was restored without (#858). A load that fails
+    /// is logged and retried by the next access; publishing refuses until
+    /// it succeeds, so it can never drop the namespace's deletes.
     fn ns_handle(&self, namespace: &NamespaceId) -> Arc<NamespaceHandle> {
+        let handle = self.ns_handle_raw(namespace);
+        if let Err(error) = self.load_pending_deletes(namespace, &handle, false) {
+            eprintln!(
+                "ERROR: cannot load the deletion data of {}: {error}",
+                namespace.0
+            );
+        }
+        handle
+    }
+
+    /// The namespace's deletion data loaded, or the load's error: for an
+    /// answer that would be wrong without it (#858).
+    fn require_deletes(&self, namespace: &NamespaceId) -> Result<(), KoshaError> {
+        let handle = self.namespaces.lock().unwrap().get(namespace).cloned();
+        match handle {
+            Some(handle) => self.load_pending_deletes(namespace, &handle, false),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::ns_handle`] for a namespace whose handle already exists.
+    fn ensure_deletes(&self, namespace: &NamespaceId) {
+        let handle = self.namespaces.lock().unwrap().get(namespace).cloned();
+        if let Some(handle) = handle {
+            if let Err(error) = self.load_pending_deletes(namespace, &handle, false) {
+                eprintln!(
+                    "ERROR: cannot load the deletion data of {}: {error}",
+                    namespace.0
+                );
+            }
+        }
+    }
+
+    fn load_pending_deletes(
+        &self,
+        namespace: &NamespaceId,
+        handle: &NamespaceHandle,
+        explicit: bool,
+    ) -> Result<(), KoshaError> {
+        use std::sync::atomic::Ordering;
+        if !handle.deletes_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _load = handle.deletes_load.lock().unwrap();
+        if !handle.deletes_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut retry_at = handle.deletes_retry_at.lock().unwrap();
+        if !explicit && retry_at.is_some_and(|at| Instant::now() < at) {
+            return Err(KoshaError::Io(std::io::Error::other(
+                "deletion data not loaded; the last load failed",
+            )));
+        }
+        let mut manifest = handle.state.lock().unwrap().manifest.clone();
+        if let Err(error) = self.run_deletes_loader(namespace, &mut manifest) {
+            *retry_at = Some(Instant::now() + Duration::from_secs(1));
+            return Err(error);
+        }
+        *retry_at = None;
+        drop(retry_at);
+        self.deletes_loads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Clears `deletes_pending`; a newer (hydrated) manifest installed
+        // meanwhile already did, and wins.
+        self.restore_manifest(namespace.clone(), manifest);
+        Ok(())
+    }
+
+    fn run_deletes_loader(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &mut Manifest,
+    ) -> Result<(), KoshaError> {
+        let loader = self.deletes_loader.lock().unwrap().clone();
+        match loader {
+            Some(load) => load(namespace, manifest),
+            None => kosha_core::deletes::hydrate(manifest, |segment, vector| {
+                Ok(std::fs::read(
+                    self.data_dir.join(vector.path(namespace, segment)?),
+                )?)
+            }),
+        }
+    }
+
+    /// Whether `namespace` was restored without its deletion data and no
+    /// access has loaded it yet (#858).
+    pub fn deletes_pending(&self, namespace: &NamespaceId) -> bool {
+        self.namespaces
+            .lock()
+            .unwrap()
+            .get(namespace)
+            .is_some_and(|h| h.deletes_pending.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Load `namespace`'s deletion data now if it was restored without
+    /// (#858); a no-op otherwise. Concurrent callers share one load.
+    pub fn load_deletes(&self, namespace: &NamespaceId) -> Result<(), KoshaError> {
+        let handle = self.namespaces.lock().unwrap().get(namespace).cloned();
+        match handle {
+            Some(handle) => self.load_pending_deletes(namespace, &handle, true),
+            None => Ok(()),
+        }
+    }
+
+    /// How `restore_manifest_unloaded` namespaces get their deletes: fill
+    /// `manifest.tombstones` from its `deletion_vectors`. Without one, the
+    /// bitmaps are read from the local data directory.
+    pub fn set_deletes_loader(&self, loader: Arc<DeletesLoader>) {
+        *self.deletes_loader.lock().unwrap() = Some(loader);
+    }
+
+    /// Namespaces restored without their deletion data that no access has
+    /// loaded yet.
+    pub fn namespaces_with_deletes_unloaded(&self) -> usize {
+        self.namespaces
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|h| h.deletes_pending.load(std::sync::atomic::Ordering::Acquire))
+            .count()
+    }
+
+    /// Deletion-data loads run so far (#858).
+    pub fn deletes_loads(&self) -> u64 {
+        self.deletes_loads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn ns_handle_raw(&self, namespace: &NamespaceId) -> Arc<NamespaceHandle> {
         let mut map = self.namespaces.lock().unwrap();
         map.entry(namespace.clone())
             .or_insert_with(|| {
                 Arc::new(NamespaceHandle {
+                    deletes_pending: std::sync::atomic::AtomicBool::new(false),
+                    deletes_load: Mutex::new(()),
+                    deletes_retry_at: Mutex::new(None),
                     mutation: Mutex::new(()),
                     writes: Mutex::new(()),
                     state: Mutex::new(NamespaceState::new()),
@@ -978,6 +1145,7 @@ impl Indexer {
         manifest: &Manifest,
         filter: &FilterClause,
     ) -> Result<DeleteOutcome, KoshaError> {
+        self.ensure_deletes(namespace);
         filter.check_indexed(&manifest.analysis_config())?;
         let handle = self.ns_handle(namespace);
         let _writes = Self::lock_writes(&handle);
@@ -1070,6 +1238,7 @@ impl Indexer {
         &self,
         namespace: &NamespaceId,
     ) -> Option<HashMap<SegmentId, HashSet<u32>>> {
+        self.ensure_deletes(namespace);
         let map = self.namespaces.lock().unwrap();
         let handle = map.get(namespace)?;
         let state = handle.state.lock().unwrap();
@@ -1091,6 +1260,7 @@ impl Indexer {
         namespace: &NamespaceId,
         ids: &[DocumentId],
     ) -> Result<HashSet<DocumentId>, KoshaError> {
+        self.require_deletes(namespace)?;
         let mut found = HashSet::new();
         if ids.is_empty() {
             return Ok(found);
@@ -1164,6 +1334,7 @@ impl Indexer {
         ids: &[DocumentId],
         needed_field: Option<&str>,
     ) -> Result<HashMap<DocumentId, Vec<kosha_core::Field>>, KoshaError> {
+        self.ensure_deletes(namespace);
         let mut found: HashMap<DocumentId, Vec<kosha_core::Field>> = HashMap::new();
         if ids.is_empty() {
             return Ok(found);
@@ -1882,15 +2053,26 @@ impl Indexer {
                 break state;
             }
             drop(state);
-            self.ensure_id_index(&namespace, &handle)?;
+            // From here on the record is durable: an error says so
+            // (`after_durable`), the write may have taken effect.
+            self.ensure_id_index(&namespace, &handle)
+                .map_err(KoshaError::after_durable)?;
         };
         let applied = durable.and_then(|_| {
-            state.wal_sequence = state.wal_sequence.max(lsn);
-            // A flush may have taken a buffered copy of one of these ids
-            // meanwhile. The record is durable (replay is last-write-wins),
-            // so either publish through the upsert path or mark buffered
-            // upserts pending for the next flush pass.
-            Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)
+            let mut after_durable = || {
+                // Seam: a failure once the record is durable.
+                fail::fail_point!("write.after_durable", |_| Err(
+                    KoshaError::storage_unavailable("injected failure after the WAL append", false)
+                ));
+                state.wal_sequence = state.wal_sequence.max(lsn);
+                // A flush may have taken a buffered copy of one of these
+                // ids meanwhile. The record is durable (replay is
+                // last-write-wins), so either publish through the upsert
+                // path or mark buffered upserts pending for the next flush
+                // pass.
+                Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)
+            };
+            after_durable().map_err(KoshaError::after_durable)
         });
         let mut documents = Some(documents);
         let outcome = match applied {
@@ -1909,7 +2091,8 @@ impl Indexer {
             (Some(needs_flush), _) => Ok((count, needs_flush)),
             // Out of `inflight` first: the upsert path drains it.
             (None, documents) => Ok((
-                self.upsert_documents(namespace, documents.unwrap_or_default(), false)?,
+                self.upsert_documents(namespace, documents.unwrap_or_default(), false)
+                    .map_err(KoshaError::after_durable)?,
                 false,
             )),
         }
@@ -2309,12 +2492,21 @@ impl Indexer {
                     .unwrap();
                 // The round we piggybacked on might have failed -- we can't
                 // just claim success on its behalf. KoshaError isn't Clone,
-                // so reconstruct an equivalent I/O error from its message
-                // rather than silently swallowing the failure.
+                // so reconstruct an equivalent error from it rather than
+                // silently swallowing the failure: a transient store failure
+                // stays one (the API's retryable 503), anything else is an
+                // I/O error with its message.
                 return match &coord.last_round_error {
                     None => Ok(()),
-                    Some(msg) => Err(KoshaError::Io(std::io::Error::other(format!(
-                        "flush failed for a coalesced round: {msg}"
+                    Some(KoshaError::StorageUnavailable {
+                        message,
+                        maybe_applied,
+                    }) => Err(KoshaError::storage_unavailable(
+                        format!("flush failed for a coalesced round: {message}"),
+                        *maybe_applied,
+                    )),
+                    Some(e) => Err(KoshaError::Io(std::io::Error::other(format!(
+                        "flush failed for a coalesced round: {e}"
                     )))),
                 };
             }
@@ -2334,10 +2526,7 @@ impl Indexer {
                 drop(coord);
                 continue;
             }
-            coord.in_progress = false;
-            coord.pending = false;
-            coord.generation += 1;
-            coord.last_round_error = result.as_ref().err().map(|e| e.to_string());
+            coord.finish_round(&result);
             drop(coord);
             handle.flush_done.notify_all();
             return result;
@@ -2409,6 +2598,12 @@ impl Indexer {
             self.wal.clear_through(namespace, checkpoint)?;
         }
         Ok(())
+    }
+
+    /// Block until every stripe's WAL frontier covers what it resolved, so
+    /// a reader of the stream (an indexer pod) sees it. For tests and tools.
+    pub fn sync_wal_frontier(&self) -> Result<(), KoshaError> {
+        self.wal.sync_frontier()
     }
 
     /// The origin UUID of this indexer's primary WAL stripe (the sole WAL
@@ -2980,6 +3175,9 @@ impl Indexer {
         vector_index: Option<kosha_segment::VectorCompactionMode>,
         after_plan: impl FnOnce(),
     ) -> Result<CompactResult, KoshaError> {
+        // Merging without the inputs' deletes would bring deleted
+        // documents back in the merged segment.
+        self.require_deletes(namespace)?;
         let handle = self.ns_handle(namespace);
         let _compact_guard = handle.compact.lock().unwrap();
 
@@ -3410,8 +3608,65 @@ impl Indexer {
     /// Also advances the namespace's segment counter past any restored
     /// segment IDs, so future flushes can't collide with segments that exist
     /// in durable storage (e.g. S3) but not on local disk.
-    pub fn restore_manifest(&self, namespace: NamespaceId, mut manifest: Manifest) {
-        let handle = self.ns_handle(&namespace);
+    pub fn restore_manifest(&self, namespace: NamespaceId, manifest: Manifest) {
+        let handle = self.ns_handle_raw(&namespace);
+        let version = manifest.version;
+        self.install_manifest(namespace, manifest);
+        let state = handle.state.lock().unwrap();
+        if state.known && state.manifest.version == version {
+            handle
+                .deletes_pending
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// [`Self::restore_manifest`] for a manifest whose `deletion_vectors`
+    /// have not been read (#858): boot registers every namespace this way,
+    /// and the first access to it loads its deletes
+    /// ([`Self::load_deletes`]). Nothing is served from it before then.
+    /// A namespace whose deletes are already loaded gets this manifest's
+    /// loaded now instead, and only keeps it unloaded if that fails.
+    pub fn restore_manifest_unloaded(&self, namespace: NamespaceId, mut manifest: Manifest) {
+        let mut pending = !manifest.deletion_vectors.is_empty();
+        let handle = self.ns_handle_raw(&namespace);
+        if pending
+            && handle.state.lock().unwrap().known
+            && !handle
+                .deletes_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let _load = handle.deletes_load.lock().unwrap();
+            match self.run_deletes_loader(&namespace, &mut manifest) {
+                Ok(()) => {
+                    self.deletes_loads
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    pending = false;
+                }
+                Err(error) => eprintln!(
+                    "ERROR: cannot load the deletion data of {}: {error}",
+                    namespace.0
+                ),
+            }
+        }
+        let version = manifest.version;
+        if pending {
+            // Before the unloaded manifest is visible: a reader that sees
+            // it must load its deletes, never read it without them.
+            handle
+                .deletes_pending
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.install_manifest(namespace, manifest);
+        let state = handle.state.lock().unwrap();
+        if state.known && state.manifest.version == version {
+            handle
+                .deletes_pending
+                .store(pending, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn install_manifest(&self, namespace: NamespaceId, mut manifest: Manifest) {
+        let handle = self.ns_handle_raw(&namespace);
         let state = handle.state.lock().unwrap();
         if state.known && state.manifest.version > manifest.version {
             return;
@@ -4101,6 +4356,7 @@ impl Indexer {
     /// before doing any work. This hands out one shared copy and rebuilds
     /// it only when the namespace changes (see [`ManifestStamp`]).
     pub fn manifest_shared(&self, namespace: &NamespaceId) -> Option<Arc<Manifest>> {
+        self.ensure_deletes(namespace);
         let map = self.namespaces.lock().unwrap();
         let handle = map.get(namespace)?;
         let mut state = handle.state.lock().unwrap();
@@ -4138,6 +4394,7 @@ impl Indexer {
     /// Capture the CAS anchor and candidate under one namespace lock. The
     /// anchor advances only after a successful control-store commit.
     pub fn publication_snapshot(&self, namespace: &NamespaceId) -> Option<(u64, Manifest)> {
+        self.ensure_deletes(namespace);
         let map = self.namespaces.lock().unwrap();
         let handle = map.get(namespace)?;
         let state = handle.state.lock().unwrap();
@@ -4246,6 +4503,7 @@ impl Indexer {
         expected_version: Option<u64>,
         known_fingerprint: Option<&str>,
     ) -> Result<Option<UnindexedTail>, KoshaError> {
+        self.ensure_deletes(namespace);
         let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
             return Ok(None);
         };
@@ -4327,6 +4585,35 @@ impl Indexer {
         }
     }
 
+    /// Write every bitmap of the manifest being published as one object
+    /// (#858) and drop this namespace's other local snapshots: only the
+    /// newest is ever uploaded, and readers fall back to the per-segment
+    /// bitmaps when one is missing.
+    fn write_deletion_snapshot(
+        &self,
+        namespace: &NamespaceId,
+        bitmaps: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<Option<kosha_core::deletes::DeletionSnapshot>, KoshaError> {
+        if bitmaps.is_empty() {
+            return Ok(None);
+        }
+        let (snapshot, bytes) = kosha_core::deletes::DeletionSnapshot::encode(bitmaps);
+        let path = self.data_dir.join(snapshot.path(namespace)?);
+        let dir = path.parent().unwrap();
+        if !path.is_file() {
+            std::fs::create_dir_all(dir)?;
+            crate::wal::durable_write(&path, &bytes)?;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.path() != path {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        Ok(Some(snapshot))
+    }
+
     /// Materialize immutable sidecars for precisely the snapshot being
     /// published. Sidecar I/O does not hold the namespace state lock.
     pub fn prepare_publication(
@@ -4336,6 +4623,18 @@ impl Indexer {
         let Some((expected, mut manifest)) = self.publication_snapshot(namespace) else {
             return Ok(None);
         };
+        if self
+            .ns_handle(namespace)
+            .deletes_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            // Publishing a manifest whose deletes were never read would
+            // drop them.
+            return Err(KoshaError::Io(std::io::Error::other(format!(
+                "the deletion data of {} is not loaded",
+                namespace.0
+            ))));
+        }
         {
             let handle = self.ns_handle(namespace);
             let mut state = handle.state.lock().unwrap();
@@ -4362,6 +4661,8 @@ impl Indexer {
             return Ok(Some((expected, manifest)));
         }
         let previous = std::mem::take(&mut manifest.deletion_vectors);
+        let mut bitmaps = std::collections::BTreeMap::new();
+        let mut own_bitmaps = false;
         for entry in &manifest.segments {
             if let Some(ids) = manifest
                 .tombstones
@@ -4369,6 +4670,7 @@ impl Indexer {
                 .filter(|ids| !ids.is_empty())
             {
                 let (vector, bytes) = kosha_core::deletes::DeletionVector::encode(ids)?;
+                bitmaps.insert(vector.generation.clone(), bytes.clone());
                 // A bitmap a branch inherited unchanged stays where it is,
                 // in the parent's prefix (#208): never copied, never
                 // written to. Any change produces a new generation, which
@@ -4383,6 +4685,7 @@ impl Indexer {
                         .insert(entry.segment_id.clone(), inherited.clone());
                     continue;
                 }
+                own_bitmaps = true;
                 let path = self
                     .data_dir
                     .join(vector.path(namespace, &entry.segment_id)?);
@@ -4393,6 +4696,13 @@ impl Indexer {
                     .insert(entry.segment_id.clone(), vector);
             }
         }
+        // A branch that only inherits bitmaps writes nothing of its own
+        // (#208) and reads them one by one.
+        manifest.deletion_snapshot = if own_bitmaps {
+            self.write_deletion_snapshot(namespace, &bitmaps)?
+        } else {
+            None
+        };
         // Published manifests carry compact references; readers hydrate before
         // installing a snapshot. Legacy inline tombstones remain readable.
         manifest.tombstones.clear();
@@ -4434,6 +4744,7 @@ impl Indexer {
         namespace: &NamespaceId,
         manifest: &Manifest,
     ) -> Result<(), KoshaError> {
+        self.ensure_deletes(namespace);
         // Advance even if WAL reclamation fails: the remote commit already
         // happened. A retry can then verify the same snapshot idempotently.
         let handle = self.ns_handle(namespace);
@@ -4614,6 +4925,7 @@ impl Indexer {
         namespace: &NamespaceId,
         mut remote: Manifest,
     ) -> Result<RebaseOutcome, KoshaError> {
+        self.ensure_deletes(namespace);
         let own_origin = self.wal.origin_for(namespace).to_owned();
         let handle = self.ns_handle(namespace);
         // Upserts and compactions hold `compact` across their I/O and
@@ -4795,6 +5107,7 @@ impl Indexer {
                 tombstones: tombstones.clone(),
                 // Rebuilt from `tombstones` by `prepare_publication`.
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 // Lineage is fixed at branch time; segment homes are the
                 // union (a segment id has one home wherever it is listed),
                 // pruned to the merged segment list below.
@@ -4864,6 +5177,7 @@ impl Indexer {
     /// id to what replaced it). Empty in the common case. A superset is
     /// harmless: the caller only hydrates them.
     pub fn rebase_reads(&self, namespace: &NamespaceId, remote: &Manifest) -> Vec<SegmentId> {
+        self.ensure_deletes(namespace);
         let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
             return Vec::new();
         };
@@ -6936,18 +7250,24 @@ mod tests {
         backend.fail_next_puts(1);
         idx.acknowledge_manifest(&ns, &published).unwrap();
         assert!(
-            backend.keys().iter().any(|k| k.ends_with(".bin")),
+            backend
+                .keys()
+                .iter()
+                .any(|k| crate::object_wal::is_group_object(k)),
             "the WAL object is kept for a later reclamation"
         );
         // The next publish reclaims it.
         idx.acknowledge_manifest(&ns, &published).unwrap();
-        assert!(!backend.keys().iter().any(|k| k.ends_with(".bin")));
+        assert!(!backend
+            .keys()
+            .iter()
+            .any(|k| crate::object_wal::is_group_object(k)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn object_wal_recovers_acked_writes_after_losing_the_data_dir() {
-        use crate::object_wal::{MemoryObjectBackend, ObjectWalStore};
+        use crate::object_wal::{MemoryObjectBackend, ObjectWalStore, WalObjectBackend};
         let backend = MemoryObjectBackend::new();
         let store = || -> Arc<dyn wal::WalStore> {
             Arc::new(ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0").unwrap())
@@ -7002,8 +7322,18 @@ mod tests {
         let docs: u32 = manifest.segments.iter().map(|s| s.doc_count).sum();
         assert_eq!(docs, 3);
         idx.acknowledge_manifest(&ns, &manifest).unwrap();
+        // Every object with records is reclaimed. What is left is the
+        // record-less seal the restarted writer put above everything it
+        // listed (`WalWriter::open`); a later checkpoint past it reclaims it.
+        let left: Vec<String> = backend
+            .keys()
+            .into_iter()
+            .filter(|k| crate::object_wal::is_group_object(k))
+            .collect();
+        assert_eq!(left.len(), 1, "{:?}", backend.keys());
+        let seal = backend.get(&left[0]).unwrap().unwrap();
         assert!(
-            !backend.keys().iter().any(|k| k.ends_with(".bin")),
+            wal::decode_wal_file(&seal, 0).unwrap().0.is_empty(),
             "objects at or below the published checkpoint are reclaimed: {:?}",
             backend.keys()
         );
@@ -7698,6 +8028,59 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(2))
             .expect("piggybacked flush_namespace never returned after its round finished");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A waiter on a round that failed transiently in the object store
+    /// fails the same way ([`KoshaError::StorageUnavailable`], the API's
+    /// retryable 503), outcome included; any other failure stays an I/O
+    /// error.
+    #[test]
+    fn a_coalesced_flush_waiter_keeps_a_transient_store_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-flush-piggyback-transient-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let idx = std::sync::Arc::new(Indexer::new(dir.clone()));
+        let handle = idx.ns_handle(&ns);
+        for (failure, transient) in [
+            (
+                KoshaError::storage_unavailable("S3 put_object: SlowDown", false),
+                true,
+            ),
+            (std::io::Error::other("disk full").into(), false),
+        ] {
+            handle.flush_coord.lock().unwrap().in_progress = true;
+            let waiter = {
+                let (idx, ns) = (idx.clone(), ns.clone());
+                std::thread::spawn(move || idx.flush_namespace(&ns))
+            };
+            // Wait until the waiter has registered on the round.
+            while !handle.flush_coord.lock().unwrap().pending {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            handle
+                .flush_coord
+                .lock()
+                .unwrap()
+                .finish_round(&Err(failure));
+            handle.flush_done.notify_all();
+            let err = waiter.join().unwrap().unwrap_err();
+            assert_eq!(
+                matches!(
+                    err,
+                    KoshaError::StorageUnavailable {
+                        maybe_applied: false,
+                        ..
+                    }
+                ),
+                transient,
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("coalesced round"), "{err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9703,6 +10086,68 @@ mod tests {
                 .cloned()
                 .collect()
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_namespace_restored_without_deletes_loads_them_once_on_first_use() {
+        let dir = rebase_dir("lazy-deletes");
+        let ns = NamespaceId("ns".into());
+        let writer = Indexer::new(dir.clone());
+        write_docs(&writer, &ns, &["a", "b", "c"]);
+        delete_id(&writer, &ns, "b");
+        let (_, published) = writer.prepare_publication(&ns).unwrap().unwrap();
+        writer.acknowledge_manifest(&ns, &published).unwrap();
+        assert!(published.tombstones.is_empty());
+        let snapshot = published.deletion_snapshot.clone().expect("snapshot");
+        assert_eq!(snapshot.vectors, published.deletion_vectors.len() as u64);
+        assert!(dir.join(snapshot.path(&ns).unwrap()).is_file());
+        let expected = writer.get_tombstones(&ns).unwrap();
+        assert_eq!(expected.values().map(HashSet::len).sum::<usize>(), 1);
+
+        let reader = Arc::new(Indexer::new(dir.clone()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let loader_calls = calls.clone();
+        let loader_dir = dir.clone();
+        reader.set_deletes_loader(Arc::new(move |ns: &NamespaceId, m: &mut Manifest| {
+            loader_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            kosha_core::deletes::hydrate(m, |segment, vector| {
+                Ok(std::fs::read(loader_dir.join(vector.path(ns, segment)?))?)
+            })
+        }));
+        reader.restore_manifest_unloaded(ns.clone(), published.clone());
+        assert_eq!(reader.namespaces_with_deletes_unloaded(), 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let seen: Vec<_> = (0..8)
+            .map(|_| {
+                let reader = reader.clone();
+                let ns = ns.clone();
+                std::thread::spawn(move || reader.get_tombstones(&ns).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        assert!(seen.iter().all(|t| *t == expected));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(reader.namespaces_with_deletes_unloaded(), 0);
+        assert_eq!(reader.deletes_loads(), 1);
+
+        // Until its deletes load, a namespace never publishes.
+        let failing = Indexer::new(dir.clone());
+        failing.set_deletes_loader(Arc::new(|_: &NamespaceId, _: &mut Manifest| {
+            Err(KoshaError::Io(std::io::Error::other("unavailable")))
+        }));
+        failing.restore_manifest_unloaded(ns.clone(), published);
+        assert!(failing.load_deletes(&ns).is_err());
+        assert!(failing.prepare_publication(&ns).is_err());
+        // Nor answers from, or merges, segments without their deletes.
+        assert!(failing
+            .existing_ids(&ns, &[DocumentId("d0".into())])
+            .is_err());
+        assert!(failing.compact_namespace(&ns).is_err());
+        assert_eq!(failing.namespaces_with_deletes_unloaded(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 

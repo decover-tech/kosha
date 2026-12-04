@@ -3,7 +3,7 @@ use crate::{KoshaError, Manifest, NamespaceId, SegmentId};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeletionVector {
@@ -86,6 +86,141 @@ pub fn hydrate(
     }
     manifest.tombstones = tombstones;
     Ok(())
+}
+
+/// Directory, under a namespace's prefix, of its deletion snapshots (#858).
+pub const SNAPSHOT_DIR: &str = "_deletes";
+const SNAPSHOT_MAGIC: &[u8; 4] = b"KDS1";
+
+/// Every deletion bitmap of one published manifest in a single immutable,
+/// content-addressed object (#858), so a reader loads a namespace's deletes
+/// with one read instead of one per segment. The per-segment bitmaps are
+/// still written: they stay the source of truth, and a bitmap missing from
+/// the snapshot (a manifest changed since, or a read that failed) is read
+/// from its own object. Each bitmap keeps its own checksum, so the snapshot
+/// can only ever supply the exact bytes a [`DeletionVector`] names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletionSnapshot {
+    pub generation: String,
+    /// Bitmaps it holds.
+    pub vectors: u64,
+}
+
+impl DeletionSnapshot {
+    /// Bundle `bitmaps` (bitmap generation → its bytes).
+    pub fn encode(bitmaps: &BTreeMap<String, Vec<u8>>) -> (Self, Vec<u8>) {
+        let mut bytes = Vec::with_capacity(
+            8 + bitmaps
+                .iter()
+                .map(|(g, b)| g.len() + 8 + b.len())
+                .sum::<usize>(),
+        );
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(&(bitmaps.len() as u32).to_le_bytes());
+        for (generation, bitmap) in bitmaps {
+            bytes.extend_from_slice(&(generation.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(generation.as_bytes());
+            bytes.extend_from_slice(&(bitmap.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(bitmap);
+        }
+        (
+            Self {
+                generation: format!("{:x}", Sha256::digest(&bytes)),
+                vectors: bitmaps.len() as u64,
+            },
+            bytes,
+        )
+    }
+
+    /// Logical storage path, under `ns`'s prefix.
+    pub fn path(&self, ns: &NamespaceId) -> Result<String, KoshaError> {
+        if self.generation.len() != 64 || !self.generation.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid("invalid deletion snapshot generation"));
+        }
+        Ok(format!(
+            "{}/{SNAPSHOT_DIR}/{}.snapshot",
+            ns.0, self.generation
+        ))
+    }
+
+    /// The bitmaps, by generation, after checking `bytes` are this snapshot.
+    pub fn decode(&self, bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, KoshaError> {
+        if format!("{:x}", Sha256::digest(bytes)) != self.generation {
+            return Err(invalid("deletion snapshot checksum mismatch"));
+        }
+        let corrupt = || invalid("invalid deletion snapshot contents");
+        let mut input = bytes.strip_prefix(SNAPSHOT_MAGIC).ok_or_else(corrupt)?;
+        let mut take = |n: usize| -> Result<&[u8], KoshaError> {
+            if input.len() < n {
+                return Err(corrupt());
+            }
+            let (head, rest) = input.split_at(n);
+            input = rest;
+            Ok(head)
+        };
+        let count = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+        let mut out = HashMap::with_capacity(count.min(1 << 20));
+        for _ in 0..count {
+            let len = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+            let generation = std::str::from_utf8(take(len)?)
+                .map_err(|_| corrupt())?
+                .to_owned();
+            let len = u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize;
+            out.insert(generation, take(len)?.to_vec());
+        }
+        if !input.is_empty() || out.len() != count || count as u64 != self.vectors {
+            return Err(corrupt());
+        }
+        Ok(out)
+    }
+}
+
+/// The generation of a deletion snapshot file name (`{generation}.snapshot`).
+pub fn snapshot_generation_of(file_name: &str) -> Option<&str> {
+    let generation = file_name.strip_suffix(".snapshot")?;
+    (generation.len() == 64 && generation.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(generation)
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_round_trip_and_validate() {
+        let (a, a_bytes) = DeletionVector::encode(&[1, 3].into()).unwrap();
+        let (b, b_bytes) = DeletionVector::encode(&[0].into()).unwrap();
+        let bitmaps = BTreeMap::from([
+            (a.generation.clone(), a_bytes.clone()),
+            (b.generation.clone(), b_bytes.clone()),
+        ]);
+        let (snapshot, bytes) = DeletionSnapshot::encode(&bitmaps);
+        assert_eq!(snapshot.vectors, 2);
+        assert_eq!(
+            DeletionSnapshot::encode(&bitmaps).0,
+            snapshot,
+            "content-addressed"
+        );
+        let decoded = snapshot.decode(&bytes).unwrap();
+        assert_eq!(a.decode(&decoded[&a.generation], 4).unwrap(), [1, 3].into());
+        assert_eq!(decoded[&b.generation], b_bytes);
+        let ns = NamespaceId("t/docs".into());
+        let path = snapshot.path(&ns).unwrap();
+        assert_eq!(
+            path,
+            format!("t/docs/_deletes/{}.snapshot", snapshot.generation)
+        );
+        assert_eq!(
+            snapshot_generation_of(path.rsplit('/').next().unwrap()),
+            Some(snapshot.generation.as_str())
+        );
+        let mut corrupt = bytes.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(snapshot.decode(&corrupt).is_err());
+        assert!(snapshot.decode(&bytes[..bytes.len() - 1]).is_err());
+        let (empty, empty_bytes) = DeletionSnapshot::encode(&BTreeMap::new());
+        assert!(empty.decode(&empty_bytes).unwrap().is_empty());
+    }
 }
 
 #[cfg(test)]

@@ -77,6 +77,41 @@ fsync per 16 appends. They are not production numbers.
   comes from a simulated PUT model (`crates/kosha-write/benches/s3_wal_ack.rs`),
   not from a bucket.
 
+### Writes that race a namespace delete
+
+A delete wins over the writes it races, on a writer that holds the
+namespace's writer lease (#254). When a namespace (or its tenant) is
+deleted by another pod while this writer still holds acknowledged writes
+to it that it has not published, those writes are discarded, not
+published into a new incarnation. The writer drops its whole state of the
+deleted incarnation (write buffer, unpublished segments, WAL records,
+local segment files) and logs a WARN naming the namespace and how many
+acknowledged documents it discarded, at the first of:
+
+- its next publication of the namespace, which finds no stored manifest;
+- its next write to the namespace after it has forgotten that the
+  namespace is registered, which then finds that the write re-created it.
+  The writer forgets this when it purges the deletion record
+  (`KOSHA_DELETION_PURGE_INTERVAL_MS`); the purge itself drops nothing.
+
+Until then, writes to the namespace are still acknowledged, and they are
+discarded too. A write after the drop starts a new incarnation holding only
+what is written from then on.
+
+This is a change from earlier releases for deployments with more than one
+writer pod: there, every write re-created the deleted namespace in the
+control store, so writes acknowledged after a delete on another pod (and,
+on that writer's next publication, writes acknowledged before it) were
+published into a new incarnation. In the reference deployment (one ingest
+pod; query pods forward writes and deletes to it) the window does not
+exist: the namespace's own writer handles the delete and drops its state
+in the delete request itself.
+
+Not covered: with `KOSHA_WAL_INDEXING=indexer`, an indexer pod registers a
+namespace before it indexes WAL records for it and does not check whether
+that registration re-created it, so WAL records written before a delete
+can re-create the namespace. That is unchanged from earlier releases.
+
 ### Consistency
 
 - **Read-your-writes is the default.** A search with no `consistency` field

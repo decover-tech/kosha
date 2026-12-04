@@ -22,7 +22,9 @@ use std::time::Duration;
 use kosha_core::KoshaError;
 use kosha_write::object_wal::WalObjectBackend;
 
-use crate::s3_storage::{join_s3_key, log_s3_error, ApplySse, ObjectSse, S3Storage};
+use crate::s3_storage::{
+    join_s3_key, log_s3_error, s3_answer_transient, s3_transient, ApplySse, ObjectSse, S3Storage,
+};
 
 pub struct S3WalBackend {
     client: aws_sdk_s3::Client,
@@ -89,12 +91,13 @@ impl S3WalBackend {
         let timeout = self.timeout;
         self.rt
             .block_on(async move { tokio::time::timeout(timeout, future).await })
+            // Transient: the store did not answer in time (a put's outcome
+            // is unknown; the WAL resolves that on its next put).
             .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
+                KoshaError::storage_unavailable(
                     format!("S3 WAL {what} timed out after {timeout:?}"),
+                    true,
                 )
-                .into()
             })
             .and_then(|result| result)
     }
@@ -114,11 +117,15 @@ impl S3WalBackend {
         } else {
             request
         };
-        let request = request.customize().mutate_request(move |r| {
-            if conditional && gcs {
-                r.headers_mut().insert("x-goog-if-generation-match", "0");
-            }
-        });
+        let attempts = AttemptLog::default();
+        let request = request
+            .customize()
+            .interceptor(attempts.clone())
+            .mutate_request(move |r| {
+                if conditional && gcs {
+                    r.headers_mut().insert("x-goog-if-generation-match", "0");
+                }
+            });
         self.call("put", async move {
             match request.send().await {
                 Ok(_) => Ok(()),
@@ -140,19 +147,82 @@ impl S3WalBackend {
                     } else {
                         log_s3_error("put_object", &full, &error)
                     };
-                    Err(std::io::Error::new(
-                        kind,
-                        format!("S3 put_object (status {status:?}): {short}"),
-                    )
-                    .into())
+                    let message = format!("S3 put_object (status {status:?}): {short}");
+                    match s3_transient(&error) {
+                        // The SDK's earlier attempts count too: one that
+                        // stored the object and lost its answer is
+                        // followed by a refusal (`SlowDown`) as easily as
+                        // by anything else.
+                        Some(maybe_applied) if kind != std::io::ErrorKind::AlreadyExists => {
+                            Err(KoshaError::storage_unavailable(
+                                message,
+                                maybe_applied || attempts.any_maybe_applied(),
+                            ))
+                        }
+                        _ => Err(std::io::Error::new(kind, message).into()),
+                    }
                 }
             }
         })
     }
 }
 
-fn s3_error(what: String) -> KoshaError {
-    std::io::Error::other(what).into()
+/// Whether each attempt the SDK made of one put may have stored it: an
+/// attempt refused before acting (429, a throttling code, a 4xx) did not;
+/// one that timed out, lost its connection or got a 5xx without a
+/// throttling code may have ([`s3_answer_transient`]). The SDK retries a
+/// put up to its attempt limit, so the request's outcome is unknown when
+/// any attempt's is, whatever the last attempt answered.
+#[derive(Debug, Clone, Default)]
+struct AttemptLog(std::sync::Arc<std::sync::Mutex<Vec<bool>>>);
+
+impl AttemptLog {
+    fn any_maybe_applied(&self) -> bool {
+        self.0.lock().unwrap().iter().any(|&maybe| maybe)
+    }
+}
+
+impl aws_sdk_s3::config::Intercept for AttemptLog {
+    fn name(&self) -> &'static str {
+        "AttemptLog"
+    }
+
+    fn read_after_attempt(
+        &self,
+        context: &aws_sdk_s3::config::interceptors::FinalizerInterceptorContextRef<'_>,
+        _runtime_components: &aws_sdk_s3::config::RuntimeComponents,
+        _cfg: &mut aws_sdk_s3::config::ConfigBag,
+    ) -> Result<(), aws_sdk_s3::error::BoxError> {
+        use aws_sdk_s3::error::ProvideErrorMetadata;
+        use aws_sdk_s3::operation::put_object::PutObjectError;
+        let Some(Err(error)) = context.output_or_error() else {
+            return Ok(());
+        };
+        let maybe_applied = match context.response() {
+            // No answer: the request may have reached the store.
+            None => true,
+            Some(response) => {
+                let code = error
+                    .as_operation_error()
+                    .and_then(|e| e.downcast_ref::<PutObjectError>())
+                    .and_then(|e| e.code());
+                s3_answer_transient(Some(response.status().as_u16()), code).unwrap_or(false)
+            }
+        };
+        self.0.lock().unwrap().push(maybe_applied);
+        Ok(())
+    }
+}
+
+/// A failed WAL request as a [`KoshaError`]: a transient failure
+/// (`Some(maybe_applied)`, see [`s3_transient`]) is
+/// [`KoshaError::StorageUnavailable`], anything else an I/O error, as
+/// before.
+fn s3_error(transient: Option<bool>, what: String) -> KoshaError {
+    match transient {
+        Some(maybe_applied) => KoshaError::storage_unavailable(what, maybe_applied),
+        None => std::io::Error::other(what).into(),
+    }
 }
 
 impl WalObjectBackend for S3WalBackend {
@@ -176,10 +246,13 @@ impl WalObjectBackend for S3WalBackend {
                     {
                         return Ok(None);
                     }
-                    return Err(s3_error(format!(
-                        "S3 get_object: {}",
-                        log_s3_error("get_object", &full, &error)
-                    )));
+                    return Err(s3_error(
+                        s3_transient(&error),
+                        format!(
+                            "S3 get_object: {}",
+                            log_s3_error("get_object", &full, &error)
+                        ),
+                    ));
                 }
             };
             let bytes = response
@@ -187,10 +260,12 @@ impl WalObjectBackend for S3WalBackend {
                 .collect()
                 .await
                 .map_err(|e| {
-                    s3_error(format!(
-                        "S3 read body: {}",
-                        log_s3_error("read body", &full, &e)
-                    ))
+                    // A body cut off mid-stream: transient; a read
+                    // applies nothing.
+                    s3_error(
+                        Some(false),
+                        format!("S3 read body: {}", log_s3_error("read body", &full, &e)),
+                    )
                 })?
                 .into_bytes();
             Ok(Some(bytes.to_vec()))
@@ -217,10 +292,13 @@ impl WalObjectBackend for S3WalBackend {
                 .send();
             while let Some(page) = pages.next().await {
                 let page = page.map_err(|e| {
-                    s3_error(format!(
-                        "S3 list_objects_v2: {}",
-                        log_s3_error("list_objects_v2", &full, &e)
-                    ))
+                    s3_error(
+                        s3_transient(&e),
+                        format!(
+                            "S3 list_objects_v2: {}",
+                            log_s3_error("list_objects_v2", &full, &e)
+                        ),
+                    )
                 })?;
                 for object in page.contents() {
                     if let Some(key) = object.key() {
@@ -250,16 +328,19 @@ impl WalObjectBackend for S3WalBackend {
                         .await
                         .map(|_| ())
                         .map_err(|e| {
-                            s3_error(format!(
-                                "S3 delete_object: {}",
-                                log_s3_error("delete_object", &key, &e)
-                            ))
+                            s3_error(
+                                s3_transient(&e),
+                                format!(
+                                    "S3 delete_object: {}",
+                                    log_s3_error("delete_object", &key, &e)
+                                ),
+                            )
                         })
                 });
             }
             let mut first_error = None;
             while let Some(result) = tasks.join_next().await {
-                let result = result.map_err(|e| s3_error(format!("S3 delete task: {e}")))?;
+                let result = result.map_err(|e| s3_error(None, format!("S3 delete task: {e}")))?;
                 if let Err(e) = result {
                     first_error.get_or_insert(e);
                 }

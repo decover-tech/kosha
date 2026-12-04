@@ -247,7 +247,16 @@ fn latest_documents(
         let found = state
             .indexer
             .latest_fields_for(&target, &existing, None)
-            .map_err(|e| crate::write_error(state, &target, "update lookup", &e))?;
+            .map_err(|e| {
+                crate::write_error(
+                    state,
+                    &target,
+                    "update lookup",
+                    &e,
+                    crate::WriteMode::PLAIN,
+                    crate::WriteStage::Lookup,
+                )
+            })?;
         latest.extend(found);
     }
     Ok(latest)
@@ -429,7 +438,13 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
             .usage
             .as_ref()
             .map_or(0, |_| crate::usage::documents_vector_dimensions(&documents));
-        match crate::write_routed(state, &ns, documents, false, false) {
+        // A script replayed after it took effect applies twice; merging
+        // the same `doc` again changes nothing.
+        let mode = crate::WriteMode {
+            skip_backpressure: false,
+            replay_safe: script.is_none(),
+        };
+        match crate::write_routed(state, &ns, documents, false, mode) {
             Ok(n) => {
                 state.metrics.record_indexed(n as u64);
                 if let Some(meter) = state.usage.as_ref() {
