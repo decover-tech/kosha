@@ -859,6 +859,16 @@ mod tests {
         ("POST /opensearch/docs/_flush HTTP/1.1", true, false),
         ("GET /opensearch/docs/_mapping HTTP/1.1", false, true),
         ("HEAD /opensearch/docs/_doc/d1 HTTP/1.1", false, true),
+        (
+            "POST /opensearch/docs/_update_by_query HTTP/1.1",
+            true,
+            false,
+        ),
+        (
+            "POST /opensearch/docs/_delete_by_query HTTP/1.1",
+            true,
+            false,
+        ),
         ("GET /stats HTTP/1.1", false, false),
         ("GET /healthz HTTP/1.1", false, false),
     ];

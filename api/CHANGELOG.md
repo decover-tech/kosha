@@ -52,6 +52,13 @@ Phase T OpenSearch application compatibility, continued.
   are answered `acknowledged: false` (not applied); open/close are no-ops.
   Creating, deleting and changing an index needs the admin scope, as
   `POST /v1/namespaces` does (#722).
+- OpenSearch-shaped `POST /opensearch/{index}/_delete_by_query`,
+  `POST /opensearch/{index}/_update_by_query` and `GET /opensearch/_tasks/{id}`.
+  A delete needs a query that translates as a filter; an update runs its
+  script on the server in batches of 1,000 over a snapshot of the matches.
+  `wait_for_completion=false` answers once the update has run, with a task
+  id whose result `_tasks` returns from the writer pod. `max_docs`, `routing`
+  and `slices` are refused (#722).
 
 ## [1.8.1]
 

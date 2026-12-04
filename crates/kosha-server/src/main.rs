@@ -51,6 +51,7 @@ mod bg_flush;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
+mod opensearch_byquery;
 mod opensearch_docs;
 mod opensearch_indices;
 mod opensearch_routes;
@@ -9239,6 +9240,8 @@ fn request_route_class(request_line: &str) -> routes::Class {
     {
         return match op {
             opensearch_routes::Op::Info => Read,
+            // Tasks are kept on the pod that ran them, the writer.
+            opensearch_routes::Op::Task => WriterRead,
             op if op.writes() => Write,
             _ => Search,
         };

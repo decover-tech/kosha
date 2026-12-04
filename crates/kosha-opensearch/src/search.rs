@@ -388,6 +388,41 @@ fn num_or(v: Option<&Value>, default: i64, what: &str) -> Res<i64> {
 }
 
 /// OpenSearch search body (and URL `params`) → `(kosha request, context)`.
+const BOOL_CLAUSES: [&str; 4] = ["must", "should", "filter", "must_not"];
+
+/// `query` with each `function_score` without `min_score` (at any `bool`
+/// depth) replaced by its inner query, after validating its functions: it
+/// changes the order of the matches, not which documents match.
+pub fn unscored(query: &Value) -> Res<Value> {
+    let Some((kind, Value::Object(spec))) = query
+        .as_object()
+        .filter(|q| q.len() == 1)
+        .and_then(|q| q.iter().next())
+    else {
+        return Ok(query.clone());
+    };
+    if kind == "function_score" && !spec.contains_key("min_score") {
+        crate::scoring::function_score(spec)?;
+        return match spec.get("query") {
+            Some(inner) => unscored(inner),
+            None => Ok(json!({"match_all": {}})),
+        };
+    }
+    if kind != "bool" {
+        return Ok(query.clone());
+    }
+    let mut out = Map::new();
+    for (k, v) in spec {
+        let v = match v {
+            _ if !BOOL_CLAUSES.contains(&k.as_str()) => v.clone(),
+            Value::Array(items) => Value::Array(items.iter().map(unscored).collect::<Res<_>>()?),
+            other => unscored(other)?,
+        };
+        out.insert(k.clone(), v);
+    }
+    Ok(json!({ "bool": out }))
+}
+
 pub fn translate_search(
     body: &Map<String, Value>,
     params: &Map<String, Value>,
@@ -623,4 +658,23 @@ pub fn translate_search(
         top_hits,
     };
     Ok((k, context))
+}
+
+#[cfg(test)]
+mod unscored_tests {
+    use super::*;
+
+    #[test]
+    fn unscored_drops_function_score_but_keeps_min_score() {
+        let q = json!({"bool": {"must": [{"function_score": {
+            "query": {"term": {"s": "a"}},
+            "functions": [{"field_value_factor": {"field": "n"}}]
+        }}], "filter": {"term": {"t": 1}}}});
+        assert_eq!(
+            unscored(&q).unwrap(),
+            json!({"bool": {"must": [{"term": {"s": "a"}}], "filter": {"term": {"t": 1}}}})
+        );
+        let gated = json!({"function_score": {"query": {"match_all": {}}, "min_score": 1}});
+        assert_eq!(unscored(&gated).unwrap(), gated);
+    }
 }
