@@ -33,6 +33,16 @@ Phase T OpenSearch application compatibility, continued.
   (cluster info). They take OpenSearch request bodies and answer OpenSearch
   responses, so a stock client works with `url_prefix="opensearch"`. The API
   key may be sent as the HTTP Basic password (#722).
+- OpenSearch-shaped document routes: `PUT|POST /opensearch/{index}/_doc[/{id}]`,
+  `PUT|POST /opensearch/{index}/_create/{id}`, `GET|HEAD|DELETE
+  /opensearch/{index}/_doc/{id}`, `POST /opensearch/{index}/_update/{id}`,
+  `GET|POST /opensearch[/{index}]/_mget`, `POST /opensearch[/{index}]/_bulk`
+  and `POST /opensearch[/{index}]/_refresh`, answered as OpenSearch does
+  (`created` / `updated` / `deleted`, 404 for a missing document, 409 for an
+  existing `_create` id, per-item `_bulk` statuses) (#722).
+- `source_includes` / `source_excludes` entries may use `*` wildcards
+  (`meta.*`, `*_at`), as OpenSearch `_source` filters do; before, they matched
+  field names literally (#722).
 
 ## [1.8.1]
 

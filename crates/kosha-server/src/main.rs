@@ -51,6 +51,7 @@ mod bg_flush;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
+mod opensearch_docs;
 mod opensearch_routes;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 mod console;
@@ -8618,7 +8619,18 @@ fn serve_tenant_request(
         }
         if is_search_route(request_line) {
             let queries = admitted_query_count(request_line, body);
-            match state.tenant_limits.admit_queries(tenant, queries) {
+            // `_mget` runs its searches one after another, in one slot.
+            let mget = parse_method_and_path(request_line).is_some_and(|(method, path)| {
+                matches!(
+                    opensearch_routes::parse(method, path),
+                    Some((opensearch_routes::Op::Mget, _))
+                )
+            });
+            let slots = if mget { 1 } else { queries };
+            match state
+                .tenant_limits
+                .admit_query_slots(tenant, queries, slots)
+            {
                 Ok(slot) => _query_slot = Some(slot),
                 Err(rejection) => return tenant_rejection(state, tenant, &rejection),
             }
@@ -9226,6 +9238,7 @@ fn request_route_class(request_line: &str) -> routes::Class {
     {
         return match op {
             opensearch_routes::Op::Info => Read,
+            op if op.writes() => Write,
             _ => Search,
         };
     }
@@ -13117,10 +13130,19 @@ const MAX_MSEARCH_QUERIES: usize = 64;
 /// How many queries a request counts as for tenant admission: the number
 /// of bodies of a batch search (#730), else 1.
 fn admitted_query_count(request_line: &str, body: &[u8]) -> u32 {
-    if let Some((opensearch_routes::Op::Msearch, _)) =
-        parse_method_and_path(request_line).and_then(|(m, p)| opensearch_routes::parse(m, p))
-    {
-        return opensearch_routes::msearch_query_count(body).clamp(1, MAX_MSEARCH_QUERIES) as u32;
+    if let Some((method, path)) = parse_method_and_path(request_line) {
+        match opensearch_routes::parse(method, path) {
+            Some((opensearch_routes::Op::Msearch, _)) => {
+                return opensearch_routes::msearch_query_count(body).clamp(1, MAX_MSEARCH_QUERIES)
+                    as u32;
+            }
+            Some((opensearch_routes::Op::Mget, index)) => {
+                let params = opensearch_routes::query_params(path);
+                return opensearch_docs::mget_query_count(&index, body, &params)
+                    .clamp(1, MAX_MSEARCH_QUERIES) as u32;
+            }
+            _ => {}
+        }
     }
     if extract_namespace(request_line, "POST /v1/namespaces/", "/msearch").is_none() {
         return 1;

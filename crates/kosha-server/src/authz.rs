@@ -156,8 +156,17 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
     // OpenSearch-shaped searches (#722) read the index they name.
     if let Some((op, index)) = crate::opensearch_routes::parse(method, path) {
         return match op {
+            // The cluster-level forms (`/_bulk`, `/_mget`) check the
+            // index of each item themselves.
             crate::opensearch_routes::Op::Info => scoped(Read, Target::Filtered),
-            _ => scoped(Read, Target::Path(index)),
+            op => scoped(
+                if op.writes() { Write } else { Read },
+                if index.is_empty() {
+                    Target::Filtered
+                } else {
+                    Target::Path(index)
+                },
+            ),
         };
     }
     if let Some(rest) = bare.strip_prefix("/v1/namespaces/") {
@@ -319,6 +328,27 @@ mod tests {
         ("POST", "/opensearch/docs/_count", Scope::Read),
         ("POST", "/opensearch/docs/_msearch", Scope::Read),
         ("GET", "/opensearch/docs/_msearch", Scope::Read),
+        ("POST", "/opensearch/docs/_doc", Scope::Write),
+        ("PUT", "/opensearch/docs/_doc/d1", Scope::Write),
+        ("POST", "/opensearch/docs/_doc/d1", Scope::Write),
+        ("GET", "/opensearch/docs/_doc/d1", Scope::Read),
+        ("DELETE", "/opensearch/docs/_doc/d1", Scope::Write),
+        ("PUT", "/opensearch/docs/_create/d1", Scope::Write),
+        ("POST", "/opensearch/docs/_create/d1", Scope::Write),
+        ("POST", "/opensearch/docs/_update/d1", Scope::Write),
+        ("GET", "/opensearch/docs/_mget", Scope::Read),
+        ("POST", "/opensearch/docs/_mget", Scope::Read),
+        ("POST", "/opensearch/_mget", Scope::Read),
+        ("POST", "/opensearch/docs/_bulk", Scope::Write),
+        ("PUT", "/opensearch/docs/_bulk", Scope::Write),
+        ("POST", "/opensearch/_bulk", Scope::Write),
+        ("POST", "/opensearch/docs/_refresh", Scope::Write),
+        ("GET", "/opensearch/docs/_refresh", Scope::Write),
+        ("POST", "/opensearch/_refresh", Scope::Write),
+        ("GET", "/opensearch/_refresh", Scope::Write),
+        ("GET", "/opensearch/docs/_doc/d1?refresh=true", Scope::Read),
+        ("GET", "/opensearch/docs/_mget?refresh", Scope::Read),
+        ("GET", "/opensearch/docs/_doc/d1?refresh=false", Scope::Read),
         ("POST", "/v1/namespaces/docs/read", Scope::Read),
         ("POST", "/v1/namespaces/docs/exists", Scope::Read),
         ("GET", "/v1/namespaces/docs/schema", Scope::Read),
@@ -379,6 +409,10 @@ mod tests {
     /// the answer to a restricted key's namespaces.
     const FILTERED: &[(&str, &str)] = &[
         ("GET", "/opensearch"),
+        ("POST", "/opensearch/_mget"),
+        ("POST", "/opensearch/_bulk"),
+        ("POST", "/opensearch/_refresh"),
+        ("GET", "/opensearch/_refresh"),
         ("GET", "/v1/namespaces"),
         ("GET", "/v1/whoami"),
         ("GET", "/v1/embedding-models"),

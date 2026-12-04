@@ -846,6 +846,14 @@ mod tests {
         ("GET /opensearch/docs/_count HTTP/1.1", false, true),
         ("POST /opensearch/docs/_msearch HTTP/1.1", false, true),
         ("GET /opensearch HTTP/1.1", false, false),
+        // ... and document reads and writes.
+        ("GET /opensearch/docs/_doc/d1 HTTP/1.1", false, true),
+        ("POST /opensearch/docs/_mget HTTP/1.1", false, true),
+        ("PUT /opensearch/docs/_doc/d1 HTTP/1.1", true, false),
+        ("POST /opensearch/docs/_update/d1 HTTP/1.1", true, false),
+        ("POST /opensearch/_bulk HTTP/1.1", true, false),
+        ("DELETE /opensearch/docs/_doc/d1 HTTP/1.1", true, false),
+        ("POST /opensearch/docs/_refresh HTTP/1.1", true, false),
         ("GET /stats HTTP/1.1", false, false),
         ("GET /healthz HTTP/1.1", false, false),
     ];

@@ -472,6 +472,15 @@ class ApiContext:
         self.live = live
         self.prefix = prefix
         self.client = live.client(consistency="strong")
+        # Document APIs go through stock opensearch-py under --opensearch-py
+        # (#722); index setup stays on KoshaClient.
+        self.http = live.via_opensearch_py
+        self.docs = live.opensearch() if self.http else self.client
+        self.errors: Tuple[type, ...] = (KoshaRequestError,)
+        if self.http:
+            from opensearchpy import TransportError
+
+            self.errors = (KoshaRequestError, TransportError)
 
     def ns(self, name: str) -> str:
         return "%s-%s" % (self.prefix, name)
@@ -640,13 +649,23 @@ def api_indices_delete(ctx: ApiContext) -> str:
 
 def api_index(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "index")
-    out = ctx.client.index(index=ns, id="a", body={"title": "first", "status": "open", "priority": 2}, refresh=True)
+    out = ctx.docs.index(index=ns, id="a", body={"title": "first", "status": "open", "priority": 2}, refresh=True)
     _require(out["_id"] == "a", "index returned %s" % out)
-    ctx.client.index(index=ns, id="a", body={"title": "second", "status": "closed", "priority": 3}, refresh=True)
-    got = ctx.client.get(index=ns, id="a")
+    out = ctx.docs.index(index=ns, id="a", body={"title": "second", "status": "closed", "priority": 3}, refresh=True)
+    got = ctx.docs.get(index=ns, id="a")
     _require(got["found"] and got["_source"].get("title") == "second", "get after upsert returned %s" % got)
-    _require(_count(ctx.client, ns) == 1, "upsert left two documents")
-    return "upsert by id, visible on return"
+    _require(_count(ctx.docs, ns) == 1, "upsert left two documents")
+    if not ctx.http:
+        return "upsert by id, visible on return"
+    _require(out["result"] == "updated", "re-index answered %s" % out)
+    auto = ctx.docs.index(index=ns, body={"title": "no id"}, refresh=True)
+    _require(auto["result"] == "created" and len(auto["_id"]) == 20, "index without an id answered %s" % auto)
+    try:
+        ctx.docs.create(index=ns, id="a", body={"title": "again"})
+        raise CaseFailed("_create of an existing id did not fail")
+    except ctx.errors as e:
+        _require(e.status_code == 409, "_create of an existing id answered %s" % e.status_code)
+    return "upsert by id, visible on return; generated ids; _create 409 on an existing id"
 
 
 def api_bulk(ctx: ApiContext) -> str:
@@ -659,53 +678,77 @@ def api_bulk(ctx: ApiContext) -> str:
     body += [{"update": {"_id": "b2"}}, {"script": {"source": "ctx._source.status = params.s", "params": {"s": "x"}}, "upsert": {"status": "u"}}]
     body += [{"update": {"_id": "b9"}}, {"script": {"source": "ctx._source.status = 'x'"}, "upsert": {"status": "new"}}]
     body += [{"update": {"_id": "b3"}}, {"script": {"source": "ctx._source.n = ctx._source.getClass()"}}]
-    out = ctx.client.bulk(body=body, index=ns, refresh=True)
-    errors = [item for item in out["items"] if "delete" in item]
-    _require(out["errors"] is True and len(errors) == 1 and errors[0]["delete"]["status"] == 501, "bulk items %s" % out["items"])
+    out = ctx.docs.bulk(body=body, index=ns, refresh=True)
+    deletes = [item["delete"] for item in out["items"] if "delete" in item]
+    _require(out["errors"] is True and len(deletes) == 1, "bulk items %s" % out["items"])
+    # KoshaClient answers a bulk delete 501; the server applies it.
+    _require(deletes[0]["status"] == (200 if ctx.http else 501), "bulk delete item %s" % deletes[0])
     scripted = [item["update"] for item in out["items"] if "update" in item][1:]
     _require([s["status"] for s in scripted] == [200, 201, 400], "scripted update items %s" % scripted)
     _require("getClass" in scripted[2]["error"]["reason"], "unsupported script item %s" % scripted[2])
-    _require(_count(ctx.client, ns) == 6, "bulk did not leave 6 documents (the delete must not apply)")
-    _require(_count(ctx.client, ns, {"term": {"status": "closed"}}) == 1, "bulk update did not merge")
-    got = ctx.client.get(index=ns, id="b2")["_source"]
+    left = 5 if ctx.http else 6
+    _require(_count(ctx.docs, ns) == left, "bulk did not leave %d documents" % left)
+    _require(_count(ctx.docs, ns, {"term": {"status": "closed"}}) == 1, "bulk update did not merge")
+    got = ctx.docs.get(index=ns, id="b2")["_source"]
     _require("script" not in got and "upsert" not in got and got.get("status") == "x", "scripted update wrote %s" % got)
-    _require(ctx.client.get(index=ns, id="b9")["_source"].get("status") == "new", "upsert did not insert")
-    _require(ctx.client.get(index=ns, id="b3")["_source"].get("status") == "open", "a refused script wrote")
-    return "index + update applied; scripted update and upsert run on the server; refused script item 400; delete item 501"
+    _require(ctx.docs.get(index=ns, id="b9")["_source"].get("status") == "new", "upsert did not insert")
+    _require(ctx.docs.get(index=ns, id="b3")["_source"].get("status") == "open", "a refused script wrote")
+    deleted = "delete applied" if ctx.http else "delete item 501"
+    return "index + update applied; scripted update and upsert run on the server; refused script item 400; " + deleted
 
 
 def api_get(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "get")
-    ctx.client.index(index=ns, id="g1", body={"title": "get me", "status": "open"}, refresh=True)
-    got = ctx.client.get(index=ns, id="g1")
+    ctx.docs.index(index=ns, id="g1", body={"title": "get me", "status": "open"}, refresh=True)
+    got = ctx.docs.get(index=ns, id="g1")
     _require(got["found"] is True and got["_source"]["status"] == "open", "get returned %s" % got)
-    missing = ctx.client.get(index=ns, id="nope")
-    _require(missing["found"] is False, "get of a missing id returned %s" % missing)
-    many = ctx.client.mget(index=ns, body={"ids": ["g1", "nope"]})
+    many = ctx.docs.mget(index=ns, body={"ids": ["g1", "nope"]})
     _require([d["found"] for d in many["docs"]] == [True, False], "mget returned %s" % many)
-    return "found / found:false (no NotFoundError)"
+    if not ctx.http:
+        missing = ctx.docs.get(index=ns, id="nope")
+        _require(missing["found"] is False, "get of a missing id returned %s" % missing)
+        return "found / found:false (no NotFoundError)"
+    from opensearchpy import NotFoundError
+
+    try:
+        ctx.docs.get(index=ns, id="nope")
+        raise CaseFailed("get of a missing id did not raise NotFoundError")
+    except NotFoundError:
+        pass
+    only = ctx.docs.get(index=ns, id="g1", _source_includes="status")["_source"]
+    _require(only == {"status": "open"}, "_source_includes returned %s" % only)
+    docs = ctx.docs.mget(body={"docs": [{"_index": ns, "_id": "g1", "_source": ["title"]}]})["docs"]
+    _require(docs[0]["_source"] == {"title": "get me"}, "mget docs form returned %s" % docs)
+    _require(ctx.docs.delete(index=ns, id="g1", refresh=True)["result"] == "deleted", "delete did not answer deleted")
+    _require(ctx.docs.exists(index=ns, id="g1") is False, "a deleted document still exists")
+    try:
+        ctx.docs.delete(index=ns, id="g1")
+        raise CaseFailed("deleting a missing document did not raise NotFoundError")
+    except NotFoundError:
+        pass
+    return "found; 404 NotFoundError when missing; _source filters; mget docs form; delete"
 
 
 def api_count(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "count")
-    ctx.client.bulk(
+    ctx.docs.bulk(
         body=[x for i in range(6) for x in ({"index": {"_id": "c%d" % i}}, {"status": "open" if i % 2 else "closed"})],
         index=ns,
         refresh=True,
     )
-    _require(_count(ctx.client, ns) == 6, "count of all is not 6")
-    _require(_count(ctx.client, ns, {"term": {"status": "open"}}) == 3, "count with a query is not 3")
-    bare = ctx.client.count(index=ns)["count"]
+    _require(_count(ctx.docs, ns) == 6, "count of all is not 6")
+    _require(_count(ctx.docs, ns, {"term": {"status": "open"}}) == 3, "count with a query is not 3")
+    bare = ctx.docs.count(index=ns)["count"]
     _require(bare == 6, "count without a query is %s, want 6" % bare)
-    every = _count(ctx.client, ns, {"bool": {"filter": [{"match_all": {}}]}})
+    every = _count(ctx.docs, ns, {"bool": {"filter": [{"match_all": {}}]}})
     _require(every == 6, "count with a match_all filter is %s, want 6" % every)
     return "exact, with or without a query"
 
 
 def api_msearch(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "msearch")
-    ctx.client.index(index=ns, id="m1", body={"title": "alpha", "status": "open"}, refresh=True)
-    out = ctx.client.msearch(
+    ctx.docs.index(index=ns, id="m1", body={"title": "alpha", "status": "open"}, refresh=True)
+    out = ctx.docs.msearch(
         index=ns,
         body=[{}, {"query": {"match": {"title": "alpha"}}}, {}, {"query": {"more_like_this": {"like": "alpha"}}}],
     )
@@ -717,8 +760,8 @@ def api_msearch(ctx: ApiContext) -> str:
 
 def api_search(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "search")
-    ctx.client.index(index=ns, id="s1", body={"title": "breach of contract", "status": "open"}, refresh=True)
-    out = ctx.client.search(index=ns, body={"query": {"bool": {"must": [{"match": {"title": "breach"}}], "filter": [{"term": {"status": "open"}}]}}})
+    ctx.docs.index(index=ns, id="s1", body={"title": "breach of contract", "status": "open"}, refresh=True)
+    out = ctx.docs.search(index=ns, body={"query": {"bool": {"must": [{"match": {"title": "breach"}}], "filter": [{"term": {"status": "open"}}]}}})
     hits = out["hits"]["hits"]
     _require([h["_id"] for h in hits] == ["s1"] and hits[0]["_source"]["status"] == "open", "search returned %s" % out["hits"])
     return "OpenSearch-shaped response"
@@ -726,14 +769,14 @@ def api_search(ctx: ApiContext) -> str:
 
 def api_update(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "update")
-    ctx.client.index(index=ns, id="u1", body={"title": "keep me", "status": "open"}, refresh=True)
-    ctx.client.update(index=ns, id="u1", body={"doc": {"status": "closed"}})
-    ctx.client.indices.refresh(ns)
-    got = ctx.client.get(index=ns, id="u1")["_source"]
+    ctx.docs.index(index=ns, id="u1", body={"title": "keep me", "status": "open"}, refresh=True)
+    ctx.docs.update(index=ns, id="u1", body={"doc": {"status": "closed"}})
+    ctx.docs.indices.refresh(index=ns)
+    got = ctx.docs.get(index=ns, id="u1")["_source"]
     _require(got.get("status") == "closed" and got.get("title") == "keep me", "after update: %s" % got)
     # Real-world update scripts (#719), each checked against what OpenSearch
     # leaves in _source.
-    ctx.client.index(index=ns, id="u2", body={"tags": ["a", "old", "a"], "path": "/old/x_y", "n": 1, "contacts": [{"id": 1, "name": "A"}]}, refresh=True)
+    ctx.docs.index(index=ns, id="u2", body={"tags": ["a", "old", "a"], "path": "/old/x_y", "n": 1, "contacts": [{"id": 1, "name": "A"}]}, refresh=True)
     script = (
         "if (!ctx._source.tags.contains(params.tag)) { ctx._source.tags.add(params.tag) } "
         "ctx._source.tags.removeIf(t -> t == 'old'); "
@@ -745,33 +788,33 @@ def api_update(ctx: ApiContext) -> str:
         "if (!found) { ctx._source.contacts.add(c) } }"
     )
     params = {"tag": "b", "contacts": [{"id": 1, "role": "owner"}, {"id": 2, "name": "B"}]}
-    out = ctx.client.update(index=ns, id="u2", body={"script": {"source": script, "params": params}}, refresh=True)
+    out = ctx.docs.update(index=ns, id="u2", body={"script": {"source": script, "params": params}}, refresh=True)
     _require(out["result"] == "updated", "scripted update answered %s" % out)
-    got = ctx.client.get(index=ns, id="u2")["_source"]
+    got = ctx.docs.get(index=ns, id="u2")["_source"]
     want = {"tags": ["a", "b"], "path": "/new/x-y", "n": 2, "contacts": [{"id": 1, "name": "A", "role": "owner"}, {"id": 2, "name": "B"}]}
     _require(all(got.get(k) == v for k, v in want.items()), "after the script: %s" % got)
     noop = "if (ctx._source.n >= params.max) { ctx.op = 'noop' } else { ctx._source.n++ }"
-    out = ctx.client.update(index=ns, id="u2", body={"script": {"source": noop, "params": {"max": 2}}})
+    out = ctx.docs.update(index=ns, id="u2", body={"script": {"source": noop, "params": {"max": 2}}})
     _require(out["result"] == "noop", "a conditional noop answered %s" % out)
-    out = ctx.client.update(index=ns, id="u3", body={"script": {"source": "ctx._source.n += 1"}, "upsert": {"n": 0}}, refresh=True)
-    _require(out["result"] == "created" and ctx.client.get(index=ns, id="u3")["_source"].get("n") == 0, "upsert: %s" % out)
-    out = ctx.client.update(
+    out = ctx.docs.update(index=ns, id="u3", body={"script": {"source": "ctx._source.n += 1"}, "upsert": {"n": 0}}, refresh=True)
+    _require(out["result"] == "created" and ctx.docs.get(index=ns, id="u3")["_source"].get("n") == 0, "upsert: %s" % out)
+    out = ctx.docs.update(
         index=ns, id="u4", body={"scripted_upsert": True, "script": {"source": "ctx._source.n = params.v", "params": {"v": 7}}, "upsert": {}}, refresh=True
     )
-    _require(out["result"] == "created" and ctx.client.get(index=ns, id="u4")["_source"].get("n") == 7, "scripted upsert: %s" % out)
+    _require(out["result"] == "created" and ctx.docs.get(index=ns, id="u4")["_source"].get("n") == 7, "scripted upsert: %s" % out)
     for bad in ("ctx._source.n = ctx._source.getClass()", "try { ctx._source.n = 1 } catch (Exception e) {}"):
         try:
-            ctx.client.update(index=ns, id="u2", body={"script": {"source": bad}})
+            ctx.docs.update(index=ns, id="u2", body={"script": {"source": bad}})
             raise CaseFailed("an unsupported script was not refused: %s" % bad)
-        except KoshaRequestError as e:
+        except ctx.errors as e:
             _require(e.status_code == 400, "an unsupported script answered %s" % e.status_code)
     try:
-        ctx.client.update(index=ns, id="u2", body={"script": {"source": "ctx._source.n = 9; ctx._source.x.y = 1"}})
+        ctx.docs.update(index=ns, id="u2", body={"script": {"source": "ctx._source.n = 9; ctx._source.x.y = 1"}})
         raise CaseFailed("a failing script was not refused")
-    except KoshaRequestError as e:
+    except ctx.errors as e:
         _require(e.status_code == 400, "a failing script answered %s" % e.status_code)
-    ctx.client.indices.refresh(ns)
-    _require(ctx.client.get(index=ns, id="u2")["_source"].get("n") == 2, "a failing script partly applied")
+    ctx.docs.indices.refresh(index=ns)
+    _require(ctx.docs.get(index=ns, id="u2")["_source"].get("n") == 2, "a failing script partly applied")
     return "partial doc merged; arrays, conditionals, noop, strings, object merge, upsert, scripted_upsert run on the server; unsupported scripts 400, nothing applied"
 
 

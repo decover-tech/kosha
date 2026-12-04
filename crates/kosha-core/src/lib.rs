@@ -5875,7 +5875,7 @@ impl SearchQuery {
             }
         }
         if let Some(ref mut excludes) = first.source_excludes {
-            excludes.retain(|f| f != &rerank.field);
+            excludes.retain(|f| !field_pattern_matches(f, &rerank.field));
         }
         Some(first)
     }
@@ -6155,14 +6155,54 @@ impl SearchQuery {
 
     /// Whether `field` should be returned with a hit, per
     /// `source_includes` / `source_excludes`.
+    /// A pattern may use `*` for any run of characters, as OpenSearch
+    /// `_source` filters do.
     pub fn returns_field(&self, field: &str) -> bool {
         self.source_includes
             .as_ref()
-            .is_none_or(|wanted| wanted.iter().any(|f| f == field))
+            .is_none_or(|wanted| wanted.iter().any(|p| field_pattern_matches(p, field)))
             && !self
                 .source_excludes
                 .as_ref()
-                .is_some_and(|unwanted| unwanted.iter().any(|f| f == field))
+                .is_some_and(|unwanted| unwanted.iter().any(|p| field_pattern_matches(p, field)))
+    }
+}
+
+/// Whether `field` matches a `_source` pattern, where `*` matches any run
+/// of characters.
+pub fn field_pattern_matches(pattern: &str, field: &str) -> bool {
+    let Some((first, rest)) = pattern.split_once('*') else {
+        return pattern == field;
+    };
+    let Some(mut tail) = field.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = rest.split('*').collect();
+    let last = parts.pop().unwrap_or("");
+    for part in parts {
+        match tail.find(part) {
+            Some(at) => tail = &tail[at + part.len()..],
+            None => return false,
+        }
+    }
+    tail.len() >= last.len() && tail.ends_with(last)
+}
+
+#[cfg(test)]
+mod field_pattern_tests {
+    use super::field_pattern_matches as m;
+
+    #[test]
+    fn source_patterns_match_wildcards() {
+        assert!(m("title", "title"));
+        assert!(!m("title", "title.keyword"));
+        assert!(m("meta.*", "meta.author"));
+        assert!(!m("meta.*", "metadata"));
+        assert!(m("*_at", "created_at"));
+        assert!(m("a*b*c", "aXbYc"));
+        assert!(!m("a*b*c", "aXcYb"));
+        assert!(!m("ab*ba", "aba"));
+        assert!(m("*", "anything"));
     }
 }
 
@@ -8344,6 +8384,12 @@ mod rerank_spec {
         // The field is fetched for the reranker even when the caller's
         // source filter drops it.
         assert_eq!(first.source_includes.unwrap(), vec!["title", "body"]);
+        assert_eq!(first.source_excludes.unwrap(), vec!["emb"]);
+        let wildcard = query(
+            r#"{"query_text": "breach", "source_excludes": ["bo*", "emb"],
+                "rerank": {"provider": "cohere", "field": "body"}}"#,
+        );
+        let first = wildcard.first_stage_query().unwrap();
         assert_eq!(first.source_excludes.unwrap(), vec!["emb"]);
         assert!(query(r#"{"query_text": "x"}"#)
             .first_stage_query()
