@@ -995,9 +995,10 @@ every group put while it was in flight fails too. An acknowledgement therefore t
 round trip, plus one small GET when another group was in flight (see "Several groups in flight"
 below), and throughput grows with the number of concurrent writers, up to the 16 MiB group cut per PUT.
 A write whose group the object store did not take transiently (S3 throttling, a 5xx, a timeout),
-or that was put behind such a group, gets HTTP 503 `unavailable` with `reason: object_store` and
-`outcome: unknown` (the group may still have landed); writes are id-keyed, so the same retry is safe.
-A permanent store answer (403, KMS access denied) stays a 500, and so do the groups put behind it.
+or that was put behind such a group, gets HTTP 503 `unavailable` with `reason: object_store`; its
+`details.outcome` follows the write's own put (see [errors.md](api/errors.md)): `not_applied` when it
+was never sent or refused before acting, `unknown` when it landed or its outcome is unknown. A
+permanent store answer (403, KMS access denied) stays a 500, and so do the groups put behind it.
 
 **Several groups in flight.** One namespace always uses one stripe, and that stays so: a namespace's
 `wal_checkpoint` is one position in one stream, so its records cannot be split over two streams

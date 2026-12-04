@@ -392,10 +392,21 @@ struct FlushCoord {
     generation: u64,
     /// Set (alongside bumping `generation`) if the round that just finished
     /// failed, so waiters who piggybacked on it know not to treat it as a
-    /// silent success. Cleared at the start of the next round. The flag
-    /// says whether it was a transient object-store failure
-    /// ([`KoshaError::StorageUnavailable`]), so waiters fail the same way.
-    last_round_error: Option<(bool, String)>,
+    /// silent success. Cleared at the start of the next round. Kept as an
+    /// error ([`KoshaError::replica`]) so a transient object-store failure
+    /// ([`KoshaError::StorageUnavailable`]) fails its waiters the same way.
+    last_round_error: Option<KoshaError>,
+}
+
+impl FlushCoord {
+    /// End the running round with `result` and release its waiters' wait
+    /// (the caller notifies `flush_done`).
+    fn finish_round(&mut self, result: &Result<(), KoshaError>) {
+        self.in_progress = false;
+        self.pending = false;
+        self.generation += 1;
+        self.last_round_error = result.as_ref().err().map(KoshaError::replica);
+    }
 }
 
 /// `(field name, is a late-interaction bag)`: see
@@ -2311,18 +2322,22 @@ impl Indexer {
                     .unwrap();
                 // The round we piggybacked on might have failed -- we can't
                 // just claim success on its behalf. KoshaError isn't Clone,
-                // so reconstruct an equivalent I/O error from its message
-                // rather than silently swallowing the failure.
+                // so reconstruct an equivalent error from it rather than
+                // silently swallowing the failure: a transient store failure
+                // stays one (the API's retryable 503), anything else is an
+                // I/O error with its message.
                 return match &coord.last_round_error {
                     None => Ok(()),
-                    Some((transient, msg)) => {
-                        let msg = format!("flush failed for a coalesced round: {msg}");
-                        Err(if *transient {
-                            KoshaError::StorageUnavailable(msg)
-                        } else {
-                            KoshaError::Io(std::io::Error::other(msg))
-                        })
-                    }
+                    Some(KoshaError::StorageUnavailable {
+                        message,
+                        maybe_applied,
+                    }) => Err(KoshaError::storage_unavailable(
+                        format!("flush failed for a coalesced round: {message}"),
+                        *maybe_applied,
+                    )),
+                    Some(e) => Err(KoshaError::Io(std::io::Error::other(format!(
+                        "flush failed for a coalesced round: {e}"
+                    )))),
                 };
             }
             coord.in_progress = true;
@@ -2341,15 +2356,7 @@ impl Indexer {
                 drop(coord);
                 continue;
             }
-            coord.in_progress = false;
-            coord.pending = false;
-            coord.generation += 1;
-            coord.last_round_error = result.as_ref().err().map(|e| {
-                (
-                    matches!(e, KoshaError::StorageUnavailable(_)),
-                    e.to_string(),
-                )
-            });
+            coord.finish_round(&result);
             drop(coord);
             handle.flush_done.notify_all();
             return result;
@@ -7732,6 +7739,59 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(2))
             .expect("piggybacked flush_namespace never returned after its round finished");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A waiter on a round that failed transiently in the object store
+    /// fails the same way ([`KoshaError::StorageUnavailable`], the API's
+    /// retryable 503), outcome included; any other failure stays an I/O
+    /// error.
+    #[test]
+    fn a_coalesced_flush_waiter_keeps_a_transient_store_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-flush-piggyback-transient-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let idx = std::sync::Arc::new(Indexer::new(dir.clone()));
+        let handle = idx.ns_handle(&ns);
+        for (failure, transient) in [
+            (
+                KoshaError::storage_unavailable("S3 put_object: SlowDown", false),
+                true,
+            ),
+            (std::io::Error::other("disk full").into(), false),
+        ] {
+            handle.flush_coord.lock().unwrap().in_progress = true;
+            let waiter = {
+                let (idx, ns) = (idx.clone(), ns.clone());
+                std::thread::spawn(move || idx.flush_namespace(&ns))
+            };
+            // Wait until the waiter has registered on the round.
+            while !handle.flush_coord.lock().unwrap().pending {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            handle
+                .flush_coord
+                .lock()
+                .unwrap()
+                .finish_round(&Err(failure));
+            handle.flush_done.notify_all();
+            let err = waiter.join().unwrap().unwrap_err();
+            assert_eq!(
+                matches!(
+                    err,
+                    KoshaError::StorageUnavailable {
+                        maybe_applied: false,
+                        ..
+                    }
+                ),
+                transient,
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("coalesced round"), "{err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

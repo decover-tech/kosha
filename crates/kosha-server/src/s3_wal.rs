@@ -22,9 +22,7 @@ use std::time::Duration;
 use kosha_core::KoshaError;
 use kosha_write::object_wal::WalObjectBackend;
 
-use crate::s3_storage::{
-    join_s3_key, log_s3_error, s3_error_is_transient, ApplySse, ObjectSse, S3Storage,
-};
+use crate::s3_storage::{join_s3_key, log_s3_error, s3_transient, ApplySse, ObjectSse, S3Storage};
 
 pub struct S3WalBackend {
     client: aws_sdk_s3::Client,
@@ -94,7 +92,10 @@ impl S3WalBackend {
             // Transient: the store did not answer in time (a put's outcome
             // is unknown; the WAL resolves that on its next put).
             .map_err(|_| {
-                KoshaError::StorageUnavailable(format!("S3 WAL {what} timed out after {timeout:?}"))
+                KoshaError::storage_unavailable(
+                    format!("S3 WAL {what} timed out after {timeout:?}"),
+                    true,
+                )
             })
             .and_then(|result| result)
     }
@@ -141,10 +142,12 @@ impl S3WalBackend {
                         log_s3_error("put_object", &full, &error)
                     };
                     let message = format!("S3 put_object (status {status:?}): {short}");
-                    if kind != std::io::ErrorKind::AlreadyExists && s3_error_is_transient(&error) {
-                        return Err(KoshaError::StorageUnavailable(message));
+                    match s3_transient(&error) {
+                        Some(maybe_applied) if kind != std::io::ErrorKind::AlreadyExists => {
+                            Err(KoshaError::storage_unavailable(message, maybe_applied))
+                        }
+                        _ => Err(std::io::Error::new(kind, message).into()),
                     }
-                    Err(std::io::Error::new(kind, message).into())
                 }
             }
         })
@@ -152,13 +155,13 @@ impl S3WalBackend {
 }
 
 /// A failed WAL request as a [`KoshaError`]: a transient failure
-/// ([`s3_error_is_transient`]) is [`KoshaError::StorageUnavailable`],
-/// anything else an I/O error, as before.
-fn s3_error(transient: bool, what: String) -> KoshaError {
-    if transient {
-        KoshaError::StorageUnavailable(what)
-    } else {
-        std::io::Error::other(what).into()
+/// (`Some(maybe_applied)`, see [`s3_transient`]) is
+/// [`KoshaError::StorageUnavailable`], anything else an I/O error, as
+/// before.
+fn s3_error(transient: Option<bool>, what: String) -> KoshaError {
+    match transient {
+        Some(maybe_applied) => KoshaError::storage_unavailable(what, maybe_applied),
+        None => std::io::Error::other(what).into(),
     }
 }
 
@@ -184,7 +187,7 @@ impl WalObjectBackend for S3WalBackend {
                         return Ok(None);
                     }
                     return Err(s3_error(
-                        s3_error_is_transient(&error),
+                        s3_transient(&error),
                         format!(
                             "S3 get_object: {}",
                             log_s3_error("get_object", &full, &error)
@@ -197,9 +200,10 @@ impl WalObjectBackend for S3WalBackend {
                 .collect()
                 .await
                 .map_err(|e| {
-                    // A body cut off mid-stream: transient.
+                    // A body cut off mid-stream: transient; a read
+                    // applies nothing.
                     s3_error(
-                        true,
+                        Some(false),
                         format!("S3 read body: {}", log_s3_error("read body", &full, &e)),
                     )
                 })?
@@ -229,7 +233,7 @@ impl WalObjectBackend for S3WalBackend {
             while let Some(page) = pages.next().await {
                 let page = page.map_err(|e| {
                     s3_error(
-                        s3_error_is_transient(&e),
+                        s3_transient(&e),
                         format!(
                             "S3 list_objects_v2: {}",
                             log_s3_error("list_objects_v2", &full, &e)
@@ -265,7 +269,7 @@ impl WalObjectBackend for S3WalBackend {
                         .map(|_| ())
                         .map_err(|e| {
                             s3_error(
-                                s3_error_is_transient(&e),
+                                s3_transient(&e),
                                 format!(
                                     "S3 delete_object: {}",
                                     log_s3_error("delete_object", &key, &e)
@@ -276,7 +280,7 @@ impl WalObjectBackend for S3WalBackend {
             }
             let mut first_error = None;
             while let Some(result) = tasks.join_next().await {
-                let result = result.map_err(|e| s3_error(false, format!("S3 delete task: {e}")))?;
+                let result = result.map_err(|e| s3_error(None, format!("S3 delete task: {e}")))?;
                 if let Err(e) = result {
                     first_error.get_or_insert(e);
                 }

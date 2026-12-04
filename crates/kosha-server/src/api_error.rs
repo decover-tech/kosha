@@ -783,6 +783,21 @@ mod tests {
                 code.description()
             ));
         }
+        out.push_str(
+            "\n## Object-store failures on writes\n\n\
+             A transient object-store failure (throttling, a 5xx, a timeout, a dropped \
+             connection) is `unavailable` with `details.reason: \"object_store\"`. On a \
+             write route (index, replace, update) `details.outcome` says what happened \
+             to the write:\n\n\
+             | `outcome` | meaning | `retryable` |\n|---|---|---|\n\
+             | `not_applied` | The store refused the request before acting on it \
+             (429, `503 SlowDown`), or nothing was sent. | yes |\n\
+             | `unknown` | A put timed out, lost its connection or got a 500 after sending, \
+             or the records were already durable in the write-ahead log when publication \
+             failed: the write may have taken effect. | yes for plain upserts, deletes and \
+             `doc` merges (a replay converges); no for a scripted update or a \
+             `{\"not_exists\": true}` conditional write, whose replay is not harmless |\n",
+        );
         out
     }
 }

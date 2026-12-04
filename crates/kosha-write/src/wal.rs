@@ -1717,11 +1717,12 @@ impl WalWriter {
                 }
                 state.files_written += 1;
             }
+            let own_maybe_applied = own_put_maybe_applied(done.landed, &outcome.result);
             let cascaded = state
                 .cascade
                 .as_ref()
                 .filter(|(through, _)| slot.first <= *through)
-                .map(|(_, error)| behind(error));
+                .map(|(_, root)| behind(root, own_maybe_applied));
             let failure = match (cascaded.is_some(), outcome.result) {
                 (true, _) => cascaded,
                 (false, Ok(())) => {
@@ -1746,7 +1747,14 @@ impl WalWriter {
                     Some(error)
                 }
                 // Landed: its key is taken, and the next group goes past it.
-                (false, Err(GroupFailure::Unverified(error))) => Some(error),
+                // Its records are in the store, whatever the epoch read's
+                // failure says about that read.
+                (false, Err(GroupFailure::Unverified(error))) => Some(match error {
+                    KoshaError::StorageUnavailable { message, .. } => {
+                        KoshaError::storage_unavailable(message, true)
+                    }
+                    other => other,
+                }),
             };
             if let Some(e) = failure {
                 // Groups cut while this one was in flight fail with it, so
@@ -1758,13 +1766,13 @@ impl WalWriter {
                 if let Some(newest) = state.window.back().map(|s| s.last) {
                     let root = match state.cascade.take() {
                         Some((through, root)) if slot.first <= through => root,
-                        _ => replicate(&e),
+                        _ => e.replica(),
                     };
                     state.cascade = Some((newest, root));
                     state.ambiguous.clear();
                 }
                 for (lsn, _) in &done.locations {
-                    state.failed.insert(*lsn, replicate(&e));
+                    state.failed.insert(*lsn, e.replica());
                 }
             }
             state.resolved_through = state.resolved_through.max(slot.last);
@@ -1848,8 +1856,10 @@ impl WalWriter {
                         ambiguous.len()
                     );
                     let error = match &error {
-                        KoshaError::StorageUnavailable(_) => {
-                            KoshaError::StorageUnavailable(message)
+                        // Nothing was sent: whatever the read's outcome, this
+                        // group's records cannot have landed.
+                        KoshaError::StorageUnavailable { .. } => {
+                            KoshaError::storage_unavailable(message, false)
                         }
                         KoshaError::Io(io) => std::io::Error::new(io.kind(), message).into(),
                         _ => std::io::Error::other(message).into(),
@@ -2240,27 +2250,33 @@ fn note_landed(state: &mut WriterState, key: u64, last: u64) {
     }
 }
 
-/// An equal error for one more waiter of a failed group (`KoshaError` is
-/// not `Clone`): an I/O error keeps its kind, a transient object-store
-/// failure stays [`KoshaError::StorageUnavailable`] (the API answers it
-/// with a retryable 503), anything else becomes an I/O error with its text.
-fn replicate(error: &KoshaError) -> KoshaError {
-    match error {
-        KoshaError::StorageUnavailable(message) => KoshaError::StorageUnavailable(message.clone()),
-        KoshaError::Io(io) => std::io::Error::new(io.kind(), io.to_string()).into(),
-        other => std::io::Error::other(other.to_string()).into(),
-    }
-}
-
-/// The error of a group that fails because a group put before it did:
-/// the same class as that failure ([`replicate`]), saying so.
-fn behind(error: &KoshaError) -> KoshaError {
-    let message = format!("a WAL group put before this one failed: {error}");
-    match error {
-        KoshaError::StorageUnavailable(_) => KoshaError::StorageUnavailable(message),
+/// The error of a group that fails because a group put before it did. It
+/// takes that failure's class (a transient store failure stays retryable,
+/// a permanent one does not) and its own outcome: whether its own put may
+/// have taken effect (`maybe_applied`: it landed, or its put's outcome is
+/// unknown) or certainly did not (never sent, or refused).
+fn behind(root: &KoshaError, maybe_applied: bool) -> KoshaError {
+    let message = format!("a WAL group put before this one failed: {root}");
+    match root {
+        KoshaError::StorageUnavailable { .. } => {
+            KoshaError::storage_unavailable(message, maybe_applied)
+        }
         KoshaError::Io(io) => std::io::Error::new(io.kind(), message).into(),
         _ => std::io::Error::other(message).into(),
     }
+}
+
+/// Whether a group's own put may have taken effect: it landed, or it failed
+/// in a way the store says may still have applied.
+fn own_put_maybe_applied(landed: bool, result: &Result<(), GroupFailure>) -> bool {
+    landed
+        || matches!(
+            result,
+            Err(GroupFailure::Failed(KoshaError::StorageUnavailable {
+                maybe_applied: true,
+                ..
+            }))
+        )
 }
 
 fn is_conflict(error: &KoshaError) -> bool {

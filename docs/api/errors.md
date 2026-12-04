@@ -58,3 +58,12 @@ Every response, success or error, carries `X-Request-Id` and `Kosha-Api-Version`
 | `not_implemented` | 501 | no | This server was built or configured without the feature (an embedding provider, s3, postgres). |
 | `upstream_error` | 502 | yes | A provider the server called (embedding, rerank) failed. |
 | `unavailable` | 503 | yes | A dependency is unavailable (`details.reason`: control_store, hydration_failed, object_store, writer_lease, ingest_unreachable, ...). |
+
+## Object-store failures on writes
+
+A transient object-store failure (throttling, a 5xx, a timeout, a dropped connection) is `unavailable` with `details.reason: "object_store"`. On a write route (index, replace, update) `details.outcome` says what happened to the write:
+
+| `outcome` | meaning | `retryable` |
+|---|---|---|
+| `not_applied` | The store refused the request before acting on it (429, `503 SlowDown`), or nothing was sent. | yes |
+| `unknown` | A put timed out, lost its connection or got a 500 after sending, or the records were already durable in the write-ahead log when publication failed: the write may have taken effect. | yes for plain upserts, deletes and `doc` merges (a replay converges); no for a scripted update or a `{"not_exists": true}` conditional write, whose replay is not harmless |
