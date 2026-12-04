@@ -16873,8 +16873,20 @@ mod tests {
         .unwrap()
     }
 
+    /// WAL objects that hold records: not the empty seal a restarted writer
+    /// puts above what it listed, nor the gate (`WalWriter::open`).
     fn wal_objects(bucket: &kosha_write::object_wal::MemoryObjectBackend) -> usize {
-        bucket.keys().iter().filter(|k| k.ends_with(".bin")).count()
+        use kosha_write::object_wal::WalObjectBackend;
+        bucket
+            .keys()
+            .iter()
+            .filter(|k| kosha_write::object_wal::is_group_object(k))
+            .filter(|k| {
+                let bytes = bucket.get(k).unwrap().unwrap();
+                kosha_write::wal::decode_wal_file(&bytes, 0)
+                    .is_ok_and(|(records, torn)| !torn && !records.is_empty())
+            })
+            .count()
     }
 
     #[test]

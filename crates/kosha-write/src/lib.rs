@@ -2411,6 +2411,12 @@ impl Indexer {
         Ok(())
     }
 
+    /// Block until every stripe's WAL frontier covers what it resolved, so
+    /// a reader of the stream (an indexer pod) sees it. For tests and tools.
+    pub fn sync_wal_frontier(&self) -> Result<(), KoshaError> {
+        self.wal.sync_frontier()
+    }
+
     /// The origin UUID of this indexer's primary WAL stripe (the sole WAL
     /// origin when `KOSHA_WAL_STRIPES=1`).
     pub fn wal_origin(&self) -> &str {
@@ -6936,18 +6942,24 @@ mod tests {
         backend.fail_next_puts(1);
         idx.acknowledge_manifest(&ns, &published).unwrap();
         assert!(
-            backend.keys().iter().any(|k| k.ends_with(".bin")),
+            backend
+                .keys()
+                .iter()
+                .any(|k| crate::object_wal::is_group_object(k)),
             "the WAL object is kept for a later reclamation"
         );
         // The next publish reclaims it.
         idx.acknowledge_manifest(&ns, &published).unwrap();
-        assert!(!backend.keys().iter().any(|k| k.ends_with(".bin")));
+        assert!(!backend
+            .keys()
+            .iter()
+            .any(|k| crate::object_wal::is_group_object(k)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn object_wal_recovers_acked_writes_after_losing_the_data_dir() {
-        use crate::object_wal::{MemoryObjectBackend, ObjectWalStore};
+        use crate::object_wal::{MemoryObjectBackend, ObjectWalStore, WalObjectBackend};
         let backend = MemoryObjectBackend::new();
         let store = || -> Arc<dyn wal::WalStore> {
             Arc::new(ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0").unwrap())
@@ -7002,8 +7014,18 @@ mod tests {
         let docs: u32 = manifest.segments.iter().map(|s| s.doc_count).sum();
         assert_eq!(docs, 3);
         idx.acknowledge_manifest(&ns, &manifest).unwrap();
+        // Every object with records is reclaimed. What is left is the
+        // record-less seal the restarted writer put above everything it
+        // listed (`WalWriter::open`); a later checkpoint past it reclaims it.
+        let left: Vec<String> = backend
+            .keys()
+            .into_iter()
+            .filter(|k| crate::object_wal::is_group_object(k))
+            .collect();
+        assert_eq!(left.len(), 1, "{:?}", backend.keys());
+        let seal = backend.get(&left[0]).unwrap().unwrap();
         assert!(
-            !backend.keys().iter().any(|k| k.ends_with(".bin")),
+            wal::decode_wal_file(&seal, 0).unwrap().0.is_empty(),
             "objects at or below the published checkpoint are reclaimed: {:?}",
             backend.keys()
         );

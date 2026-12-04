@@ -3,7 +3,8 @@
 //!
 //! One writer stream lives under `_wal/{writer_id}/`:
 //! - `{key:020}.bin`: one group commit, the same v3 frames the local WAL
-//!   writes. `key` is the LSN after the previous group's last record, and
+//!   writes. `key` is the LSN after the previous group's last record (or,
+//!   after a writer restart, `2^32` past it), and
 //!   the object is created with a conditional put (`If-None-Match: *`), so
 //!   two processes that append to one stream race for the same key and
 //!   exactly one wins (see [`WalWriter`](crate::wal::WalWriter)).
@@ -12,6 +13,17 @@
 //!   checkpoints its predecessor published.
 //! - `meta/sequence`: the LSN high-water mark, written before reclaimed
 //!   objects are deleted so their LSNs are never reused.
+//! - `meta/frontier`: a key below which every group is resolved. Several
+//!   groups are put at once, so a later one can land first; readers take
+//!   nothing at or past the frontier.
+//! - `meta/epoch-{n:020}` (and the hint `meta/epoch`): claimed by each
+//!   writer process when it opens the stream, so an older one stops before
+//!   acknowledging a group the newer one did not list.
+//! - an empty object (a v1 file with no records) at the key right after
+//!   the newest object an opener listed, which fences the previous writer's
+//!   next lone group, and a 4-byte object at key `2^62` that makes readers
+//!   from before the frontier fail instead of reading past a group in
+//!   flight. See [`WalWriter`](crate::wal::WalWriter).
 //!
 //! [`ObjectWalStore`] is storage-agnostic: it talks to a
 //! [`WalObjectBackend`]. The server's S3 backend lives in `kosha-server`
@@ -180,11 +192,23 @@ impl WalStore for ObjectWalStore {
     }
 
     fn create_meta(&self, name: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+        self.try_create_meta(name, bytes).map(|_| ())
+    }
+
+    fn try_create_meta(&self, name: &str, bytes: &[u8]) -> Result<bool, KoshaError> {
         match self.backend.put_if_absent(&self.meta_key(name), bytes) {
-            Err(KoshaError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            other => other,
+            Ok(()) => Ok(true),
+            Err(KoshaError::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(other) => Err(other),
         }
     }
+}
+
+/// Whether `key` (as a backend lists it) is a WAL group object, not the
+/// stream gate (see [`WalWriter`](crate::wal::WalWriter)). For tests and
+/// tools that count a stream's objects.
+pub fn is_group_object(key: &str) -> bool {
+    key.ends_with(".bin") && !key.ends_with(&format!("/{:020}.bin", crate::wal::GATE_KEY))
 }
 
 /// Copy a local WAL directory into `remote` before a writer opens it, for
@@ -367,10 +391,14 @@ impl MemoryObjectBackend {
         if !delay.is_zero() {
             std::thread::sleep(delay);
         }
-        if Self::take(&self.inner.fail_puts) {
+        // The writer puts `meta/frontier` from a background thread at times
+        // a test does not control; injected faults are for the calls a test
+        // makes happen, so the frontier never consumes one.
+        let take = |counter: &AtomicUsize| !key.ends_with("/meta/frontier") && Self::take(counter);
+        if take(&self.inner.fail_puts) {
             return Err(std::io::Error::other("injected object store put failure").into());
         }
-        if conditional && Self::take(&self.inner.phantom_conflicts) {
+        if conditional && take(&self.inner.phantom_conflicts) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!("conditional request conflict: {key}"),
@@ -389,14 +417,14 @@ impl MemoryObjectBackend {
             objects.insert(key.to_owned(), bytes.to_vec());
         }
         self.inner.puts.fetch_add(1, Ordering::SeqCst);
-        if conditional && Self::take(&self.inner.conflict_put_replies) {
+        if conditional && take(&self.inner.conflict_put_replies) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!("precondition failed: {key} exists"),
             )
             .into());
         }
-        if Self::take(&self.inner.lose_put_replies) {
+        if take(&self.inner.lose_put_replies) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "injected lost put reply",
@@ -495,6 +523,7 @@ mod tests {
                 WalRecord::new(ns(), vec![doc("pending")]),
             ])
             .unwrap();
+        writer.sync_frontier().unwrap();
         let reader = WalReader::open(stream.clone()).unwrap().unwrap();
         assert_eq!(reader.origin(), writer.origin());
         let pending = reader.read_namespace(&ns(), lsns[0], lsns[2]).unwrap();
@@ -506,6 +535,7 @@ mod tests {
         let tail = writer
             .append_delete(&ns(), vec![DocumentId("pending".into())])
             .unwrap();
+        writer.sync_frontier().unwrap();
         let keys = backend.keys();
         let replacement = WalReader::open(stream).unwrap().unwrap();
         assert!(replacement
@@ -540,6 +570,11 @@ mod tests {
         let mut torn = encode_wal_file(&[(lsn, WalRecord::new(ns(), vec![doc("torn")]))]);
         torn.pop();
         stream.append_batch(lsn, &torn).unwrap();
+        // As if the writer had resolved the torn group: readers take
+        // nothing at or past the frontier.
+        stream
+            .write_meta("frontier", (lsn + 1).to_string().as_bytes())
+            .unwrap();
         let reader = WalReader::open(stream.clone()).unwrap().unwrap();
         assert!(matches!(
             reader.read_namespace(&ns(), 0, lsn),
@@ -560,6 +595,7 @@ mod tests {
         let lsn_a2 = writer
             .append_delete(&ns_a, vec![DocumentId("a1".into())])
             .unwrap();
+        writer.sync_frontier().unwrap();
 
         let reader = WalReader::open(stream).unwrap().unwrap();
         let mut checkpoints = std::collections::HashMap::new();
@@ -604,25 +640,32 @@ mod tests {
             .all(|k| k.starts_with("_wal/ingest-0/")));
     }
 
+    /// Two processes on one stream: the one that opened last owns it. Its
+    /// open took the key the first one puts its next group at, so the first
+    /// one's put conflicts and it is fenced, before it acknowledges anything
+    /// the second one did not list.
     #[test]
     fn two_writers_racing_for_one_key_exactly_one_wins() {
         let backend = MemoryObjectBackend::new();
         let (a, _) = open(&backend);
         let (b, _) = open(&backend);
         assert_eq!(a.origin(), b.origin(), "one origin per stream");
-        let won = a.append(&ns(), &[doc("from-a")]).unwrap();
-        let lost = b.append(&ns(), &[doc("from-b")]).unwrap_err();
+        let lost = a.append(&ns(), &[doc("from-a")]).unwrap_err();
         assert!(lost.to_string().contains("fenced"), "{lost}");
+        let won = b.append(&ns(), &[doc("from-b")]).unwrap();
+        // b starts 2^32 above what it listed: groups a cut before it was
+        // fenced may still land, and must sit below b's.
+        assert!(won > 1 << 32, "{won}");
         // The loser stays fenced: it can no longer see the whole stream.
-        assert!(b.append(&ns(), &[doc("from-b-2")]).is_err());
-        assert!(a.append(&ns(), &[doc("from-a-2")]).unwrap() > won);
+        assert!(a.append(&ns(), &[doc("from-a-2")]).is_err());
+        assert!(b.append(&ns(), &[doc("from-b-2")]).unwrap() > won);
         drop((a, b));
         // The loser's retry after a restart lands behind the winner's.
         let (retry, recovered) = open(&backend);
-        assert_eq!(recovered, vec!["from-a", "from-a-2"]);
-        retry.append(&ns(), &[doc("from-b")]).unwrap();
+        assert_eq!(recovered, vec!["from-b", "from-b-2"]);
+        retry.append(&ns(), &[doc("from-a")]).unwrap();
         drop(retry);
-        assert_eq!(open(&backend).1, vec!["from-a", "from-a-2", "from-b"]);
+        assert_eq!(open(&backend).1, vec!["from-b", "from-b-2", "from-a"]);
     }
 
     #[test]
@@ -839,7 +882,7 @@ mod tests {
         let last = restarted.last_sequence();
         restarted.clear_through(&other, last).unwrap();
         assert!(restarted.discarded_namespaces().is_empty());
-        assert!(!backend.keys().iter().any(|k| k.ends_with(".bin")));
+        assert!(!backend.keys().iter().any(|k| is_group_object(k)));
         assert!(open(&backend).0.discarded_namespaces().is_empty());
     }
 
@@ -954,5 +997,303 @@ mod tests {
             "local WAL untouched"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Holds the next WAL group put until the test lands or fails it, so a
+    /// later group's put can finish first.
+    #[derive(Debug, Default)]
+    struct Gate {
+        /// `Some(None)`: armed or holding; `Some(Some(land))`: released.
+        state: Mutex<Option<Option<bool>>>,
+        holding: std::sync::atomic::AtomicBool,
+        wake: std::sync::Condvar,
+    }
+
+    #[derive(Debug, Clone)]
+    struct GatedBackend {
+        inner: MemoryObjectBackend,
+        gate: Arc<Gate>,
+    }
+
+    impl GatedBackend {
+        fn new(inner: &MemoryObjectBackend) -> Self {
+            Self {
+                inner: inner.clone(),
+                gate: Arc::new(Gate::default()),
+            }
+        }
+
+        fn hold_next_group(&self) {
+            *self.gate.state.lock().unwrap() = Some(None);
+        }
+
+        fn wait_until_holding(&self) {
+            while !self.gate.holding.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        fn release(&self, land: bool) {
+            *self.gate.state.lock().unwrap() = Some(Some(land));
+            self.gate.wake.notify_all();
+        }
+    }
+
+    impl WalObjectBackend for GatedBackend {
+        fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+            let mut state = self.gate.state.lock().unwrap();
+            if is_group_object(key)
+                && *state == Some(None)
+                && !self.gate.holding.load(Ordering::SeqCst)
+            {
+                self.gate.holding.store(true, Ordering::SeqCst);
+                while *state == Some(None) {
+                    state = self.gate.wake.wait(state).unwrap();
+                }
+                let land = state.take() == Some(Some(true));
+                self.gate.holding.store(false, Ordering::SeqCst);
+                drop(state);
+                if !land {
+                    return Err(std::io::Error::other("injected put failure").into());
+                }
+                return self.inner.put_if_absent(key, bytes);
+            }
+            drop(state);
+            self.inner.put_if_absent(key, bytes)
+        }
+        fn put(&self, key: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+            self.inner.put(key, bytes)
+        }
+        fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KoshaError> {
+            self.inner.get(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>, KoshaError> {
+            self.inner.list(prefix)
+        }
+        fn delete(&self, keys: &[String]) -> Result<(), KoshaError> {
+            self.inner.delete(keys)
+        }
+    }
+
+    fn gated_store(gated: &GatedBackend) -> Arc<dyn WalStore> {
+        Arc::new(ObjectWalStore::new(Arc::new(gated.clone()), "ingest-0").unwrap())
+    }
+
+    fn bin_objects(backend: &MemoryObjectBackend) -> usize {
+        backend.keys().iter().filter(|k| is_group_object(k)).count()
+    }
+
+    fn wait_for_objects(backend: &MemoryObjectBackend, n: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while bin_objects(backend) < n {
+            assert!(std::time::Instant::now() < deadline, "{:?}", backend.keys());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    type Acks = std::sync::mpsc::Receiver<(&'static str, Result<u64, KoshaError>)>;
+
+    /// Append `id` on its own thread; its result arrives on the channel.
+    fn append_async(
+        writer: &Arc<WalWriter>,
+        id: &'static str,
+        sender: &std::sync::mpsc::Sender<(&'static str, Result<u64, KoshaError>)>,
+    ) {
+        let (writer, sender) = (Arc::clone(writer), sender.clone());
+        std::thread::spawn(move || {
+            let result = writer.append(&ns(), &[doc(id)]);
+            sender.send((id, result)).unwrap();
+        });
+    }
+
+    fn tail_ids(stream: &Arc<dyn WalStore>) -> Vec<String> {
+        let reader = WalReader::open(Arc::clone(stream)).unwrap().unwrap();
+        let (_, records) = reader.read_namespace_tail(&ns(), 0).unwrap();
+        records
+            .iter()
+            .flat_map(|(_, r)| r.documents.iter().map(|d| d.id.0.clone()))
+            .collect()
+    }
+
+    /// The first group is held; the second is put meanwhile and lands.
+    /// Returns once the second group's object is in the store.
+    fn second_lands_while_first_is_held(gated: &GatedBackend, writer: &Arc<WalWriter>) -> Acks {
+        let (sender, acks) = std::sync::mpsc::channel();
+        let before = bin_objects(&gated.inner);
+        gated.hold_next_group();
+        append_async(writer, "first", &sender);
+        gated.wait_until_holding();
+        append_async(writer, "second", &sender);
+        wait_for_objects(&gated.inner, before + 1);
+        acks
+    }
+
+    #[test]
+    fn a_later_group_is_acknowledged_only_after_an_earlier_one_lands() {
+        let backend = MemoryObjectBackend::new();
+        let gated = GatedBackend::new(&backend);
+        let stream = gated_store(&gated);
+        let (writer, _) =
+            WalWriter::open(Arc::clone(&stream), GroupCommitConfig::default()).unwrap();
+        let writer = Arc::new(writer);
+        let acks = second_lands_while_first_is_held(&gated, &writer);
+        // Landed, yet not acknowledged while the group before it is out.
+        assert!(acks.recv_timeout(Duration::from_millis(200)).is_err());
+        // A reader does not take it either: an indexer that did would
+        // checkpoint past the first group, which may still land.
+        writer.sync_frontier().unwrap();
+        assert!(tail_ids(&stream).is_empty());
+
+        gated.release(true);
+        let mut acked: Vec<_> = (0..2).map(|_| acks.recv().unwrap()).collect();
+        acked.sort_by_key(|(_, result)| *result.as_ref().unwrap());
+        assert_eq!(
+            acked.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            ["first", "second"],
+            "LSNs follow the order the records were queued"
+        );
+        writer.sync_frontier().unwrap();
+        assert_eq!(tail_ids(&stream), ["first", "second"]);
+        drop(writer);
+        assert_eq!(open(&backend).1, vec!["first", "second"]);
+    }
+
+    #[test]
+    fn a_failed_group_fails_every_group_put_after_it_and_loses_nothing_acknowledged() {
+        let backend = MemoryObjectBackend::new();
+        let gated = GatedBackend::new(&backend);
+        let stream = gated_store(&gated);
+        let (writer, _) =
+            WalWriter::open(Arc::clone(&stream), GroupCommitConfig::default()).unwrap();
+        let writer = Arc::new(writer);
+        let acks = second_lands_while_first_is_held(&gated, &writer);
+        gated.release(false);
+        for _ in 0..2 {
+            let (id, result) = acks.recv().unwrap();
+            assert!(result.is_err(), "{id} must not be acknowledged");
+        }
+        // The next group goes past the landed, unacknowledged one.
+        writer.append(&ns(), &[doc("third")]).unwrap();
+        writer.sync_frontier().unwrap();
+        // Readers and recovery see no hole and no overlap. The landed
+        // second group replays (at-least-once, as a put whose reply was
+        // lost); the failed first one never does.
+        assert_eq!(tail_ids(&stream), ["second", "third"]);
+        drop(writer);
+        assert_eq!(open(&backend).1, vec!["second", "third"]);
+    }
+
+    #[test]
+    fn a_new_writer_fences_an_old_writers_groups_in_flight() {
+        let backend = MemoryObjectBackend::new();
+        let gated = GatedBackend::new(&backend);
+        let (old, _) = WalWriter::open(gated_store(&gated), GroupCommitConfig::default()).unwrap();
+        let old = Arc::new(old);
+        old.append(&ns(), &[doc("acked")]).unwrap();
+        let acks = second_lands_while_first_is_held(&gated, &old);
+        // A replacement opens while the old writer's first group is out.
+        let (new, recovered) = open(&backend);
+        // The first group lands only now, below what the new writer listed.
+        gated.release(true);
+        let mut old_acked = vec!["acked".to_owned()];
+        for _ in 0..2 {
+            let (id, result) = acks.recv().unwrap();
+            if result.is_ok() {
+                old_acked.push(id.to_owned());
+            }
+        }
+        for id in &old_acked {
+            assert!(
+                recovered.contains(id),
+                "the old writer acknowledged {id}, which its replacement did not recover: {recovered:?}"
+            );
+        }
+        assert!(
+            old.append(&ns(), &[doc("later")]).is_err(),
+            "the old writer is fenced"
+        );
+        new.append(&ns(), &[doc("new")]).unwrap();
+        new.sync_frontier().unwrap();
+        // The old writer's late group sits below the new writer's: the
+        // stream still reads without an overlap.
+        let stream = store(&backend, "ingest-0");
+        assert!(tail_ids(&stream).contains(&"new".to_owned()));
+        drop((old, new));
+        assert!(open(&backend).1.contains(&"new".to_owned()));
+    }
+
+    #[test]
+    fn the_window_bounds_groups_and_bytes_in_flight() {
+        for config in [
+            GroupCommitConfig {
+                max_inflight_groups: 1,
+                ..GroupCommitConfig::default()
+            },
+            GroupCommitConfig {
+                max_inflight_bytes: 1,
+                ..GroupCommitConfig::default()
+            },
+        ] {
+            let backend = MemoryObjectBackend::new();
+            let gated = GatedBackend::new(&backend);
+            let (writer, _) = WalWriter::open(gated_store(&gated), config).unwrap();
+            let writer = Arc::new(writer);
+            let (sender, acks) = std::sync::mpsc::channel();
+            gated.hold_next_group();
+            append_async(&writer, "first", &sender);
+            gated.wait_until_holding();
+            append_async(&writer, "second", &sender);
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(
+                bin_objects(&backend),
+                0,
+                "no second put while the first is out"
+            );
+            gated.release(true);
+            for _ in 0..2 {
+                acks.recv().unwrap().1.unwrap();
+            }
+            assert_eq!(bin_objects(&backend), 2);
+        }
+    }
+
+    /// What a reader from before the frontier sees: the gate as a torn
+    /// group (it fails the scan), an opener's seal as a group with no
+    /// records (harmless to every reader).
+    #[test]
+    fn older_readers_fail_on_the_gate_and_skip_seals() {
+        let backend = MemoryObjectBackend::new();
+        let (first, _) = open(&backend);
+        first.append(&ns(), &[doc("a")]).unwrap();
+        drop(first);
+        let (_second, recovered) = open(&backend);
+        assert_eq!(recovered, vec!["a"], "the gate and seal are not records");
+        let objects: Vec<(u64, Vec<u8>)> = backend
+            .keys()
+            .into_iter()
+            .filter_map(|key| {
+                let name = key.strip_prefix("_wal/ingest-0/")?.strip_suffix(".bin")?;
+                Some((name.parse().ok()?, backend.get(&key).unwrap().unwrap()))
+            })
+            .collect();
+        let gate = objects
+            .iter()
+            .find(|(key, _)| *key == 1 << 62)
+            .expect("gate");
+        let (records, torn) = decoded(&gate.1, gate.0);
+        assert!(
+            records.is_empty() && torn,
+            "an older reader stops at the gate"
+        );
+        let seals: Vec<_> = objects
+            .iter()
+            .filter(|(key, bytes)| *key != 1 << 62 && decoded(bytes, *key).0.is_empty())
+            .collect();
+        assert_eq!(seals.len(), 1, "one seal, above the first writer's group");
+        assert!(!decoded(&seals[0].1, seals[0].0).1, "a seal is not torn");
+    }
+
+    fn decoded(bytes: &[u8], key: u64) -> (Vec<(u64, WalRecord)>, bool) {
+        crate::wal::decode_wal_file(bytes, key).unwrap()
     }
 }
