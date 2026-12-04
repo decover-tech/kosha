@@ -34,10 +34,10 @@
 //!   ([`HYDRATION_WARM_CONNECTIONS`]).
 //!
 //! All three open connections on demand (the other two with
-//! `min_connections` 0) and close them again after [`IDLE_TIMEOUT`] unused or [`MAX_LIFETIME`] old, so an
-//! idle process holds only what its periodic work needs at once (one
-//! connection for the serial pollers) plus, for at most [`MAX_LIFETIME`],
-//! what its last burst opened.
+//! `min_connections` 0) and close one after [`IDLE_TIMEOUT`] unused. None
+//! closes a connection for its age (no `max_lifetime`, see
+//! [`IDLE_TIMEOUT`]): a connection a running process uses is never handed
+//! back to a full server it may not get it back from.
 //!
 //! The pools are kept alive by the stores that use them: the registry holds
 //! weak references, so dropping every store of a URL closes its
@@ -79,7 +79,7 @@ pub const HYDRATION_CONNECTIONS: u32 = 2;
 /// `before_acquire`) can use up, so a claim on an empty pool fails open
 /// for no reason but the handshake; the dedicated pool this replaces opened
 /// one at construction for the same reason. sqlx reopens it in the
-/// background when idle timeout or lifetime closes it. A process that never
+/// background when the idle timeout closes it. A process that never
 /// claims never opens the pool, so this is one connection per query pod.
 pub const HYDRATION_WARM_CONNECTIONS: u32 = 1;
 
@@ -92,14 +92,17 @@ const HYDRATION_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// it is open; reopening one costs a TCP + TLS + auth handshake (a few
 /// round trips, milliseconds). After a minute unused, the slot is worth
 /// more to the next pod than the handshake is to this one.
+///
+/// It is the only reason a connection closes: there is no `max_lifetime`
+/// (sqlx's default is 30 min; it is switched off). A lifetime closes
+/// connections a running process is using, and while the server is full
+/// the slot goes to whoever asks first — pods waiting at startup retry
+/// every few seconds — so a running writer could not reopen its lease
+/// connection: write checks time out (503) and renewals fail until the
+/// lease lapses. sqlx hands out idle connections first-in first-out, so a
+/// steady trickle of queries keeps every connection a burst opened; that
+/// is bounded by the pool sizes, never more than this process's budget.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// A connection is closed at this age once idle. sqlx hands out idle
-/// connections first-in first-out, so any steady trickle of queries (the
-/// manifest refresher polls every 500 ms) keeps every connection a burst
-/// opened younger than [`IDLE_TIMEOUT`]; this is what returns them. One
-/// reconnect per connection per five minutes is negligible.
-pub const MAX_LIFETIME: Duration = Duration::from_secs(300);
 
 /// How long a query waits for a general connection before failing, as
 /// `PgStore`'s own pool did.
@@ -151,7 +154,7 @@ impl PgPools {
                     .max_connections(max)
                     .min_connections(min)
                     .idle_timeout(IDLE_TIMEOUT)
-                    .max_lifetime(MAX_LIFETIME)
+                    .max_lifetime(None)
                     .acquire_timeout(acquire)
                     .connect_lazy(database_url)
                     .map_err(|e| format!("invalid postgres url: {e}"))
@@ -401,7 +404,7 @@ mod tests {
         for pool in [&a.pool, &a.leases, &a.hydration] {
             let options = pool.options();
             assert_eq!(options.get_idle_timeout(), Some(IDLE_TIMEOUT));
-            assert_eq!(options.get_max_lifetime(), Some(MAX_LIFETIME));
+            assert_eq!(options.get_max_lifetime(), None, "see IDLE_TIMEOUT");
         }
         assert_eq!(a.pool.size(), 0, "nothing is opened before first use");
         let weak = Arc::downgrade(&a);

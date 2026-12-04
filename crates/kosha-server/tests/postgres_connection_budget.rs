@@ -17,6 +17,14 @@ use std::time::{Duration, Instant};
 
 use sqlx::Connection;
 
+/// One test at a time: each starts servers and holds connection slots, and
+/// their deadlines (a 30 s fail-fast bound, slot timings) are about this
+/// process, not a machine shared with other tests' servers.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn admin_url() -> String {
     std::env::var("KOSHA_TEST_DATABASE_URL").expect("set a dedicated test database URL")
 }
@@ -155,6 +163,25 @@ impl Server {
         Some(out)
     }
 
+    /// The status code of a document write to `namespace` with `key`.
+    fn write(&self, key: &str, namespace: &str, id: u32) -> Option<u16> {
+        let body = format!(
+            r#"{{"documents":[{{"id":"{id}","fields":[{{"name":"title","field_type":"Text","value":"doc {id}"}}]}}]}}"#
+        );
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
+        write!(
+            s,
+            "POST /v1/namespaces/{namespace}/documents HTTP/1.1\r\nauthorization: Bearer {key}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .ok()?;
+        let mut out = String::new();
+        s.read_to_string(&mut out).ok()?;
+        out.split(' ').nth(1)?.parse().ok()
+    }
+
     fn healthy(&self) -> bool {
         self.get("/healthz")
             .is_some_and(|r| r.starts_with("HTTP/1.1 200"))
@@ -198,6 +225,7 @@ impl Server {
 #[test]
 #[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
 fn idle_servers_each_stay_within_their_budget() {
+    let _serial = serial();
     const SERVERS: u32 = 3;
     const BUDGET: u32 = 2;
     let role = LimitedRole::new("idle", SERVERS * BUDGET);
@@ -227,6 +255,7 @@ fn idle_servers_each_stay_within_their_budget() {
 #[test]
 #[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
 fn startup_waits_for_a_free_connection_slot() {
+    let _serial = serial();
     // Longer than the five attempts the server used to make.
     const HELD: Duration = Duration::from_secs(100);
     let role = LimitedRole::new("busy", 2);
@@ -279,6 +308,7 @@ fn startup_waits_for_a_free_connection_slot() {
 #[test]
 #[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
 fn startup_stops_waiting_after_the_busy_budget() {
+    let _serial = serial();
     let role = LimitedRole::new("budget", 1);
     let rt = runtime();
     let holder = rt.block_on(async {
@@ -313,6 +343,7 @@ fn startup_stops_waiting_after_the_busy_budget() {
 #[test]
 #[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
 fn wrong_credentials_still_fail_fast() {
+    let _serial = serial();
     let role = LimitedRole::new("auth", 5);
     let url = role.url.replacen(":pw@", ":not-the-password@", 1);
     let mut server = Server::spawn(&url, &[]);
@@ -337,5 +368,67 @@ fn wrong_credentials_still_fail_fast() {
     assert!(
         stderr.contains("password authentication failed"),
         "{stderr}"
+    );
+}
+
+/// A running writer keeps working while the server is full. Every slot it
+/// gives back goes to someone else at once (here a client standing in for
+/// pods waiting at startup, which retry every few seconds), so a pool that
+/// closed connections for their age (a 300 s `max_lifetime` did) left the
+/// writer unable to reopen its lease connection: write checks timed out
+/// (503) and renewals failed. Runs past that lifetime.
+#[test]
+#[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
+fn running_writer_keeps_its_connections_while_the_server_is_full() {
+    let _serial = serial();
+    const WATCH: Duration = Duration::from_secs(330);
+    let role = LimitedRole::new("full", 6);
+    let key = "sk-budget-writer";
+    let mut server = Server::spawn(&role.url, &[("KOSHA_API_KEY", key)]);
+    server.wait_healthy(Duration::from_secs(60));
+    assert_eq!(
+        server.write(key, "demo", 0),
+        Some(200),
+        "{}",
+        server.stderr()
+    );
+
+    // Take every slot the server leaves or gives back, and keep it.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let filler = {
+        let (stop, url) = (stop.clone(), role.url.clone());
+        std::thread::spawn(move || {
+            let rt = runtime();
+            let mut held = Vec::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(conn) = rt.block_on(sqlx::PgConnection::connect(&url)) {
+                    held.push(conn);
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            held.len()
+        })
+    };
+
+    let start = Instant::now();
+    let mut statuses = Vec::new();
+    let mut id = 1;
+    while start.elapsed() < WATCH {
+        std::thread::sleep(Duration::from_secs(15));
+        statuses.push((start.elapsed().as_secs(), server.write(key, "demo", id)));
+        id += 1;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let taken = filler.join().unwrap();
+    eprintln!("filler held {taken} slot(s); writes: {statuses:?}");
+    assert!(
+        taken > 0,
+        "the server left no slot to take: the test proves nothing"
+    );
+    let failed: Vec<_> = statuses.iter().filter(|(_, s)| *s != Some(200)).collect();
+    assert!(
+        failed.is_empty(),
+        "writes failed at (s, status) {failed:?}: {}",
+        server.stderr()
     );
 }
