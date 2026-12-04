@@ -4235,6 +4235,9 @@ impl AppState {
                 }
                 let path = manifest.segment_dir(&self.data_dir, &ns, &entry.segment_id);
                 let Some(_upload) = self.upload_gate.begin(&ns, &ticket) else {
+                    // Erased meanwhile: an inherited segment is still the
+                    // parent's to repair when the sweep reaches it.
+                    seen.remove(&key);
                     break;
                 };
                 // Not a copy of S3 until re-uploaded: the LRU keeps it.
