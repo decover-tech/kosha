@@ -916,6 +916,7 @@ impl AppState {
             .lock()
             .unwrap()
             .retain(|ns, _| !matches(ns));
+        self.registered.forget(|ns| matches(&ns.0));
         self.shard_views.lock().unwrap().retain(|ns, _| {
             if matches(&ns.0) {
                 names.insert(ns.0.clone());

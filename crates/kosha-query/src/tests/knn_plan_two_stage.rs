@@ -405,6 +405,7 @@ fn corpus(name: &'static str, dim: usize, segments: Vec<Vec<Vec<f32>>>) -> Corpu
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
@@ -700,6 +701,7 @@ fn searches_are_identical_with_the_i8_stage_on_and_off() {
                             filter: None,
                             vectors: None,
                             scoring: None,
+                            exact: false,
                         };
                         let mut deleted = None;
                         match shape {

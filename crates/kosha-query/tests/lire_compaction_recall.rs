@@ -167,6 +167,7 @@ fn compacted_recall(mode: VectorCompactionMode, data_seed: u64, queries: &[Vec<f
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         let r = searcher
             .search(&ns, &manifest, &query, Some(&manifest.tombstones))

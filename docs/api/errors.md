@@ -57,4 +57,13 @@ Every response, success or error, carries `X-Request-Id` and `Kosha-Api-Version`
 | `internal` | 500 | no | An unexpected server error. Quote `request_id` when reporting it. |
 | `not_implemented` | 501 | no | This server was built or configured without the feature (an embedding provider, s3, postgres). |
 | `upstream_error` | 502 | yes | A provider the server called (embedding, rerank) failed. |
-| `unavailable` | 503 | yes | A dependency is unavailable (`details.reason`: control_store, hydration_failed, writer_lease, ingest_unreachable, ...). |
+| `unavailable` | 503 | yes | A dependency is unavailable (`details.reason`: control_store, hydration_failed, object_store, writer_lease, ingest_unreachable, ...). |
+
+## Object-store failures on writes
+
+A transient object-store failure (throttling, a 5xx, a timeout, a dropped connection) is `unavailable` with `details.reason: "object_store"`. On a write route (index, replace, update) `details.outcome` says what happened to the write:
+
+| `outcome` | meaning | `retryable` |
+|---|---|---|
+| `not_applied` | Nothing of the write took effect: the store refused every attempt before acting on it (429, or a throttling code such as `503 SlowDown`), or the request failed before anything was written (a condition or update lookup). | yes |
+| `unknown` | The write may have taken effect: an attempt timed out, lost its connection or got a 5xx without a throttling code (a bare 503 included), the records were already durable in the write-ahead log when a later step failed, or another shard of a sharded write applied its part. | yes for plain upserts, deletes, `doc` merges and `lte`/`eq` conditional writes (a replay converges); no for a scripted update or a `{"not_exists": true}` or `lt` conditional write, whose replay finds the landed document and is not harmless |

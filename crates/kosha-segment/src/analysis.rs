@@ -34,6 +34,33 @@ impl std::fmt::Debug for Analyzer {
     }
 }
 
+/// The Snowball algorithm a footer's `Stem { language }` names. A name this
+/// binary does not know came from a newer one; English is still the best
+/// available reading of it (and was the only stemmer before G14).
+fn stem_algorithm(language: &str) -> rust_stemmers::Algorithm {
+    use rust_stemmers::Algorithm as A;
+    match language {
+        "arabic" => A::Arabic,
+        "danish" => A::Danish,
+        "dutch" => A::Dutch,
+        "finnish" => A::Finnish,
+        "french" => A::French,
+        "german" => A::German,
+        "greek" => A::Greek,
+        "hungarian" => A::Hungarian,
+        "italian" => A::Italian,
+        "norwegian" => A::Norwegian,
+        "portuguese" => A::Portuguese,
+        "romanian" => A::Romanian,
+        "russian" => A::Russian,
+        "spanish" => A::Spanish,
+        "swedish" => A::Swedish,
+        "tamil" => A::Tamil,
+        "turkish" => A::Turkish,
+        _ => A::English,
+    }
+}
+
 impl Analyzer {
     pub fn new(spec: &AnalyzerSpec) -> Self {
         let filters = spec
@@ -43,12 +70,9 @@ impl Analyzer {
                 TokenFilterSpec::Lowercase => Filter::Lowercase,
                 TokenFilterSpec::AsciiFolding => Filter::AsciiFolding,
                 TokenFilterSpec::Stop { words } => Filter::Stop(words.iter().cloned().collect()),
-                // `AnalyzerSpec::resolve` only produces `english`; a footer
-                // naming anything else came from a newer binary, and
-                // English is still the best available reading of it.
-                TokenFilterSpec::Stem { .. } => Filter::Stem(rust_stemmers::Stemmer::create(
-                    rust_stemmers::Algorithm::English,
-                )),
+                TokenFilterSpec::Stem { language } => {
+                    Filter::Stem(rust_stemmers::Stemmer::create(stem_algorithm(language)))
+                }
                 TokenFilterSpec::Length { max } => Filter::MaxLength(*max as usize),
             })
             .collect();
@@ -691,6 +715,45 @@ mod tests {
             analyzer.analyze_with_positions("State of the Art"),
             vec![("state".to_string(), 0), ("art".to_string(), 3)]
         );
+    }
+
+    #[test]
+    fn language_stemmers_and_stopwords() {
+        assert_eq!(
+            tokens(
+                &["standard@2", "lowercase", "stem_french"],
+                "Chanteuses chanteuse"
+            ),
+            ["chanteux", "chanteux"]
+        );
+        // `german`: stopwords `die`, `und`, `das` dropped, both forms stemmed alike.
+        let german = tokens(&["german"], "Die Häuser und das Haus");
+        assert_eq!(german.len(), 2, "{german:?}");
+        assert_eq!(german[0], german[1]);
+        let spanish = tokens(&["spanish"], "los niños niño");
+        assert_eq!(spanish.len(), 2, "{spanish:?}");
+        assert_eq!(spanish[0], spanish[1]);
+        assert_eq!(tokens(&["standard@2", "stop_french"], "le chat"), ["chat"]);
+        // Every stemmer language resolves and builds; tamil has no list.
+        for language in kosha_core::analysis::STEM_LANGUAGES {
+            Analyzer::new(&spec(&[language]));
+            Analyzer::new(&spec(&["standard@2", &format!("stem_{language}")]));
+        }
+        assert!(AnalyzerSpec::resolve(&["standard".into(), "stop_tamil".into()], None).is_err());
+        assert!(AnalyzerSpec::resolve(&["standard".into(), "stem_klingon".into()], None).is_err());
+        assert!(AnalyzerSpec::resolve(&["klingon".into()], None).is_err());
+        // `str::to_lowercase` turns a word-final `Σ` into `ς`; the list holds both.
+        assert_eq!(tokens(&["greek"], "ΤΗΣ σπίτια").len(), 1);
+        // A footer naming a language this build lacks stems as English.
+        let fallback = rust_stemmers::Stemmer::create(stem_algorithm("klingon"));
+        assert_eq!(fallback.stem("running"), "run");
+        // A custom list makes `stop_<language>` valid for any stemmer language.
+        let custom = ["ன".to_string()];
+        assert!(AnalyzerSpec::resolve(&["tamil".into()], Some(&custom)).is_ok());
+        // ...and replaces a built-in one.
+        let own = ["chat".to_string()];
+        let french = Analyzer::new(&AnalyzerSpec::resolve(&["french".into()], Some(&own)).unwrap());
+        assert_eq!(french.analyze("le chat"), ["le"]);
     }
 
     #[test]

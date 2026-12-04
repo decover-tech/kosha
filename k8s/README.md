@@ -90,6 +90,44 @@ One extra internal network hop per write (client → query pod → ingest pod
 cross-repo config change. Writes aren't the CPU bottleneck here — search
 scoring is — so this is cheap.
 
+## Namespace pinning (dedicated query pool)
+
+`POST /v1/namespaces/{ns}/metadata {"pinning": {"replicas": N}}` (admin
+key, N 1 to 16; `0` or `null` unpins) marks a namespace pinned (#808). The
+opt-in component `components/pinned-pool` adds the `kosha-query-pinned`
+Deployment (`KOSHA_QUERY_POOL=pinned`, no HPA) and its internal Service, and
+sets `KOSHA_PINNED_POOL_URL` on the shared `kosha-query` pods:
+
+- Pinned-pool pods warm every pinned namespace ahead of usage-ranked ones.
+- Shared pods forward a pinned namespace's `search`/`msearch` to the pinned
+  pool. When it is unreachable they serve the search themselves and count it
+  in `kosha_pinned_fallback_total`.
+- Usage snapshots bill `pinned_bytes` = `stored_bytes` x replicas per hour.
+
+Size the pinned Deployment to the largest `pinning.replicas` in use.
+
+## Private networking (PrivateLink / PSC)
+
+The opt-in component `components/private-link` (#807) adds internal load
+balancers for private customer endpoints: `kosha-private-aws` (internal NLB,
+fronted by an AWS VPC endpoint service) and `kosha-private-gcp` plus the
+`kosha-psc` ServiceAttachment (GCP Private Service Connect). Keep only the
+cloud you run on. Then set on the query pods:
+
+- `KOSHA_PRIVATE_NETWORK_CIDRS`: the NLB subnets (AWS) or the PSC NAT subnet
+  (GCP). Requests from these addresses count as private.
+- `KOSHA_PRIVATE_ONLY_TENANTS`: tenants that may only call through the
+  private endpoint. Their tenant keys get 403 `permission_denied` from any
+  other address. Admin credentials are not restricted.
+- `KOSHA_PRIVATE_CLIENT_IP_HEADER` (optional): use this header's first entry
+  instead of the TCP peer, only behind an in-VPC proxy that overwrites it.
+
+The pod refuses to start if a CIDR does not parse, or if private-only tenants
+are set with no CIDRs. Done by hand, outside this repo: create the endpoint
+service on the NLB and allow each customer's AWS principal, or accept each
+consumer project on the service attachment, then give the customer the
+service name to create their endpoint.
+
 ## Contract with the infra / deploy environment
 
 | Field | In this repo | Provided at deploy time |
@@ -156,6 +194,75 @@ Consequences worth knowing:
 - **Prod needs the same pool before it deploys.** These constraints live in
   `base/`, so `k8s/prod` inherits them; without the label and taint on the
   prod cluster, the pod sits `Pending` forever.
+
+## Voluntary disruption (Karpenter)
+
+All three Deployments carry the pod annotation
+`karpenter.sh/do-not-disrupt: "true"` (Karpenter v1; the v0.x name
+`karpenter.sh/do-not-evict` is no longer read). Karpenter then never picks
+the pod's node for consolidation, and not for drift unless the NodePool
+sets `terminationGracePeriod`. It does not stop:
+
+- **Node expiry** (`expireAfter` on the NodePool) is forceful: Karpenter
+  taints the node `karpenter.sh/disrupted:NoSchedule`, drains its other
+  pods and waits for these. With a `terminationGracePeriod` on the NodePool
+  it deletes them when that runs out; without one it waits until something
+  else deletes them. Karpenter's disruption docs warn against `expireAfter`
+  without `terminationGracePeriod` when do-not-disrupt pods exist: it
+  "can result in partially drained nodes stuck in the cluster". For ingest,
+  see below: never leave an expiring node to the next deploy.
+- **Node auto repair** of an unhealthy node, **spot interruption** and
+  instance failure.
+- Deploys, `kubectl scale`, HPA scale-down and `kubectl drain`: they delete
+  or evict pods directly, without Karpenter. `scripts/kosha_cluster.py
+  upgrade` scales and sets images, never evicts, so neither this annotation
+  nor a PodDisruptionBudget changes it.
+
+Why each role has it:
+
+- **Ingest** is the single writer: a move stops writes until the pod is
+  back, and with the default local WAL loses acknowledged but unflushed
+  writes along with the old node.
+- **Indexer**: each eviction abandons the segment build or merge in flight
+  (SIGTERM releases the leases and exits; the next pod starts the work
+  again) and reopens the Postgres pools. Staging evicted it four times in
+  about an hour for `Underutilized` before this. Nothing acknowledged is
+  lost: its inputs are S3 segments and the S3 WAL. A PodDisruptionBudget
+  does not prevent this: it limits how many indexer pods are evicted at
+  once, not which, so with any replica count (the HPA runs 1 to 4; prod's
+  floor is 4) Karpenter still evicts them one by one and each eviction
+  still discards that pod's build.
+- **Query**: a replacement pod starts with an empty cache.
+
+Cost: the node under each such pod is never consolidated, so it stays even
+when its other pods could be packed elsewhere: at most one node per pod, and
+none extra when the pod shares a node with another pinned pod.
+
+**Replacing a node under ingest.** Use this whenever the ingest node is
+expiring or already marked for disruption (`karpenter.sh/disrupted` taint),
+has drift pending (an AMI or NodePool change), or has an instance
+retirement notice. Do not leave it to the next deploy: once the node is
+tainted, the deploy's `rollout restart` (Recreate) starts ingest on another
+node, and with a local WAL the acknowledged writes not yet flushed stay
+behind on the old node and are lost. Do it as its own step:
+
+1. With a local WAL (`KOSHA_WAL_MODE` not `s3`): stop writes to the cell
+   and flush every namespace (`POST /flush`) so the WAL checkpoint covers
+   every record. With the S3 WAL, skip this: the replacement replays the
+   stream.
+2. `kubectl cordon <node>` (Karpenter's taint does the same on a node it is
+   already disrupting) so the new pod cannot land back on it, then
+   `kubectl -n kosha delete pod -l app=kosha,role=ingest`. Karpenter starts
+   a node for the pending pod; the cold restore can take minutes (see the
+   startup probe in `base/deployment.yaml`).
+3. Wait for `kosha_cluster.py status` to report the cell healthy and resume
+   writes. The old node now holds no do-not-disrupt pod, so Karpenter
+   finishes its disruption, or, for a cordoned node it was not disrupting,
+   removes it as empty (for example, a NodePool with `WhenEmpty`
+   consolidation, as Decover's staging kosha pool has).
+
+For an indexer or query node, `kubectl cordon` and delete the pod; no write
+step is needed.
 
 ## Encryption at rest
 
@@ -550,7 +657,11 @@ pod still runs a local WAL, the upgrade restart could come back elsewhere and
 lose acknowledged writes that were never flushed.
 
 1. Stop writes to the cell and flush every namespace (`POST /flush`) so the
-   WAL checkpoint covers every record.
+   WAL checkpoint covers every record. For local → s3, first check that the
+   ingest node is not being disrupted (no `karpenter.sh/disrupted` taint,
+   not cordoned: `kubectl describe node <node>`); if it is, the restart
+   below lands elsewhere and cannot copy the local WAL. Wait for the node
+   replacement in "Replacing a node under ingest" first.
 2. Change `KOSHA_WAL_MODE` in `kosha-config` and restart ingest on the
    **current** release (`kubectl -n kosha rollout restart deployment/kosha`).
    For local → s3 the pod must come back on the same node: on first start it

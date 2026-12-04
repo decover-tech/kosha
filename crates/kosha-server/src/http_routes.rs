@@ -145,6 +145,8 @@ fn route_checked(
                 _ if rest.split('/').nth(1) == Some("exports") => {
                     rest.split('/').next().unwrap_or(rest)
                 }
+                // `/v1/namespaces/{ns}/_debug/recall` (#805).
+                _ if rest.ends_with("/_debug/recall") => rest.trim_end_matches("/_debug/recall"),
                 Some((ns, _action)) => ns,
                 None => rest,
             };
@@ -356,6 +358,14 @@ pub(super) fn route_inner(
         return handle_search_post_with_ns(&ns, tenant, body, state);
     }
 
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/_debug/recall") {
+        return crate::handle_debug_recall(&ns, tenant, body, state);
+    }
+
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/hint_cache_warm") {
+        return crate::handle_hint_cache_warm(&ns, tenant, state);
+    }
+
     if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/flush") {
         return handle_flush_with_ns(&ns, tenant, body, state);
     }
@@ -376,6 +386,12 @@ pub(super) fn route_inner(
         return handle_put_schema_with_ns(&ns, tenant, body, state);
     }
 
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/metadata") {
+        return crate::handle_put_metadata_with_ns(&ns, tenant, body, state);
+    }
+    if let Some(ns) = extract_namespace(request_line, "GET /v1/namespaces/", "/metadata") {
+        return crate::handle_get_metadata_with_ns(&ns, tenant, state);
+    }
     if let Some(ns) = extract_namespace(request_line, "GET /v1/namespaces/", "/schema") {
         return handle_get_schema_with_ns(&ns, tenant, state);
     }

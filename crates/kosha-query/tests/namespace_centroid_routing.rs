@@ -132,6 +132,7 @@ fn query(vector: Vec<f32>) -> SearchQuery {
         filter: None,
         scoring: None,
         vectors: None,
+        exact: false,
     });
     query
 }

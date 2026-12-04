@@ -12,13 +12,19 @@ use super::*;
 struct LeasedStore {
     inner: Arc<Mutex<kosha_control::Controller>>,
     takeover_before_next_cas: Arc<Mutex<Option<(String, String)>>>,
+    /// Runs once, inside the next `ensure_namespace`: something happening
+    /// while a write is in flight.
+    on_ensure: Arc<Mutex<Option<Hook>>>,
 }
+
+type Hook = Box<dyn FnOnce() + Send>;
 
 impl LeasedStore {
     fn new(inner: Arc<Mutex<kosha_control::Controller>>) -> Self {
         Self {
             inner,
             takeover_before_next_cas: Default::default(),
+            on_ensure: Default::default(),
         }
     }
 }
@@ -28,6 +34,9 @@ impl ControlStore for LeasedStore {
         self.inner.lock().unwrap().create_namespace(id)
     }
     fn ensure_namespace(&mut self, id: NamespaceId) {
+        if let Some(hook) = self.on_ensure.lock().unwrap().take() {
+            hook();
+        }
         self.inner.lock().unwrap().ensure_namespace(id);
     }
     fn has_namespace(&self, id: &NamespaceId) -> bool {
@@ -198,6 +207,15 @@ fn state(
     role: role::Role,
     lease: bool,
 ) -> (AppState, LeasedStore) {
+    state_with_ttl(shared, role, lease, Duration::from_secs(60))
+}
+
+fn state_with_ttl(
+    shared: &Arc<Mutex<kosha_control::Controller>>,
+    role: role::Role,
+    lease: bool,
+    ttl: Duration,
+) -> (AppState, LeasedStore) {
     // The clock alone collides between tests running in parallel (macOS
     // reports microseconds), and a test deleting its dir would take another
     // test's WAL with it.
@@ -217,7 +235,7 @@ fn state(
         StateOptions {
             control_store: Some(Box::new(store.clone())),
             role: Some(role),
-            writer_lease_ttl: Some(Duration::from_secs(60)),
+            writer_lease_ttl: Some(ttl),
             writer_lease: Some(lease),
             ..Default::default()
         },
@@ -830,9 +848,13 @@ fn wal_indexer_turns_durable_wal_into_segments_and_ingest_reclaims_wal() {
         "WAL-only ingest does not flush segments locally"
     );
     assert!(
-        backend.keys().iter().any(|k| k.ends_with(".bin")),
+        backend
+            .keys()
+            .iter()
+            .any(|k| kosha_write::object_wal::is_group_object(k)),
         "write is durable in the object WAL"
     );
+    ingest.indexer.sync_wal_frontier().unwrap();
 
     // Indexer consumes the WAL tail under a writer lease and commits.
     let report = wal_indexer::run_wal_indexer_tick(&indexer);
@@ -855,9 +877,88 @@ fn wal_indexer_turns_durable_wal_into_segments_and_ingest_reclaims_wal() {
     // the WAL object covered by the indexer's published checkpoint.
     ingest.run_manifest_refresh_tick();
     assert!(
-        !backend.keys().iter().any(|k| k.ends_with(".bin")),
+        !backend
+            .keys()
+            .iter()
+            .any(|k| kosha_write::object_wal::is_group_object(k)),
         "covered WAL objects reclaimed after indexer commit: {:?}",
         backend.keys()
+    );
+}
+
+/// Two indexers on one stream: ingest reclaims the object indexer A's
+/// publish covers while indexer B has listed the stream and not yet read
+/// it. B's tick must still index the namespace that is pending, not lose
+/// the whole scan to the reclaimed object (staging 12-04: "failed to scan
+/// WAL stream: WAL object ... errors=1", more often with more indexers).
+#[test]
+fn an_object_reclaimed_mid_scan_does_not_cost_another_indexer_its_tick() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0")
+            .unwrap(),
+    );
+    let ttl = Duration::from_secs(30);
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let ingest = Arc::new(ingest);
+    let (indexer_a, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+    let (indexer_b, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+
+    assert_eq!(status(&write(&ingest, &["a"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
+    let first = wal_indexer::run_wal_indexer_tick(&indexer_a);
+    assert_eq!((first.indexed_namespaces, first.errors), (1, 0));
+    let covered = backend
+        .keys()
+        .into_iter()
+        .find(|k| k.ends_with(".bin"))
+        .unwrap();
+
+    let other = serde_json::json!({"documents": [{"id": "o", "fields": [
+        {"name": "title", "field_type": "Text", "value": "doc o"}
+    ]}]});
+    assert_eq!(
+        status(&call(&ingest, "POST /v1/namespaces/other/documents", other)),
+        200
+    );
+    ingest.indexer.sync_wal_frontier().unwrap();
+
+    let reclaimer = Arc::clone(&ingest);
+    backend.before_next_group_get(move || reclaimer.run_manifest_refresh_tick());
+    let report = wal_indexer::run_wal_indexer_tick(&indexer_b);
+    assert!(!backend.keys().contains(&covered), "the race happened");
+    assert_eq!(
+        report,
+        wal_indexer::WalIndexTickReport {
+            indexed_namespaces: 1,
+            indexed_records: 1,
+            ..Default::default()
+        }
+    );
+    let other_ns = NamespaceId("acme/other".into());
+    let manifest = shared.lock().unwrap().manifest(&other_ns).cloned().unwrap();
+    assert_eq!(
+        manifest.segments.iter().map(|e| e.doc_count).sum::<u32>(),
+        1
     );
 }
 
@@ -899,6 +1000,7 @@ fn wal_indexer_killed_mid_build_loses_no_acknowledged_writes_and_replacement_fen
     );
 
     assert_eq!(status(&write(&ingest, &["a", "b", "c"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
 
     // Indexer A acquires the writer lease, reads the WAL, and builds the
     // segment locally — then stalls/dies before publishing the manifest.
@@ -1082,7 +1184,7 @@ impl SplitFixture {
     }
 
     fn tick(&self) -> wal_indexer::WalIndexTickReport {
-        wal_indexer::run_wal_indexer_tick(&self.indexer)
+        split_tick(&self.ingest, &self.indexer)
     }
 
     /// Live ids of the committed manifest, read the way a fresh query pod
@@ -1256,13 +1358,9 @@ fn split_mode_flush_on_ingest_does_not_duplicate_indexed_documents() {
     );
 }
 
-/// The same through an explicit `POST .../flush`. On main the flush's
-/// publication fails first ("segment ... not on local disk": the ingest
-/// does not hydrate the indexer's segments it adopted), which
-/// fix/split-refresher-adoption (#852) fixes; ignored until that is in.
+/// The same through an explicit `POST .../flush`.
 #[cfg(feature = "s3")]
 #[test]
-#[ignore = "needs #852 (fix/split-refresher-adoption): the flush's publication fails first"]
 fn split_mode_explicit_flush_on_ingest_does_not_duplicate_indexed_documents() {
     let f = SplitFixture::new("split-flush-dup");
     assert_eq!(status(&write(&f.ingest, &["a", "b"])), 200);
@@ -1315,4 +1413,697 @@ fn split_mode_unindexed_backlog_stays_bounded_while_the_indexer_keeps_up() {
     }
     expected.sort();
     assert_eq!(f.committed_ids(), expected, "{}", f.describe());
+}
+
+/// One indexer tick over what the ingest has written: the ingest's WAL
+/// frontier is published first, so the indexer sees every acknowledged
+/// write.
+#[cfg(feature = "s3")]
+fn split_tick(ingest: &AppState, indexer: &AppState) -> wal_indexer::WalIndexTickReport {
+    ingest.indexer.sync_wal_frontier().unwrap();
+    wal_indexer::run_wal_indexer_tick(indexer)
+}
+
+/// Split mode (`KOSHA_WAL_MODE=s3` + `KOSHA_WAL_INDEXING=indexer`) with S3
+/// storage: the ingest pod never builds a segment, so every segment its
+/// manifest names was committed (and uploaded) by an indexer pod. When the
+/// ingest's manifest refresher installs the indexer's manifest
+/// (`follow_stored_version`), the next write's publication must not treat
+/// those segments as this pod's unsynced local output and try to upload
+/// them from a local directory that never held them (local stack 12-04:
+/// `500 publication failed: segment … is missing required file
+/// doc_store.bin locally` on 15 of 769 writes).
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_ingest_write_after_refreshing_an_indexer_manifest_publishes() {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0")
+            .unwrap(),
+    );
+    let s3 = FakeS3::start(temp_dir("split-bucket"));
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        Duration::from_secs(30),
+    );
+    let ingest = s3.attach(ingest);
+    let (indexer, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        Duration::from_secs(30),
+    );
+    let indexer = s3.attach(indexer);
+
+    // Ingest appends to the S3 WAL; the indexer builds, uploads and commits
+    // the segment.
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    let report = split_tick(&ingest, &indexer);
+    assert_eq!((report.indexed_records, report.errors), (1, 0));
+    let manifest = committed(&shared);
+    assert_eq!(manifest.segments.len(), 1);
+    let segment = &manifest.segments[0].segment_id;
+    assert!(
+        s3.puts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|k| k.contains(&segment.0) && k.ends_with("_COMMIT")),
+        "the indexer made its segment durable"
+    );
+
+    // The ingest's refresher installs the indexer's manifest (the path the
+    // local stack took at 07:49:46.576, "manifest refreshed: … version=3").
+    ingest.run_manifest_refresh_tick();
+    assert_eq!(
+        ingest.indexer.manifest_version(&ns()),
+        Some(manifest.version)
+    );
+
+    // The next write is acknowledged: its records are in the WAL, and the
+    // indexer's segment is already durable, so the ingest has nothing of
+    // it to upload (today it downloads the whole segment and PUTs every
+    // object of it again, which is what turns this into a 200).
+    let puts_before = s3.puts.lock().unwrap().len();
+    let response = write(&ingest, &["c"]);
+    assert_eq!(status(&response), 200, "{response}");
+    let reput: Vec<String> = s3.puts.lock().unwrap()[puts_before..]
+        .iter()
+        .filter(|k| k.contains(&segment.0))
+        .cloned()
+        .collect();
+    assert!(
+        reput.is_empty(),
+        "ingest re-uploaded the indexer's committed segment: {reput:?}"
+    );
+}
+
+/// The exact interleaving of the 12-04 local-stack failure, without timing:
+/// a split-mode ingest write has appended its records to the S3 WAL (the
+/// part of `index_into_with` before publication), the manifest refresher
+/// then installs the indexer's newer manifest, and only then does the write
+/// publish. The publication must succeed without trying to upload the
+/// indexer's segment from this pod's disk, and must not PUT any of that
+/// segment's objects again.
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_publication_racing_the_refresher_does_not_upload_indexer_segments() {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0")
+            .unwrap(),
+    );
+    let s3 = FakeS3::start(temp_dir("split-race-bucket"));
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        Duration::from_secs(30),
+    );
+    let ingest = s3.attach(ingest);
+    let (indexer, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        Duration::from_secs(30),
+    );
+    let indexer = s3.attach(indexer);
+
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    let report = split_tick(&ingest, &indexer);
+    assert_eq!((report.indexed_records, report.errors), (1, 0));
+    let segment = committed(&shared).segments[0].segment_id.clone();
+    let puts_before = s3.puts.lock().unwrap().len();
+
+    // A write in flight: its WAL append is done, its publication not yet.
+    let doc = kosha_core::Document {
+        id: kosha_core::DocumentId("c".into()),
+        fields: vec![kosha_core::Field::text("title", "doc c")],
+    };
+    ingest
+        .indexer
+        .index_documents_deferred(ns(), vec![doc])
+        .unwrap();
+    // The refresher lands first.
+    ingest.run_manifest_refresh_tick();
+    // Then the write's publication (`publish_namespace_if_idle`, as
+    // `index_into_with` calls it for a write that flushed nothing).
+    let published = ingest.publish_namespace_if_idle(&ns());
+    assert!(published.is_ok(), "publication failed: {published:?}");
+    let reput: Vec<String> = s3.puts.lock().unwrap()[puts_before..]
+        .iter()
+        .filter(|k| k.contains(&segment.0))
+        .cloned()
+        .collect();
+    assert!(
+        reput.is_empty(),
+        "ingest re-uploaded the indexer's committed segment: {reput:?}"
+    );
+}
+
+/// [`write`] with the id also in a keyword field `id`, so a filter can
+/// delete by it.
+#[cfg(feature = "s3")]
+fn write_keyed(state: &AppState, ids: &[&str]) -> String {
+    let documents: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| {
+            serde_json::json!({"id": id, "fields": [
+                {"name": "id", "field_type": "Keyword", "value": id},
+                {"name": "title", "field_type": "Text", "value": format!("doc {id}")}
+            ]})
+        })
+        .collect();
+    call(
+        state,
+        "POST /v1/namespaces/docs/documents",
+        serde_json::json!({ "documents": documents }),
+    )
+}
+
+/// The split-mode pair (ingest + indexer) over one `FakeS3`, both with the
+/// in-memory object WAL.
+#[cfg(feature = "s3")]
+fn split_pair(
+    tag: &str,
+) -> (
+    Arc<Mutex<kosha_control::Controller>>,
+    crate::doc_store_fallback_tests::FakeS3,
+    AppState,
+    AppState,
+) {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), "ingest-0").unwrap(),
+    );
+    let s3 = FakeS3::start(temp_dir(tag));
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        Duration::from_secs(30),
+    );
+    let ingest = s3.attach(ingest);
+    let (indexer, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(wal),
+        Duration::from_secs(30),
+    );
+    let indexer = s3.attach(indexer);
+    (shared, s3, ingest, indexer)
+}
+
+/// Live documents of a committed manifest (deletion vectors resolved).
+#[cfg(feature = "s3")]
+fn live_docs(manifest: &kosha_core::Manifest) -> u32 {
+    manifest
+        .segments
+        .iter()
+        .map(|entry| {
+            entry.doc_count
+                - manifest
+                    .tombstones
+                    .get(&entry.segment_id)
+                    .map_or(0, |ids| ids.len() as u32)
+        })
+        .sum()
+}
+
+/// A split-mode ingest's delete is applied locally and then published
+/// (`delete_in`). When the manifest refresher installs a newer indexer
+/// version in between, the ingest must keep its unpublished delete, and
+/// the publication that follows must commit it: the ingest answered the
+/// delete with its count. Installing the committed manifest the way a
+/// query pod does replaced the ingest's tombstones with the indexer's and
+/// moved its published version past the delete, so the publication
+/// committed nothing and the ingest served the deleted document again.
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_refresher_install_keeps_the_ingests_unpublished_delete() {
+    let (shared, _s3, ingest, indexer) = split_pair("split-delete-bucket");
+
+    assert_eq!(status(&write_keyed(&ingest, &["a", "b"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    ingest.run_manifest_refresh_tick();
+    // The indexer commits another version the ingest has not seen yet.
+    assert_eq!(status(&write_keyed(&ingest, &["c"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    let newer = committed(&shared).version;
+
+    // `delete_in` up to its publication.
+    let manifest = ingest.indexer.manifest_cloned(&ns()).unwrap();
+    let paths: Vec<PathBuf> = manifest
+        .segments
+        .iter()
+        .map(|e| manifest.segment_dir(&ingest.data_dir, &ns(), &e.segment_id))
+        .collect();
+    assert!(ingest
+        .ensure_segments_local(&paths, false)
+        .missing
+        .is_empty());
+    let a: kosha_core::FilterClause =
+        serde_json::from_value(serde_json::json!({"term": {"id": "a"}})).unwrap();
+    let deleted = ingest
+        .indexer
+        .delete_by_query(&ns(), &manifest, &a)
+        .unwrap();
+    assert!(deleted >= 1);
+    let tombstoned = |state: &AppState| -> usize {
+        state
+            .indexer
+            .get_tombstones(&ns())
+            .map_or(0, |t| t.values().map(|ids| ids.len()).sum())
+    };
+    let before = tombstoned(&ingest);
+    assert!(before >= deleted);
+
+    // The refresher lands before the publication.
+    ingest.run_manifest_refresh_tick();
+    assert_eq!(ingest.indexer.published_version(&ns()), Some(newer));
+    assert!(
+        tombstoned(&ingest) >= before,
+        "the refresher dropped the ingest's unpublished delete"
+    );
+
+    ingest.publish_namespace(&ns()).unwrap();
+    let published = ingest.hydrated_remote_manifest(&ns()).unwrap().unwrap();
+    assert!(published.version > newer, "the delete was never published");
+    let total: u32 = published.segments.iter().map(|e| e.doc_count).sum();
+    assert_eq!(
+        total - live_docs(&published),
+        before as u32,
+        "the committed manifest lost the ingest's delete"
+    );
+}
+
+/// The indexer's upserts tombstone older copies, so its commits carry
+/// deletion-vector generations. A split-mode ingest that adopts such a
+/// version (refresher) must record them as already in S3, as it does the
+/// segments: its next publication must not PUT them again. It also keeps
+/// only the generations the adopted version lists, so the set does not
+/// grow with every delete for the life of the process.
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_ingest_does_not_reupload_adopted_deletion_vectors() {
+    let (shared, s3, ingest, indexer) = split_pair("split-dv-bucket");
+
+    assert_eq!(status(&write_keyed(&ingest, &["a", "b"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    assert_eq!(status(&write_keyed(&ingest, &["a"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    let first = committed(&shared);
+    assert!(
+        !first.deletion_vectors.is_empty(),
+        "the indexer's upsert tombstoned the older copy"
+    );
+    ingest.run_manifest_refresh_tick();
+    // A second upsert of the same id: a new generation for that segment.
+    assert_eq!(status(&write_keyed(&ingest, &["b"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    let second = committed(&shared);
+    ingest.run_manifest_refresh_tick();
+    assert_eq!(
+        ingest.indexer.published_version(&ns()),
+        Some(second.version)
+    );
+
+    let paths = |m: &kosha_core::Manifest| -> std::collections::HashSet<String> {
+        m.deletion_vectors
+            .iter()
+            .map(|(segment, vector)| vector.path(&ns(), segment).unwrap())
+            .chain(m.deletion_snapshot.iter().map(|s| s.path(&ns()).unwrap()))
+            .collect()
+    };
+    let synced = ingest.synced_deletion_vectors.lock().unwrap().clone();
+    assert_eq!(
+        synced,
+        paths(&second),
+        "the ingest records exactly the adopted version's generations and snapshot"
+    );
+
+    let puts_before = s3.puts.lock().unwrap().len();
+    assert_eq!(status(&write_keyed(&ingest, &["c"])), 200);
+    let reput: Vec<String> = s3.puts.lock().unwrap()[puts_before..]
+        .iter()
+        .filter(|k| {
+            k.contains("deletes-") || second.segments.iter().any(|e| k.contains(&e.segment_id.0))
+        })
+        .cloned()
+        .collect();
+    assert!(
+        reput.is_empty(),
+        "ingest re-uploaded the indexer's committed objects: {reput:?}"
+    );
+}
+
+/// `POST /v1/namespaces/{ns}/shards` on a writer that has not loaded a
+/// shard another writer already wrote: it loads the shard's committed
+/// manifest as a writer. Before, it installed the stored manifest raw: its
+/// deletes unresolved (a committed manifest carries them as deletion
+/// vectors, which only hydration reads), so this writer served the other
+/// writer's deleted documents, and its segments not recorded as in S3, so
+/// this writer's next publication of the shard uploaded them again.
+#[cfg(feature = "s3")]
+#[test]
+fn putting_shards_on_a_second_writer_keeps_the_shards_deletes_and_uploads() {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let s3 = FakeS3::start(temp_dir("put-shards-bucket"));
+    let (a, _) = state(&shared, role::Role::Standalone, false);
+    let a = s3.attach(a);
+    // Created before the shards exist, so its boot restores none of them.
+    let (b, _) = state(&shared, role::Role::Standalone, false);
+    let b = s3.attach(b);
+    let shards = serde_json::json!({"shards": 2});
+
+    assert_eq!(
+        status(&call(&a, "POST /v1/namespaces/docs/shards", shards.clone())),
+        200
+    );
+    let ids: Vec<String> = (0..16).map(|i| format!("d{i}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    assert_eq!(status(&write_keyed(&a, &ids)), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    for id in ["d0", "d1", "d2", "d3"] {
+        let deleted = call(
+            &a,
+            "POST /v1/namespaces/docs/delete",
+            serde_json::json!({"filter": {"term": {"id": id}}}),
+        );
+        assert_eq!(status(&deleted), 200, "{deleted}");
+    }
+    let shard_ids = kosha_core::sharding::shard_namespaces(&ns(), 2);
+    let live = |state: &AppState| -> u32 {
+        shard_ids
+            .iter()
+            .map(|shard| {
+                state
+                    .hydrated_remote_manifest(shard)
+                    .unwrap()
+                    .map_or(0, |m| live_docs(&m))
+            })
+            .sum()
+    };
+    assert_eq!(live(&a), 12);
+    let a_segments: Vec<String> = shard_ids
+        .iter()
+        .filter_map(|shard| shared.lock().unwrap().manifest(shard).cloned())
+        .flat_map(|m| m.segments.into_iter().map(|e| e.segment_id.0))
+        .collect();
+    assert!(!a_segments.is_empty());
+
+    let put = call(&b, "POST /v1/namespaces/docs/shards", shards);
+    assert_eq!(status(&put), 200, "{put}");
+    // The second writer sees the first one's deletes (it serves searches
+    // from this manifest).
+    let tombstoned: usize = shard_ids
+        .iter()
+        .filter_map(|shard| b.indexer.get_tombstones(shard))
+        .map(|t| t.values().map(|ids| ids.len()).sum::<usize>())
+        .sum();
+    assert_eq!(tombstoned, 4, "the shards' deletes were not loaded");
+    let puts_before = s3.puts.lock().unwrap().len();
+    let more: Vec<String> = (16..32).map(|i| format!("d{i}")).collect();
+    let more: Vec<&str> = more.iter().map(String::as_str).collect();
+    let written = write_keyed(&b, &more);
+    assert_eq!(status(&written), 200, "{written}");
+    let flushed = flush(&b);
+    assert_eq!(status(&flushed), 200, "{flushed}");
+    assert_eq!(
+        live(&b),
+        28,
+        "the second writer's publication dropped deletes"
+    );
+    let reput: Vec<String> = s3.puts.lock().unwrap()[puts_before..]
+        .iter()
+        .filter(|k| a_segments.iter().any(|s| k.contains(s.as_str())))
+        .cloned()
+        .collect();
+    assert!(
+        reput.is_empty(),
+        "the second writer re-uploaded the first writer's segments: {reput:?}"
+    );
+}
+
+// ── Review of #845: what the per-write same-version CAS used to do ────────
+
+fn committed_docs_or_none(shared: &Arc<Mutex<kosha_control::Controller>>) -> Option<u32> {
+    shared
+        .lock()
+        .unwrap()
+        .manifest(&ns())
+        .map(|m| m.segments.iter().map(|e| e.doc_count).sum())
+}
+
+/// The lease lapses while a write is in flight and another writer takes it
+/// over. Main refused that write at its same-version CAS (fenced, 503);
+/// acknowledging it instead would let the next renewal fence the namespace
+/// and drop the write. The end-of-write ownership check refuses it.
+#[test]
+fn a_lease_lost_during_a_write_refuses_the_write() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let ttl = Duration::from_millis(300);
+    let (a, store) = state_with_ttl(&shared, role::Role::Ingest, true, ttl);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    // A registration miss, so the write reaches the store mid-flight.
+    a.registered.forget(|_| true);
+    let other = shared.clone();
+    *store.on_ensure.lock().unwrap() = Some(Box::new(move || {
+        std::thread::sleep(ttl + Duration::from_millis(200));
+        let taken = other.lock().unwrap().acquire_writer_lease(
+            &ns(),
+            "someone-else",
+            Duration::from_secs(60),
+        );
+        assert!(taken.is_some());
+    }));
+    let refused = write(&a, &["a2"]);
+    assert_eq!(status(&refused), 503, "{refused}");
+    assert!(a.writer_leases.is_fenced(&ns()));
+    assert_eq!(committed_docs(&shared), 1);
+}
+
+/// "Delete wins" (review of #845): another process deletes the namespace
+/// while this writer still holds acknowledged writes it has not published
+/// (here a2, acknowledged before the delete; one acknowledged after it,
+/// before this writer learns of the delete, is the same case). Its next
+/// publication finds the namespace gone: the writes are discarded with the
+/// deleted incarnation, and the namespace stays deleted.
+#[test]
+fn writes_acknowledged_before_this_writer_learns_of_a_delete_are_discarded() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    let (b, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(status(&write(&a, &["a2"])), 200);
+    assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
+    assert_eq!(status(&write(&a, &["a3"])), 200);
+    let flushed = flush(&a);
+    assert_eq!(status(&flushed), 409, "{flushed}");
+    assert_eq!(committed_docs_or_none(&shared), None);
+    assert_eq!(a.indexer.pending_doc_count(&ns()), 0);
+    // The next write starts a new incarnation holding only itself.
+    assert_eq!(status(&write(&a, &["a4"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(committed_docs_or_none(&shared), Some(1));
+}
+
+/// The reviewer's round-2 probe: a write acknowledged before a delete on
+/// another pod (here part of a tenant deletion) must not come back through
+/// a background publication (flush worker, idle timer) with no write
+/// after it.
+#[test]
+fn r2_write_acked_before_delete_is_not_resurrected() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    let (b, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(status(&write(&a, &["a2"])), 200);
+    assert!(b
+        .delete_namespace_recorded(&ns(), Some("tenant-del-1"))
+        .is_ok());
+    a.indexer.flush_namespace(&ns()).unwrap();
+    assert!(a.try_publish_namespace(&ns()).is_err());
+    assert_eq!(
+        committed_docs_or_none(&shared),
+        None,
+        "a write acknowledged before the delete was published after it"
+    );
+    assert!(!a.publication_behind(&ns()), "nothing left to retry");
+}
+
+/// Once this writer learns of the delete (the deletion record's purge),
+/// a new write starts a new incarnation: the deleted one's published
+/// documents and its unpublished writes stay gone.
+#[test]
+fn a_write_after_the_purge_starts_a_new_incarnation() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    let (b, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(status(&write(&a, &["a2"])), 200);
+    assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
+    a.purge_deleted_from_memory("acme");
+    assert_eq!(status(&write(&a, &["a3"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(committed_docs_or_none(&shared), Some(1), "only a3");
+}
+
+/// Copy the segment directories of `ns()` under `from` that `to` lacks.
+fn copy_missing_segments(from: &std::path::Path, to: &std::path::Path) {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            if entry.path().is_dir() {
+                copy(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    for segment in std::fs::read_dir(from.join(&ns().0)).unwrap().flatten() {
+        let target = to.join(&ns().0).join(segment.file_name());
+        if segment.path().is_dir() && !target.exists() {
+            copy(&segment.path(), &target);
+        }
+    }
+}
+
+/// A compaction the ingest writer no longer adopts on its next write (no
+/// same-version CAS) is adopted by its next real publication, however many
+/// writes come first: overwrites of documents the compaction merged, made
+/// against the pre-compaction manifest, still supersede them (the rebase
+/// re-applies those deletes by id to the compaction output).
+#[test]
+fn a_compaction_is_adopted_at_the_next_publication_after_many_writes() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    for batch in [["a", "b"], ["c", "d"], ["e", "f"], ["g", "h"]] {
+        assert_eq!(status(&write(&ingest, &batch)), 200);
+        assert_eq!(status(&flush(&ingest)), 200);
+    }
+    let (indexer, _) = state(&shared, role::Role::Indexer, true);
+    let storage = IngestDirStorage {
+        remote: ingest.data_dir.clone(),
+        local: indexer.data_dir.clone(),
+        requested: Mutex::default(),
+        on_hydrate: Mutex::new(None),
+    };
+    let opts = compact_options(&indexer, kosha_write::CompactMode::Full, None);
+    assert!(
+        compaction_pass_with(&indexer, &storage, &ns(), opts, |_| {})
+            .unwrap()
+            .merged
+    );
+    // Stand-in for S3: the compaction output the ingest writer hydrates.
+    copy_missing_segments(&indexer.data_dir, &ingest.data_dir);
+    let compacted = committed(&shared).version;
+    let before = ingest.indexer.published_version(&ns()).unwrap();
+    assert!(compacted > before);
+
+    // New documents, buffered: no publication, so no adoption yet.
+    for id in ["i", "j", "k", "l", "m"] {
+        assert_eq!(status(&write(&ingest, &[id])), 200);
+    }
+    assert_eq!(ingest.indexer.published_version(&ns()), Some(before));
+    // Overwrites of merged documents: the writer still sees the
+    // pre-compaction segments, publishes, and rebases onto the compaction.
+    assert_eq!(status(&write(&ingest, &["a", "c"])), 200);
+    assert_eq!(status(&flush(&ingest)), 200);
+    assert!(ingest.indexer.published_version(&ns()).unwrap() > compacted);
+
+    let search = |text: &str| -> serde_json::Value {
+        let result = call(
+            &ingest,
+            "POST /v1/namespaces/docs/search",
+            serde_json::json!({"query_text": text}),
+        );
+        assert_eq!(status(&result), 200, "{result}");
+        serde_json::from_str(&result[result.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+    };
+    // Every document once: the merged originals of a and c are superseded.
+    assert_eq!(search("doc")["total_hits"], 13);
+    for id in ["a", "c"] {
+        let hits = search(id);
+        assert_eq!(hits["total_hits"], 1, "{id}: {hits}");
+        assert_eq!(hits["results"][0]["doc_id"], id);
+    }
+}
+
+/// A flush with nothing unpublished does not re-create a namespace another
+/// process deleted (main refused this flush the same way).
+#[test]
+fn a_flush_with_nothing_to_publish_leaves_a_deleted_namespace_deleted() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    let (b, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
+    assert_eq!(status(&flush(&a)), 409);
+    assert_eq!(committed_docs_or_none(&shared), None);
+}
+
+/// The reviewer's round-2 probe: the lease lapses mid-write; another
+/// writer takes it, overwrites a1, commits and releases it. Re-taking it at
+/// the end of the write would come back under a new token, and the write
+/// (applied without seeing the other writer's commit) would be published
+/// over it. Main refused it at its same-version CAS; so does this.
+#[test]
+fn r2_retake_under_new_token_after_takeover_and_release() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let ttl = Duration::from_millis(300);
+    let (a, store) = state_with_ttl(&shared, role::Role::Ingest, true, ttl);
+    let (b, _) = state(&shared, role::Role::Ingest, true);
+    let b = Arc::new(b);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    // A registration miss, so the write reaches the store mid-flight.
+    a.registered.forget(|_| true);
+    let b2 = b.clone();
+    *store.on_ensure.lock().unwrap() = Some(Box::new(move || {
+        std::thread::sleep(ttl + Duration::from_millis(200));
+        assert_eq!(status(&write(&b2, &["a1"])), 200);
+        assert_eq!(status(&flush(&b2)), 200);
+        b2.writer_leases.release(&ns(), &b2.controller);
+    }));
+    let acked = write(&a, &["a1"]);
+    assert_eq!(
+        status(&acked),
+        503,
+        "write acked under a re-taken token: {acked}"
+    );
+    assert!(a.writer_leases.is_fenced(&ns()));
+    // A takes the lease again afterwards (B released it), with nothing of
+    // the refused write left to publish.
+    let committed_before = committed(&shared).version;
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(
+        committed(&shared).version,
+        committed_before,
+        "A published nothing"
+    );
 }

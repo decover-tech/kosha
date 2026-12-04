@@ -526,7 +526,7 @@ def api_indices_create(ctx: ApiContext) -> str:
         _require(e.status_code == want, "creating an existing index answered %s" % e.status_code)
     bad = ctx.ns("create-analyzer")
     try:
-        ctx.docs.indices.create(index=bad, body={"mappings": {"properties": {"t": {"type": "text", "analyzer": "french"}}}})
+        ctx.docs.indices.create(index=bad, body={"mappings": {"properties": {"t": {"type": "text", "analyzer": "klingon"}}}})
         raise CaseFailed("an analyzer Kosha does not have was accepted; update the case")
     except ctx.errors as e:
         _require(e.status_code == 400, "an unknown analyzer answered %s" % e.status_code)

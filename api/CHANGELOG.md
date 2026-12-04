@@ -7,6 +7,41 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.10.1]
+
+### Added
+
+- `pinning` in the `GET /v1/namespaces/{namespace}/stats` response (#808):
+  the namespace's pinning, or `null` when it is not pinned. The server
+  already sent it; the spec now lists it.
+
+## [1.10.0]
+
+### Added
+
+- `POST /v1/namespaces/{namespace}/hint_cache_warm` (#770): start warming a
+  namespace before its first query; answers with `status` `accepted`,
+  `already_hinted` or `busy` (at most two passes per pod), or 404 for an
+  unknown namespace.
+- Language analyzers and `stem_<language>` / `stop_<language>` filters for
+  18 Snowball languages (#804).
+- `POST /v1/namespaces/{namespace}/_debug/recall` (#805): kNN recall of the
+  index against an exact search, over sampled or given query vectors.
+- `knn.exact` (#805): score every document the filters let through exactly
+  instead of probing the vector index.
+- `GET`/`POST /v1/namespaces/{namespace}/metadata` (#808): namespace
+  pinning, `{"pinning": {"replicas": N}}` (1 to 16; `0` or `null`
+  unpins, admin key). A shared-pool query pod forwards searches of a
+  pinned namespace to the pinned pool (`KOSHA_PINNED_POOL_URL`) and serves
+  them itself when that pool is unreachable.
+- Private-only organizations (#807): tenants on
+  `KOSHA_PRIVATE_ONLY_TENANTS` get 403 `permission_denied` unless the
+  request comes from `KOSHA_PRIVATE_NETWORK_CIDRS` (the AWS PrivateLink /
+  GCP PSC subnets). See k8s/README.md.
+- `SparseVector` document fields and `sparse_knn` search (#806): exact
+  dot-product search over `{"indices": [..], "values": [..]}` vectors,
+  with an optional `filter`.
+
 ## [1.9.0]
 
 Phase T OpenSearch application compatibility, continued.

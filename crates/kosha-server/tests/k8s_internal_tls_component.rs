@@ -42,7 +42,7 @@ fn probes_patch_covers_every_probe_of_every_deployment() {
     assert!(code_lines(&kustomization).contains(&"kind: Component"));
     // The one JSON patch is aimed at all three Deployments by name.
     assert!(
-        code_lines(&kustomization).contains(&"name: kosha(-query|-indexer)?"),
+        code_lines(&kustomization).contains(&"name: kosha(-query|-query-pinned|-indexer)?"),
         "{kustomization}"
     );
 
@@ -97,7 +97,7 @@ fn component_marks_the_metrics_scrape_as_https() {
         .expect("kustomization lists metrics-scheme-patch.yaml");
     // Aimed at the same three Deployments as the probes patch.
     assert!(
-        lines[at..].contains(&"name: kosha(-query|-indexer)?"),
+        lines[at..].contains(&"name: kosha(-query|-query-pinned|-indexer)?"),
         "{kustomization}"
     );
 

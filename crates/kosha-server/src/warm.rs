@@ -1046,6 +1046,18 @@ impl WarmLedger {
         self.items.lock().unwrap().values().sum()
     }
 
+    /// [`Self::total`] without `namespaces`' entries: what a pass that
+    /// re-plans those namespaces (re-charging what it keeps) competes with.
+    pub fn total_excluding(&self, namespaces: &[kosha_core::NamespaceId]) -> u64 {
+        self.items
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((ns, _, _), _)| !namespaces.iter().any(|n| n.0 == *ns))
+            .map(|(_, bytes)| bytes)
+            .sum()
+    }
+
     pub fn len(&self) -> usize {
         self.items.lock().unwrap().len()
     }
