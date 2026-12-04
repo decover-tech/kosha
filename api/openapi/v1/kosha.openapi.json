@@ -48,6 +48,10 @@
           "condition": {
             "$ref": "#/components/schemas/v1WriteCondition"
           },
+          "disable_backpressure": {
+            "description": "eventual consistency. Body-size and storage limits still apply.",
+            "type": "boolean"
+          },
           "documents": {
             "items": {
               "$ref": "#/components/schemas/v1Document"
@@ -146,6 +150,10 @@
           "condition": {
             "$ref": "#/components/schemas/v1WriteCondition"
           },
+          "disable_backpressure": {
+            "description": "eventual consistency. Body-size and storage limits still apply.",
+            "type": "boolean"
+          },
           "documents": {
             "description": "Full or partial documents, matched by `id`.",
             "items": {
@@ -174,6 +182,10 @@
           "collapse": {
             "$ref": "#/components/schemas/v1CollapseSpec"
           },
+          "compute": {
+            "description": "Per-hit computed values on the returned page (#824), at most 256:\n`{\"name\": {\"vector_dist\": {\"field\", \"vector\", \"metric\"}}}` where\nmetric is `cosine` (default, 1 - cos) or `euclidean_squared`.",
+            "type": "object"
+          },
           "consistency": {
             "description": "Read-your-writes (#255): \"strong\" also scans the namespace's\nacknowledged-but-unindexed writes; \"eventual\" searches indexed segments\nonly. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself\nstrong).",
             "enum": [
@@ -184,6 +196,10 @@
           },
           "exact_total_hits": {
             "description": "Count every match instead of stopping at `total_hits_cap`.",
+            "type": "boolean"
+          },
+          "explain": {
+            "description": "Add the planner's decisions as `plan` to the response (#821): WAND vs\nexhaustive BM25, kNN mode and cutoff, segments pruned. Results are\nunchanged, and the answer is never served from the result cache.",
             "type": "boolean"
           },
           "fields": {
@@ -824,7 +840,7 @@
       "v1Field": {
         "properties": {
           "field_type": {
-            "description": "The value's type, PascalCase: \"Text\", \"Keyword\", \"Integer\", \"Float\",\n\"Date\", \"Boolean\", \"Vector\" (value: a JSON array of numbers), or\n\"GeoPoint\" (value: \"lat,lon\", {\"lat\": .., \"lon\": ..} or GeoJSON\n[lon, lat]).",
+            "description": "The value's type, PascalCase: \"Text\", \"Keyword\", \"Integer\", \"Float\",\n\"Date\", \"Boolean\", \"Vector\" (value: a JSON array of numbers), or\n\"GeoPoint\" (value: \"lat,lon\", {\"lat\": .., \"lon\": ..} or GeoJSON\n[lon, lat]), or, on writes, \"Uuid\" (#825: canonicalized and stored as\na \"Keyword\").",
             "enum": [
               "Text",
               "Keyword",
@@ -833,7 +849,8 @@
               "Date",
               "Boolean",
               "Vector",
-              "GeoPoint"
+              "GeoPoint",
+              "Uuid"
             ],
             "type": "string"
           },
@@ -1450,6 +1467,10 @@
           "honours_indexed": {
             "description": "Set by the server on schemas set from API 1.4.0: their fields'\n`indexed: false` makes a field store-only. A stored schema without it\npredates that, and its `indexed` flags are ignored. Clients may send\nit back; it has no effect on a request.",
             "type": "boolean"
+          },
+          "read_only": {
+            "description": "Refuse writes and deletes with 403 while reads keep working (#823).",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -1687,6 +1708,10 @@
       },
       "v1ScoredDocument": {
         "properties": {
+          "computed": {
+            "description": "The request's `compute` values for this hit (#824); null when the hit\nhas no vector of that name and width.",
+            "type": "object"
+          },
           "doc_id": {
             "type": "string"
           },
@@ -1743,6 +1768,10 @@
           "collapse": {
             "$ref": "#/components/schemas/v1CollapseSpec"
           },
+          "compute": {
+            "description": "Per-hit computed values on the returned page (#824), at most 256:\n`{\"name\": {\"vector_dist\": {\"field\", \"vector\", \"metric\"}}}` where\nmetric is `cosine` (default, 1 - cos) or `euclidean_squared`.",
+            "type": "object"
+          },
           "consistency": {
             "description": "Read-your-writes (#255): \"strong\" also scans the namespace's\nacknowledged-but-unindexed writes; \"eventual\" searches indexed segments\nonly. Unset uses the server default (KOSHA_DEFAULT_CONSISTENCY, itself\nstrong).",
             "enum": [
@@ -1753,6 +1782,10 @@
           },
           "exact_total_hits": {
             "description": "Count every match instead of stopping at `total_hits_cap`.",
+            "type": "boolean"
+          },
+          "explain": {
+            "description": "Add the planner's decisions as `plan` to the response (#821): WAND vs\nexhaustive BM25, kNN mode and cutoff, segments pruned. Results are\nunchanged, and the answer is never served from the result cache.",
             "type": "boolean"
           },
           "fields": {
@@ -1914,6 +1947,10 @@
               "mixed"
             ],
             "type": "string"
+          },
+          "plan": {
+            "description": "`\"explain\": true` requests (#821).",
+            "type": "object"
           },
           "rerank_degraded": {
             "description": "Reranked requests only: true when the provider timed out or failed and\nresults are in first-stage order.",
@@ -2167,7 +2204,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.6.0"
+    "version": "1.7.0"
   },
   "openapi": "3.0.3",
   "paths": {

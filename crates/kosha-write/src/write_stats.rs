@@ -24,16 +24,22 @@ pub enum WriteStage {
     /// A flush the write ran (or joined) because the buffer crossed the
     /// flush threshold.
     Flush,
+    /// Bringing the namespace's id index up to date before the write takes
+    /// its lock: after a compaction (or another manifest change) replaced
+    /// segments, reading the document ids of the segments it has not seen,
+    /// fetching just their id files from storage when they are not local.
+    IdIndex,
 }
 
 impl WriteStage {
-    pub const ALL: [WriteStage; 3] = [Self::LockWait, Self::WalAppend, Self::Flush];
+    pub const ALL: [WriteStage; 4] = [Self::LockWait, Self::WalAppend, Self::Flush, Self::IdIndex];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::LockWait => "lock_wait",
             Self::WalAppend => "wal_append",
             Self::Flush => "flush",
+            Self::IdIndex => "id_index",
         }
     }
 }

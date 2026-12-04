@@ -7,7 +7,7 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
-## [1.6.0]
+## [1.7.0]
 
 Phase T OpenSearch application compatibility.
 
@@ -66,6 +66,33 @@ Phase T OpenSearch application compatibility.
 - `source_includes` / `source_excludes` entries may use `*` wildcards
   (`meta.*`, `*_at`), as OpenSearch `_source` filters do; before, they matched
   field names literally (#722).
+
+## [1.6.0]
+
+### Added
+
+- `disable_backpressure` on `IndexDocumentsRequest` and
+  `ReplaceDocumentsRequest` (#819): skips the unindexed-backlog 429 for
+  bulk loaders that accept eventual consistency.
+- `max_token_length:N` analyzer filter (#820): drops tokens longer than
+  `N` characters (1 to 65535); a dropped token keeps its position.
+- Base64 vectors (#822): a `vector` field value or a `knn.vector` may be a
+  standard base64 string of little-endian `f32`s instead of a JSON array.
+  Bad base64, a length that is not a multiple of 4 bytes, and NaN/Inf are
+  rejected with 400.
+- `NamespaceSchema.read_only` (#823): while set, writes and deletes to the
+  namespace return 403 `PERMISSION_DENIED`; searches and reads still work.
+- `explain` on search (#821): `"explain": true` adds `plan` to the
+  response (retrieval kind, WAND vs exhaustive BM25, kNN mode/cutoff and
+  segment counts, range-pruned segments). Hits are unchanged.
+- `compute` on search (#824): up to 256 named `vector_dist` values
+  (cosine distance or `euclidean_squared`) evaluated on the returned page
+  and returned per hit as `computed`.
+- Non-string ids and `Uuid` fields (#825): a document `id` may be a
+  non-negative integer, stored as its decimal string (`1` and `"1"` are the
+  same document). `field_type: "Uuid"` values are validated and stored as
+  canonical lowercase hyphenated `Keyword`s; `term`/`terms` filters must
+  use that canonical form. `uint` and `bytes` types are not implemented yet.
 
 ## [1.5.0]
 

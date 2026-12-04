@@ -223,6 +223,7 @@ class Run:
         self.hot_rows = 0
         self.rows = 0
         self.rejected = 0
+        self.conflicts = 0
         self.errors = 0
         self.last_error = ""
         self.samples: List[Dict] = []
@@ -254,6 +255,10 @@ class Run:
                 with self.lock:
                     if status == 429:
                         self.rejected += 1
+                    elif status == 409 and b"write_conflict" in raw:
+                        # Retryable (e.g. a compaction retired a segment the
+                        # write read); retried below like a 429.
+                        self.conflicts += 1
                     else:
                         self.errors += 1
                         self.last_error = "%s %s" % (status, raw[:200].decode(errors="replace"))
@@ -333,6 +338,7 @@ class Run:
                          "p99": round(percentile(lat, 0.99), 1),
                          "n": len(lat)},
             "rejected_429": self.rejected,
+            "conflicts_409": self.conflicts,
             "errors": self.errors,
             "last_error": self.last_error,
             "client_cpu_cores": round(cpu / wall, 2) if wall else 0,
@@ -409,9 +415,10 @@ def print_report(r: Dict) -> None:
         r["rows"], r["wall_s"], r["rows_per_s"], r["hot_rows"]))
     print("rows/s by %ss window: %s" % (r["config"]["window"], r["rows_per_s_by_window"]))
     w = r["write_ms"]
-    print("client write ms: p50 %s  p90 %s  p99 %s  (n=%d)  429s=%d  errors=%d  client cpu=%.2f cores"
-          % (w["p50"], w["p90"], w["p99"], w["n"], r["rejected_429"], r["errors"],
-             r["client_cpu_cores"]))
+    print("client write ms: p50 %s  p90 %s  p99 %s  (n=%d)  429s=%d  409 retries=%d  errors=%d  "
+          "client cpu=%.2f cores"
+          % (w["p50"], w["p90"], w["p99"], w["n"], r["rejected_429"], r["conflicts_409"],
+             r["errors"], r["client_cpu_cores"]))
     print("server mean ms per write stage: " + "  ".join(
         "%s=%s" % (k, v) for k, v in r["stage_mean_ms"].items()))
     print("WAL: %(groups)s groups, %(records_per_group)s records/group, "
