@@ -716,7 +716,10 @@ pub(crate) fn wal_scan(
     let discarded_through = read_discarded(store)?.get(&ns.0).copied().unwrap_or(0);
     let mut scan = WalScan::default();
     for file in store.list()? {
-        let bytes = store.read(file)?;
+        // A live writer may reclaim checkpointed objects mid-scan.
+        let Some(bytes) = kosha_write::wal::read_listed(store, file)? else {
+            continue;
+        };
         let (records, _torn) = kosha_write::wal::decode_wal_file(&bytes, file)?;
         for (lsn, record) in &records {
             if record.namespace != *ns {
@@ -2202,6 +2205,46 @@ mod tests {
         assert_eq!(
             wal_tail_records(&store, &ns("corpus"), &manifest).unwrap(),
             2
+        );
+    }
+
+    /// A live writer reclaiming a checkpointed object while the check has
+    /// listed the stream and not read it yet does not fail the check.
+    #[test]
+    fn wal_scan_skips_an_object_reclaimed_mid_scan() {
+        use kosha_write::object_wal::{MemoryObjectBackend, ObjectWalStore};
+        let backend = MemoryObjectBackend::new();
+        let store = || -> Arc<dyn WalStore> {
+            Arc::new(ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0").unwrap())
+        };
+        let writer = Arc::new(
+            kosha_write::wal::WalWriter::open(store(), Default::default())
+                .unwrap()
+                .0,
+        );
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", "x")],
+        };
+        let flushed = writer.append(&ns("other"), &[doc("a")]).unwrap();
+        let tail = writer.append(&ns("corpus"), &[doc("b")]).unwrap();
+        let mut manifest = manifest_with(1, &[]);
+        manifest.wal_origin = Some(writer.origin().to_owned());
+        backend.before_next_group_get(move || writer.clear_through(&ns("other"), flushed).unwrap());
+        assert_eq!(
+            wal_scan(store().as_ref(), &ns("corpus"), &manifest).unwrap(),
+            WalScan {
+                tail: 1,
+                high: tail
+            }
+        );
+        assert_eq!(
+            backend
+                .keys()
+                .iter()
+                .filter(|k| k.ends_with(".bin"))
+                .count(),
+            1
         );
     }
 

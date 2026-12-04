@@ -393,8 +393,11 @@ impl WalReader {
 
     /// Read this namespace's records in `(after, through]`, in LSN order.
     /// Only use a manifest checkpoint as `after` if its origin matches
-    /// [`Self::origin`]. A missing file during replay is an error: reclamation
-    /// may have won the race, so refresh the manifest before retrying.
+    /// [`Self::origin`]. An object reclaimed after the listing is skipped
+    /// (see [`read_listed`]): reclamation only deletes records at or below
+    /// every checkpoint in it, so it held none of this namespace's records
+    /// past a current `after`. An object missing above the reclamation mark
+    /// is an error.
     ///
     /// This is not a publication fence. The caller must still coordinate
     /// with competing indexers and namespace deletion before committing.
@@ -422,7 +425,10 @@ impl WalReader {
             if key > through {
                 break;
             }
-            let file = decode_frames(&self.store.read(key)?, key)?;
+            let Some(bytes) = read_listed(self.store.as_ref(), key)? else {
+                continue;
+            };
+            let file = decode_frames(&bytes, key)?;
             if file.torn {
                 return Err(torn());
             }
@@ -456,7 +462,10 @@ impl WalReader {
         let discarded = read_discarded(self.store.as_ref())?;
         let mut highest: BTreeMap<String, u64> = BTreeMap::new();
         for (i, &key) in files.iter().enumerate() {
-            let file = decode_frames(&self.store.read(key)?, key)?;
+            let Some(bytes) = read_listed(self.store.as_ref(), key)? else {
+                continue;
+            };
+            let file = decode_frames(&bytes, key)?;
             if file.torn {
                 return Err(torn());
             }
@@ -504,7 +513,10 @@ impl WalReader {
         let mut records = Vec::new();
         let mut max_lsn = effective_after;
         for (i, &key) in files.iter().enumerate().skip(start) {
-            let file = decode_frames(&self.store.read(key)?, key)?;
+            let Some(bytes) = read_listed(self.store.as_ref(), key)? else {
+                continue;
+            };
+            let file = decode_frames(&bytes, key)?;
             if file.torn {
                 return Err(torn());
             }
@@ -533,6 +545,54 @@ fn read_origin(store: &dyn WalStore) -> Result<Option<String>, KoshaError> {
             Ok(origin)
         })
         .transpose()
+}
+
+/// The stream's `sequence` meta entry, 0 when absent. Every deletion of a
+/// group object (`clear_through`, `discard_namespace`, `clear`, and the
+/// discarded-only objects `open` removes) durably raises it to at least the
+/// object's key first, and it never regresses.
+fn read_sequence(store: &dyn WalStore) -> Result<u64, KoshaError> {
+    Ok(store
+        .read_meta("sequence")?
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0))
+}
+
+fn is_not_found(error: &KoshaError) -> bool {
+    match error {
+        KoshaError::NotFound(_) => true,
+        KoshaError::Io(io) => io.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
+/// Read group object `key` that a `list()` of `store` returned. Every
+/// reader of a stream that is not its writer must use this, not
+/// [`WalStore::read`]: the writer reclaims objects concurrently.
+///
+/// Returns `Ok(None)` when the object was reclaimed after the listing: it is
+/// gone and its key is at or below the `sequence` high-water mark, read
+/// after the miss so it reflects the delete that caused it. A reclaimed
+/// object held only records every namespace in it had checkpointed (or a
+/// deleted namespace's), so it holds nothing a reader still has to apply.
+/// An object that vanished above the mark was not deleted by reclamation
+/// (records may be lost) and stays an error.
+pub fn read_listed(store: &dyn WalStore, key: u64) -> Result<Option<Vec<u8>>, KoshaError> {
+    let error = match store.read(key) {
+        Ok(bytes) => return Ok(Some(bytes)),
+        Err(error) if is_not_found(&error) => error,
+        Err(error) => return Err(error),
+    };
+    let high = read_sequence(store)?;
+    if key > high {
+        return Err(KoshaError::NotFound(format!(
+            "{error}: vanished above the WAL reclamation high-water mark {high}, so it was \
+             not reclaimed; its records may be lost"
+        )));
+    }
+    println!("WAL object {key} was reclaimed after listing (sequence {high}): already consumed");
+    Ok(None)
 }
 
 impl WalWriter {
@@ -571,11 +631,7 @@ impl WalWriter {
             // subsequent writes.
             store.truncate_torn_tail(file, complete_len)?;
         }
-        let persisted = store
-            .read_meta("sequence")?
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
+        let persisted = read_sequence(store.as_ref())?;
         let mut high = persisted.max(recovered.high_lsn);
         let mut persisted = persisted;
         // Files that held nothing but records of deleted namespaces (a
@@ -1200,8 +1256,7 @@ impl WalWriter {
     fn read_conflicting(&self, key: u64) -> Result<Option<Vec<u8>>, KoshaError> {
         match self.store.read(key) {
             Ok(stored) => Ok(Some(stored)),
-            Err(KoshaError::NotFound(_)) => Ok(None),
-            Err(KoshaError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if is_not_found(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -1530,7 +1585,11 @@ fn recover_from(store: &dyn WalStore) -> Result<Recovered, KoshaError> {
     };
     let mut previous = 0u64;
     for (n, file) in files.iter().enumerate() {
-        let data = store.read(*file)?;
+        // A previous writer of the stream (a pod being replaced) may still
+        // be reclaiming: an object it deleted is already checkpointed.
+        let Some(data) = read_listed(store, *file)? else {
+            continue;
+        };
         let decoded = decode_frames(&data, *file)?;
         if decoded.torn {
             if n + 1 != files.len() {
