@@ -12179,6 +12179,8 @@ struct MetricPartial {
     /// The values themselves, kept only for `percentiles` (see
     /// [`MetricPartial::observe`]); `None` for every other metric.
     quantiles: Option<Box<quantile::QuantileState>>,
+    /// The distinct values, kept only for a `cardinality` sub-aggregation.
+    distinct: Option<std::collections::BTreeSet<String>>,
 }
 
 impl Default for MetricPartial {
@@ -12190,6 +12192,7 @@ impl Default for MetricPartial {
             max: f64::NEG_INFINITY,
             dates: 0,
             quantiles: None,
+            distinct: None,
         }
     }
 }
@@ -12236,6 +12239,11 @@ impl MetricPartial {
             self.quantiles
                 .get_or_insert_with(Default::default)
                 .merge(theirs);
+        }
+        if let Some(theirs) = &other.distinct {
+            self.distinct
+                .get_or_insert_with(Default::default)
+                .extend(theirs.iter().cloned());
         }
     }
 
@@ -12287,6 +12295,9 @@ impl MetricPartial {
     fn render_for(&self, agg: &Aggregation) -> Option<serde_json::Value> {
         match agg {
             Aggregation::Percentiles { percentiles } => Some(self.render_percentiles(percentiles)),
+            Aggregation::Cardinality { .. } => Some(serde_json::json!({
+                "value": self.distinct.as_ref().map_or(0, |d| d.len())
+            })),
             other => other.metric().map(|(kind, _)| self.render(kind)),
         }
     }
@@ -12715,6 +12726,22 @@ fn metric_sub_partials<'a>(
 ) -> Result<SubPartials<'a>, KoshaError> {
     let mut subs = Vec::new();
     for (name, sub) in agg.sub_aggregations().into_iter().flatten() {
+        if let Aggregation::Cardinality { cardinality } = sub {
+            // Exact, like the top-level `cardinality`: the distinct values
+            // per bucket, unioned across documents and segments.
+            let values = source_values(src, &cardinality.field, wanted)?;
+            let mut per_doc: HashMap<usize, MetricPartial> = HashMap::new();
+            for (wi, id) in &values.pairs {
+                per_doc
+                    .entry(*wi as usize)
+                    .or_default()
+                    .distinct
+                    .get_or_insert_with(Default::default)
+                    .insert(values.names[*id as usize].clone());
+            }
+            subs.push((name, per_doc));
+            continue;
+        }
         let Some((kind, field)) = sub.metric() else {
             continue;
         };
@@ -13339,7 +13366,23 @@ fn candidate_is_strictly_after_cursor(
                         .unwrap_or(std::cmp::Ordering::Equal)
                 }
                 "_id" => cand.doc_id.0.as_str().cmp(cursor.as_str()),
-                _ => candidate_sort_value(cand, field, sort_value_fields).compare_to_cursor(cursor),
+                _ => {
+                    let value = candidate_sort_value(cand, field, sort_value_fields);
+                    // An empty cursor value is a missing one. Missing values
+                    // sit together at one end, whatever the direction; two
+                    // missing values tie and fall through to the next key.
+                    let missing = matches!(value, SortValue::Missing);
+                    match (order.missing_first(), missing, cursor.is_empty()) {
+                        (_, true, true) => std::cmp::Ordering::Equal,
+                        (Some(first), true, false) => return !first,
+                        // A real empty string ties with an empty cursor.
+                        (Some(_), false, true) if matches!(value, SortValue::Text(t) if t.is_empty()) => {
+                            std::cmp::Ordering::Equal
+                        }
+                        (Some(first), false, true) => return first,
+                        _ => value.compare_to_cursor(cursor),
+                    }
+                }
             };
             // Interpret comparison in the field's sort direction: "greater"
             // means further along the result list.
@@ -13375,7 +13418,17 @@ fn compare_candidate_sort_keys(
                 _ => {
                     let a_val = candidate_sort_value(a, field, sort_value_fields);
                     let b_val = candidate_sort_value(b, field, sort_value_fields);
-                    a_val.compare(b_val)
+                    let a_missing = matches!(a_val, SortValue::Missing);
+                    let b_missing = matches!(b_val, SortValue::Missing);
+                    match order.missing_first() {
+                        Some(first) if a_missing != b_missing => {
+                            if a_missing == first {
+                                return std::cmp::Ordering::Less;
+                            }
+                            return std::cmp::Ordering::Greater;
+                        }
+                        _ => a_val.compare(b_val),
+                    }
                 }
             };
             let ord = if order.order == "desc" {
@@ -16540,6 +16593,7 @@ mod tests {
                 field.to_string(),
                 SortOrder {
                     order: order.into(),
+                    missing: None,
                 },
             )]),
         };
@@ -20849,6 +20903,7 @@ mod tests {
                     field.into(),
                     kosha_core::SortOrder {
                         order: "asc".into(),
+                        missing: None,
                     },
                 )]),
             }];
@@ -21042,6 +21097,7 @@ mod tests {
             "custodian".into(),
             SortOrder {
                 order: "asc".into(),
+                missing: None,
             },
         );
         let r = searcher
@@ -21158,6 +21214,7 @@ mod tests {
             "custodian".into(),
             SortOrder {
                 order: "asc".into(),
+                missing: None,
             },
         );
         let r = searcher
@@ -21248,6 +21305,7 @@ mod tests {
             "_id".into(),
             SortOrder {
                 order: "asc".into(),
+                missing: None,
             },
         );
 
@@ -29643,6 +29701,42 @@ mod metric_aggregation_tests {
         assert_eq!(many["p"]["values"]["100.0"], sorted[n - 1]);
         std::fs::remove_dir_all(one_root).unwrap();
         std::fs::remove_dir_all(many_root).unwrap();
+    }
+
+    #[test]
+    fn cardinality_under_terms_counts_distinct_values_per_bucket() {
+        // #718: exact, a document's list values each count, and a value seen
+        // in several documents of one bucket counts once.
+        let mut store = FilterStore::default();
+        store.string_fields.insert(
+            "s".into(),
+            vec![
+                (0, "a".into()),
+                (1, "a".into()),
+                (2, "b".into()),
+                (3, "a".into()),
+            ],
+        );
+        store.string_fields.insert(
+            "o".into(),
+            vec![(0, "x".into()), (1, "[x, y]".into()), (2, "z".into())],
+        );
+        let wanted: Vec<u32> = (0..4).collect();
+        let agg: Aggregation = serde_json::from_value(serde_json::json!({
+            "terms": {"field": "s"},
+            "aggs": {"c": {"cardinality": {"field": "o"}}}
+        }))
+        .unwrap();
+        agg.validate("t").unwrap();
+        let sub = &agg.sub_aggregations().unwrap()["c"];
+        let state = aggregate_matches(AggSource::Rows(&store), &wanted, &agg).unwrap();
+        let value = |key: &str| {
+            state.sub[&vec![key.to_string()]]["c"]
+                .render_for(sub)
+                .unwrap()
+        };
+        assert_eq!(value("a"), serde_json::json!({"value": 2}));
+        assert_eq!(value("b"), serde_json::json!({"value": 1}));
     }
 
     #[test]

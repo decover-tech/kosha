@@ -319,7 +319,7 @@ def test_msearch_per_item_errors_do_not_fail_the_call(monkeypatch):
     result = client.msearch(
         body=[
             {"index": "products"},
-            {"query": {"fuzzy": {"title": "shoe"}}},  # Kosha cannot express it
+            {"query": {"more_like_this": {"like": "shoe"}}},  # Kosha cannot express it
             {"index": "orders"},
             {"query": {"match": {"title": "order"}}},  # server error
             {"index": "products"},
@@ -332,7 +332,7 @@ def test_msearch_per_item_errors_do_not_fail_the_call(monkeypatch):
     )
     statuses = [r["status"] for r in result["responses"]]
     assert statuses == [400, 500, 400, 200, 200]
-    assert "fuzzy" in result["responses"][0]["error"]["reason"]
+    assert "more_like_this" in result["responses"][0]["error"]["reason"]
     assert result["responses"][0]["error"]["type"] == "kosha_request_error"
     assert "segment unavailable" in result["responses"][1]["error"]["reason"]
     assert result["responses"][2]["error"]["type"] == "illegal_argument_exception"

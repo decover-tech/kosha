@@ -23968,6 +23968,7 @@ mod tests {
                 "chunkIndex".to_string(),
                 kosha_core::SortOrder {
                     order: "asc".to_string(),
+                    missing: None,
                 },
             )]),
         }];
@@ -24005,6 +24006,7 @@ mod tests {
                 "chunkIndex".to_string(),
                 kosha_core::SortOrder {
                     order: "asc".to_string(),
+                    missing: None,
                 },
             )]),
         }];

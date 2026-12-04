@@ -340,8 +340,14 @@ def check_live(case: Dict, translated: Dict, live: Live) -> str:
         _require((total or 0) >= expect["min_hits"], "total_hits %s, want at least %s" % (total, expect["min_hits"]))
     if "max_hits" in expect:
         _require((total or 0) <= expect["max_hits"], "total_hits %s, want at most %s" % (total, expect["max_hits"]))
+    shaped = out
+    _, context = KoshaClient._translate_search(json.loads(json.dumps(case["es_body"])))
+    if context.get("top_hits"):
+        # top_hits runs in the client, as further searches: check the
+        # OpenSearch-shaped response it builds.
+        shaped = live.client().search(index=live.kosha.ns, body=json.loads(json.dumps(case["es_body"])))
     for path in expect.get("response_nonempty") or []:
-        got = _get(out, path)
+        got = _get(shaped, path)
         _require(got is not _MISSING and got not in (None, [], {}), "response %s is empty or missing" % path)
     for path, n in (expect.get("response_len") or {}).items():
         got = _get(out, path)
@@ -520,12 +526,17 @@ def api_bulk(ctx: ApiContext) -> str:
         body += [{"index": {"_id": "b%d" % i}}, {"title": "bulk %d" % i, "status": "open"}]
     body += [{"update": {"_id": "b0"}}, {"doc": {"status": "closed"}}]
     body += [{"delete": {"_id": "b1"}}]
+    body += [{"update": {"_id": "b2"}}, {"script": {"source": "ctx._source.status = 'x'"}, "upsert": {"status": "x"}}]
     out = ctx.client.bulk(body=body, index=ns, refresh=True)
     errors = [item for item in out["items"] if "delete" in item]
     _require(out["errors"] is True and len(errors) == 1 and errors[0]["delete"]["status"] == 501, "bulk items %s" % out["items"])
+    scripted = [item["update"] for item in out["items"] if item.get("update", {}).get("status") == 400]
+    _require(len(scripted) == 1 and "script" in scripted[0]["error"]["reason"], "scripted update item %s" % out["items"])
     _require(_count(ctx.client, ns) == 5, "bulk did not index 5 documents (the delete must not apply)")
     _require(_count(ctx.client, ns, {"term": {"status": "closed"}}) == 1, "bulk update did not merge")
-    return "index + update applied; delete item has status 501"
+    got = ctx.client.get(index=ns, id="b2")["_source"]
+    _require("script" not in got and "upsert" not in got and got.get("status") == "open", "scripted update wrote %s" % got)
+    return "index + update applied; delete item 501; scripted update item 400, nothing written"
 
 
 def api_get(ctx: ApiContext) -> str:
@@ -550,10 +561,10 @@ def api_count(ctx: ApiContext) -> str:
     _require(_count(ctx.client, ns) == 6, "count of all is not 6")
     _require(_count(ctx.client, ns, {"term": {"status": "open"}}) == 3, "count with a query is not 3")
     bare = ctx.client.count(index=ns)["count"]
-    _require(bare == 0, "count without a query is %s; the divergence no longer holds, update the case" % bare)
+    _require(bare == 6, "count without a query is %s, want 6" % bare)
     every = _count(ctx.client, ns, {"bool": {"filter": [{"match_all": {}}]}})
     _require(every == 6, "count with a match_all filter is %s, want 6" % every)
-    return "exact with a query; 0 without one"
+    return "exact, with or without a query"
 
 
 def api_msearch(ctx: ApiContext) -> str:
@@ -561,7 +572,7 @@ def api_msearch(ctx: ApiContext) -> str:
     ctx.client.index(index=ns, id="m1", body={"title": "alpha", "status": "open"}, refresh=True)
     out = ctx.client.msearch(
         index=ns,
-        body=[{}, {"query": {"match": {"title": "alpha"}}}, {}, {"query": {"fuzzy": {"title": "alpha"}}}],
+        body=[{}, {"query": {"match": {"title": "alpha"}}}, {}, {"query": {"more_like_this": {"like": "alpha"}}}],
     )
     statuses = [r["status"] for r in out["responses"]]
     _require(statuses == [200, 400], "msearch statuses %s" % statuses)
@@ -585,7 +596,12 @@ def api_update(ctx: ApiContext) -> str:
     ctx.client.indices.refresh(ns)
     got = ctx.client.get(index=ns, id="u1")["_source"]
     _require(got.get("status") == "closed" and got.get("title") == "keep me", "after update: %s" % got)
-    return "partial doc merged"
+    try:
+        ctx.client.update(index=ns, id="u1", body={"script": {"source": "ctx._source.status = 'x'"}, "upsert": {}})
+        raise CaseFailed("a scripted update was not refused")
+    except KoshaRequestError as e:
+        _require(e.status_code == 400, "a scripted update answered %s" % e.status_code)
+    return "partial doc merged; script / upsert refused"
 
 
 def api_delete_by_query(ctx: ApiContext) -> str:

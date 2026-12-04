@@ -7,7 +7,7 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
-## [1.7.0]
+## [1.8.0]
 
 ### Added
 
@@ -34,6 +34,20 @@ Sections: Added, Changed, Deprecated, Removed.
 
 - `documents` on `IndexDocumentsRequest` is no longer required; it is
   required unless `columns` is given.
+
+## [1.7.0]
+
+Phase T OpenSearch application compatibility.
+
+### Added
+
+- `contains_tokens` takes `text` (analyzed with the field's analyzer per
+  segment, instead of pre-split `tokens`) and `minimum_should_match`;
+  `contains_token_sequence` takes `text` and `slop` (#715).
+- `rank_by` composite `filter` clauses may have weight `0` (#715).
+- The `ids` filter clause, `{"ids": {"values": [...]}}`, matching document
+  ids (#720).
+- `missing: "_first" | "_last"` on a sort field (#720).
 
 ## [1.6.0]
 

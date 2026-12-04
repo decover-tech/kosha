@@ -210,7 +210,9 @@ pub fn evaluate_filter_columns(
         FilterClause::MatchAll { .. } => DocSet::full(doc_count),
         // `SegmentReader::evaluate_filter` answers these from postings and
         // never hands them to the column evaluator.
-        FilterClause::ContainsTokens { .. } | FilterClause::ContainsTokenSequence { .. } => {
+        FilterClause::ContainsTokens { .. }
+        | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Ids { .. } => {
             return Err(KoshaError::InvalidQuery(
                 kosha_core::docset::TOKEN_CLAUSE_NEEDS_POSTINGS.to_string(),
             ))

@@ -219,6 +219,8 @@ pub fn evaluate_filter(clause: &FilterClause, store: &FilterStore, doc_count: u3
         }
         FilterClause::Bool { bool: b } => evaluate_bool(b, store, doc_count),
         FilterClause::MatchAll { .. } => DocSet::full(doc_count),
+        // Refused by `check_filter`: only a segment reader knows its ids.
+        FilterClause::Ids { .. } => DocSet::empty(doc_count),
         FilterClause::Exists { exists } => {
             let mut set = DocSet::empty(doc_count);
             let field = exists.field.as_str();
@@ -336,9 +338,9 @@ pub fn check_filter(clause: &FilterClause, store: &FilterStore) -> Result<(), St
         | FilterClause::MatchAll { .. }
         | FilterClause::Exists { .. }
         | FilterClause::GeoDistance { .. } => Ok(()),
-        FilterClause::ContainsTokens { .. } | FilterClause::ContainsTokenSequence { .. } => {
-            Err(TOKEN_CLAUSE_NEEDS_POSTINGS.to_string())
-        }
+        FilterClause::ContainsTokens { .. }
+        | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Ids { .. } => Err(TOKEN_CLAUSE_NEEDS_POSTINGS.to_string()),
     }
 }
 
