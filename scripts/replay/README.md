@@ -6,7 +6,7 @@ the same documents, through stock `opensearch-py` (Kosha on its
 `rejected` (Kosha refused it with a 400).
 
 ```bash
-docker run -d -p 9200:9200 -e discovery.type=single-node \
+docker run -d -p 127.0.0.1:9200:9200 -e discovery.type=single-node \
   -e DISABLE_SECURITY_PLUGIN=true -e DISABLE_INSTALL_DEMO_CONFIG=true \
   public.ecr.aws/opensearchproject/opensearch:2.18.0
 cargo build -p kosha-server
