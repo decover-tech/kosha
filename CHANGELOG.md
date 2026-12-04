@@ -6,6 +6,171 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.5.3] - 2026-12-03
+
+Fixes for writes to a namespace that indexer pods are compacting. The HTTP API
+contract is unchanged (1.5.0).
+
+### Ingest
+
+- When a writer adopts a manifest that an indexer compacted, its id index no
+  longer fails on segments it doesn't hold locally (`409`/`500 segment not
+  found: …-compact-…`) (#830).
+- The id index catches up from each new segment's id files only
+  (`footer.json`, `doc_store.offsets`, `_COMMIT`), not the whole segment.
+  The fetch happens outside the namespace's write lock, and the index is
+  updated incrementally: merged-away segments are dropped and only new ones
+  are read. Previously, writes to a busy namespace queued behind a
+  full-segment download after every compaction, tens of seconds each (#832).
+- New `id_index` stage in `kosha_write_stage_seconds`: the time a write spends
+  catching the id index up (#832).
+
+### Upgrading from 0.5.2
+
+- No migration. A segment without `doc_store.offsets` falls back to a full
+  download, as before.
+
+## [0.5.2] - 2026-12-02
+
+Fix for segments that could not be loaded once they held more than 1,000
+files. The HTTP API contract is unchanged (1.5.0).
+
+### Storage
+
+- S3 file listings now follow ListObjectsV2 continuation tokens. A segment
+  collects one deletion generation (`deletes-*.roaring`) per upsert batch that
+  tombstones its rows. Past 1,000 files the rest of the listing was dropped,
+  and every write and search on the namespace failed with `503
+  hydration_failed` ("could not load N segment(s) from storage") (#802).
+
+### Deploy
+
+- `k8s/4pc`: cache and hydration limits (#826).
+
+### Upgrading from 0.5.1
+
+- No migration.
+
+## [0.5.1] - 2026-12-02
+
+Ingest memory and cold starts for large namespaces (#785). The HTTP API
+contract is unchanged (1.5.0).
+
+### Ingest
+
+- The per-namespace document-id index is 3.5-3.8x smaller: each segment id is
+  stored once and referred to by number, and the common single-location case
+  is kept inline (~77-91 bytes per id, was ~300). A 62M-document namespace
+  needs ~5 GB instead of ~18 GB (#800).
+- Write paths that clone a namespace's write state no longer copy the whole id
+  index while holding the namespace's locks; it is shared (#800).
+- After a restart, building a namespace's id index no longer starts over
+  whenever a new segment is published meanwhile. It adds the new segments and
+  rebuilds only if a covered segment was removed, and reads segments on up to
+  8 threads. Busy namespaces with hundreds of segments could stall for minutes
+  before (#800).
+
+### Deploy
+
+- `k8s/prod`: ingest flushes at 50,000 documents / 30 s (#798), and is sized
+  for a 64 GiB node: requests 2 CPU / 32Gi, limits 6 CPU / 48Gi (#799).
+
+### Upgrading from 0.5.0
+
+- No migration. `k8s/prod` now requests 32Gi for ingest, so the ingest node
+  needs 64 GiB (e.g. `i4i.2xlarge`).
+
+## [0.5.0] - 2026-12-02
+
+Follow-ups to 0.4.0's bulk-load write path (#785), and a fix for writers
+wedged by compaction. The HTTP API contract is unchanged (1.5.0).
+
+### Bulk-load write path
+
+- With flush workers running, a write no longer waits on a publication it did
+  not cause. A write whose namespace's manifest moved during the write
+  without the write flushing (a worker's flush landing meanwhile, or a segment
+  rewrite on an id collision) used to publish and wait on the namespace's
+  publication lock; in a local bulk-load bench such writes took 7.4 s. It now
+  queues the namespace for a worker and returns once its records are durable
+  in the WAL (#788).
+- At most one worker flushes a namespace at a time. A namespace queued again
+  during its flush waits for that flush, then gets one more pass, instead of
+  a second worker flushing and publishing it concurrently (#788).
+- The worker publishes such a manifest without flushing the buffer, and a
+  namespace's first write publishes before it answers. Without this, #788
+  flushed every new namespace's buffer before its flush trigger (#795).
+
+### Writes and compaction
+
+- A writer whose unpublished deletes (from upserts replacing existing ids) sat
+  on a segment that compaction then retired no longer stays wedged on
+  `409 write_conflict`. The manifest rebase now moves those deletes, by
+  document id, onto the compacted segment instead of aborting on every retry
+  (#796).
+
+### Observability
+
+- `kosha_flush_queue_depth`: namespaces waiting for a background flush worker
+  (#788).
+- `scripts/bench/bulkload/` counts retried 409 write conflicts separately from
+  errors (#788).
+
+### Upgrading from 0.4.0
+
+- No migration and no new settings.
+
+## [0.4.0] - 2026-12-02
+
+Ingest throughput and memory for bulk loads on an S3 WAL (#785): six PRs since
+0.3.0. The HTTP API contract is 1.5.0 (additive: an `ingest` block in
+`GET /v1/namespaces/{ns}/stats`).
+
+### Bulk-load write path
+
+- Flush and manifest publication moved off the write request onto background
+  workers (`KOSHA_FLUSH_WORKERS`, default 4). A write returns once its record
+  is durable in the WAL, so concurrent writers to one namespace no longer queue
+  behind each other's publications. A namespace holding twice its flush
+  trigger is still flushed by the write, as backpressure (#790).
+- Concurrent writes to one namespace share S3 WAL PUTs, and a flush now also
+  triggers on buffered bytes (`KOSHA_FLUSH_BYTES`, default 64 MiB), so
+  large-vector and small text documents both cut sensibly sized segments (#790).
+- `docs/configuration.md` gains recommended settings for bulk loads on an S3
+  WAL (#790).
+
+### Ingest memory
+
+- The server now uses jemalloc with background purging. Under sustained
+  multi-threaded writes, glibc malloc kept freed request and flush buffers in
+  per-thread arenas and never returned them, so ingest memory grew with write
+  volume and stayed high when idle. A local reproduction went from 1,465 MiB
+  to about 150–210 MiB idle. Tune with `_RJEM_MALLOC_CONF` (#789).
+
+### Observability
+
+- Write-path metrics: `kosha_write_stage_seconds{stage}` (hydrate, lock_wait,
+  wal_append, flush, publish, total), WAL group size and PUT time, flush and
+  publication timings, and `kosha_segments` / `kosha_namespace_segments_max`
+  (per namespace with `KOSHA_METRICS_NAMESPACE_LABELS=on`) (#786).
+- Memory: `kosha_process_resident_bytes`, `kosha_process_resident_anon_bytes`
+  and `kosha_allocator_bytes{state}` (#789).
+- `scripts/bench/bulkload/` reproduces a production-shaped backfill (#786).
+
+### Deploy
+
+- `k8s/prod` keeps the ingest flush settings (5,000 docs / 5 s) and the
+  indexer HPA floor of 4 (#791).
+- `k8s/4pc` overlay for a client cluster's backend cell and a gated, manual
+  `deploy-4pc` job (#783, #784).
+
+### Upgrading from 0.3.0
+
+- No migration. Flushes now run on `KOSHA_FLUSH_WORKERS` background threads by
+  default; set it to `0` for the old flush-on-write behaviour.
+- Expect a lower resident set on writer pods: memory freed by the server now
+  goes back to the OS.
+
 ## [0.3.0] - 2026-11-30
 
 42 PRs since 0.2.0: the hosted SaaS cell (getkosha.dev) with self-service

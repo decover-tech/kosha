@@ -97,6 +97,15 @@ rayon = { workspace = true }
 # cache range to disk without waiting, and `syncfs` before the pod reports
 # ready. Safe syscall wrappers (this workspace forbids unsafe code); already
 # in the dependency tree through `tempfile`.
+# The global allocator (#785). Under sustained bulk writes, glibc malloc
+# kept the memory of freed write batches and flush buffers in its per-thread
+# arenas: an ingest pod grew ~40 KB per written row and never shrank, even
+# idle. jemalloc returns freed pages to the OS on a decay timer (with its
+# background purge thread), and its stats feed `kosha_allocator_*_bytes`.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.6"
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 
