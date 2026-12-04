@@ -17,7 +17,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use serde_json::Value;
 
@@ -105,19 +105,77 @@ struct ListObj {
     set: bool,
 }
 
-fn list(items: Vec<Val>, set: bool) -> Val {
-    let mut obj = ListObj {
-        items: Vec::new(),
-        set,
-    };
-    for i in items {
-        obj.push(i);
-    }
-    Val::List(Rc::new(RefCell::new(obj)))
+type MapEntries = Vec<(String, Val)>;
+
+#[derive(Default)]
+struct Containers {
+    lists: Vec<Weak<RefCell<ListObj>>>,
+    maps: Vec<Weak<RefCell<MapEntries>>>,
 }
 
-fn map(entries: Vec<(String, Val)>) -> Val {
-    Val::Map(Rc::new(RefCell::new(entries)))
+impl Containers {
+    fn list(&mut self, items: Vec<Val>, set: bool) -> Val {
+        let mut obj = ListObj {
+            items: Vec::new(),
+            set,
+        };
+        for i in items {
+            obj.push(i);
+        }
+        let rc = Rc::new(RefCell::new(obj));
+        self.lists.push(Rc::downgrade(&rc));
+        Val::List(rc)
+    }
+
+    fn map(&mut self, entries: Vec<(String, Val)>) -> Val {
+        let rc = Rc::new(RefCell::new(entries));
+        self.maps.push(Rc::downgrade(&rc));
+        Val::Map(rc)
+    }
+
+    fn import_json(&mut self, v: &Value) -> Val {
+        match v {
+            Value::Null => Val::Null,
+            Value::Bool(b) => Val::Bool(*b),
+            Value::Number(n) => match n.as_i64() {
+                Some(i) => Val::Int(i),
+                None => Val::Float(n.as_f64().unwrap_or(f64::NAN)),
+            },
+            Value::String(s) => Val::Str(s.as_str().into()),
+            Value::Array(items) => {
+                let items = items.iter().map(|i| self.import_json(i)).collect();
+                self.list(items, false)
+            }
+            Value::Object(m) => {
+                let entries = m
+                    .iter()
+                    .map(|(k, v)| (k.clone(), self.import_json(v)))
+                    .collect();
+                self.map(entries)
+            }
+        }
+    }
+}
+
+impl Drop for Containers {
+    fn drop(&mut self) {
+        // Break any reference cycles created by scripts (e.g. `a.add(a)` or
+        // `m.put('self', m)`) so cyclic Rc containers are freed when execution ends.
+        for weak in self.lists.drain(..) {
+            if let Some(rc) = weak.upgrade() {
+                if let Ok(mut b) = rc.try_borrow_mut() {
+                    b.items.clear();
+                }
+            }
+        }
+        for weak in self.maps.drain(..) {
+            if let Some(rc) = weak.upgrade() {
+                if let Ok(mut b) = rc.try_borrow_mut() {
+                    b.clear();
+                }
+            }
+        }
+    }
 }
 
 impl ListObj {
@@ -142,20 +200,6 @@ fn type_name(v: &Val) -> &'static str {
         Val::Map(_) => "Map",
         Val::Lambda(_) => "lambda",
         Val::Class(_) => "class",
-    }
-}
-
-fn from_json(v: &Value) -> Val {
-    match v {
-        Value::Null => Val::Null,
-        Value::Bool(b) => Val::Bool(*b),
-        Value::Number(n) => match n.as_i64() {
-            Some(i) => Val::Int(i),
-            None => Val::Float(n.as_f64().unwrap_or(f64::NAN)),
-        },
-        Value::String(s) => Val::Str(s.as_str().into()),
-        Value::Array(items) => list(items.iter().map(from_json).collect(), false),
-        Value::Object(m) => map(m.iter().map(|(k, v)| (k.clone(), from_json(v))).collect()),
     }
 }
 
@@ -1027,6 +1071,7 @@ enum Flow {
 struct Exec {
     scopes: Vec<HashMap<String, Val>>,
     steps: u64,
+    containers: Containers,
 }
 
 type RResult<T> = Result<T, String>;
@@ -1035,41 +1080,48 @@ impl Script {
     /// Run the script on a document. `op` is the starting `ctx.op` (`index`
     /// for an update, `create` for a scripted upsert's insert).
     pub fn execute(&self, id: &str, source: &Value, params: &Value, op: &str) -> RResult<Outcome> {
-        let ctx = map(vec![
-            ("_source".into(), from_json(source)),
+        let mut exec = Exec {
+            scopes: Vec::new(),
+            steps: 0,
+            containers: Containers::default(),
+        };
+        let source_val = exec.containers.import_json(source);
+        let ctx = exec.containers.map(vec![
+            ("_source".into(), source_val),
             ("op".into(), Val::Str(op.into())),
             ("_id".into(), Val::Str(id.into())),
         ]);
+        let params_val = exec.containers.import_json(params);
         let mut globals = HashMap::new();
         globals.insert("ctx".to_string(), ctx.clone());
-        globals.insert("params".to_string(), from_json(params));
-        let mut exec = Exec {
-            scopes: vec![globals],
-            steps: 0,
-        };
+        globals.insert("params".to_string(), params_val);
+        exec.scopes.push(globals);
         exec.block(&self.body)?;
         let Val::Map(ctx) = ctx else { unreachable!() };
-        let ctx = ctx.borrow();
-        let source = match map_get(&ctx, "_source") {
-            Some(v @ Val::Map(_)) => to_json(&v)?,
-            Some(other) => {
+        let outcome = {
+            let ctx = ctx.borrow();
+            let source = match map_get(&ctx, "_source") {
+                Some(v @ Val::Map(_)) => to_json(&v)?,
+                Some(other) => {
+                    return Err(format!(
+                        "ctx._source must stay a map, not a {}",
+                        type_name(&other)
+                    ))
+                }
+                None => return Err("ctx._source was removed".into()),
+            };
+            let op = match map_get(&ctx, "op") {
+                Some(Val::Str(s)) => s.to_string(),
+                _ => return Err("ctx.op must be a string".into()),
+            };
+            if !["index", "create", "noop", "none", "delete"].contains(&op.as_str()) {
                 return Err(format!(
-                    "ctx._source must stay a map, not a {}",
-                    type_name(&other)
-                ))
+                    "ctx.op '{op}' is not one of index, noop, none, delete"
+                ));
             }
-            None => return Err("ctx._source was removed".into()),
+            Outcome { source, op }
         };
-        let op = match map_get(&ctx, "op") {
-            Some(Val::Str(s)) => s.to_string(),
-            _ => return Err("ctx.op must be a string".into()),
-        };
-        if !["index", "create", "noop", "none", "delete"].contains(&op.as_str()) {
-            return Err(format!(
-                "ctx.op '{op}' is not one of index, noop, none, delete"
-            ));
-        }
-        Ok(Outcome { source, op })
+        Ok(outcome)
     }
 }
 
@@ -1353,7 +1405,7 @@ impl Exec {
             }
             Expr::ListLit(items) => {
                 let items = items.iter().map(|i| self.eval(i)).collect::<RResult<_>>()?;
-                list(items, false)
+                self.containers.list(items, false)
             }
             Expr::MapLit(entries) => {
                 let mut out = Vec::new();
@@ -1362,7 +1414,7 @@ impl Exec {
                     let v = self.eval(v)?;
                     map_put(&mut out, k, v);
                 }
-                map(out)
+                self.containers.map(out)
             }
             Expr::New(class, args) => {
                 let args = args
@@ -1372,13 +1424,17 @@ impl Exec {
                 self.charge(args.iter().map(size).sum())?;
                 let set = class.ends_with("Set");
                 match (class.as_str(), args.as_slice()) {
-                    ("HashMap" | "LinkedHashMap", []) => map(Vec::new()),
-                    ("HashMap" | "LinkedHashMap", [Val::Map(m)]) => map(m.borrow().clone()),
-                    (_, []) if !class.ends_with("Map") => list(Vec::new(), set),
-                    (_, [Val::List(l)]) if !class.ends_with("Map") => {
-                        list(l.borrow().items.clone(), set)
+                    ("HashMap" | "LinkedHashMap", []) => self.containers.map(Vec::new()),
+                    ("HashMap" | "LinkedHashMap", [Val::Map(m)]) => {
+                        self.containers.map(m.borrow().clone())
                     }
-                    (_, [Val::Int(_)]) if !class.ends_with("Map") => list(Vec::new(), set),
+                    (_, []) if !class.ends_with("Map") => self.containers.list(Vec::new(), set),
+                    (_, [Val::List(l)]) if !class.ends_with("Map") => {
+                        self.containers.list(l.borrow().items.clone(), set)
+                    }
+                    (_, [Val::Int(_)]) if !class.ends_with("Map") => {
+                        self.containers.list(Vec::new(), set)
+                    }
                     _ => return Err(format!("unsupported arguments to `new {class}`")),
                 }
             }
@@ -1450,9 +1506,8 @@ impl Exec {
         Ok(match recv {
             Val::Null => return Err(format!("cannot call `{name}` on null")),
             Val::Class(class) => return static_call(class, name, &args),
-            Val::Str(ref s) => {
-                string_method(s, name, &args).unwrap_or_else(|| unsupported(&recv))?
-            }
+            Val::Str(ref s) => string_method(s, name, &args, &mut self.containers)
+                .unwrap_or_else(|| unsupported(&recv))?,
             Val::List(ref l) => {
                 let is_set = l.borrow().set;
                 match (name, args.as_slice()) {
@@ -1552,8 +1607,8 @@ impl Exec {
                         Val::Null
                     }
                     // Streams are evaluated eagerly as lists.
-                    ("stream", []) => list(l.borrow().items.clone(), false),
-                    ("distinct", []) => list(l.borrow().items.clone(), true),
+                    ("stream", []) => self.containers.list(l.borrow().items.clone(), false),
+                    ("distinct", []) => self.containers.list(l.borrow().items.clone(), true),
                     ("filter", [f]) => {
                         let items = l.borrow().items.clone();
                         let mut out = Vec::new();
@@ -1562,7 +1617,7 @@ impl Exec {
                                 out.push(i);
                             }
                         }
-                        list(out, false)
+                        self.containers.list(out, false)
                     }
                     ("map", [f]) => {
                         let items = l.borrow().items.clone();
@@ -1570,7 +1625,7 @@ impl Exec {
                             .into_iter()
                             .map(|i| self.call_lambda(f, i))
                             .collect::<RResult<_>>()?;
-                        list(out, false)
+                        self.containers.list(out, false)
                     }
                     ("anyMatch" | "allMatch" | "noneMatch", [f]) => {
                         let items = l.borrow().items.clone();
@@ -1587,10 +1642,10 @@ impl Exec {
                             _ => !any,
                         })
                     }
-                    ("collect", [Val::Str(kind)]) => {
-                        list(l.borrow().items.clone(), kind.as_ref() == "set")
-                    }
-                    ("toList", []) => list(l.borrow().items.clone(), false),
+                    ("collect", [Val::Str(kind)]) => self
+                        .containers
+                        .list(l.borrow().items.clone(), kind.as_ref() == "set"),
+                    ("toList", []) => self.containers.list(l.borrow().items.clone(), false),
                     ("join", [Val::Str(sep)]) => Val::Str(
                         l.borrow()
                             .items
@@ -1634,14 +1689,16 @@ impl Exec {
                         None => Val::Null,
                     }
                 }
-                ("keySet", []) => list(
+                ("keySet", []) => self.containers.list(
                     m.borrow()
                         .iter()
                         .map(|(k, _)| Val::Str(k.as_str().into()))
                         .collect(),
                     true,
                 ),
-                ("values", []) => list(m.borrow().iter().map(|(_, v)| v.clone()).collect(), false),
+                ("values", []) => self
+                    .containers
+                    .list(m.borrow().iter().map(|(_, v)| v.clone()).collect(), false),
                 ("size", []) => Val::Int(m.borrow().len() as i64),
                 ("isEmpty", []) => Val::Bool(m.borrow().is_empty()),
                 ("clear", []) => {
@@ -1677,7 +1734,12 @@ fn list_index(i: &Val, len: usize) -> RResult<usize> {
     }
 }
 
-fn string_method(s: &str, name: &str, args: &[Val]) -> Option<RResult<Val>> {
+fn string_method(
+    s: &str,
+    name: &str,
+    args: &[Val],
+    containers: &mut Containers,
+) -> Option<RResult<Val>> {
     let chars: Vec<char> = s.chars().collect();
     let substring = |from: i64, to: i64| -> RResult<Val> {
         if from < 0 || to < from || to as usize > chars.len() {
@@ -1718,10 +1780,9 @@ fn string_method(s: &str, name: &str, args: &[Val]) -> Option<RResult<Val>> {
         ("equalsIgnoreCase", [Val::Str(o)]) => Ok(Val::Bool(s.to_lowercase() == o.to_lowercase())),
         ("concat", [Val::Str(o)]) => Ok(Val::Str(format!("{s}{o}").into())),
         ("charAt", [Val::Int(i)]) => substring(*i, i.saturating_add(1)),
-        ("splitOnToken", [Val::Str(t)]) if !t.is_empty() => Ok(list(
-            s.split(&**t).map(|p| Val::Str(p.into())).collect(),
-            false,
-        )),
+        ("splitOnToken", [Val::Str(t)]) if !t.is_empty() => {
+            Ok(containers.list(s.split(&**t).map(|p| Val::Str(p.into())).collect(), false))
+        }
         _ => return None,
     })
 }
@@ -2048,5 +2109,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.source, json!({ "deep": deep, "n": 1 }));
+    }
+
+    #[test]
+    fn cyclic_containers_are_freed_on_drop() {
+        let weak_list;
+        let weak_map;
+        {
+            let mut containers = Containers::default();
+            let Val::List(a) = containers.list(Vec::new(), false) else {
+                unreachable!()
+            };
+            a.borrow_mut().push(Val::List(Rc::clone(&a)));
+            weak_list = Rc::downgrade(&a);
+
+            let Val::Map(m) = containers.map(Vec::new()) else {
+                unreachable!()
+            };
+            m.borrow_mut()
+                .push(("self".into(), Val::Map(Rc::clone(&m))));
+            weak_map = Rc::downgrade(&m);
+        }
+        assert!(weak_list.upgrade().is_none());
+        assert!(weak_map.upgrade().is_none());
+
+        // End-to-end through Script::execute (both local cycle and ctx._source cycle).
+        let out = run(
+            "def a = []; a.add(a); ctx._source.ok = true",
+            json!({}),
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(out.source, json!({"ok": true}));
+        let err = run(
+            "def m = [:]; m.put('self', m); ctx._source.m = m",
+            json!({}),
+            json!({}),
+        )
+        .unwrap_err();
+        assert!(err.contains("nested deeper"), "{err}");
     }
 }
