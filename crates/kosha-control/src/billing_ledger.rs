@@ -770,7 +770,6 @@ mod pg {
     use super::{BillingLedger, NoticeRecord, PaymentFailure, PaymentMethodRecord};
     use crate::billing::{PlanChange, PlanHistory};
     use kosha_core::KoshaError;
-    use std::time::Duration;
 
     fn control_plane_error(e: sqlx::Error) -> KoshaError {
         KoshaError::ControlPlane(e.to_string())
@@ -788,40 +787,29 @@ mod pg {
         u32::try_from(value).unwrap_or(0)
     }
 
-    /// The tables of migration 011 behind their own small pool, like the
-    /// billing store.
+    /// The tables of migration 011, on the process's shared pool
+    /// (`pg_pool`) like the billing store.
     pub struct PgBillingLedger {
-        pool: sqlx::PgPool,
-        rt: tokio::runtime::Runtime,
+        pg: std::sync::Arc<crate::pg_pool::PgPools>,
     }
 
     impl PgBillingLedger {
-        /// A ledger that connects on first use. Assumes the tables exist:
-        /// `PgStore::new` applies migration 011 at startup.
+        /// A ledger on the process's shared pool (`pg_pool`), which
+        /// connects on first use. Assumes the tables exist: `PgStore::new`
+        /// applies migration 011 at startup.
         pub fn new(database_url: &str) -> Result<Self, String> {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
-            let pool = {
-                let _guard = rt.enter();
-                sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(2)
-                    .acquire_timeout(Duration::from_secs(5))
-                    .connect_lazy(database_url)
-                    .map_err(|e| format!("invalid postgres url: {e}"))?
-            };
-            Ok(Self { pool, rt })
+            Ok(Self {
+                pg: crate::pg_pool::shared(database_url)?,
+            })
         }
 
         fn execute(
             &self,
             query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
         ) -> Result<u64, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 Ok(query
-                    .execute(&self.pool)
+                    .execute(&self.pg.pool)
                     .await
                     .map_err(control_plane_error)?
                     .rows_affected())
@@ -849,7 +837,7 @@ mod pg {
             from_ms: u64,
             to_ms: u64,
         ) -> Result<Vec<PlanChange>, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let rows: Vec<ChangeRow> = sqlx::query_as(
                     "SELECT tenant_id, changed_at_ms, from_plan, to_plan, source \
                      FROM kosha.billing_plan_changes \
@@ -859,7 +847,7 @@ mod pg {
                 .bind(tenant)
                 .bind(to_i64(from_ms))
                 .bind(to_i64(to_ms))
-                .fetch_all(&self.pool)
+                .fetch_all(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(rows
@@ -1001,7 +989,7 @@ mod pg {
         }
 
         fn payment_failures(&self) -> Result<Vec<PaymentFailure>, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let rows: Vec<FailureRow> = sqlx::query_as(
                     "SELECT f.invoice_id, f.tenant_id, f.failures, f.first_failed_at_ms, \
                             f.last_failed_at_ms, f.retries, f.last_retry_at_ms, f.last_reason \
@@ -1009,7 +997,7 @@ mod pg {
                      JOIN kosha.billing_invoices i ON i.invoice_id = f.invoice_id \
                      WHERE i.status = 'open' ORDER BY f.invoice_id",
                 )
-                .fetch_all(&self.pool)
+                .fetch_all(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(rows
@@ -1056,13 +1044,13 @@ mod pg {
         }
 
         fn notices(&self, since_ms: u64) -> Result<Vec<NoticeRecord>, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let rows: Vec<NoticeRow> = sqlx::query_as(
                     "SELECT notice_id, tenant_id, invoice_id, kind, sent_at_ms \
                      FROM kosha.billing_notices WHERE sent_at_ms >= $1 ORDER BY notice_id",
                 )
                 .bind(to_i64(since_ms))
-                .fetch_all(&self.pool)
+                .fetch_all(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(rows
@@ -1100,13 +1088,13 @@ mod pg {
         }
 
         fn payment_method(&self, tenant: &str) -> Result<Option<PaymentMethodRecord>, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let row: Option<(String, Option<String>, i64)> = sqlx::query_as(
                     "SELECT tenant_id, payment_method, updated_at_ms \
                      FROM kosha.billing_payment_methods WHERE tenant_id = $1",
                 )
                 .bind(tenant)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(row.map(|(tenant, payment_method, at)| PaymentMethodRecord {
@@ -1118,11 +1106,11 @@ mod pg {
         }
 
         fn job_done(&self, job: &str) -> Result<bool, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let row: Option<(String,)> =
                     sqlx::query_as("SELECT job FROM kosha.billing_jobs WHERE job = $1")
                         .bind(job)
-                        .fetch_optional(&self.pool)
+                        .fetch_optional(&self.pg.pool)
                         .await
                         .map_err(control_plane_error)?;
                 Ok(row.is_some())

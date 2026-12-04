@@ -7,12 +7,13 @@
 //! ([`PgStore`](crate::PgStore)'s `compare_and_swap_manifest_fenced`,
 //! which reads the row `FOR SHARE` in the CAS transaction).
 //!
-//! Like [`HydrationLeaseStore`](crate::HydrationLeaseStore), the server's
-//! renewal thread uses its own small pool, [`PgWriterLeaseStore`], rather
-//! than `PgStore` behind `AppState::controller`'s mutex: a renewal stuck on
-//! a slow database must not serialize every manifest read and write in the
-//! process behind it. `PgStore` implements the same `ControlStore` methods
-//! with these queries for callers that only have the control store.
+//! The server's renewal thread uses [`PgWriterLeaseStore`], on the
+//! connections `pg_pool` reserves for leases, rather than `PgStore` behind
+//! `AppState::controller`'s mutex: a renewal stuck on a slow database must
+//! not serialize every manifest read and write in the process behind it,
+//! and must not queue behind them for a connection either. `PgStore`
+//! implements the same `ControlStore` methods with these queries for
+//! callers that only have the control store.
 
 use std::time::Duration;
 
@@ -125,35 +126,27 @@ pub(crate) async fn check_writable(pool: &sqlx::PgPool) -> Result<(), KoshaError
     Ok(())
 }
 
-/// Writer-lease client with its own small pool (see the module doc).
+/// Writer-lease client on the process's reserved lease connections (see
+/// the module doc and `pg_pool`).
 pub struct PgWriterLeaseStore {
-    pool: sqlx::PgPool,
-    rt: tokio::runtime::Runtime,
+    pg: std::sync::Arc<crate::pg_pool::PgPools>,
 }
 
 impl PgWriterLeaseStore {
-    /// Connect a dedicated pool. Assumes `kosha.writer_leases` exists:
-    /// `PgStore::new` applies migration 003 at startup.
+    /// A store on the reserved lease connections of the process's shared
+    /// pools, which connect on first use: a lease operation that cannot
+    /// reach Postgres fails like any other, instead of startup. Assumes
+    /// `kosha.writer_leases` exists: `PgStore::new` applies migration 003
+    /// at startup.
     pub fn new(database_url: &str) -> Result<Self, String> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
-        let pool = rt
-            .block_on(
-                crate::postgres::writer_pool_options()
-                    .max_connections(2)
-                    .acquire_timeout(Duration::from_secs(5))
-                    .connect(database_url),
-            )
-            .map_err(|e| format!("failed to connect to postgres: {e}"))?;
-        Ok(Self { pool, rt })
+        Ok(Self {
+            pg: crate::pg_pool::shared(database_url)?,
+        })
     }
 
     /// Check the write endpoint without waiting behind the manifest store.
     pub fn check_writable(&self) -> Result<(), KoshaError> {
-        self.rt.block_on(check_writable(&self.pool))
+        self.pg.rt.block_on(check_writable(&self.pg.leases))
     }
 
     /// See `ControlStore::acquire_writer_lease`.
@@ -163,7 +156,9 @@ impl PgWriterLeaseStore {
         holder: &str,
         ttl: Duration,
     ) -> Result<Option<u64>, KoshaError> {
-        self.rt.block_on(acquire(&self.pool, id, holder, ttl))
+        self.pg
+            .rt
+            .block_on(acquire(&self.pg.leases, id, holder, ttl))
     }
 
     /// See `ControlStore::renew_writer_lease`.
@@ -174,11 +169,15 @@ impl PgWriterLeaseStore {
         token: u64,
         ttl: Duration,
     ) -> Result<bool, KoshaError> {
-        self.rt.block_on(renew(&self.pool, id, holder, token, ttl))
+        self.pg
+            .rt
+            .block_on(renew(&self.pg.leases, id, holder, token, ttl))
     }
 
     /// See `ControlStore::release_writer_lease`.
     pub fn release(&self, id: &NamespaceId, holder: &str, token: u64) -> Result<(), KoshaError> {
-        self.rt.block_on(release(&self.pool, id, holder, token))
+        self.pg
+            .rt
+            .block_on(release(&self.pg.leases, id, holder, token))
     }
 }

@@ -190,6 +190,16 @@ Present only on a pod with `KOSHA_BILLING=on` (#349).
 | `kosha_billing_catalog_reloads_total` | counter | `outcome` | Plan catalog reloads: `applied`, or `rejected` (invalid, or drops a plan an account is on; the old catalog stays) |
 | `kosha_billing_refresh_failures_total` | counter | none | Standings refreshes that failed; the pod enforces its previous standings |
 
+### Postgres connections
+
+Present once the process has opened a Postgres store (`DATABASE_URL`, **postgres** build). Read
+from the pools at scrape time (`kosha_control::pg_pool`).
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `kosha_postgres_connections` | gauge | `pool`, `state` | Open connections of this process. `pool`: `general` (every store), `leases` (reserved for writer leases; opened only by writer roles) or `hydration` (reserved for hydration leases; opened only by query pods). `state`: `in_use` (lent to a query or transaction) or `idle`. Summed over pods, this is Kosha's share of the server's `max_connections` |
+| `kosha_postgres_connections_max` | gauge | `pool` | Most connections each pool may open: `KOSHA_PG_MAX_CONNECTIONS` for `general`, 2 each for `leases` and `hydration`. `in_use` pinned at the maximum means queries are queueing for a connection |
+
 ## Namespace labels
 
 `KOSHA_METRICS_NAMESPACE_LABELS=on` adds a `namespace` label to

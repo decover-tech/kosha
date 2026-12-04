@@ -2555,6 +2555,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "sqlx",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokenizers",

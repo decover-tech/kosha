@@ -113,3 +113,6 @@ rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 tokio = { version = "1", features = ["test-util"] }
 # Self-signed certificates for the TLS smoke test (http.rs).
 rcgen = "=0.14.5"
+# Connection-limited roles for `tests/postgres_connection_budget.rs`; the
+# version and features kosha-control already builds.
+sqlx = { version = "0.8", features = ["runtime-tokio", "postgres"] }

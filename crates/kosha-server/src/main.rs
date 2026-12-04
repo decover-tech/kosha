@@ -2310,7 +2310,7 @@ impl AppState {
             if let Ok(db_url) = std::env::var("DATABASE_URL") {
                 match kosha_control::PgWriterLeaseStore::new(&db_url) {
                     Ok(store) => lease_backend = writer_lease::LeaseBackend::Postgres(store),
-                    Err(e) => fatal(&format!("cannot connect the writer lease pool: {e}")),
+                    Err(e) => fatal(&format!("cannot open the writer lease store: {e}")),
                 }
             }
         }
