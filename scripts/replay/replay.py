@@ -82,8 +82,9 @@ def _ids(response: Dict) -> List[str]:
 
 
 def compare_search(body: Dict, os_r: Dict, k_r: Dict) -> str:
-    os_total = os_r["hits"]["total"]["value"]
-    k_total = k_r["hits"]["total"]["value"]
+    # `track_total_hits: false` leaves the total out.
+    os_total = (os_r["hits"].get("total") or {}).get("value")
+    k_total = (k_r["hits"].get("total") or {}).get("value")
     _check(os_total == k_total, "total %s, Kosha %s" % (os_total, k_total))
     os_ids, k_ids = _ids(os_r), _ids(k_r)
     if body.get("sort"):
@@ -101,7 +102,7 @@ def compare_search(body: Dict, os_r: Dict, k_r: Dict) -> str:
     if "aggregations" in os_r or "aggregations" in k_r:
         a, b = _aggs(os_r.get("aggregations")), _aggs(k_r.get("aggregations"))
         _check(_close(a, b), "aggregations differ: %s vs %s" % (json.dumps(a)[:300], json.dumps(b)[:300]))
-    return "%d hits" % os_total
+    return "%s hits" % (len(os_ids) if os_total is None else os_total)
 
 
 def _scroll_ids(client: OpenSearch, body: Dict, params: Dict) -> List[str]:
