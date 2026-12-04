@@ -3171,11 +3171,10 @@ pub struct Footer {
     /// Number of `postings-*.bin` shards when the writer sized it to the
     /// segment (`KOSHA_POSTING_SHARD_LAYOUT=sized`); `None` means the fixed
     /// 256. A copy of the `inverted.idx` header's count, which stays the
-    /// authority: hydration uses this one only to name a query's shards
-    /// without opening the TOC, and a footer without it (written before the
-    /// field, or rewritten by a binary that drops it) costs a TOC header
-    /// read, never a wrong answer. Older readers ignore it, and reject the
-    /// sized TOC itself.
+    /// authority: hydration never names files from this one, it only tells
+    /// a presence miss that the header is worth reading (and the cache
+    /// policy's read hints, #389, which file a query touched). Older readers
+    /// ignore it, and reject the sized TOC itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posting_blob_shards: Option<u32>,
     /// The columnar filter index directory (#244): one entry per filter

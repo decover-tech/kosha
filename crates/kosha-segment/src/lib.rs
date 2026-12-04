@@ -6151,8 +6151,9 @@ fn posting_blob_id_of_file(file: &str) -> Option<usize> {
 /// shards as every release before it. Readers of this release read both.
 /// Readers before it reject a sized segment's TOC (`unsupported shard
 /// count`: every search that reads the segment fails), so turn `sized`
-/// on only once every pod reads it, and set `fixed` and compact the
-/// namespaces before rolling back past it. Read once.
+/// on only once every pod reads it. One-way for the server version:
+/// `fixed` stops new sized segments but nothing rewrites the existing ones
+/// (`scripts/sized_posting_segments.py` lists them). Read once.
 fn posting_shards_sized() -> bool {
     static SIZED: OnceLock<bool> = OnceLock::new();
     *SIZED.get_or_init(|| {
