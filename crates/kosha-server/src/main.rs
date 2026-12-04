@@ -48,6 +48,9 @@ mod api_spec_tests;
 mod auth;
 mod authz;
 mod bg_flush;
+mod boot_restore;
+#[cfg(all(test, feature = "s3"))]
+mod boot_restore_tests;
 mod branching;
 mod cache_reads;
 mod compaction_sched;
@@ -1977,6 +1980,8 @@ struct StateOptions {
     billing: Option<billing::Billing>,
     /// Disk cache bound instead of `KOSHA_CACHE_MAX_BYTES`.
     cache_max_bytes: Option<u64>,
+    /// Boot restore threads instead of `KOSHA_BOOT_RESTORE_CONCURRENCY`.
+    boot_restore_concurrency: Option<usize>,
 }
 
 fn fatal(message: &str) -> ! {
@@ -2465,86 +2470,47 @@ impl AppState {
         // calls per segment to every query-pod boot/HPA scale-out, which
         // would work directly against the "gate readiness on actual
         // warmth" goal.
+        //
+        // The per-segment S3 work (reconciliation on a writing role, the
+        // deletion-vector reads on every role) runs on
+        // `KOSHA_BOOT_RESTORE_CONCURRENCY` threads (#847); see
+        // `boot_restore`. It still completes before the listener starts.
         #[cfg(feature = "s3")]
         let is_ingest_role = role.accepts_writes();
+        let namespaces: Vec<(NamespaceId, kosha_core::Manifest)> = control_store
+            .list_namespaces()
+            .into_iter()
+            .filter_map(|ns| control_store.manifest_cloned(&ns).map(|m| (ns, m)))
+            .collect();
+        let boot = boot_restore::BootRestore {
+            data_dir: &data_dir,
+            #[cfg(feature = "s3")]
+            s3: s3_storage.as_ref(),
+            #[cfg(feature = "s3")]
+            reconcile: is_ingest_role,
+            concurrency: options
+                .boot_restore_concurrency
+                .unwrap_or_else(boot_restore::concurrency_from_env),
+        }
+        .run(namespaces);
+        let restored_segments = boot.segments;
         #[cfg(feature = "s3")]
-        let mut synced_segments = std::collections::HashSet::new();
+        let mut synced_segments = boot.synced;
+        #[cfg(feature = "s3")]
+        let reconciled_missing = boot.reconciled_missing;
         let mut restored = 0usize;
-        let mut restored_segments = 0usize;
-        #[cfg(feature = "s3")]
-        let mut reconciled_missing = 0usize;
-        for ns in control_store.list_namespaces() {
-            if let Some(mut manifest) = control_store.manifest_cloned(&ns) {
-                if !manifest.segments.is_empty() {
-                    restored_segments += manifest.segments.len();
-
-                    // ── Boot-time S3 durability reconciliation ──────────
-                    // Closes the gap `sync_unsynced_segments_to_s3`'s doc
-                    // comment describes for data already affected by it
-                    // before this fix: a segment this process never
-                    // confirmed as uploaded (fresh in-memory
-                    // `synced_segments`, always empty at boot) gets a
-                    // ground-truth S3 check here rather than waiting for
-                    // this namespace's *next* flush to notice — which, for
-                    // an otherwise-idle namespace, might be never.
-                    // An indexer publishes compactions over manifests the
-                    // ingest writer committed: their segments are durable
-                    // by the publish protocol, and reconciling them is the
-                    // ingest pod's job.
-                    #[cfg(feature = "s3")]
-                    if role == role::Role::Indexer {
-                        for entry in &manifest.segments {
-                            synced_segments.insert(synced_key(&manifest, &ns, &entry.segment_id));
-                        }
-                    }
-                    #[cfg(feature = "s3")]
-                    if is_ingest_role {
-                        if let Some(ref s3) = s3_storage {
-                            for entry in &manifest.segments {
-                                // A branch's inherited segment is checked
-                                // (and keyed) where it lives (#208).
-                                let rel = manifest.segment_rel_dir(&ns, &entry.segment_id);
-                                let key = synced_key(&manifest, &ns, &entry.segment_id);
-                                let durability = s3.segment_durability(&rel);
-                                if durability.is_durable() {
-                                    synced_segments.insert(key);
-                                    continue;
-                                }
-                                let seg_path =
-                                    manifest.segment_dir(&data_dir, &ns, &entry.segment_id);
-                                match sync_segment_dir_to_s3(s3, &data_dir, &seg_path) {
-                                    Ok(()) => {
-                                        synced_segments.insert(key);
-                                        reconciled_missing += 1;
-                                        println!(
-                                            "reconciliation: re-uploaded segment not durable in \
-                                             S3 ({durability:?}): {rel}"
-                                        );
-                                    }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "WARN: reconciliation found segment {rel} not durable \
-                                             in S3 ({durability:?}) and could not re-upload it \
-                                             ({e}) — data loss unless another copy exists"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
+        for (ns, manifest) in boot.manifests {
+            // An indexer publishes compactions over manifests the ingest
+            // writer committed: their segments are durable by the publish
+            // protocol, and reconciling them is the ingest pod's job.
+            #[cfg(feature = "s3")]
+            if role == role::Role::Indexer {
+                for entry in &manifest.segments {
+                    synced_segments.insert(synced_key(&manifest, &ns, &entry.segment_id));
                 }
-                kosha_core::deletes::hydrate(&mut manifest, |segment, vector| {
-                    let path = vector.path(&ns, segment)?;
-                    #[cfg(feature = "s3")]
-                    if let Some(ref s3) = s3_storage {
-                        return s3.read(&path);
-                    }
-                    Ok(std::fs::read(data_dir.join(path))?)
-                })
-                .expect("cannot restore manifest deletion bitmaps");
-                indexer.restore_manifest(ns, manifest);
-                restored += 1;
             }
+            indexer.restore_manifest(ns, manifest);
+            restored += 1;
         }
         #[cfg(feature = "s3")]
         let synced_segments = Arc::new(Mutex::new(synced_segments));

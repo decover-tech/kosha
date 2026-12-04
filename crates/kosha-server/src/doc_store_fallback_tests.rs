@@ -40,6 +40,13 @@ pub(super) struct FakeS3 {
     /// GETs of a key ending with one of these suffixes answer only after
     /// the paired delay: a large object's download time.
     pub(super) slow: Arc<Mutex<Vec<(String, std::time::Duration)>>>,
+    /// Every request waits this long before it is answered: an object
+    /// store's round trip.
+    pub(super) latency: Arc<Mutex<std::time::Duration>>,
+    /// Requests answered, of every kind.
+    pub(super) requests: Arc<std::sync::atomic::AtomicUsize>,
+    /// TCP connections accepted.
+    pub(super) connections: Arc<std::sync::atomic::AtomicUsize>,
     faults: Faults,
 }
 
@@ -68,46 +75,65 @@ fn take_fault(faults: &Faults, method: &str, key: &str) -> Option<Fault> {
     Some(rule.2)
 }
 
+/// How the fake answers, shared by every connection.
+#[derive(Clone)]
+struct Serve {
+    root: PathBuf,
+    gets: Arc<Mutex<Vec<String>>>,
+    puts: Arc<Mutex<Vec<String>>>,
+    hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
+    slow: Arc<Mutex<Vec<(String, std::time::Duration)>>>,
+    latency: Arc<Mutex<std::time::Duration>>,
+    requests: Arc<std::sync::atomic::AtomicUsize>,
+    faults: Faults,
+    keep_alive: bool,
+}
+
 impl FakeS3 {
     pub(super) fn start(root: PathBuf) -> Self {
+        Self::start_with(root, false)
+    }
+
+    /// [`Self::start`], answering any number of requests per connection
+    /// when `keep_alive` (one per connection otherwise, `connection:
+    /// close`), so a test can count the connections a client opens.
+    pub(super) fn start_with(root: PathBuf, keep_alive: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let gets: Arc<Mutex<Vec<String>>> = Arc::default();
-        let puts: Arc<Mutex<Vec<String>>> = Arc::default();
-        let hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)> = Arc::default();
-        let slow: Arc<Mutex<Vec<(String, std::time::Duration)>>> = Arc::default();
-        let faults: Faults = Arc::default();
-        let (serve_root, serve_gets, serve_puts, serve_hold, serve_slow, serve_faults) = (
-            root.clone(),
-            Arc::clone(&gets),
-            Arc::clone(&puts),
-            Arc::clone(&hold),
-            Arc::clone(&slow),
-            Arc::clone(&faults),
-        );
+        let serve = Serve {
+            root: root.clone(),
+            gets: Arc::default(),
+            puts: Arc::default(),
+            hold: Arc::default(),
+            slow: Arc::default(),
+            latency: Arc::default(),
+            requests: Arc::default(),
+            faults: Arc::default(),
+            keep_alive,
+        };
+        let connections: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let accepted = Arc::clone(&connections);
+        let server = serve.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (root, gets, puts, hold, slow, faults) = (
-                    serve_root.clone(),
-                    Arc::clone(&serve_gets),
-                    Arc::clone(&serve_puts),
-                    Arc::clone(&serve_hold),
-                    Arc::clone(&serve_slow),
-                    Arc::clone(&serve_faults),
-                );
+                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let serve = server.clone();
                 std::thread::spawn(move || {
-                    let _ = serve_one(stream, &root, &gets, &puts, &hold, &slow, &faults);
+                    let _ = serve_connection(stream, &serve);
                 });
             }
         });
         Self {
             endpoint,
             root,
-            gets,
-            puts,
-            hold,
-            slow,
-            faults,
+            gets: serve.gets,
+            puts: serve.puts,
+            hold: serve.hold,
+            slow: serve.slow,
+            latency: serve.latency,
+            requests: serve.requests,
+            connections,
+            faults: serve.faults,
         }
     }
 
@@ -142,6 +168,18 @@ impl FakeS3 {
 
     /// [`Self::attach`] to the S3 endpoint at `endpoint`.
     fn attach_at(mut state: AppState, endpoint: &str) -> AppState {
+        state.s3_storage = Some(Self::storage_at(&state.data_dir, endpoint));
+        state
+    }
+
+    /// An [`s3_storage::S3Storage`] on this bucket, caching under
+    /// `data_dir`.
+    pub(super) fn storage(&self, data_dir: &Path) -> s3_storage::S3Storage {
+        Self::storage_at(data_dir, &self.endpoint)
+    }
+
+    /// [`Self::storage`] for the S3 endpoint at `endpoint`.
+    fn storage_at(data_dir: &Path, endpoint: &str) -> s3_storage::S3Storage {
         let cfg = s3_storage::S3Config {
             gcs: false,
             bucket: BUCKET.into(),
@@ -157,11 +195,8 @@ impl FakeS3 {
             .enable_all()
             .build()
             .unwrap();
-        let storage = rt
-            .block_on(s3_storage::S3Storage::new(state.data_dir.clone(), cfg))
-            .unwrap();
-        state.s3_storage = Some(storage);
-        state
+        rt.block_on(s3_storage::S3Storage::new(data_dir.to_path_buf(), cfg))
+            .unwrap()
     }
 
     /// [`Self::attach`] with the SDK making 2 attempts 1 ms apart, so a
@@ -245,18 +280,39 @@ fn read_body(
     Ok(body)
 }
 
-fn serve_one(
-    mut stream: std::net::TcpStream,
-    root: &Path,
-    gets: &Mutex<Vec<String>>,
-    puts: &Mutex<Vec<String>>,
-    hold: &(Mutex<Option<String>>, std::sync::Condvar),
-    slow: &Mutex<Vec<(String, std::time::Duration)>>,
-    faults: &Faults,
-) -> std::io::Result<()> {
+fn serve_connection(mut stream: std::net::TcpStream, serve: &Serve) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+    loop {
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line)? == 0 {
+            return Ok(());
+        }
+        serve_one(&mut stream, &mut reader, &request_line, serve)?;
+        if !serve.keep_alive {
+            return Ok(());
+        }
+    }
+}
+
+fn serve_one(
+    stream: &mut std::net::TcpStream,
+    reader: &mut BufReader<std::net::TcpStream>,
+    request_line: &str,
+    serve: &Serve,
+) -> std::io::Result<()> {
+    let (root, gets, puts, hold, slow, faults) = (
+        serve.root.as_path(),
+        &*serve.gets,
+        &*serve.puts,
+        &*serve.hold,
+        &*serve.slow,
+        &serve.faults,
+    );
+    let connection = if serve.keep_alive {
+        "keep-alive"
+    } else {
+        "close"
+    };
     let mut headers: HashMap<String, String> = HashMap::new();
     loop {
         let mut header = String::new();
@@ -266,6 +322,13 @@ fn serve_one(
         if let Some((name, value)) = header.split_once(':') {
             headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
         }
+    }
+    serve
+        .requests
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let latency = *serve.latency.lock().unwrap();
+    if !latency.is_zero() {
+        std::thread::sleep(latency);
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
@@ -287,7 +350,7 @@ fn serve_one(
         write!(
             stream,
             "HTTP/1.1 {status}\r\ncontent-length: {}\r\ncontent-type: {content_type}\r\n\
-             connection: close\r\n\r\n",
+             connection: {connection}\r\n\r\n",
             body.len()
         )?;
         if send_body {
@@ -298,10 +361,11 @@ fn serve_one(
 
     match take_fault(faults, &method, &path) {
         // Dropped unread: the client sees the connection close or reset.
-        Some(Fault::Reset) => return Ok(()),
+        // An error ends a kept-alive connection too.
+        Some(Fault::Reset) => return Err(std::io::ErrorKind::ConnectionReset.into()),
         Some(fault @ (Fault::Status(status, code) | Fault::StoredThen(status, code))) => {
             if method == "PUT" || method == "POST" {
-                let body = read_body(&mut stream, &mut reader, &headers)?;
+                let body = read_body(stream, reader, &headers)?;
                 if matches!(fault, Fault::StoredThen(..)) {
                     let dest = root.join(&path);
                     fs::create_dir_all(dest.parent().unwrap())?;
@@ -313,7 +377,7 @@ fn serve_one(
                  <Message>injected</Message></Error>"
             );
             return respond(
-                &mut stream,
+                stream,
                 status,
                 "application/xml",
                 body.as_bytes(),
@@ -334,7 +398,11 @@ fn serve_one(
             .find_map(|kv| kv.strip_prefix("continuation-token="))
             .and_then(|t| t.parse().ok())
             .unwrap_or(0);
-        let mut keys: Vec<(String, u64)> = walk(root)
+        // Only the directory the prefix names can hold its keys; walking
+        // the whole bucket per LIST made a bucket of thousands of segments
+        // slow to list.
+        let dir = prefix.rfind('/').map_or("", |at| &prefix[..at]);
+        let mut keys: Vec<(String, u64)> = walk(&root.join(dir))
             .into_iter()
             .filter_map(|entry| {
                 let key = entry
@@ -368,13 +436,7 @@ fn serve_one(
              <Name>{BUCKET}</Name><Prefix>{prefix}</Prefix><IsTruncated>{truncated}</IsTruncated>\
              {next}{contents}</ListBucketResult>"
         );
-        return respond(
-            &mut stream,
-            "200 OK",
-            "application/xml",
-            body.as_bytes(),
-            true,
-        );
+        return respond(stream, "200 OK", "application/xml", body.as_bytes(), true);
     }
 
     let query_has = |name: &str| {
@@ -408,29 +470,17 @@ fn serve_one(
              <Prefix>{list_prefix}</Prefix><IsTruncated>false</IsTruncated>{versions}\
              </ListVersionsResult>"
         );
-        return respond(
-            &mut stream,
-            "200 OK",
-            "application/xml",
-            body.as_bytes(),
-            true,
-        );
+        return respond(stream, "200 OK", "application/xml", body.as_bytes(), true);
     }
     if method == "GET" && query_has("uploads") {
         let body = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListMultipartUploadsResult>\
              <Bucket>{BUCKET}</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"
         );
-        return respond(
-            &mut stream,
-            "200 OK",
-            "application/xml",
-            body.as_bytes(),
-            true,
-        );
+        return respond(stream, "200 OK", "application/xml", body.as_bytes(), true);
     }
     if method == "POST" && query_has("delete") {
-        let body = read_body(&mut stream, &mut reader, &headers)?;
+        let body = read_body(stream, reader, &headers)?;
         let text = String::from_utf8_lossy(&body);
         let mut deleted = String::new();
         for part in text.split("<Key>").skip(1) {
@@ -441,16 +491,10 @@ fn serve_one(
         let body = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult>{deleted}</DeleteResult>"
         );
-        return respond(
-            &mut stream,
-            "200 OK",
-            "application/xml",
-            body.as_bytes(),
-            true,
-        );
+        return respond(stream, "200 OK", "application/xml", body.as_bytes(), true);
     }
     if method == "PUT" {
-        let body = read_body(&mut stream, &mut reader, &headers)?;
+        let body = read_body(stream, reader, &headers)?;
         {
             let mut held = hold.0.lock().unwrap();
             while held.as_deref().is_some_and(|p| path.contains(p)) {
@@ -463,7 +507,7 @@ fn serve_one(
         puts.lock().unwrap().push(path.clone());
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\netag: \"fake\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            "HTTP/1.1 200 OK\r\netag: \"fake\"\r\ncontent-length: 0\r\nconnection: {connection}\r\n\r\n"
         )?;
         return stream.flush();
     }
@@ -483,7 +527,7 @@ fn serve_one(
     }
     match fs::read(root.join(&path)) {
         Ok(bytes) => respond(
-            &mut stream,
+            stream,
             "200 OK",
             "application/octet-stream",
             &bytes,
@@ -495,7 +539,7 @@ fn serve_one(
                  <Message>The specified key does not exist.</Message><Key>{path}</Key></Error>"
             );
             respond(
-                &mut stream,
+                stream,
                 "404 Not Found",
                 "application/xml",
                 body.as_bytes(),
