@@ -16,7 +16,7 @@ python3 scripts/replay/replay.py --spawn target/debug/kosha-server \
 ```
 
 `--mappings FILE` sets the index mappings (default: the synthetic ones, or
-dynamic mappings with `--docs`). `--host URL --api-key KEY` replays against a running server instead. Both
+dynamic mappings with both `--docs` and `--corpus`). `--host URL --api-key KEY` replays against a running server instead. Both
 engines get a `replay` index; an existing one is deleted only with `--reset`.
 
 **What is compared:** search totals and hit ids (as a set when the page

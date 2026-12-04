@@ -283,7 +283,8 @@ def main() -> int:
         if args.mappings:
             mappings = json.load(open(args.mappings))
         else:
-            mappings = None if args.docs else synthetic.MAPPINGS
+            # The synthetic requests need the synthetic mappings.
+            mappings = None if args.docs and args.corpus else synthetic.MAPPINGS
         for c in (os_c, k_c):
             if c.indices.exists(index=INDEX):
                 if not args.reset:
