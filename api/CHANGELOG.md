@@ -7,6 +7,34 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.8.0]
+
+### Added
+
+- Column-oriented upserts on `POST /v1/namespaces/{namespace}/documents`
+  (#811): `columns` (field name to a value array, with a required `id`
+  column) and `types` (field name to type) instead of `documents`. The
+  rows written are the same as sending them in `documents`.
+- Client IP allowlists (#812): `GET`/`POST /v1/admin/tenants/{tenant}/ip-allowlist`
+  and `/v1/admin/api-keys/{key_id}/ip-allowlist` with `{"cidrs": [..],
+  "force": bool}`. A tenant-key request from outside its tenant's list or
+  its key's list gets 403 with the new error code `ip_not_allowed`. An
+  empty list allows every address.
+- `regex` filter clause (#813): `{"regex": {"path": "^src/.*\\.rs$"}}` or
+  `{"regex": {"path": {"value": "..", "case_insensitive": true}}}`. Rust
+  `regex` syntax, unanchored; look-around, backreferences and patterns over
+  1024 bytes are a 400.
+- `cjk` analyzer (#814): bigrams Chinese, Japanese and Korean text; other
+  scripts split like `standard@2`.
+- `knn.scoring: "euclidean_squared"` (#815): kNN ranked by squared
+  Euclidean distance on the raw vectors, similarity `1 / (1 + d²)`;
+  candidates from the cosine index, rescored exactly.
+
+### Changed
+
+- `documents` on `IndexDocumentsRequest` is no longer required; it is
+  required unless `columns` is given.
+
 ## [1.7.0]
 
 Phase T OpenSearch application compatibility.

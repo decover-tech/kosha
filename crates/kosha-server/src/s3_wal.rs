@@ -27,6 +27,8 @@ use crate::s3_storage::{join_s3_key, log_s3_error, ApplySse, ObjectSse, S3Storag
 pub struct S3WalBackend {
     client: aws_sdk_s3::Client,
     bucket: String,
+    /// GCS takes `x-goog-if-generation-match: 0` for "create unless exists".
+    gcs: bool,
     prefix: String,
     timeout: Duration,
     rt: tokio::runtime::Runtime,
@@ -66,6 +68,7 @@ impl S3WalBackend {
         Ok(Self {
             client: s3.client().clone(),
             bucket: s3.bucket().to_owned(),
+            gcs: s3.is_gcs(),
             prefix: s3.prefix().to_owned(),
             timeout,
             rt,
@@ -105,11 +108,17 @@ impl S3WalBackend {
             .key(&full)
             .apply_sse(self.sse.as_ref())
             .body(aws_sdk_s3::primitives::ByteStream::from(bytes.to_vec()));
-        let request = if conditional {
+        let gcs = self.gcs;
+        let request = if conditional && !gcs {
             request.if_none_match("*")
         } else {
             request
         };
+        let request = request.customize().mutate_request(move |r| {
+            if conditional && gcs {
+                r.headers_mut().insert("x-goog-if-generation-match", "0");
+            }
+        });
         self.call("put", async move {
             match request.send().await {
                 Ok(_) => Ok(()),
@@ -317,5 +326,18 @@ mod tests {
         let requests = capture.take();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].sse_headers().is_empty(), "{:?}", requests[0]);
+    }
+
+    #[test]
+    fn gcs_conditional_puts_use_a_generation_precondition() {
+        let (mut wal, capture) = backend(SseConfig::default(), "gcs");
+        wal.gcs = true;
+        assert!(wal.put_if_absent("_wal/ingest-0/a.bin", b"group").is_err());
+        assert!(wal.put("_wal/ingest-0/meta/sequence", b"1").is_err());
+        let requests = capture.take();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests[0].header("x-goog-if-generation-match"), Some("0"));
+        assert_eq!(requests[0].header("if-none-match"), None);
+        assert_eq!(requests[1].header("x-goog-if-generation-match"), None);
     }
 }
