@@ -31,6 +31,14 @@ spec:
         app: kosha
         role: ingest
       annotations:
+        # Karpenter must never move the single writer on its own: a
+        # consolidation or drift replacement stops writes until the pod is
+        # back and, with the default local WAL, takes acknowledged but
+        # unflushed writes down with the old node. The kosha pool is
+        # WhenEmpty, so this blocks drift (AMI or NodePool changes); node
+        # expiry still drains, and waits for this pod to go. Replace the
+        # node with the procedure in k8s/README.md ("Voluntary disruption").
+        karpenter.sh/do-not-disrupt: "true"
         # Scraped by annotation-based Prometheus pod discovery (#223). See
         # docs/metrics.md.
         prometheus.io/scrape: "true"

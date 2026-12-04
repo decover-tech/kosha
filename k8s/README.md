@@ -157,6 +157,60 @@ Consequences worth knowing:
   `base/`, so `k8s/prod` inherits them; without the label and taint on the
   prod cluster, the pod sits `Pending` forever.
 
+## Voluntary disruption (Karpenter)
+
+All three Deployments carry the pod annotation
+`karpenter.sh/do-not-disrupt: "true"` (Karpenter v1; the v0.x name
+`karpenter.sh/do-not-evict` is no longer read). Karpenter then never picks
+the pod's node for consolidation or drift. It does not stop:
+
+- **Node expiry** (`expireAfter` on the NodePool): forceful. Karpenter drains
+  the node's other pods and waits for these to go; with no
+  `terminationGracePeriod` on the NodePool it waits until they are deleted,
+  which the next deploy (`rollout restart`) or the procedure below does.
+- **Spot interruption** and instance failure (the query and indexer pods can
+  land on spot nodes; the kosha pool is on-demand).
+- Deploys, `kubectl scale`, HPA scale-down and `kubectl drain`: they delete
+  or evict pods directly. There is no PodDisruptionBudget on ingest or the
+  indexer, so `scripts/kosha_cluster.py upgrade`, which scales the indexer
+  to 0, is unaffected.
+
+Why each role has it:
+
+- **Ingest** is the single writer: a move stops writes until the pod is
+  back, and with the default local WAL loses acknowledged but unflushed
+  writes along with the old node.
+- **Indexer**: each eviction abandons the segment build or merge in flight
+  (SIGTERM releases the leases and exits; the next pod starts the work
+  again) and reopens the Postgres pools. Staging evicted it four times in
+  about an hour for `Underutilized` before this. Nothing acknowledged is
+  lost: its inputs are S3 segments and the S3 WAL. A PodDisruptionBudget
+  does not fit one replica: `maxUnavailable: 1` allows the eviction,
+  `minAvailable: 1` also blocks `kubectl drain` and the expiry drain.
+- **Query**: a replacement pod starts with an empty cache.
+
+Cost: the node under each such pod is never consolidated, so it stays even
+when its other pods could be packed elsewhere: at most one node per pod, and
+none extra when the pod shares a node with another pinned pod.
+
+**Replacing a node under ingest** (pending drift, AMI update, an expired
+node, an instance retirement notice). Do it as its own step:
+
+1. With a local WAL (`KOSHA_WAL_MODE` not `s3`): stop writes to the cell
+   and flush every namespace (`POST /flush`) so the WAL checkpoint covers
+   every record. With the S3 WAL, skip this: the replacement replays the
+   stream.
+2. `kubectl cordon <node>` so the new pod cannot land back on it, then
+   `kubectl -n kosha delete pod -l app=kosha,role=ingest`. Karpenter starts
+   a node for the pending pod; the cold restore can take minutes (see the
+   startup probe in `base/deployment.yaml`).
+3. Wait for `kosha_cluster.py status` to report the cell healthy and resume
+   writes. The old node is now empty and the pool's `WhenEmpty`
+   consolidation removes it.
+
+For an indexer or query node, `kubectl cordon` and delete the pod; no write
+step is needed.
+
 ## Encryption at rest
 
 Both places tenant data rests must be encrypted. The full reference (env
