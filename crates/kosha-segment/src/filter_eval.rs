@@ -97,7 +97,10 @@ pub fn check_filter_columns(
             }
             Ok(())
         }
-        FilterClause::Glob { glob } => {
+        FilterClause::Glob { glob }
+        | FilterClause::Regex {
+            regex: kosha_core::RegexFilter(glob),
+        } => {
             if string_column(source, &glob.field)?.is_some() {
                 return Ok(());
             }
@@ -195,7 +198,10 @@ pub fn evaluate_filter_columns(
             }
             set
         }
-        FilterClause::Glob { glob } => {
+        FilterClause::Glob { glob }
+        | FilterClause::Regex {
+            regex: kosha_core::RegexFilter(glob),
+        } => {
             // Every match starts with the glob's literal prefix, so only
             // the dictionary range holding it is tested (all of it when
             // there is no prefix). List terms sort by their JSON text, so
@@ -810,6 +816,11 @@ mod tests {
             json!({"glob": {"id": "*-0009{1,8}"}}),
             json!({"glob": {"matterId": "m[!2]"}}),
             json!({"glob": {"matterId": {"value": "M*", "case_insensitive": true}}}),
+            json!({"regex": {"id": "^id-000[1-3]"}}),
+            json!({"regex": {"id": "9$"}}),
+            json!({"regex": {"id": "^id-(0004|0007)"}}),
+            json!({"regex": {"matterId": {"value": "^M[13]$", "case_insensitive": true}}}),
+            json!({"regex": {"matterId": "^m.?$"}}),
             json!({"glob": {"matterId": "M*"}}),
             json!({"glob": {"tags": "ur*"}}),
             json!({"glob": {"tags": "\\[*"}}),
