@@ -16,6 +16,10 @@ metadata:
   name: kosha
   namespace: kosha
 spec:
+  # A cold ingest restore takes ~30 min at ~22K segment refs (see startupProbe
+  # below); keep the rollout deadline past the probe budget so a release
+  # deploy doesn't report failure while ingest is still restoring.
+  progressDeadlineSeconds: 7800
   template:
     spec:
       # Above KOSHA_HTTP_SHUTDOWN_GRACE_SECS so the drain and writer-lease
@@ -48,6 +52,12 @@ spec:
           # document); a ~62M-document namespace did not fit in 28Gi (#785).
           # The node also runs the SaaS cell's ingest pod, so this leaves it
           # room.
+          # Ingest restores every namespace's manifest before it listens, and
+          # that restore does per-segment S3 work. At ~22K segment refs it took
+          # ~32 min on prod (2026-12-03); base's 600s budget killed it in a loop.
+          # Allow 2 hours until the restore is parallel and lazy.
+          startupProbe:
+            failureThreshold: 720
           resources:
             requests:
               cpu: "2"
