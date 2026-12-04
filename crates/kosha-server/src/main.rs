@@ -311,7 +311,9 @@ struct AppState {
     /// Relative S3 paths of deletion-vector generations already uploaded
     /// (Phase V.1). Each generation path is immutable, so skipping paths in
     /// this set avoids re-reading and re-uploading every deletion vector in
-    /// the manifest on every publish.
+    /// the manifest on every publish. Also holds the generations of every
+    /// committed manifest this writer adopted, which keep only the
+    /// namespace's current ones (`note_committed_objects`).
     #[cfg(feature = "s3")]
     synced_deletion_vectors: Mutex<std::collections::HashSet<String>>,
     /// Segments whose upload started but has not been seen to commit, on
@@ -1537,6 +1539,14 @@ fn synced_key(
     segment: &kosha_core::SegmentId,
 ) -> (NamespaceId, kosha_core::SegmentId) {
     (manifest.segment_home(ns, segment).clone(), segment.clone())
+}
+
+/// The namespace whose prefix holds a deletion-vector path
+/// (`{home}/{segment}/deletes-{generation}.roaring`,
+/// `kosha_core::deletes::DeletionVector::path`).
+#[cfg(feature = "s3")]
+fn deletion_vector_home(path: &str) -> Option<&str> {
+    path.rsplitn(3, '/').nth(2)
 }
 
 /// `KOSHA_BOOT_DURABILITY_SWEEP` (#857): which segments a writer checks in
@@ -3504,12 +3514,7 @@ impl AppState {
         match self.hydrated_remote_manifest(ns) {
             Ok(Some(remote)) => {
                 #[cfg(feature = "s3")]
-                {
-                    let mut synced = self.synced_segments.lock().unwrap();
-                    for entry in &remote.segments {
-                        synced.insert(synced_key(&remote, ns, &entry.segment_id));
-                    }
-                }
+                self.note_committed_objects(ns, &remote);
                 self.indexer.restore_manifest(ns.clone(), remote);
             }
             Ok(None) => {}
@@ -3572,12 +3577,7 @@ impl AppState {
             return Ok(());
         }
         #[cfg(feature = "s3")]
-        {
-            let mut synced = self.synced_segments.lock().unwrap();
-            for entry in &remote.segments {
-                synced.insert(synced_key(&remote, ns, &entry.segment_id));
-            }
-        }
+        self.note_committed_objects(ns, &remote);
         self.maintain_namespace_centroids(ns, &remote);
         self.indexer.restore_manifest(ns.clone(), remote);
         Ok(())
@@ -4068,6 +4068,10 @@ impl AppState {
     /// the manifest it started with. When `warm` and the namespace is in
     /// `KOSHA_WARMUP_NAMESPACES`, the new version's footers and scoring set
     /// are fetched before the swap, so the first search on it is not cold.
+    ///
+    /// A pod that accepts writes (the split-mode ingest, the only writer
+    /// that runs the refresher) adopts the version as a writer instead:
+    /// [`Self::adopt_stored_version`].
     fn follow_stored_version(
         &self,
         ns: &NamespaceId,
@@ -4075,15 +4079,22 @@ impl AppState {
         observed_at: Instant,
         warm: bool,
     ) -> Result<(), KoshaError> {
-        if self
-            .indexer
-            .manifest_version(ns)
-            .is_some_and(|local| local >= stored)
-        {
+        let writer = self.role.accepts_writes();
+        // A writer's local version also counts its unpublished changes; what
+        // it has adopted is the version it last published or rebased onto.
+        let local = if writer {
+            self.indexer.published_version(ns)
+        } else {
+            self.indexer.manifest_version(ns)
+        };
+        if local.is_some_and(|local| local >= stored) {
             self.manifest_follow.confirm(ns, stored, observed_at);
             return Ok(());
         }
         self.manifest_follow.note_stored_version(ns, stored);
+        if writer {
+            return self.adopt_stored_version(ns, observed_at, warm);
+        }
         let Some(mut manifest) = self.controller.lock().unwrap().try_manifest_cloned(ns)? else {
             return Ok(());
         };
@@ -4108,21 +4119,82 @@ impl AppState {
                 manifest.version,
                 manifest.segments.len()
             );
-            let wal_reclaim = if self.role == role::Role::Ingest
-                && self.wal_indexing == role::WalIndexingMode::Indexer
-            {
-                manifest
-                    .wal_origin
-                    .clone()
-                    .map(|origin| (origin, manifest.wal_checkpoint))
-            } else {
-                None
-            };
             if lazy {
                 self.indexer.restore_manifest_unloaded(ns.clone(), manifest);
             } else {
                 self.indexer.restore_manifest(ns.clone(), manifest);
             }
+        }
+        self.manifest_follow.confirm(ns, version, observed_at);
+        Ok(())
+    }
+
+    /// [`Self::follow_stored_version`] on a pod that accepts writes: adopt
+    /// the committed version the way this writer's own publication does
+    /// when its compare-and-swap meets it ([`Self::rebase_write_manifest`],
+    /// as [`Self::refresh_write_manifest`] does before a write), then
+    /// reclaim the WAL the version covers.
+    ///
+    /// `Indexer::restore_manifest`, the query pod's swap, is wrong here: it
+    /// discards this writer's unpublished segments and tombstones, makes
+    /// the next write re-learn vector dimensions (a download of every
+    /// segment of the namespace), and moves the published version past
+    /// the conflict that would have recorded the adopted segments as
+    /// already in S3, so the next publication tried to upload segments an
+    /// indexer built from a local directory this pod never had (12-04:
+    /// `500 publication failed: segment … is missing required file
+    /// doc_store.bin locally`).
+    ///
+    /// Never waits for a running publication of `ns`: its compare-and-swap
+    /// meets the newer version and rebases onto it itself, and the next
+    /// tick sees whatever is still newer.
+    fn adopt_stored_version(
+        &self,
+        ns: &NamespaceId,
+        observed_at: Instant,
+        warm: bool,
+    ) -> Result<(), KoshaError> {
+        // Read, hydrate (one S3 GET per deletion vector) and prewarm before
+        // taking the publication lock, so a write's publication never waits
+        // on that I/O; re-checked under the lock.
+        let Some(mut remote) = self.controller.lock().unwrap().try_manifest_cloned(ns)? else {
+            return Ok(());
+        };
+        let version = remote.version;
+        let adopted = |state: &Self| {
+            state
+                .indexer
+                .published_version(ns)
+                .is_some_and(|published| published >= version)
+        };
+        if adopted(self) {
+            self.manifest_follow.confirm(ns, version, observed_at);
+            return Ok(());
+        }
+        self.hydrate_deletes(ns, &mut remote)?;
+        if warm {
+            self.prewarm_followed_manifest(ns, &remote);
+        }
+        let lock = self.publication_lock(ns);
+        let _guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        // A publication that ran meanwhile may have rebased onto this
+        // version, or past it.
+        if !adopted(self) {
+            println!(
+                "manifest refreshed: ns={} version={} segments={}",
+                ns.0,
+                remote.version,
+                remote.segments.len()
+            );
+            let wal_reclaim = (self.wal_indexing == role::WalIndexingMode::Indexer)
+                .then(|| remote.wal_origin.clone())
+                .flatten()
+                .map(|origin| (origin, remote.wal_checkpoint));
+            self.rebase_write_manifest(ns, remote)?;
             if let Some((origin, checkpoint)) = wal_reclaim {
                 if let Err(error) = self.indexer.reclaim_wal_through(ns, &origin, checkpoint) {
                     eprintln!(
@@ -4186,7 +4258,9 @@ impl AppState {
     /// Start the query-role manifest refresher (#232). Every
     /// `KOSHA_MANIFEST_REFRESH_MS` (default 500; `0` disables) it reads every
     /// namespace's stored version in one query and installs the ones that
-    /// advanced (`follow_stored_version`). The ingest pod never starts it.
+    /// advanced (`follow_stored_version`). An ingest pod starts it only in
+    /// split mode (`KOSHA_WAL_INDEXING=indexer`), where indexer pods commit
+    /// the versions it has to follow.
     /// The thread holds only a `Weak` and exits when the state is dropped.
     /// `KOSHA_BOOT_DURABILITY_SWEEP=background` (#857): after boot, check
     /// every committed segment in S3 and re-upload any that is not
@@ -4468,6 +4542,46 @@ impl AppState {
         self.rebase_write_manifest(ns, remote).map(|_| ())
     }
 
+    /// Record the objects of `manifest`, a version committed to the control
+    /// store that this writer is adopting, as already in S3: its segments
+    /// and its deletion-vector generations were uploaded before their
+    /// commit (`sync_manifest_to_s3`), so a later publication of this pod
+    /// must not upload them again. A segment this pod never built has no
+    /// local directory to upload from (split-mode ingest, 12-04: `500
+    /// publication failed: segment … is missing required file doc_store.bin
+    /// locally`).
+    ///
+    /// Generations of `ns` the adopted version no longer lists are dropped
+    /// from `synced_deletion_vectors`: each delete makes new ones, and
+    /// without this the set grows for the life of the process. A dropped
+    /// path that is still in use costs one idempotent PUT (paths are
+    /// content-addressed). Only for roles that publish: a query pod never
+    /// reads either set.
+    #[cfg(feature = "s3")]
+    fn note_committed_objects(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) {
+        let mut synced = self.synced_segments.lock().unwrap();
+        for entry in &manifest.segments {
+            synced.insert(synced_key(manifest, ns, &entry.segment_id));
+        }
+        drop(synced);
+        let listed: std::collections::HashSet<String> = manifest
+            .deletion_vectors
+            .iter()
+            .filter_map(|(segment, vector)| vector.path(ns, segment).ok())
+            .chain(
+                manifest
+                    .deletion_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.path(ns).ok()),
+            )
+            .collect();
+        let mut synced = self.synced_deletion_vectors.lock().unwrap();
+        synced.retain(|path| {
+            deletion_vector_home(path) != Some(ns.0.as_str()) || listed.contains(path)
+        });
+        synced.extend(listed);
+    }
+
     fn rebase_write_manifest(
         &self,
         ns: &NamespaceId,
@@ -4475,12 +4589,7 @@ impl AppState {
     ) -> Result<kosha_write::RebaseOutcome, KoshaError> {
         #[cfg(feature = "s3")]
         {
-            // Committed segments are already durable and need no upload.
-            let mut synced = self.synced_segments.lock().unwrap();
-            for entry in &remote.segments {
-                synced.insert(synced_key(&remote, ns, &entry.segment_id));
-            }
-            drop(synced);
+            self.note_committed_objects(ns, &remote);
             // A remote compaction that removed a segment carrying this
             // writer's unpublished deletes: the rebase re-applies them by
             // id to the compaction output, which it reads from local disk.
@@ -13908,11 +14017,31 @@ fn handle_put_shards_with_ns(
         }
         controller.ensure_namespace(ns.clone());
     }
+    // A shard another writer already wrote: adopt its committed manifest
+    // as a writer (its segments are in S3, its deletes hydrated), so this
+    // writer's next publication of the shard neither uploads segments it
+    // never built nor drops the shard's deletes.
     for shard in &shard_ids {
         if state.indexer.manifest_version(shard).is_none() {
-            let stored = state.controller.lock().unwrap().try_manifest_cloned(shard);
-            if let Ok(Some(stored)) = stored {
-                state.indexer.restore_manifest(shard.clone(), stored);
+            match state.refresh_write_manifest(shard) {
+                Ok(()) => {}
+                // Nothing is committed yet: the call is safe to repeat.
+                Err(e @ KoshaError::ControlPlane(_)) => {
+                    return ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("loading the committed shard manifest failed: {e}"),
+                    )
+                    .redact(
+                        "loading the committed shard manifest failed: the control store could \
+                         not be reached; nothing was committed, retry",
+                    )
+                    .detail("reason", "control_store")
+                    .detail("outcome", "not_applied")
+                    .into_raw()
+                }
+                Err(e) => {
+                    return publication_error("loading the committed shard manifest failed", &e)
+                }
             }
         }
     }
