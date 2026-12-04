@@ -315,11 +315,14 @@ impl MemoryObjectBackend {
             .store(transient, Ordering::SeqCst);
     }
 
-    /// An injected failure of `what`.
-    fn injected(&self, what: &str) -> KoshaError {
+    /// An injected failure of `what`; `maybe_applied` when the request
+    /// took effect although it reports a failure.
+    fn injected(&self, what: &str, maybe_applied: bool) -> KoshaError {
         let message = format!("injected object store {what} failure");
         if self.inner.transient_failures.load(Ordering::SeqCst) {
-            KoshaError::StorageUnavailable(message)
+            KoshaError::storage_unavailable(message, maybe_applied)
+        } else if maybe_applied {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, message).into()
         } else {
             std::io::Error::other(message).into()
         }
@@ -390,7 +393,7 @@ impl MemoryObjectBackend {
             std::thread::sleep(delay);
         }
         if Self::take(&self.inner.fail_puts) {
-            return Err(self.injected("put"));
+            return Err(self.injected("put", false));
         }
         if conditional && Self::take(&self.inner.phantom_conflicts) {
             return Err(std::io::Error::new(
@@ -419,11 +422,7 @@ impl MemoryObjectBackend {
             .into());
         }
         if Self::take(&self.inner.lose_put_replies) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "injected lost put reply",
-            )
-            .into());
+            return Err(self.injected("lost put reply", true));
         }
         Ok(())
     }
@@ -440,7 +439,7 @@ impl WalObjectBackend for MemoryObjectBackend {
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KoshaError> {
         if Self::take(&self.inner.fail_gets) {
-            return Err(self.injected("get"));
+            return Err(self.injected("get", false));
         }
         Ok(self.inner.objects.lock().unwrap().get(key).cloned())
     }
@@ -704,15 +703,29 @@ mod tests {
     }
 
     /// A transient store failure reaches every waiter of the failed group
-    /// as [`KoshaError::StorageUnavailable`] (the API's retryable 503),
-    /// also when the writer refuses to send another put during an outage.
-    /// Before, the group flattened it to an I/O error (a 500).
+    /// as [`KoshaError::StorageUnavailable`] (the API's retryable 503) with
+    /// its outcome: a refused put (nothing stored) and a put the writer
+    /// held back during an outage are `maybe_applied: false`; a put that
+    /// landed but lost its reply is `maybe_applied: true`. Before, the
+    /// group flattened every one to an I/O error (a 500).
     #[test]
     fn a_transient_store_failure_reaches_the_writer_as_storage_unavailable() {
         let backend = MemoryObjectBackend::new();
         let (writer, _) = open(&backend);
         writer.append(&ns(), &[doc("a")]).unwrap();
         backend.fail_transiently(true);
+        backend.lose_next_put_replies(1);
+        let err = writer.append(&ns(), &[doc("landed")]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                KoshaError::StorageUnavailable {
+                    maybe_applied: true,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
         backend.fail_next_puts(usize::MAX);
         backend.fail_next_gets(usize::MAX);
         for i in 0..20 {
@@ -720,7 +733,13 @@ mod tests {
                 .append(&ns(), &[doc(&format!("down-{i}"))])
                 .unwrap_err();
             assert!(
-                matches!(err, KoshaError::StorageUnavailable(_)),
+                matches!(
+                    err,
+                    KoshaError::StorageUnavailable {
+                        maybe_applied: false,
+                        ..
+                    }
+                ),
                 "append {i}: {err:?}"
             );
         }
@@ -728,7 +747,8 @@ mod tests {
         backend.fail_next_gets(0);
         writer.append(&ns(), &[doc("b")]).unwrap();
         drop(writer);
-        assert_eq!(open(&backend).1, vec!["a", "b"]);
+        // The put whose reply was lost had landed: it replays.
+        assert_eq!(open(&backend).1, vec!["a", "landed", "b"]);
     }
 
     #[test]

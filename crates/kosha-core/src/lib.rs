@@ -6517,7 +6517,16 @@ pub enum KoshaError {
     /// `details.reason: "object_store"`, `retryable: true` and
     /// `Retry-After`. A permanent store answer (403, 400, a missing key)
     /// stays [`KoshaError::NotFound`] or [`KoshaError::Io`].
-    StorageUnavailable(String),
+    StorageUnavailable {
+        message: String,
+        /// Whether the failed request may have taken effect in the store:
+        /// a put that timed out, lost its connection mid-request or got a
+        /// 5xx other than 503 after sending its body. `false` when the
+        /// store refused it before acting (429, `503 SlowDown`, throttling
+        /// codes) or it was never sent. Write routes report it as
+        /// `details.outcome` (`not_applied` / `unknown`).
+        maybe_applied: bool,
+    },
 }
 
 impl std::fmt::Display for KoshaError {
@@ -6540,11 +6549,39 @@ impl std::fmt::Display for KoshaError {
             Self::Fenced { namespace, token, current } => write!(f,
                 "writer fenced for {}: presented fencing token {token}, current token {current}; \
                  another writer owns this namespace", namespace.0),
-            Self::StorageUnavailable(msg) => write!(f, "object store unavailable: {msg}"),
+            Self::StorageUnavailable { message, .. } => {
+                write!(f, "object store unavailable: {message}")
+            }
         }
     }
 }
 impl std::error::Error for KoshaError {}
+
+impl KoshaError {
+    /// A transient object-store failure ([`KoshaError::StorageUnavailable`]).
+    pub fn storage_unavailable(message: impl Into<String>, maybe_applied: bool) -> Self {
+        Self::StorageUnavailable {
+            message: message.into(),
+            maybe_applied,
+        }
+    }
+
+    /// An equal error for one more waiter on a shared failure
+    /// (`KoshaError` is not `Clone`): an I/O error keeps its kind, a
+    /// transient object-store failure stays
+    /// [`KoshaError::StorageUnavailable`] with its outcome, anything else
+    /// becomes an I/O error carrying its text.
+    pub fn replica(&self) -> Self {
+        match self {
+            Self::StorageUnavailable {
+                message,
+                maybe_applied,
+            } => Self::storage_unavailable(message.clone(), *maybe_applied),
+            Self::Io(io) => std::io::Error::new(io.kind(), io.to_string()).into(),
+            other => std::io::Error::other(other.to_string()).into(),
+        }
+    }
+}
 impl From<std::io::Error> for KoshaError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)

@@ -1542,9 +1542,19 @@ fn rebase_backoff(attempt: u32) -> Duration {
 /// rebases onto the newest publication and answers a retryable
 /// `write_conflict`, so the identical retry runs against segments that
 /// exist. Writes are id-keyed and last-write-wins, so a retry of a batch
-/// that partly landed (its WAL record is durable) converges. Anything else
-/// is a server error.
-fn write_error(state: &AppState, ns: &NamespaceId, context: &str, error: &KoshaError) -> String {
+/// that partly landed (its WAL record is durable) converges. A transient
+/// object-store failure is the store's 503 with the write's outcome
+/// ([`write_storage_unavailable`]); `appended`: the request's records were
+/// already durable in the WAL when it failed. Anything else is a server
+/// error.
+fn write_error(
+    state: &AppState,
+    ns: &NamespaceId,
+    context: &str,
+    error: &KoshaError,
+    mode: WriteMode,
+    appended: bool,
+) -> String {
     if let KoshaError::SegmentNotFound(segment) = error {
         if state.ingest_host.is_none() {
             if let Err(e) = state.refresh_write_manifest(ns) {
@@ -1561,7 +1571,87 @@ fn write_error(state: &AppState, ns: &NamespaceId, context: &str, error: &KoshaE
             .detail("reason", "segment_retired")
             .into_raw();
     }
+    if let KoshaError::StorageUnavailable { maybe_applied, .. } = error {
+        return write_storage_unavailable(context, error, mode, appended || *maybe_applied);
+    }
     server_error(context, error)
+}
+
+/// How a write was asked for, which decides what its error responses
+/// may promise.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WriteMode {
+    /// `disable_backpressure`: skip the unindexed-backlog check.
+    pub(crate) skip_backpressure: bool,
+    /// Replaying the identical request after it may already have taken
+    /// effect is harmless: plain upserts and deletes (id-keyed,
+    /// last-write-wins) and `doc` merges. Not a scripted update (it would
+    /// apply twice) or a `not_exists` conditional write (its retry would
+    /// find its own document and skip, reporting the write as not
+    /// applied).
+    pub(crate) replay_safe: bool,
+}
+
+impl WriteMode {
+    /// A plain upsert, replace or delete.
+    pub(crate) const PLAIN: Self = Self {
+        skip_backpressure: false,
+        replay_safe: true,
+    };
+}
+
+/// The 503 for a write route's transient object-store failure, saying
+/// whether the write took effect (`details.outcome`):
+/// - `not_applied`: the store refused the request before acting on it
+///   (429, `503 SlowDown`) or nothing was sent. Retryable.
+/// - `unknown` (`maybe_applied`): a put timed out, lost its connection or
+///   got a 500 after sending, or the records were already durable in the
+///   WAL. Retryable only for a replay-safe write ([`WriteMode`]);
+///   otherwise `retryable: false`, like a forwarded write whose outcome is
+///   unknown.
+fn write_storage_unavailable(
+    context: &str,
+    error: &KoshaError,
+    mode: WriteMode,
+    maybe_applied: bool,
+) -> String {
+    let response = storage_unavailable_error(context, error).detail(
+        "outcome",
+        if maybe_applied {
+            "unknown"
+        } else {
+            "not_applied"
+        },
+    );
+    if maybe_applied && !mode.replay_safe {
+        response.not_retryable().into_raw()
+    } else {
+        response.into_raw()
+    }
+}
+
+/// [`publication_error`] for a write route whose records are already
+/// durable in the WAL: a transient store failure has outcome `unknown`
+/// ([`write_storage_unavailable`]).
+fn write_publication_error(context: &str, error: &KoshaError, mode: WriteMode) -> String {
+    match error {
+        KoshaError::StorageUnavailable { .. } => {
+            write_storage_unavailable(context, error, mode, true)
+        }
+        _ => publication_error(context, error),
+    }
+}
+
+/// The [`WriteMode`] of an upsert or replace with `condition`: a
+/// `not_exists` write is not replay-safe.
+fn write_mode(
+    skip_backpressure: bool,
+    condition: Option<&kosha_core::WriteCondition>,
+) -> WriteMode {
+    WriteMode {
+        skip_backpressure,
+        replay_safe: !condition.is_some_and(|c| c.not_exists),
+    }
 }
 
 /// HTTP response for a failed manifest publication: a conflict another
@@ -1610,12 +1700,15 @@ fn publication_error(context: &str, error: &KoshaError) -> String {
 /// timeout or a dropped connection, after the SDK's retries). The store's
 /// own text (bucket, keys, request ids) goes to the log only.
 fn storage_unavailable(context: &str, error: &KoshaError) -> String {
+    storage_unavailable_error(context, error).into_raw()
+}
+
+fn storage_unavailable_error(context: &str, error: &KoshaError) -> ApiError {
     ApiError::new(ErrorCode::Unavailable, format!("{context}: {error}"))
         .redact(format!(
             "{context}: object storage is temporarily unavailable; retry"
         ))
         .detail("reason", "object_store")
-        .into_raw()
 }
 
 /// The response for a [`KoshaError`] a route has no more specific answer
@@ -1623,7 +1716,7 @@ fn storage_unavailable(context: &str, error: &KoshaError) -> String {
 /// ([`storage_unavailable`]); anything else a 500 whose detail is logged.
 fn server_error(context: &str, error: &KoshaError) -> String {
     match error {
-        KoshaError::StorageUnavailable(_) => storage_unavailable(context, error),
+        KoshaError::StorageUnavailable { .. } => storage_unavailable(context, error),
         _ => api_error(ErrorCode::Internal, &format!("{context}: {error}")),
     }
 }
@@ -4721,8 +4814,8 @@ impl AppState {
                     // A transient store failure stays one: the publication
                     // answers a retryable 503, not a 500.
                     first_error.get_or_insert(match e {
-                        KoshaError::StorageUnavailable(_) => {
-                            KoshaError::StorageUnavailable(message)
+                        KoshaError::StorageUnavailable { maybe_applied, .. } => {
+                            KoshaError::storage_unavailable(message, maybe_applied)
                         }
                         _ => KoshaError::NotFound(message),
                     });
@@ -5240,8 +5333,8 @@ impl AppState {
                     }
                     Err(e) => {
                         failed += 1;
-                        if matches!(e, KoshaError::StorageUnavailable(_)) {
-                            request.mark_storage_unavailable();
+                        if matches!(e, KoshaError::StorageUnavailable { .. }) {
+                            request.mark_storage_unavailable(path);
                         }
                         eprintln!("WARN: S3 download failed for {path}: {e}");
                     }
@@ -6750,6 +6843,21 @@ impl AppState {
                         continue;
                     };
                     let s3_prefix = rel_path.to_string_lossy().into_owned();
+                    // A sidecar whose GET failed transiently is not missing
+                    // from the store: pulling the whole doc store for it
+                    // would cost the request the bytes the sidecar exists
+                    // to avoid. The segment stays incomplete and the search
+                    // answers the retryable 503 (`hydration_failed`).
+                    if reason == DocStoreFallbackReason::Missing
+                        && request.storage_failed(&format!("{s3_prefix}/doc_store.offsets"))
+                    {
+                        eprintln!(
+                            "WARN: segment {s3_prefix}: doc_store.offsets fetch failed transiently; \
+                             not falling back to doc_store.bin{}",
+                            request_id()
+                        );
+                        continue;
+                    }
                     eprintln!(
                     "WARN: segment {s3_prefix}: {}; falling back to the eager doc_store.bin path \
                      for this search. Repair the sidecar with \
@@ -7666,7 +7774,8 @@ fn segment_is_lazy_capable(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DocStoreFallbackReason {
     /// `doc_store.offsets` is not on local disk after hydration: absent
-    /// from S3, or the GET failed.
+    /// from S3, or the GET failed. A transient GET failure does not fall
+    /// back (see `ensure_scoring_files_local`).
     Missing,
     /// `doc_store.offsets` is local but the reader would reject it.
     Rejected,
@@ -10184,6 +10293,7 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
 
     let ns = request.namespace;
     let mut documents = request.documents;
+    let mode = write_mode(skip_backpressure, request.condition.as_ref());
     let conditional_mu = request
         .condition
         .as_ref()
@@ -10220,7 +10330,7 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
         .usage
         .as_ref()
         .map_or(0, |_| usage::documents_vector_dimensions(&documents));
-    match write_routed(state, &ns, documents, false, skip_backpressure) {
+    match write_routed(state, &ns, documents, false, mode) {
         Ok(count) => {
             state.metrics.record_indexed(count as u64);
             if let Some(meter) = state.usage.as_ref() {
@@ -10417,7 +10527,7 @@ fn write_routed(
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
     replace: bool,
-    skip_backpressure: bool,
+    mode: WriteMode,
 ) -> Result<usize, String> {
     if let Some(response) = read_only_rejection(state, ns) {
         return Err(response);
@@ -10431,28 +10541,33 @@ fn write_routed(
         if let Some(max) = limits.bytes_per_namespace {
             return state.tenant_limits.with_storage_admission(&tenant, || {
                 check_namespace_storage(state, ns, &tenant, max, &documents, replace)?;
-                write_to_shards(state, ns, documents, write, skip_backpressure)
+                write_to_shards(state, ns, documents, write, mode)
             });
         }
     }
-    write_to_shards(state, ns, documents, write, skip_backpressure)
+    write_to_shards(state, ns, documents, write, mode)
 }
 
 fn write_to_shards(
     state: &AppState,
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
-    write: fn(&AppState, &NamespaceId, Vec<kosha_core::Document>, bool) -> Result<usize, String>,
-    skip_backpressure: bool,
+    write: fn(
+        &AppState,
+        &NamespaceId,
+        Vec<kosha_core::Document>,
+        WriteMode,
+    ) -> Result<usize, String>,
+    mode: WriteMode,
 ) -> Result<usize, String> {
     let Some(shards) = state.indexer.shard_count(ns) else {
-        return write(state, ns, documents, skip_backpressure);
+        return write(state, ns, documents, mode);
     };
     let routed = route_to_shards(ns, shards, documents);
     if routed.len() <= 1 {
         let mut total = 0;
         for (shard, docs) in routed {
-            total += write(state, &shard, docs, skip_backpressure)?;
+            total += write(state, &shard, docs, mode)?;
         }
         return Ok(total);
     }
@@ -10460,7 +10575,7 @@ fn write_to_shards(
     let results: Vec<Result<usize, String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = routed
             .into_iter()
-            .map(|(shard, docs)| scope.spawn(move || write(state, &shard, docs, skip_backpressure)))
+            .map(|(shard, docs)| scope.spawn(move || write(state, &shard, docs, mode)))
             .collect();
         handles
             .into_iter()
@@ -10480,7 +10595,7 @@ fn index_into(
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
 ) -> Result<usize, String> {
-    index_into_with(state, ns, documents, false)
+    index_into_with(state, ns, documents, WriteMode::PLAIN)
 }
 
 /// `POST /index` for one (unsharded or shard) namespace. `Err` carries a
@@ -10489,7 +10604,7 @@ fn index_into_with(
     state: &AppState,
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
-    skip_backpressure: bool,
+    mode: WriteMode,
 ) -> Result<usize, String> {
     let started = Instant::now();
     let write_metrics = state.ingest_stats.metrics();
@@ -10500,7 +10615,7 @@ fn index_into_with(
     // Per written namespace, so a sharded namespace caps each shard.
     if let Some(response) = state
         .unindexed_backpressure(&ns)
-        .filter(|_| !skip_backpressure)
+        .filter(|_| !mode.skip_backpressure)
     {
         return Err(response);
     }
@@ -10552,7 +10667,7 @@ fn index_into_with(
             Err(KoshaError::InvalidQuery(message)) => {
                 return Err(api_error(ErrorCode::InvalidArgument, &message))
             }
-            Err(e) => return Err(write_error(state, &ns, "indexing error", &e)),
+            Err(e) => return Err(write_error(state, &ns, "indexing error", &e, mode, false)),
         };
         // A buffer past its flush trigger is flushed by a background
         // worker (#785), or here when none runs or the namespace is already
@@ -10565,7 +10680,7 @@ fn index_into_with(
                 state.flush_queue.push(&ns);
             } else {
                 if let Err(e) = indexer.flush_for_write(&ns) {
-                    return Err(write_error(state, &ns, "indexing error", &e));
+                    return Err(write_error(state, &ns, "indexing error", &e, mode, true));
                 }
                 flushed_here = true;
             }
@@ -10610,7 +10725,7 @@ fn index_into_with(
     };
     write_metrics.server_stage(ingest_stats::ServerStage::Publish, publishing.elapsed());
     if let Err(e) = published {
-        return Err(publication_error("publication failed", &e));
+        return Err(write_publication_error("publication failed", &e, mode));
     }
 
     write_metrics.server_stage(ingest_stats::ServerStage::Total, started.elapsed());
@@ -10758,7 +10873,16 @@ fn apply_condition(
         let found = state
             .indexer
             .latest_fields_for(&target, &existing_ids, condition.field.as_deref())
-            .map_err(|e| write_error(state, &target, "condition lookup", &e))?;
+            .map_err(|e| {
+                write_error(
+                    state,
+                    &target,
+                    "condition lookup",
+                    &e,
+                    WriteMode::PLAIN,
+                    false,
+                )
+            })?;
         latest.extend(found);
     }
     let mut results = Vec::with_capacity(documents.len());
@@ -10850,7 +10974,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     if let Err(e) = normalize_base64_vectors(&mut documents) {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
-    let skip_backpressure = request.disable_backpressure;
+    let mode = write_mode(request.disable_backpressure, request.condition.as_ref());
     let conditional_mu = request
         .condition
         .as_ref()
@@ -10888,7 +11012,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
         .usage
         .as_ref()
         .map_or(0, |_| usage::documents_vector_dimensions(&documents));
-    match write_routed(state, &namespace, documents, true, skip_backpressure) {
+    match write_routed(state, &namespace, documents, true, mode) {
         Ok(count) => {
             state.metrics.record_indexed(count as u64);
             if let Some(meter) = state.usage.as_ref() {
@@ -10910,13 +11034,13 @@ fn replace_into(
     state: &AppState,
     namespace: &NamespaceId,
     documents: Vec<kosha_core::Document>,
-    skip_backpressure: bool,
+    mode: WriteMode,
 ) -> Result<usize, String> {
     let namespace = namespace.clone();
     state.ensure_writable(&namespace)?;
     if let Some(response) = state
         .unindexed_backpressure(&namespace)
-        .filter(|_| !skip_backpressure)
+        .filter(|_| !mode.skip_backpressure)
     {
         return Err(response);
     }
@@ -10930,7 +11054,16 @@ fn replace_into(
             Err(KoshaError::InvalidQuery(message)) => {
                 return Err(api_error(ErrorCode::InvalidArgument, &message))
             }
-            Err(error) => return Err(write_error(state, &namespace, "replacement error", &error)),
+            Err(error) => {
+                return Err(write_error(
+                    state,
+                    &namespace,
+                    "replacement error",
+                    &error,
+                    mode,
+                    false,
+                ))
+            }
         }
     };
     {
@@ -10938,7 +11071,7 @@ fn replace_into(
         controller.ensure_namespace(namespace.clone());
     }
     if let Err(e) = state.publish_namespace(&namespace) {
-        return Err(publication_error("publication failed", &e));
+        return Err(write_publication_error("publication failed", &e, mode));
     }
 
     Ok(count)
@@ -15443,7 +15576,7 @@ fn search_error_response(e: &KoshaError) -> String {
                 .detail("reason", "writer_lease")
                 .into_raw()
         }
-        KoshaError::StorageUnavailable(_) => storage_unavailable("search error", e),
+        KoshaError::StorageUnavailable { .. } => storage_unavailable("search error", e),
         KoshaError::NotFound(_) => api_error(ErrorCode::NotFound, &e.to_string()),
         // Internal I/O, serde and segment text (local paths among it) goes
         // to the log keyed by request id, never to the caller (ADR-350 §b).

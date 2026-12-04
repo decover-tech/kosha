@@ -1077,7 +1077,7 @@ impl WalWriter {
         };
         if let Some(e) = failure {
             for record in &batch {
-                state.failed.insert(record.lsn, replicate(&e));
+                state.failed.insert(record.lsn, e.replica());
             }
         }
         state.resolved_through = state.resolved_through.max(last);
@@ -1126,8 +1126,10 @@ impl WalWriter {
                         ambiguous.len()
                     );
                     let error = match &error {
-                        KoshaError::StorageUnavailable(_) => {
-                            KoshaError::StorageUnavailable(message)
+                        // Nothing was sent: whatever the read's outcome, this
+                        // group's records cannot have landed.
+                        KoshaError::StorageUnavailable { .. } => {
+                            KoshaError::storage_unavailable(message, false)
                         }
                         KoshaError::Io(io) => std::io::Error::new(io.kind(), message).into(),
                         _ => std::io::Error::other(message).into(),
@@ -1481,18 +1483,6 @@ enum GroupFailure {
     /// Nothing was sent, so there is no attempt to remember; the key is
     /// retried.
     Unsent(KoshaError),
-}
-
-/// An equal error for one more waiter of a failed group (`KoshaError` is
-/// not `Clone`): an I/O error keeps its kind, a transient object-store
-/// failure stays [`KoshaError::StorageUnavailable`] (the API answers it
-/// with a retryable 503), anything else becomes an I/O error with its text.
-fn replicate(error: &KoshaError) -> KoshaError {
-    match error {
-        KoshaError::StorageUnavailable(message) => KoshaError::StorageUnavailable(message.clone()),
-        KoshaError::Io(io) => std::io::Error::new(io.kind(), io.to_string()).into(),
-        other => std::io::Error::other(other.to_string()).into(),
-    }
 }
 
 fn is_conflict(error: &KoshaError) -> bool {

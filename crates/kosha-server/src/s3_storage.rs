@@ -50,10 +50,11 @@ thread_local! {
     pub(crate) static S3_ERRORS_LOGGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Error codes the SDK's own retry classifier treats as throttling or
-/// transient (`aws-runtime`'s `THROTTLING_ERRORS` and `TRANSIENT_ERRORS`;
-/// that crate is not a direct dependency, so the lists are copied).
-const TRANSIENT_S3_CODES: &[&str] = &[
+/// Error codes the SDK's own retry classifier treats as throttling
+/// (`aws-runtime`'s `THROTTLING_ERRORS`; that crate is not a direct
+/// dependency, so the list is copied). The store refused the request
+/// before acting on it.
+const THROTTLING_S3_CODES: &[&str] = &[
     "Throttling",
     "ThrottlingException",
     "ThrottledException",
@@ -68,52 +69,70 @@ const TRANSIENT_S3_CODES: &[&str] = &[
     "SlowDown",
     "PriorRequestNotComplete",
     "EC2ThrottledException",
-    "RequestTimeout",
-    "RequestTimeoutException",
 ];
 
+/// The SDK's transient codes (`aws-runtime`'s `TRANSIENT_ERRORS`): the
+/// request timed out on the store's side.
+const TIMEOUT_S3_CODES: &[&str] = &["RequestTimeout", "RequestTimeoutException"];
+
 /// Whether an S3 SDK error is transient — the identical request may
-/// succeed later: a timeout, a connection that failed or dropped, a
-/// response cut off, or a service answer with status 429/500/502/503/504
-/// or a throttling/timeout code (`503 SlowDown`, `500 InternalError`).
+/// succeed later — and if so whether the failed request may have taken
+/// effect (`Some(maybe_applied)`); `None` for a permanent failure.
+///
+/// - Refused before acting, `Some(false)`: status 429 or 503, or a
+///   throttling code (`503 SlowDown`).
+/// - Outcome unknown, `Some(true)`: a timeout (client or store side), a
+///   connection that failed or dropped, a response that could not be read
+///   (unless its status is a 4xx), or status 500/502/504
+///   (`500 InternalError`: S3 may have stored a put).
+/// - Permanent, `None`: every other answer — 403, 400, a missing key
+///   (404 `NoSuchKey`), a failed precondition (412).
+///
 /// The same classes the SDK's standard retry strategy retries, read from
 /// the typed error, so a failure that outlasted those retries keeps its
-/// class. A 403, a 400, a missing key and a failed precondition are
-/// permanent.
-pub(crate) fn s3_error_is_transient<E>(
+/// class.
+pub(crate) fn s3_transient<E>(
     e: &aws_sdk_s3::error::SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
-) -> bool
+) -> Option<bool>
 where
     E: aws_sdk_s3::error::ProvideErrorMetadata,
 {
     use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
     use aws_smithy_types::retry::ErrorKind;
+    let status = e.raw_response().map(|r| r.status().as_u16());
     match e {
-        SdkError::TimeoutError(_) | SdkError::ResponseError(_) => true,
-        SdkError::DispatchFailure(failure) => {
-            failure.is_io()
-                || failure.is_timeout()
-                || matches!(
-                    failure.as_other(),
-                    Some(ErrorKind::TransientError | ErrorKind::ThrottlingError)
-                )
+        SdkError::TimeoutError(_) => Some(true),
+        // An answer that could not be read: a 4xx is the store refusing
+        // the request whatever its body said.
+        SdkError::ResponseError(_) => {
+            (!status.is_some_and(|s| (400..500).contains(&s))).then_some(true)
         }
+        SdkError::DispatchFailure(failure) => (failure.is_io()
+            || failure.is_timeout()
+            || matches!(
+                failure.as_other(),
+                Some(ErrorKind::TransientError | ErrorKind::ThrottlingError)
+            ))
+        .then_some(true),
         SdkError::ServiceError(_) => {
-            e.raw_response()
-                .is_some_and(|r| matches!(r.status().as_u16(), 429 | 500 | 502 | 503 | 504))
-                || e.code()
-                    .is_some_and(|code| TRANSIENT_S3_CODES.contains(&code))
+            let code = e.code().unwrap_or_default();
+            if matches!(status, Some(429 | 503)) || THROTTLING_S3_CODES.contains(&code) {
+                Some(false)
+            } else if matches!(status, Some(500 | 502 | 504)) || TIMEOUT_S3_CODES.contains(&code) {
+                Some(true)
+            } else {
+                None
+            }
         }
-        _ => false,
+        _ => None,
     }
 }
 
 /// `message` (an S3 SDK failure already described, and logged where the
 /// call site logs) as a [`KoshaError`] of the right class: a transient
-/// failure ([`s3_error_is_transient`]) is
-/// [`KoshaError::StorageUnavailable`], which the API answers with a
-/// retryable 503; anything else stays [`KoshaError::NotFound`], as every
-/// S3 failure was before.
+/// failure ([`s3_transient`]) is [`KoshaError::StorageUnavailable`],
+/// which the API answers with a retryable 503; anything else stays
+/// [`KoshaError::NotFound`], as every S3 failure was before.
 pub(crate) fn s3_error<E>(
     e: &aws_sdk_s3::error::SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
     message: String,
@@ -121,11 +140,16 @@ pub(crate) fn s3_error<E>(
 where
     E: aws_sdk_s3::error::ProvideErrorMetadata,
 {
-    if s3_error_is_transient(e) {
-        KoshaError::StorageUnavailable(message)
-    } else {
-        KoshaError::NotFound(message)
+    match s3_transient(e) {
+        Some(maybe_applied) => KoshaError::storage_unavailable(message, maybe_applied),
+        None => KoshaError::NotFound(message),
     }
+}
+
+/// A GET whose body was cut off or came up short: transient (the
+/// connection dropped mid-stream); a read applies nothing.
+fn read_body_failed(message: String) -> KoshaError {
+    KoshaError::storage_unavailable(message, false)
 }
 
 /// A `DeleteObjects` answer that refused some keys (a 200 whose body lists
@@ -135,10 +159,12 @@ where
 /// permanent (`AccessDenied`), as before.
 fn delete_objects_failed(errors: &[aws_sdk_s3::types::Error], message: String) -> KoshaError {
     let transient = |code: &str| {
-        TRANSIENT_S3_CODES.contains(&code) || matches!(code, "InternalError" | "ServiceUnavailable")
+        THROTTLING_S3_CODES.contains(&code)
+            || TIMEOUT_S3_CODES.contains(&code)
+            || matches!(code, "InternalError" | "ServiceUnavailable")
     };
     if errors.iter().all(|e| e.code().is_some_and(transient)) {
-        KoshaError::StorageUnavailable(message)
+        KoshaError::storage_unavailable(message, true)
     } else {
         KoshaError::NotFound(message)
     }
@@ -1620,7 +1646,7 @@ impl S3Storage {
             .collect()
             .await
             .map_err(|e| {
-                KoshaError::StorageUnavailable(format!(
+                read_body_failed(format!(
                     "S3 read body: {}",
                     log_s3_error("read body", key, &e)
                 ))
@@ -1953,7 +1979,7 @@ impl S3Storage {
             let mut file = tokio::fs::File::create(&dest).await?;
             let mut written = 0u64;
             while let Some(chunk) = body.try_next().await.map_err(|e| {
-                KoshaError::StorageUnavailable(format!(
+                read_body_failed(format!(
                     "S3 read body: {}",
                     log_s3_error("read body", &key, &e)
                 ))
@@ -2481,7 +2507,7 @@ impl S3Storage {
                 .collect()
                 .await
                 .map_err(|e| {
-                    KoshaError::StorageUnavailable(format!(
+                    read_body_failed(format!(
                         "S3 read body: {}",
                         log_s3_error("read body", &key, &e)
                     ))
@@ -2578,7 +2604,7 @@ async fn get_object_with_retry_ranged(
             resp.body
                 .collect()
                 .await
-                .map_err(|e| KoshaError::StorageUnavailable(format!("S3 read body: {e}")))
+                .map_err(|e| read_body_failed(format!("S3 read body: {e}")))
         }
         .await;
 
@@ -3087,7 +3113,7 @@ impl Part {
                 .map_err(KoshaError::Io)?;
                 let streamed = stream_body_into(resp.body, file, self.start).await?;
                 if streamed.bytes != want {
-                    return Err(KoshaError::StorageUnavailable(format!(
+                    return Err(read_body_failed(format!(
                         "S3 read body: {} [{}, {}) ended after {} bytes",
                         self.path, self.start, self.end, streamed.bytes
                     )));
@@ -3188,7 +3214,7 @@ async fn stream_body_into(
                 bytes += chunk.len() as u64;
             }
             Some(Err(e)) => {
-                return Err(KoshaError::StorageUnavailable(format!("S3 read body: {e}")));
+                return Err(read_body_failed(format!("S3 read body: {e}")));
             }
             None => break,
         }
