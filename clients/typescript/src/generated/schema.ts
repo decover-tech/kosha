@@ -1304,6 +1304,7 @@ export interface components {
              */
             manifest_version?: number;
             namespace?: string;
+            pinning?: components["schemas"]["v1NamespacePinning"];
             /** @description With the dashboard on (#214). */
             recent_queries?: Record<string, unknown>[];
             /** Format: int64 */

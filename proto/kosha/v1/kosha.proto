@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.10.0"
+    version: "1.10.1"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -4821,6 +4821,8 @@ message GetStatsResponse {
   // Writer pods (#785): this process's flush passes and manifest
   // publications of the namespace since it started.
   optional NamespaceIngestStats ingest = 15;
+  // The namespace's pinning (#808); null when it is not pinned.
+  NamespacePinning pinning = 16;
 }
 
 // A writer pod's write-path figures for one namespace since it started (#785).

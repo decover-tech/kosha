@@ -719,6 +719,8 @@ pub struct V1GetStatsResponse {
     pub manifest_version: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<V1NamespacePinning>,
     /// With the dashboard on (#214).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent_queries: Option<Vec<serde_json::Value>>,
