@@ -689,12 +689,39 @@ impl Semaphore {
     /// Block until a permit is available, then hold it until the returned
     /// guard is dropped. Unbounded: for callers where waiting is always
     /// preferable to failing. A wait over [`SLOW_HYDRATION_WAIT`] is logged
-    /// naming `phase`, the hydration that waited.
+    /// naming `phase`, the hydration that waited, and again every
+    /// [`SLOW_HYDRATION_WAIT`] while it is still waiting, so a wait that
+    /// never ends is visible too.
+    ///
+    /// Callers wait on their search's own thread, never on a rayon worker,
+    /// and a holder does only S3 I/O on threads of its own, never work on
+    /// the global pool: so a holder cannot be stuck behind a waiter, the
+    /// lock-ordering stall of #835.
     fn acquire(&self, phase: &str) -> SemaphorePermit<'_> {
         let mut permits = self.permits.lock().unwrap();
         let started = (*permits == 0).then(Instant::now);
+        let mut warn_at = started.map(|t| t + SLOW_HYDRATION_WAIT);
         while *permits == 0 {
-            permits = self.cv.wait(permits).unwrap();
+            let wait = warn_at.map_or(SLOW_HYDRATION_WAIT, |at| {
+                at.saturating_duration_since(Instant::now())
+            });
+            permits = self.cv.wait_timeout(permits, wait).unwrap().0;
+            if let (Some(at), Some(t0)) = (warn_at, started) {
+                if *permits == 0 && Instant::now() >= at {
+                    // Written with the permit lock held: a failed write
+                    // must not panic and poison it.
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr(),
+                        format_args!(
+                            "WARN: hydration slot wait: phase={phase} still waiting after {}ms \
+                         (KOSHA_MAX_CONCURRENT_HYDRATIONS){}\n",
+                            t0.elapsed().as_millis(),
+                            request_id()
+                        ),
+                    );
+                    warn_at = Some(at + SLOW_HYDRATION_WAIT);
+                }
+            }
         }
         *permits -= 1;
         drop(permits);
@@ -12195,7 +12222,6 @@ pub(crate) fn handle_msearch_with_ns(
     body: &[u8],
     state: &AppState,
 ) -> String {
-    use rayon::prelude::*;
     let scoped_ns = tenant_namespace(tenant, namespace);
     let body_val: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -12231,18 +12257,63 @@ pub(crate) fn handle_msearch_with_ns(
         Ok(None) => return namespace_not_found(&ns.0),
         Err(response) => return response,
     };
+    let responses = msearch_fan_out(queries, |query| {
+        msearch_one(query, &scoped_ns, state, &view)
+    });
+    json_ok(&serde_json::json!({ "responses": responses }))
+}
+
+/// Run `one` over `queries` concurrently, answers in input order: the
+/// handler thread plus up to one thread per core, each taking the next
+/// query.
+///
+/// Threads of their own, never rayon's global pool (#835): a query waits
+/// for a scoring slot, and the searches holding the slots need the global
+/// pool to finish (their per-segment work, e.g. the `bm25_stats` pass, is
+/// a `par_iter`). Queries parked on pool workers would starve the slot
+/// holders until the waiters' queue timeout expired. A thread that cannot
+/// be spawned leaves its share to the others.
+fn msearch_fan_out<T: Sync, R: Send>(queries: &[T], one: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let request_id = api_error::current_request_id();
     let principal = authz::current_principal();
-    let responses: Vec<serde_json::Value> = queries
-        .par_iter()
-        .map(|query| {
-            api_error::begin_request(Some(&request_id));
-            authz::with_principal(principal.clone(), || {
-                msearch_one(query, &scoped_ns, state, &view)
+    let next = AtomicUsize::new(0);
+    let drain = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(query) = queries.get(i) else {
+                return done;
+            };
+            done.push((i, one(query)));
+        }
+    };
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(queries.len());
+    let mut answered: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..workers)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("kosha-msearch".into())
+                    .spawn_scoped(scope, || {
+                        api_error::begin_request(Some(&request_id));
+                        authz::with_principal(principal.clone(), drain)
+                    })
+                    .ok()
             })
-        })
-        .collect();
-    json_ok(&serde_json::json!({ "responses": responses }))
+            .collect();
+        let mut answered = drain();
+        for helper in helpers {
+            match helper.join() {
+                Ok(done) => answered.extend(done),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        answered
+    });
+    answered.sort_unstable_by_key(|(i, _)| *i);
+    answered.into_iter().map(|(_, r)| r).collect()
 }
 
 /// One query of a batch search: `{"status": 200, "result": <search
@@ -14164,6 +14235,10 @@ fn search_timing_logged(total_ms: f64, wall_ms: f64, threshold_ms: u64) -> bool 
     total_ms.max(wall_ms) >= threshold_ms as f64
 }
 
+/// A `bm25_stats` phase at least this long is logged on its own `WARN`
+/// line, whatever `KOSHA_SLOW_SEARCH_LOG_MS` says (#835).
+const SLOW_BM25_STATS_MS: f64 = 1000.0;
+
 /// One structured line per slow search request (`KOSHA_SLOW_SEARCH_LOG_MS`,
 /// see [`slow_search_log_ms`]); the cold-read baseline instrument. Greppable as
 /// `search timing:`; every phase is wall-clock ms except `open_total_ms`
@@ -14193,6 +14268,17 @@ fn log_search_timing(
         + phases.score_wall_ms
         + phases.materialize_wall_ms
         + phases.knn_rescore_ms;
+    if phases.bm25_stats_ms >= SLOW_BM25_STATS_MS {
+        eprintln!(
+            "WARN: slow bm25_stats: ns={} bm25_stats={} bm25_stats_ms={:.1} while holding a \
+             scoring slot; the pass is CPU work of milliseconds, so seconds here mean it \
+             waited for the rayon pool (#835){}",
+            ns.0,
+            phases.bm25_stats.as_str(),
+            phases.bm25_stats_ms,
+            request_id()
+        );
+    }
     // Decided before any of the line is formatted: a fast search allocates
     // nothing here.
     if !search_timing_logged(total_ms, wall_ms, slow_search_log_ms()) {
@@ -29417,6 +29503,66 @@ mod tests {
             serde_json::json!({}),
         );
         assert_eq!(status_of(&flushed), 200, "{flushed}");
+    }
+
+    /// #835: a batch search's queries never run on rayon's global pool, and
+    /// answer in input order.
+    #[test]
+    fn msearch_fan_out_keeps_order_off_the_rayon_pool() {
+        let queries: Vec<usize> = (0..40).collect();
+        let answers = msearch_fan_out(&queries, |q| (*q, rayon::current_thread_index()));
+        assert_eq!(answers.iter().map(|(q, _)| *q).collect::<Vec<_>>(), queries);
+        assert!(
+            answers.iter().all(|(_, worker)| worker.is_none()),
+            "{answers:?}"
+        );
+    }
+
+    /// #835: an msearch whose queries all wait for a scoring slot leaves
+    /// rayon's global pool free, so the searches holding the slots (whose
+    /// `bm25_stats` and scoring passes run on that pool) still finish.
+    /// Before, the waiting queries parked one per pool worker and the pool
+    /// ran nothing until their queue timeout shed them.
+    #[test]
+    fn msearch_waiting_for_scoring_slots_does_not_block_the_rayon_pool() {
+        let mut state = test_state();
+        state.search_semaphore =
+            fair_admission::FairSemaphore::new(1, 0, 0, Some(Duration::from_secs(20)));
+        seed_docs(&state, "a");
+        let state = &state;
+        let pool_threads = rayon::current_num_threads();
+        let queries = vec![serde_json::json!({"query_text": "hello"}); pool_threads + 1];
+        let held = state.search_semaphore.try_acquire("other", 1).unwrap();
+        std::thread::scope(|scope| {
+            let batch = scope.spawn(|| {
+                as_tenant(
+                    state,
+                    "a",
+                    "POST /v1/namespaces/docs/msearch",
+                    serde_json::json!({ "queries": queries }),
+                )
+            });
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            wait_for_waiters(state, pool_threads.min(cores));
+
+            // Every global pool worker must be free to run this.
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                rayon::broadcast(|_| ());
+                let _ = tx.send(());
+            });
+            let pool_free = rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(held);
+            assert!(pool_free, "msearch waiters hold rayon's global pool");
+
+            let batch = batch.join().unwrap();
+            assert_eq!(status_of(&batch), 200, "{batch}");
+            let items = body_of(&batch)["responses"].as_array().unwrap().clone();
+            assert_eq!(items.len(), pool_threads + 1);
+            for item in items {
+                assert_eq!(item["status"], 200, "{item}");
+            }
+        });
     }
 
     fn wait_for_waiters(state: &AppState, n: usize) {
