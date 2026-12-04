@@ -14,8 +14,9 @@ RUN cargo chef prepare --recipe-path recipe.json
 # ---------- Build ----------
 FROM chef AS builder
 
+# `make` builds jemalloc, the server's global allocator (tikv-jemalloc-sys).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends protobuf-compiler \
+    && apt-get install -y --no-install-recommends protobuf-compiler make \
     && rm -rf /var/lib/apt/lists/*
 
 # Optional RUSTFLAGS for experiments (e.g. --build-arg

@@ -189,6 +189,7 @@ Peers share cold segments through hydration leases when the binary has **s3** an
 | `KOSHA_SEARCH_DEADLINE_MS` | How long a search may run once it has asked for live memory (admission wait included) before HTTP 429. Checked after the kNN plan and before each segment is scored, so a search overruns it by at most the stage in progress. The queue and admission timeouts bound only the waits; this bounds how long a search on a starved pod keeps its scoring slot (`Searcher::with_search_deadline`). `0` disables it | `30000` | milliseconds |
 | `KOSHA_ADMISSION_TENANT_SHARES` | `on` (or `true`, `1`) splits `KOSHA_SEGMENT_LIVE_MAX_BYTES` between tenants while they compete for it (#342, `kosha_query::MemoryLedger`). Live and reserved bytes are counted per tenant either way. When on, a tenant that has a search running and already holds more than its weighted share (the weights of `KOSHA_TENANT_LIMITS_FILE`, split over the tenants holding or waiting for live memory) is not admitted again while another tenant's search waits for memory within that tenant's own share, so the memory its searches free goes to that waiter first. A waiter asking for more than its share (for one, a search larger than the whole limit) holds nobody back. A tenant held back first evicts its own idle cached segments, and goes ahead if that brings it back under its share; otherwise its search waits and is shed with HTTP 429 after `KOSHA_ADMISSION_TIMEOUT_MS`. Work-conserving: it binds only while another tenant waits, so a lone tenant (or a pod serving only pre-#262 bare namespaces) keeps the whole limit, and a tenant with no search running is never held back. Any other value stops startup | `off` | `on` / `off` |
 | `KOSHA_MAX_BODY_BYTES` | Largest accepted request body; HTTP 413 above it (`auth::max_body_bytes`) | `67108864` (64 MiB) | bytes |
+| `_RJEM_MALLOC_CONF` | Options for the server's heap allocator, jemalloc (#785), e.g. `dirty_decay_ms:5000,muzzy_decay_ms:5000` to return freed memory to the OS sooner. Its background purge threads are always on. See `kosha_allocator_bytes` in docs/metrics.md | jemalloc defaults (10 s decay) | jemalloc option string |
 
 A search the pod sheds gets HTTP 429 with `Retry-After: 1` and a JSON body
 `{"error", "reason", "retry_after_ms"}`. `reason` is `search_queue_full` (the whole queue is
@@ -319,7 +320,7 @@ Read once in `crates/kosha-query/src/lib.rs`.
 | `KOSHA_DEFAULT_CONSISTENCY` | Consistency of a search that does not ask for one: `strong` (also search acknowledged but unindexed writes) or `eventual` (indexed segments only), #255. Unset: `strong`, except on a query pod without `KOSHA_INTERNAL_API_KEY`, which defaults to `eventual` | unset | enum |
 | `KOSHA_STRONG_PUBLICATION_WAIT_MS` | How long a strong search waits for the writer's unindexed tail and the node's manifest to agree on a version (a publication in flight) before it serves the published manifest and sets `diagnostics.consistency_fallback`, #690 | `2000` | u64 |
 | `KOSHA_TAIL_FETCH_TIMEOUT_MS` | Query pods: timeout of the fetch of the ingest pod's unindexed tail for a strong search (#255) | `10000` | ms |
-| `KOSHA_MAX_UNINDEXED_BYTES` | Per-namespace cap on acknowledged but unindexed writes; past it `/index` and `/replace` return 429 with `retry-after` (#255). `0` disables | `2147483648` (2 GiB) | bytes |
+| `KOSHA_MAX_UNINDEXED_BYTES` | Per-namespace cap on acknowledged but unindexed writes; past it `/index` and `/replace` return 429 with `retry-after` (#255), unless the write sets `"disable_backpressure": true` (#819). `0` disables | `2147483648` (2 GiB) | bytes |
 | `KOSHA_MAX_UNINDEXED_DOCS` | Per-namespace cap on unindexed documents, as above (#255) | unset | documents |
 
 ## Warmup
@@ -905,7 +906,7 @@ that, so a rolling upgrade with mixed peers works.
 | --- | --- | --- | --- |
 | `KOSHA_METRICS` | `off` (or `false`, `0`) makes `GET /metrics` return 404 | on | flag |
 | `KOSHA_METRICS_AUTH` | `admin` requires the `KOSHA_ADMIN_API_KEY` credential on `GET /metrics` (403 without it). `none` (or unset) leaves it open, like `/healthz`. Any other value is treated as `admin` | `none` | `none` \| `admin` |
-| `KOSHA_METRICS_NAMESPACE_LABELS` | `on` (or `true`, `1`) adds a `namespace` label to `kosha_search_requests_total`. One series per namespace and outcome, and it publishes tenant namespace names to whoever can scrape. See `metrics.md` | off | flag |
+| `KOSHA_METRICS_NAMESPACE_LABELS` | `on` (or `true`, `1`) adds a `namespace` label to `kosha_search_requests_total`, and exports `kosha_namespace_segments` per namespace (#785). One series per namespace and outcome, and it publishes tenant namespace names to whoever can scrape. See `metrics.md` | off | flag |
 | `KOSHA_METRICS_TENANT_LABELS` | `on` (or `true`, `1`) adds a `tenant` label to `kosha_tenant_rejections_total` and the `kosha_cache_*` families (#342). One series per tenant and reason (or cache), and it publishes tenant ids to whoever can scrape. See `metrics.md` | off | flag |
 | `KOSHA_SLOW_SEARCH_LOG_MS` | A search prints its `search timing:` log line (per-phase ms, S3 fetches, kNN counters) only when the larger of its `total_ms` (sum of the scored phases) and `wall_ms` (the handler's wall time up to the built response) is at least this. Result-cache hits never print it. `0` prints it for every search, as before; set it when a bench or eval reads those lines. Read once in `main.rs` (`slow_search_log_ms`); an unparseable value logs one `WARN:` at startup and falls back to the default | `1000` | ms |
 
@@ -960,11 +961,53 @@ has lapsed. Writes it acknowledged but never published stay in its WAL.
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_FLUSH_THRESHOLD` | Buffered documents per namespace that trigger an auto-flush. Must be > 0 | `1000` | documents |
+| `KOSHA_FLUSH_BYTES` | Approximate buffered bytes per namespace (ids, field names and values, counted as `KOSHA_MAX_UNINDEXED_BYTES` counts them) that also trigger an auto-flush, whatever the document count (#785). Lets large-vector documents and small text documents both cut sensibly sized segments. `0` disables it. Ignored with `KOSHA_WAL_INDEXING=indexer`, like `KOSHA_FLUSH_THRESHOLD` | `67108864` (64 MiB) | bytes |
 | `KOSHA_FLUSH_MAX_AGE_MS` | Longest pending documents wait before an idle flush; `0` disables the timer | `1000` | milliseconds |
+| `KOSHA_FLUSH_WORKERS` | Background threads that flush and publish a namespace once a write takes it past `KOSHA_FLUSH_THRESHOLD` or `KOSHA_FLUSH_BYTES` (#785). The write returns once durable in the WAL instead of building the segment and publishing the manifest itself; a namespace already holding twice its trigger is still flushed by the write, as backpressure. `0` flushes on the writing request, the earlier behaviour. Writer pods only, and not with `KOSHA_WAL_INDEXING=indexer` | `4` | threads |
 | `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS` | Segment writers one flush round may run for one namespace; `1` means a single writer | `4` | writers |
 | `KOSHA_MIN_DOCS_PER_FLUSH_WRITER` | Backlog per writer before a flush splits across several writers | value of `KOSHA_FLUSH_THRESHOLD` | documents |
 | `KOSHA_SEGMENT_BUILD_MEMORY_BYTES` | In-memory postings per segment build before spilling sorted runs to disk (`kosha-segment`) | `268435456` (256 MiB) | bytes |
 | `KOSHA_BUFFERED_UPSERTS` | Keep ID-colliding upserts in the write buffer and tombstone superseded flushed copies atomically on flush instead of building a synchronous `-upsert-` segment (Phase V.1). Auto-enabled on `ingest` when `KOSHA_WAL_INDEXING=indexer` | `off` (`on` under `KOSHA_WAL_INDEXING=indexer`) | bool |
+
+### Bulk loads on an S3 WAL
+
+The defaults suit a steady trickle of writes: a 1,000-document or 1 s flush keeps writes visible
+quickly. A backfill of millions of documents with many concurrent writers needs fewer, larger
+segments, and enough concurrent writes to hide the S3 PUT latency (#785).
+
+How a write is acknowledged with `KOSHA_WAL_MODE=s3`: each write queues its WAL record and waits
+for the group commit (one conditional PUT) that carries it. It does not build segments or publish
+the manifest: a write that takes the namespace past a flush trigger hands it to a background flush
+worker (`KOSHA_FLUSH_WORKERS`), so concurrent writes no longer queue behind a publication. Concurrent writes share that PUT,
+whether they go to one namespace or to many. Each WAL stripe has one PUT in flight at a time, so a
+write that arrives while a PUT is in flight waits for it and then rides the next one. An
+acknowledgement therefore takes one to two PUT round trips whatever the concurrency, and
+throughput grows with the number of concurrent writers, up to the 16 MiB group cut per PUT.
+
+Recommended settings for the ingest pod during a bulk load:
+
+| Variable | Bulk value | Why |
+| --- | --- | --- |
+| `KOSHA_FLUSH_THRESHOLD` | `20000` to `50000` | Fewer, larger segments: each flush adds a segment and a manifest publication that lists every segment |
+| `KOSHA_FLUSH_BYTES` | `67108864` (the default) to `268435456` | Caps a flushed segment, and the memory one namespace's buffer holds, when documents are large. 20,000 documents with 1536-d vectors are several hundred MB, so with vectors the byte limit, not the document count, decides |
+| `KOSHA_FLUSH_MAX_AGE_MS` | `5000` to `30000` | The idle-flush timer otherwise cuts a segment about every second under constant load. Writes are durable in the WAL either way; this only delays visibility |
+| `KOSHA_WAL_STRIPES` | `4` to `8` | Namespaces on different stripes commit in parallel PUTs. One namespace always uses one stripe |
+| `KOSHA_WAL_GROUP_COMMIT_MS` | `2` (the default) to `20` | Gathers more writers into each PUT once concurrency is seen. A lone writer never waits |
+| `KOSHA_FLUSH_WORKERS` | `4` (the default) to `8` | Namespaces flushed and published in parallel, off the write path |
+| `KOSHA_MAX_UNINDEXED_DOCS`, `KOSHA_MAX_UNINDEXED_BYTES` | leave set | The backpressure (429 with `Retry-After`) that stops a loader from outrunning flushes |
+
+On the loader side: run 8 to 32 concurrent writers, more than one per namespace when a namespace is
+large (they share PUTs), send batches of a few hundred to a few thousand documents, and back off on
+429. Restore the trickle defaults when the load ends, so small writes become visible quickly again.
+
+Watch `kosha_namespace_segments_max` and the per-namespace `segments` in `GET /v1/stats` (see
+[`metrics.md`](metrics.md#writes)). A namespace whose segment count keeps climbing during the load
+is flushing faster than compaction merges: raise the flush thresholds, or give the indexer more
+compaction capacity (`KOSHA_COMPACTION_MAX_CONCURRENT`, a shorter `KOSHA_COMPACTION_INTERVAL_MS`,
+more indexer replicas for the duration of the load). The indexer HPA in `k8s/` scales on CPU, which
+does not see merge debt; scaling it on segment count is not done yet.
+`kosha_write_stage_seconds{stage="wal_append"}` is the time a write waits for the WAL, and
+`kosha_wal_group_records_total / kosha_wal_groups_total{outcome="ok"}` how many writes share a PUT.
 
 ## WAL
 
@@ -972,7 +1015,7 @@ Read in `GroupCommitConfig::from_env` (`crates/kosha-write/src/wal.rs`).
 
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
-| `KOSHA_WAL_GROUP_COMMIT_MS` | How long a commit waits for more records once concurrent writers are seen; `0` commits when the previous fsync ends. A single writer never waits | `2` | milliseconds |
+| `KOSHA_WAL_GROUP_COMMIT_MS` | How long a commit waits for more records once concurrent writers are seen; `0` commits when the previous fsync (or PUT) ends. A single writer never waits. Writers to one namespace share commits too (#785) | `2` | milliseconds |
 | `KOSHA_WAL_GROUP_COMMIT_BYTES` | Size at which a commit group is cut | `16777216` (16 MiB) | bytes |
 | `KOSHA_WAL_COMPRESSION` | WAL v4 frame compression (`zstd`, `zstd:<1-19>`, or `none`/`off`). Compresses on caller threads outside the commit lock and falls back to v3 when compression does not shrink a record (Phase V.2) | `zstd` (level 1) | enum |
 | `KOSHA_WAL_MODE` | `local` keeps the WAL on the ingest pod's disk; `s3` writes every group-commit file to S3 (create-if-absent) before acknowledging it (#236). `s3` needs **s3** and `KOSHA_S3_BUCKET` (`main.rs`) | `local` | enum |
@@ -1193,7 +1236,7 @@ This measures scoring and ranking over synthetic centroids, not end-to-end searc
 Posting overlap is the fraction of the exact plan's selected postings retained
 after the 1-bit shortlist and f32 rerank. A shortlist smaller than the exact plan
 cannot reach full overlap. The RaBitQ confidence margin is not a guaranteed bound.
-| `KOSHA_BENCH_BATCH_SIZE`, `KOSHA_BENCH_BACKLOG_DOCS`, `KOSHA_BENCH_FLUSH_THRESHOLD`, `KOSHA_BENCH_MAX_CONCURRENT_FLUSH_WRITERS`, `KOSHA_BENCH_MIN_DOCS_PER_FLUSH_WRITER`, `KOSHA_BENCH_WAL_APPENDS`, `KOSHA_BENCH_WAL_ENABLED` | Write-path benches (`kosha-write`) |
+| `KOSHA_BENCH_BATCH_SIZE`, `KOSHA_BENCH_BACKLOG_DOCS`, `KOSHA_BENCH_FLUSH_THRESHOLD`, `KOSHA_BENCH_FLUSH_BYTES`, `KOSHA_BENCH_MAX_CONCURRENT_FLUSH_WRITERS`, `KOSHA_BENCH_MIN_DOCS_PER_FLUSH_WRITER`, `KOSHA_BENCH_WAL_APPENDS`, `KOSHA_BENCH_WAL_ENABLED`, `KOSHA_BENCH_WRITERS`, `KOSHA_BENCH_WRITES`, `KOSHA_BENCH_STRIPES` | Write-path benches (`kosha-write`) |
 
 ## Other environment variables
 
