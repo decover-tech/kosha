@@ -842,8 +842,9 @@ type V1GetStatsResponse struct {
 	ManifestLagSeconds *float64                `json:"manifest_lag_seconds,omitempty"`
 
 	// ManifestVersion Same as `version`.
-	ManifestVersion *int64  `json:"manifest_version,omitempty"`
-	Namespace       *string `json:"namespace,omitempty"`
+	ManifestVersion *int64              `json:"manifest_version,omitempty"`
+	Namespace       *string             `json:"namespace,omitempty"`
+	Pinning         *V1NamespacePinning `json:"pinning,omitempty"`
 
 	// RecentQueries With the dashboard on (#214).
 	RecentQueries *[]map[string]interface{} `json:"recent_queries,omitempty"`

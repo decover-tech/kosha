@@ -7,6 +7,14 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.10.1]
+
+### Added
+
+- `pinning` in the `GET /v1/namespaces/{namespace}/stats` response (#808):
+  the namespace's pinning, or `null` when it is not pinned. The server
+  already sent it; the spec now lists it.
+
 ## [1.10.0]
 
 ### Added
