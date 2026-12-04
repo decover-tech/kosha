@@ -1,0 +1,444 @@
+//! Boot-time manifest restore (#847).
+//!
+//! Before the listener starts, every namespace's manifest is restored from
+//! the control store. Boot reads no deletion vector: a namespace loads its
+//! deletes on first use (#858). The only per-segment object-store work left
+//! is the durability reconciliation on a writing role with S3: a LIST of
+//! the segment prefix and a GET of its `_COMMIT`, plus a re-upload of a
+//! segment that is not durable. By default it covers only the segments the
+//! pending-upload journal lists (#857); `KOSHA_BOOT_DURABILITY_SWEEP=full`
+//! checks every segment.
+//!
+//! The checks run on `KOSHA_BOOT_RESTORE_CONCURRENCY` threads (default 16;
+//! `1` runs one request at a time). Every thread calls the same
+//! [`S3Storage`](crate::s3_storage::S3Storage), so they share its one SDK
+//! client, its connection pool and its runtime. Manifests are handed back
+//! in control-store order, and the restore completes before the server
+//! listens.
+
+// Without S3 there is nothing to reconcile, so the thread pool is unused.
+#![cfg_attr(not(feature = "s3"), allow(dead_code))]
+
+#[cfg(feature = "s3")]
+use kosha_core::SegmentId;
+use kosha_core::{Manifest, NamespaceId};
+#[cfg(feature = "s3")]
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Default number of restore requests in flight, matching hydration's
+/// `KOSHA_HYDRATE_CONCURRENCY`.
+pub(crate) const DEFAULT_CONCURRENCY: usize = 16;
+
+/// How often a long restore logs its progress.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+
+/// `KOSHA_BOOT_RESTORE_CONCURRENCY`: threads issuing restore requests at
+/// once. Unset, unparseable or `0` is the default.
+pub(crate) fn concurrency_from_env() -> usize {
+    parse_concurrency(
+        std::env::var("KOSHA_BOOT_RESTORE_CONCURRENCY")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_concurrency(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|n: &usize| *n > 0)
+        .unwrap_or(DEFAULT_CONCURRENCY)
+}
+
+/// What the durability reconciliation did with one segment.
+#[cfg(feature = "s3")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reconciled {
+    Durable,
+    Reuploaded,
+    Failed,
+}
+
+/// The restored manifests, in control-store order, with their deletion
+/// bitmaps not loaded, and what reconciliation found.
+pub(crate) struct Restored {
+    pub(crate) manifests: Vec<(NamespaceId, Manifest)>,
+    /// Segment refs over every manifest.
+    pub(crate) segments: usize,
+    /// Segments confirmed durable in S3 (or re-uploaded) by reconciliation,
+    /// keyed like `AppState::synced_segments`.
+    #[cfg(feature = "s3")]
+    pub(crate) synced: HashSet<(NamespaceId, SegmentId)>,
+    /// Segments that were not durable and were re-uploaded.
+    #[cfg(feature = "s3")]
+    pub(crate) reconciled_missing: usize,
+}
+
+/// One boot restore.
+pub(crate) struct BootRestore<'a> {
+    pub(crate) data_dir: &'a Path,
+    #[cfg(feature = "s3")]
+    pub(crate) s3: Option<&'a crate::s3_storage::S3Storage>,
+    /// Run the durability reconciliation (a writing role with S3).
+    #[cfg(feature = "s3")]
+    pub(crate) reconcile: bool,
+    /// Segments whose upload this node started and never saw commit.
+    #[cfg(feature = "s3")]
+    pub(crate) journal: &'a crate::pending_uploads::PendingUploads,
+    /// Check every segment, not only the journal's (#857).
+    #[cfg(feature = "s3")]
+    pub(crate) full: bool,
+    pub(crate) concurrency: usize,
+}
+
+impl BootRestore<'_> {
+    /// Restore `namespaces`, reconciling their segments' durability.
+    pub(crate) fn run(&self, namespaces: Vec<(NamespaceId, Manifest)>) -> Restored {
+        let start = Instant::now();
+        let concurrency = self.concurrency.max(1);
+        let segments: usize = namespaces.iter().map(|(_, m)| m.segments.len()).sum();
+        println!(
+            "boot restore: {} namespace(s), {segments} segment ref(s), concurrency {concurrency}",
+            namespaces.len()
+        );
+
+        #[cfg(feature = "s3")]
+        let (synced, reconciled_missing, reconcile_failed, checked) =
+            self.reconcile_all(&namespaces, concurrency, start);
+        #[cfg(not(feature = "s3"))]
+        let _ = (self.data_dir, concurrency);
+
+        #[cfg(feature = "s3")]
+        println!(
+            "boot restore: done in {:.1}s: {} namespace(s), {segments} segment ref(s), \
+             {checked} durability check(s), {reconciled_missing} re-upload(s), \
+             {reconcile_failed} failed re-upload(s)",
+            start.elapsed().as_secs_f64(),
+            namespaces.len(),
+        );
+        #[cfg(not(feature = "s3"))]
+        println!(
+            "boot restore: done in {:.1}s: {} namespace(s), {segments} segment ref(s)",
+            start.elapsed().as_secs_f64(),
+            namespaces.len(),
+        );
+        Restored {
+            manifests: namespaces,
+            segments,
+            #[cfg(feature = "s3")]
+            synced,
+            #[cfg(feature = "s3")]
+            reconciled_missing,
+        }
+    }
+
+    /// The boot-time S3 durability reconciliation. Every segment a
+    /// committed manifest names was uploaded, `_COMMIT` last, before that
+    /// manifest was committed, so it is synced without asking S3. Only the
+    /// ones the pending-upload journal still lists (an upload this node
+    /// started and never saw commit) get a ground-truth check, or every
+    /// segment when `full` (#857). Journal entries no committed manifest
+    /// names are dropped: segment GC removes their prefix after
+    /// `KOSHA_GC_ORPHAN_GRACE`.
+    ///
+    /// Each segment prefix is checked once, even when several manifests
+    /// list it (a branch and its parent, #208): the sequential sweep's
+    /// second check found it durable after the first had re-uploaded it,
+    /// and two concurrent re-uploads of one prefix must not race.
+    ///
+    /// Returns the synced keys, re-uploads, failed re-uploads and checks.
+    #[cfg(feature = "s3")]
+    fn reconcile_all(
+        &self,
+        namespaces: &[(NamespaceId, Manifest)],
+        concurrency: usize,
+        start: Instant,
+    ) -> (HashSet<(NamespaceId, SegmentId)>, usize, usize, usize) {
+        let mut synced = HashSet::new();
+        let Some(s3) = self.s3.filter(|_| self.reconcile) else {
+            return (synced, 0, 0, 0);
+        };
+        let referenced: HashSet<(NamespaceId, SegmentId)> = namespaces
+            .iter()
+            .flat_map(|(ns, manifest)| {
+                manifest
+                    .segments
+                    .iter()
+                    .map(|entry| crate::synced_key(manifest, ns, &entry.segment_id))
+            })
+            .collect();
+        let mut pending = HashSet::new();
+        for entry in self.journal.entries() {
+            let key = (entry.namespace, entry.segment);
+            if referenced.contains(&key) {
+                pending.insert(key);
+            } else {
+                self.journal.confirm(&key.0, &key.1);
+            }
+        }
+        // A branch's inherited segment is checked (and keyed) where it
+        // lives (#208).
+        let mut seen = HashSet::new();
+        let mut prefixes: Vec<(usize, String)> = Vec::new();
+        let mut checked_keys: Vec<(NamespaceId, SegmentId)> = Vec::new();
+        for (i, (ns, manifest)) in namespaces.iter().enumerate() {
+            for entry in &manifest.segments {
+                let key = crate::synced_key(manifest, ns, &entry.segment_id);
+                if !self.full && !pending.contains(&key) {
+                    continue;
+                }
+                let rel = manifest.segment_rel_dir(ns, &entry.segment_id);
+                if seen.insert(rel.clone()) {
+                    prefixes.push((i, rel));
+                    checked_keys.push(key);
+                }
+            }
+        }
+        let progress = Progress::new(
+            "reconcile",
+            namespaces.len(),
+            prefixes.iter().map(|(i, _)| *i),
+            start,
+        );
+        let outcomes = run_parallel(&prefixes, concurrency, |(i, rel)| {
+            let outcome = self.reconcile_one(s3, rel);
+            progress.item_done(
+                *i,
+                outcome == Reconciled::Failed,
+                outcome == Reconciled::Reuploaded,
+            );
+            outcome
+        });
+        progress.finish();
+        for (key, outcome) in checked_keys.iter().zip(&outcomes) {
+            if *outcome != Reconciled::Failed {
+                self.journal.confirm(&key.0, &key.1);
+            }
+        }
+        let outcomes: HashMap<&str, Reconciled> = prefixes
+            .iter()
+            .map(|(_, rel)| rel.as_str())
+            .zip(outcomes)
+            .collect();
+        for (ns, manifest) in namespaces {
+            for entry in &manifest.segments {
+                let rel = manifest.segment_rel_dir(ns, &entry.segment_id);
+                if outcomes.get(rel.as_str()) != Some(&Reconciled::Failed) {
+                    synced.insert(crate::synced_key(manifest, ns, &entry.segment_id));
+                }
+            }
+        }
+        let count = |want| outcomes.values().filter(|o| **o == want).count();
+        (
+            synced,
+            count(Reconciled::Reuploaded),
+            count(Reconciled::Failed),
+            prefixes.len(),
+        )
+    }
+
+    #[cfg(feature = "s3")]
+    fn reconcile_one(&self, s3: &crate::s3_storage::S3Storage, rel: &str) -> Reconciled {
+        let durability = s3.segment_durability(rel);
+        if durability.is_durable() {
+            return Reconciled::Durable;
+        }
+        // `Manifest::segment_dir` is `data_dir` joined with this path.
+        let seg_path = self.data_dir.join(rel);
+        match crate::sync_segment_dir_to_s3(s3, self.data_dir, &seg_path) {
+            Ok(()) => {
+                println!(
+                    "reconciliation: re-uploaded segment not durable in S3 ({durability:?}): {rel}"
+                );
+                Reconciled::Reuploaded
+            }
+            Err(e) => {
+                eprintln!(
+                    "WARN: reconciliation found segment {rel} not durable in S3 \
+                     ({durability:?}) and could not re-upload it ({e}) — data loss unless \
+                     another copy exists"
+                );
+                Reconciled::Failed
+            }
+        }
+    }
+}
+
+/// `f` over `items` on up to `concurrency` scoped threads, results in
+/// input order. One thread (or one item) runs inline on the caller's.
+fn run_parallel<T: Sync, R: Send>(
+    items: &[T],
+    concurrency: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let workers = concurrency.min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        done.push((i, f(item)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for handle in handles {
+            // A panicking item (none are expected) fails the boot as it
+            // would have on the caller's thread.
+            let done = handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            for (i, result) in done {
+                out[i] = Some(result);
+            }
+        }
+    });
+    out.into_iter()
+        .map(|r| r.expect("every item ran"))
+        .collect()
+}
+
+/// Progress of one restore phase, logged at most every
+/// [`PROGRESS_INTERVAL`] so a slow boot is visible.
+struct Progress {
+    phase: &'static str,
+    total: usize,
+    namespaces: usize,
+    /// Items still to run, per namespace.
+    remaining: Vec<AtomicUsize>,
+    namespaces_done: AtomicUsize,
+    done: AtomicUsize,
+    errors: AtomicUsize,
+    reuploads: AtomicUsize,
+    start: Instant,
+    last_log: Mutex<Instant>,
+}
+
+impl Progress {
+    fn new(
+        phase: &'static str,
+        namespaces: usize,
+        owners: impl Iterator<Item = usize>,
+        start: Instant,
+    ) -> Self {
+        let mut counts = vec![0usize; namespaces];
+        let mut total = 0;
+        for i in owners {
+            counts[i] += 1;
+            total += 1;
+        }
+        let idle = counts.iter().filter(|c| **c == 0).count();
+        Self {
+            phase,
+            total,
+            namespaces,
+            remaining: counts.into_iter().map(AtomicUsize::new).collect(),
+            namespaces_done: AtomicUsize::new(idle),
+            done: AtomicUsize::new(0),
+            errors: AtomicUsize::new(0),
+            reuploads: AtomicUsize::new(0),
+            start,
+            last_log: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn item_done(&self, namespace: usize, error: bool, reuploaded: bool) {
+        self.done.fetch_add(1, Ordering::Relaxed);
+        if error {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        if reuploaded {
+            self.reuploads.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.remaining[namespace].fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.namespaces_done.fetch_add(1, Ordering::Relaxed);
+        }
+        // `try_lock`: a thread that finds another one logging skips it.
+        if let Ok(mut last) = self.last_log.try_lock() {
+            if last.elapsed() >= PROGRESS_INTERVAL {
+                *last = Instant::now();
+                self.log();
+            }
+        }
+    }
+
+    fn log(&self) {
+        println!(
+            "boot restore: {} {}/{} done, {}/{} namespace(s) done, {} re-upload(s), \
+             {} error(s), elapsed {:.1}s",
+            self.phase,
+            self.done.load(Ordering::Relaxed),
+            self.total,
+            self.namespaces_done.load(Ordering::Relaxed),
+            self.namespaces,
+            self.reuploads.load(Ordering::Relaxed),
+            self.errors.load(Ordering::Relaxed),
+            self.start.elapsed().as_secs_f64(),
+        );
+    }
+
+    fn finish(&self) {
+        if self.total > 0 {
+            self.log();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrency_defaults_to_sixteen_and_one_is_sequential() {
+        assert_eq!(parse_concurrency(None), 16);
+        assert_eq!(parse_concurrency(Some("")), 16);
+        assert_eq!(parse_concurrency(Some("0")), 16);
+        assert_eq!(parse_concurrency(Some("nope")), 16);
+        assert_eq!(parse_concurrency(Some("1")), 1);
+        assert_eq!(parse_concurrency(Some(" 64 ")), 64);
+    }
+
+    #[test]
+    fn run_parallel_keeps_input_order_and_bounds_threads() {
+        let items: Vec<usize> = (0..500).collect();
+        let in_flight = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let out = run_parallel(&items, 8, |&i| {
+            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_micros(200));
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            i * 2
+        });
+        assert_eq!(out, items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        assert!(peak.load(Ordering::SeqCst) <= 8);
+        assert_eq!(run_parallel(&items[..3], 1, |&i| i), vec![0, 1, 2]);
+        assert!(run_parallel(&Vec::<usize>::new(), 8, |&i| i).is_empty());
+    }
+
+    #[test]
+    fn progress_counts_namespaces_with_no_items_as_done() {
+        let items = [(0usize, ()), (0, ()), (2, ())];
+        let progress = Progress::new("t", 3, items.iter().map(|(i, _)| *i), Instant::now());
+        assert_eq!(progress.namespaces_done.load(Ordering::Relaxed), 1);
+        progress.item_done(0, false, false);
+        progress.item_done(2, true, false);
+        assert_eq!(progress.namespaces_done.load(Ordering::Relaxed), 2);
+        progress.item_done(0, false, true);
+        assert_eq!(progress.namespaces_done.load(Ordering::Relaxed), 3);
+        assert_eq!(progress.errors.load(Ordering::Relaxed), 1);
+        assert_eq!(progress.reuploads.load(Ordering::Relaxed), 1);
+    }
+}

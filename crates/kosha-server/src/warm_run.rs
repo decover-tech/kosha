@@ -355,6 +355,7 @@ impl AppState {
                     wal_origin: None,
                     tombstones: HashMap::new(),
                     deletion_vectors: HashMap::new(),
+                    deletion_snapshot: None,
                     schema: None,
                     retired: Default::default(),
                     shards: None,

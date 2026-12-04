@@ -166,6 +166,7 @@ fn build_corpus(
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         branch: None,
         schema: None,
         retired: Default::default(),

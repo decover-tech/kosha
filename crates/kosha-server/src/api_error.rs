@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// The contract revision (`info.version` of the checked-in OpenAPI
 /// documents), sent as `Kosha-Api-Version` on every response. A test keeps
 /// it equal to the spec.
-pub(crate) const API_VERSION: &str = "1.9.0";
+pub(crate) const API_VERSION: &str = "1.10.0";
 
 /// The delay a retryable error advertises when its call site knows no
 /// better one.
@@ -233,7 +233,7 @@ impl ErrorCode {
             }
             Self::UpstreamError => "A provider the server called (embedding, rerank) failed.",
             Self::Unavailable => {
-                "A dependency is unavailable (`details.reason`: control_store, hydration_failed, writer_lease, ingest_unreachable, ...)."
+                "A dependency is unavailable (`details.reason`: control_store, hydration_failed, object_store, writer_lease, ingest_unreachable, ...)."
             }
         }
     }
@@ -783,6 +783,26 @@ mod tests {
                 code.description()
             ));
         }
+        out.push_str(
+            "\n## Object-store failures on writes\n\n\
+             A transient object-store failure (throttling, a 5xx, a timeout, a dropped \
+             connection) is `unavailable` with `details.reason: \"object_store\"`. On a \
+             write route (index, replace, update) `details.outcome` says what happened \
+             to the write:\n\n\
+             | `outcome` | meaning | `retryable` |\n|---|---|---|\n\
+             | `not_applied` | Nothing of the write took effect: the store refused every \
+             attempt before acting on it (429, or a throttling code such as \
+             `503 SlowDown`), or the request failed before anything was written (a \
+             condition or update lookup). | yes |\n\
+             | `unknown` | The write may have taken effect: an attempt timed out, lost its \
+             connection or got a 5xx without a throttling code (a bare 503 included), the \
+             records were already durable in the write-ahead log when a later step \
+             failed, or another shard of a sharded write applied its part. | yes for plain \
+             upserts, deletes, `doc` merges and `lte`/`eq` conditional writes (a replay \
+             converges); no for a scripted update or a `{\"not_exists\": true}` or `lt` \
+             conditional write, whose replay finds the landed document and is not \
+             harmless |\n",
+        );
         out
     }
 }

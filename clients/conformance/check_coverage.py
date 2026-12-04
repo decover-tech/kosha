@@ -22,6 +22,7 @@ SPEC = os.path.join(HERE, "..", "..", "api", "openapi", "v1", "kosha.openapi.jso
 
 # Public operations the SDK suite does not exercise, and why.
 EXCLUDED = {
+    "KoshaService_UpdateDocuments": "scripted updates (#719) are covered by scripts/conformance/dsl (api.update, api.update_by_query) through the Python client",
     "KoshaService_HealthCheck": "probe; not an SDK operation",
     "KoshaService_GetBilling": "billing (#349) is deployment-specific and off in the test stack",
     "KoshaService_GetUsage": "metering is deployment-specific; reachable through request()",

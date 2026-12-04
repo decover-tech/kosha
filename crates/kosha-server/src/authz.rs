@@ -153,6 +153,28 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         };
         return scoped(Read, Target::Path(ns));
     }
+    // OpenSearch-shaped searches (#722) read the index they name.
+    if let Some((op, index)) = crate::opensearch_routes::parse(method, path) {
+        return match op {
+            // The cluster-level forms (`/_bulk`, `/_mget`) check the
+            // index of each item themselves.
+            crate::opensearch_routes::Op::Info => scoped(Read, Target::Filtered),
+            op => scoped(
+                if op.admin() {
+                    Admin
+                } else if op.writes() {
+                    Write
+                } else {
+                    Read
+                },
+                if index.is_empty() {
+                    Target::Filtered
+                } else {
+                    Target::Path(index)
+                },
+            ),
+        };
+    }
     if let Some(rest) = bare.strip_prefix("/v1/namespaces/") {
         if let Some(ns) = rest.strip_suffix("/_debug/recall") {
             return match method {
@@ -171,7 +193,7 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
         let scope = match (method, action) {
             ("POST", "search" | "msearch" | "read" | "exists" | "hint_cache_warm") => Read,
             ("GET", "schema" | "branches" | "stats" | "metadata") => Read,
-            ("POST", "documents" | "replace" | "flush" | "delete") => Write,
+            ("POST", "documents" | "replace" | "update" | "flush" | "delete") => Write,
             ("POST", "schema" | "shards" | "metadata") => Admin,
             ("DELETE", "branch") => Admin,
             ("POST", "branch") => return scoped(Admin, Target::PathAndBody(ns, "name")),
@@ -311,6 +333,60 @@ mod tests {
     const BODY: &[u8] = br#"{"namespace":"docs","name":"docs-branch"}"#;
     const ROUTES: &[(&str, &str, Scope)] = &[
         ("POST", "/v1/namespaces/docs/search", Scope::Read),
+        ("GET", "/opensearch", Scope::Read),
+        ("GET", "/opensearch/docs/_search", Scope::Read),
+        ("POST", "/opensearch/docs/_search", Scope::Read),
+        ("GET", "/opensearch/docs/_count", Scope::Read),
+        ("POST", "/opensearch/docs/_count", Scope::Read),
+        ("POST", "/opensearch/docs/_msearch", Scope::Read),
+        ("GET", "/opensearch/docs/_msearch", Scope::Read),
+        ("POST", "/opensearch/docs/_doc", Scope::Write),
+        ("PUT", "/opensearch/docs/_doc/d1", Scope::Write),
+        ("POST", "/opensearch/docs/_doc/d1", Scope::Write),
+        ("GET", "/opensearch/docs/_doc/d1", Scope::Read),
+        ("DELETE", "/opensearch/docs/_doc/d1", Scope::Write),
+        ("PUT", "/opensearch/docs/_create/d1", Scope::Write),
+        ("POST", "/opensearch/docs/_create/d1", Scope::Write),
+        ("POST", "/opensearch/docs/_update/d1", Scope::Write),
+        ("GET", "/opensearch/docs/_mget", Scope::Read),
+        ("POST", "/opensearch/docs/_mget", Scope::Read),
+        ("POST", "/opensearch/_mget", Scope::Read),
+        ("POST", "/opensearch/docs/_bulk", Scope::Write),
+        ("PUT", "/opensearch/docs/_bulk", Scope::Write),
+        ("POST", "/opensearch/_bulk", Scope::Write),
+        ("POST", "/opensearch/docs/_refresh", Scope::Write),
+        ("GET", "/opensearch/docs/_refresh", Scope::Write),
+        ("POST", "/opensearch/_refresh", Scope::Write),
+        ("GET", "/opensearch/_refresh", Scope::Write),
+        ("HEAD", "/opensearch/docs/_doc/d1", Scope::Read),
+        ("PUT", "/opensearch/docs", Scope::Admin),
+        ("HEAD", "/opensearch/docs", Scope::Read),
+        ("GET", "/opensearch/docs", Scope::Read),
+        ("DELETE", "/opensearch/docs", Scope::Admin),
+        ("GET", "/opensearch/docs/_mapping", Scope::Read),
+        ("PUT", "/opensearch/docs/_mapping", Scope::Admin),
+        ("GET", "/opensearch/docs/_settings", Scope::Read),
+        ("PUT", "/opensearch/docs/_settings", Scope::Admin),
+        ("POST", "/opensearch/docs/_flush", Scope::Write),
+        ("POST", "/opensearch/_flush", Scope::Write),
+        ("POST", "/opensearch/docs/_close", Scope::Admin),
+        ("POST", "/opensearch/docs/_open", Scope::Admin),
+        ("POST", "/opensearch/docs/_update_by_query", Scope::Write),
+        ("POST", "/opensearch/docs/_delete_by_query", Scope::Write),
+        ("GET", "/opensearch/_tasks/kosha:abc", Scope::Read),
+        ("POST", "/opensearch/_search", Scope::Read),
+        ("POST", "/opensearch/_search/scroll", Scope::Read),
+        ("DELETE", "/opensearch/_search/scroll", Scope::Read),
+        (
+            "POST",
+            "/opensearch/docs/_search/point_in_time",
+            Scope::Read,
+        ),
+        ("DELETE", "/opensearch/_search/point_in_time", Scope::Read),
+        ("GET", "/opensearch/docs/_doc/d1?refresh=true", Scope::Read),
+        ("GET", "/opensearch/docs/_mget?refresh", Scope::Read),
+        ("GET", "/opensearch/docs/_doc/d1?refresh=false", Scope::Read),
+        ("HEAD", "/opensearch/docs/_doc/d1?refresh=true", Scope::Read),
         ("POST", "/v1/namespaces/docs/read", Scope::Read),
         ("POST", "/v1/namespaces/docs/exists", Scope::Read),
         ("GET", "/v1/namespaces/docs/schema", Scope::Read),
@@ -331,6 +407,7 @@ mod tests {
         ("POST", "/v1/namespaces/docs/msearch", Scope::Read),
         ("POST", "/v1/namespaces/docs/documents", Scope::Write),
         ("POST", "/v1/namespaces/docs/replace", Scope::Write),
+        ("POST", "/v1/namespaces/docs/update", Scope::Write),
         ("POST", "/v1/namespaces/docs/flush", Scope::Write),
         ("POST", "/v1/namespaces/docs/delete", Scope::Write),
         ("POST", "/index", Scope::Write),
@@ -373,6 +450,17 @@ mod tests {
     /// The routes of `ROUTES` that answer for the whole tenant but narrow
     /// the answer to a restricted key's namespaces.
     const FILTERED: &[(&str, &str)] = &[
+        ("GET", "/opensearch"),
+        ("POST", "/opensearch/_mget"),
+        ("POST", "/opensearch/_bulk"),
+        ("POST", "/opensearch/_flush"),
+        ("POST", "/opensearch/_refresh"),
+        ("GET", "/opensearch/_refresh"),
+        ("GET", "/opensearch/_tasks/kosha:abc"),
+        ("POST", "/opensearch/_search"),
+        ("POST", "/opensearch/_search/scroll"),
+        ("DELETE", "/opensearch/_search/scroll"),
+        ("DELETE", "/opensearch/_search/point_in_time"),
         ("GET", "/v1/namespaces"),
         ("GET", "/v1/whoami"),
         ("GET", "/v1/embedding-models"),
@@ -455,6 +543,11 @@ mod tests {
         Delegate {
             call: "is_list_namespaces_route(request_line)",
             routes: &[("GET", "/v1/namespaces")],
+            source: None,
+        },
+        Delegate {
+            call: "opensearch_routes::route(request_line, body, tenant, state)",
+            routes: &crate::opensearch_routes::ROUTES,
             source: None,
         },
         Delegate {

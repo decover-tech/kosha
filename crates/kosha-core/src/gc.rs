@@ -208,6 +208,8 @@ pub struct GcConfig {
 pub enum CandidateKind {
     Segment,
     DeletionVector,
+    /// A superseded per-namespace deletion snapshot (#858).
+    DeletionSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -314,6 +316,42 @@ pub fn plan_namespace(
             .iter()
             .any(|other| other.0 == child_path || other.0.starts_with(&format!("{child_path}/")))
         {
+            continue;
+        }
+        if child == crate::deletes::SNAPSHOT_DIR {
+            // Deletion snapshots (#858): only the current manifest's is
+            // live. A superseded one may still be read by a replica that
+            // has not caught up (it falls back to the per-segment bitmaps
+            // when the read fails), so it waits out the orphan grace.
+            let current = manifest
+                .deletion_snapshot
+                .as_ref()
+                .map(|s| s.generation.as_str());
+            for (inner, meta) in &files {
+                let Some(generation) = crate::deletes::snapshot_generation_of(inner) else {
+                    continue;
+                };
+                if Some(generation) == current {
+                    continue;
+                }
+                if age(meta.last_modified_ms) < config.orphan_grace_ms {
+                    skipped.push(GcSkipped {
+                        path: meta.path.clone(),
+                        reason: "superseded deletion snapshot still inside the orphan grace".into(),
+                    });
+                    continue;
+                }
+                candidates.push(GcCandidate {
+                    kind: CandidateKind::DeletionSnapshot,
+                    reason: CandidateReason::Untracked,
+                    segment_id: child.to_string(),
+                    deletion_generation: Some(generation.to_string()),
+                    objects: vec![meta.path.clone()],
+                    bytes: meta.size,
+                    retired_at_ms: None,
+                    last_modified_ms: meta.last_modified_ms,
+                });
+            }
             continue;
         }
         let segment = SegmentId(child.to_string());
@@ -528,6 +566,7 @@ pub fn collect_namespace(
                 report.deletion_vectors_deleted += 1;
                 gone.insert((segment, candidate.deletion_generation.clone()));
             }
+            CandidateKind::DeletionSnapshot => {}
         }
     }
 
@@ -566,6 +605,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             retired: Default::default(),
             schema: Default::default(),
             shards: None,

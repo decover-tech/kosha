@@ -916,6 +916,11 @@ pub fn init_global() {
     }
 
     if database_url.is_some() {
+        // The first Postgres round trip of the boot, which also applies
+        // the schema migration: say so, so a boot stuck here (#854) shows
+        // where in its log.
+        #[cfg(feature = "postgres")]
+        println!("api keys: connecting to postgres (and checking the schema migration)");
         match store.refresh() {
             Ok(n) => println!("api keys: loaded {n} key(s) from postgres"),
             Err(e) => eprintln!("api keys: initial postgres load failed: {e}"),

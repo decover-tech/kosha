@@ -69,13 +69,49 @@ impl AppState {
         ns: &NamespaceId,
         manifest: &mut Manifest,
     ) -> Result<(), KoshaError> {
-        kosha_core::deletes::hydrate(manifest, |segment, vector| {
-            let path = vector.path(ns, segment)?;
+        let read = |path: &str| -> Result<Vec<u8>, KoshaError> {
             #[cfg(feature = "s3")]
             if let Some(ref s3) = self.s3_storage {
-                return s3.read(&path);
+                return s3.read(path);
             }
             Ok(std::fs::read(self.data_dir.join(path))?)
+        };
+        // One read for the namespace's snapshot (#858); a bitmap it lacks,
+        // or every bitmap if it cannot be read, comes from its own object.
+        let mut bundled = std::collections::HashMap::new();
+        if let Some(snapshot) = manifest.deletion_snapshot.clone() {
+            if !manifest.deletion_vectors.is_empty() {
+                // Not kept on disk: it is outside the cache's budget, and
+                // each publication with deletes supersedes it (#858).
+                let read_snapshot = |path: &str| -> Result<Vec<u8>, KoshaError> {
+                    let local = self.data_dir.join(path);
+                    if local.is_file() {
+                        return Ok(std::fs::read(local)?);
+                    }
+                    #[cfg(feature = "s3")]
+                    if let Some(ref s3) = self.s3_storage {
+                        return s3.read_uncached(path);
+                    }
+                    Ok(std::fs::read(local)?)
+                };
+                match snapshot
+                    .path(ns)
+                    .and_then(|path| read_snapshot(&path))
+                    .and_then(|bytes| snapshot.decode(&bytes))
+                {
+                    Ok(bitmaps) => bundled = bitmaps,
+                    Err(error) => eprintln!(
+                        "WARN: deletion snapshot of {} unreadable, reading each bitmap: {error}",
+                        ns.0
+                    ),
+                }
+            }
+        }
+        kosha_core::deletes::hydrate(manifest, |segment, vector| {
+            if let Some(bytes) = bundled.get(&vector.generation) {
+                return Ok(bytes.clone());
+            }
+            read(&vector.path(ns, segment)?)
         })
     }
 
@@ -191,12 +227,8 @@ impl AppState {
             Some(manifest) => manifest,
             None => {
                 let mut manifest = stored.clone();
-                self.hydrate_deletes(child, &mut manifest).map_err(|e| {
-                    api_error(
-                        ErrorCode::Internal,
-                        &format!("branch deletes unreadable: {e}"),
-                    )
-                })?;
+                self.hydrate_deletes(child, &mut manifest)
+                    .map_err(|e| crate::server_error("branch deletes unreadable", &e))?;
                 manifest
             }
         };
@@ -322,10 +354,7 @@ impl AppState {
                 KoshaError::ControlPlane(message) => {
                     crate::control_store_unavailable(&format!("control store: {message}"))
                 }
-                other => api_error(
-                    ErrorCode::Internal,
-                    &format!("branch deletion failed: {other}"),
-                ),
+                other => crate::server_error("branch deletion failed", &other),
             })?;
         let (removed, mut reclaimed, record) = outcome.expect("drop_namespace ran the removal");
         // Parsed segments, corpus statistics and ceilings go now on this
@@ -1066,6 +1095,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             branch: None,
             retired: Default::default(),

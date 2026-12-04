@@ -78,6 +78,29 @@ jobs:
             --admin-key sk-kosha-admin-dev \
             --out dsl-report.json
 
+      # The same cases through stock opensearch-py on the server's
+      # /opensearch routes (#722): each answer equals KoshaClient's.
+      - name: OpenSearch DSL through opensearch-py
+        run: |
+          python -m pip install opensearch-py
+          python scripts/conformance/dsl/run.py \
+            --host http://localhost:8080 --api-key sk-kosha-dev \
+            --admin-key sk-kosha-admin-dev --opensearch-py --no-write
+
+      # #723: the replay corpus against a real OpenSearch over the same
+      # data. A request that is neither pass nor in scripts/replay/
+      # {accepted,known}.json fails the job.
+      - name: OpenSearch replay
+        run: |
+          docker run -d --name opensearch -p 9200:9200 \
+            -e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true \
+            -e DISABLE_INSTALL_DEMO_CONFIG=true -e "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m" \
+            public.ecr.aws/opensearchproject/opensearch:2.18.0
+          python scripts/replay/replay.py --opensearch http://localhost:9200 \
+            --host http://localhost:8080 --api-key sk-kosha-dev --reset \
+            --out replay-report.json --markdown replay-report.md
+          cat replay-report.md >> "$GITHUB_STEP_SUMMARY"
+
       - name: Compatibility matrix is up to date
         run: |
           git diff --stat -- docs/compat/

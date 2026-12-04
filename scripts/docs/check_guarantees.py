@@ -186,10 +186,12 @@ CHECKS: list[Check] = [
     Check("Connection and in-flight shed `Retry-After`", API_ERROR,
           r"\bconst DEFAULT_RETRY_AFTER: Duration = Duration::from_secs\((\d+)\);", "s",
           requires=("crates/kosha-server/src/http.rs", _BUSY)),
-    Check("Unindexed backlog `Retry-After`", "crates/kosha-server/src/unindexed.rs",
+    Check("Unindexed backlog and publication lag `Retry-After`", "crates/kosha-server/src/unindexed.rs",
           _const("BACKPRESSURE_RETRY_AFTER_SECS"), "s"),
     Check("Unindexed backlog per namespace", "crates/kosha-server/src/unindexed.rs",
           _const("DEFAULT_MAX_UNINDEXED_BYTES"), "bytes", "KOSHA_MAX_UNINDEXED_BYTES"),
+    Check("Publication lag per namespace", "crates/kosha-server/src/publish_lag.rs",
+          _const("DEFAULT_MAX_PUBLICATION_LAG_MS"), "ms", "KOSHA_MAX_PUBLICATION_LAG_MS"),
     # Timings behind the guarantees.
     Check("Group-commit window", "crates/kosha-write/src/wal.rs",
           _WAL_DEFAULT + r"max_delay: Duration::from_millis\((\d+)\),", "ms", "KOSHA_WAL_GROUP_COMMIT_MS"),
@@ -602,7 +604,7 @@ def self_test() -> None:
     for old, new in [
         ("| Connection and in-flight shed `Retry-After` | 1 s", "| Connection and in-flight shed `Retry-After` | 2 s"),
         ("| Search queue depth | 4 ×", "| Search queue depth | 8 ×"),
-        ("| Unindexed backlog `Retry-After` | 1 s", "| Unindexed backlog `Retry-After` | 2 s"),
+        ("| Unindexed backlog and publication lag `Retry-After` | 1 s", "| Unindexed backlog and publication lag `Retry-After` | 2 s"),
     ]:
         broken = text.replace(old, new, 1)
         assert broken != text, f"self-test anchor missing: {old}"

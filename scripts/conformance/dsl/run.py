@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """OpenSearch / Elasticsearch DSL compatibility matrix, checked live.
 
-Kosha has no server-side OpenSearch endpoint. OpenSearch and Elasticsearch
-request bodies are translated on the client by kosha-client (Python,
-``clients/python``) into the native ``/v1`` API. This runner checks every
-case in ``cases.yaml`` against that path and, when all of them hold, writes
-the compatibility matrix:
+OpenSearch and Elasticsearch request bodies are translated by kosha-client
+(Python, ``clients/python``) into the native ``/v1`` API, and by the server's
+``/opensearch/{index}/_search`` routes (#722), which port that translation.
+This runner checks every case in ``cases.yaml`` against the client path (and,
+with ``--opensearch-py``, that stock opensearch-py on the server routes
+answers what the client does) and, when all of them hold, writes the
+compatibility matrix:
 
   docs/compat/opensearch.md     the matrix, for people
   docs/compat/opensearch.json   the same rows, for tools
@@ -298,6 +300,7 @@ class Live:
         self.host = host
         self.api_key = api_key
         self.oracle = Oracle()
+        self.via_opensearch_py = False
 
     def seed(self) -> None:
         docs = corpus.batch(SEED, 0, DOCS)
@@ -305,6 +308,12 @@ class Live:
             rng = random.Random("emb/%s" % doc["id"])
             vector = [round(rng.uniform(-1, 1), 4) for _ in range(VECTOR_DIMS)]
             doc["fields"].append({"name": "emb", "field_type": "Vector", "value": json.dumps(vector)})
+            n = int(doc["id"][1:])
+            contacts = [
+                {"role": "lead", "owner": corpus.OWNERS[n % 20]},
+                {"role": "reviewer", "owner": corpus.OWNERS[(n + 1) % 20]},
+            ]
+            doc["fields"].append({"name": "contacts", "field_type": "Keyword", "value": json.dumps(contacts)})
         self.kosha.index(docs)
         self.kosha.flush()
         self.oracle.index(docs)
@@ -322,6 +331,84 @@ class Live:
 
     def client(self, **kwargs) -> KoshaClient:
         return KoshaClient(hosts=self.host, api_key=self.api_key, **kwargs)
+
+    def opensearch(self):
+        """A stock opensearch-py client on the server's `/opensearch` routes (#722)."""
+        from opensearchpy import OpenSearch
+
+        return OpenSearch(hosts=[self.host], url_prefix="opensearch", http_auth=("kosha", self.api_key), timeout=30)
+
+
+def _comparable(response: Dict) -> Dict:
+    """An OpenSearch response without what differs between two runs, and
+    without hits' ``_index`` (the client names its default namespace there,
+    the server the index searched; checked separately) or the client's
+    ``__type__`` round-trip hints in ``_source``."""
+
+    def strip(v):
+        if isinstance(v, dict):
+            return {k: strip(x) for k, x in v.items() if k != "_index" and not k.startswith("__type__")}
+        if isinstance(v, list):
+            return [strip(x) for x in v]
+        return v
+
+    out = strip(json.loads(json.dumps(response)))
+    out.pop("took", None)
+    out.pop("kosha", None)
+    return out
+
+
+def _same(a, b) -> bool:
+    """Equal JSON, floats to within a rounding error."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    if isinstance(a, float) or isinstance(b, float):
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+            return abs(a - b) <= 1e-9 * max(1.0, abs(a), abs(b))
+    return a == b
+
+
+def check_http(case: Dict, refused: Optional[str], live: Live) -> str:
+    """The case through stock opensearch-py on the server's OpenSearch routes
+    answers what `KoshaClient` translating it answers."""
+    from opensearchpy.exceptions import RequestError
+
+    body = json.loads(json.dumps(case["es_body"]))
+    try:
+        got = live.opensearch().search(index=live.kosha.ns, body=body)
+    except RequestError as e:
+        _require(case["outcome"] == "rejected", "opensearch-py: HTTP 400 %s" % str(e.info)[:300])
+        if refused is not None:
+            reason = (e.info or {}).get("error", {}).get("reason") if isinstance(e.info, dict) else None
+            _require(reason and reason in refused, "server reason %r, client %r" % (reason, refused))
+        return "opensearch-py refused it: HTTP 400"
+    _require(case["outcome"] != "rejected", "opensearch-py: expected a 400, got 200")
+    want = live.client().search(index=live.kosha.ns, body=json.loads(json.dumps(case["es_body"])))
+    for h in got["hits"]["hits"]:
+        _require(h.get("_index") == live.kosha.ns, "hit _index %r, want %r" % (h.get("_index"), live.kosha.ns))
+    got, want = _comparable(got), _comparable(want)
+    _require(got["hits"]["total"] == want["hits"]["total"], "hits.total %s, client %s" % (got["hits"]["total"], want["hits"]["total"]))
+    got_ids = [h["_id"] for h in got["hits"]["hits"]]
+    want_ids = [h["_id"] for h in want["hits"]["hits"]]
+    _require(got_ids == want_ids, "ids %s, client %s" % (got_ids[:5], want_ids[:5]))
+    _require(_same(got, want), "response differs from the client's: %s" % _first_difference(got, want))
+    return "opensearch-py response equal to KoshaClient's"
+
+
+def _first_difference(a, b, path: str = "") -> str:
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted(set(a) | set(b)):
+            if k not in a or k not in b:
+                return "%s/%s only in %s" % (path, k, "server" if k in a else "client")
+            if not _same(a[k], b[k]):
+                return _first_difference(a[k], b[k], "%s/%s" % (path, k))
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        for i, (x, y) in enumerate(zip(a, b)):
+            if not _same(x, y):
+                return _first_difference(x, y, "%s/%d" % (path, i))
+    return "%s: %s != %s" % (path, json.dumps(a)[:120], json.dumps(b)[:120])
 
 
 def check_live(case: Dict, translated: Dict, live: Live) -> str:
@@ -385,6 +472,15 @@ class ApiContext:
         self.live = live
         self.prefix = prefix
         self.client = live.client(consistency="strong")
+        # Document APIs go through stock opensearch-py under --opensearch-py
+        # (#722); index setup stays on KoshaClient.
+        self.http = live.via_opensearch_py
+        self.docs = live.opensearch() if self.http else self.client
+        self.errors: Tuple[type, ...] = (KoshaRequestError,)
+        if self.http:
+            from opensearchpy import TransportError
+
+            self.errors = (KoshaRequestError, TransportError)
 
     def ns(self, name: str) -> str:
         return "%s-%s" % (self.prefix, name)
@@ -392,9 +488,9 @@ class ApiContext:
 
 def _fresh(ctx: ApiContext, name: str, mappings: Optional[Dict] = None) -> str:
     ns = ctx.ns(name)
-    ctx.client.indices.delete(ns, ignore_unavailable=True)
+    ctx.docs.indices.delete(index=ns, ignore_unavailable=True)
     body = {"mappings": mappings} if mappings else None
-    ctx.client.indices.create(ns, body=body)
+    ctx.docs.indices.create(index=ns, body=body)
     return ns
 
 
@@ -410,46 +506,53 @@ MAPPINGS = {
 
 def api_indices_create(ctx: ApiContext) -> str:
     ns = ctx.ns("create")
-    ctx.client.indices.delete(ns, ignore_unavailable=True)
-    out = ctx.client.indices.create(ns, body={"settings": {"number_of_shards": 3}, "mappings": MAPPINGS})
+    ctx.docs.indices.delete(index=ns, ignore_unavailable=True)
+    out = ctx.docs.indices.create(index=ns, body={"settings": {"number_of_shards": 3}, "mappings": MAPPINGS})
     _require(out.get("acknowledged") is True, "create returned %s" % out)
-    props = ctx.client.indices.get_mapping(ns)[ns]["mappings"]["properties"]
-    want = {"title": {"type": "text"}, "status": {"type": "keyword"}, "priority": {"type": "long"}}
-    _require(props == want, "mapping after create is %s, want %s (the object field left out)" % (props, want))
+    props = ctx.docs.indices.get_mapping(index=ns)[ns]["mappings"]["properties"]
+    want = {
+        "title": {"type": "text"},
+        "status": {"type": "keyword"},
+        "priority": {"type": "long"},
+        "author": {"type": "keyword"},
+    }
+    _require(props == want, "mapping after create is %s, want %s (the object field as keyword JSON)" % (props, want))
     try:
-        ctx.client.indices.create(ns)
+        ctx.docs.indices.create(index=ns)
         raise CaseFailed("creating an existing index did not fail")
-    except KoshaRequestError as e:
-        _require(e.status_code == 409, "creating an existing index answered %s" % e.status_code)
+    except ctx.errors as e:
+        # OpenSearch answers 400 resource_already_exists_exception.
+        want = 400 if ctx.http else 409
+        _require(e.status_code == want, "creating an existing index answered %s" % e.status_code)
     bad = ctx.ns("create-analyzer")
     try:
-        ctx.client.indices.create(bad, body={"mappings": {"properties": {"t": {"type": "text", "analyzer": "klingon"}}}})
+        ctx.docs.indices.create(index=bad, body={"mappings": {"properties": {"t": {"type": "text", "analyzer": "klingon"}}}})
         raise CaseFailed("an analyzer Kosha does not have was accepted; update the case")
-    except KoshaRequestError as e:
+    except ctx.errors as e:
         _require(e.status_code == 400, "an unknown analyzer answered %s" % e.status_code)
     return "schema from mappings; object field and settings left out; 409 on re-create; unknown analyzer 400"
 
 
 def api_indices_exists(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "exists")
-    _require(ctx.client.indices.exists(ns) is True, "exists is not True for a created index")
-    _require(ctx.client.indices.exists(ctx.ns("never-created")) is False, "exists is not False for a missing index")
+    _require(ctx.docs.indices.exists(index=ns) is True, "exists is not True for a created index")
+    _require(ctx.docs.indices.exists(index=ctx.ns("never-created")) is False, "exists is not False for a missing index")
     return "True / False"
 
 
 def api_indices_get_mapping(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "mapping", MAPPINGS)
-    got = ctx.client.indices.get(ns)[ns]["mappings"]["properties"]
+    got = ctx.docs.indices.get(index=ns)[ns]["mappings"]["properties"]
     _require(got.get("status") == {"type": "keyword"}, "indices.get mapping is %s" % got)
     bare = _fresh(ctx, "mapping-bare")
-    props = ctx.client.indices.get_mapping(bare)[bare]["mappings"]["properties"]
+    props = ctx.docs.indices.get_mapping(index=bare)[bare]["mappings"]["properties"]
     _require(props == {}, "a namespace without a schema has properties %s" % props)
     return "round trip; empty without a schema"
 
 
 def api_indices_get_settings(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "settings")
-    got = ctx.client.indices.get_settings(ns)
+    got = ctx.docs.indices.get_settings(index=ns)
     _require(got == {ns: {"settings": {"index": {"provided_name": ns}}}}, "get_settings returned %s" % got)
     return "index name only"
 
@@ -482,7 +585,7 @@ def api_indices_refresh(ctx: ApiContext) -> str:
 
 def api_indices_flush(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "flush")
-    out = ctx.client.indices.flush(ns)
+    out = ctx.docs.indices.flush(index=ns)
     _require(out["_shards"]["failed"] == 0, "flush returned %s" % out)
     return "flush persists buffered writes"
 
@@ -501,60 +604,70 @@ MULTI_FIELD_MAPPINGS = {
 
 def api_indices_close(ctx: ApiContext) -> str:
     ns = ctx.ns("open-close")
-    ctx.client.indices.delete(ns, ignore_unavailable=True)
-    ctx.client.indices.create(ns, body={"settings": MULTI_FIELD_SETTINGS, "mappings": MULTI_FIELD_MAPPINGS})
-    props = ctx.client.indices.get_mapping(ns)[ns]["mappings"]["properties"]
+    ctx.docs.indices.delete(index=ns, ignore_unavailable=True)
+    ctx.docs.indices.create(index=ns, body={"settings": MULTI_FIELD_SETTINGS, "mappings": MULTI_FIELD_MAPPINGS})
+    props = ctx.docs.indices.get_mapping(index=ns)[ns]["mappings"]["properties"]
     _require(props["title"].get("fields") == {"keyword": {"type": "keyword"}}, "multi-field lost: %s" % props)
     _require(props["path"].get("analyzer") == "path_hierarchy", "analyzer lost: %s" % props)
     for i, (title, path) in enumerate(
         [("Data Breach", "/Legal/Contracts/2024"), ("data breach", "/legal/hr"), ("Data Breach", "/finance"), ("Audit", "/legal")]
     ):
-        ctx.client.index(index=ns, id=str(i), body={"title": title, "path": path, "n": i})
-    ctx.client.indices.refresh(ns)
+        ctx.docs.index(index=ns, id=str(i), body={"title": title, "path": path, "n": i})
+    ctx.docs.indices.refresh(index=ns)
 
     def ids(body: Dict) -> List[str]:
-        return [h["_id"] for h in ctx.client.search(index=ns, body={"size": 10, **body})["hits"]["hits"]]
+        return [h["_id"] for h in ctx.docs.search(index=ns, body={"size": 10, **body})["hits"]["hits"]]
 
     _require(sorted(ids({"query": {"term": {"title.keyword": "Data Breach"}}})) == ["0", "2"], "term on .keyword")
     _require(sorted(ids({"query": {"terms": {"title.keyword": ["Audit", "data breach"]}}})) == ["1", "3"], "terms on .keyword")
     _require(ids({"sort": [{"title.keyword": "asc"}, {"n": "asc"}]}) == ["3", "0", "2", "1"], "sort on .keyword")
-    aggs = ctx.client.search(index=ns, body={"size": 0, "aggs": {"t": {"terms": {"field": "title.keyword"}}}})
+    aggs = ctx.docs.search(index=ns, body={"size": 0, "aggs": {"t": {"terms": {"field": "title.keyword"}}}})
     buckets = {b["key"]: b["doc_count"] for b in aggs["aggregations"]["t"]["buckets"]}
     _require(buckets == {"Data Breach": 2, "data breach": 1, "Audit": 1}, "terms agg on .keyword: %s" % buckets)
     _require(sorted(ids({"query": {"term": {"path": "/legal"}}})) == ["0", "1", "3"], "path_hierarchy prefix")
     _require(ids({"query": {"term": {"path": "/legal/contracts"}}}) == ["0"], "path_hierarchy prefix")
     with warnings.catch_warnings():
         warnings.simplefilter("error", KoshaCompatibilityWarning)
-        closed = ctx.client.indices.close(ns)
-        opened = ctx.client.indices.open(ns)
-        settings = ctx.client.indices.put_settings(ns, body={"index": {"knn": True, "refresh_interval": "1s"}})
+        closed = ctx.docs.indices.close(index=ns)
+        opened = ctx.docs.indices.open(index=ns)
+        settings = ctx.docs.indices.put_settings(index=ns, body={"index": {"knn": True, "refresh_interval": "1s"}})
     _require(closed.get("acknowledged") and opened.get("acknowledged") and settings.get("acknowledged"), "not acknowledged")
-    _require(ctx.client.indices.exists(ns) and ids({}), "close changed the index")
+    _require(ctx.docs.indices.exists(index=ns) and ids({}), "close changed the index")
     return "multi-field and path_hierarchy round-trip; open/close/put_settings acknowledged no-ops"
 
 
 def api_indices_delete(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "delete")
-    _require(ctx.client.indices.delete(ns) == {"acknowledged": True}, "delete not acknowledged")
-    _require(ctx.client.indices.exists(ns) is False, "index still exists after delete")
+    _require(ctx.docs.indices.delete(index=ns) == {"acknowledged": True}, "delete not acknowledged")
+    _require(ctx.docs.indices.exists(index=ns) is False, "index still exists after delete")
     try:
-        ctx.client.indices.delete(ns)
+        ctx.docs.indices.delete(index=ns)
         raise CaseFailed("deleting a missing index did not fail")
-    except KoshaRequestError as e:
+    except ctx.errors as e:
         _require(e.status_code == 404, "deleting a missing index answered %s" % e.status_code)
-    ctx.client.indices.delete(ns, ignore_unavailable=True)
+    ctx.docs.indices.delete(index=ns, ignore_unavailable=True)
     return "deleted; 404 when missing unless ignore_unavailable"
 
 
 def api_index(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "index")
-    out = ctx.client.index(index=ns, id="a", body={"title": "first", "status": "open", "priority": 2}, refresh=True)
+    out = ctx.docs.index(index=ns, id="a", body={"title": "first", "status": "open", "priority": 2}, refresh=True)
     _require(out["_id"] == "a", "index returned %s" % out)
-    ctx.client.index(index=ns, id="a", body={"title": "second", "status": "closed", "priority": 3}, refresh=True)
-    got = ctx.client.get(index=ns, id="a")
+    out = ctx.docs.index(index=ns, id="a", body={"title": "second", "status": "closed", "priority": 3}, refresh=True)
+    got = ctx.docs.get(index=ns, id="a")
     _require(got["found"] and got["_source"].get("title") == "second", "get after upsert returned %s" % got)
-    _require(_count(ctx.client, ns) == 1, "upsert left two documents")
-    return "upsert by id, visible on return"
+    _require(_count(ctx.docs, ns) == 1, "upsert left two documents")
+    if not ctx.http:
+        return "upsert by id, visible on return"
+    _require(out["result"] == "updated", "re-index answered %s" % out)
+    auto = ctx.docs.index(index=ns, body={"title": "no id"}, refresh=True)
+    _require(auto["result"] == "created" and len(auto["_id"]) == 20, "index without an id answered %s" % auto)
+    try:
+        ctx.docs.create(index=ns, id="a", body={"title": "again"})
+        raise CaseFailed("_create of an existing id did not fail")
+    except ctx.errors as e:
+        _require(e.status_code == 409, "_create of an existing id answered %s" % e.status_code)
+    return "upsert by id, visible on return; generated ids; _create 409 on an existing id"
 
 
 def api_bulk(ctx: ApiContext) -> str:
@@ -564,51 +677,80 @@ def api_bulk(ctx: ApiContext) -> str:
         body += [{"index": {"_id": "b%d" % i}}, {"title": "bulk %d" % i, "status": "open"}]
     body += [{"update": {"_id": "b0"}}, {"doc": {"status": "closed"}}]
     body += [{"delete": {"_id": "b1"}}]
-    body += [{"update": {"_id": "b2"}}, {"script": {"source": "ctx._source.status = 'x'"}, "upsert": {"status": "x"}}]
-    out = ctx.client.bulk(body=body, index=ns, refresh=True)
-    errors = [item for item in out["items"] if "delete" in item]
-    _require(out["errors"] is True and len(errors) == 1 and errors[0]["delete"]["status"] == 501, "bulk items %s" % out["items"])
-    scripted = [item["update"] for item in out["items"] if item.get("update", {}).get("status") == 400]
-    _require(len(scripted) == 1 and "script" in scripted[0]["error"]["reason"], "scripted update item %s" % out["items"])
-    _require(_count(ctx.client, ns) == 5, "bulk did not index 5 documents (the delete must not apply)")
-    _require(_count(ctx.client, ns, {"term": {"status": "closed"}}) == 1, "bulk update did not merge")
-    got = ctx.client.get(index=ns, id="b2")["_source"]
-    _require("script" not in got and "upsert" not in got and got.get("status") == "open", "scripted update wrote %s" % got)
-    return "index + update applied; delete item 501; scripted update item 400, nothing written"
+    body += [{"update": {"_id": "b2"}}, {"script": {"source": "ctx._source.status = params.s", "params": {"s": "x"}}, "upsert": {"status": "u"}}]
+    body += [{"update": {"_id": "b9"}}, {"script": {"source": "ctx._source.status = 'x'"}, "upsert": {"status": "new"}}]
+    body += [{"update": {"_id": "b3"}}, {"script": {"source": "ctx._source.n = ctx._source.getClass()"}}]
+    out = ctx.docs.bulk(body=body, index=ns, refresh=True)
+    deletes = [item["delete"] for item in out["items"] if "delete" in item]
+    _require(out["errors"] is True and len(deletes) == 1, "bulk items %s" % out["items"])
+    # KoshaClient answers a bulk delete 501; the server applies it.
+    _require(deletes[0]["status"] == (200 if ctx.http else 501), "bulk delete item %s" % deletes[0])
+    scripted = [item["update"] for item in out["items"] if "update" in item][1:]
+    _require([s["status"] for s in scripted] == [200, 201, 400], "scripted update items %s" % scripted)
+    _require("getClass" in scripted[2]["error"]["reason"], "unsupported script item %s" % scripted[2])
+    left = 5 if ctx.http else 6
+    _require(_count(ctx.docs, ns) == left, "bulk did not leave %d documents" % left)
+    _require(_count(ctx.docs, ns, {"term": {"status": "closed"}}) == 1, "bulk update did not merge")
+    got = ctx.docs.get(index=ns, id="b2")["_source"]
+    _require("script" not in got and "upsert" not in got and got.get("status") == "x", "scripted update wrote %s" % got)
+    _require(ctx.docs.get(index=ns, id="b9")["_source"].get("status") == "new", "upsert did not insert")
+    _require(ctx.docs.get(index=ns, id="b3")["_source"].get("status") == "open", "a refused script wrote")
+    deleted = "delete applied" if ctx.http else "delete item 501"
+    return "index + update applied; scripted update and upsert run on the server; refused script item 400; " + deleted
 
 
 def api_get(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "get")
-    ctx.client.index(index=ns, id="g1", body={"title": "get me", "status": "open"}, refresh=True)
-    got = ctx.client.get(index=ns, id="g1")
+    ctx.docs.index(index=ns, id="g1", body={"title": "get me", "status": "open"}, refresh=True)
+    got = ctx.docs.get(index=ns, id="g1")
     _require(got["found"] is True and got["_source"]["status"] == "open", "get returned %s" % got)
-    missing = ctx.client.get(index=ns, id="nope")
-    _require(missing["found"] is False, "get of a missing id returned %s" % missing)
-    many = ctx.client.mget(index=ns, body={"ids": ["g1", "nope"]})
+    many = ctx.docs.mget(index=ns, body={"ids": ["g1", "nope"]})
     _require([d["found"] for d in many["docs"]] == [True, False], "mget returned %s" % many)
-    return "found / found:false (no NotFoundError)"
+    if not ctx.http:
+        missing = ctx.docs.get(index=ns, id="nope")
+        _require(missing["found"] is False, "get of a missing id returned %s" % missing)
+        return "found / found:false (no NotFoundError)"
+    from opensearchpy import NotFoundError
+
+    try:
+        ctx.docs.get(index=ns, id="nope")
+        raise CaseFailed("get of a missing id did not raise NotFoundError")
+    except NotFoundError:
+        pass
+    only = ctx.docs.get(index=ns, id="g1", _source_includes="status")["_source"]
+    _require(only == {"status": "open"}, "_source_includes returned %s" % only)
+    docs = ctx.docs.mget(body={"docs": [{"_index": ns, "_id": "g1", "_source": ["title"]}]})["docs"]
+    _require(docs[0]["_source"] == {"title": "get me"}, "mget docs form returned %s" % docs)
+    _require(ctx.docs.delete(index=ns, id="g1", refresh=True)["result"] == "deleted", "delete did not answer deleted")
+    _require(ctx.docs.exists(index=ns, id="g1") is False, "a deleted document still exists")
+    try:
+        ctx.docs.delete(index=ns, id="g1")
+        raise CaseFailed("deleting a missing document did not raise NotFoundError")
+    except NotFoundError:
+        pass
+    return "found; 404 NotFoundError when missing; _source filters; mget docs form; delete"
 
 
 def api_count(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "count")
-    ctx.client.bulk(
+    ctx.docs.bulk(
         body=[x for i in range(6) for x in ({"index": {"_id": "c%d" % i}}, {"status": "open" if i % 2 else "closed"})],
         index=ns,
         refresh=True,
     )
-    _require(_count(ctx.client, ns) == 6, "count of all is not 6")
-    _require(_count(ctx.client, ns, {"term": {"status": "open"}}) == 3, "count with a query is not 3")
-    bare = ctx.client.count(index=ns)["count"]
+    _require(_count(ctx.docs, ns) == 6, "count of all is not 6")
+    _require(_count(ctx.docs, ns, {"term": {"status": "open"}}) == 3, "count with a query is not 3")
+    bare = ctx.docs.count(index=ns)["count"]
     _require(bare == 6, "count without a query is %s, want 6" % bare)
-    every = _count(ctx.client, ns, {"bool": {"filter": [{"match_all": {}}]}})
+    every = _count(ctx.docs, ns, {"bool": {"filter": [{"match_all": {}}]}})
     _require(every == 6, "count with a match_all filter is %s, want 6" % every)
     return "exact, with or without a query"
 
 
 def api_msearch(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "msearch")
-    ctx.client.index(index=ns, id="m1", body={"title": "alpha", "status": "open"}, refresh=True)
-    out = ctx.client.msearch(
+    ctx.docs.index(index=ns, id="m1", body={"title": "alpha", "status": "open"}, refresh=True)
+    out = ctx.docs.msearch(
         index=ns,
         body=[{}, {"query": {"match": {"title": "alpha"}}}, {}, {"query": {"more_like_this": {"like": "alpha"}}}],
     )
@@ -620,8 +762,8 @@ def api_msearch(ctx: ApiContext) -> str:
 
 def api_search(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "search")
-    ctx.client.index(index=ns, id="s1", body={"title": "breach of contract", "status": "open"}, refresh=True)
-    out = ctx.client.search(index=ns, body={"query": {"bool": {"must": [{"match": {"title": "breach"}}], "filter": [{"term": {"status": "open"}}]}}})
+    ctx.docs.index(index=ns, id="s1", body={"title": "breach of contract", "status": "open"}, refresh=True)
+    out = ctx.docs.search(index=ns, body={"query": {"bool": {"must": [{"match": {"title": "breach"}}], "filter": [{"term": {"status": "open"}}]}}})
     hits = out["hits"]["hits"]
     _require([h["_id"] for h in hits] == ["s1"] and hits[0]["_source"]["status"] == "open", "search returned %s" % out["hits"])
     return "OpenSearch-shaped response"
@@ -629,76 +771,156 @@ def api_search(ctx: ApiContext) -> str:
 
 def api_update(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "update")
-    ctx.client.index(index=ns, id="u1", body={"title": "keep me", "status": "open"}, refresh=True)
-    ctx.client.update(index=ns, id="u1", body={"doc": {"status": "closed"}})
-    ctx.client.indices.refresh(ns)
-    got = ctx.client.get(index=ns, id="u1")["_source"]
+    ctx.docs.index(index=ns, id="u1", body={"title": "keep me", "status": "open"}, refresh=True)
+    ctx.docs.update(index=ns, id="u1", body={"doc": {"status": "closed"}})
+    ctx.docs.indices.refresh(index=ns)
+    got = ctx.docs.get(index=ns, id="u1")["_source"]
     _require(got.get("status") == "closed" and got.get("title") == "keep me", "after update: %s" % got)
+    # Real-world update scripts (#719), each checked against what OpenSearch
+    # leaves in _source.
+    ctx.docs.index(index=ns, id="u2", body={"tags": ["a", "old", "a"], "path": "/old/x_y", "n": 1, "contacts": [{"id": 1, "name": "A"}]}, refresh=True)
+    script = (
+        "if (!ctx._source.tags.contains(params.tag)) { ctx._source.tags.add(params.tag) } "
+        "ctx._source.tags.removeIf(t -> t == 'old'); "
+        "ctx._source.tags = ctx._source.tags.stream().distinct().collect(Collectors.toList()); "
+        "if (ctx._source.path.startsWith('/old/')) { ctx._source.path = '/new/' + ctx._source.path.substring(5).replace('_', '-') } "
+        "ctx._source.n += 1; "
+        "for (def c : params.contacts) { boolean found = false; "
+        "for (def e : ctx._source.contacts) { if (e.id == c.id) { e.putAll(c); found = true } } "
+        "if (!found) { ctx._source.contacts.add(c) } }"
+    )
+    params = {"tag": "b", "contacts": [{"id": 1, "role": "owner"}, {"id": 2, "name": "B"}]}
+    out = ctx.docs.update(index=ns, id="u2", body={"script": {"source": script, "params": params}}, refresh=True)
+    _require(out["result"] == "updated", "scripted update answered %s" % out)
+    got = ctx.docs.get(index=ns, id="u2")["_source"]
+    want = {"tags": ["a", "b"], "path": "/new/x-y", "n": 2, "contacts": [{"id": 1, "name": "A", "role": "owner"}, {"id": 2, "name": "B"}]}
+    _require(all(got.get(k) == v for k, v in want.items()), "after the script: %s" % got)
+    noop = "if (ctx._source.n >= params.max) { ctx.op = 'noop' } else { ctx._source.n++ }"
+    out = ctx.docs.update(index=ns, id="u2", body={"script": {"source": noop, "params": {"max": 2}}})
+    _require(out["result"] == "noop", "a conditional noop answered %s" % out)
+    out = ctx.docs.update(index=ns, id="u3", body={"script": {"source": "ctx._source.n += 1"}, "upsert": {"n": 0}}, refresh=True)
+    _require(out["result"] == "created" and ctx.docs.get(index=ns, id="u3")["_source"].get("n") == 0, "upsert: %s" % out)
+    out = ctx.docs.update(
+        index=ns, id="u4", body={"scripted_upsert": True, "script": {"source": "ctx._source.n = params.v", "params": {"v": 7}}, "upsert": {}}, refresh=True
+    )
+    _require(out["result"] == "created" and ctx.docs.get(index=ns, id="u4")["_source"].get("n") == 7, "scripted upsert: %s" % out)
+    for bad in ("ctx._source.n = ctx._source.getClass()", "try { ctx._source.n = 1 } catch (Exception e) {}"):
+        try:
+            ctx.docs.update(index=ns, id="u2", body={"script": {"source": bad}})
+            raise CaseFailed("an unsupported script was not refused: %s" % bad)
+        except ctx.errors as e:
+            _require(e.status_code == 400, "an unsupported script answered %s" % e.status_code)
     try:
-        ctx.client.update(index=ns, id="u1", body={"script": {"source": "ctx._source.status = 'x'"}, "upsert": {}})
-        raise CaseFailed("a scripted update was not refused")
-    except KoshaRequestError as e:
-        _require(e.status_code == 400, "a scripted update answered %s" % e.status_code)
-    return "partial doc merged; script / upsert refused"
+        ctx.docs.update(index=ns, id="u2", body={"script": {"source": "ctx._source.n = 9; ctx._source.x.y = 1"}})
+        raise CaseFailed("a failing script was not refused")
+    except ctx.errors as e:
+        _require(e.status_code == 400, "a failing script answered %s" % e.status_code)
+    ctx.docs.indices.refresh(index=ns)
+    _require(ctx.docs.get(index=ns, id="u2")["_source"].get("n") == 2, "a failing script partly applied")
+    return "partial doc merged; arrays, conditionals, noop, strings, object merge, upsert, scripted_upsert run on the server; unsupported scripts 400, nothing applied"
 
 
 def api_delete_by_query(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "dbq")
-    ctx.client.bulk(
+    ctx.docs.bulk(
         body=[x for i in range(4) for x in ({"index": {"_id": "x%d" % i}}, {"title": "w %d" % i, "status": "open" if i < 3 else "closed"})],
         index=ns,
         refresh=True,
     )
-    out = ctx.client.delete_by_query(index=ns, body={"query": {"term": {"status": "open"}}})
+    out = ctx.docs.delete_by_query(index=ns, body={"query": {"term": {"status": "open"}}})
     _require(out["deleted"] == 3, "delete_by_query returned %s" % out)
-    _require(_count(ctx.client, ns) == 1, "documents left after delete_by_query")
+    _require(_count(ctx.docs, ns) == 1, "documents left after delete_by_query")
     try:
-        ctx.client.delete_by_query(index=ns, body={"query": {"match": {"title": "w"}}})
+        ctx.docs.delete_by_query(index=ns, body={"query": {"match": {"title": "w"}}})
         raise CaseFailed("a text query was not refused")
-    except KoshaRequestError as e:
+    except ctx.errors as e:
         _require(e.status_code == 400, "a text query answered %s" % e.status_code)
     return "filter queries delete; text queries refused"
 
 
 def api_update_by_query(ctx: ApiContext) -> str:
     ns = _fresh(ctx, "ubq")
-    ctx.client.bulk(
+    ctx.docs.bulk(
         body=[x for i in range(3) for x in ({"index": {"_id": "y%d" % i}}, {"title": "t %d" % i, "status": "open"})],
         index=ns,
         refresh=True,
     )
-    out = ctx.client.update_by_query(
+    out = ctx.docs.update_by_query(
         index=ns,
         body={"query": {"term": {"status": "open"}}, "script": {"source": "ctx._source.status = 'closed'"}},
     )
     _require(out.get("updated") == 3, "update_by_query returned %s" % out)
-    task = ctx.client.update_by_query(
+    task = ctx.docs.update_by_query(
         index=ns,
         body={"query": {"term": {"status": "closed"}}, "script": {"source": "ctx._source.status = 'archived'"}},
         wait_for_completion=False,
     )["task"]
     deadline = time.time() + 30
-    status = ctx.client.tasks.get(task_id=task)
+    status = ctx.docs.tasks.get(task_id=task)
     while not status.get("completed") and time.time() < deadline:
         time.sleep(0.2)
-        status = ctx.client.tasks.get(task_id=task)
+        status = ctx.docs.tasks.get(task_id=task)
     _require(status.get("completed") and "error" not in status, "task ended as %s" % status)
+    out = ctx.docs.update_by_query(
+        index=ns,
+        body={
+            "query": {"term": {"status": "archived"}},
+            "script": {"source": "if (ctx._source.title == params.t) { ctx._source.status = 'kept' } else { ctx.op = 'noop' }", "params": {"t": "t 1"}},
+        },
+    )
+    _require(out.get("updated") == 1 and out.get("noops", out.get("noop")) == 2, "a conditional update_by_query returned %s" % out)
     try:
-        ctx.client.update_by_query(index=ns, body={"query": {"term": {"status": "x"}}, "script": {"source": "ctx._source.n += 1"}})
+        ctx.docs.update_by_query(index=ns, body={"query": {"term": {"status": "archived"}}, "script": {"source": "ctx._source.getClass()"}})
         raise CaseFailed("an unsupported script was not refused")
-    except NotImplementedError:
-        pass
-    return "simple assignment, task polling; other scripts refused"
+    except ctx.errors as e:
+        _require(e.status_code == 400, "an unsupported script answered %s" % e.status_code)
+    ctx.docs.indices.refresh(index=ns)
+    _require(_count(ctx.docs, ns, {"term": {"status": "archived"}}) == 2, "a refused script wrote")
+    return "scripts run on the server per document; noop counted; task polling; unsupported scripts refused, nothing written"
 
 
 def api_scroll(ctx: ApiContext) -> str:
+    ns = _fresh(ctx, "scroll")
+    ctx.docs.bulk(
+        body=[x for i in range(5) for x in ({"index": {"_id": "s%d" % i}}, {"n": i})],
+        index=ns,
+        refresh=True,
+    )
+    page = ctx.docs.search(index=ns, body={"size": 2, "sort": [{"n": "asc"}]}, scroll="1m")
+    _require(page["hits"]["total"]["value"] == 5, "a scroll's first page counted %s" % page["hits"]["total"])
+    seen = [h["_id"] for h in page["hits"]["hits"]]
+    sid = page["_scroll_id"]
+    for _ in range(5):
+        page = ctx.docs.scroll(body={"scroll_id": sid, "scroll": "1m"})
+        if not page["hits"]["hits"]:
+            break
+        seen += [h["_id"] for h in page["hits"]["hits"]]
+        sid = page["_scroll_id"]
+    _require(seen == ["s%d" % i for i in range(5)], "scroll pages returned %s" % seen)
+    _require(ctx.docs.clear_scroll(body={"scroll_id": [sid]}).get("succeeded") is True, "clear_scroll did not succeed")
     try:
-        ctx.client.scroll(scroll_id="x")
-        raise CaseFailed("scroll did not raise")
-    except NotImplementedError:
-        pass
-    ctx.client.clear_scroll(scroll_id="x")
-    return "NotImplementedError; clear_scroll no-op"
+        ctx.docs.scroll(body={"scroll_id": "x", "scroll": "1m"})
+        raise CaseFailed("a malformed scroll id was accepted")
+    except ctx.errors as e:
+        _require(e.status_code in (400, 404), "a malformed scroll id answered %s" % e.status_code)
+
+    pit = ctx.docs.create_pit(index=ns, keep_alive="1m")["pit_id"]
+    seen, after = [], None
+    for _ in range(5):
+        body = {"size": 2, "sort": [{"n": "asc"}], "pit": {"id": pit, "keep_alive": "1m"}}
+        if after is not None:
+            body["search_after"] = after
+        page = ctx.docs.search(body=body)
+        hits = page["hits"]["hits"]
+        if not hits:
+            break
+        seen += [h["_id"] for h in hits]
+        pit, after = page["pit_id"], hits[-1]["sort"]
+    _require(seen == ["s%d" % i for i in range(5)], "point-in-time pages returned %s" % seen)
+    out = ctx.docs.delete_pit(body={"pit_id": [pit]})
+    _require(out["pits"][0]["successful"] is True, "delete_pit returned %s" % out)
+    _require("pits" in ctx.docs.delete_all_pits(), "delete_all_pits has no pits")
+    return "scroll and point-in-time pages walk every match once; malformed ids refused"
 
 
 def api_ping(ctx: ApiContext) -> str:
@@ -764,6 +986,8 @@ def run_case(case: Dict, live: Optional[Live], api_ctx: Optional[ApiContext]) ->
                 return "translation-only", "needs a server"
             return "pass", check(api_ctx)
         translated, refused = check_translation(case)
+        if live is not None and live.via_opensearch_py and case.get("live", True) is not False:
+            return "pass", check_http(case, refused, live)
         if refused is not None:
             return "pass", "client refused it: %s" % refused
         if live is None or case.get("live", True) is False:
@@ -790,7 +1014,8 @@ def run(cases: List[Dict], live: Optional[Live], api_ctx: Optional[ApiContext]) 
 DESCRIBES = (
     "kosha-client (Python): its translation of OpenSearch / Elasticsearch "
     "request bodies into Kosha's native /v1 API, and how that API answers "
-    "them. Kosha has no server-side OpenSearch endpoint (_search, _bulk). "
+    "them. The server's /opensearch/{index}/_search, _count and _msearch "
+    "routes translate the same way (checked with stock opensearch-py). "
     "The TypeScript and Go SDKs send native /v1 bodies only and do not "
     "translate the DSL."
 )
@@ -863,10 +1088,11 @@ def render_markdown(cases: List[Dict]) -> str:
         "<!-- GENERATED FILE: do not edit by hand. Source: scripts/conformance/dsl/cases.yaml.",
         "     Regenerate with `make compat-matrix`; CI fails when this file is stale. -->",
         "",
-        "**What this describes:** kosha-client (Python) and the native `/v1` API. Kosha has no",
-        "server-side OpenSearch endpoint (`_search`, `_bulk`). `KoshaClient` (`clients/python`)",
-        "translates OpenSearch and Elasticsearch request bodies into native `/v1` requests, and this",
-        "matrix says what that translation does with each construct. The TypeScript and Go SDKs send",
+        "**What this describes:** kosha-client (Python) and the native `/v1` API. `KoshaClient`",
+        "(`clients/python`) translates OpenSearch and Elasticsearch request bodies into native `/v1`",
+        "requests, and this matrix says what that translation does with each construct. The server's",
+        "`/opensearch/{index}/_search`, `_count` and `_msearch` routes translate the same way: CI runs",
+        "every search row through stock `opensearch-py` against them too. The TypeScript and Go SDKs send",
         "native `/v1` bodies only; they do not translate the DSL, so this matrix does not apply to them.",
         "",
         "Every row is a case in [`scripts/conformance/dsl/cases.yaml`](../../scripts/conformance/dsl/cases.yaml).",
@@ -943,6 +1169,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--no-write", action="store_true", help="check the cases, write nothing")
     p.add_argument("--out", help="write a JSON report of the run here")
     p.add_argument("--keep", action="store_true", help="keep the --spawn data dir and log")
+    p.add_argument(
+        "--opensearch-py",
+        action="store_true",
+        help="run the search cases through stock opensearch-py on the server's /opensearch routes",
+    )
     args = p.parse_args(argv)
     json_out = args.json_out or os.path.splitext(args.matrix_out)[0] + ".json"
 
@@ -966,6 +1197,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             kosha = helpers.Kosha(host, args.api_key, ns, args.admin_key, "default")
             kosha.wait_healthy()
             live = Live(kosha, host, args.api_key)
+            live.via_opensearch_py = args.opensearch_py
             live.seed()
             api_ctx = ApiContext(live, ns)
             print("namespace %s: %d documents, one segment" % (ns, DOCS))
