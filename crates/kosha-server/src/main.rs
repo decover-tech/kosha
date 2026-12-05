@@ -5140,7 +5140,11 @@ impl AppState {
         if let Some(view) = views.get(ns).filter(|v| v.is_current(&root, &shards)) {
             return Arc::clone(&view.merged);
         }
-        let merged = Arc::new(kosha_core::sharding::merge_shard_manifests(&root, &shards));
+        let merged = Arc::new(kosha_core::sharding::merge_shard_manifests_for(
+            Some(ns),
+            &root,
+            &shards,
+        ));
         views.insert(
             ns.clone(),
             ShardView {

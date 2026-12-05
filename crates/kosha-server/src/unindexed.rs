@@ -237,6 +237,7 @@ impl TailSegment {
                     .entry(segment.clone())
                     .or_default()
                     .extend(seqs.iter().copied());
+                manifest.tombstone_bitmaps.remove(segment);
             }
         }
         if let Some((segment_id, footer)) = &self.segment {
@@ -580,12 +581,18 @@ impl AppState {
                 }
             }
         }
-        let base = Arc::new(kosha_core::sharding::merge_shard_manifests(&root, &bases));
+        let base = Arc::new(kosha_core::sharding::merge_shard_manifests_for(
+            Some(namespace),
+            &root,
+            &bases,
+        ));
         let search = if tails.is_empty() {
             Arc::clone(&base)
         } else {
-            Arc::new(kosha_core::sharding::merge_shard_manifests(
-                &root, &searched,
+            Arc::new(kosha_core::sharding::merge_shard_manifests_for(
+                Some(namespace),
+                &root,
+                &searched,
             ))
         };
         Ok(Some(SearchView {

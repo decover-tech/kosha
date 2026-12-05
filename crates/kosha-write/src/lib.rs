@@ -4534,6 +4534,7 @@ impl Indexer {
         }
         let mut manifest = state.manifest.clone();
         manifest.tombstones = state.tombstones.clone();
+        manifest.rebuild_tombstone_bitmaps();
         manifest.deletion_vectors.retain(|segment, _| {
             manifest
                 .segments
@@ -4566,6 +4567,7 @@ impl Indexer {
         }
         let mut manifest = state.manifest.clone();
         manifest.tombstones = state.tombstones.clone();
+        manifest.rebuild_tombstone_bitmaps();
         let listed: std::collections::HashSet<SegmentId> = manifest
             .segments
             .iter()

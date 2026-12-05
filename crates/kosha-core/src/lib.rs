@@ -4703,6 +4703,12 @@ pub struct Manifest {
     /// (sharding v2 P1-4). Never persisted.
     #[serde(default, skip_serializing)]
     pub shard_manifest_versions: HashMap<u32, u64>,
+    /// In-memory shared RoaringBitmap view of `tombstones` (sharding v2 P3-1).
+    /// Allows [`sharding::merge_shard_manifests_for`] to share bitmaps by `Arc`
+    /// and intersect shared-segment route masks in bitmap space without
+    /// cloning large `HashSet<u32>`s. Never persisted.
+    #[serde(skip)]
+    pub tombstone_bitmaps: HashMap<SegmentId, Arc<roaring::RoaringBitmap>>,
 }
 
 #[derive(Deserialize)]
@@ -4767,6 +4773,7 @@ impl TryFrom<RawManifest> for Manifest {
             branch: raw.branch,
             min_reader_version: raw.min_reader_version,
             shard_manifest_versions: raw.shard_manifest_versions,
+            tombstone_bitmaps: Default::default(),
         })
     }
 }
@@ -4868,6 +4875,7 @@ impl Manifest {
             branch: None,
             min_reader_version: None,
             shard_manifest_versions: Default::default(),
+            tombstone_bitmaps: Default::default(),
         }
     }
 
@@ -4936,6 +4944,30 @@ impl Manifest {
         if let Some(origin) = self.wal_origin.as_ref() {
             self.wal_checkpoint = self.wal_checkpoint_for(origin);
         }
+    }
+
+    /// Populate `tombstone_bitmaps` from `tombstones` so downstream readers
+    /// and `merge_shard_manifests_for` can share bitmaps by `Arc`.
+    pub fn rebuild_tombstone_bitmaps(&mut self) {
+        self.tombstone_bitmaps.clear();
+        for (segment, ids) in &self.tombstones {
+            if !ids.is_empty() {
+                let bm: roaring::RoaringBitmap = ids.iter().copied().collect();
+                self.tombstone_bitmaps.insert(segment.clone(), Arc::new(bm));
+            }
+        }
+    }
+
+    /// Return the tombstone bitmap for `segment`, preferring the cached
+    /// `Arc<RoaringBitmap>` when present and falling back to `tombstones`.
+    pub fn tombstone_bitmap(&self, segment: &SegmentId) -> Option<Arc<roaring::RoaringBitmap>> {
+        if let Some(bm) = self.tombstone_bitmaps.get(segment) {
+            return Some(Arc::clone(bm));
+        }
+        self.tombstones
+            .get(segment)
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| Arc::new(ids.iter().copied().collect()))
     }
 
     /// Semantic equality, independent of hash-map serialization order.
