@@ -26,7 +26,7 @@ permissions:
 jobs:
   bench-amend:
     name: append latency section to PR head commit
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     # We push back to the PR branch — only possible for PRs from the same
     # repo (we can't rewrite commits on a fork).
     if: github.event.pull_request.head.repo.full_name == github.repository
