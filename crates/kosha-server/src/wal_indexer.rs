@@ -18,10 +18,12 @@
 //!    WAL tail `(wal_checkpoint, head]`, build segment(s) with
 //!    [`Indexer::index_wal_records`](kosha_write::Indexer::index_wal_records),
 //!    and publish via fenced manifest CAS (`compare_and_swap_manifest_fenced`).
-//! 5. Release the lease once published. If this pod is killed mid-build, the
-//!    WAL records remain durable in object storage; once the lease lapses (or
-//!    is released on SIGTERM), another indexer takes over with `token + 1` and
-//!    publishes the range without losing any acknowledged writes.
+//! 5. Release the lease once published. On SIGTERM a namespace in progress
+//!    finishes and publishes within the shutdown grace (`shutdown`), and no
+//!    other starts. If this pod is killed mid-build, the WAL records remain
+//!    durable in object storage; once the lease lapses (or is released on
+//!    SIGTERM), another indexer takes over with `token + 1` and publishes the
+//!    range without losing any acknowledged writes.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -96,7 +98,8 @@ pub(crate) fn spawn_wal_indexer(state: &Arc<AppState>) {
 /// unindexed records in the durable WAL stream(s).
 pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
     let mut report = WalIndexTickReport::default();
-    if state.wal_reader_stores.is_empty() {
+    // Shutting down: no new pass (`shutdown`).
+    if state.wal_reader_stores.is_empty() || state.shutdown.draining() {
         return report;
     }
     let reader = match StripedWalReader::open(&state.wal_reader_stores) {
@@ -186,6 +189,12 @@ fn process_pending_namespace(
     report: &mut WalIndexTickReport,
 ) {
     let Some(origin) = reader.origin_for(ns) else {
+        return;
+    };
+    // SIGTERM waits for this namespace's build and publication; once
+    // shutdown has begun the rest of the tick starts none (their records
+    // stay in the WAL for the next indexer).
+    let Some(_build) = state.shutdown.start_build() else {
         return;
     };
     match state.writer_leases.token(ns, &state.controller) {
