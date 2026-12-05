@@ -593,9 +593,9 @@ fn a_permanent_get_failure_is_not_retried() {
 fn get_timeouts_read_their_variables() {
     let defaults = s3_storage::GetTimeouts::from_values(None, Some("")).unwrap();
     assert_eq!(defaults.first_byte, Duration::from_secs(5));
-    assert_eq!(defaults.min_bytes_per_sec, 1 << 20);
-    // A 16 MiB download part: 5 s + 16 s.
-    assert_eq!(defaults.body(16 << 20), Duration::from_secs(21));
+    assert_eq!(defaults.min_bytes_per_sec, 256 << 10);
+    // A 16 MiB download part: 5 s + 64 s.
+    assert_eq!(defaults.body(16 << 20), Duration::from_secs(69));
     let set = s3_storage::GetTimeouts::from_values(Some("750"), Some("2048")).unwrap();
     assert_eq!(set.first_byte, Duration::from_millis(750));
     assert_eq!(set.body(4096), Duration::from_millis(2750));

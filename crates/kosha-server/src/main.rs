@@ -3682,12 +3682,15 @@ impl AppState {
         self.writer_leases
             .check_writable(&self.controller)
             .err()
-            .map(|error| {
-                ApiError::new(ErrorCode::Unavailable, format!("write refused: {error}"))
-                    .redact("write refused: the control store is not writable")
-                    .detail("reason", "control_store")
-                    .retry_after(Duration::from_secs(1))
-                    .into_raw()
+            .map(|error| match error {
+                KoshaError::ControlPlane(_) => {
+                    ApiError::new(ErrorCode::Unavailable, format!("write refused: {error}"))
+                        .redact("write refused: the control store is not writable")
+                        .detail("reason", "control_store")
+                        .retry_after(Duration::from_secs(1))
+                        .into_raw()
+                }
+                other => server_error("write refused", &other),
             })
     }
 
@@ -20326,6 +20329,109 @@ mod tests {
         fn namespace_count(&self) -> usize {
             self.0.namespace_count()
         }
+    }
+
+    /// A control store where every manifest commit loses to another
+    /// writer: a publication ends in `ManifestConflict` (409).
+    struct ConflictingStore(kosha_control::Controller);
+    impl ControlStore for ConflictingStore {
+        fn create_namespace(&mut self, id: NamespaceId) -> Result<(), KoshaError> {
+            self.0.create_namespace(id)
+        }
+        fn ensure_namespace(&mut self, id: NamespaceId) {
+            self.0.ensure_namespace(id);
+        }
+        fn has_namespace(&self, id: &NamespaceId) -> bool {
+            self.0.has_namespace(id)
+        }
+        fn manifest(&self, id: &NamespaceId) -> Option<&kosha_core::Manifest> {
+            self.0.manifest(id)
+        }
+        fn manifest_mut(&mut self, id: &NamespaceId) -> Option<&mut kosha_core::Manifest> {
+            self.0.manifest_mut(id)
+        }
+        fn save_manifest(
+            &mut self,
+            id: &NamespaceId,
+            manifest: &kosha_core::Manifest,
+        ) -> Result<(), KoshaError> {
+            self.compare_and_swap_manifest(id, manifest.version, manifest.clone())
+        }
+        fn compare_and_swap_manifest(
+            &mut self,
+            id: &NamespaceId,
+            expected: u64,
+            _: kosha_core::Manifest,
+        ) -> Result<(), KoshaError> {
+            Err(KoshaError::ManifestConflict {
+                namespace: id.clone(),
+                expected,
+                actual: Some(expected + 1),
+            })
+        }
+        fn list_namespaces(&self) -> Vec<NamespaceId> {
+            self.0.list_namespaces().to_vec()
+        }
+        fn namespace_count(&self) -> usize {
+            self.0.namespace_count()
+        }
+    }
+
+    /// A write whose records were already durable in the WAL when its
+    /// publication lost (409 write_conflict) has taken effect: it says
+    /// `outcome: "unknown"`, and a scripted update, which a replay would
+    /// apply twice, is not retryable. A plain upsert stays retryable.
+    /// Before, both were the plain retryable 409.
+    #[test]
+    fn a_write_failing_after_durability_says_outcome_unknown() {
+        let state = test_state();
+        *state.controller.lock().unwrap() =
+            Box::new(ConflictingStore(kosha_control::Controller::new()));
+        let call = |line: &str, body: serde_json::Value| {
+            let response = route(
+                &format!("{line} HTTP/1.1\r\n"),
+                &HashMap::new(),
+                &serde_json::to_vec(&body).unwrap(),
+                "acme",
+                &state,
+            );
+            assert!(response.starts_with("HTTP/1.1 409"), "{line}: {response}");
+            (json_body(&response), response.contains("\r\nretry-after:"))
+        };
+        // A batch at the flush threshold (`KOSHA_FLUSH_THRESHOLD`, 1,000 by
+        // default) is flushed and published inside the write, after its
+        // WAL append.
+        let ids: Vec<String> = (0..1000).map(|i| format!("d{i}")).collect();
+        let docs: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({"id": id, "fields": [
+                    {"name": "rank", "field_type": "Integer", "value": "1"},
+                ]})
+            })
+            .collect();
+        let (body, retry_after) = call(
+            "POST /v1/namespaces/plain/documents",
+            serde_json::json!({"documents": docs}),
+        );
+        assert_eq!(body["code"], "write_conflict", "{body}");
+        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
+        assert_eq!(body["retryable"], true, "{body}");
+        assert!(retry_after, "{body}");
+
+        let (body, retry_after) = call(
+            "POST /v1/namespaces/scripted/update",
+            serde_json::json!({
+                "ids": ids,
+                "script": {"source": "ctx._source.rank = 2"},
+                "upsert": {"rank": 1},
+                "scripted_upsert": true,
+            }),
+        );
+        assert_eq!(body["code"], "write_conflict", "{body}");
+        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
+        assert_eq!(body["retryable"], false, "{body}");
+        assert!(!retry_after, "{body}");
     }
 
     #[test]

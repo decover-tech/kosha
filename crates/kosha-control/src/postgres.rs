@@ -109,7 +109,9 @@ pub(crate) fn writer_pool_options() -> PgPoolOptions {
 /// connection the pool or its worker dropped, a read-only endpoint), the
 /// server is busy or starting ([`crate::pg_pool::busy_sqlstate`]:
 /// `53xxx`, `57P03`), shutting down (`57P01`, `57P02`), read-only
-/// (`25006`), or the transaction lost a race (`40001`, `40P01`).
+/// (`25006`), the transaction lost a race (`40001`, `40P01`), the
+/// statement was cancelled or timed out (`57014`), a lock was not
+/// available (`55P03`), or the server hit an I/O error (`58030`).
 pub(crate) fn transient_pg_error(error: &sqlx::Error) -> bool {
     match error {
         sqlx::Error::Io(_)
@@ -122,7 +124,7 @@ pub(crate) fn transient_pg_error(error: &sqlx::Error) -> bool {
                 || crate::pg_pool::busy_sqlstate(&code)
                 || matches!(
                     code.as_ref(),
-                    "57P01" | "57P02" | "25006" | "40001" | "40P01"
+                    "57P01" | "57P02" | "25006" | "40001" | "40P01" | "57014" | "55P03" | "58030"
                 )
         }),
         _ => false,
@@ -143,13 +145,20 @@ async fn retry_pg<T, F: Future<Output = Result<T, sqlx::Error>>>(
     operation().await
 }
 
+/// A manifest read, retried on transient errors within 2 s. Every failure
+/// is [`KoshaError::ControlPlane`], whatever its class: the query
+/// replicas' callers (`follow_for_query`, the refresher) serve the last
+/// manifest they loaded on `ControlPlane`, and a read that fails for any
+/// reason (a TLS or protocol error, a cancelled statement, an internal
+/// error) must not turn searches of a namespace already loaded into
+/// failures.
 async fn retry_manifest_read<T, F: Future<Output = Result<T, sqlx::Error>>>(
     operation: impl FnMut() -> F,
 ) -> Result<T, KoshaError> {
     tokio::time::timeout(Duration::from_secs(2), retry_pg(operation))
         .await
         .map_err(|_| KoshaError::ControlPlane("Postgres manifest read timed out".into()))?
-        .map_err(control_plane_error)
+        .map_err(|e| KoshaError::ControlPlane(e.to_string()))
 }
 
 fn decode_manifest(version: u64, segments_json: &str) -> Option<Manifest> {
@@ -1690,6 +1699,9 @@ mod error_class_tests {
             database("57P01"),
             database("25006"),
             database("40001"),
+            database("57014"),
+            database("55P03"),
+            database("58030"),
         ];
         for error in transient {
             let text = error.to_string();
@@ -1715,6 +1727,27 @@ mod error_class_tests {
                 "{text}"
             );
         }
+    }
+
+    /// A manifest read that fails for any reason, permanent classes
+    /// included, is `ControlPlane`: query replicas serve the last manifest
+    /// they loaded on it instead of failing searches of a loaded namespace.
+    #[test]
+    fn a_failed_manifest_read_is_always_a_control_plane_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for code in ["XX000", "42P01", "57014"] {
+            let read = rt.block_on(retry_manifest_read(|| async {
+                Err::<(), _>(database(code))
+            }));
+            assert!(matches!(read, Err(KoshaError::ControlPlane(_))), "{code}");
+        }
+        let read = rt.block_on(retry_manifest_read(|| async {
+            Err::<(), _>(sqlx::Error::Tls("handshake".into()))
+        }));
+        assert!(matches!(read, Err(KoshaError::ControlPlane(_))));
     }
 
     /// A Postgres that cannot be reached: creating, saving or deleting a

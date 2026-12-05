@@ -725,6 +725,64 @@ mod tests {
     use crate::tests::{test_dir, SharedManifestStore};
     use crate::{auth, http, http_routes, role, serve_until, writer_lease, StateOptions};
 
+    /// A forwarded request whose peer took it and then never answered may
+    /// have been applied there: a write says `outcome: "unknown"`, and is
+    /// retryable only when replay-safe. One that never connected applied
+    /// nothing and stays the plain retryable 503, as does a read.
+    #[test]
+    fn a_forward_the_peer_may_have_applied_says_outcome_unknown() {
+        // Accepts, reads the request, closes without answering.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut &stream, &mut buf);
+            }
+        });
+        // Nothing listens: the connect fails.
+        let refused = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let send_error = |url: &str| client.post(url).body("{}").send().unwrap_err();
+        let write = |replay_safe| InternalShardRequest::Write {
+            root: NamespaceId("acme/ns".into()),
+            shard: NamespaceId("acme/ns/_shard-0000".into()),
+            documents: Vec::new(),
+            replace: false,
+            skip_backpressure: false,
+            replay_safe,
+            condition: None,
+        };
+        let exists = InternalShardRequest::Exists {
+            shard: NamespaceId("acme/ns/_shard-0000".into()),
+            ids: Vec::new(),
+        };
+        let body = |req: &InternalShardRequest, url: &str| -> serde_json::Value {
+            let e = send_error(url);
+            let raw = forward_failed(req, format!("shard peer unreachable: {e}"), !e.is_connect());
+            assert!(raw.starts_with("HTTP/1.1 503"), "{raw}");
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+
+        let scripted = body(&write(false), &taken);
+        assert_eq!(scripted["details"]["outcome"], "unknown", "{scripted}");
+        assert_eq!(scripted["retryable"], false, "{scripted}");
+        let plain = body(&write(true), &taken);
+        assert_eq!(plain["details"]["outcome"], "unknown", "{plain}");
+        assert_eq!(plain["retryable"], true, "{plain}");
+        for (req, url) in [(&write(false), &refused), (&exists, &taken)] {
+            let answer = body(req, url);
+            assert!(answer.get("details").is_none(), "{answer}");
+            assert_eq!(answer["retryable"], true, "{answer}");
+        }
+    }
+
     fn pod_state(
         shared: &Arc<Mutex<kosha_control::Controller>>,
         key: &str,

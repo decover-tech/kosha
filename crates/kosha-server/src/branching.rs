@@ -136,7 +136,7 @@ impl AppState {
             .lock()
             .unwrap()
             .try_manifest_cloned(parent)
-            .map_err(|e| crate::control_store_unavailable(&format!("control store: {e}")))?;
+            .map_err(|e| crate::server_error("control store", &e))?;
         let Some(source) = source else {
             return Err(crate::namespace_not_found(short_name(parent)));
         };
@@ -150,7 +150,7 @@ impl AppState {
             .lock()
             .unwrap()
             .manifest_version(child)
-            .map_err(|e| crate::control_store_unavailable(&format!("control store: {e}")))?
+            .map_err(|e| crate::server_error("control store", &e))?
             .is_some()
             || self.indexer.manifest_version(child).is_some()
             || self.indexer.pending_doc_count(child) > 0;
@@ -181,9 +181,7 @@ impl AppState {
                     .lock()
                     .unwrap()
                     .try_manifest_cloned(child)
-                    .map_err(|e| {
-                        crate::control_store_unavailable(&format!("control store: {e}"))
-                    })?;
+                    .map_err(|e| crate::server_error("control store", &e))?;
                 if !fresh
                     .is_some_and(|m| m.version == at && m.segments.is_empty() && m.branch.is_none())
                 {
@@ -263,7 +261,7 @@ impl AppState {
             for target in std::iter::once(child).chain(&child_shards) {
                 let exists = ctrl
                     .manifest_version(target)
-                    .map_err(|e| crate::control_store_unavailable(&format!("control store: {e}")))?
+                    .map_err(|e| crate::server_error("control store", &e))?
                     .is_some()
                     || self.indexer.manifest_version(target).is_some()
                     || self.indexer.pending_doc_count(target) > 0;
@@ -282,9 +280,9 @@ impl AppState {
         {
             let ctrl = self.controller.lock().unwrap();
             for ps in &parent_shards {
-                let m = ctrl.try_manifest_cloned(ps).map_err(|e| {
-                    crate::control_store_unavailable(&format!("control store: {e}"))
-                })?;
+                let m = ctrl
+                    .try_manifest_cloned(ps)
+                    .map_err(|e| crate::server_error("control store", &e))?;
                 parent_shard_manifests.push(m);
             }
         }
@@ -345,9 +343,7 @@ impl AppState {
                         .lock()
                         .unwrap()
                         .try_manifest_cloned(namespace)
-                        .map_err(|e| {
-                            crate::control_store_unavailable(&format!("control store: {e}"))
-                        })?;
+                        .map_err(|e| crate::server_error("control store", &e))?;
                     if existing.is_some() {
                         return Err(api_error(
                             ErrorCode::AlreadyExists,
@@ -437,7 +433,7 @@ impl AppState {
             .lock()
             .unwrap()
             .try_manifest_cloned(ns)
-            .map_err(|e| crate::control_store_unavailable(&format!("control store: {e}")))?;
+            .map_err(|e| crate::server_error("control store", &e))?;
         let Some(stored) = stored else {
             return Err(crate::namespace_not_found(short_name(ns)));
         };
@@ -463,9 +459,7 @@ impl AppState {
                     .lock()
                     .unwrap()
                     .try_manifest_cloned(&shard_ns)
-                    .map_err(|e| {
-                        crate::control_store_unavailable(&format!("control store: {e}"))
-                    })?;
+                    .map_err(|e| crate::server_error("control store", &e))?;
                 if let Some(shard_manifest) = shard_stored {
                     let shard_lock = self.publication_lock(&shard_ns);
                     let _shard_pub = shard_lock.lock().unwrap();
@@ -896,7 +890,7 @@ pub(crate) fn handle_branch_list(namespace: &str, tenant: &str, state: &AppState
                 .map(|(ns, manifest)| branch_summary(ns, manifest))
                 .collect::<Vec<_>>(),
         })),
-        Err(e) => crate::control_store_unavailable(&format!("control store: {e}")),
+        Err(e) => crate::server_error("control store", &e),
     }
 }
 

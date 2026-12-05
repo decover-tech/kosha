@@ -2577,10 +2577,12 @@ fn retry_backoff_schedule() -> Vec<std::time::Duration> {
     schedule
 }
 
-/// Deadlines for one S3 GET. The SDK's defaults bound only the TCP connect
-/// (3.1 s): a connection that never sends response headers, or stops
-/// sending its body, held its request slot and its hydration budget
-/// reservation forever, and each retry loop above it waited with it.
+/// Deadlines for one S3 GET. The SDK bounds the TCP connect (3.1 s) and,
+/// once a body is streaming, a body that stops altogether (its
+/// stalled-stream protection: under 1 B/s for 5 s). It does not bound the
+/// wait for response headers: a connection that never answered held its
+/// request slot and hydration budget reservation forever, and each retry
+/// loop above it waited with it.
 ///
 /// - Response headers, per attempt: `first_byte`
 ///   (`KOSHA_S3_GET_FIRST_BYTE_TIMEOUT_MS`, default 5,000). S3 answers a
@@ -2591,11 +2593,16 @@ fn retry_backoff_schedule() -> Vec<std::time::Duration> {
 ///   so a dead connection is retried on a fresh one before the request is
 ///   shed for it.
 /// - The body: `first_byte` plus its length at `min_bytes_per_sec`
-///   (`KOSHA_S3_GET_MIN_BYTES_PER_SEC`, default 1 MiB/s, about 1% of one
-///   S3 connection's throughput). A 16 MiB download part gets 21 s, a
-///   64 KiB ranged read 5.06 s: a transfer slower than that has stalled.
-///   The length is the response's `Content-Length`, so the deadline grows
-///   with what was actually asked for.
+///   (`KOSHA_S3_GET_MIN_BYTES_PER_SEC`, default 256 KiB/s). This bounds a
+///   body that trickles: above the SDK's 1 B/s, far below a working
+///   transfer. The floor is set well under what a busy pod measures, not
+///   what one S3 connection can do: with 64 parts of 16 MiB in flight a
+///   staging pod sees about 2 to 4 MB/s per stream, so 256 KiB/s leaves an
+///   8 to 16x margin. A false timeout downloads the part again, adding load
+///   when the pod is busiest. A 16 MiB part gets 69 s; a 64 KiB ranged read
+///   5.25 s. The length is the response's `Content-Length`, so the deadline
+///   grows with what was actually asked for. A missed body deadline logs
+///   `S3 read body of … stalled` once per attempt.
 ///
 /// A missed deadline is a transient store failure
 /// ([`KoshaError::StorageUnavailable`]): retried, then the API's
@@ -2617,7 +2624,7 @@ impl Default for GetTimeouts {
 
 impl GetTimeouts {
     const DEFAULT_FIRST_BYTE: std::time::Duration = std::time::Duration::from_secs(5);
-    const DEFAULT_MIN_BYTES_PER_SEC: u64 = 1 << 20;
+    const DEFAULT_MIN_BYTES_PER_SEC: u64 = 256 << 10;
 
     /// From `KOSHA_S3_GET_FIRST_BYTE_TIMEOUT_MS` and
     /// `KOSHA_S3_GET_MIN_BYTES_PER_SEC`; either unset or empty keeps its
