@@ -371,6 +371,12 @@ async fn migrate_once(
         .execute(&mut *tx)
         .await
         .map_err(|e| (e, "migration 014 failed"))?;
+    // Multi-pod ingest placement and lease holder addresses (sharding v2 P2-1); additive.
+    let migration = include_str!("../migrations/015_ingest_placement.sql");
+    sqlx::raw_sql(migration)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| (e, "migration 015 failed"))?;
     tx.commit().await.map_err(|e| (e, FAILED))
 }
 
@@ -906,6 +912,57 @@ impl ControlStore for PgStore {
         self.pg
             .rt
             .block_on(crate::writer_lease::acquire(&self.pg.pool, id, holder, ttl))
+    }
+
+    fn acquire_writer_lease_with_address(
+        &mut self,
+        id: &NamespaceId,
+        holder: &str,
+        holder_address: Option<&str>,
+        ttl: Duration,
+    ) -> Result<Option<u64>, KoshaError> {
+        self.pg
+            .rt
+            .block_on(crate::writer_lease::acquire_with_address(
+                &self.pg.pool,
+                id,
+                holder,
+                holder_address,
+                ttl,
+            ))
+    }
+
+    fn writer_lease_info(
+        &self,
+        id: &NamespaceId,
+    ) -> Result<Option<kosha_core::WriterLeaseInfo>, KoshaError> {
+        self.pg
+            .rt
+            .block_on(crate::writer_lease::lease_info(&self.pg.pool, id))
+    }
+
+    fn heartbeat_ingest_member(
+        &mut self,
+        member: &kosha_core::IngestMember,
+        ttl: Duration,
+    ) -> Result<(), KoshaError> {
+        self.pg.rt.block_on(crate::writer_lease::heartbeat_member(
+            &self.pg.pool,
+            member,
+            ttl,
+        ))
+    }
+
+    fn list_live_ingest_members(&self) -> Result<Vec<kosha_core::IngestMember>, KoshaError> {
+        self.pg
+            .rt
+            .block_on(crate::writer_lease::list_live_members(&self.pg.pool))
+    }
+
+    fn remove_ingest_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+        self.pg
+            .rt
+            .block_on(crate::writer_lease::remove_member(&self.pg.pool, member_id))
     }
 
     fn renew_writer_lease(

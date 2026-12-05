@@ -144,6 +144,7 @@ impl NamespaceRename for Controller {
                     to.clone(),
                     WriterLease {
                         holder: carried.holder,
+                        holder_address: carried.holder_address,
                         token,
                         expires_at: carried.expires_at,
                     },

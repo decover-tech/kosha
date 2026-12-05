@@ -35,6 +35,24 @@ pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
 pub use fuzzy::{Fuzziness, FuzzyQuery};
 pub use rank::{CompiledRankBy, RankBySpec};
 
+/// Live writer-lease holder metadata for a namespace or shard (sharding v2 P2-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriterLeaseInfo {
+    pub holder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_address: Option<String>,
+    pub token: u64,
+}
+
+/// One live ingest pod registered in `kosha.ingest_members` (sharding v2 P2-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestMember {
+    pub member_id: String,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_writer_id: Option<String>,
+}
+
 /// Pluggable namespace registry and manifest store.
 ///
 /// In-memory (`kosha_control::Controller`) is the default.
@@ -153,6 +171,50 @@ pub trait ControlStore: Send + Sync {
     ) -> Result<Option<u64>, KoshaError> {
         let _ = (id, holder, ttl);
         Ok(Some(0))
+    }
+
+    /// Take the writer lease on `id` and record the holder's reachable HTTP
+    /// base address (`http://host:port` or `https://host:port`) for write
+    /// forwarding and strong-read tail routing (sharding v2 P2-1).
+    fn acquire_writer_lease_with_address(
+        &mut self,
+        id: &NamespaceId,
+        holder: &str,
+        holder_address: Option<&str>,
+        ttl: std::time::Duration,
+    ) -> Result<Option<u64>, KoshaError> {
+        let _ = holder_address;
+        self.acquire_writer_lease(id, holder, ttl)
+    }
+
+    /// Live writer-lease holder info (including `holder_address`) for `id`,
+    /// or `Ok(None)` when no unexpired lease exists (sharding v2 P2-1).
+    fn writer_lease_info(&self, id: &NamespaceId) -> Result<Option<WriterLeaseInfo>, KoshaError> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Record or refresh an ingest pod's membership heartbeat (`kosha.ingest_members`,
+    /// sharding v2 P2-1).
+    fn heartbeat_ingest_member(
+        &mut self,
+        member: &IngestMember,
+        ttl: std::time::Duration,
+    ) -> Result<(), KoshaError> {
+        let _ = (member, ttl);
+        Ok(())
+    }
+
+    /// All ingest pods with unexpired heartbeats, ordered by `member_id`
+    /// (sharding v2 P2-1).
+    fn list_live_ingest_members(&self) -> Result<Vec<IngestMember>, KoshaError> {
+        Ok(Vec::new())
+    }
+
+    /// Remove an ingest pod from `kosha.ingest_members` on graceful shutdown.
+    fn remove_ingest_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+        let _ = member_id;
+        Ok(())
     }
 
     /// Extend `holder`'s lease on `id` to `ttl` from now. `Ok(false)` when
