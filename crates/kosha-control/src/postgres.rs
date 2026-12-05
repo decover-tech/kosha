@@ -1064,6 +1064,100 @@ impl ControlStore for PgStore {
         .map_err(|error| KoshaError::ManifestCommitNotAttempted(error.to_string()))?
     }
 
+    fn compare_and_swap_manifests_batch(
+        &mut self,
+        ops: Vec<kosha_core::ManifestCasOp>,
+    ) -> Result<(), KoshaError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        // Sort deterministically by namespace_id before taking row locks to
+        // prevent deadlocks between concurrent multi-row transactions.
+        let mut prepared: Vec<(kosha_core::ManifestCasOp, String)> = Vec::with_capacity(ops.len());
+        let mut seen = std::collections::HashSet::with_capacity(ops.len());
+        for op in ops {
+            if !seen.insert(op.namespace.clone()) {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "duplicate namespace '{}' in batch manifest CAS",
+                    op.namespace.0
+                )));
+            }
+            let json = serde_json::to_string(&op.new_manifest)?;
+            prepared.push((op, json));
+        }
+        prepared.sort_by(|(a, _), (b, _)| a.namespace.0.cmp(&b.namespace.0));
+
+        self.pg
+            .rt
+            .block_on(retry_pg(|| async {
+                let mut tx = self.pg.pool.begin().await?;
+                for (op, segments_json) in &prepared {
+                    let id_str = &op.namespace.0;
+                    if let Some(token) = op.token {
+                        if let Some(conflict) =
+                            crate::writer_lease::fencing_conflict(&mut tx, &op.namespace, token)
+                                .await?
+                        {
+                            return Ok(Err(conflict));
+                        }
+                    }
+                    let retired: Option<(i64,)> = sqlx::query_as(
+                        "SELECT last_version FROM kosha.retired_namespaces WHERE id = $1",
+                    )
+                    .bind(id_str)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    let initial =
+                        kosha_core::initial_manifest_version(retired.map(|(v,)| v as u64));
+                    if op.expected_version == 0 || op.expected_version == initial {
+                        sqlx::query(
+                            "INSERT INTO kosha.namespaces (id) VALUES ($1) ON CONFLICT DO NOTHING",
+                        )
+                        .bind(id_str)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query(INSERT_INITIAL_MANIFEST)
+                            .bind(id_str)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    let result = sqlx::query(
+                        "UPDATE kosha.manifests SET version = $1, segments_json = $2, updated_at = NOW() \
+                         WHERE namespace_id = $3 AND version = $4 AND version < $1",
+                    )
+                    .bind(op.new_manifest.version as i64)
+                    .bind(segments_json)
+                    .bind(id_str)
+                    .bind(op.expected_version as i64)
+                    .execute(&mut *tx)
+                    .await?;
+                    if result.rows_affected() == 0 {
+                        let row: Option<(i64, String)> = sqlx::query_as(
+                            "SELECT version, segments_json FROM kosha.manifests WHERE namespace_id = $1 FOR UPDATE",
+                        )
+                        .bind(id_str)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        let same = row
+                            .as_ref()
+                            .and_then(|(version, json)| decode_manifest(*version as u64, json))
+                            .is_some_and(|current| current.same_contents(&op.new_manifest));
+                        if !same {
+                            // Dropping `tx` without committing rolls back every row
+                            // touched earlier in the batch.
+                            return Ok(Err(KoshaError::ManifestConflict {
+                                namespace: op.namespace.clone(),
+                                expected: op.expected_version,
+                                actual: row.map(|(version, _)| version as u64),
+                            }));
+                        }
+                    }
+                }
+                Ok(tx.commit().await.map_err(control_plane_error))
+            }))
+            .map_err(|error| KoshaError::ManifestCommitNotAttempted(error.to_string()))?
+    }
+
     fn delete_namespace(
         &mut self,
         id: &NamespaceId,

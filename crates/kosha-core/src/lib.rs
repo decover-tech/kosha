@@ -54,6 +54,16 @@ pub struct IngestMember {
     pub wal_writer_id: Option<String>,
 }
 
+/// One namespace entry in an atomic multi-row manifest CAS batch
+/// ([`ControlStore::compare_and_swap_manifests_batch`], sharding v2 P3-3).
+#[derive(Debug, Clone)]
+pub struct ManifestCasOp {
+    pub namespace: NamespaceId,
+    pub expected_version: u64,
+    pub new_manifest: Manifest,
+    pub token: Option<u64>,
+}
+
 /// Pluggable namespace registry and manifest store.
 ///
 /// In-memory (`kosha_control::Controller`) is the default.
@@ -257,6 +267,25 @@ pub trait ControlStore: Send + Sync {
     ) -> Result<(), KoshaError> {
         let _ = token;
         self.compare_and_swap_manifest(id, expected_version, new_manifest)
+    }
+
+    /// Atomically commit multiple manifest compare-and-swap operations in one
+    /// all-or-nothing transaction (sharding v2 P3-3, used by online split,
+    /// shard growth, and sharded branching). If any row fails its version or
+    /// fencing check, no row is modified.
+    fn compare_and_swap_manifests_batch(
+        &mut self,
+        ops: Vec<ManifestCasOp>,
+    ) -> Result<(), KoshaError> {
+        for op in ops {
+            self.compare_and_swap_manifest_fenced(
+                &op.namespace,
+                op.expected_version,
+                op.new_manifest,
+                op.token,
+            )?;
+        }
+        Ok(())
     }
 
     /// Remove a namespace and its manifest (`DELETE /v1/namespaces/{ns}`).

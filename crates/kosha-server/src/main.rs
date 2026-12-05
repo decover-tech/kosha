@@ -17912,6 +17912,12 @@ mod tests {
                 token,
             )
         }
+        fn compare_and_swap_manifests_batch(
+            &mut self,
+            ops: Vec<kosha_core::ManifestCasOp>,
+        ) -> Result<(), KoshaError> {
+            ControlStore::compare_and_swap_manifests_batch(&mut *self.inner.lock().unwrap(), ops)
+        }
     }
 
     impl SharedManifestStore {

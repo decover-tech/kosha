@@ -425,6 +425,71 @@ impl Controller {
         self.compare_and_swap_manifest(id, expected_version, new_manifest)
     }
 
+    /// See [`ControlStore::compare_and_swap_manifests_batch`].
+    /// Validates every op's fencing token and expected version before mutating
+    /// any row, guaranteeing all-or-nothing atomicity.
+    pub fn compare_and_swap_manifests_batch(
+        &mut self,
+        ops: Vec<kosha_core::ManifestCasOp>,
+    ) -> Result<(), KoshaError> {
+        let mut seen = std::collections::HashSet::with_capacity(ops.len());
+        for op in &ops {
+            if !seen.insert(&op.namespace) {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "duplicate namespace '{}' in batch manifest CAS",
+                    op.namespace.0
+                )));
+            }
+            if let (Some(token), Some(current)) = (op.token, self.writer_lease_token(&op.namespace))
+            {
+                if token != current {
+                    return Err(KoshaError::Fenced {
+                        namespace: op.namespace.clone(),
+                        token,
+                        current,
+                    });
+                }
+            }
+            match self.manifests.get(&op.namespace) {
+                Some(current) => {
+                    if current.same_contents(&op.new_manifest) {
+                        continue;
+                    }
+                    if current.version != op.expected_version
+                        || op.new_manifest.version <= op.expected_version
+                    {
+                        return Err(KoshaError::ManifestConflict {
+                            namespace: op.namespace.clone(),
+                            expected: op.expected_version,
+                            actual: Some(current.version),
+                        });
+                    }
+                }
+                None => {
+                    let initial = self.initial_version(&op.namespace);
+                    if op.expected_version != initial || op.new_manifest.version <= initial {
+                        return Err(KoshaError::ManifestConflict {
+                            namespace: op.namespace.clone(),
+                            expected: op.expected_version,
+                            actual: (initial > 0).then_some(initial),
+                        });
+                    }
+                }
+            }
+        }
+        for op in ops {
+            if !self.manifests.contains_key(&op.namespace) {
+                self.ensure_namespace(op.namespace.clone());
+            }
+            if let Some(current) = self.manifests.get_mut(&op.namespace) {
+                if !current.same_contents(&op.new_manifest) {
+                    *current = op.new_manifest;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Remove a namespace and its manifest; `None` if it did not exist.
     pub fn remove_namespace(&mut self, id: &NamespaceId) -> Option<Manifest> {
         let at = self.namespaces.iter().position(|ns| ns == id)?;
@@ -668,6 +733,12 @@ impl ControlStore for Controller {
         token: Option<u64>,
     ) -> Result<(), KoshaError> {
         self.compare_and_swap_manifest_fenced(id, expected_version, new_manifest, token)
+    }
+    fn compare_and_swap_manifests_batch(
+        &mut self,
+        ops: Vec<kosha_core::ManifestCasOp>,
+    ) -> Result<(), KoshaError> {
+        self.compare_and_swap_manifests_batch(ops)
     }
 }
 
@@ -1263,5 +1334,109 @@ mod tests {
 
         ctrl.remove_ingest_member(&m1.member_id);
         assert!(ctrl.list_live_ingest_members().is_empty());
+    }
+
+    #[test]
+    fn multi_row_commit_is_all_or_nothing() {
+        let mut ctrl = Controller::new();
+        let root = NamespaceId("acme/split".into());
+        let s0 = NamespaceId("acme/split/_shard-0000".into());
+        let s1 = NamespaceId("acme/split/_shard-0001".into());
+        ctrl.create_namespace(root.clone()).unwrap();
+        ctrl.compare_and_swap_manifest(&root, 0, manifest_at(1, "seg-orig"))
+            .unwrap();
+        let tok = ctrl
+            .acquire_writer_lease(&root, "pod-0", Duration::from_secs(30))
+            .unwrap();
+
+        // Batch where op 2 has a conflicting expected version: op 0 (root) and
+        // op 1 (s0) MUST remain completely untouched!
+        ctrl.create_namespace(s1.clone()).unwrap();
+        ctrl.compare_and_swap_manifest(&s1, 0, manifest_at(2, "seg-other"))
+            .unwrap();
+
+        let mut new_root = Manifest::empty(2);
+        new_root.shards = Some(2);
+        let err = ctrl
+            .compare_and_swap_manifests_batch(vec![
+                kosha_core::ManifestCasOp {
+                    namespace: root.clone(),
+                    expected_version: 1,
+                    new_manifest: new_root.clone(),
+                    token: Some(tok),
+                },
+                kosha_core::ManifestCasOp {
+                    namespace: s0.clone(),
+                    expected_version: 0,
+                    new_manifest: manifest_at(1, "seg-orig"),
+                    token: None,
+                },
+                kosha_core::ManifestCasOp {
+                    namespace: s1.clone(),
+                    expected_version: 0, // conflicts with actual version 2
+                    new_manifest: manifest_at(1, "seg-orig"),
+                    token: None,
+                },
+            ])
+            .expect_err("conflicting third op must fail the whole batch");
+        assert!(
+            matches!(err, KoshaError::ManifestConflict { .. }),
+            "{err:?}"
+        );
+        assert_eq!(ctrl.manifest(&root).unwrap().version, 1);
+        assert_eq!(ctrl.manifest(&root).unwrap().shards, None);
+        assert!(
+            ctrl.manifest(&s0).is_none(),
+            "op 1 must not have created s0 when op 2 conflicted"
+        );
+        assert_eq!(ctrl.manifest(&s1).unwrap().version, 2);
+
+        // Batch with a stale fencing token on root must also leave every row untouched.
+        let err = ctrl
+            .compare_and_swap_manifests_batch(vec![
+                kosha_core::ManifestCasOp {
+                    namespace: s0.clone(),
+                    expected_version: 0,
+                    new_manifest: manifest_at(1, "seg-orig"),
+                    token: None,
+                },
+                kosha_core::ManifestCasOp {
+                    namespace: root.clone(),
+                    expected_version: 1,
+                    new_manifest: new_root.clone(),
+                    token: Some(tok + 99),
+                },
+            ])
+            .expect_err("fenced op must fail the whole batch");
+        assert!(matches!(err, KoshaError::Fenced { .. }), "{err:?}");
+        assert!(ctrl.manifest(&s0).is_none());
+        assert_eq!(ctrl.manifest(&root).unwrap().version, 1);
+
+        // Valid batch commits all rows atomically.
+        ctrl.compare_and_swap_manifests_batch(vec![
+            kosha_core::ManifestCasOp {
+                namespace: root.clone(),
+                expected_version: 1,
+                new_manifest: new_root,
+                token: Some(tok),
+            },
+            kosha_core::ManifestCasOp {
+                namespace: s0.clone(),
+                expected_version: 0,
+                new_manifest: manifest_at(1, "seg-orig"),
+                token: None,
+            },
+            kosha_core::ManifestCasOp {
+                namespace: s1.clone(),
+                expected_version: 2,
+                new_manifest: manifest_at(3, "seg-orig"),
+                token: None,
+            },
+        ])
+        .unwrap();
+        assert_eq!(ctrl.manifest(&root).unwrap().version, 2);
+        assert_eq!(ctrl.manifest(&root).unwrap().shards, Some(2));
+        assert_eq!(ctrl.manifest(&s0).unwrap().version, 1);
+        assert_eq!(ctrl.manifest(&s1).unwrap().version, 3);
     }
 }
