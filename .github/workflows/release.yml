@@ -16,15 +16,16 @@ name: Release
 # into one multi-arch manifest per registry via `buildx imagetools` (works
 # the same whether it's combining one platform or two).
 #
-# amd64 runs on Blacksmith (blacksmith-4vcpu-ubuntu-2404 + useblacksmith's
-# builder/build-push actions) — same pattern already proven across this org
-# (see e.g. the backend repo's deploy.yml). Cache is registry-based
+# amd64 runs on Tachyon, our own runners (tachyon-ubuntu-24.04-4x, with the
+# stock docker/setup-buildx + build-push actions). Set the KOSHA_RUNNER repo
+# variable to another label (e.g. blacksmith-4vcpu-ubuntu-2404) to move every
+# kosha CI job off Tachyon without a code change. Cache is registry-based
 # (type=registry + inline) rather than type=gha: it isn't subject to GHA's
 # 10GB-per-repo eviction, and both registry pushes below read from the same
 # public Docker Hub `:main` cache ref regardless of which one is pushing.
 #
 # arm64 runs on GitHub's native ubuntu-24.04-arm runner (free for this public
-# repo) — no Blacksmith ARM runner exists in this org, and a job pinned to a
+# repo) — Tachyon has no ARM runners yet (tachyon#48), and a job pinned to a
 # label nobody serves queues forever, which would also block `merge` and
 # publish nothing. It only builds on `v*` tags, not every push to main. It
 # was previously built on every push, doubling build time for the common case even though only tagged releases
@@ -83,7 +84,7 @@ env:
 jobs:
   build-amd64:
     name: build (linux/amd64)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     permissions:
       contents: read
       id-token: write # AWS OIDC
@@ -223,7 +224,7 @@ jobs:
 
   merge:
     name: merge multi-arch manifests
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     needs: [build-amd64, build-arm64]
     if: |
       always() &&
@@ -453,7 +454,7 @@ jobs:
   api-spec:
     name: Attach API spec to the release
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     permissions:
       contents: write
     steps:
@@ -489,7 +490,7 @@ jobs:
   mcp-image-main:
     name: Docker Hub decoverai/kosha-mcp:main
     if: github.ref == 'refs/heads/main'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     permissions:
       contents: read
     env:
