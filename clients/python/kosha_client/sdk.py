@@ -374,6 +374,10 @@ class Namespace(_NamespaceCommon):
         """Declare field types / embedding configuration; repeatable."""
         return self._post("schema", dict(schema))
 
+    def set_shards(self, shards: int) -> dict:
+        """Set the shard count (1..=256) on an empty namespace before its first write."""
+        return self._post("shards", {"shards": native.validate_shard_count(shards)})
+
     def drop(self) -> dict:
         return self._t.request("DELETE", self._p.path())
 
@@ -518,6 +522,10 @@ class AsyncNamespace(_NamespaceCommon):
 
     async def put_schema(self, schema: Mapping) -> dict:
         return await self._post("schema", dict(schema))
+
+    async def set_shards(self, shards: int) -> dict:
+        """Set the shard count (1..=256) on an empty namespace before its first write."""
+        return await self._post("shards", {"shards": native.validate_shard_count(shards)})
 
     async def drop(self) -> dict:
         return await self._t.request("DELETE", self._p.path())
@@ -670,6 +678,10 @@ class Kosha:
         """An immutable handle on ``name``; sends nothing."""
         return Namespace(self._t, name, types=types, consistency=_check_consistency(consistency) or self._consistency)
 
+    def set_shards(self, name: str, shards: int) -> dict:
+        """Set the shard count (1..=256) on an empty namespace before its first write."""
+        return self.namespace(name).set_shards(shards)
+
     def list_namespaces(self, *, details: bool = False) -> list:
         """Namespace names; with ``details=True`` one dict per namespace:
         ``{"name", "documents", "segments", "manifest_version"}``."""
@@ -721,6 +733,10 @@ class AsyncKosha:
 
     def namespace(self, name: str, *, types: Mapping[str, str] | None = None, consistency: str | None = None) -> AsyncNamespace:
         return AsyncNamespace(self._t, name, types=types, consistency=_check_consistency(consistency) or self._consistency)
+
+    async def set_shards(self, name: str, shards: int) -> dict:
+        """Set the shard count (1..=256) on an empty namespace before its first write."""
+        return await self.namespace(name).set_shards(shards)
 
     async def list_namespaces(self, *, details: bool = False) -> list:
         raw = await self._t.request("GET", "v1/namespaces")

@@ -52,7 +52,11 @@ native option the facade does not wrap.
 
 `ns.create(schema=None, exist_ok=True)` is repeatable: an existing
 namespace returns `created: false`. `put_schema` declares field types and
-embedding models and can be rerun.
+embedding models and can be rerun. `set_shards(n)` (TypeScript `setShards(n)`,
+Go `SetShards(ctx, n)`, Rust `set_shards(n, opts)`; also available directly on
+the client as `set_shards(name, n)`) calls `POST /v1/namespaces/{ns}/shards`
+with `1 <= n <= 256` before the first write on large namespaces (e.g. > ~20M
+rows); calling it on a non-empty namespace returns `400` in v1.
 
 ## Ordinary documents
 

@@ -472,6 +472,17 @@ impl Kosha {
             .await
     }
 
+    /// Configures the shard count (`1..=256`) on an empty namespace before its first write
+    /// (`POST /v1/namespaces/{name}/shards`).
+    pub async fn set_shards(
+        &self,
+        name: &str,
+        shards: i64,
+        opts: Option<&CallOptions>,
+    ) -> Result<crate::types::PutShardsResponse> {
+        self.native_namespace(name).set_shards(shards, opts).await
+    }
+
     /// Lists the tenant's namespaces (`GET /v1/namespaces`).
     pub async fn list_namespaces(
         &self,

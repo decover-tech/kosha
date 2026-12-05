@@ -268,6 +268,11 @@ func (c *Client) CreateNamespace(ctx context.Context, name string, schema *Names
 	return result(&out, err)
 }
 
+// SetShards configures the shard count (1..=256) on an empty namespace before its first write.
+func (c *Client) SetShards(ctx context.Context, name string, shards int64, opts ...CallOption) (*PutShardsResponse, error) {
+	return c.NativeNamespace(name).SetShards(ctx, shards, opts...)
+}
+
 // ListNamespaces lists the tenant's namespaces.
 func (c *Client) ListNamespaces(ctx context.Context, opts ...CallOption) (*ListNamespacesResponse, error) {
 	var out ListNamespacesResponse

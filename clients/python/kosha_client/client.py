@@ -2965,6 +2965,21 @@ class KoshaClient:
             return self._transport.request("POST", "v1/namespaces", body, headers=headers)
         return self._transport.request("POST", "v1/namespaces", body)
 
+    def set_shards(
+        self,
+        namespace: str,
+        shards: int,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict:
+        """Set the shard count (1..=256) on an empty namespace before its first write."""
+        native.validate_namespace_name(namespace)
+        count = native.validate_shard_count(shards)
+        path = native.ns_path(namespace, "shards")
+        if headers is not None:
+            return self._transport.request("POST", path, {"shards": count}, headers=headers)
+        return self._transport.request("POST", path, {"shards": count})
+
     def list_namespaces(self, *, headers: dict[str, str] | None = None) -> dict:
         if headers is not None:
             return self._transport.request("GET", "v1/namespaces", headers=headers)

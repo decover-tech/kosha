@@ -758,3 +758,103 @@ async fn search_many_preserves_order_and_isolates_failures() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn test_set_shards_then_write() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_c = Arc::clone(&seen);
+    let (base_url, srv) = spawn_mock_server(Arc::new(move |req| {
+        seen_c.lock().unwrap().push(req.path.clone());
+        if req.path == "/v1/namespaces/big/shards" {
+            let v: Value = serde_json::from_str(&req.body).unwrap();
+            let n = v["shards"].as_i64().unwrap();
+            (
+                200,
+                vec![],
+                format!(r#"{{"namespace":"big","shards":{n},"changed":true}}"#),
+            )
+        } else if req.path == "/v1/namespaces/big/documents" {
+            (200, vec![], r#"{"indexed_count":1}"#.to_string())
+        } else {
+            (
+                404,
+                vec![],
+                r#"{"code":"not_found","error":"bad"}"#.to_string(),
+            )
+        }
+    }))
+    .await;
+
+    let client = Kosha::builder()
+        .base_url(base_url)
+        .api_key("sk-test")
+        .build()
+        .unwrap();
+
+    let resp = client.set_shards("big", 8, None).await.unwrap();
+    assert_eq!(resp.shards, Some(8));
+    assert_eq!(resp.changed, Some(true));
+
+    let written = client
+        .namespace("big")
+        .upsert(
+            &[doc_from_value(json!({"id": "1", "body": "hi"})).unwrap()],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(written, 1);
+
+    let err = client.set_shards("big", 0, None).await.unwrap_err();
+    assert!(err.is_config());
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["/v1/namespaces/big/shards", "/v1/namespaces/big/documents"]
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_set_shards_on_nonempty_is_400() {
+    let has_docs = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let has_docs_c = Arc::clone(&has_docs);
+    let (base_url, srv) = spawn_mock_server(Arc::new(move |req| {
+        if req.path == "/v1/namespaces/used/documents" {
+            has_docs_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            (200, vec![], r#"{"indexed_count":1}"#.to_string())
+        } else if req.path == "/v1/namespaces/used/shards"
+            && has_docs_c.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            (
+                400,
+                vec![],
+                r#"{"code":"invalid_argument","error":"cannot shard non-empty namespace"}"#
+                    .to_string(),
+            )
+        } else {
+            (
+                200,
+                vec![],
+                r#"{"namespace":"used","shards":4,"changed":true}"#.to_string(),
+            )
+        }
+    }))
+    .await;
+
+    let client = Kosha::builder()
+        .base_url(base_url)
+        .api_key("sk-test")
+        .build()
+        .unwrap();
+    let ns = client.namespace("used");
+    ns.upsert(
+        &[doc_from_value(json!({"id": "1", "body": "x"})).unwrap()],
+        None,
+    )
+    .await
+    .unwrap();
+    let err = ns.set_shards(4, None).await.unwrap_err();
+    assert!(err.is_invalid_argument());
+    srv.abort();
+}

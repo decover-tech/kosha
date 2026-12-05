@@ -138,6 +138,14 @@ func (n *Namespace) PutSchema(ctx context.Context, schema NamespaceSchema, opts 
 	return n.native.PutSchema(ctx, schema, opts...)
 }
 
+// SetShards configures the shard count (1..=256) before the first write.
+func (n *Namespace) SetShards(ctx context.Context, shards int64, opts ...CallOption) (*PutShardsResponse, error) {
+	if n.err != nil {
+		return nil, n.err
+	}
+	return n.native.SetShards(ctx, shards, opts...)
+}
+
 // Upsert writes whole documents: each replaces any stored document with its id.
 func (n *Namespace) Upsert(ctx context.Context, docs []Doc, opts ...CallOption) (int64, error) {
 	return n.write(ctx, "documents", docs, false, opts)

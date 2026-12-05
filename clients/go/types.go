@@ -31,6 +31,8 @@ type (
 	ListEmbeddingModelsResponse = V1ListEmbeddingModelsResponse
 	GetSchemaResponse           = V1GetNamespaceSchemaResponse
 	PutSchemaResponse           = V1PutNamespaceSchemaResponse
+	PutShardsRequest            = KoshaServicePutShardsBody
+	PutShardsResponse           = V1PutShardsResponse
 
 	IndexDocumentsResponse   = V1IndexDocumentsResponse
 	ReplaceDocumentsResponse = V1ReplaceDocumentsResponse
