@@ -440,6 +440,13 @@ async fn warn_about_unusable_relations(pool: &sqlx::PgPool) {
     }
 }
 
+/// Expire a namespace's writer lease and raise its token, holder cleared:
+/// the holder's renewal and every CAS under its token now fail, and the
+/// next holder takes the lease over at once, above that token.
+pub(crate) const REVOKE_WRITER_LEASE: &str = "UPDATE kosha.writer_leases \
+     SET token = token + 1, holder = '', holder_address = NULL, expires_at = now() \
+     WHERE namespace_id = $1";
+
 /// Remove a namespace's manifest and registry rows inside `tx` and raise its
 /// retired version (see [`ControlStore::delete_namespace`]). The caller
 /// commits. `NamespaceNotFound` when there is no such namespace; the caller
@@ -451,6 +458,16 @@ async fn delete_namespace_rows(
 ) -> Result<(Manifest, u64), KoshaError> {
     let id_str = id.0.clone();
     let io_error = |e: sqlx::Error| KoshaError::NotFound(e.to_string());
+    // Revoke the writer lease: a writer on another pod holding it fails
+    // its next renewal and learns of the delete then, instead of
+    // acknowledging writes into the deleted incarnation until its next
+    // publication (see `kosha_core::ControlStore::delete_namespace`).
+    // Before the manifest row, the order a fenced CAS locks them in.
+    sqlx::query(REVOKE_WRITER_LEASE)
+        .bind(&id_str)
+        .execute(&mut **tx)
+        .await
+        .map_err(io_error)?;
     // Lock the manifest row first so a concurrent CAS either lands
     // before the delete (and its segments are reclaimed with the
     // rest) or finds no row afterwards.
@@ -779,6 +796,19 @@ impl ControlStore for PgStore {
         self.pg.rt.block_on(async {
             let row: Option<(i64,)> = retry_manifest_read(|| {
                 sqlx::query_as("SELECT version FROM kosha.manifests WHERE namespace_id = $1")
+                    .bind(&id_str)
+                    .fetch_optional(&self.pg.pool)
+            })
+            .await?;
+            Ok(row.map(|(version,)| version as u64))
+        })
+    }
+
+    fn retired_version(&self, id: &NamespaceId) -> Result<Option<u64>, KoshaError> {
+        let id_str = id.0.clone();
+        self.pg.rt.block_on(async {
+            let row: Option<(i64,)> = retry_manifest_read(|| {
+                sqlx::query_as("SELECT last_version FROM kosha.retired_namespaces WHERE id = $1")
                     .bind(&id_str)
                     .fetch_optional(&self.pg.pool)
             })

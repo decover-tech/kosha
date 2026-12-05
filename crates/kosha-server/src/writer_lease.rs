@@ -294,6 +294,13 @@ impl WriterLeases {
         self.held.lock().unwrap().contains_key(ns)
     }
 
+    /// Drop this process's entry for `ns` without writing the lease row:
+    /// the namespace was deleted, and the delete revoked the lease
+    /// (`ControlStore::delete_namespace`). The next write takes it afresh.
+    pub(crate) fn forget(&self, ns: &NamespaceId) {
+        self.held.lock().unwrap().remove(ns);
+    }
+
     /// Snapshot of all namespaces this process currently holds leases on.
     pub(crate) fn held_namespaces(&self) -> Vec<NamespaceId> {
         self.held.lock().unwrap().keys().cloned().collect()
