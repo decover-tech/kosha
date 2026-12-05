@@ -11371,11 +11371,6 @@ fn route_to_shards(
         .collect()
 }
 
-/// Apply a document write to `ns`, or — for a sharded namespace (#207) — to
-/// each shard its documents route to, publishing each shard. Shards are
-/// written one after another: a failure part-way leaves earlier shards
-/// written, which a client retry of the whole (idempotent, id-keyed) batch
-/// repairs. Returns how many documents were written.
 /// The 403 for a write to a namespace whose schema sets `read_only` (#823).
 pub(crate) fn read_only_rejection(state: &AppState, ns: &NamespaceId) -> Option<String> {
     let manifest = state.indexer.manifest_shared(ns)?;
@@ -11391,6 +11386,11 @@ pub(crate) fn read_only_rejection(state: &AppState, ns: &NamespaceId) -> Option<
         })
 }
 
+/// Apply a document write to `ns`, or — for a sharded namespace (#207) — fan
+/// out in parallel to each shard its documents route to, publishing each
+/// shard. A failure on one shard can leave sibling shards written, which a
+/// client retry of the whole (idempotent, id-keyed) batch repairs. Returns
+/// how many documents were written.
 fn write_routed(
     state: &AppState,
     ns: &NamespaceId,
