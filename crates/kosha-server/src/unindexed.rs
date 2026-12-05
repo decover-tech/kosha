@@ -237,6 +237,7 @@ impl TailSegment {
                     .entry(segment.clone())
                     .or_default()
                     .extend(seqs.iter().copied());
+                manifest.tombstone_bitmaps.remove(segment);
             }
         }
         if let Some((segment_id, footer)) = &self.segment {
@@ -580,12 +581,18 @@ impl AppState {
                 }
             }
         }
-        let base = Arc::new(kosha_core::sharding::merge_shard_manifests(&root, &bases));
+        let base = Arc::new(kosha_core::sharding::merge_shard_manifests_for(
+            Some(namespace),
+            &root,
+            &bases,
+        ));
         let search = if tails.is_empty() {
             Arc::clone(&base)
         } else {
-            Arc::new(kosha_core::sharding::merge_shard_manifests(
-                &root, &searched,
+            Arc::new(kosha_core::sharding::merge_shard_manifests_for(
+                Some(namespace),
+                &root,
+                &searched,
             ))
         };
         Ok(Some(SearchView {
@@ -655,6 +662,8 @@ impl AppState {
                     if let Err(e) = self.refresh_query_namespace(namespace, false) {
                         return Err(crate::search_error_response(&e));
                     }
+                } else if self.shard_forward.enabled || self.placement.is_rendezvous() {
+                    let _ = self.refresh_write_manifest(namespace);
                 }
                 continue;
             }
@@ -730,7 +739,8 @@ impl AppState {
     }
 
     /// The tail relative to `version`, from the local writer (ingest pod) or
-    /// the ingest pod's internal route (query pod).
+    /// the namespace's current leaseholder / ingest pod's internal route
+    /// (query pods and multi-pod ingest, sharding v2 P2-3).
     fn fetch_unindexed_tail(
         &self,
         namespace: &NamespaceId,
@@ -740,7 +750,36 @@ impl AppState {
         if let Some(fetch) = &self.unindexed.fetcher {
             return fetch(namespace, version, known).map_err(|e| e.to_string());
         }
-        let Some(host) = &self.ingest_host else {
+        // When multi-pod ingest records `holder_address` on the writer lease
+        // row, route strong-read tail fetches straight to that shard's
+        // leaseholder instead of a load-balanced `KOSHA_INGEST_HOST`.
+        let leaseholder_host = if self.ingest_host.is_some()
+            || self.shard_forward.enabled
+            || self.placement.is_rendezvous()
+        {
+            self.writer_leases
+                .lease_info(namespace, &self.controller)
+                .ok()
+                .flatten()
+                .and_then(|info| {
+                    let addr = info.holder_address?;
+                    let trimmed = addr.trim().trim_end_matches('/').to_string();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let is_self = self.ingest_host.is_none()
+                        && (info.holder == self.writer_leases.holder()
+                            || self
+                                .writer_leases
+                                .holder_address()
+                                .is_some_and(|own| own.trim_end_matches('/') == trimmed.as_str()));
+                    (!is_self).then_some(trimmed)
+                })
+        } else {
+            None
+        };
+        let target_host = leaseholder_host.as_deref().or(self.ingest_host.as_deref());
+        let Some(host) = target_host else {
             return self
                 .indexer
                 .unindexed_tail(namespace, Some(version), known)
@@ -748,11 +787,16 @@ impl AppState {
                 .ok_or_else(|| "the namespace is unknown to the writer".to_string());
         };
         let Some(key) = self.internal_service_key.as_deref() else {
-            return Err("KOSHA_INTERNAL_API_KEY is not set on this query pod; it \
+            return Err("KOSHA_INTERNAL_API_KEY is not set on this pod; it \
                         authenticates the read of the ingest pod's unindexed tail"
                 .to_string());
         };
-        let Some(client) = &self.unindexed.http else {
+        let Some(client) = self
+            .unindexed
+            .http
+            .as_ref()
+            .or(self.shard_forward.http.as_ref())
+        else {
             return Err("no HTTP client for the ingest pod".to_string());
         };
         let mut url = format!(

@@ -47,6 +47,36 @@ cross-region failover.
   discard connections to a demoted read-only server. Existing
   stage/prod overlays do not provision database infrastructure.
 
+## Multi-pod ingest (StatefulSet)
+
+For sharded namespaces whose write throughput or memory footprint outgrows a
+single ingest replica, Kosha ships an opt-in multi-pod ingest layout
+(`k8s/base/statefulset-ingest.yaml`, `k8s/base/service-ingest-headless.yaml`,
+`k8s/base/pdb-ingest.yaml`, and `k8s/prod/statefulset-ingest-patch.yaml`):
+
+- **Per-pod WAL stream.** Each pod sets `KOSHA_WAL_WRITER_ID=$(POD_NAME)` with
+  `KOSHA_WAL_MODE=s3`, so concurrent ingest pods never contend on the same S3
+  WAL stream. Per-origin WAL checkpoints (`manifest.wal_checkpoints`) prevent
+  stale replay if a shard later returns to an earlier pod.
+- **Stable pod addressing and shard placement.** `kosha-ingest-headless` gives
+  each pod a DNS address advertised via `KOSHA_INGEST_ADVERTISE_ADDR`. With
+  `KOSHA_INGEST_PLACEMENT=rendezvous`, pods heartbeat into
+  `kosha.ingest_members` and assign shard namespaces (`.../_shard-XXXX`) by
+  rendezvous hashing while leaving unsharded namespaces lazily acquired.
+- **Transparent forwarding and strong-read tail routing.** With
+  `KOSHA_WRITE_FORWARDING=on`, any ingest pod forwards shard slices owned by a
+  peer to that leaseholder's `POST /internal/v1/shard-write` (retrying
+  `409 not_leaseholder` internally). Query pods route strong-consistency tail
+  fetches directly to each shard's recorded `holder_address`.
+- **Cutover from Deployment to StatefulSet.** Apply migration `015` (adds
+  `holder_address` and `kosha.ingest_members`) and updated RBAC
+  (`k8s/base/rbac.yaml`, granting `statefulsets`). During a short maintenance
+  window, flush pending writes on `Deployment/kosha`, scale `Deployment/kosha`
+  to `0`, and bring up `StatefulSet/kosha-ingest` (with `pdb-ingest.yaml` once
+  `replicas >= 2`). Keep `terminationGracePeriodSeconds` above
+  `KOSHA_HTTP_SHUTDOWN_GRACE_SECS` so SIGTERM flushes, publishes, and releases
+  held shard leases cleanly before termination.
+
 ## Outage behavior
 
 Warm query pods can continue eventual-consistency searches using the last

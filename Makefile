@@ -228,6 +228,7 @@ db-migrate: db-bootstrap
 	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/012_admin_idempotency.sql; \
 	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/013_saml_and_verified_domains.sql; \
 	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/014_ip_allowlists.sql; \
+	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/015_ingest_placement.sql; \
 	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/002_grant_kosha_role.sql
 
 # ── All ────────────────────────────────────────────────────────────────────

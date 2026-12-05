@@ -43,6 +43,15 @@ func (n *NativeNamespace) GetSchema(ctx context.Context, opts ...CallOption) (*G
 	return result(&out, n.do(ctx, http.MethodGet, "schema", nil, &out, opts))
 }
 
+// SetShards configures the shard count (1..=256) before the first write.
+func (n *NativeNamespace) SetShards(ctx context.Context, shards int64, opts ...CallOption) (*PutShardsResponse, error) {
+	if shards < 1 || shards > 256 {
+		return nil, configErrorf("shards must be between 1 and 256, got %d", shards)
+	}
+	var out PutShardsResponse
+	return result(&out, n.do(ctx, http.MethodPost, "shards", PutShardsRequest{Shards: shards}, &out, opts))
+}
+
 // Upsert inserts each document, or replaces the stored one with the same id in full.
 func (n *NativeNamespace) Upsert(ctx context.Context, docs []Document, opts ...CallOption) (*IndexDocumentsResponse, error) {
 	if docs == nil {

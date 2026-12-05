@@ -15,8 +15,8 @@ use super::{
     handle_search_post_with_ns, handle_segment_gc, handle_stats, handle_whoami, http,
     is_create_namespace_route, is_list_namespaces_route, json_ok, legacy_route, namespace_deletion,
     opensearch_routes, operator_admin, org_admin, parse_method_and_path, path_decode, routes,
-    service_authorized, tenant_key_admin, tenant_namespace, unindexed, url_decode, usage,
-    usage_reconcile, valid_name_component, with_header, ApiError, AppState, ErrorCode,
+    service_authorized, shard_forward, tenant_key_admin, tenant_namespace, unindexed, url_decode,
+    usage, usage_reconcile, valid_name_component, with_header, ApiError, AppState, ErrorCode,
 };
 
 /// Authorize before dispatch, including compatibility and internal routes.
@@ -502,6 +502,12 @@ pub(super) fn route_inner(
     // streams a file, so `dispatch` answers it (`internal_segment_response`)
     // once the internal credential checks out. `route` still answers 403
     // to any other credential.
+
+    // Multi-pod shard write/exists/delete/flush forwarding (sharding v2 P2-3).
+    // Authorized under `/internal/*` before reaching `route_inner`.
+    if request_line.starts_with("POST /internal/v1/shard-write") {
+        return shard_forward::handle_internal_shard_write(headers, body, state);
+    }
 
     // A query pod's strong-consistency search reads the ingest pod's
     // unindexed tail (#255). Authorized like the segment route above.

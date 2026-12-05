@@ -266,6 +266,11 @@ impl Node {
             self.dir.clone(),
             StateOptions {
                 control_store: Some(Box::new(self.control.clone())),
+                // Process-death crash tests `mem::forget` the crashed node and
+                // restart immediately in the same test without waiting out a
+                // 30 s lease TTL; disable writer leases here (lease takeover is
+                // tested separately).
+                writer_lease: Some(false),
                 ..Default::default()
             },
         )
@@ -508,4 +513,174 @@ fn matrix_covers_every_durability_point() {
     ] {
         assert!(POINTS.contains(&required), "{required} not in the matrix");
     }
+}
+
+/// Crash injection across the online split protocol (sharding v2 P3-6):
+/// - Crash before commit (`split.after_precompute`, `split.after_flush_before_commit`):
+///   restart stays unsharded with every acknowledged doc live once, and a retry
+///   of the split succeeds cleanly.
+/// - Crash after commit (`split.after_commit`):
+///   restart recovers directly into the committed 4-shard layout with every
+///   acknowledged doc live once and zero duplicates.
+fn verify_split_crash(point: &'static str, expect_committed: bool) {
+    let node = Node::new();
+    let ns = NamespaceId(NS.into());
+
+    // 1. Seed a non-empty namespace with flushed docs, a pre-existing delete,
+    //    and unflushed buffered docs, then crash at `point` during split.
+    {
+        let mut state = node.open();
+        state.split_config.split_enabled = true;
+        let state = Arc::new_cyclic(|weak| {
+            state.wire_self_ref(weak);
+            state
+        });
+        run(
+            &state,
+            Op::Index(&[
+                ("s1", "keep", 1),
+                ("s2", "drop", 1),
+                ("s3", "keep", 1),
+                ("s4", "keep", 1),
+            ]),
+        );
+        run(&state, Op::Flush);
+        run(&state, Op::Delete("drop"));
+        // Unflushed buffered writes present when split starts.
+        run(
+            &state,
+            Op::Index(&[("s5", "keep", 1), ("s6", "keep", 1), ("s3", "keep", 2)]),
+        );
+
+        let armed = Armed::new(point, Some(1));
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = shard_split::split_nonempty_namespace(&state, &ns, 4);
+        }));
+        let hits = armed.hits();
+        drop(armed);
+        assert_eq!(hits, 1, "{point} must be reached exactly once");
+        assert!(crashed.is_err(), "{point} must trigger injected crash");
+        // Simulate process death without shutdown destructors.
+        std::mem::forget(state);
+    }
+
+    // 2. Restart on the same data dir + control store and verify exact live set.
+    let mut recovered = node.open();
+    recovered.split_config.split_enabled = true;
+    let recovered = Arc::new_cyclic(|weak| {
+        recovered.wire_self_ref(weak);
+        recovered
+    });
+    let flush = handle_flush(format!(r#"{{"namespace":"{NS}"}}"#).as_bytes(), &recovered);
+    assert!(
+        flush.starts_with("HTTP/1.1 200"),
+        "{point}: recovery flush failed: {flush}"
+    );
+
+    if expect_committed {
+        assert_eq!(
+            recovered.indexer.shard_count(&ns),
+            Some(4),
+            "{point}: post-commit crash must recover into 4-shard layout"
+        );
+    } else {
+        assert_eq!(
+            recovered.indexer.shard_count(&ns),
+            None,
+            "{point}: pre-commit crash must keep namespace unsharded"
+        );
+    }
+
+    let check_live = |state: &AppState, phase: &str| {
+        let all_ids = vec!["s1", "s2", "s3", "s4", "s5", "s6"];
+        let exists_raw = handle_exists(
+            serde_json::to_vec(&serde_json::json!({"namespace": NS, "ids": all_ids}))
+                .unwrap()
+                .as_slice(),
+            state,
+        );
+        assert!(
+            exists_raw.starts_with("HTTP/1.1 200"),
+            "{point} ({phase}): exists failed: {exists_raw}"
+        );
+        let (_, body) = exists_raw.split_once("\r\n\r\n").unwrap();
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        let mut existing: Vec<String> = json["existing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        existing.sort();
+        assert_eq!(
+            existing,
+            vec!["s1", "s3", "s4", "s5", "s6"],
+            "{point} ({phase}): unexpected live doc set"
+        );
+
+        let search_raw = handle_search_post(
+            serde_json::to_vec(&serde_json::json!({
+                "namespace": NS,
+                "query_text": "document",
+                "filter": {"term": {"grp": "keep"}},
+                "top_k": 20,
+                "consistency": "strong"
+            }))
+            .unwrap()
+            .as_slice(),
+            state,
+        );
+        assert!(
+            search_raw.starts_with("HTTP/1.1 200"),
+            "{point} ({phase}): search failed: {search_raw}"
+        );
+        let (_, sbody) = search_raw.split_once("\r\n\r\n").unwrap();
+        let sjson: serde_json::Value = serde_json::from_str(sbody).unwrap();
+        let results = sjson["results"].as_array().unwrap();
+        let mut ids: Vec<&str> = results
+            .iter()
+            .map(|r| r["doc_id"].as_str().unwrap())
+            .collect();
+        let raw_len = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(
+            raw_len,
+            ids.len(),
+            "{point} ({phase}): duplicate live documents found: {sjson}"
+        );
+        assert_eq!(
+            ids,
+            vec!["s1", "s3", "s4", "s5", "s6"],
+            "{point} ({phase}): search hits must match exact live set"
+        );
+    };
+
+    check_live(&recovered, "after recovery");
+
+    // 3. If crash happened before commit, retrying the split must succeed and
+    //    preserve the exact same live set!
+    if !expect_committed {
+        assert_eq!(
+            shard_split::split_nonempty_namespace(&recovered, &ns, 4),
+            Ok(true),
+            "{point}: retry split after pre-commit crash must succeed"
+        );
+        check_live(&recovered, "after retry split");
+    }
+}
+
+#[test]
+fn crash_at_split_after_precompute() {
+    verify_split_crash("split.after_precompute", false);
+}
+
+#[test]
+fn crash_at_split_after_flush_before_commit() {
+    verify_split_crash("split.after_flush_before_commit", false);
+}
+
+#[test]
+fn crash_at_split_after_commit() {
+    verify_split_crash("split.after_commit", true);
 }

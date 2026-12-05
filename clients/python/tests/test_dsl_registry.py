@@ -44,6 +44,7 @@ NOT_APIS = {
     "create_namespace",
     "list_namespaces",
     "delete_namespace",
+    "set_shards",
     "request",
 }
 

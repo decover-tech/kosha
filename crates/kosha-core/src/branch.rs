@@ -53,6 +53,7 @@ impl Manifest {
         child.version = version;
         child.wal_checkpoint = 0;
         child.wal_origin = None;
+        child.wal_checkpoints.clear();
         // The parent's retirement records name objects under the parent's
         // prefix, which only the parent's GC may reclaim (#239).
         child.retired = Vec::new();
@@ -210,6 +211,7 @@ mod tests {
             branch: None,
             retired: Default::default(),
             shards: Default::default(),
+            ..Default::default()
         }
     }
 

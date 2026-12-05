@@ -128,6 +128,7 @@ fn build_corpus(
         schema: None,
         retired: Default::default(),
         shards: None,
+        ..Default::default()
     }
 }
 

@@ -50,6 +50,21 @@ pub trait NamespaceRename {
         to: &NamespaceId,
         expected_version: u64,
     ) -> Result<RenameOutcome, KoshaError>;
+
+    /// Atomically move a sharded root (`from_root -> to_root`) and all of its
+    /// existing shard namespaces in one transaction (sharding v2 P4-3).
+    ///
+    /// `entries` holds `(from_ns, to_ns, expected_version)` for the root and
+    /// every existing shard of `from_root`. References inside each moved
+    /// manifest pointing to `from_root` or any `{from_root}/_shard-XXXX` are
+    /// rewritten to `to_root` / `{to_root}/_shard-XXXX`. Nothing changes on
+    /// error; returns `(to_ns, RenameOutcome)` in `entries` order.
+    fn rename_sharded_root(
+        &mut self,
+        from_root: &NamespaceId,
+        to_root: &NamespaceId,
+        entries: &[(NamespaceId, NamespaceId, u64)],
+    ) -> Result<Vec<(NamespaceId, RenameOutcome)>, KoshaError>;
 }
 
 /// Rewrite every reference to namespace `from` inside `manifest` to `to`:
@@ -66,6 +81,41 @@ pub fn rekey_manifest_references(
         if id == from {
             *id = to.clone();
             changed += 1;
+        }
+    };
+    if let Some(branch) = manifest.branch.as_mut() {
+        swap(&mut branch.parent);
+        for home in branch.segment_homes.values_mut() {
+            swap(home);
+        }
+    }
+    for vector in manifest.deletion_vectors.values_mut() {
+        if let Some(home) = vector.namespace.as_mut() {
+            swap(home);
+        }
+    }
+    changed
+}
+
+/// Rewrite every reference inside `manifest` pointing to `from_root` OR any
+/// shard `{from_root}/_shard-XXXX` to `to_root` / `{to_root}/_shard-XXXX`
+/// (sharding v2 P4-3). Leaves references to unrelated namespaces (including
+/// another tenant whose name equals `from_root`) untouched.
+pub fn rekey_sharded_manifest_references(
+    manifest: &mut Manifest,
+    from_root: &NamespaceId,
+    to_root: &NamespaceId,
+) -> usize {
+    let mut changed = 0;
+    let mut swap = |id: &mut NamespaceId| {
+        if id == from_root {
+            *id = to_root.clone();
+            changed += 1;
+        } else if let Some(idx) = kosha_core::sharding::shard_index_of(id) {
+            if id.0.rsplit_once('/').is_some_and(|(p, _)| p == from_root.0) {
+                *id = kosha_core::sharding::shard_namespace(to_root, idx);
+                changed += 1;
+            }
         }
     };
     if let Some(branch) = manifest.branch.as_mut() {
@@ -144,6 +194,7 @@ impl NamespaceRename for Controller {
                     to.clone(),
                     WriterLease {
                         holder: carried.holder,
+                        holder_address: carried.holder_address,
                         token,
                         expires_at: carried.expires_at,
                     },
@@ -156,6 +207,98 @@ impl NamespaceRename for Controller {
             manifest,
             lease_token,
         })
+    }
+
+    fn rename_sharded_root(
+        &mut self,
+        from_root: &NamespaceId,
+        to_root: &NamespaceId,
+        entries: &[(NamespaceId, NamespaceId, u64)],
+    ) -> Result<Vec<(NamespaceId, RenameOutcome)>, KoshaError> {
+        if entries.is_empty() {
+            return Err(KoshaError::InvalidQuery(
+                "rename_sharded_root requires at least one entry".into(),
+            ));
+        }
+        let mut seen_from = std::collections::HashSet::with_capacity(entries.len());
+        let mut seen_to = std::collections::HashSet::with_capacity(entries.len());
+        // Validate every row before mutating anything so errors roll back cleanly.
+        for (from, to, expected_version) in entries {
+            if from == to || !seen_to.insert(to) {
+                return Err(KoshaError::NamespaceExists(to.clone()));
+            }
+            if !seen_from.insert(from) {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "duplicate source namespace '{}' in sharded rename",
+                    from.0
+                )));
+            }
+            let Some(current) = self.manifests.get(from) else {
+                return Err(KoshaError::NamespaceNotFound(from.clone()));
+            };
+            if !self.namespaces.contains(from) {
+                return Err(KoshaError::NamespaceNotFound(from.clone()));
+            }
+            if self.namespaces.contains(to) || self.manifests.contains_key(to) {
+                return Err(KoshaError::NamespaceExists(to.clone()));
+            }
+            if current.version != *expected_version {
+                return Err(KoshaError::ManifestConflict {
+                    namespace: from.clone(),
+                    expected: *expected_version,
+                    actual: Some(current.version),
+                });
+            }
+        }
+
+        // Every check passed: nothing below can fail.
+        let mut outcomes = Vec::with_capacity(entries.len());
+        for (from, to, _) in entries {
+            let mut manifest = self.manifests.remove(from).expect("checked above");
+            let old_version = manifest.version;
+            rekey_sharded_manifest_references(&mut manifest, from_root, to_root);
+            manifest.version = renamed_version(old_version, self.retired.get(to).copied());
+            let at = self
+                .namespaces
+                .iter()
+                .position(|ns| ns == from)
+                .expect("checked above");
+            self.namespaces[at] = to.clone();
+            self.manifests.insert(to.clone(), manifest.clone());
+            let retired = self.retired.entry(from.clone()).or_insert(0);
+            *retired = (*retired).max(old_version);
+
+            let lease_token = match self.writer_leases.get_mut(from) {
+                Some(old) => {
+                    let carried = old.clone();
+                    old.token += 1;
+                    old.expires_at = Instant::now();
+                    let token = self
+                        .writer_leases
+                        .get(to)
+                        .map_or(carried.token, |existing| existing.token.max(carried.token));
+                    self.writer_leases.insert(
+                        to.clone(),
+                        WriterLease {
+                            holder: carried.holder,
+                            holder_address: carried.holder_address,
+                            token,
+                            expires_at: carried.expires_at,
+                        },
+                    );
+                    Some(token)
+                }
+                None => None,
+            };
+            outcomes.push((
+                to.clone(),
+                RenameOutcome {
+                    manifest,
+                    lease_token,
+                },
+            ));
+        }
+        Ok(outcomes)
     }
 }
 
@@ -180,6 +323,22 @@ mod pg {
         match serde_json::from_str::<Manifest>(segments_json) {
             Ok(mut manifest) => {
                 rekey_manifest_references(&mut manifest, from, to);
+                manifest.version = version;
+                Ok(serde_json::to_string(&manifest)?)
+            }
+            Err(_) => Ok(segments_json.to_owned()),
+        }
+    }
+
+    fn renamed_sharded_segments_json(
+        segments_json: &str,
+        from_root: &NamespaceId,
+        to_root: &NamespaceId,
+        version: u64,
+    ) -> Result<String, KoshaError> {
+        match serde_json::from_str::<Manifest>(segments_json) {
+            Ok(mut manifest) => {
+                rekey_sharded_manifest_references(&mut manifest, from_root, to_root);
                 manifest.version = version;
                 Ok(serde_json::to_string(&manifest)?)
             }
@@ -360,6 +519,179 @@ mod pg {
                     manifest: decode(new_version, &new_json),
                     lease_token,
                 })
+            })
+        }
+
+        fn rename_sharded_root(
+            &mut self,
+            from_root: &NamespaceId,
+            to_root: &NamespaceId,
+            entries: &[(NamespaceId, NamespaceId, u64)],
+        ) -> Result<Vec<(NamespaceId, RenameOutcome)>, KoshaError> {
+            if entries.is_empty() {
+                return Err(KoshaError::InvalidQuery(
+                    "rename_sharded_root requires at least one entry".into(),
+                ));
+            }
+            let mut seen_from = std::collections::HashSet::with_capacity(entries.len());
+            let mut seen_to = std::collections::HashSet::with_capacity(entries.len());
+            for (from, to, _) in entries {
+                if from == to || !seen_to.insert(to) {
+                    return Err(KoshaError::NamespaceExists(to.clone()));
+                }
+                if !seen_from.insert(from) {
+                    return Err(KoshaError::InvalidQuery(format!(
+                        "duplicate source namespace '{}' in sharded rename",
+                        from.0
+                    )));
+                }
+            }
+            // Deterministic lock ordering by source id prevents deadlocks.
+            let mut order: Vec<usize> = (0..entries.len()).collect();
+            order.sort_by(|&a, &b| entries[a].0 .0.cmp(&entries[b].0 .0));
+
+            let (pool, rt) = self.pool_and_runtime();
+            rt.block_on(async {
+                let mut tx = pool.begin().await.map_err(control_plane_error)?;
+                let mut results: Vec<Option<(NamespaceId, RenameOutcome)>> =
+                    vec![None; entries.len()];
+                for idx in order {
+                    let (from, to, expected_version) = &entries[idx];
+                    let row: Option<(i64, String)> = sqlx::query_as(
+                        "SELECT version, segments_json FROM kosha.manifests \
+                         WHERE namespace_id = $1 FOR UPDATE",
+                    )
+                    .bind(&from.0)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(control_plane_error)?;
+                    let Some((version, segments_json)) = row else {
+                        return Err(KoshaError::NamespaceNotFound(from.clone()));
+                    };
+                    let version = version as u64;
+                    if version != *expected_version {
+                        return Err(KoshaError::ManifestConflict {
+                            namespace: from.clone(),
+                            expected: *expected_version,
+                            actual: Some(version),
+                        });
+                    }
+                    let to_retired: Option<(i64,)> = sqlx::query_as(
+                        "SELECT last_version FROM kosha.retired_namespaces WHERE id = $1",
+                    )
+                    .bind(&to.0)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(control_plane_error)?;
+                    let new_version = renamed_version(version, to_retired.map(|(v,)| v as u64));
+                    let new_json = renamed_sharded_segments_json(
+                        &segments_json,
+                        from_root,
+                        to_root,
+                        new_version,
+                    )?;
+
+                    let inserted = sqlx::query(
+                        "INSERT INTO kosha.namespaces (id, created_at) \
+                         SELECT $2, created_at FROM kosha.namespaces WHERE id = $1 \
+                         ON CONFLICT (id) DO NOTHING",
+                    )
+                    .bind(&from.0)
+                    .bind(&to.0)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(control_plane_error)?;
+                    if inserted.rows_affected() == 0 {
+                        return Err(KoshaError::NamespaceExists(to.clone()));
+                    }
+                    let inserted = sqlx::query(
+                        "INSERT INTO kosha.manifests (namespace_id, version, segments_json) \
+                         VALUES ($1, $2, $3) ON CONFLICT (namespace_id) DO NOTHING",
+                    )
+                    .bind(&to.0)
+                    .bind(new_version as i64)
+                    .bind(&new_json)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(control_plane_error)?;
+                    if inserted.rows_affected() == 0 {
+                        return Err(KoshaError::NamespaceExists(to.clone()));
+                    }
+                    sqlx::query("DELETE FROM kosha.manifests WHERE namespace_id = $1")
+                        .bind(&from.0)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(control_plane_error)?;
+                    sqlx::query("DELETE FROM kosha.namespaces WHERE id = $1")
+                        .bind(&from.0)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(control_plane_error)?;
+                    sqlx::query(
+                        "INSERT INTO kosha.retired_namespaces AS r (id, last_version) VALUES ($1, $2) \
+                         ON CONFLICT (id) DO UPDATE SET \
+                         last_version = GREATEST(r.last_version, EXCLUDED.last_version), \
+                         retired_at = NOW()",
+                    )
+                    .bind(&from.0)
+                    .bind(version as i64)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(control_plane_error)?;
+
+                    let lease: Option<(
+                        String,
+                        i64,
+                        sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
+                    )> = sqlx::query_as(
+                        "SELECT holder, token, expires_at FROM kosha.writer_leases \
+                         WHERE namespace_id = $1 FOR UPDATE",
+                    )
+                    .bind(&from.0)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(control_plane_error)?;
+                    let lease_token = match lease {
+                        Some((holder, token, expires_at)) => {
+                            let (carried,): (i64,) = sqlx::query_as(
+                                "INSERT INTO kosha.writer_leases AS l \
+                                     (namespace_id, holder, token, expires_at) \
+                                 VALUES ($1, $2, $3, $4) \
+                                 ON CONFLICT (namespace_id) DO UPDATE SET \
+                                     holder = EXCLUDED.holder, \
+                                     token = GREATEST(l.token, EXCLUDED.token), \
+                                     expires_at = EXCLUDED.expires_at \
+                                 RETURNING token",
+                            )
+                            .bind(&to.0)
+                            .bind(&holder)
+                            .bind(token)
+                            .bind(expires_at)
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(control_plane_error)?;
+                            sqlx::query(
+                                "UPDATE kosha.writer_leases SET token = token + 1, expires_at = now() \
+                                 WHERE namespace_id = $1",
+                            )
+                            .bind(&from.0)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(control_plane_error)?;
+                            Some(carried as u64)
+                        }
+                        None => None,
+                    };
+                    results[idx] = Some((
+                        to.clone(),
+                        RenameOutcome {
+                            manifest: decode(new_version, &new_json),
+                            lease_token,
+                        },
+                    ));
+                }
+                tx.commit().await.map_err(control_plane_error)?;
+                Ok(results.into_iter().map(|r| r.expect("filled")).collect())
             })
         }
     }
@@ -563,6 +895,103 @@ mod tests {
         assert_eq!(
             moved.deletion_vectors[&SegmentId("own".into())].namespace,
             Some(to.clone())
+        );
+    }
+
+    #[test]
+    fn rename_sharded_root_is_atomic_and_rekeys_shard_and_root_homes() {
+        let mut ctrl = Controller::new();
+        let from_root = ns("corpus");
+        let to_root = ns("acme/corpus");
+        let from_s0 = kosha_core::sharding::shard_namespace(&from_root, 0);
+        let from_s1 = kosha_core::sharding::shard_namespace(&from_root, 1);
+        let to_s0 = kosha_core::sharding::shard_namespace(&to_root, 0);
+        let to_s1 = kosha_core::sharding::shard_namespace(&to_root, 1);
+
+        let mut root_manifest = Manifest::empty(2);
+        root_manifest.shards = Some(2);
+        ctrl.compare_and_swap_manifest(&from_root, 0, root_manifest)
+            .unwrap();
+
+        let mut s0_manifest = manifest_at(3, &[("pre-split", 4), ("s0-own", 2)]);
+        s0_manifest.branch = Some(kosha_core::branch::BranchInfo {
+            parent: from_root.clone(),
+            parent_version: 1,
+            segment_homes: [(SegmentId("pre-split".into()), from_root.clone())]
+                .into_iter()
+                .collect(),
+        });
+        ctrl.compare_and_swap_manifest(&from_s0, 0, s0_manifest)
+            .unwrap();
+
+        let mut s1_manifest = manifest_at(4, &[("pre-split", 4), ("grown-from-s0", 2)]);
+        s1_manifest.branch = Some(kosha_core::branch::BranchInfo {
+            parent: from_root.clone(),
+            parent_version: 1,
+            segment_homes: [
+                (SegmentId("pre-split".into()), from_root.clone()),
+                (SegmentId("grown-from-s0".into()), from_s0.clone()),
+            ]
+            .into_iter()
+            .collect(),
+        });
+        s1_manifest.deletion_vectors.insert(
+            SegmentId("pre-split".into()),
+            kosha_core::deletes::DeletionVector {
+                generation: "a".repeat(64),
+                count: 2,
+                namespace: Some(from_s1.clone()),
+            },
+        );
+        ctrl.compare_and_swap_manifest(&from_s1, 0, s1_manifest)
+            .unwrap();
+
+        // A version conflict on shard 1 rolls back the whole rename.
+        let bad = ctrl.rename_sharded_root(
+            &from_root,
+            &to_root,
+            &[
+                (from_root.clone(), to_root.clone(), 2),
+                (from_s0.clone(), to_s0.clone(), 3),
+                (from_s1.clone(), to_s1.clone(), 99),
+            ],
+        );
+        assert!(matches!(bad, Err(KoshaError::ManifestConflict { .. })));
+        assert!(ctrl.has_namespace(&from_root));
+        assert!(ctrl.has_namespace(&from_s0));
+        assert!(!ctrl.has_namespace(&to_root));
+        assert!(!ctrl.has_namespace(&to_s0));
+
+        // With matching versions, all three move atomically and references rekey.
+        let outcomes = ctrl
+            .rename_sharded_root(
+                &from_root,
+                &to_root,
+                &[
+                    (from_root.clone(), to_root.clone(), 2),
+                    (from_s0.clone(), to_s0.clone(), 3),
+                    (from_s1.clone(), to_s1.clone(), 4),
+                ],
+            )
+            .unwrap();
+        assert_eq!(outcomes.len(), 3);
+        assert!(!ctrl.has_namespace(&from_root));
+        assert!(!ctrl.has_namespace(&from_s0));
+        assert!(!ctrl.has_namespace(&from_s1));
+        assert_eq!(ctrl.manifest(&to_root).unwrap().shards, Some(2));
+        let moved_s1 = ctrl.manifest(&to_s1).unwrap();
+        assert_eq!(moved_s1.branch.as_ref().unwrap().parent, to_root);
+        assert_eq!(
+            moved_s1.segment_home(&to_s1, &SegmentId("pre-split".into())),
+            &to_root
+        );
+        assert_eq!(
+            moved_s1.segment_home(&to_s1, &SegmentId("grown-from-s0".into())),
+            &to_s0
+        );
+        assert_eq!(
+            moved_s1.deletion_vectors[&SegmentId("pre-split".into())].namespace,
+            Some(to_s1.clone())
         );
     }
 }

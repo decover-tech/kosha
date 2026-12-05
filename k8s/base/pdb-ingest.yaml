@@ -1,0 +1,14 @@
+# Voluntary disruption guard for multi-pod ingest StatefulSet (sharding v2 P2-5).
+# Apply once StatefulSet `kosha-ingest` runs at >= 2 replicas so rolling
+# drains hand off shards one pod at a time without halting writes.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kosha-ingest
+  namespace: kosha
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: kosha
+      role: ingest

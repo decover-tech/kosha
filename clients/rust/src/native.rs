@@ -10,8 +10,8 @@ use crate::errors::{KoshaError, Result};
 use crate::types::{
     DeleteByQueryRequest, DeleteByQueryResponse, Document, ExistsBody, ExistsResponse,
     FlushResponse, GetSchemaResponse, IndexDocumentsBody, IndexDocumentsResponse, NamespaceSchema,
-    PutSchemaResponse, ReplaceDocumentsBody, ReplaceDocumentsResponse, SearchRequest,
-    SearchResponse, StatsResponse,
+    PutSchemaResponse, PutShardsBody, PutShardsResponse, ReplaceDocumentsBody,
+    ReplaceDocumentsResponse, SearchRequest, SearchResponse, StatsResponse,
 };
 
 /// Wire-level handle on one namespace (field arrays). Obtain via
@@ -96,6 +96,22 @@ impl NativeNamespace {
     /// Returns the namespace's schema (`GET /v1/namespaces/{ns}/schema`).
     pub async fn get_schema(&self, opts: Option<&CallOptions>) -> Result<GetSchemaResponse> {
         self.do_request::<(), _>(Method::GET, "schema", None, opts)
+            .await
+    }
+
+    /// Configures the shard count (`1..=256`) before the first write (`POST /v1/namespaces/{ns}/shards`).
+    pub async fn set_shards(
+        &self,
+        shards: i64,
+        opts: Option<&CallOptions>,
+    ) -> Result<PutShardsResponse> {
+        if !(1..=256).contains(&shards) {
+            return Err(KoshaError::config(format!(
+                "shards must be between 1 and 256, got {shards}"
+            )));
+        }
+        let body = PutShardsBody { shards };
+        self.do_request(Method::POST, "shards", Some(&body), opts)
             .await
     }
 

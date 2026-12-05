@@ -63,6 +63,14 @@ class AsyncNamespace:
     async def get_schema(self, *, headers: dict[str, str] | None = None) -> dict:
         return await self._call("GET", "schema", headers=headers)
 
+    async def set_shards(
+        self, shards: int, *, headers: dict[str, str] | None = None
+    ) -> dict:
+        """Configure the shard count (1..=256) before the first write."""
+        return await self._call(
+            "POST", "shards", {"shards": native.validate_shard_count(shards)}, headers=headers
+        )
+
     async def upsert(
         self, documents: Sequence[dict], *, headers: dict[str, str] | None = None
     ) -> dict:
@@ -247,6 +255,21 @@ class AsyncKoshaClient:
         if headers is not None:
             return await self._transport.request("POST", "v1/namespaces", body, headers=headers)
         return await self._transport.request("POST", "v1/namespaces", body)
+
+    async def set_shards(
+        self,
+        namespace: str,
+        shards: int,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict:
+        """Set the shard count (1..=256) on an empty namespace before its first write."""
+        validate_namespace_name(namespace)
+        count = native.validate_shard_count(shards)
+        path = ns_path(namespace, "shards")
+        if headers is not None:
+            return await self._transport.request("POST", path, {"shards": count}, headers=headers)
+        return await self._transport.request("POST", path, {"shards": count})
 
     async def list_namespaces(self, *, headers: dict[str, str] | None = None) -> dict:
         if headers is not None:

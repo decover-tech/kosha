@@ -33,6 +33,32 @@ docker compose -f docker-compose.yml \
 `python3 scripts/bench/bulkload/bulkload.py --self-test` checks the script's own logic
 without a stack.
 
+## Sharded multi-pod run (8 shards on 2 ingest pods)
+
+`docker-compose.bulkload.yml` starts two ingest pods (`kosha-ingest` on `:8080`
+and `kosha-ingest-1` on `:8083`) with distinct `KOSHA_WAL_WRITER_ID` streams,
+`KOSHA_INGEST_PLACEMENT=rendezvous`, and `KOSHA_WRITE_FORWARDING=on`:
+
+```sh
+scripts/integration/wait_ready.sh 8080 8081 8082 8083
+
+# 1-pod baseline (8 shards -> single ingest pod)
+python3 scripts/bench/bulkload/bulkload.py --duration 300 --shards 8 \
+  --write-url http://localhost:8080 \
+  --toxiproxy http://localhost:8474 --rss-container kosha-ingest \
+  --out bulkload-8s-1pod.json
+
+# 2-pod sharded run (8 shards across 2 ingest pods, client-routed or forwarded)
+python3 scripts/bench/bulkload/bulkload.py --duration 300 --shards 8 \
+  --write-url http://localhost:8080,http://localhost:8083 \
+  --toxiproxy http://localhost:8474 --rss-container kosha-ingest \
+  --out bulkload-8s-2pod.json
+```
+
+Compare `hot_namespace.rows_per_second`, `hot_namespace.write_latency_ms.p50`,
+and per-pod RSS against the Phase 2 exit gate (`>= 1.6x` throughput on 2 pods,
+`< 1.3x` p50 latency, and `>= 1.5x` RSS headroom).
+
 ## Knobs
 
 | Flag | Default | Meaning |

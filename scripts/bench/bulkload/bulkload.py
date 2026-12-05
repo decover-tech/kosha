@@ -157,11 +157,114 @@ def rows_per_window(acks: List[Tuple[float, int]], start: float, window: float) 
     return [buckets.get(i, 0) / window for i in range(last + 1)]
 
 
+MASK64 = (1 << 64) - 1
+
+
+def fnv1a64(data: bytes) -> int:
+    """64-bit FNV-1a matching `kosha_core::sharding::fnv1a64`."""
+    h = 0xCBF29CE484222325
+    for b in data:
+        h ^= b
+        h = (h * 0x00000100000001B3) & MASK64
+    return h
+
+
+def jump_consistent_hash(key: int, buckets: int) -> int:
+    """Jump consistent hash matching `kosha_core::sharding::jump_consistent_hash`."""
+    if buckets <= 1:
+        return 0
+    b = -1
+    j = 0
+    key &= MASK64
+    while j < buckets:
+        b = j
+        key = (key * 2862933555777941757 + 1) & MASK64
+        j = int(float(b + 1) * (float(1 << 31) / float((key >> 33) + 1)))
+    return b
+
+
+def shard_for_document(doc_id: str, shards: int) -> int:
+    """Shard index in `0..shards` matching `kosha_core::sharding::shard_for_document`."""
+    if shards <= 1:
+        return 0
+    return jump_consistent_hash(fnv1a64(doc_id.encode("utf-8")), shards)
+
+
+def bm25_topk_parity(
+    baseline: List[Tuple[str, float]],
+    candidate: List[Tuple[str, float]],
+    k: int = 10,
+    score_tol: float = 1e-4,
+) -> Dict[str, object]:
+    """Compare BM25 top-K (doc_id, score) lists against an unsharded baseline."""
+    b = baseline[:k]
+    c = candidate[:k]
+    ids_match = [doc_id for doc_id, _ in b] == [doc_id for doc_id, _ in c]
+    max_score_diff = 0.0
+    if len(b) == len(c):
+        for (_, bs), (_, cs) in zip(b, c):
+            max_score_diff = max(max_score_diff, abs(bs - cs))
+    else:
+        max_score_diff = float("inf")
+    return {
+        "ids_match": ids_match,
+        "max_score_diff": max_score_diff,
+        "passed": ids_match and max_score_diff <= score_tol,
+    }
+
+
+def knn_recall_at_k(baseline_ids: List[str], candidate_ids: List[str], k: int = 10) -> float:
+    """Recall@K of `candidate_ids` against exact/baseline `baseline_ids`."""
+    b = baseline_ids[:k]
+    if not b:
+        return 1.0
+    c = set(candidate_ids[:k])
+    return sum(1 for doc_id in b if doc_id in c) / float(len(b))
+
+
+def evaluate_sharding_gate(
+    baseline_rows_per_s: float,
+    sharded_rows_per_s: float,
+    bm25_checks: List[Dict[str, object]],
+    knn_recalls: List[float],
+    baseline_query_p90_ms: Optional[float] = None,
+    sharded_query_p90_ms: Optional[float] = None,
+    min_throughput_ratio: float = 2.5,
+    max_recall_drop: float = 0.005,
+    max_p90_ratio: float = 1.3,
+) -> Dict[str, object]:
+    """Sharding v2 P0 gate: >=2.5x throughput, identical BM25 top-10, recall drop <=0.005, p90 <=1.3x."""
+    throughput_ratio = (
+        sharded_rows_per_s / baseline_rows_per_s if baseline_rows_per_s > 0 else 0.0
+    )
+    bm25_ok = all(bool(c.get("passed")) for c in bm25_checks)
+    mean_recall = sum(knn_recalls) / len(knn_recalls) if knn_recalls else 1.0
+    recall_ok = (1.0 - mean_recall) <= max_recall_drop
+    p90_ratio = None
+    p90_ok = True
+    if baseline_query_p90_ms is not None and baseline_query_p90_ms > 0 and sharded_query_p90_ms is not None:
+        p90_ratio = sharded_query_p90_ms / baseline_query_p90_ms
+        p90_ok = p90_ratio <= max_p90_ratio
+    verdicts_map = {
+        "throughput_ratio": throughput_ratio >= min_throughput_ratio,
+        "bm25_parity": bm25_ok,
+        "knn_recall": recall_ok,
+        "query_p90_ratio": p90_ok,
+    }
+    return {
+        "throughput_ratio": round(throughput_ratio, 3),
+        "mean_knn_recall": round(mean_recall, 5),
+        "query_p90_ratio": round(p90_ratio, 3) if p90_ratio is not None else None,
+        "verdicts": verdicts_map,
+        "passed": all(verdicts_map.values()),
+    }
+
+
 class Corpus:
     """Cheap documents: text from a small vocabulary and a pool of
     pre-encoded unit vectors, so the client is not the bottleneck."""
 
-    def __init__(self, dim: int, pool: int = 64, seed: int = 7) -> None:
+    def __init__(self, dim: int, pool: int = 64, seed: int = 7, row_bytes: int = 0) -> None:
         rng = random.Random(seed)
         self.vectors = []
         for _ in range(pool if dim > 0 else 0):
@@ -169,7 +272,14 @@ class Corpus:
             norm = math.sqrt(sum(x * x for x in v)) or 1.0
             # The API takes a vector field's value as a JSON-encoded string.
             self.vectors.append(json.dumps(json.dumps([round(x / norm, 5) for x in v])))
-        self.texts = [json.dumps(" ".join(rng.choice(VOCAB) for _ in range(40)))
+        vec_bytes = len(self.vectors[0]) + 48 if self.vectors else 0
+        # Target ~row_bytes per serialized document when requested (e.g. ~11 KB prod chunk shape).
+        overhead_bytes = 128 + vec_bytes
+        avg_word_bytes = sum(len(w) + 1 for w in VOCAB) / len(VOCAB)
+        words_per_doc = 40
+        if row_bytes > overhead_bytes:
+            words_per_doc = max(40, int((row_bytes - overhead_bytes) / avg_word_bytes))
+        self.texts = [json.dumps(" ".join(rng.choice(VOCAB) for _ in range(words_per_doc)))
                       for _ in range(pool)]
 
     def body(self, ids: List[str]) -> bytes:
@@ -216,7 +326,8 @@ def clear_latency(api: str) -> None:
 class Run:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
-        self.corpus = Corpus(args.dim)
+        self.corpus = Corpus(args.dim, row_bytes=getattr(args, "row_bytes", 0))
+        self.write_urls = [u.strip().rstrip("/") for u in args.write_url.split(",") if u.strip()]
         self.lock = threading.Lock()
         self.latencies: List[float] = []
         self.acks: List[Tuple[float, int]] = []
@@ -229,8 +340,19 @@ class Run:
         self.samples: List[Dict] = []
         self.stop = threading.Event()
 
-    def url(self, path: str) -> str:
-        return self.args.write_url.rstrip("/") + path
+    def url(self, path: str, idx: int = 0) -> str:
+        return self.write_urls[idx % len(self.write_urls)] + path
+
+    def configure_hot_shards(self) -> None:
+        shards = getattr(self.args, "shards", 1)
+        if shards <= 1:
+            return
+        create_body = json.dumps({"namespace": HOT}).encode()
+        http("POST", self.url("/v1/namespaces"), create_body, self.args.key)
+        shard_body = json.dumps({"shards": shards}).encode()
+        status, raw = http("POST", self.url("/v1/namespaces/%s/shards" % HOT), shard_body, self.args.key)
+        if status != 200:
+            raise RuntimeError("POST /v1/namespaces/%s/shards failed: %s %s" % (HOT, status, raw[:200]))
 
     def writer(self, worker: int, namespaces: List[str], hot: bool) -> None:
         n = 0
@@ -242,7 +364,7 @@ class Run:
             path = "/v1/namespaces/%s/documents" % ns
             for attempt in range(8):
                 started = time.monotonic()
-                status, raw = http("POST", self.url(path), body, self.args.key)
+                status, raw = http("POST", self.url(path, worker + n), body, self.args.key)
                 elapsed = time.monotonic() - started
                 if status == 200:
                     with self.lock:
@@ -291,6 +413,7 @@ class Run:
 
     def go(self) -> Dict:
         a = self.args
+        self.configure_hot_shards()
         spread = ["bulk%03d" % i for i in range(a.namespaces)]
         threads = [threading.Thread(target=self.writer, args=(w, [HOT], True), daemon=True)
                    for w in range(a.hot_workers)]
@@ -468,6 +591,53 @@ kosha_segments 12
     emb = next(f for f in docs[0]["fields"] if f["name"] == "emb")
     assert len(json.loads(emb["value"])) == 8
     assert all(f["name"] != "emb" for f in json.loads(Corpus(0).body(["x"]))["documents"][0]["fields"])
+    # --row-bytes sizing (~11 KB prod chunk target)
+    sized = Corpus(256, pool=4, row_bytes=11000).body(["doc-0", "doc-1", "doc-2", "doc-3"])
+    per_row = len(sized) / 4.0
+    assert 9000 <= per_row <= 13000, f"expected ~11KB/row, got {per_row:.0f}"
+    # Routing hash: deterministic, balanced, and jump-consistent on growth (4 -> 8 only moves to >= 4).
+    counts = [0] * 8
+    for i in range(4000):
+        doc_id = f"doc-{i:06d}"
+        s4 = shard_for_document(doc_id, 4)
+        s8 = shard_for_document(doc_id, 8)
+        assert 0 <= s4 < 4 and 0 <= s8 < 8
+        assert s8 == s4 or s8 >= 4, (doc_id, s4, s8)
+        counts[s8] += 1
+    assert min(counts) > 400 and max(counts) < 600, counts
+    assert shard_for_document("anything", 1) == 0
+    # BM25 parity & kNN recall & sharding gate math
+    base_bm25 = [(f"d{i}", 10.0 - i * 0.5) for i in range(10)]
+    same_bm25 = [(f"d{i}", 10.0 - i * 0.5 + 1e-6) for i in range(10)]
+    diff_bm25 = [(f"d{i}", 10.0 - i * 0.5) for i in reversed(range(10))]
+    assert bm25_topk_parity(base_bm25, same_bm25)["passed"] is True
+    assert bm25_topk_parity(base_bm25, diff_bm25)["passed"] is False
+    assert abs(knn_recall_at_k([f"d{i}" for i in range(10)], [f"d{i}" for i in range(10)]) - 1.0) < 1e-9
+    assert abs(knn_recall_at_k([f"d{i}" for i in range(10)], [f"d{i}" for i in range(9)] + ["x"]) - 0.9) < 1e-9
+    gate_ok = evaluate_sharding_gate(
+        baseline_rows_per_s=2400.0,
+        sharded_rows_per_s=7200.0,
+        bm25_checks=[bm25_topk_parity(base_bm25, same_bm25)],
+        knn_recalls=[1.0, 0.998],
+        baseline_query_p90_ms=20.0,
+        sharded_query_p90_ms=24.0,
+    )
+    assert gate_ok["passed"] is True, gate_ok
+    gate_bad = evaluate_sharding_gate(
+        baseline_rows_per_s=2400.0,
+        sharded_rows_per_s=4800.0,
+        bm25_checks=[bm25_topk_parity(base_bm25, same_bm25)],
+        knn_recalls=[0.95],
+        baseline_query_p90_ms=20.0,
+        sharded_query_p90_ms=30.0,
+    )
+    assert gate_bad["passed"] is False
+    assert gate_bad["verdicts"] == {
+        "throughput_ratio": False,
+        "bm25_parity": True,
+        "knn_recall": False,
+        "query_p90_ratio": False,
+    }, gate_bad
     args = argparse.Namespace(min_rows_per_s=100, max_p50_ms=50, max_segments_per_million=0)
     v = verdicts({"rows_per_s": 120, "write_ms": {"p50": 80}, "errors": 0,
                   "hot_namespace": {"segments_per_million_rows": 9}}, args)
@@ -478,8 +648,10 @@ kosha_segments 12
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--write-url", default="http://localhost:8080", help="the ingest pod")
+    ap.add_argument("--write-url", default="http://localhost:8080", help="ingest pod URL (or comma-separated list)")
     ap.add_argument("--key", default="sk-kosha-dev", help="API key (dev stack default)")
+    ap.add_argument("--shards", type=int, default=1, help="shards for the hot namespace (1..=256)")
+    ap.add_argument("--row-bytes", type=int, default=0, help="target serialized bytes per document (e.g. 11000)")
     ap.add_argument("--hot-workers", type=int, default=16)
     ap.add_argument("--spread-workers", type=int, default=12)
     ap.add_argument("--namespaces", type=int, default=12, help="namespaces of the spread writers")

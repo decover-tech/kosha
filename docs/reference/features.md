@@ -704,8 +704,12 @@ curl -X POST "$KOSHA/v1/namespaces/contracts/shards" -H "x-api-key: $KEY" -d '{"
 - Every write route (`documents`, `flush`, `delete`, `exists`, the legacy `/index`, `/replace`)
   keeps its shape. Each document goes to shard `jump_hash(fnv1a64(id), N)`, a function of the id
   bytes and N only, so an upsert or `replace` always finds the previous version in the same shard.
-  A batch spanning shards is applied one shard after another; if one fails, retry the batch (writes
-  are keyed by id, so the retry is idempotent).
+  A batch spanning shards is fanned out across shards in parallel; if one shard fails, retry the
+  batch (writes are keyed by id, so the retry is idempotent).
+- **Large backfills: create sharded.** For large namespaces (above ~20M rows) or high-throughput
+  backfills, create the namespace and call `POST /v1/namespaces/{ns}/shards` *before* the first
+  write. Pick one shard per ~3,000 rows/s of sustained ingest wanted, rounded up to a power of two
+  (for example, 4–8 shards for a 100M–200M-row corpus). Keep small namespaces unsharded (`1`).
 - Each shard is a namespace of its own, `{tenant}/{ns}/_shard-0000` … `_shard-{N-1}`, with its own
   manifest row, segments in S3 under that prefix, WAL checkpoint, flushes and compaction. The root
   `{tenant}/{ns}` manifest records `"shards": N` and lists no segments. Shard namespaces are created

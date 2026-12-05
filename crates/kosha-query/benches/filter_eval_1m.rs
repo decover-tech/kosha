@@ -168,6 +168,7 @@ fn main() {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let query: SearchQuery = serde_json::from_value(serde_json::json!({
             "query_text": "", "max_results": 0,

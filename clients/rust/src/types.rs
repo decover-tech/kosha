@@ -32,6 +32,8 @@ pub type EmbeddingModel = generated::V1EmbeddingModel;
 pub type ListEmbeddingModelsResponse = generated::V1ListEmbeddingModelsResponse;
 pub type GetSchemaResponse = generated::V1GetNamespaceSchemaResponse;
 pub type PutSchemaResponse = generated::V1PutNamespaceSchemaResponse;
+pub type PutShardsBody = generated::KoshaServicePutShardsBody;
+pub type PutShardsResponse = generated::V1PutShardsResponse;
 
 pub type IndexDocumentsBody = generated::KoshaServiceIndexDocumentsBody;
 pub type IndexDocumentsResponse = generated::V1IndexDocumentsResponse;

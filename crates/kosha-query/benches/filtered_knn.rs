@@ -128,6 +128,7 @@ fn build_corpus(
         retired: Default::default(),
         shards: None,
         branch: None,
+        ..Default::default()
     };
     (manifest, vectors)
 }

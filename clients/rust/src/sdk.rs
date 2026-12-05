@@ -20,8 +20,8 @@ use crate::filters::Filter;
 use crate::native::NativeNamespace;
 use crate::paginate::{NativeSearchPaginator, DEFAULT_PAGE_SIZE};
 use crate::types::{
-    ExistsResponse, FieldType, FlushResponse, NamespaceSchema, PutSchemaResponse, SearchRequest,
-    StatsResponse, DEFAULT_OPERATOR_OR,
+    ExistsResponse, FieldType, FlushResponse, NamespaceSchema, PutSchemaResponse,
+    PutShardsResponse, SearchRequest, StatsResponse, DEFAULT_OPERATOR_OR,
 };
 
 /// Maximum concurrency permitted for [`Namespace::search_many`].
@@ -219,6 +219,16 @@ impl Namespace {
     ) -> Result<PutSchemaResponse> {
         self.check_init()?;
         self.native.put_schema(schema, opts).await
+    }
+
+    /// Configures the shard count (`1..=256`) before the first write.
+    pub async fn set_shards(
+        &self,
+        shards: i64,
+        opts: Option<&CallOptions>,
+    ) -> Result<PutShardsResponse> {
+        self.check_init()?;
+        self.native.set_shards(shards, opts).await
     }
 
     /// Writes whole documents: each replaces any stored document with its id.

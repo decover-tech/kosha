@@ -19,6 +19,7 @@ import type {
   ListNamespacesResponse,
   NamespaceSchema,
   PutSchemaResponse,
+  PutShardsResponse,
   ReplaceDocumentsResponse,
   SearchRequest,
   SearchResponse,
@@ -97,6 +98,12 @@ export class Kosha {
     return this.transport.request("POST", "/v1/namespaces", body, opts);
   }
 
+  /** Configures the shard count (1..=256) on an empty namespace before its first write. */
+  setShards(name: string, shards: number, opts?: CallOptions): Promise<PutShardsResponse> {
+    if (!name) throw new KoshaConfigError("namespace name is empty");
+    return new NativeNamespace(this.transport, name).setShards(shards, opts);
+  }
+
   listNamespaces(opts?: CallOptions): Promise<ListNamespacesResponse> {
     return this.transport.request("GET", "/v1/namespaces", undefined, opts);
   }
@@ -142,6 +149,14 @@ export class NativeNamespace {
 
   getSchema(opts?: CallOptions): Promise<GetSchemaResponse> {
     return this.transport.request("GET", this.path("schema"), undefined, opts);
+  }
+
+  /** Configures the shard count (1..=256) before the first write. */
+  setShards(shards: number, opts?: CallOptions): Promise<PutShardsResponse> {
+    if (typeof shards !== "number" || !Number.isInteger(shards) || shards < 1 || shards > 256) {
+      throw new KoshaConfigError(`shards must be an integer between 1 and 256, got ${JSON.stringify(shards)}`);
+    }
+    return this.transport.request("POST", this.path("shards"), { shards }, opts);
   }
 
   /** Inserts each document, or replaces the stored one with the same id in full. */

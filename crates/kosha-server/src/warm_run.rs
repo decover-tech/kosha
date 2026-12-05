@@ -360,6 +360,7 @@ impl AppState {
                     retired: Default::default(),
                     shards: None,
                     branch: None,
+                    ..Default::default()
                 };
                 let o = self.hydrate_segments_for_search(
                     ns,

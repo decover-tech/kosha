@@ -21,6 +21,7 @@ export type ListEmbeddingModelsResponse = Schemas["v1ListEmbeddingModelsResponse
 export type DeleteNamespaceResponse = Schemas["v1DeleteNamespaceResponse"];
 export type GetSchemaResponse = Schemas["v1GetNamespaceSchemaResponse"];
 export type PutSchemaResponse = Schemas["v1PutNamespaceSchemaResponse"];
+export type PutShardsResponse = Schemas["v1PutShardsResponse"];
 
 export type IndexDocumentsResponse = Schemas["v1IndexDocumentsResponse"];
 export type ReplaceDocumentsResponse = Schemas["v1ReplaceDocumentsResponse"];

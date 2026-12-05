@@ -172,4 +172,28 @@ describe("Namespace", () => {
     expect([r.indexed, r.batches]).toEqual([5, 3]);
     expect(calls.at(-1)!.body.documents[0].fields.at(-1)).toEqual({ name: "id", field_type: "Keyword", value: "5" });
   });
+
+  it("setShards before write succeeds and returns 400 when non-empty", async () => {
+    let docs = 0;
+    const calls: { method: string; path: string; body: any }[] = [];
+    server = await fakeServer((req, res) => {
+      calls.push({ method: req.method, path: req.path, body: req.body });
+      if (req.path === "/v1/namespaces/big/shards") {
+        if (docs > 0) return json(res, 400, errorBody("invalid_argument", false));
+        return json(res, 200, { namespace: "big", shards: req.body.shards, changed: true });
+      }
+      if (req.path === "/v1/namespaces/big/documents") {
+        docs += req.body.documents.length;
+        return json(res, 200, { indexed_count: req.body.documents.length });
+      }
+      json(res, 404, errorBody("not_found", false));
+    });
+    const kosha = new Kosha({ baseUrl: server.url, apiKey: "k", retry: { maxAttempts: 1 } });
+    expect(() => kosha.setShards("big", 0)).toThrow(KoshaConfigError);
+    expect(() => kosha.setShards("big", 257)).toThrow(KoshaConfigError);
+    expect(await kosha.setShards("big", 8)).toEqual({ namespace: "big", shards: 8, changed: true });
+    await kosha.namespace("big").upsert({ id: "1", body: "hi" });
+    await expect(kosha.namespace("big").setShards(4)).rejects.toMatchObject({ status: 400 });
+    expect(calls[0]).toEqual({ method: "POST", path: "/v1/namespaces/big/shards", body: { shards: 8 } });
+  });
 });

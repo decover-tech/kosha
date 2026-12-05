@@ -69,6 +69,12 @@ def ns_path(namespace: str, action: str | None = None) -> str:
     return f"{path}/{action}" if action else path
 
 
+def validate_shard_count(shards: Any) -> int:
+    if isinstance(shards, bool) or not isinstance(shards, int) or shards < 1 or shards > 256:
+        raise KoshaConfigError(f"shards must be an integer between 1 and 256, got {shards!r}")
+    return shards
+
+
 def _sort_key(entry: Any) -> str:
     if isinstance(entry, str):
         return entry
@@ -337,6 +343,10 @@ class Namespace:
 
     def get_schema(self, *, headers: dict[str, str] | None = None) -> dict:
         return self._call("GET", "schema", headers=headers)
+
+    def set_shards(self, shards: int, *, headers: dict[str, str] | None = None) -> dict:
+        """Configure the shard count (1..=256) before the first write."""
+        return self._call("POST", "shards", {"shards": validate_shard_count(shards)}, headers=headers)
 
     def upsert(
         self, documents: Sequence[dict], *, headers: dict[str, str] | None = None

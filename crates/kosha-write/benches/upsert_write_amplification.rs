@@ -56,6 +56,7 @@ fn main() {
         schema: None,
         retired: Default::default(),
         shards: None,
+        ..Default::default()
     };
     manifest.remember_segment_footer(footer);
     let idx = Indexer::new(dir.clone());

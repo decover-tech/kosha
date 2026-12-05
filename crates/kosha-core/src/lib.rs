@@ -25,6 +25,7 @@ pub mod docset;
 pub mod nested;
 pub mod painless;
 pub mod sharding;
+pub mod split;
 pub mod tenancy;
 pub use analysis::{
     AnalysisConfig, AnalyzerSpec, EmbeddingSpec, FieldSchema, NamespaceSchema, Pinning,
@@ -34,6 +35,34 @@ pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
 pub use fuzzy::{Fuzziness, FuzzyQuery};
 pub use rank::{CompiledRankBy, RankBySpec};
+
+/// Live writer-lease holder metadata for a namespace or shard (sharding v2 P2-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriterLeaseInfo {
+    pub holder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_address: Option<String>,
+    pub token: u64,
+}
+
+/// One live ingest pod registered in `kosha.ingest_members` (sharding v2 P2-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestMember {
+    pub member_id: String,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_writer_id: Option<String>,
+}
+
+/// One namespace entry in an atomic multi-row manifest CAS batch
+/// ([`ControlStore::compare_and_swap_manifests_batch`], sharding v2 P3-3).
+#[derive(Debug, Clone)]
+pub struct ManifestCasOp {
+    pub namespace: NamespaceId,
+    pub expected_version: u64,
+    pub new_manifest: Manifest,
+    pub token: Option<u64>,
+}
 
 /// Pluggable namespace registry and manifest store.
 ///
@@ -155,6 +184,50 @@ pub trait ControlStore: Send + Sync {
         Ok(Some(0))
     }
 
+    /// Take the writer lease on `id` and record the holder's reachable HTTP
+    /// base address (`http://host:port` or `https://host:port`) for write
+    /// forwarding and strong-read tail routing (sharding v2 P2-1).
+    fn acquire_writer_lease_with_address(
+        &mut self,
+        id: &NamespaceId,
+        holder: &str,
+        holder_address: Option<&str>,
+        ttl: std::time::Duration,
+    ) -> Result<Option<u64>, KoshaError> {
+        let _ = holder_address;
+        self.acquire_writer_lease(id, holder, ttl)
+    }
+
+    /// Live writer-lease holder info (including `holder_address`) for `id`,
+    /// or `Ok(None)` when no unexpired lease exists (sharding v2 P2-1).
+    fn writer_lease_info(&self, id: &NamespaceId) -> Result<Option<WriterLeaseInfo>, KoshaError> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Record or refresh an ingest pod's membership heartbeat (`kosha.ingest_members`,
+    /// sharding v2 P2-1).
+    fn heartbeat_ingest_member(
+        &mut self,
+        member: &IngestMember,
+        ttl: std::time::Duration,
+    ) -> Result<(), KoshaError> {
+        let _ = (member, ttl);
+        Ok(())
+    }
+
+    /// All ingest pods with unexpired heartbeats, ordered by `member_id`
+    /// (sharding v2 P2-1).
+    fn list_live_ingest_members(&self) -> Result<Vec<IngestMember>, KoshaError> {
+        Ok(Vec::new())
+    }
+
+    /// Remove an ingest pod from `kosha.ingest_members` on graceful shutdown.
+    fn remove_ingest_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+        let _ = member_id;
+        Ok(())
+    }
+
     /// Extend `holder`'s lease on `id` to `ttl` from now. `Ok(false)` when
     /// the lease is no longer `holder`'s under `token` (taken over).
     fn renew_writer_lease(
@@ -194,6 +267,25 @@ pub trait ControlStore: Send + Sync {
     ) -> Result<(), KoshaError> {
         let _ = token;
         self.compare_and_swap_manifest(id, expected_version, new_manifest)
+    }
+
+    /// Atomically commit multiple manifest compare-and-swap operations in one
+    /// all-or-nothing transaction (sharding v2 P3-3, used by online split,
+    /// shard growth, and sharded branching). If any row fails its version or
+    /// fencing check, no row is modified.
+    fn compare_and_swap_manifests_batch(
+        &mut self,
+        ops: Vec<ManifestCasOp>,
+    ) -> Result<(), KoshaError> {
+        for op in ops {
+            self.compare_and_swap_manifest_fenced(
+                &op.namespace,
+                op.expected_version,
+                op.new_manifest,
+                op.token,
+            )?;
+        }
+        Ok(())
     }
 
     /// Remove a namespace and its manifest (`DELETE /v1/namespaces/{ns}`).
@@ -4538,7 +4630,14 @@ pub struct ManifestEntry {
     pub segment_id: SegmentId,
     pub doc_count: u32,
 }
+/// Highest `Manifest::min_reader_version` this binary understands (sharding v2
+/// P1-6). Any manifest whose `min_reader_version` exceeds this constant is
+/// refused on deserialization so an older binary never silently ignores new
+/// persisted manifest fields.
+pub const MANIFEST_READER_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "RawManifest")]
 pub struct Manifest {
     pub version: u64,
     pub segments: Vec<ManifestEntry>,
@@ -4579,6 +4678,12 @@ pub struct Manifest {
     /// ingest disks may have overlapping sequence numbers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_origin: Option<String>,
+    /// Per-origin WAL checkpoints (sharding v2 P2-4): maps each WAL stream
+    /// origin UUID that has ever written this namespace to the highest LSN of
+    /// that stream reflected in this manifest. Prevents stale WAL replay when
+    /// a shard moves `A -> B -> A` across pods.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub wal_checkpoints: std::collections::BTreeMap<String, u64>,
     /// Durable deletions, shared by ingest and query replicas.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tombstones: HashMap<SegmentId, std::collections::HashSet<u32>>,
@@ -4618,6 +4723,95 @@ pub struct Manifest {
     /// namespace (and every manifest written before branching existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<branch::BranchInfo>,
+    /// Minimum binary reader version required to interpret this manifest
+    /// safely (sharding v2 P1-6). Omitted when `None`; any value greater than
+    /// [`MANIFEST_READER_VERSION`] is refused on deserialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_reader_version: Option<u32>,
+    /// In-memory per-shard manifest versions populated by
+    /// [`sharding::merge_shard_manifests`] for sharded kNN centroid planning
+    /// (sharding v2 P1-4). Never persisted.
+    #[serde(default, skip_serializing)]
+    pub shard_manifest_versions: HashMap<u32, u64>,
+    /// In-memory shared RoaringBitmap view of `tombstones` (sharding v2 P3-1).
+    /// Allows [`sharding::merge_shard_manifests_for`] to share bitmaps by `Arc`
+    /// and intersect shared-segment route masks in bitmap space without
+    /// cloning large `HashSet<u32>`s. Never persisted.
+    #[serde(skip)]
+    pub tombstone_bitmaps: HashMap<SegmentId, Arc<roaring::RoaringBitmap>>,
+}
+
+#[derive(Deserialize)]
+struct RawManifest {
+    version: u64,
+    segments: Vec<ManifestEntry>,
+    #[serde(default)]
+    segment_footers: HashMap<SegmentId, Arc<Footer>>,
+    #[serde(default)]
+    footer_crc32: HashMap<SegmentId, u32>,
+    #[serde(default)]
+    wal_checkpoint: u64,
+    #[serde(default)]
+    wal_origin: Option<String>,
+    #[serde(default)]
+    wal_checkpoints: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    tombstones: HashMap<SegmentId, std::collections::HashSet<u32>>,
+    #[serde(default)]
+    deletion_vectors: HashMap<SegmentId, deletes::DeletionVector>,
+    #[serde(default)]
+    deletion_snapshot: Option<deletes::DeletionSnapshot>,
+    #[serde(default)]
+    schema: Option<NamespaceSchema>,
+    #[serde(default)]
+    retired: Vec<gc::RetiredObject>,
+    #[serde(default)]
+    shards: Option<u32>,
+    #[serde(default)]
+    branch: Option<branch::BranchInfo>,
+    #[serde(default)]
+    min_reader_version: Option<u32>,
+    #[serde(default)]
+    shard_manifest_versions: HashMap<u32, u64>,
+}
+
+impl TryFrom<RawManifest> for Manifest {
+    type Error = String;
+
+    fn try_from(raw: RawManifest) -> Result<Self, Self::Error> {
+        if let Some(required) = raw.min_reader_version {
+            if required > MANIFEST_READER_VERSION {
+                return Err(format!(
+                    "manifest requires reader version {required}, but this binary supports up to {MANIFEST_READER_VERSION}"
+                ));
+            }
+        }
+        Ok(Self {
+            version: raw.version,
+            segments: raw.segments,
+            segment_footers: raw.segment_footers,
+            footer_crc32: raw.footer_crc32,
+            wal_checkpoint: raw.wal_checkpoint,
+            wal_origin: raw.wal_origin,
+            wal_checkpoints: raw.wal_checkpoints,
+            tombstones: raw.tombstones,
+            deletion_vectors: raw.deletion_vectors,
+            deletion_snapshot: raw.deletion_snapshot,
+            schema: raw.schema,
+            retired: raw.retired,
+            shards: raw.shards,
+            branch: raw.branch,
+            min_reader_version: raw.min_reader_version,
+            shard_manifest_versions: raw.shard_manifest_versions,
+            tombstone_bitmaps: Default::default(),
+        })
+    }
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self::empty(0)
+    }
 }
 
 impl Manifest {
@@ -4701,6 +4895,7 @@ impl Manifest {
             footer_crc32: Default::default(),
             wal_checkpoint: 0,
             wal_origin: None,
+            wal_checkpoints: Default::default(),
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
             deletion_snapshot: None,
@@ -4708,7 +4903,101 @@ impl Manifest {
             retired: Default::default(),
             shards: None,
             branch: None,
+            min_reader_version: None,
+            shard_manifest_versions: Default::default(),
+            tombstone_bitmaps: Default::default(),
         }
+    }
+
+    /// Verify that this binary supports reading `self.min_reader_version`.
+    pub fn check_reader_version(&self) -> Result<(), KoshaError> {
+        if let Some(required) = self.min_reader_version {
+            if required > MANIFEST_READER_VERSION {
+                return Err(KoshaError::ControlPlane(format!(
+                    "manifest requires reader version {required}, but this binary supports up to {MANIFEST_READER_VERSION}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Highest checkpointed LSN recorded in this manifest for `origin`,
+    /// consulting both the per-origin map (`wal_checkpoints`) and the legacy
+    /// `(wal_origin, wal_checkpoint)` pair.
+    pub fn wal_checkpoint_for(&self, origin: &str) -> u64 {
+        let map_cp = self.wal_checkpoints.get(origin).copied().unwrap_or(0);
+        if self.wal_origin.as_deref() == Some(origin) {
+            map_cp.max(self.wal_checkpoint)
+        } else {
+            map_cp
+        }
+    }
+
+    /// Record that this manifest reflects `origin` through at least `lsn`.
+    /// Updates `wal_checkpoints[origin]` monotonically (never regressing a
+    /// prior checkpoint for `origin`, and never clobbering other origins) as
+    /// well as the legacy `(wal_origin, wal_checkpoint)` fields.
+    pub fn record_wal_checkpoint(&mut self, origin: impl Into<String>, lsn: u64) {
+        let origin = origin.into();
+        let next = self.wal_checkpoint_for(&origin).max(lsn);
+        // Preserve any previously recorded legacy origin before overwriting it.
+        if let Some(prev_origin) = self.wal_origin.as_ref() {
+            if prev_origin != &origin && self.wal_checkpoint > 0 {
+                let entry = self.wal_checkpoints.entry(prev_origin.clone()).or_insert(0);
+                *entry = (*entry).max(self.wal_checkpoint);
+            }
+        }
+        self.wal_checkpoints.insert(origin.clone(), next);
+        self.wal_origin = Some(origin);
+        self.wal_checkpoint = next;
+    }
+
+    /// Merge all per-origin checkpoints from `other` into `self`, taking the
+    /// maximum LSN per origin.
+    pub fn merge_wal_checkpoints(&mut self, other: &Manifest) {
+        if let Some(prev) = self.wal_origin.as_ref() {
+            if self.wal_checkpoint > 0 {
+                let entry = self.wal_checkpoints.entry(prev.clone()).or_insert(0);
+                *entry = (*entry).max(self.wal_checkpoint);
+            }
+        }
+        for (origin, &lsn) in &other.wal_checkpoints {
+            let entry = self.wal_checkpoints.entry(origin.clone()).or_insert(0);
+            *entry = (*entry).max(lsn);
+        }
+        if let Some(origin) = other.wal_origin.as_ref() {
+            if other.wal_checkpoint > 0 {
+                let entry = self.wal_checkpoints.entry(origin.clone()).or_insert(0);
+                *entry = (*entry).max(other.wal_checkpoint);
+            }
+        }
+        if let Some(origin) = self.wal_origin.as_ref() {
+            self.wal_checkpoint = self.wal_checkpoint_for(origin);
+        }
+    }
+
+    /// Populate `tombstone_bitmaps` from `tombstones` so downstream readers
+    /// and `merge_shard_manifests_for` can share bitmaps by `Arc`.
+    pub fn rebuild_tombstone_bitmaps(&mut self) {
+        self.tombstone_bitmaps.clear();
+        for (segment, ids) in &self.tombstones {
+            if !ids.is_empty() {
+                let bm: roaring::RoaringBitmap = ids.iter().copied().collect();
+                self.tombstone_bitmaps.insert(segment.clone(), Arc::new(bm));
+            }
+        }
+    }
+
+    /// Return the tombstone bitmap for `segment`, preferring the cached
+    /// `Arc<RoaringBitmap>` when present and falling back to `tombstones`.
+    pub fn tombstone_bitmap(&self, segment: &SegmentId) -> Option<Arc<roaring::RoaringBitmap>> {
+        if let Some(bm) = self.tombstone_bitmaps.get(segment) {
+            return Some(Arc::clone(bm));
+        }
+        self.tombstones
+            .get(segment)
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| Arc::new(ids.iter().copied().collect()))
     }
 
     /// Semantic equality, independent of hash-map serialization order.
@@ -7393,6 +7682,7 @@ mod tests {
             footer_crc32: Default::default(),
             wal_checkpoint: 0,
             wal_origin: None,
+            wal_checkpoints: Default::default(),
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
             deletion_snapshot: None,
@@ -7400,6 +7690,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         }
     }
 
@@ -7419,6 +7710,34 @@ mod tests {
         assert!(
             back.same_contents(&m),
             "footers must not affect CAS idempotency checks"
+        );
+    }
+
+    #[test]
+    fn manifest_with_newer_min_reader_is_refused() {
+        let m = manifest_with(&["s1"]);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(!json.contains("min_reader_version"), "omitted when None");
+
+        let supported = serde_json::json!({
+            "version": 1,
+            "segments": [],
+            "min_reader_version": MANIFEST_READER_VERSION,
+        });
+        let parsed: Manifest = serde_json::from_value(supported).unwrap();
+        assert_eq!(parsed.min_reader_version, Some(MANIFEST_READER_VERSION));
+        parsed.check_reader_version().unwrap();
+
+        let newer = serde_json::json!({
+            "version": 1,
+            "segments": [],
+            "min_reader_version": MANIFEST_READER_VERSION + 1,
+        });
+        let err = serde_json::from_value::<Manifest>(newer).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("reader version"),
+            "expected reader version error, got: {msg}"
         );
     }
 

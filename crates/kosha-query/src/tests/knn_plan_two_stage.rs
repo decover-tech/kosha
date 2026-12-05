@@ -410,6 +410,7 @@ fn corpus(name: &'static str, dim: usize, segments: Vec<Vec<Vec<f32>>>) -> Corpu
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         },
         dim,
         vectors,

@@ -307,3 +307,56 @@ func TestWhoAmIAndEmbeddingModels(t *testing.T) {
 		t.Fatalf("calls: %+v", *calls)
 	}
 }
+
+func TestSetShardsThenWrite(t *testing.T) {
+	ctx := context.Background()
+	written := 0
+	c, calls := sdkServer(t, func(path string, body map[string]any) (int, any) {
+		switch path {
+		case "/v1/namespaces/big/shards":
+			return 200, map[string]any{"namespace": "big", "shards": body["shards"], "changed": true}
+		case "/v1/namespaces/big/documents":
+			written++
+			return 200, map[string]any{"indexed_count": 1}
+		default:
+			return 404, map[string]any{"code": "not_found", "error": "unexpected path"}
+		}
+	})
+	resp, err := c.SetShards(ctx, "big", 8)
+	if err != nil || *resp.Shards != 8 || !*resp.Changed {
+		t.Fatalf("SetShards: %+v %v", resp, err)
+	}
+	if _, err := c.Namespace("big").Upsert(ctx, []Doc{{"id": "1", "body": "hello"}}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if written != 1 || (*calls)[0].Path != "/v1/namespaces/big/shards" {
+		t.Fatalf("written=%d calls=%+v", written, *calls)
+	}
+	if _, err := c.SetShards(ctx, "big", 0); err == nil {
+		t.Fatal("expected config error for shards=0")
+	}
+}
+
+func TestSetShardsOnNonemptyIs400(t *testing.T) {
+	ctx := context.Background()
+	nonEmpty := false
+	c, _ := sdkServer(t, func(path string, _ map[string]any) (int, any) {
+		if path == "/v1/namespaces/used/documents" {
+			nonEmpty = true
+			return 200, map[string]any{"indexed_count": 1}
+		}
+		if path == "/v1/namespaces/used/shards" && nonEmpty {
+			return 400, map[string]any{"code": "invalid_argument", "error": "cannot shard non-empty namespace"}
+		}
+		return 200, map[string]any{"namespace": "used", "shards": 4, "changed": true}
+	})
+	ns := c.Namespace("used")
+	if _, err := ns.Upsert(ctx, []Doc{{"id": "1", "body": "x"}}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	_, err := ns.SetShards(ctx, 4)
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != 400 {
+		t.Fatalf("expected 400 Error, got %v", err)
+	}
+}

@@ -285,6 +285,11 @@ export class Namespace<T extends Record<string, unknown> = Record<string, unknow
     return this.native.putSchema(schema, callOpts(o));
   }
 
+  /** Configures the shard count (1..=256) before the first write. */
+  setShards(shards: number, o?: CallOptions) {
+    return this.native.setShards(shards, callOpts(o));
+  }
+
   // Writes
   /** Writes whole documents: each replaces any stored document with its id. */
   async upsert(docs: KoshaDocument | KoshaDocument[], o?: CallOptions): Promise<{ written: number }> {

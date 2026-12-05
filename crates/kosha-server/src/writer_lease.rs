@@ -82,6 +82,7 @@ fn live(valid_until: Instant, ttl: Duration, now: Instant) -> bool {
 pub(crate) struct WriterLeases {
     enabled: bool,
     holder: String,
+    holder_address: Option<String>,
     ttl: Duration,
     backend: LeaseBackend,
     held: Mutex<HashMap<NamespaceId, Held>>,
@@ -107,10 +108,78 @@ impl WriterLeases {
         Self {
             enabled,
             holder: format!("{host}/{}/{nonce:x}-{seq}", std::process::id()),
+            holder_address: None,
             ttl,
             backend,
             held: Mutex::new(HashMap::new()),
             fenced: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub(crate) fn with_holder_address(mut self, address: Option<String>) -> Self {
+        self.holder_address = address;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn holder_address(&self) -> Option<&str> {
+        self.holder_address.as_deref()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn lease_info(
+        &self,
+        ns: &NamespaceId,
+        controller: &Controller,
+    ) -> Result<Option<kosha_core::WriterLeaseInfo>, KoshaError> {
+        match &self.backend {
+            LeaseBackend::ControlStore => controller.lock().unwrap().writer_lease_info(ns),
+            #[cfg(feature = "postgres")]
+            LeaseBackend::Postgres(store) => store.lease_info(ns),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn heartbeat_member(
+        &self,
+        member: &kosha_core::IngestMember,
+        ttl: Duration,
+        controller: &Controller,
+    ) -> Result<(), KoshaError> {
+        match &self.backend {
+            LeaseBackend::ControlStore => controller
+                .lock()
+                .unwrap()
+                .heartbeat_ingest_member(member, ttl),
+            #[cfg(feature = "postgres")]
+            LeaseBackend::Postgres(store) => store.heartbeat_member(member, ttl),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn list_live_members(
+        &self,
+        controller: &Controller,
+    ) -> Result<Vec<kosha_core::IngestMember>, KoshaError> {
+        match &self.backend {
+            LeaseBackend::ControlStore => controller.lock().unwrap().list_live_ingest_members(),
+            #[cfg(feature = "postgres")]
+            LeaseBackend::Postgres(store) => store.list_live_members(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn remove_member(
+        &self,
+        member_id: &str,
+        controller: &Controller,
+    ) -> Result<(), KoshaError> {
+        match &self.backend {
+            LeaseBackend::ControlStore => {
+                controller.lock().unwrap().remove_ingest_member(member_id)
+            }
+            #[cfg(feature = "postgres")]
+            LeaseBackend::Postgres(store) => store.remove_member(member_id),
         }
     }
 
@@ -163,14 +232,22 @@ impl WriterLeases {
             return Ok(Some(held.token));
         }
         let granted = match &self.backend {
-            LeaseBackend::ControlStore => {
-                controller
-                    .lock()
-                    .unwrap()
-                    .acquire_writer_lease(ns, &self.holder, self.ttl)?
-            }
+            LeaseBackend::ControlStore => controller
+                .lock()
+                .unwrap()
+                .acquire_writer_lease_with_address(
+                    ns,
+                    &self.holder,
+                    self.holder_address.as_deref(),
+                    self.ttl,
+                )?,
             #[cfg(feature = "postgres")]
-            LeaseBackend::Postgres(store) => store.acquire(ns, &self.holder, self.ttl)?,
+            LeaseBackend::Postgres(store) => store.acquire_with_address(
+                ns,
+                &self.holder,
+                self.holder_address.as_deref(),
+                self.ttl,
+            )?,
         };
         match granted {
             Some(token) => {
@@ -215,6 +292,11 @@ impl WriterLeases {
     /// someone else took it over).
     pub(crate) fn held_before(&self, ns: &NamespaceId) -> bool {
         self.held.lock().unwrap().contains_key(ns)
+    }
+
+    /// Snapshot of all namespaces this process currently holds leases on.
+    pub(crate) fn held_namespaces(&self) -> Vec<NamespaceId> {
+        self.held.lock().unwrap().keys().cloned().collect()
     }
 
     /// Whether writes to `ns` may go ahead under a lease this process
