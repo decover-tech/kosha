@@ -5,8 +5,8 @@
 //! deletes on first use (#858). The only per-segment object-store work left
 //! is the durability reconciliation on a writing role with S3: a LIST of
 //! the segment prefix and a GET of its `_COMMIT`, plus a re-upload of a
-//! segment that is not durable. By default it covers only the segments the
-//! pending-upload journal lists (#857); `KOSHA_BOOT_DURABILITY_SWEEP=full`
+//! segment that is not durable. By default it skips the segments the
+//! upload journal confirms durable (#857); `KOSHA_BOOT_DURABILITY_SWEEP=full`
 //! checks every segment.
 //!
 //! The checks run on `KOSHA_BOOT_RESTORE_CONCURRENCY` threads (default 16;
@@ -15,6 +15,11 @@
 //! client, its connection pool and its runtime. Manifests are handed back
 //! in control-store order, and the restore completes before the server
 //! listens.
+//!
+//! A writing role's reconciliation skips the segments its upload journal
+//! confirms are durable (#857, [`crate::upload_journal`]), so after the
+//! first boot with a journal it probes only segments no earlier run saw
+//! become durable.
 
 // Without S3 there is nothing to reconcile, so the thread pool is unused.
 #![cfg_attr(not(feature = "s3"), allow(dead_code))]
@@ -85,12 +90,11 @@ pub(crate) struct BootRestore<'a> {
     /// Run the durability reconciliation (a writing role with S3).
     #[cfg(feature = "s3")]
     pub(crate) reconcile: bool,
-    /// Segments whose upload this node started and never saw commit.
+    /// Segments (`synced_segments` keys) the upload journal confirms are
+    /// durable (#857): reconciliation trusts them without a probe. `None`
+    /// probes every segment.
     #[cfg(feature = "s3")]
-    pub(crate) journal: &'a crate::pending_uploads::PendingUploads,
-    /// Check every segment, not only the journal's (#857).
-    #[cfg(feature = "s3")]
-    pub(crate) full: bool,
+    pub(crate) confirmed: Option<&'a HashSet<(NamespaceId, SegmentId)>>,
     pub(crate) concurrency: usize,
 }
 
@@ -135,14 +139,9 @@ impl BootRestore<'_> {
         }
     }
 
-    /// The boot-time S3 durability reconciliation. Every segment a
-    /// committed manifest names was uploaded, `_COMMIT` last, before that
-    /// manifest was committed, so it is synced without asking S3. Only the
-    /// ones the pending-upload journal still lists (an upload this node
-    /// started and never saw commit) get a ground-truth check, or every
-    /// segment when `full` (#857). Journal entries no committed manifest
-    /// names are dropped: segment GC removes their prefix after
-    /// `KOSHA_GC_ORPHAN_GRACE`.
+    /// The boot-time S3 durability reconciliation: every segment gets a
+    /// ground-truth check (and a re-upload when it is not durable) except
+    /// the ones the upload journal confirms durable (#857).
     ///
     /// Each segment prefix is checked once, even when several manifests
     /// list it (a branch and its parent, #208): the sequential sweep's
@@ -161,41 +160,31 @@ impl BootRestore<'_> {
         let Some(s3) = self.s3.filter(|_| self.reconcile) else {
             return (synced, 0, 0, 0);
         };
-        let referenced: HashSet<(NamespaceId, SegmentId)> = namespaces
-            .iter()
-            .flat_map(|(ns, manifest)| {
-                manifest
-                    .segments
-                    .iter()
-                    .map(|entry| crate::synced_key(manifest, ns, &entry.segment_id))
-            })
-            .collect();
-        let mut pending = HashSet::new();
-        for entry in self.journal.entries() {
-            let key = (entry.namespace, entry.segment);
-            if referenced.contains(&key) {
-                pending.insert(key);
-            } else {
-                self.journal.confirm(&key.0, &key.1);
-            }
-        }
         // A branch's inherited segment is checked (and keyed) where it
         // lives (#208).
         let mut seen = HashSet::new();
         let mut prefixes: Vec<(usize, String)> = Vec::new();
-        let mut checked_keys: Vec<(NamespaceId, SegmentId)> = Vec::new();
+        let mut confirmed = 0usize;
         for (i, (ns, manifest)) in namespaces.iter().enumerate() {
             for entry in &manifest.segments {
-                let key = crate::synced_key(manifest, ns, &entry.segment_id);
-                if !self.full && !pending.contains(&key) {
-                    continue;
-                }
                 let rel = manifest.segment_rel_dir(ns, &entry.segment_id);
                 if seen.insert(rel.clone()) {
+                    // Confirmed by the journal: no outcome, so synced below.
+                    let key = crate::synced_key(manifest, ns, &entry.segment_id);
+                    if self.confirmed.is_some_and(|c| c.contains(&key)) {
+                        confirmed += 1;
+                        continue;
+                    }
                     prefixes.push((i, rel));
-                    checked_keys.push(key);
                 }
             }
+        }
+        if self.confirmed.is_some() {
+            println!(
+                "boot restore: upload journal confirms {confirmed} segment(s) durable; \
+                 checking the other {}",
+                prefixes.len()
+            );
         }
         let progress = Progress::new(
             "reconcile",
@@ -213,11 +202,6 @@ impl BootRestore<'_> {
             outcome
         });
         progress.finish();
-        for (key, outcome) in checked_keys.iter().zip(&outcomes) {
-            if *outcome != Reconciled::Failed {
-                self.journal.confirm(&key.0, &key.1);
-            }
-        }
         let outcomes: HashMap<&str, Reconciled> = prefixes
             .iter()
             .map(|(_, rel)| rel.as_str())

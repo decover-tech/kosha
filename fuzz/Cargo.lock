@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "base64",
  "jiff",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-segment"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -364,14 +364,14 @@ dependencies = [
 
 [[package]]
 name = "kosha-vector-spfresh"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "kosha-write"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "crc32c",
  "fail",
