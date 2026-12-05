@@ -501,6 +501,25 @@ fn vector_value_dim(value: &str) -> Option<VectorValueDim> {
     })
 }
 
+/// Read a flushed segment's ID index (`kosha_segment::segment_doc_ids`) and
+/// compute per-target-shard deletion masks (sharding v2 P3-2).
+pub fn route_masks_for_segment_dir(
+    segment_dir: &Path,
+    doc_count: u32,
+    existing_tombstones: Option<&HashSet<u32>>,
+    targets: &[u32],
+    new_shard_count: u32,
+) -> Result<HashMap<u32, kosha_core::split::RoaringBitmap>, KoshaError> {
+    let ids = kosha_segment::segment_doc_ids(segment_dir)?;
+    Ok(kosha_core::split::compute_route_masks(
+        ids.iter().map(|(id, pos)| (id.as_ref(), *pos)),
+        doc_count,
+        existing_tombstones,
+        targets,
+        new_shard_count,
+    ))
+}
+
 /// Extract flat vector field dimensions from a batch of documents, verifying
 /// that all documents in the batch agree on each field's dimension (P1-5).
 pub fn extract_flat_vector_dims(

@@ -25,6 +25,7 @@ pub mod docset;
 pub mod nested;
 pub mod painless;
 pub mod sharding;
+pub mod split;
 pub mod tenancy;
 pub use analysis::{
     AnalysisConfig, AnalyzerSpec, EmbeddingSpec, FieldSchema, NamespaceSchema, Pinning,
