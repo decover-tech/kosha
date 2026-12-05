@@ -80,6 +80,10 @@ inputs:
     description: "Public hostname for kosha-api-ingress (default: api.getkosha.dev)"
     required: false
     default: ""
+  honor_deploy_hold:
+    description: "\"true\" skips the deploy (job still succeeds, with a warning) while scripts/staging_hold.sh has an active hold in the target namespace. Only release.yml's automatic staging deploy sets it; manual deploys always deploy."
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -187,7 +191,21 @@ runs:
       run: |
         aws eks update-kubeconfig --region "${{ steps.region.outputs.value }}" --name ${{ inputs.eks_cluster_name }}
 
+    # A staging test run holds automatic deploys with scripts/staging_hold.sh
+    # (a ConfigMap with an expiry; holds end on their own). A read error fails
+    # the job rather than deploying through a hold it could not see.
+    - name: Check deploy hold
+      id: hold
+      if: inputs.honor_deploy_hold == 'true'
+      shell: bash
+      env:
+        KOSHA_NAMESPACE: ${{ steps.cfg.outputs.namespace }}
+      run: |
+        set -euo pipefail
+        "${GITHUB_WORKSPACE}/scripts/staging_hold.sh" check >> "$GITHUB_OUTPUT"
+
     - name: Deploy
+      if: steps.hold.outputs.held != 'true'
       shell: bash
       working-directory: ${{ steps.cfg.outputs.k8s_dir }}
       env:
