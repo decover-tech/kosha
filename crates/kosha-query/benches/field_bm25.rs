@@ -58,6 +58,7 @@ fn build(root: &Path, docs: usize, field_index: bool) -> (Manifest, f64, u64) {
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         schema: None,
         retired: Default::default(),
         shards: None,

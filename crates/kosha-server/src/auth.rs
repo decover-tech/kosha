@@ -529,6 +529,29 @@ impl KeyStore {
         before - db.len()
     }
 
+    /// Startup's connection, before the first key load: waits while
+    /// Postgres is reachable but has no free connection slot, so a pod
+    /// started while every slot is taken loads its keys once one frees,
+    /// instead of starting without them (or refusing to start when it has
+    /// no other credential). Down is not waited for: the load fails as
+    /// before. Whether it connected.
+    #[cfg(feature = "postgres")]
+    fn connect_at_startup(&self) -> bool {
+        let Some(url) = self.database_url.as_ref() else {
+            return false;
+        };
+        match kosha_control::PgStore::connect_waiting_for_slots(url) {
+            Ok(store) => {
+                *self.pg.lock().unwrap() = Some(std::sync::Arc::new(store));
+                true
+            }
+            Err(e) => {
+                eprintln!("api keys: failed to connect to postgres: {e}");
+                false
+            }
+        }
+    }
+
     /// The shared Postgres handle, connecting on first use.
     #[cfg(feature = "postgres")]
     pub fn pg(&self) -> Option<std::sync::Arc<kosha_control::PgStore>> {
@@ -918,10 +941,18 @@ pub fn init_global() {
     if database_url.is_some() {
         // The first Postgres round trip of the boot, which also applies
         // the schema migration: say so, so a boot stuck here (#854) shows
-        // where in its log.
+        // where in its log. Connecting is the load's first step; a failed
+        // connect is not tried a second time by the load.
         #[cfg(feature = "postgres")]
         println!("api keys: connecting to postgres (and checking the schema migration)");
-        match store.refresh() {
+        #[cfg(feature = "postgres")]
+        let loaded = match store.connect_at_startup() {
+            true => store.refresh(),
+            false => Err("postgres unavailable".to_string()),
+        };
+        #[cfg(not(feature = "postgres"))]
+        let loaded = store.refresh();
+        match loaded {
             Ok(n) => println!("api keys: loaded {n} key(s) from postgres"),
             Err(e) => eprintln!("api keys: initial postgres load failed: {e}"),
         }

@@ -47,6 +47,27 @@ spec:
               value: "50000"
             - name: KOSHA_FLUSH_MAX_AGE_MS
               value: "30000"
+            # Bound the local (NVMe) segment cache. Unset means unbounded: ingest
+            # kept every segment it wrote until the 1.7 TB instance store filled
+            # and every write failed with ENOSPC. Segments are durable in S3, and
+            # since 0.6.0 (#855) only S3-durable segment files are evicted, in
+            # the background, never at startup. Leaves ~0.5 TB for in-flight
+            # flushes and hydration.
+            # Raised to 1.5 TB (~340 GB headroom on the 1.84 TB store) as a
+            # stopgap: over budget, recording each hydrated file runs an
+            # eviction pass on the caller's thread, which stalled a namespace's
+            # publish for ~130 s per rebase. Revert to 1.2 TB once that fix ships.
+            - name: KOSHA_CACHE_MAX_BYTES
+              value: "1500000000000"
+            # Bulk backfill: one large namespace seals a 50k-row segment
+            # every ~30 s, and each segment's upload takes 40-90 s, so the
+            # default 30 s publication-lag bound (#831) refuses almost every
+            # write with 429. Allow 15 min of lag on ingest and upload more
+            # files in parallel so publication can keep up.
+            - name: KOSHA_MAX_PUBLICATION_LAG_MS
+              value: "900000"
+            - name: KOSHA_UPLOAD_CONCURRENCY
+              value: "64"
           # Sized for an i4i.2xlarge (8 vCPU, 64 GiB) ingest node. Ingest
           # keeps an in-memory id index per namespace (~200-280 B per
           # document); a ~62M-document namespace did not fit in 28Gi (#785).

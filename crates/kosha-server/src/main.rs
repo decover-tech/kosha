@@ -88,6 +88,8 @@ mod id_index_fetch_tests;
 mod ingest_stats;
 mod internal_tls;
 mod ip_allowlist;
+#[cfg(all(test, feature = "s3"))]
+mod lazy_deletes_tests;
 mod mailer;
 mod manifest_follow;
 mod memory;
@@ -102,11 +104,13 @@ mod org_admin;
 #[cfg(all(test, feature = "s3"))]
 mod posting_presence_tests;
 mod posting_spans;
+mod private_network;
 mod public_url;
 #[cfg(all(test, feature = "s3"))]
 mod publish_backlog_tests;
 mod publish_lag;
 mod query_pool;
+mod registered;
 mod rerank;
 mod role;
 mod routes;
@@ -192,6 +196,9 @@ const WARMUP_FLUSH_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct AppState {
     controller: Mutex<Box<dyn ControlStore>>,
+    /// Namespaces this process registered in `controller`, so a write
+    /// registers its namespace once, not every time ([`registered`]).
+    registered: registered::Registered,
     /// Tests only: stands in for S3 when a deletion reclaims and verifies a
     /// namespace's objects (`namespace_deletion::RemotePrefixStore`).
     #[cfg(test)]
@@ -309,9 +316,14 @@ struct AppState {
     /// Relative S3 paths of deletion-vector generations already uploaded
     /// (Phase V.1). Each generation path is immutable, so skipping paths in
     /// this set avoids re-reading and re-uploading every deletion vector in
-    /// the manifest on every publish.
+    /// the manifest on every publish. Also holds the generations of every
+    /// committed manifest this writer adopted, which keep only the
+    /// namespace's current ones (`note_committed_objects`).
     #[cfg(feature = "s3")]
     synced_deletion_vectors: Mutex<std::collections::HashSet<String>>,
+    /// `KOSHA_BOOT_DURABILITY_SWEEP` (#857).
+    #[cfg(feature = "s3")]
+    boot_durability_sweep: upload_journal::SweepMode,
     /// Segments (`synced_segments` keys) an upload is running for, so two
     /// publications of a namespace (one uploading ahead of its lock, one
     /// holding it) never upload the same segment twice. Paired with
@@ -622,6 +634,13 @@ struct AppState {
     /// instead of executed locally — see `is_ingest_path`/`forward_to_ingest`.
     /// `None` on the ingest pod itself, which never forwards.
     ingest_host: Option<String>,
+    /// `KOSHA_PINNED_POOL_URL` (G31, #808): the pinned query pool's
+    /// service. A shared-pool query pod forwards searches of a pinned
+    /// namespace there, and serves them itself when it is unreachable.
+    pinned_pool_url: Option<String>,
+    /// `KOSHA_QUERY_POOL=pinned`: this pod is in the pinned pool; it keeps
+    /// every pinned namespace warm and never forwards.
+    pinned_pool: bool,
     /// Built once, lazily, only when `ingest_host` is set — no cost on the
     /// ingest pod. Bounded timeout, no built-in retry: a failed forward
     /// (e.g. the ingest pod mid-`Recreate` restart) fails fast and relies on
@@ -1528,6 +1547,14 @@ fn synced_key(
     segment: &kosha_core::SegmentId,
 ) -> (NamespaceId, kosha_core::SegmentId) {
     (manifest.segment_home(ns, segment).clone(), segment.clone())
+}
+
+/// The namespace whose prefix holds a deletion-vector path
+/// (`{home}/{segment}/deletes-{generation}.roaring`,
+/// `kosha_core::deletes::DeletionVector::path`).
+#[cfg(feature = "s3")]
+fn deletion_vector_home(path: &str) -> Option<&str> {
+    path.rsplitn(3, '/').nth(2)
 }
 
 /// Files one background eviction pass removes (#854).
@@ -2488,12 +2515,16 @@ impl AppState {
         // would work directly against the "gate readiness on actual
         // warmth" goal.
         //
-        // The per-segment S3 work (reconciliation on a writing role, the
-        // deletion-vector reads on every role) runs on
-        // `KOSHA_BOOT_RESTORE_CONCURRENCY` threads (#847); see
-        // `boot_restore`. It still completes before the listener starts.
+        // The durability reconciliation on a writing role (journal entries
+        // only by default, #857) runs on `KOSHA_BOOT_RESTORE_CONCURRENCY`
+        // threads (#847); see `boot_restore`. Deletion vectors are not read
+        // at boot: each namespace loads them on first use (#858).
         #[cfg(feature = "s3")]
         let is_ingest_role = role.accepts_writes();
+        #[cfg(feature = "s3")]
+        let boot_durability_sweep = options
+            .durability_sweep
+            .unwrap_or_else(upload_journal::SweepMode::from_env);
         let namespaces: Vec<(NamespaceId, kosha_core::Manifest)> = control_store
             .list_namespaces()
             .into_iter()
@@ -2508,13 +2539,7 @@ impl AppState {
             .map(s3_storage::S3Storage::journal_identity);
         #[cfg(feature = "s3")]
         let journal_confirmed = journal_storage.as_deref().and_then(|storage| {
-            upload_journal::boot_confirmed(
-                &data_dir,
-                storage,
-                options
-                    .durability_sweep
-                    .unwrap_or_else(upload_journal::SweepMode::from_env),
-            )
+            upload_journal::boot_confirmed(&data_dir, storage, boot_durability_sweep)
         });
         let boot = boot_restore::BootRestore {
             data_dir: &data_dir,
@@ -2535,6 +2560,8 @@ impl AppState {
         #[cfg(feature = "s3")]
         let reconciled_missing = boot.reconciled_missing;
         let mut restored = 0usize;
+        #[cfg(feature = "s3")]
+        let mut boot_deletion_objects: Vec<String> = Vec::new();
         for (ns, manifest) in boot.manifests {
             // An indexer publishes compactions over manifests the ingest
             // writer committed: their segments are durable by the publish
@@ -2545,7 +2572,28 @@ impl AppState {
                     synced_segments.insert(synced_key(&manifest, &ns, &entry.segment_id));
                 }
             }
-            indexer.restore_manifest(ns, manifest);
+            // A committed manifest's deletion objects were uploaded before
+            // it was (#857), so the next publish skips them.
+            #[cfg(feature = "s3")]
+            if role.accepts_writes() || role == role::Role::Indexer {
+                for (segment, vector) in &manifest.deletion_vectors {
+                    if !vector.is_inherited(&ns) {
+                        if let Ok(path) = vector.path(&ns, segment) {
+                            boot_deletion_objects.push(path);
+                        }
+                    }
+                }
+                if let Some(path) = manifest
+                    .deletion_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.path(&ns).ok())
+                {
+                    boot_deletion_objects.push(path);
+                }
+            }
+            // Deletes load on the namespace's first use (#858): boot reads
+            // nothing per namespace beyond its manifest.
+            indexer.restore_manifest_unloaded(ns, manifest);
             restored += 1;
         }
         // Start this run's journal from what boot now knows is durable.
@@ -2599,6 +2647,11 @@ impl AppState {
             .ok()
             .filter(|h| !h.is_empty() && role == role::Role::Query);
         let query_role = role == role::Role::Query;
+        let pinned_pool = std::env::var("KOSHA_QUERY_POOL").is_ok_and(|v| v.trim() == "pinned");
+        let pinned_pool_url = std::env::var("KOSHA_PINNED_POOL_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty() && query_role && !pinned_pool)
+            .map(|u| pinned_pool_url_with_scheme(u.trim(), internal_tls::global().peer_scheme()));
 
         // ── Writer lease (#254) ───────────────────────────────────────────
         let lease_ttl = options.writer_lease_ttl.unwrap_or_else(|| {
@@ -2623,7 +2676,7 @@ impl AppState {
             if let Ok(db_url) = std::env::var("DATABASE_URL") {
                 match kosha_control::PgWriterLeaseStore::new(&db_url) {
                     Ok(store) => lease_backend = writer_lease::LeaseBackend::Postgres(store),
-                    Err(e) => fatal(&format!("cannot connect the writer lease pool: {e}")),
+                    Err(e) => fatal(&format!("cannot open the writer lease store: {e}")),
                 }
             }
         }
@@ -2845,6 +2898,7 @@ impl AppState {
 
         Self {
             controller: Mutex::new(control_store),
+            registered: registered::Registered::default(),
             #[cfg(test)]
             remote_prefix_override: None,
             role,
@@ -2907,7 +2961,9 @@ impl AppState {
             #[cfg(feature = "s3")]
             upload_journal,
             #[cfg(feature = "s3")]
-            synced_deletion_vectors: Mutex::new(std::collections::HashSet::new()),
+            synced_deletion_vectors: Mutex::new(boot_deletion_objects.into_iter().collect()),
+            #[cfg(feature = "s3")]
+            boot_durability_sweep,
             #[cfg(feature = "s3")]
             uploading_segments: Mutex::new(std::collections::HashSet::new()),
             #[cfg(feature = "s3")]
@@ -3024,6 +3080,8 @@ impl AppState {
             warmup_hydrate_segment_cache,
             warming: warm_run::Warming::from_env(),
             ingest_host,
+            pinned_pool_url,
+            pinned_pool,
             write_http_client,
             manifest_follow: manifest_follow::ManifestFollow::new(
                 manifest_follow::refresh_interval_from_env(),
@@ -3065,6 +3123,15 @@ impl AppState {
     fn wire_self_ref(&mut self, weak: &Weak<AppState>) {
         self.self_ref = weak.clone();
         Self::install_doc_id_fetcher_weak(&self.indexer, weak.clone());
+        let weak = weak.clone();
+        self.indexer.set_deletes_loader(Arc::new(
+            move |ns: &NamespaceId, manifest: &mut kosha_core::Manifest| match weak.upgrade() {
+                Some(state) => state.hydrate_deletes(ns, manifest),
+                None => Err(KoshaError::Io(std::io::Error::other(
+                    "server shutting down",
+                ))),
+            },
+        ));
     }
 
     /// [`Self::new_shared`] with the role `main` already resolved.
@@ -3398,10 +3465,18 @@ impl AppState {
     /// ready-to-send 503 + `Retry-After`. Takes the lease when it is free,
     /// so the first write to a namespace claims it.
     fn ensure_writable(&self, ns: &NamespaceId) -> Result<(), String> {
-        match self.writer_token(ns) {
-            Ok(_) => Ok(()),
-            Err(error) => Err(self.write_refusal(&error)),
+        if let Err(error) = self.writer_token(ns) {
+            return Err(self.write_refusal(&error));
         }
+        // A write applies on top of the namespace's deletes (#858).
+        self.indexer.load_deletes(ns).map_err(|error| {
+            ApiError::new(
+                ErrorCode::Unavailable,
+                format!("cannot load the namespace's deletion data: {error}"),
+            )
+            .retry_after(Duration::from_secs(1))
+            .into_raw()
+        })
     }
 
     fn control_store_write_refusal(&self, request_line: &str) -> Option<String> {
@@ -3454,7 +3529,7 @@ impl AppState {
         match self.hydrated_remote_manifest(ns) {
             Ok(Some(remote)) => {
                 #[cfg(feature = "s3")]
-                self.note_manifest_synced(ns, &remote);
+                self.note_committed_objects(ns, &remote);
                 self.indexer.restore_manifest(ns.clone(), remote);
             }
             Ok(None) => {}
@@ -3517,7 +3592,7 @@ impl AppState {
             return Ok(());
         }
         #[cfg(feature = "s3")]
-        self.note_manifest_synced(ns, &remote);
+        self.note_committed_objects(ns, &remote);
         self.maintain_namespace_centroids(ns, &remote);
         self.indexer.restore_manifest(ns.clone(), remote);
         Ok(())
@@ -3927,6 +4002,16 @@ impl AppState {
         ns: &NamespaceId,
         max_staleness: Option<Duration>,
     ) -> Result<(), KoshaError> {
+        self.follow_for_query(ns, max_staleness)?;
+        // First use since boot (#858): concurrent searches share the load.
+        self.indexer.load_deletes(ns)
+    }
+
+    fn follow_for_query(
+        &self,
+        ns: &NamespaceId,
+        max_staleness: Option<Duration>,
+    ) -> Result<(), KoshaError> {
         if self.ingest_host.is_none() {
             return Ok(());
         }
@@ -3998,6 +4083,10 @@ impl AppState {
     /// the manifest it started with. When `warm` and the namespace is in
     /// `KOSHA_WARMUP_NAMESPACES`, the new version's footers and scoring set
     /// are fetched before the swap, so the first search on it is not cold.
+    ///
+    /// A pod that accepts writes (the split-mode ingest, the only writer
+    /// that runs the refresher) adopts the version as a writer instead:
+    /// [`Self::adopt_stored_version`].
     fn follow_stored_version(
         &self,
         ns: &NamespaceId,
@@ -4005,15 +4094,22 @@ impl AppState {
         observed_at: Instant,
         warm: bool,
     ) -> Result<(), KoshaError> {
-        if self
-            .indexer
-            .manifest_version(ns)
-            .is_some_and(|local| local >= stored)
-        {
+        let writer = self.role.accepts_writes();
+        // A writer's local version also counts its unpublished changes; what
+        // it has adopted is the version it last published or rebased onto.
+        let local = if writer {
+            self.indexer.published_version(ns)
+        } else {
+            self.indexer.manifest_version(ns)
+        };
+        if local.is_some_and(|local| local >= stored) {
             self.manifest_follow.confirm(ns, stored, observed_at);
             return Ok(());
         }
         self.manifest_follow.note_stored_version(ns, stored);
+        if writer {
+            return self.adopt_stored_version(ns, observed_at, warm);
+        }
         let Some(mut manifest) = self.controller.lock().unwrap().try_manifest_cloned(ns)? else {
             return Ok(());
         };
@@ -4023,14 +4119,12 @@ impl AppState {
             .manifest_version(ns)
             .is_none_or(|local| local < version)
         {
-            kosha_core::deletes::hydrate(&mut manifest, |segment, vector| {
-                let path = vector.path(ns, segment)?;
-                #[cfg(feature = "s3")]
-                if let Some(ref s3) = self.s3_storage {
-                    return s3.read(&path);
-                }
-                Ok(std::fs::read(self.data_dir.join(path))?)
-            })?;
+            // A namespace nothing has used since boot stays unloaded: the
+            // refresher must not read every namespace's deletes (#858).
+            let lazy = self.indexer.deletes_pending(ns);
+            if !lazy {
+                self.hydrate_deletes(ns, &mut manifest)?;
+            }
             if warm {
                 self.prewarm_followed_manifest(ns, &manifest);
             }
@@ -4040,17 +4134,82 @@ impl AppState {
                 manifest.version,
                 manifest.segments.len()
             );
-            let wal_reclaim = if self.role == role::Role::Ingest
-                && self.wal_indexing == role::WalIndexingMode::Indexer
-            {
-                manifest
-                    .wal_origin
-                    .clone()
-                    .map(|origin| (origin, manifest.wal_checkpoint))
+            if lazy {
+                self.indexer.restore_manifest_unloaded(ns.clone(), manifest);
             } else {
-                None
-            };
-            self.indexer.restore_manifest(ns.clone(), manifest);
+                self.indexer.restore_manifest(ns.clone(), manifest);
+            }
+        }
+        self.manifest_follow.confirm(ns, version, observed_at);
+        Ok(())
+    }
+
+    /// [`Self::follow_stored_version`] on a pod that accepts writes: adopt
+    /// the committed version the way this writer's own publication does
+    /// when its compare-and-swap meets it ([`Self::rebase_write_manifest`],
+    /// as [`Self::refresh_write_manifest`] does before a write), then
+    /// reclaim the WAL the version covers.
+    ///
+    /// `Indexer::restore_manifest`, the query pod's swap, is wrong here: it
+    /// discards this writer's unpublished segments and tombstones, makes
+    /// the next write re-learn vector dimensions (a download of every
+    /// segment of the namespace), and moves the published version past
+    /// the conflict that would have recorded the adopted segments as
+    /// already in S3, so the next publication tried to upload segments an
+    /// indexer built from a local directory this pod never had (12-04:
+    /// `500 publication failed: segment … is missing required file
+    /// doc_store.bin locally`).
+    ///
+    /// Never waits for a running publication of `ns`: its compare-and-swap
+    /// meets the newer version and rebases onto it itself, and the next
+    /// tick sees whatever is still newer.
+    fn adopt_stored_version(
+        &self,
+        ns: &NamespaceId,
+        observed_at: Instant,
+        warm: bool,
+    ) -> Result<(), KoshaError> {
+        // Read, hydrate (one S3 GET per deletion vector) and prewarm before
+        // taking the publication lock, so a write's publication never waits
+        // on that I/O; re-checked under the lock.
+        let Some(mut remote) = self.controller.lock().unwrap().try_manifest_cloned(ns)? else {
+            return Ok(());
+        };
+        let version = remote.version;
+        let adopted = |state: &Self| {
+            state
+                .indexer
+                .published_version(ns)
+                .is_some_and(|published| published >= version)
+        };
+        if adopted(self) {
+            self.manifest_follow.confirm(ns, version, observed_at);
+            return Ok(());
+        }
+        self.hydrate_deletes(ns, &mut remote)?;
+        if warm {
+            self.prewarm_followed_manifest(ns, &remote);
+        }
+        let lock = self.publication_lock(ns);
+        let _guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
+        // A publication that ran meanwhile may have rebased onto this
+        // version, or past it.
+        if !adopted(self) {
+            println!(
+                "manifest refreshed: ns={} version={} segments={}",
+                ns.0,
+                remote.version,
+                remote.segments.len()
+            );
+            let wal_reclaim = (self.wal_indexing == role::WalIndexingMode::Indexer)
+                .then(|| remote.wal_origin.clone())
+                .flatten()
+                .map(|origin| (origin, remote.wal_checkpoint));
+            self.rebase_write_manifest(ns, remote)?;
             if let Some((origin, checkpoint)) = wal_reclaim {
                 if let Err(error) = self.indexer.reclaim_wal_through(ns, &origin, checkpoint) {
                     eprintln!(
@@ -4114,8 +4273,92 @@ impl AppState {
     /// Start the query-role manifest refresher (#232). Every
     /// `KOSHA_MANIFEST_REFRESH_MS` (default 500; `0` disables) it reads every
     /// namespace's stored version in one query and installs the ones that
-    /// advanced (`follow_stored_version`). The ingest pod never starts it.
+    /// advanced (`follow_stored_version`). An ingest pod starts it only in
+    /// split mode (`KOSHA_WAL_INDEXING=indexer`), where indexer pods commit
+    /// the versions it has to follow.
     /// The thread holds only a `Weak` and exits when the state is dropped.
+    /// `KOSHA_BOOT_DURABILITY_SWEEP=background` (#857): after boot, check
+    /// every committed segment in S3 and re-upload any that is not
+    /// durable, while serving.
+    #[cfg(feature = "s3")]
+    fn spawn_background_durability_sweep(self: &Arc<Self>) {
+        if self.boot_durability_sweep != upload_journal::SweepMode::Background
+            || !self.role.accepts_writes()
+            || self.s3_storage.is_none()
+        {
+            return;
+        }
+        let state = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("kosha-durability-sweep".into())
+            .spawn(move || state.background_durability_sweep())
+            .expect("failed to spawn durability sweep thread");
+    }
+
+    #[cfg(feature = "s3")]
+    fn background_durability_sweep(&self) {
+        let Some(ref s3) = self.s3_storage else {
+            return;
+        };
+        let started = Instant::now();
+        let namespaces = self.controller.lock().unwrap().list_namespaces();
+        let mut seen = std::collections::HashSet::new();
+        let (mut checked, mut reuploaded) = (0usize, 0usize);
+        for ns in namespaces {
+            // A re-upload is an upload: a namespace or tenant erasure waits
+            // for it, and one that ended since this snapshot skips it.
+            let ticket = self.upload_gate.ticket();
+            let manifest = match self.controller.lock().unwrap().try_manifest_cloned(&ns) {
+                Ok(Some(manifest)) => manifest,
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("WARN: durability sweep: cannot read '{}': {e}", ns.0);
+                    continue;
+                }
+            };
+            for entry in &manifest.segments {
+                let key = synced_key(&manifest, &ns, &entry.segment_id);
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                checked += 1;
+                let rel = manifest.segment_rel_dir(&ns, &entry.segment_id);
+                let durability = s3.segment_durability(&rel);
+                if durability.is_durable() {
+                    continue;
+                }
+                let path = manifest.segment_dir(&self.data_dir, &ns, &entry.segment_id);
+                let Some(_upload) = self.upload_gate.begin(&ns, &ticket) else {
+                    // Erased meanwhile: an inherited segment is still the
+                    // parent's to repair when the sweep reaches it.
+                    seen.remove(&key);
+                    break;
+                };
+                // Not a copy of S3 until re-uploaded: the LRU keeps it.
+                self.synced_segments.lock().unwrap().remove(&key);
+                match sync_segment_dir_to_s3(s3, &self.data_dir, &path) {
+                    Ok(()) => {
+                        self.note_synced(vec![key]);
+                        reuploaded += 1;
+                        println!(
+                            "durability sweep: re-uploaded segment not durable in S3 \
+                             ({durability:?}): {rel}"
+                        );
+                    }
+                    Err(e) => eprintln!(
+                        "WARN: durability sweep found segment {rel} not durable in S3 \
+                         ({durability:?}) and could not re-upload it ({e}) — data loss unless \
+                         another copy exists"
+                    ),
+                }
+            }
+        }
+        println!(
+            "durability sweep: checked {checked} segment(s) in {:?}; re-uploaded {reuploaded}",
+            started.elapsed()
+        );
+    }
+
     fn spawn_manifest_refresher(self: &Arc<Self>) {
         let wal_offloaded_ingest =
             self.role == role::Role::Ingest && self.wal_indexing == role::WalIndexingMode::Indexer;
@@ -4311,6 +4554,42 @@ impl AppState {
         self.rebase_write_manifest(ns, remote).map(|_| ())
     }
 
+    /// Record the objects of `manifest`, a version committed to the control
+    /// store that this writer is adopting, as already in S3: its segments
+    /// and its deletion-vector generations were uploaded before their
+    /// commit (`sync_manifest_to_s3`), so a later publication of this pod
+    /// must not upload them again. A segment this pod never built has no
+    /// local directory to upload from (split-mode ingest, 12-04: `500
+    /// publication failed: segment … is missing required file doc_store.bin
+    /// locally`).
+    ///
+    /// Generations of `ns` the adopted version no longer lists are dropped
+    /// from `synced_deletion_vectors`: each delete makes new ones, and
+    /// without this the set grows for the life of the process. A dropped
+    /// path that is still in use costs one idempotent PUT (paths are
+    /// content-addressed). Only for roles that publish: a query pod never
+    /// reads either set.
+    #[cfg(feature = "s3")]
+    fn note_committed_objects(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) {
+        self.note_manifest_synced(ns, manifest);
+        let listed: std::collections::HashSet<String> = manifest
+            .deletion_vectors
+            .iter()
+            .filter_map(|(segment, vector)| vector.path(ns, segment).ok())
+            .chain(
+                manifest
+                    .deletion_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.path(ns).ok()),
+            )
+            .collect();
+        let mut synced = self.synced_deletion_vectors.lock().unwrap();
+        synced.retain(|path| {
+            deletion_vector_home(path) != Some(ns.0.as_str()) || listed.contains(path)
+        });
+        synced.extend(listed);
+    }
+
     fn rebase_write_manifest(
         &self,
         ns: &NamespaceId,
@@ -4318,8 +4597,7 @@ impl AppState {
     ) -> Result<kosha_write::RebaseOutcome, KoshaError> {
         #[cfg(feature = "s3")]
         {
-            // Committed segments are already durable and need no upload.
-            self.note_manifest_synced(ns, &remote);
+            self.note_committed_objects(ns, &remote);
             // A remote compaction that removed a segment carrying this
             // writer's unpublished deletes: the rebase re-applies them by
             // id to the compaction output, which it reads from local disk.
@@ -4470,6 +4748,7 @@ impl AppState {
         self.result_cache.lock().unwrap().forget_namespace(&ns.0);
         self.posting_blob_presence.lock().unwrap().remove(&ns.0);
         self.shard_views.lock().unwrap().remove(ns);
+        self.registered.forget(|cached| cached == ns);
         // A deleted namespace's built unindexed tail (#255) and its
         // transient segment go too.
         self.drop_cached_tail(ns);
@@ -4479,6 +4758,122 @@ impl AppState {
             .unwrap()
             .retain(|(cached, _)| cached != ns);
         self.publication_lag.forget(ns);
+    }
+
+    /// The fencing token this writer presents for `ns`, refusing one it
+    /// re-took under a different token: another writer owned the namespace
+    /// in between (and may have released it already), and this writer's
+    /// unpublished work was built without seeing what that writer
+    /// committed, so it is never published under the new token. Refused
+    /// or re-taken under a new token, the namespace is fenced (its
+    /// unpublished local state dropped) and the error is `Fenced`.
+    /// `locked`: the caller holds `ns`'s publication lock.
+    fn owned_writer_token(
+        &self,
+        ns: &NamespaceId,
+        locked: bool,
+    ) -> Result<Option<u64>, KoshaError> {
+        let fence = |why: &str| {
+            if locked {
+                self.fence_namespace(ns, why);
+            } else {
+                let lock = self.publication_lock(ns);
+                let _guard = lock.lock().unwrap();
+                self.fence_namespace(ns, why);
+            }
+        };
+        let prev_token = self.writer_leases.held_token(ns);
+        match self.writer_leases.token(ns, &self.controller) {
+            Ok(Some(new_token)) if prev_token.is_some_and(|old| old != new_token) => {
+                self.writer_leases.release(ns, &self.controller);
+                fence("another writer held the lease while this writer was paused");
+                Err(KoshaError::Fenced {
+                    namespace: ns.clone(),
+                    token: prev_token.unwrap_or_default(),
+                    current: new_token,
+                })
+            }
+            Err(fenced @ KoshaError::Fenced { .. }) => {
+                if prev_token.is_some() {
+                    fence("another writer took its lease over");
+                }
+                Err(fenced)
+            }
+            other => other,
+        }
+    }
+
+    /// Drop this writer's state of a namespace the control store no longer
+    /// has: another process deleted it (or its tenant) after this writer
+    /// last saw it. The delete wins, as on the deleting pod
+    /// (`delete_namespace_recorded`): the buffer, unpublished segments,
+    /// WAL records and local segment files go, and a later write starts a
+    /// new incarnation (version 0 here; its first compare-and-swap
+    /// bootstraps at the version the store allots and rebases onto it).
+    /// Writes this writer acknowledged and had not published are
+    /// discarded: they raced the delete. Logged at WARN with how many. The
+    /// caller holds `ns`'s publication lock.
+    fn discard_deleted_incarnation(&self, ns: &NamespaceId, why: &str) {
+        let buffered = self.indexer.pending_doc_count(ns);
+        let unpublished = match (
+            self.indexer.published_version(ns),
+            self.indexer.manifest_version(ns),
+        ) {
+            (Some(published), Some(local)) => local.saturating_sub(published),
+            _ => 0,
+        };
+        let mut local_cleanup = Ok(());
+        let dropped = self.indexer.drop_namespace(ns, 0, || {
+            local_cleanup = self.cache.evict_prefix(&ns.0);
+        });
+        self.forget_namespace_caches(ns);
+        self.purge_deleted_from_memory(&ns.0);
+        eprintln!(
+            "WARN: namespace {} is gone from the control store ({why}): discarded this writer's \
+             state of the deleted incarnation, including {buffered} acknowledged unflushed \
+             document(s) and {unpublished} unpublished manifest change(s); acknowledged writes \
+             that race a delete on another pod are discarded{}{}",
+            ns.0,
+            dropped.err().map_or(String::new(), |e| format!(
+                "; discarding its WAL records failed: {e}"
+            )),
+            local_cleanup.err().map_or(String::new(), |e| format!(
+                "; local segment cleanup failed: {e}"
+            )),
+        );
+    }
+
+    /// Register `ns` in the control store the first time this process
+    /// writes to it ([`registered`]). A failed registration is retried by
+    /// the next write; the manifest compare-and-swap creates the rows of a
+    /// new namespace on its own, so the write itself does not depend on it.
+    fn ensure_namespace_registered(&self, ns: &NamespaceId) -> registered::Registration {
+        let Some(generation) = self.registered.lookup(ns) else {
+            return registered::Registration::Known;
+        };
+        let ensured = self
+            .controller
+            .lock()
+            .unwrap()
+            .try_ensure_namespace(ns.clone());
+        match ensured {
+            Ok(created) => {
+                self.registered.insert(ns.clone(), generation);
+                if created {
+                    registered::Registration::Created
+                } else {
+                    registered::Registration::Known
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "WARN: registering namespace {} in the control store failed: {error}; the \
+                     next write to it retries",
+                    ns.0
+                );
+                registered::Registration::Failed
+            }
+        }
     }
 
     fn publish_namespace(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
@@ -4763,33 +5158,7 @@ impl AppState {
             // Before the upload: a writer that cannot own the namespace
             // uploads nothing.
             let token = if fenced {
-                let prev_token = self.writer_leases.held_token(ns);
-                match self.writer_leases.token(ns, &self.controller) {
-                    Ok(Some(new_token)) if prev_token.is_some_and(|old| old != new_token) => {
-                        let old = prev_token.unwrap();
-                        // Another writer took the lease (and may have already
-                        // released it) while this process was paused: never
-                        // publish stale work under the new token.
-                        self.writer_leases.release(ns, &self.controller);
-                        self.fence_namespace(
-                            ns,
-                            "another writer held the lease while this writer was paused",
-                        );
-                        return Err(KoshaError::Fenced {
-                            namespace: ns.clone(),
-                            token: old,
-                            current: new_token,
-                        });
-                    }
-                    Ok(token) => token,
-                    Err(fenced_err @ KoshaError::Fenced { .. }) => {
-                        if prev_token.is_some() {
-                            self.fence_namespace(ns, "another writer took its lease over");
-                        }
-                        return Err(fenced_err);
-                    }
-                    Err(error) => return Err(error),
-                }
+                self.owned_writer_token(ns, true)?
             } else {
                 None
             };
@@ -4836,6 +5205,18 @@ impl AppState {
                 {
                     rebases += 1;
                     let Some(remote) = self.hydrated_remote_manifest(ns)? else {
+                        // Deleted by a process this one did not hear from.
+                        // The delete wins: this writer's state of the
+                        // deleted incarnation goes, and the next write
+                        // registers a new one. A compaction (unfenced)
+                        // leaves that to the writer.
+                        self.registered.forget(|cached| cached == ns);
+                        if fenced {
+                            self.discard_deleted_incarnation(
+                                ns,
+                                "a publication found no stored manifest",
+                            );
+                        }
                         return Err(conflict);
                     };
                     eprintln!(
@@ -4955,6 +5336,14 @@ impl AppState {
                     paths.push(path);
                 }
             }
+            // Local only when this pod's `prepare_publication` wrote it
+            // (an imported manifest may name another deployment's).
+            if let Some(snapshot) = &manifest.deletion_snapshot {
+                let path = snapshot.path(ns)?;
+                if !synced.contains(&path) && self.data_dir.join(&path).is_file() {
+                    paths.push(path);
+                }
+            }
         }
         if paths.is_empty() {
             return Ok(());
@@ -4967,7 +5356,17 @@ impl AppState {
                 .lock()
                 .unwrap()
                 .insert(paths[i].clone());
-        })
+        })?;
+        // A snapshot is read once per namespace load, from S3 (#858);
+        // a local copy per publication would only fill the disk.
+        if let Some(path) = manifest
+            .deletion_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.path(ns).ok())
+        {
+            let _ = std::fs::remove_file(self.data_dir.join(path));
+        }
+        Ok(())
     }
 
     /// Upload the segments of `manifest` not yet in S3 as one pipelined
@@ -7390,33 +7789,52 @@ impl AppState {
                 continue;
             };
             let rel = rel.to_string_lossy();
+            let id = seg.file_name().and_then(|name| ids.get(Path::new(name)));
+            let set = cached.get(rel.as_ref());
+            // This segment's names for the terms' shards, with the shard
+            // count its TOC header gave when the cache recorded it (no
+            // I/O): a sized segment keeps them in fewer files. Without one,
+            // the 256-space names, which a sized segment only fails to hold
+            // (a name it lacks is never present), never holds wrongly.
+            let mut files =
+                kosha_segment::segment_posting_blob_files(posting_files, cached_shard_count(set));
             // Every term confirmed (ranged segment), or every shard
             // confirmed (whole-shard segment): nothing to do, and no footer
             // read to find out which kind it is.
-            if cached.get(rel.as_ref()).is_some_and(|set| {
-                keys.iter().all(|k| set.contains(k))
-                    || posting_files.iter().all(|f| set.contains(f))
+            if set.is_some_and(|set| {
+                keys.iter().all(|k| set.contains(k)) || files.iter().all(|f| set.contains(f))
             }) {
                 presence_hits += 1;
                 continue;
             }
             presence_misses += 1;
+            // Not recorded yet, and the cached footer says sized: the
+            // header, the authority, gives the count (one header read, on a
+            // presence miss only). The footer alone never names files, so a
+            // footer that disagrees with its TOC cannot pass the check below.
+            let mut count_key = None;
+            if cached_shard_count(set) == kosha_segment::POSTING_BLOB_SHARDS
+                && id
+                    .and_then(|id| manifest.segment_footer(id))
+                    .is_some_and(|footer| footer.posting_blob_shards.is_some())
+            {
+                if let Some(shards) = kosha_segment::posting_blob_shard_count(seg) {
+                    files = kosha_segment::segment_posting_blob_files(posting_files, shards);
+                    count_key = shard_count_key(shards);
+                }
+            }
             // Every shard the terms hash to is already a whole local file
             // (warmed, promoted, or fetched whole): the postings are local,
             // confirmed by name with one stat per shard. Without this, a
             // presence miss sent the segment to `ranged`, which reads and
             // decodes the whole `inverted.idx` (8 MB decoded for one staging
             // segment) only to find the shards local.
-            if posting_files
-                .iter()
-                .all(|f| file_present_nonempty(&seg.join(f)))
-            {
-                shards_local.extend(posting_files.iter().map(|f| (rel.to_string(), f.clone())));
+            if files.iter().all(|f| file_present_nonempty(&seg.join(f))) {
+                shards_local.extend(files.iter().map(|f| (rel.to_string(), f.clone())));
+                shards_local.extend(count_key.map(|key| (rel.to_string(), key)));
                 continue;
             }
-            let raw = seg
-                .file_name()
-                .and_then(|name| ids.get(Path::new(name)))
+            let raw = id
                 .and_then(|id| {
                     manifest
                         .footer_or_read(id, || SegmentReader::read_footer(seg).ok())
@@ -7742,7 +8160,7 @@ impl AppState {
             posting_files,
             &self.data_dir,
             &cached,
-            kosha_segment::inverted_uses_posting_blobs,
+            kosha_segment::posting_blob_shard_count,
             file_present_nonempty,
         );
         let (hits, misses) = presence_lookup_counts(
@@ -8134,13 +8552,54 @@ fn file_present_nonempty(path: &Path) -> bool {
 /// `(namespace, manifest_version, eviction_generation)` (see
 /// `AppState::posting_blob_presence`). Free function, independent of
 /// `AppState`/`S3Storage` (mirrors `partition_for_hydration`), so it can be
-/// unit-tested with fake `is_split`/`is_present` predicates instead of real
+/// unit-tested with fake `shard_count`/`is_present` predicates instead of real
 /// segment files on disk.
 ///
 /// `(logical_paths_to_fetch, newly_confirmed_present)` — see
 /// `plan_posting_blob_fetch`'s doc comment for what each side means.
 #[cfg(feature = "s3")]
 type PostingBlobFetchPlan = (Vec<(String, u64)>, Vec<(String, String)>);
+
+/// Presence-cache entries recording a sized segment's posting shard count
+/// as its `inverted.idx` header states it (`shards:{n}`, one per sized
+/// segment, beside its confirmed shard names). The header is the authority
+/// on which file holds a term; with the count cached, a warm repeat names a
+/// sized segment's files without opening the TOC again. Never a file name
+/// (`postings-…`) or a term key (`term:…`). A 256-shard segment has none.
+#[cfg(feature = "s3")]
+const SHARD_COUNT_KEYS: [&str; 8] = [
+    "shards:1",
+    "shards:2",
+    "shards:4",
+    "shards:8",
+    "shards:16",
+    "shards:32",
+    "shards:64",
+    "shards:128",
+];
+
+/// The presence-cache entry for a header-read shard count; `None` for 256.
+#[cfg(feature = "s3")]
+fn shard_count_key(shards: usize) -> Option<String> {
+    SHARD_COUNT_KEYS
+        .iter()
+        .find(|key| key[7..].parse() == Ok(shards))
+        .map(|key| key.to_string())
+}
+
+/// The header-read shard count a segment's presence-cache set records, or
+/// 256 (fixed layout, or not read yet: a sized segment's 256-space names are
+/// then simply not all present, never wrongly present).
+#[cfg(feature = "s3")]
+fn cached_shard_count(set: Option<&std::collections::HashSet<String>>) -> usize {
+    set.and_then(|set| {
+        SHARD_COUNT_KEYS
+            .iter()
+            .position(|key| set.contains(*key))
+            .map(|i| 1 << i)
+    })
+    .unwrap_or(kosha_segment::POSTING_BLOB_SHARDS)
+}
 
 /// Returns `(logical_paths_to_fetch, newly_confirmed_present)`:
 /// `logical_paths_to_fetch` are `(s3_relative_path, 0)` pairs (size unknown
@@ -8154,7 +8613,7 @@ fn plan_posting_blob_fetch(
     posting_files: &[String],
     data_dir: &Path,
     cached: &HashMap<String, std::collections::HashSet<String>>,
-    is_split: impl Fn(&Path) -> bool,
+    shard_count: impl Fn(&Path) -> Option<usize>,
     is_present: impl Fn(&Path) -> bool,
 ) -> PostingBlobFetchPlan {
     let mut logical_paths: Vec<(String, u64)> = Vec::new();
@@ -8167,20 +8626,35 @@ fn plan_posting_blob_fetch(
         let s3_prefix = rel_path.to_string_lossy().into_owned();
         let cached_shards = cached.get(&s3_prefix);
         // Every shard this query needs is already confirmed for this
-        // segment: nothing to plan. Checked before `is_split`, which opens
-        // the segment's `inverted.idx` to read its format version. That
-        // probe ran for every candidate segment on every search, to learn
+        // segment: nothing to plan. Checked before `shard_count`, which opens
+        // the segment's `inverted.idx` to read its format version and shard
+        // count. That probe ran for every candidate segment on every search, to learn
         // something that cannot change: a segment with confirmed shards is
         // a split segment. On staging the stage it belongs to took 33 ms of
         // a 50 ms warm keyword search and 95 ms of a 117 ms phrase search,
         // growing with the number of candidate segments.
-        if cached_shards.is_some_and(|set| posting_files.iter().all(|f| set.contains(f.as_str()))) {
+        // Named with the shard count the cache recorded from the header.
+        let known = kosha_segment::segment_posting_blob_files(
+            posting_files,
+            cached_shard_count(cached_shards),
+        );
+        if cached_shards.is_some_and(|set| known.iter().all(|f| set.contains(f.as_str()))) {
             continue;
         }
-        if !is_split(seg_path) {
+        // `None`: not a split segment, so no shards. Otherwise the TOC
+        // header's shard count names the files: `posting_files` may be the
+        // 256-space names a query's terms hash to, which a sized segment
+        // keeps in fewer files (and already-translated names map to
+        // themselves). A sized count is cached for the next query.
+        let Some(shards) = shard_count(seg_path) else {
             continue;
+        };
+        if let Some(key) = shard_count_key(shards) {
+            if !cached_shards.is_some_and(|set| set.contains(&key)) {
+                newly_confirmed.push((s3_prefix.clone(), key));
+            }
         }
-        for file_name in posting_files {
+        for file_name in kosha_segment::segment_posting_blob_files(posting_files, shards).iter() {
             if cached_shards.is_some_and(|set| set.contains(file_name.as_str())) {
                 continue; // already confirmed present this (version, eviction_generation)
             }
@@ -8212,9 +8686,10 @@ fn presence_lookup_counts(
         .iter()
         .filter_map(|seg| seg.strip_prefix(data_dir).ok())
         .filter(|rel| {
-            cached
-                .get(rel.to_string_lossy().as_ref())
-                .is_some_and(|set| posting_files.iter().all(|f| set.contains(f.as_str())))
+            let set = cached.get(rel.to_string_lossy().as_ref());
+            let files =
+                kosha_segment::segment_posting_blob_files(posting_files, cached_shard_count(set));
+            set.is_some_and(|set| files.iter().all(|f| set.contains(f.as_str())))
         })
         .count() as u64;
     let planned: std::collections::HashSet<&str> = logical_paths
@@ -8338,6 +8813,7 @@ fn redact_database_url(url: &str) -> String {
 #[cfg(any(feature = "s3", test))]
 fn warmup_probe_query() -> kosha_core::SearchQuery {
     kosha_core::SearchQuery {
+        sparse_knn: None,
         query_text: String::new(),
         max_results: 0,
         bm25_params: Default::default(),
@@ -8399,6 +8875,7 @@ fn main() {
     // Load keys and fail closed before anything else, so a misconfigured
     // pod exits instead of serving unauthenticated traffic.
     auth::init_global();
+    private_network::global();
     // Freed memory goes back to the OS while idle, not only on the next
     // allocation (#785).
     println!("{}", memory::enable_background_purge());
@@ -8488,6 +8965,8 @@ fn main() {
     }
     state.spawn_writer_lease_renewer();
     state.spawn_manifest_refresher();
+    #[cfg(feature = "s3")]
+    state.spawn_background_durability_sweep();
     state.spawn_local_gc();
     state.spawn_cache_evictor();
     state.spawn_deletion_purge(deletion_purge_settings);
@@ -8646,10 +9125,20 @@ fn dispatch_request(state: &AppState, request: http::Request) -> http::Response 
     // ── API key authentication ──────────────────────────────────────────
     // Per proto/kosha/v1/kosha.proto: Authorization: Bearer <key> or X-Api-Key.
     let RequestCaller {
-        authentication,
+        mut authentication,
         tenant_key,
         acting_for,
     } = request_caller(state, &headers, &mut request_line, &body);
+    // Private-only organizations (#807): a tenant credential from outside
+    // the PrivateLink / PSC subnets is refused. Admin credentials, used
+    // from inside the cluster, are not subject to it.
+    if acting_for.is_none() {
+        if let Ok(tenant) = &authentication {
+            if let Err(denied) = private_network::global().check(tenant, &headers) {
+                authentication = Err(denied);
+            }
+        }
+    }
     // Client IP allowlists (#812) bind tenant keys, not admin credentials.
     if let (Some(principal), None) = (&tenant_key, &acting_for) {
         if let Err(response) = ip_allowlist::check(
@@ -8804,6 +9293,10 @@ fn dispatch_authenticated(
         .as_ref()
         .ok()
         .and_then(|tenant| billing::gate(state, tenant, request_line));
+    let pinned_response = match (&authentication, billing_refusal.is_none()) {
+        (Ok(tenant), true) => forward_pinned_search(state, tenant, request_line, headers, body),
+        _ => None,
+    };
     let response = match (
         &authentication,
         &state.ingest_host,
@@ -8812,6 +9305,9 @@ fn dispatch_authenticated(
         (Err(resp), _, _) => http::Response::from_raw(resp.clone()),
         (Ok(_), _, _) if billing_refusal.is_some() => {
             http::Response::from_raw(billing_refusal.unwrap_or_default())
+        }
+        (Ok(_), _, _) if pinned_response.is_some() => {
+            http::Response::from_raw(pinned_response.unwrap_or_default())
         }
         // An indexer (#254) serves only the compaction admin API.
         (Ok(_), _, _)
@@ -9728,6 +10224,77 @@ fn legacy_route(request_line: &str) -> Option<(&str, &'static str)> {
 /// request may have reached the ingest pod, `details.outcome` is
 /// `"unknown"` and `retryable` is false: the write may have been applied,
 /// so only a client that knows the operation is idempotent replays it.
+/// Searches a shared-pool pod served itself because the pinned pool was
+/// unreachable (G31, #808).
+static PINNED_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const PINNED_HOP_HEADER: &str = "x-kosha-pinned-hop";
+
+/// The namespace of a `POST /v1/namespaces/{ns}/search|msearch` request.
+/// `KOSHA_PINNED_POOL_URL` without a scheme (the k8s component's
+/// `host:port`) takes the pod's internal scheme, so the same manifest works
+/// with and without internal TLS.
+fn pinned_pool_url_with_scheme(url: &str, scheme: &str) -> String {
+    if url.contains("://") {
+        url.to_string()
+    } else {
+        format!("{scheme}://{url}")
+    }
+}
+
+fn search_namespace(request_line: &str) -> Option<&str> {
+    let (method, path) = parse_method_and_path(request_line)?;
+    let rest = path.strip_prefix("/v1/namespaces/")?;
+    let rest = rest.split('?').next()?;
+    let (ns, action) = rest.split_once('/')?;
+    (method == "POST" && matches!(action, "search" | "msearch") && !ns.is_empty()).then_some(ns)
+}
+
+/// G31 (#808): on a shared-pool query pod, a search of a pinned namespace
+/// goes to the pinned pool (`KOSHA_PINNED_POOL_URL`). `None` = serve it
+/// here: not pinned, already forwarded once, or the pool is unreachable
+/// (counted in `kosha_pinned_fallback_total`).
+fn forward_pinned_search(
+    state: &AppState,
+    tenant: &str,
+    request_line: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> Option<String> {
+    if state.pinned_pool {
+        return None;
+    }
+    let url = state.pinned_pool_url.as_deref()?;
+    let client = state.write_http_client.as_ref()?;
+    if headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case(PINNED_HOP_HEADER))
+    {
+        return None;
+    }
+    let ns = NamespaceId(tenant_namespace(tenant, search_namespace(request_line)?));
+    let pinned = state
+        .indexer
+        .manifest_shared(&ns)
+        .is_some_and(|m| m.schema.as_ref().is_some_and(|s| s.pinning.is_some()));
+    if !pinned {
+        return None;
+    }
+    let mut headers = headers.clone();
+    headers.insert(PINNED_HOP_HEADER.into(), "1".into());
+    let response = forward_to_ingest(client, url, request_line, &headers, body);
+    if response.starts_with("HTTP/1.1 503") && response.contains("ingest_unreachable") {
+        PINNED_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state.metrics.record_pinned_fallback();
+        eprintln!(
+            "WARN: pinned pool {url} unreachable; serving {} on the shared pool",
+            ns.0
+        );
+        return None;
+    }
+    Some(response)
+}
+
 fn forward_to_ingest(
     client: &reqwest::blocking::Client,
     ingest_host: &str,
@@ -10132,7 +10699,7 @@ fn bare_namespace(request_line: &str, method: &str) -> Option<String> {
 
 /// Canonical schema field type names (`FieldSchema.type` in
 /// `proto/kosha/v1/kosha.proto`), by their historical enum number.
-const SCHEMA_FIELD_TYPES: [&str; 8] = [
+const SCHEMA_FIELD_TYPES: [&str; 9] = [
     "FIELD_TYPE_UNSPECIFIED",
     "FIELD_TYPE_TEXT",
     "FIELD_TYPE_KEYWORD",
@@ -10141,6 +10708,7 @@ const SCHEMA_FIELD_TYPES: [&str; 8] = [
     "FIELD_TYPE_DATE",
     "FIELD_TYPE_BOOLEAN",
     "FIELD_TYPE_VECTOR",
+    "FIELD_TYPE_SPARSE_VECTOR",
 ];
 
 fn parse_schema_field_type(value: &serde_json::Value) -> Option<&'static str> {
@@ -10520,6 +11088,45 @@ fn handle_delete_namespace(name: &str, tenant: &str, state: &AppState) -> String
     }
 }
 
+/// Refuse a GeoPoint or SparseVector value that would be stored but never
+/// indexed (#212, G07): `/documents` and `/replace` both check it.
+fn check_field_values(documents: &[kosha_core::Document]) -> Result<(), String> {
+    // A GeoPoint that is not a point would be stored but never indexed, so
+    // `geo_distance` and geo decays could never see it: refuse it (#212).
+    for doc in documents {
+        for field in &doc.fields {
+            if field.field_type == kosha_core::FieldType::GeoPoint
+                && kosha_core::rank::parse_geo_str(&field.value).is_none()
+            {
+                return Err(api_error(
+                    ErrorCode::InvalidArgument,
+                    &format!(
+                        "document {:?}: GeoPoint field {:?} must be \"lat,lon\", \
+                         {{\"lat\": .., \"lon\": ..}} or [lon, lat] within range, got {:?}",
+                        doc.id.0, field.name, field.value
+                    ),
+                ));
+            }
+            if field.field_type == kosha_core::FieldType::SparseVector {
+                let parsed = serde_json::from_str::<kosha_core::SparseVector>(&field.value)
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| v.validate());
+                if let Err(e) = parsed {
+                    return Err(api_error(
+                        ErrorCode::InvalidArgument,
+                        &format!(
+                            "document {:?}: SparseVector field {:?} must be \
+                             {{\"indices\": [..], \"values\": [..]}}: {e}",
+                            doc.id.0, field.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // ─── POST /index ────────────────────────────────────────────────────────────
 
 /// Base64 vector values (#822) become JSON arrays, and UUID fields (#825)
@@ -10558,23 +11165,8 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
     let skip_backpressure = request.disable_backpressure;
-    // A GeoPoint that is not a point would be stored but never indexed, so
-    // `geo_distance` and geo decays could never see it: refuse it (#212).
-    for doc in &request.documents {
-        for field in &doc.fields {
-            if field.field_type == kosha_core::FieldType::GeoPoint
-                && kosha_core::rank::parse_geo_str(&field.value).is_none()
-            {
-                return api_error(
-                    ErrorCode::InvalidArgument,
-                    &format!(
-                        "document {:?}: GeoPoint field {:?} must be \"lat,lon\", \
-                         {{\"lat\": .., \"lon\": ..}} or [lon, lat] within range, got {:?}",
-                        doc.id.0, field.name, field.value
-                    ),
-                );
-            }
-        }
+    if let Err(response) = check_field_values(&request.documents) {
+        return response;
     }
 
     let ns = request.namespace;
@@ -10903,6 +11495,22 @@ fn index_into_with(
         return Err(response.into());
     }
 
+    // Registered before the documents are applied: when this registration
+    // creates the namespace while this writer still holds a published
+    // incarnation of it, another process deleted that incarnation and the
+    // delete wins (`discard_deleted_incarnation`); this write starts the
+    // new one.
+    if state.ensure_namespace_registered(&ns) == registered::Registration::Created
+        && state.indexer.published_version(&ns).is_some_and(|v| v > 0)
+    {
+        let lock = state.publication_lock(&ns);
+        let _guard = lock.lock().unwrap();
+        state.discard_deleted_incarnation(&ns, "a write re-created it");
+        // The discard forgot the registration with the rest; the rows this
+        // write created exist.
+        state.ensure_namespace_registered(&ns);
+    }
+
     // Upsert may rewrite immutable segments that hold prior versions of the
     // same ids, so materialize any S3-backed segment directories first.
     // Batched across the whole manifest in one fanned-out call rather than
@@ -10986,10 +11594,20 @@ fn index_into_with(
         (count, manifest_changed, flushed_here)
     };
 
-    // Ensure namespace is registered in the controller.
-    {
-        let mut ctrl = state.controller.lock().unwrap();
-        ctrl.ensure_namespace(ns.clone());
+    // Ownership at acknowledgement (#254), which the same-version
+    // compare-and-swap used to check on every write. A lease still live
+    // here proves it at no cost: its local expiry is taken before the
+    // store's (less a clock-skew margin, `writer_lease`), and only this
+    // process releases it. One that lapsed during the write (a long inline
+    // flush, a pause) is re-taken now under the same token, or the write is
+    // refused (503) and the namespace fenced, as that CAS refused it:
+    // refused when another writer holds it, and when it comes back under a
+    // new token (another writer owned and released it meanwhile, and this
+    // write was applied without seeing that writer's commits).
+    if !state.writer_leases.holds_live(&ns) {
+        state
+            .owned_writer_token(&ns, false)
+            .map_err(|error| state.write_refusal(&error))?;
     }
 
     // An auto-flush updated the segment list — publish manifest + S3 so the
@@ -11007,6 +11625,16 @@ fn index_into_with(
     // 7.4 s writes), and a flush pass would cut the buffer before its
     // trigger. A namespace this write created still publishes here, as
     // before: nothing else can be publishing it yet.
+    //
+    // A write that left the manifest where this writer last published it
+    // has nothing to publish: no compare-and-swap. That pass used to run on
+    // most small writes as a same-version CAS (five statements in a
+    // transaction, under the process-wide controller mutex). What else it
+    // did happens elsewhere: a lease taken over is caught by the lease
+    // renewer and by every real publication's fenced CAS; a newer manifest
+    // another process committed is rebased onto by the next real
+    // publication, by `/unindexed` when a strong read asks for it, and on a
+    // write that meets a retired segment (`write_error`).
     let publishing = Instant::now();
     let created = version_before.is_none() && manifest_changed;
     let published = if flushed_here || created || (manifest_changed && !state.flush_queue.active())
@@ -11015,7 +11643,7 @@ fn index_into_with(
     } else if manifest_changed {
         state.flush_queue.push_publish(&ns);
         Ok(())
-    } else if state.indexer.manifest_version(&ns).is_some() {
+    } else if state.publication_behind(&ns) {
         state.publish_namespace_if_idle(&ns)
     } else {
         Ok(())
@@ -11266,6 +11894,9 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
             )
         }
     };
+    if let Err(response) = check_field_values(&request.documents) {
+        return response;
+    }
     let namespace = request.namespace;
     let mut documents = request.documents;
     if let Err(e) = normalize_base64_vectors(&mut documents) {
@@ -11362,10 +11993,7 @@ fn replace_into(
             }
         }
     };
-    {
-        let mut controller = state.controller.lock().unwrap();
-        controller.ensure_namespace(namespace.clone());
-    }
+    state.ensure_namespace_registered(&namespace);
     if let Err(e) = state.publish_namespace(&namespace) {
         return Err(write_publication_failure("publication failed", &e));
     }
@@ -12880,6 +13508,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     };
 
     let query = SearchQuery {
+        sparse_knn: None,
         query_text,
         max_results,
         bm25_params,
@@ -13388,6 +14017,13 @@ fn handle_put_schema_with_ns(
         Ok(schema) => schema,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}")),
     };
+    // Pinning is set through `/metadata`; a schema write keeps it.
+    if schema.pinning.is_none() {
+        schema.pinning = state
+            .indexer
+            .manifest_shared(&ns)
+            .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning));
+    }
     upgrade_indexed_flags(&mut schema, state.indexer.manifest_shared(&ns).as_deref());
     if let Err(e) = schema.validate_embeddings() {
         return api_error(ErrorCode::InvalidArgument, &format!("invalid schema: {e}"));
@@ -13531,11 +14167,31 @@ fn handle_put_shards_with_ns(
         }
         controller.ensure_namespace(ns.clone());
     }
+    // A shard another writer already wrote: adopt its committed manifest
+    // as a writer (its segments are in S3, its deletes hydrated), so this
+    // writer's next publication of the shard neither uploads segments it
+    // never built nor drops the shard's deletes.
     for shard in &shard_ids {
         if state.indexer.manifest_version(shard).is_none() {
-            let stored = state.controller.lock().unwrap().try_manifest_cloned(shard);
-            if let Ok(Some(stored)) = stored {
-                state.indexer.restore_manifest(shard.clone(), stored);
+            match state.refresh_write_manifest(shard) {
+                Ok(()) => {}
+                // Nothing is committed yet: the call is safe to repeat.
+                Err(e @ KoshaError::ControlPlane(_)) => {
+                    return ApiError::new(
+                        ErrorCode::Unavailable,
+                        format!("loading the committed shard manifest failed: {e}"),
+                    )
+                    .redact(
+                        "loading the committed shard manifest failed: the control store could \
+                         not be reached; nothing was committed, retry",
+                    )
+                    .detail("reason", "control_store")
+                    .detail("outcome", "not_applied")
+                    .into_raw()
+                }
+                Err(e) => {
+                    return publication_error("loading the committed shard manifest failed", &e)
+                }
             }
         }
     }
@@ -13562,6 +14218,100 @@ fn handle_put_shards_with_ns(
 }
 
 /// `GET /v1/namespaces/{ns}/schema` — the namespace schema, `{}` if none.
+/// The namespace's pinning (G31, #808) as `/metadata` reports it.
+fn pinning_json(pinning: Option<kosha_core::Pinning>, state: &AppState) -> serde_json::Value {
+    match pinning {
+        Some(p) => serde_json::json!({
+            "replicas": p.replicas,
+            "pool": if state.pinned_pool_url.is_some() { "pinned" } else { "unconfigured" },
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+/// `GET /v1/namespaces/{ns}/metadata` (G31, #808).
+fn handle_get_metadata_with_ns(namespace: &str, tenant: &str, state: &AppState) -> String {
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    if let Err(e) = state.ensure_query_manifest_fresh(&ns, Some(Duration::ZERO)) {
+        return search_error_response(&e);
+    }
+    match state.indexer.manifest_shared(&ns) {
+        Some(manifest) => json_ok(&serde_json::json!({
+            "namespace": namespace,
+            "pinning": pinning_json(manifest.schema.as_ref().and_then(|s| s.pinning), state),
+        })),
+        None => namespace_not_found(&ns.0),
+    }
+}
+
+/// `POST /v1/namespaces/{ns}/metadata` with `{"pinning": {"replicas": N}}`
+/// (G31, #808): reserve `N` dedicated query replicas for the namespace.
+/// `N = 0` or `"pinning": null` unpins.
+fn handle_put_metadata_with_ns(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    state: &AppState,
+) -> String {
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    let value: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return api_error(ErrorCode::InvalidArgument, "invalid JSON"),
+    };
+    let pinning = match parse_pinning(&value) {
+        Ok(pinning) => pinning,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+    let Some(manifest) = state.indexer.manifest_shared(&ns) else {
+        return namespace_not_found(&ns.0);
+    };
+    let mut schema = manifest.schema.clone().unwrap_or_default();
+    if schema.pinning != pinning {
+        schema.pinning = pinning;
+        match state.indexer.set_schema(&ns, schema) {
+            Ok(true) => {
+                if let Err(e) = state.publish_namespace(&ns) {
+                    return api_error(ErrorCode::Internal, &format!("publication failed: {e}"));
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return api_error(ErrorCode::Internal, &format!("metadata update failed: {e}"))
+            }
+        }
+    }
+    json_ok(&serde_json::json!({
+        "namespace": namespace,
+        "pinning": pinning_json(pinning, state),
+    }))
+}
+
+fn parse_pinning(body: &serde_json::Value) -> Result<Option<kosha_core::Pinning>, String> {
+    let Some(obj) = body.as_object() else {
+        return Err("body must be an object".into());
+    };
+    if let Some(key) = obj.keys().find(|k| k.as_str() != "pinning") {
+        return Err(format!("unknown metadata key {key:?}; supported: pinning"));
+    }
+    let replicas = match obj.get("pinning") {
+        None => return Err("`pinning` is required".into()),
+        Some(serde_json::Value::Null) => 0,
+        Some(p) => match p.get("replicas").and_then(serde_json::Value::as_u64) {
+            Some(n) if p.as_object().is_some_and(|o| o.len() == 1) => n,
+            _ => return Err("`pinning` must be {\"replicas\": N} or null".into()),
+        },
+    };
+    if replicas > u64::from(kosha_core::MAX_PINNED_REPLICAS) {
+        return Err(format!(
+            "pinning.replicas must be at most {}",
+            kosha_core::MAX_PINNED_REPLICAS
+        ));
+    }
+    Ok((replicas > 0).then_some(kosha_core::Pinning {
+        replicas: replicas as u32,
+    }))
+}
+
 fn handle_get_schema_with_ns(namespace: &str, tenant: &str, state: &AppState) -> String {
     let ns = NamespaceId(tenant_namespace(tenant, namespace));
     // An admin read: always confirm against the control store on a query
@@ -13586,11 +14336,113 @@ fn handle_search_post_with_ns(
 ) -> String {
     // Observed here rather than through `handle_search_post`, so a body
     // rejected before it reaches the search is still counted.
-    query_pool::run_search(|| {
+    let response = query_pool::run_search(|| {
         observe_search(state, |obs| {
             search_post_with_ns(namespace, tenant, body, state, obs)
         })
+    });
+    maybe_sample_recall(namespace, tenant, body, &response, state);
+    response
+}
+
+/// `KOSHA_RECALL_SAMPLE_RATE` (0..=1, default 0): the share of kNN searches
+/// re-run exactly in the background to feed the `kosha_knn_recall_*`
+/// metrics (#805).
+fn recall_sample_rate() -> f64 {
+    static RATE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *RATE.get_or_init(|| {
+        std::env::var("KOSHA_RECALL_SAMPLE_RATE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|r| r.is_finite())
+            .map_or(0.0, |r| r.clamp(0.0, 1.0))
     })
+}
+
+/// Whether the `n`th (0-based) search is sampled at `rate`: evenly spaced,
+/// so a rate of 0.1 samples every tenth search.
+fn recall_sample_due(rate: f64, n: u64) -> bool {
+    rate > 0.0 && ((n + 1) as f64 * rate).floor() > (n as f64 * rate).floor()
+}
+
+/// The `results[].doc_id`s of a 200 search response, else `None`.
+fn response_doc_ids(response: &str) -> Option<Vec<String>> {
+    if !response.starts_with("HTTP/1.1 200") {
+        return None;
+    }
+    Some(
+        response_body_json(response)["results"]
+            .as_array()?
+            .iter()
+            .filter_map(|hit| hit["doc_id"].as_str().map(str::to_string))
+            .collect(),
+    )
+}
+
+/// Live recall sampling: re-run a sampled indexed kNN search exactly on a
+/// background thread (one at a time) and record how much of the exact top
+/// k it returned. Pure-kNN bodies only, so `results` are the neighbours.
+fn maybe_sample_recall(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    response: &str,
+    state: &AppState,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    let rate = recall_sample_rate();
+    if rate == 0.0 {
+        return;
+    }
+    let Ok(mut query) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return;
+    };
+    let pure_knn = query["knn"].is_object()
+        && query["knn"]["exact"].as_bool() != Some(true)
+        && query["query_text"].as_str().is_none_or(str::is_empty);
+    if !pure_knn || !recall_sample_due(rate, SEEN.fetch_add(1, Ordering::Relaxed)) {
+        return;
+    }
+    let Some(ann) = response_doc_ids(response) else {
+        return;
+    };
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(state) = state.self_ref.upgrade() else {
+        RUNNING.store(false, Ordering::Release);
+        return;
+    };
+    query["knn"]["exact"] = true.into();
+    let (namespace, tenant) = (namespace.to_string(), tenant.to_string());
+    let spawned = std::thread::Builder::new()
+        .name("kosha-recall-sample".into())
+        .spawn(move || {
+            // Not through `observe_search`: the replay is not a tenant query
+            // and is neither metered nor counted in the search metrics.
+            let body = query.to_string();
+            let exact = query_pool::run_search(|| {
+                search_post_with_ns(
+                    &namespace,
+                    &tenant,
+                    body.as_bytes(),
+                    &state,
+                    &SearchObservation::default(),
+                )
+            });
+            if let Some(exact) = response_doc_ids(&exact) {
+                if let Some(recall) = recall_at(&ann, &exact) {
+                    let found = (recall * exact.len() as f64).round() as usize;
+                    state.metrics.record_recall_sample(found, exact.len());
+                }
+            }
+            RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        RUNNING.store(false, Ordering::Release);
+    }
 }
 
 /// Most search bodies one batch search carries (#730).
@@ -13795,6 +14647,174 @@ fn handle_flush_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppS
     handle_flush(&modified_body, state)
 }
 
+/// `POST /v1/namespaces/{ns}/hint_cache_warm` (#770): start warming the
+/// namespace on this pod in the background and answer at once.
+/// Most queries one `_debug/recall` call runs (each twice: indexed and
+/// exact).
+const MAX_RECALL_QUERIES: usize = 100;
+
+/// `POST /v1/namespaces/{ns}/_debug/recall` (turbopuffer's recall API,
+/// #805): runs `num` kNN queries through the index and again exactly
+/// (`knn.exact`), and reports how much of the exact top `top_k` the index
+/// returned. Query vectors are `queries`, else stored vectors sampled
+/// evenly across the namespace's segments.
+fn handle_debug_recall(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RecallRequest {
+        field: String,
+        #[serde(default = "default_recall_num")]
+        num: usize,
+        #[serde(default = "default_recall_top_k")]
+        top_k: usize,
+        #[serde(default)]
+        num_candidates: Option<usize>,
+        #[serde(default)]
+        filter: Option<serde_json::Value>,
+        #[serde(default)]
+        queries: Option<Vec<Vec<f32>>>,
+    }
+    fn default_recall_num() -> usize {
+        20
+    }
+    fn default_recall_top_k() -> usize {
+        10
+    }
+    let req: RecallRequest = match serde_json::from_slice(body) {
+        Ok(req) => req,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid body: {e}")),
+    };
+    if req.queries.is_none() && (req.num == 0 || req.num > MAX_RECALL_QUERIES) {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            &format!("num must be 1..={MAX_RECALL_QUERIES}"),
+        );
+    }
+    if req.top_k == 0 {
+        return api_error(ErrorCode::InvalidArgument, "top_k must be at least 1");
+    }
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    let queries = match req.queries {
+        Some(queries) if queries.len() > MAX_RECALL_QUERIES => {
+            return api_error(
+                ErrorCode::InvalidArgument,
+                &format!("at most {MAX_RECALL_QUERIES} queries"),
+            );
+        }
+        Some(queries) => queries,
+        None => {
+            // A sharded namespace's vectors live in its shards.
+            let mut scope = vec![ns.clone()];
+            if let Some(shards) = state.indexer.shard_count(&ns) {
+                scope.extend(kosha_core::sharding::shard_namespaces(&ns, shards));
+            }
+            let manifests: Vec<_> = scope
+                .into_iter()
+                .filter_map(|n| {
+                    if state.ingest_host.is_some() {
+                        let _ = state.refresh_query_namespace(&n, false);
+                    }
+                    state.indexer.manifest_shared(&n).map(|m| (n, m))
+                })
+                .collect();
+            if manifests.is_empty() {
+                return api_error(ErrorCode::NamespaceNotFound, "namespace not found");
+            }
+            let per_namespace = req.num.div_ceil(manifests.len());
+            let mut sampled: Vec<Vec<f32>> = manifests
+                .iter()
+                .flat_map(|(n, manifest)| {
+                    state
+                        .searcher
+                        .sample_vectors(n, manifest, &req.field, per_namespace)
+                })
+                .collect();
+            sampled.truncate(req.num);
+            sampled
+        }
+    };
+    if queries.is_empty() {
+        return api_error(
+            ErrorCode::InvalidArgument,
+            &format!(
+                "no stored `{}` vectors to sample on this pod; pass `queries`",
+                req.field
+            ),
+        );
+    }
+    let run = |vector: &[f32], exact: bool| -> Result<Vec<String>, String> {
+        let mut knn = serde_json::json!({
+            "field": req.field,
+            "vector": vector,
+            "k": req.top_k,
+            "exact": exact,
+        });
+        if let Some(n) = req.num_candidates {
+            knn["num_candidates"] = n.into();
+        }
+        if let Some(filter) = &req.filter {
+            knn["filter"] = filter.clone();
+        }
+        let query = serde_json::json!({ "query_text": "", "knn": knn, "max_results": req.top_k });
+        let response =
+            handle_search_post_with_ns(namespace, tenant, query.to_string().as_bytes(), state);
+        if !response.starts_with("HTTP/1.1 200") {
+            return Err(response);
+        }
+        Ok(response_body_json(&response)["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|hit| hit["doc_id"].as_str().map(str::to_string))
+            .collect())
+    };
+    let (mut recall_sum, mut measured) = (0.0f64, 0usize);
+    let (mut ann_total, mut exact_total) = (0usize, 0usize);
+    for vector in &queries {
+        let (ann, exact) = match (run(vector, false), run(vector, true)) {
+            (Ok(ann), Ok(exact)) => (ann, exact),
+            (Err(response), _) | (_, Err(response)) => return response,
+        };
+        ann_total += ann.len();
+        exact_total += exact.len();
+        if let Some(recall) = recall_at(&ann, &exact) {
+            recall_sum += recall;
+            measured += 1;
+        }
+    }
+    let n = queries.len() as f64;
+    json_ok(&serde_json::json!({
+        "avg_recall": if measured == 0 { 1.0 } else { recall_sum / measured as f64 },
+        "avg_ann_count": ann_total as f64 / n,
+        "avg_exhaustive_count": exact_total as f64 / n,
+        "queries": queries.len(),
+    }))
+}
+
+/// The share of `exact` that `ann` found; `None` when `exact` is empty
+/// (nothing to find, so no recall to measure).
+fn recall_at(ann: &[String], exact: &[String]) -> Option<f64> {
+    if exact.is_empty() {
+        return None;
+    }
+    let found: std::collections::HashSet<&String> = ann.iter().collect();
+    let hits = exact.iter().filter(|id| found.contains(id)).count();
+    Some(hits as f64 / exact.len() as f64)
+}
+
+fn handle_hint_cache_warm(namespace: &str, tenant: &str, state: &AppState) -> String {
+    let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    let status = match state.hint_cache_warm(&ns) {
+        warm_run::HintOutcome::Accepted => "accepted",
+        warm_run::HintOutcome::AlreadyHinted => "already_hinted",
+        warm_run::HintOutcome::Busy => "busy",
+        warm_run::HintOutcome::NotFound => {
+            return api_error(ErrorCode::NamespaceNotFound, "namespace not found");
+        }
+    };
+    json_ok(&serde_json::json!({ "status": status }))
+}
+
 fn handle_delete_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
     let scoped_ns = tenant_namespace(tenant, namespace);
     let body_val: serde_json::Value = match serde_json::from_slice(body) {
@@ -13904,6 +14924,12 @@ fn handle_namespace_stats(namespace: &str, tenant: &str, state: &AppState) -> St
         "version": manifest.version,
         "manifest_version": manifest.version,
     });
+    if let Some(manifest) = state
+        .indexer
+        .manifest_shared(&NamespaceId(tenant_namespace(tenant, namespace)))
+    {
+        body["pinning"] = pinning_json(manifest.schema.as_ref().and_then(|s| s.pinning), state);
+    }
     // This pod's flush and publish figures, when it writes the namespace (#785).
     if let Some(ingest) = state.ingest_stats.namespace(&root_id) {
         body["ingest"] = serde_json::json!(ingest);
@@ -15052,6 +16078,7 @@ fn manifest_from_footers(footers: Vec<kosha_core::Footer>) -> kosha_core::Manife
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         branch: None,
         schema: None,
         retired: Default::default(),
@@ -15124,6 +16151,8 @@ fn handle_import_namespace(body: &[u8], _tenant: &str, state: &AppState) -> Stri
             Ok(l) => l,
             Err(e) => return server_error("S3 list failed", &e),
         };
+        // The namespace's deletion snapshots (#858) are not a segment.
+        seg_ids.retain(|seg| seg != kosha_core::deletes::SNAPSHOT_DIR);
         seg_ids.sort();
         seg_ids.dedup();
         if seg_ids.is_empty() {
@@ -16135,6 +17164,10 @@ mod tests {
         /// Commit this manifest (over the stored version) right after the
         /// next `manifest_version` read: a writer racing the reader.
         commit_on_next_version_read: Arc<Mutex<Option<kosha_core::Manifest>>>,
+        /// How many `ensure_namespace` and compare-and-swap calls reached
+        /// the store (write path, 12-03).
+        ensures: Arc<std::sync::atomic::AtomicU64>,
+        swaps: Arc<std::sync::atomic::AtomicU64>,
     }
     struct InjectedBranchCommitFailure {
         namespace: NamespaceId,
@@ -16152,6 +17185,8 @@ mod tests {
             self.inner.lock().unwrap().create_namespace(id)
         }
         fn ensure_namespace(&mut self, id: NamespaceId) {
+            self.ensures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.lock().unwrap().ensure_namespace(id);
         }
         fn has_namespace(&self, id: &NamespaceId) -> bool {
@@ -16189,6 +17224,7 @@ mod tests {
             expected: u64,
             manifest: kosha_core::Manifest,
         ) -> Result<(), KoshaError> {
+            self.swaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let failure = {
                 let mut failure = self.branch_commit_failure.lock().unwrap();
                 if failure.as_ref().is_some_and(|injected| {
@@ -16371,6 +17407,8 @@ mod tests {
                 branch_commit_failure: Default::default(),
                 lose_next_commit_reply: Default::default(),
                 commit_on_next_version_read: Default::default(),
+                ensures: Default::default(),
+                swaps: Default::default(),
             }
         }
     }
@@ -17594,6 +18632,8 @@ mod tests {
             branch_commit_failure: Default::default(),
             lose_next_commit_reply: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             commit_on_next_version_read: Arc::new(Mutex::new(None)),
+            ensures: Default::default(),
+            swaps: Default::default(),
         }
     }
 
@@ -18415,6 +19455,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
@@ -18843,6 +19884,17 @@ mod tests {
         let path = ingest.data_dir.join(vector.path(&ns, segment).unwrap());
         let bytes = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
+        // The namespace snapshot (#858) holds the same bitmap.
+        let snapshot = ingest.data_dir.join(
+            published
+                .deletion_snapshot
+                .as_ref()
+                .expect("published with a snapshot")
+                .path(&ns)
+                .unwrap(),
+        );
+        let snapshot_bytes = std::fs::read(&snapshot).unwrap();
+        std::fs::remove_file(&snapshot).unwrap();
         query
             .controller
             .lock()
@@ -18855,6 +19907,7 @@ mod tests {
             "missing deletion generation must fail closed: {failed}"
         );
         std::fs::write(&path, bytes).unwrap();
+        std::fs::write(&snapshot, snapshot_bytes).unwrap();
         assert!(handle_search_post(search, &query).contains("\"total_hits\":0"));
         let hits = query.result_cache.lock().unwrap().hits;
         assert!(handle_search_post(search, &query).contains("\"total_hits\":0"));
@@ -19500,6 +20553,184 @@ mod tests {
     }
 
     #[test]
+    fn sparse_knn_over_http() {
+        let state = test_state();
+        let index = |docs: serde_json::Value| {
+            let body = serde_json::json!({"namespace": "sparsens", "documents": docs});
+            handle_index(body.to_string().as_bytes(), &state)
+        };
+        for bad in [
+            r#"{"indices":[1,2],"values":[1.0]}"#,
+            r#"{"indices":[1,1],"values":[1.0,2.0]}"#,
+            "not json",
+        ] {
+            let resp = index(serde_json::json!([{"id": "x", "fields": [
+                {"name": "sv", "field_type": "SparseVector", "value": bad}
+            ]}]));
+            assert!(resp.starts_with("HTTP/1.1 400"), "{bad}: {resp}");
+        }
+        let ok = index(serde_json::json!([
+            {"id": "a", "fields": [
+                {"name": "kind", "field_type": "Keyword", "value": "x"},
+                {"name": "sv", "field_type": "SparseVector", "value": r#"{"indices":[3,7],"values":[1.0,2.0]}"#}
+            ]},
+            {"id": "b", "fields": [
+                {"name": "kind", "field_type": "Keyword", "value": "y"},
+                {"name": "sv", "field_type": "SparseVector", "value": r#"{"indices":[7],"values":[5.0]}"#}
+            ]},
+            {"id": "c", "fields": [
+                {"name": "kind", "field_type": "Keyword", "value": "x"},
+                {"name": "sv", "field_type": "SparseVector", "value": r#"{"indices":[11],"values":[9.0]}"#}
+            ]}
+        ]));
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        let ns = NamespaceId("sparsens".into());
+        state.indexer.flush_namespace(&ns).unwrap();
+        state.publish_namespace(&ns).unwrap();
+        let search = |sparse: serde_json::Value| -> (String, serde_json::Value) {
+            let body = serde_json::json!({"namespace": "sparsens", "query_text": "", "sparse_knn": sparse});
+            let resp = handle_search_post(body.to_string().as_bytes(), &state);
+            let json = serde_json::from_str(&resp[resp.find("\r\n\r\n").unwrap() + 4..])
+                .unwrap_or_default();
+            (resp, json)
+        };
+        let ids = |v: &serde_json::Value| -> Vec<String> {
+            v["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["doc_id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let (resp, all) =
+            search(serde_json::json!({"field": "sv", "indices": [3, 7], "values": [1.0, 1.0]}));
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert_eq!(ids(&all), ["b", "a"]);
+        assert_eq!(all["results"][0]["score"], 5.0);
+        let (_, filtered) = search(serde_json::json!({
+            "field": "sv", "indices": [3, 7], "values": [1.0, 1.0],
+            "filter": {"term": {"kind": "x"}}
+        }));
+        assert_eq!(ids(&filtered), ["a"]);
+        let (resp, _) = search(serde_json::json!({"field": "sv", "indices": [3], "values": []}));
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        // `/replace` validates sparse values like `/documents`: a bad one
+        // must not overwrite the stored vector.
+        let replace = serde_json::json!({"namespace": "sparsens", "documents": [{"id": "a", "fields": [
+            {"name": "sv", "field_type": "SparseVector", "value": "{\"indices\":[3]}"}
+        ]}]});
+        let resp = handle_replace(replace.to_string().as_bytes(), &state);
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        let (_, again) =
+            search(serde_json::json!({"field": "sv", "indices": [3, 7], "values": [1.0, 1.0]}));
+        assert_eq!(ids(&again), ["b", "a"]);
+        // A namespace schema may declare the field type.
+        let schema = serde_json::json!({"fields": {"sv": {"type": "FIELD_TYPE_SPARSE_VECTOR"}}});
+        let canonical = parse_namespace_schema(&schema).unwrap();
+        assert_eq!(
+            canonical["fields"]["sv"]["type"],
+            "FIELD_TYPE_SPARSE_VECTOR"
+        );
+    }
+
+    #[test]
+    fn namespace_pinning_metadata() {
+        // G31 (#808): pin, read back, keep across a schema write, refuse
+        // bad input, route searches to the pinned pool, unpin.
+        let mut state = test_state();
+        let body = serde_json::json!({"namespace": "t1/pinns", "documents": [{"id": "a", "fields": [
+            {"name": "t", "field_type": "Text", "value": "hello"}
+        ]}]});
+        assert!(handle_index(body.to_string().as_bytes(), &state).starts_with("HTTP/1.1 200"));
+        let ns = NamespaceId("t1/pinns".into());
+        state.indexer.flush_namespace(&ns).unwrap();
+        state.publish_namespace(&ns).unwrap();
+        let json = |resp: &str| -> serde_json::Value {
+            serde_json::from_str(&resp[resp.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+        };
+        let put = |state: &AppState, b: serde_json::Value| {
+            handle_put_metadata_with_ns("pinns", "t1", b.to_string().as_bytes(), state)
+        };
+        let resp = put(&state, serde_json::json!({"pinning": {"replicas": 3}}));
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert_eq!(json(&resp)["pinning"]["replicas"], 3);
+        assert_eq!(json(&resp)["pinning"]["pool"], "unconfigured");
+        let got = handle_get_metadata_with_ns("pinns", "t1", &state);
+        assert_eq!(json(&got)["pinning"]["replicas"], 3);
+        let schema = handle_put_schema_with_ns("pinns", "t1", br#"{"fields": {}}"#, &state);
+        assert!(schema.starts_with("HTTP/1.1 200"), "{schema}");
+        let got = handle_get_metadata_with_ns("pinns", "t1", &state);
+        assert_eq!(
+            json(&got)["pinning"]["replicas"],
+            3,
+            "a schema write keeps pinning"
+        );
+        for bad in [
+            serde_json::json!({"pinning": {"replicas": 17}}),
+            serde_json::json!({"pinning": {"replicas": "two"}}),
+            serde_json::json!({"pinning": {"replicas": 2, "zone": "a"}}),
+            serde_json::json!({"replicas": 2}),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ] {
+            let resp = put(&state, bad.clone());
+            assert!(resp.starts_with("HTTP/1.1 400"), "{bad}: {resp}");
+        }
+        let missing =
+            handle_put_metadata_with_ns("nope", "t1", br#"{"pinning": {"replicas": 1}}"#, &state);
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+
+        // Routing: a pinned namespace's search goes to the pool; an
+        // unreachable pool falls back to serving it here.
+        assert_eq!(
+            search_namespace("POST /v1/namespaces/pinns/search HTTP/1.1"),
+            Some("pinns")
+        );
+        assert_eq!(
+            search_namespace("POST /v1/namespaces/pinns/msearch?x=1 HTTP/1.1"),
+            Some("pinns")
+        );
+        assert_eq!(
+            search_namespace("POST /v1/namespaces/pinns/documents HTTP/1.1"),
+            None
+        );
+        assert_eq!(
+            search_namespace("GET /v1/namespaces/pinns/search HTTP/1.1"),
+            None
+        );
+        let line = "POST /v1/namespaces/pinns/search HTTP/1.1";
+        let headers = HashMap::new();
+        assert!(forward_pinned_search(&state, "t1", line, &headers, b"{}").is_none());
+        state.pinned_pool_url = Some("http://127.0.0.1:9".into());
+        assert_eq!(
+            pinned_pool_url_with_scheme("kosha-query-pinned-service:8080", "https"),
+            "https://kosha-query-pinned-service:8080"
+        );
+        assert_eq!(
+            pinned_pool_url_with_scheme("http://h:1", "https"),
+            "http://h:1"
+        );
+        state.write_http_client = Some(reqwest::blocking::Client::new());
+        let before = PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(forward_pinned_search(&state, "t1", line, &headers, b"{}").is_none());
+        assert!(PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed) > before);
+        let hop = HashMap::from([(PINNED_HOP_HEADER.to_string(), "1".to_string())]);
+        let before = PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(forward_pinned_search(&state, "t1", line, &hop, b"{}").is_none());
+        assert_eq!(
+            PINNED_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "an already-forwarded search is never forwarded again"
+        );
+
+        let resp = put(&state, serde_json::json!({"pinning": null}));
+        assert!(json(&resp)["pinning"].is_null(), "{resp}");
+        let resp = put(&state, serde_json::json!({"pinning": {"replicas": 0}}));
+        assert!(json(&resp)["pinning"].is_null(), "{resp}");
+        assert!(forward_pinned_search(&state, "t1", line, &headers, b"{}").is_none());
+    }
+
+    #[test]
     fn rank_by_and_geo_over_http() {
         // Issue #212: GeoPoint ingest, a geo_distance filter, a recency
         // decay and a distance decay over HTTP, rank_by in the cache key,
@@ -19584,6 +20815,100 @@ mod tests {
             let resp = handle_search_post(body.as_bytes(), &state);
             assert!(resp.starts_with("HTTP/1.1 400"), "{bad}: {resp}");
         }
+    }
+
+    /// `_debug/recall` (#805) scores the index against `knn.exact`: an
+    /// exact run is the oracle, so its own recall is 1 and its count is
+    /// `top_k`; bad bodies are 400s and unknown namespaces 404s.
+    #[test]
+    fn debug_recall_compares_index_with_exact() {
+        let state = test_state();
+        let ns = NamespaceId("test/recallns".into());
+        let docs = (0..300u32)
+            .map(|i| {
+                let x = i as f32;
+                Document {
+                    id: DocumentId(format!("d{i}")),
+                    fields: vec![Field::vector(
+                        "emb",
+                        vec![x.sin(), x.cos(), (x * 0.37).sin(), (x * 0.11).cos()],
+                    )],
+                }
+            })
+            .collect();
+        state.indexer.index_documents(ns.clone(), docs).unwrap();
+        state.indexer.flush_namespace(&ns).unwrap();
+        state.publish_namespace(&ns).unwrap();
+        let post = |body: &str| handle_debug_recall("recallns", "test", body.as_bytes(), &state);
+        let ok = |body: &str| -> serde_json::Value {
+            let response = post(body);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            response_body_json(&response)
+        };
+
+        let given = ok(r#"{"field":"emb","top_k":5,"queries":[[1,0,0,1],[0,1,1,0]]}"#);
+        assert_eq!(given["queries"], 2);
+        assert_eq!(given["avg_exhaustive_count"], 5.0);
+        let recall = given["avg_recall"].as_f64().unwrap();
+        assert!((0.0..=1.0).contains(&recall), "{given}");
+
+        // Past the default page size of 10, and `num` is unused with `queries`.
+        let wide = ok(r#"{"field":"emb","num":0,"top_k":25,"queries":[[1,0,0,1]]}"#);
+        assert_eq!(wide["avg_exhaustive_count"], 25.0, "{wide}");
+        assert_eq!(wide["avg_ann_count"], 25.0, "{wide}");
+
+        let sampled = ok(r#"{"field":"emb","num":7,"top_k":10,"num_candidates":300}"#);
+        assert_eq!(sampled["queries"], 7, "{sampled}");
+        assert_eq!(sampled["avg_exhaustive_count"], 10.0);
+
+        let filtered = ok(r#"{"field":"emb","top_k":10,"queries":[[1,0,0,1]],
+            "filter":{"term":{"_id":"d3"}}}"#);
+        assert!(
+            filtered["avg_exhaustive_count"].as_f64().unwrap() <= 1.0,
+            "{filtered}"
+        );
+
+        for bad in [
+            r#"{"field":"emb","num":0}"#,
+            r#"{"field":"emb","num":101}"#,
+            r#"{"field":"emb","top_k":0}"#,
+            r#"{"field":"emb","bogus":1}"#,
+            r#"{"field":"nope"}"#,
+        ] {
+            assert!(
+                post(bad).starts_with("HTTP/1.1 400"),
+                "{bad}: {}",
+                post(bad)
+            );
+        }
+        let routed = route(
+            "POST /v1/namespaces/recallns/_debug/recall HTTP/1.1\r\n",
+            &HashMap::new(),
+            br#"{"field":"emb","num":3}"#,
+            "test",
+            &state,
+        );
+        assert!(routed.starts_with("HTTP/1.1 200"), "{routed}");
+        let missing = handle_debug_recall("nope", "test", br#"{"field":"emb"}"#, &state);
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    #[test]
+    fn recall_sampling_is_evenly_spaced() {
+        let sampled = |rate: f64| (0..100).filter(|&n| recall_sample_due(rate, n)).count();
+        assert_eq!(sampled(0.0), 0);
+        assert_eq!(sampled(1.0), 100);
+        assert_eq!(sampled(0.1), 10);
+        assert!(recall_sample_due(0.5, 1) && !recall_sample_due(0.5, 0));
+    }
+
+    #[test]
+    fn recall_at_counts_the_exact_ids_found() {
+        let ids = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(recall_at(&ids(&["a", "b"]), &ids(&["a", "b"])), Some(1.0));
+        assert_eq!(recall_at(&ids(&["c"]), &ids(&["a", "b"])), Some(0.0));
+        assert_eq!(recall_at(&ids(&["b", "c"]), &ids(&["a", "b"])), Some(0.5));
+        assert_eq!(recall_at(&ids(&["a"]), &ids(&[])), None);
     }
 
     #[test]
@@ -20050,6 +21375,7 @@ mod tests {
             text_filter_ignore_above: None,
             doc_vectors: false,
             posting_blobs_raw: false,
+            posting_blob_shards: None,
             filter_columns: None,
             analysis: None,
             field_index: None,
@@ -20975,6 +22301,157 @@ mod tests {
         assert_eq!(since.get(&NamespaceId("ns".into())), Some(&t0), "still due");
     }
 
+    /// One document through the server's write path (`index_into`).
+    fn write_one(state: &AppState, ns: &NamespaceId, id: &str) {
+        index_into(
+            state,
+            ns,
+            vec![Document {
+                id: DocumentId(id.into()),
+                fields: vec![Field::text("text", "hello")],
+            }],
+        )
+        .unwrap();
+    }
+
+    /// Write path (12-03, `evalruns/repro/write-path`): every write
+    /// registered its namespace in the control store (two INSERTs on
+    /// Postgres) and, having changed nothing, ran a same-version
+    /// compare-and-swap, both under the process-wide controller mutex. A
+    /// namespace is registered once, and a write with nothing to publish
+    /// swaps nothing; one that finds the manifest ahead of its last
+    /// publication still publishes it.
+    #[test]
+    fn small_writes_reach_the_control_store_only_when_something_changed() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let state = test_state();
+        let store =
+            SharedManifestStore::new(Arc::new(Mutex::new(kosha_control::Controller::new())));
+        let (ensures, swaps) = (store.ensures.clone(), store.swaps.clone());
+        *state.controller.lock().unwrap() = Box::new(store);
+        let ns = NamespaceId("t/docs".into());
+        write_one(&state, &ns, "d0");
+        flush_and_publish_namespace(&state, &ns).unwrap();
+        assert!(!state.publication_behind(&ns));
+        let (ensured, swapped) = (ensures.load(SeqCst), swaps.load(SeqCst));
+        assert_eq!(ensured, 1);
+        for id in ["d1", "d2", "d3"] {
+            write_one(&state, &ns, id);
+        }
+        assert_eq!(ensures.load(SeqCst), ensured, "registered again");
+        assert_eq!(
+            swaps.load(SeqCst),
+            swapped,
+            "a write that changed nothing swapped"
+        );
+
+        // A flush another thread cut, not yet published: the next write
+        // publishes it, as before.
+        state.indexer.flush_namespace(&ns).unwrap();
+        assert!(state.publication_behind(&ns));
+        write_one(&state, &ns, "d4");
+        assert!(!state.publication_behind(&ns));
+        assert_eq!(swaps.load(SeqCst), swapped + 1);
+    }
+
+    /// The registration memo forgets a namespace this process deletes: the
+    /// next write registers the new incarnation, as every write used to.
+    #[test]
+    fn a_write_after_a_delete_registers_the_namespace_again() {
+        let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+        let state = test_state();
+        *state.controller.lock().unwrap() = Box::new(SharedManifestStore::new(shared.clone()));
+        let ns = NamespaceId("t/docs".into());
+        write_one(&state, &ns, "d0");
+        flush_and_publish_namespace(&state, &ns).unwrap();
+        assert_eq!(state.registered.lookup(&ns), None);
+        assert!(state.delete_namespace_recorded(&ns, None).is_ok());
+        assert!(!shared.lock().unwrap().has_namespace(&ns));
+        // The write below creates the new incarnation's rows through its
+        // publication anyway; the memo must not claim them meanwhile (a
+        // write that does not publish, or whose publication fails, would
+        // otherwise leave the namespace unregistered).
+        assert!(
+            state.registered.lookup(&ns).is_some(),
+            "the delete left the namespace in the registration memo"
+        );
+        write_one(&state, &ns, "d1");
+        assert!(
+            shared.lock().unwrap().has_namespace(&ns),
+            "a write after the delete left the namespace unregistered"
+        );
+    }
+
+    /// A fenced writer drops the namespace's local state and reloads the
+    /// committed manifest: its memo goes with it, so a write after it
+    /// retakes the lease registers the namespace again.
+    #[test]
+    fn a_fenced_namespace_is_registered_again() {
+        let state = test_state();
+        let ns = NamespaceId("t/docs".into());
+        write_one(&state, &ns, "d0");
+        assert_eq!(state.registered.lookup(&ns), None);
+        {
+            let lock = state.publication_lock(&ns);
+            let _guard = lock.lock().unwrap();
+            state.fence_namespace(&ns, "test");
+        }
+        assert!(state.registered.lookup(&ns).is_some());
+    }
+
+    /// A namespace another process deleted. The delete wins: writes this
+    /// writer acknowledged before it learns of the delete are discarded
+    /// with the deleted incarnation, and a write after it learns starts a
+    /// new incarnation holding only what was written from then on. It
+    /// learns from the deletion record's purge (here of the whole tenant)
+    /// or, without a purge, from a publication that finds no stored
+    /// manifest.
+    #[test]
+    fn a_namespace_another_process_deleted_is_registered_again() {
+        let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+        let writer = test_state();
+        *writer.controller.lock().unwrap() = Box::new(SharedManifestStore::new(shared.clone()));
+        let other = test_state();
+        *other.controller.lock().unwrap() = Box::new(SharedManifestStore::new(shared.clone()));
+        let ns = NamespaceId("t/docs".into());
+        let registered = || shared.lock().unwrap().has_namespace(&ns);
+        let live = || -> Option<u32> {
+            shared
+                .lock()
+                .unwrap()
+                .manifest(&ns)
+                .map(|m| m.segments.iter().map(|e| e.doc_count).sum())
+        };
+        write_one(&writer, &ns, "d0");
+        flush_and_publish_namespace(&writer, &ns).unwrap();
+
+        // Purged here: the next write registers a new incarnation and the
+        // published d0 of the deleted one does not come back.
+        other.delete_namespace_recorded(&ns, None).ok().unwrap();
+        writer.purge_deleted_from_memory("t");
+        write_one(&writer, &ns, "d1");
+        assert!(
+            registered(),
+            "not registered again after the tenant's purge"
+        );
+        flush_and_publish_namespace(&writer, &ns).unwrap();
+        assert_eq!(live(), Some(1), "only d1");
+
+        // Not purged: d2 lands on the deleted incarnation (the memo still
+        // holds), and its publication finds the namespace gone and
+        // discards it. The write after that registers it again.
+        other.delete_namespace_recorded(&ns, None).ok().unwrap();
+        write_one(&writer, &ns, "d2");
+        assert!(!registered(), "the memo still holds without a purge");
+        assert!(flush_and_publish_namespace(&writer, &ns).is_err());
+        assert!(!registered(), "a delete is not undone by a publication");
+        assert_eq!(writer.indexer.pending_doc_count(&ns), 0);
+        write_one(&writer, &ns, "d3");
+        assert!(registered());
+        flush_and_publish_namespace(&writer, &ns).unwrap();
+        assert_eq!(live(), Some(1), "only d3");
+    }
+
     /// Publish wedge (12-03): a publication that failed or was deferred
     /// leaves the namespace's manifest ahead of its last publication with
     /// an empty buffer, and no write may come to publish it again. The
@@ -21559,6 +23036,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
@@ -21769,7 +23247,7 @@ mod tests {
                 &cached,
                 |_| {
                     probes.set(probes.get() + 1);
-                    true
+                    Some(kosha_segment::POSTING_BLOB_SHARDS)
                 },
                 |_| false,
             )
@@ -21807,7 +23285,7 @@ mod tests {
             &posting_files,
             Path::new("/data"),
             &cached,
-            |_| true, // every segment is split-format
+            |_| Some(kosha_segment::POSTING_BLOB_SHARDS), // every segment is split-format
             |path| {
                 stat_calls.set(stat_calls.get() + 1);
                 path.ends_with("postings-01.bin") // only the uncached shard "exists"
@@ -21844,7 +23322,7 @@ mod tests {
             &posting_files,
             Path::new("/data"),
             &cached,
-            |_| true,
+            |_| Some(kosha_segment::POSTING_BLOB_SHARDS),
             |_| false, // nothing is present locally
         );
 
@@ -21854,6 +23332,111 @@ mod tests {
             "an absent, uncached shard must be queued for fetch"
         );
         assert!(newly_confirmed.is_empty());
+    }
+
+    /// A sized segment (fewer shards, per its TOC header) gets the query's
+    /// 256-space shard names translated to its own files: each needed file
+    /// planned once, and none of the names it does not have.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn plan_posting_blob_fetch_names_a_sized_segments_own_shards() {
+        let sized = PathBuf::from("/data/ns/seg-sized");
+        let fixed = PathBuf::from("/data/ns/seg-fixed");
+        let posting_files: Vec<String> = ["postings-01.bin", "postings-05.bin", "postings-ff.bin"]
+            .map(String::from)
+            .to_vec();
+        let (logical_paths, newly_confirmed) = plan_posting_blob_fetch(
+            &[sized.clone(), fixed.clone()],
+            &posting_files,
+            Path::new("/data"),
+            &HashMap::new(),
+            |seg| Some(if seg == sized.as_path() { 4 } else { 256 }),
+            |path| path.ends_with("postings-03.bin"),
+        );
+        assert_eq!(
+            logical_paths,
+            vec![
+                // 0x01 % 4 and 0x05 % 4: one file.
+                ("ns/seg-sized/postings-01.bin".to_string(), 0),
+                ("ns/seg-fixed/postings-01.bin".to_string(), 0),
+                ("ns/seg-fixed/postings-05.bin".to_string(), 0),
+                ("ns/seg-fixed/postings-ff.bin".to_string(), 0),
+            ]
+        );
+        // The header's count is recorded, and 0xff % 4 = 3 is already local.
+        assert_eq!(
+            newly_confirmed,
+            vec![
+                ("ns/seg-sized".to_string(), "shards:4".to_string()),
+                ("ns/seg-sized".to_string(), "postings-03.bin".to_string()),
+            ]
+        );
+    }
+
+    /// Review of #849: a warm repeat of a whole-shard query (read mode
+    /// `whole`, a failed range, a wildcard's all-shard list) on a sized
+    /// segment must be answered by the presence cache, as for a 256-shard
+    /// one: no `inverted.idx` header read, nothing planned, and counted as a
+    /// hit. Before, the cache was checked with the 256-space names, which a
+    /// sized segment never holds, so every repeat re-read the header.
+    #[cfg(feature = "s3")]
+    #[test]
+    fn plan_posting_blob_fetch_answers_a_warm_sized_segment_from_the_cache() {
+        use std::cell::Cell;
+        let seg = PathBuf::from("/data/ns/seg-sized");
+        let segs = std::slice::from_ref(&seg);
+        let all = kosha_segment::all_posting_blob_files();
+        let probes = Cell::new(0);
+        let shard_count = |_: &Path| {
+            probes.set(probes.get() + 1);
+            Some(1)
+        };
+        // Cold: one header read, the one shard fetched.
+        let mut cached = HashMap::new();
+        let (fetch, confirmed) =
+            plan_posting_blob_fetch(segs, &all, Path::new("/data"), &cached, shard_count, |_| {
+                false
+            });
+        assert_eq!(probes.get(), 1);
+        assert_eq!(fetch, vec![("ns/seg-sized/postings-00.bin".to_string(), 0)]);
+        // What `ensure_posting_blobs_local` folds back after the fetch.
+        let set: std::collections::HashSet<String> = confirmed
+            .into_iter()
+            .map(|(_, f)| f)
+            .chain(["postings-00.bin".to_string()])
+            .collect();
+        cached.insert("ns/seg-sized".to_string(), set);
+        // Warm: the full 256-space list and a one-term list both hit.
+        for files in [
+            all.clone(),
+            vec![kosha_segment::posting_blob_file_for_term("w7")],
+        ] {
+            let (fetch, confirmed) = plan_posting_blob_fetch(
+                segs,
+                &files,
+                Path::new("/data"),
+                &cached,
+                shard_count,
+                |_| false,
+            );
+            assert!(fetch.is_empty() && confirmed.is_empty());
+            assert_eq!(probes.get(), 1, "a warm repeat opened inverted.idx");
+            assert_eq!(
+                presence_lookup_counts(segs, &files, Path::new("/data"), &cached, &[], &[]),
+                (1, 0)
+            );
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn shard_count_keys_round_trip() {
+        assert_eq!(shard_count_key(256), None);
+        assert_eq!(cached_shard_count(None), 256);
+        for n in [1, 2, 4, 8, 16, 32, 64, 128] {
+            let set = std::collections::HashSet::from([shard_count_key(n).unwrap()]);
+            assert_eq!(cached_shard_count(Some(&set)), n);
+        }
     }
 
     /// A non-split-format segment must be skipped entirely — no stat calls,
@@ -21912,7 +23495,7 @@ mod tests {
             &posting_files,
             Path::new("/data"),
             &cached,
-            |_| false, // not split-format
+            |_| None, // not split-format
             |_| {
                 stat_calls.set(stat_calls.get() + 1);
                 true
@@ -22166,6 +23749,7 @@ mod tests {
             filter_columns: Default::default(),
             fuzzy_bloom: Default::default(),
             posting_blobs_raw: Default::default(),
+            posting_blob_shards: None,
             vector_fields: Default::default(),
             multi_vectors: Default::default(),
             doc_store_compression: None,
@@ -24129,12 +25713,14 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
         };
         let base_query = kosha_core::SearchQuery {
+            sparse_knn: None,
             query_text: String::new(),
             max_results: 10,
             bm25_params: Default::default(),
@@ -24411,6 +25997,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
@@ -24468,12 +26055,14 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
         };
         let base_query = kosha_core::SearchQuery {
+            sparse_knn: None,
             query_text: String::new(),
             max_results: 10,
             bm25_params: Default::default(),
@@ -27736,6 +29325,7 @@ mod tests {
     #[test]
     fn knn_cache_keys_digest_vectors_and_distinguish_them() {
         let base = kosha_core::SearchQuery {
+            sparse_knn: None,
             query_text: String::new(),
             max_results: 10,
             bm25_params: Default::default(),
@@ -27775,6 +29365,7 @@ mod tests {
                 filter: None,
                 vectors: None,
                 scoring: None,
+                exact: false,
             });
             q
         };
@@ -27882,6 +29473,7 @@ mod tests {
             text_filter_ignore_above: None,
             doc_vectors: false,
             posting_blobs_raw: false,
+            posting_blob_shards: None,
             filter_columns: None,
             analysis: None,
             field_index: None,
@@ -29101,6 +30693,67 @@ mod tests {
             .iter()
             .map(|e| e.segment_id.0.clone())
             .collect()
+    }
+
+    /// A warm hint (#770) makes a namespace this replica never served local,
+    /// and a repeat within the TTL answers 202 without a second pass.
+    #[test]
+    fn warm_hint_makes_a_cold_namespace_local() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["cold"]);
+        let ns = seed_segments(&ingest, "cold", 2);
+        let query = warm_query_replica(&shared);
+        let storage = MirrorStorage::new(&ingest.data_dir, &query.data_dir, &scratch_dir("ws"));
+        let report = query.run_warm_hint(&storage, &ns);
+        assert_eq!(report.trigger, "hint");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!report.warmed.is_empty());
+        for segment in stored_segments(&shared, &ns) {
+            assert!(query.data_dir.join(&ns.0).join(&segment).exists());
+        }
+
+        assert!(query.claim_warm_hint(&ns));
+        assert!(!query.claim_warm_hint(&ns), "within the TTL");
+        let response = route(
+            "POST /v1/namespaces/cold/hint_cache_warm HTTP/1.1\r\n",
+            &HashMap::new(),
+            b"",
+            "test",
+            &query,
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("already_hinted"), "{response}");
+        let missing = route(
+            "POST /v1/namespaces/nope/hint_cache_warm HTTP/1.1\r\n",
+            &HashMap::new(),
+            b"",
+            "test",
+            &query,
+        );
+        assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    /// A hint is claimable again once its TTL passes, and a hint for a
+    /// namespace that does not exist warms nothing and reports why.
+    #[test]
+    fn warm_hint_ttl_and_unknown_namespace() {
+        let shared = shared_store();
+        let mut query = warm_query_replica(&shared);
+        query.warming.hint_ttl = Duration::ZERO;
+        let ns = NamespaceId("test/nope".into());
+        assert!(query.claim_warm_hint(&ns));
+        assert!(query.claim_warm_hint(&ns), "TTL elapsed");
+        let storage =
+            MirrorStorage::new(&scratch_dir("ingest"), &query.data_dir, &scratch_dir("ws"));
+        let report = query.run_warm_hint(&storage, &ns);
+        assert!(report.warmed.is_empty());
+        assert_eq!(query.hint_cache_warm(&ns), warm_run::HintOutcome::NotFound);
+        assert!(
+            report.errors.iter().any(|e| e.contains("test/nope")),
+            "{:?}",
+            report.errors
+        );
     }
 
     /// Acceptance (a): after a compaction publishes, the re-warm poll on a

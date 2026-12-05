@@ -43,7 +43,7 @@ Kosha splits those roles. Segment files in S3 are the only copy that has to surv
 
 ## 60-second quickstart
 
-The published image is [`decoverai/kosha`](https://hub.docker.com/r/decoverai/kosha) (`:latest` and the version, e.g. `:0.6.0`, for releases, `:main` on every merge to `main`). The server refuses to start until it has an API key. This container keeps segments on its own disk and the catalog in memory: stop the container and the data is gone. For a durable self-hosted stack with generated credentials, use [deploy/selfhost](deploy/selfhost/README.md); for engine development, [the development compose file](docs/development.md#local-s3-minio).
+The published image is [`decoverai/kosha`](https://hub.docker.com/r/decoverai/kosha) (`:latest` and the version, e.g. `:0.6.1`, for releases, `:main` on every merge to `main`). The server refuses to start until it has an API key. This container keeps segments on its own disk and the catalog in memory: stop the container and the data is gone. For a durable self-hosted stack with generated credentials, use [deploy/selfhost](deploy/selfhost/README.md); for engine development, [the development compose file](docs/development.md#local-s3-minio).
 
 ```bash
 docker run --rm -p 8080:8080 \
@@ -142,7 +142,7 @@ BM25 (including phrases, fuzzy, per-field boosts, and block-max WAND), filtered 
 
 - A full Elasticsearch Query DSL. `script_score`, `query_string`, nested documents, and a lot of the rest are rejected by the Python client rather than silently dropped. The matrix is [docs/compat/opensearch.md](docs/compat/opensearch.md).
 - gRPC. The proto describes it; HTTP/JSON is the transport that runs.
-- Several analyzer features: synonyms, n-grams, non-English stemmers, full Unicode case folding.
+- Several analyzer features: synonyms, n-grams, full Unicode case folding.
 - A namespace-level centroid index. Each segment still has its own vector postings.
 - The longer list, including rerank and fuzzy limits, is in [docs/reference/features.md](docs/reference/features.md#not-supported-yet).
 

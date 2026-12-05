@@ -95,6 +95,13 @@ pub struct SegmentWriter {
     /// nodes can range-read single terms (#245); recorded as
     /// `Footer::posting_blobs_raw`. See [`posting_blobs_raw`].
     posting_blobs_raw: bool,
+    /// `Some(target)`: size the posting shard count to the segment's
+    /// postings ([`posting_blob_shards_for`], `target` bytes per shard)
+    /// instead of writing 256. See [`posting_shards_sized`].
+    posting_shard_target_bytes: Option<u64>,
+    /// Shards `write_inverted_index` wrote; recorded as
+    /// `Footer::posting_blob_shards` when not 256.
+    posting_blob_shards: usize,
     /// Sorted posting runs spilled so far, oldest (lowest doc_seq) first.
     runs: Vec<PathBuf>,
     /// First I/O error from streaming in `add_document`, which can't return
@@ -267,6 +274,9 @@ impl SegmentWriter {
                 .filter(|&fraction| fraction > 0.0 && fraction < 1.0),
             tier_build_params: Bm25Params::default(),
             posting_blobs_raw: posting_blobs_raw(),
+            posting_shard_target_bytes: posting_shards_sized()
+                .then_some(POSTING_SHARD_TARGET_BYTES),
+            posting_blob_shards: POSTING_BLOB_SHARDS,
             runs: Vec::new(),
             io_error: None,
             finalized: false,
@@ -432,6 +442,22 @@ impl SegmentWriter {
     /// writers use `KOSHA_POSTINGS_RAW_BLOBS`; see [`posting_blobs_raw`].
     pub fn with_raw_posting_blobs(mut self, raw: bool) -> Self {
         self.posting_blobs_raw = raw;
+        self
+    }
+
+    /// Override whether the posting shard count is sized to the segment.
+    /// Production writers use `KOSHA_POSTING_SHARD_LAYOUT`; see
+    /// [`posting_shards_sized`].
+    pub fn with_sized_posting_shards(mut self, sized: bool) -> Self {
+        self.posting_shard_target_bytes = sized.then_some(POSTING_SHARD_TARGET_BYTES);
+        self
+    }
+
+    /// Sized shards with another per-shard target, so tests reach every
+    /// shard count without writing hundreds of MiB.
+    #[cfg(test)]
+    fn with_posting_shard_target_bytes(mut self, target: u64) -> Self {
+        self.posting_shard_target_bytes = Some(target);
         self
     }
 
@@ -786,6 +812,21 @@ impl SegmentWriter {
                             .entry(field.name.clone())
                             .or_default()
                             .push((doc_seq, kosha_core::rank::canonical_geo(lat, lon)));
+                    }
+                }
+                FieldType::SparseVector => {
+                    // Each non-zero dimension is a filter term, so
+                    // `sparse_knn` finds its candidates with a terms
+                    // filter; scoring reads the stored vector.
+                    if let Ok(sparse) =
+                        serde_json::from_str::<kosha_core::SparseVector>(&field.value)
+                    {
+                        let column = self.filter_string.entry(field.name.clone()).or_default();
+                        for (index, value) in sparse.indices.iter().zip(&sparse.values) {
+                            if *value != 0.0 {
+                                column.push((doc_seq, index.to_string()));
+                            }
+                        }
                     }
                 }
                 FieldType::Integer => {
@@ -1325,6 +1366,24 @@ impl SegmentWriter {
         self.term_bloom = Some(build_term_bloom(combined_terms()));
         self.fuzzy_bloom = kosha_core::fuzzy::build_fuzzy_bloom(combined_terms());
 
+        // Postings were streamed into the 256 hash-space build blobs. A
+        // sized segment ([`posting_blob_shards_for`]) concatenates blobs
+        // `b ≡ s (mod shards)`, in ascending `b`, into shard `s`: `base[b]`
+        // is where blob `b` starts inside its shard. With 256 shards every
+        // base is 0 and the layout is the fixed one, byte for byte.
+        let shards = self
+            .posting_shard_target_bytes
+            .map_or(POSTING_BLOB_SHARDS, |target| {
+                shards_for_target(blob_lens.iter().sum(), target)
+            });
+        let mut base = vec![0u64; POSTING_BLOB_SHARDS];
+        let mut shard_lens = vec![0u64; shards];
+        for (blob_id, len) in blob_lens.iter().enumerate() {
+            base[blob_id] = shard_lens[blob_id % shards];
+            shard_lens[blob_id % shards] += len;
+        }
+        self.posting_blob_shards = shards;
+
         let table_len = entries.len() as u64 * SPLIT_INVERTED_TABLE_ENTRY_LEN as u64;
         let pool_base = INVERTED_HEADER_LEN as u64 + table_len;
 
@@ -1332,12 +1391,12 @@ impl SegmentWriter {
         buf.extend_from_slice(&INVERTED_MAGIC.to_le_bytes());
         buf.extend_from_slice(&write_version.to_le_bytes());
         buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(POSTING_BLOB_SHARDS as u32).to_le_bytes());
+        buf.extend_from_slice(&(shards as u32).to_le_bytes());
         for (term_off, term_len, blob_id, p_off, p_len, tier_record) in entries {
             buf.extend_from_slice(&(pool_base + term_off).to_le_bytes());
             buf.extend_from_slice(&term_len.to_le_bytes());
-            buf.extend_from_slice(&blob_id.to_le_bytes());
-            buf.extend_from_slice(&p_off.to_le_bytes());
+            buf.extend_from_slice(&(blob_id % shards as u32).to_le_bytes());
+            buf.extend_from_slice(&(base[blob_id as usize] + p_off).to_le_bytes());
             buf.extend_from_slice(&p_len.to_le_bytes());
             let tier_offset = if fraction.is_some() {
                 u32::try_from(pool_base + pool.len() as u64 + tier_record as u64)
@@ -1366,19 +1425,50 @@ impl SegmentWriter {
             maybe_compress_inverted(&buf)
         };
         self.backend.write("inverted.idx", &encoded_toc)?;
+        let mut written: Vec<Option<PathBuf>> = Vec::with_capacity(POSTING_BLOB_SHARDS);
         for (blob_id, blob) in blobs.into_iter().enumerate() {
-            let Some(blob) = blob else { continue };
-            let file = blob
-                .into_inner()
-                .map_err(|e| KoshaError::Io(e.into_error()))?;
-            drop(file);
-            let raw = build_dir.join(format!("blob-{blob_id}"));
-            let final_path = self.output_dir.join(posting_blob_file_for_id(blob_id));
+            written.push(match blob {
+                Some(blob) => {
+                    let file = blob
+                        .into_inner()
+                        .map_err(|e| KoshaError::Io(e.into_error()))?;
+                    drop(file);
+                    Some(build_dir.join(format!("blob-{blob_id}")))
+                }
+                None => None,
+            });
+        }
+        for (shard, &shard_len) in shard_lens.iter().enumerate() {
+            // Members in ascending blob id, the order `base` assumed. A
+            // shard no term hashed into is not written, as before.
+            let members: Vec<&PathBuf> = written
+                .iter()
+                .skip(shard)
+                .step_by(shards)
+                .flatten()
+                .collect();
+            let raw = match members.as_slice() {
+                [] => continue,
+                [only] => (*only).clone(),
+                _ => {
+                    // Streamed file to file: memory stays one copy buffer.
+                    let joined = build_dir.join(format!("shard-{shard}"));
+                    let mut out = std::io::BufWriter::new(fs::File::create(&joined)?);
+                    for member in &members {
+                        std::io::copy(&mut fs::File::open(member)?, &mut out)?;
+                        fs::remove_file(member)?;
+                    }
+                    out.into_inner()
+                        .map_err(|e| KoshaError::Io(e.into_error()))?;
+                    joined
+                }
+            };
+            let final_path = self.output_dir.join(posting_blob_file_for_id(shard));
             if self.posting_blobs_raw {
                 // Rangeable: the TOC's spans index these exact bytes.
                 fs::rename(&raw, &final_path)?;
             } else {
-                maybe_compress_inverted_file(&raw, &final_path, blob_lens[blob_id])?;
+                maybe_compress_inverted_file(&raw, &final_path, shard_len)?;
             }
         }
         for run in self.runs.drain(..) {
@@ -1754,6 +1844,8 @@ impl SegmentWriter {
             text_filter_ignore_above: self.text_filter_ignore_above,
             doc_vectors: !self.doc_vector_entries.is_empty(),
             posting_blobs_raw: self.posting_blobs_raw,
+            posting_blob_shards: (self.posting_blob_shards != POSTING_BLOB_SHARDS)
+                .then_some(self.posting_blob_shards as u32),
             filter_columns: self.filter_columns_meta.clone(),
             analysis: self.segment_analysis(),
             field_index: self.field_index.then(|| kosha_core::FieldIndex {
@@ -3661,6 +3753,9 @@ mod posting_scan_tests;
 
 #[cfg(test)]
 mod bound_stop_tests;
+
+#[cfg(test)]
+mod posting_shard_tests;
 
 #[cfg(test)]
 mod centroid_codes_tests;
@@ -5985,7 +6080,116 @@ const INVERTED_TABLE_ENTRY_LEN: usize = 24;
 /// term_off u64 + term_len u32 + blob_id u32 + postings_off u64 +
 /// postings_len u32 + reserved u32.
 const SPLIT_INVERTED_TABLE_ENTRY_LEN: usize = 32;
+/// The most `postings-*.bin` shards a segment has, and the count every
+/// segment had before sized shards: a term's shard id in this space is its
+/// hash mod 256 ([`posting_blob_file_for_term`]). A segment with `n`
+/// shards (a power of two, so `n` divides 256) keeps that term in shard
+/// `id % n`; see [`posting_blob_shards_for`].
 pub const POSTING_BLOB_SHARDS: usize = 256;
+
+/// Logical postings bytes a sized writer puts in one shard, at most, on
+/// average (`KOSHA_POSTING_SHARD_LAYOUT=sized`).
+///
+/// Derived from object-store request economics, not from a benchmark: a GET
+/// costs about 30 ms before its first byte plus 20 ms per MiB transferred
+/// (Durner et al., VLDB 2023, §2.3; ~43 MB/s per GET measured on staging,
+/// research K5). Below `30 / 20 = 1.5 MiB` an object's fixed request cost
+/// exceeds its transfer time, so splitting postings further saves less read
+/// time than the extra request (and PUT) costs; above it, a whole-shard read
+/// starts paying more for bytes the query does not need than for the
+/// request. Shards are therefore at most this big on average (a whole-shard
+/// read costs at most twice a minimal GET) and, when a segment has more
+/// than one, at least half of it.
+pub const POSTING_SHARD_TARGET_BYTES: u64 = 3 * 1024 * 1024 / 2;
+
+/// Number of posting shards for a segment whose postings total
+/// `postings_bytes` (logical): the smallest power of two that keeps the
+/// average shard at or under [`POSTING_SHARD_TARGET_BYTES`], capped at
+/// [`POSTING_BLOB_SHARDS`]. Monotone in `postings_bytes`; a power of two so
+/// that it divides 256 and a term's shard follows from its 256-space id
+/// alone. Segments with over `256 × 1.5 MiB = 384 MiB` of postings keep the
+/// fixed 256-shard layout byte for byte.
+pub fn posting_blob_shards_for(postings_bytes: u64) -> usize {
+    shards_for_target(postings_bytes, POSTING_SHARD_TARGET_BYTES)
+}
+
+fn shards_for_target(postings_bytes: u64, target: u64) -> usize {
+    let wanted = postings_bytes.div_ceil(target.max(1));
+    usize::try_from(wanted)
+        .unwrap_or(POSTING_BLOB_SHARDS)
+        .clamp(1, POSTING_BLOB_SHARDS)
+        .next_power_of_two()
+}
+
+/// Whether a split TOC's shard count is one a writer can produce: a power
+/// of two from 1 to [`POSTING_BLOB_SHARDS`].
+fn valid_posting_blob_shards(shards: usize) -> bool {
+    shards.is_power_of_two() && shards <= POSTING_BLOB_SHARDS
+}
+
+/// The files of a segment with `shards` posting shards that hold the terms
+/// whose 256-space shard files are `files` (from
+/// [`posting_blob_file_for_term`] / [`all_posting_blob_files`]): each
+/// `postings-{id}.bin` becomes `postings-{id % shards}.bin`, deduplicated,
+/// in `files` order. Borrowed unchanged for a 256-shard segment. A name
+/// that is not a posting shard is kept as is.
+pub fn segment_posting_blob_files(
+    files: &[String],
+    shards: usize,
+) -> std::borrow::Cow<'_, [String]> {
+    if shards >= POSTING_BLOB_SHARDS || !valid_posting_blob_shards(shards) {
+        return std::borrow::Cow::Borrowed(files);
+    }
+    let mut seen = HashSet::new();
+    std::borrow::Cow::Owned(
+        files
+            .iter()
+            .map(|file| {
+                posting_blob_id_of_file(file)
+                    .map_or_else(|| file.clone(), |id| posting_blob_file_for_id(id % shards))
+            })
+            .filter(|file| seen.insert(file.clone()))
+            .collect(),
+    )
+}
+
+/// The shard id in a `postings-{id:02x}.bin` name.
+fn posting_blob_id_of_file(file: &str) -> Option<usize> {
+    let hex = file.strip_prefix("postings-")?.strip_suffix(".bin")?;
+    (hex.len() == 2)
+        .then(|| usize::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
+/// `KOSHA_POSTING_SHARD_LAYOUT`: `sized` makes every `SegmentWriter`
+/// (flush, compaction, `kosha-build-segments`) choose its posting shard
+/// count with [`posting_blob_shards_for`]; `fixed` (default) writes 256
+/// shards as every release before it. Readers of this release read both.
+/// Readers before it reject a sized segment's TOC (`unsupported shard
+/// count`: every search that reads the segment fails), so turn `sized`
+/// on only once every pod reads it. One-way for the server version:
+/// `fixed` stops new sized segments but nothing rewrites the existing ones
+/// (`scripts/sized_posting_segments.py` lists them). Read once.
+fn posting_shards_sized() -> bool {
+    static SIZED: OnceLock<bool> = OnceLock::new();
+    *SIZED.get_or_init(|| {
+        match std::env::var("KOSHA_POSTING_SHARD_LAYOUT")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") | Some("fixed") => false,
+            Some("sized") => true,
+            Some(other) => {
+                eprintln!(
+                    "WARN: KOSHA_POSTING_SHARD_LAYOUT={other} not supported (accepted: fixed, \
+                     sized) — writing fixed 256-shard postings"
+                );
+                false
+            }
+        }
+    })
+}
 
 /// Experimental split TOC with separate head and tail spans using v5 encoding.
 pub const TIERED_SPLIT_INVERTED_VERSION: u32 = 8;
@@ -6253,18 +6457,37 @@ pub fn postings_section_stats(segment_dir: &Path) -> Result<PostingsSectionStats
 }
 
 pub fn inverted_uses_posting_blobs(segment_dir: &Path) -> bool {
-    let Some(header) = read_inverted_header(&segment_dir.join("inverted.idx")) else {
-        return false;
-    };
+    split_inverted_header(segment_dir).is_some()
+}
+
+/// The local `inverted.idx` header when it is a split TOC.
+fn split_inverted_header(segment_dir: &Path) -> Option<[u8; INVERTED_HEADER_LEN]> {
+    let header = read_inverted_header(&segment_dir.join("inverted.idx"))?;
     if header[0..4] != INVERTED_MAGIC.to_le_bytes() {
-        return false;
+        return None;
     }
     let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
     // Delegates to the one canonical predicate — a version list that
     // drifts between this hydration gate and the reader is exactly the
     // PR #83 silent-zero-hits bug (cold reads skip posting-blob hydration
     // and score nothing).
-    is_split_inverted_version(version)
+    is_split_inverted_version(version).then_some(header)
+}
+
+/// The posting shard count in a local split segment's `inverted.idx`
+/// header (the count its reader validates every term's shard against), or
+/// `None` when the segment has no shards (not split, no local TOC). Reads
+/// only the header, like [`inverted_uses_posting_blobs`]. A count no writer
+/// produces reads as 256, so the reader, not hydration, reports the
+/// corruption.
+pub fn posting_blob_shard_count(segment_dir: &Path) -> Option<usize> {
+    let header = split_inverted_header(segment_dir)?;
+    let shards = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+    Some(if valid_posting_blob_shards(shards) {
+        shards
+    } else {
+        POSTING_BLOB_SHARDS
+    })
 }
 
 /// First [`INVERTED_HEADER_LEN`] bytes of the *logical* (uncompressed)
@@ -6369,6 +6592,8 @@ struct TierTerm {
 enum BlobSource {
     /// The whole shard (logical, decompressed bytes).
     Whole(Vec<u8>),
+    /// The whole local file of a raw shard, read one span at a time.
+    File(fs::File),
     /// Only fetched spans of a raw shard are local.
     Spans(span_cache::SpanIndex),
 }
@@ -6381,6 +6606,18 @@ impl BlobSource {
         let end = off.checked_add(len)?;
         match self {
             Self::Whole(blob) => blob.get(off..end).map(std::borrow::Cow::Borrowed),
+            Self::File(file) => {
+                // Bounds first, as `Whole` does: a corrupt span must not
+                // size an allocation.
+                if file.metadata().ok()?.len() < end as u64 {
+                    return None;
+                }
+                let mut file: &fs::File = file;
+                file.seek(SeekFrom::Start(off as u64)).ok()?;
+                let mut bytes = vec![0; len];
+                file.read_exact(&mut bytes).ok()?;
+                Some(std::borrow::Cow::Owned(bytes))
+            }
             Self::Spans(index) => index
                 .read(off as u64, end as u64)
                 .map(std::borrow::Cow::Owned),
@@ -7669,8 +7906,10 @@ impl SplitInvertedIndex {
             _ => return Err(corrupt(&format!("unsupported version {version}"))),
         };
         let term_count = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        // 256 (fixed layout) or a sized power of two below it; every entry's
+        // blob id is checked against it below.
         let shard_count = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-        if shard_count != POSTING_BLOB_SHARDS {
+        if !valid_posting_blob_shards(shard_count) {
             return Err(corrupt(&format!("unsupported shard count {shard_count}")));
         }
         let table_end = INVERTED_HEADER_LEN
@@ -7704,7 +7943,7 @@ impl SplitInvertedIndex {
         };
         for i in 0..term_count {
             let (term_off, term_len, blob_id, _, _) = index.raw_entry(i);
-            if blob_id >= POSTING_BLOB_SHARDS {
+            if blob_id >= shard_count {
                 return Err(corrupt(&format!("table entry {i} has invalid blob id")));
             }
             let Some(term_end) = term_off
@@ -8033,12 +8272,34 @@ impl SplitInvertedIndex {
         read_inverted_payload(raw).ok()
     }
 
+    /// The whole local shard file, when there is one. A raw shard
+    /// (`posting_spans`) is opened, not read: its stored bytes are the
+    /// logical layout, so each term is a positioned read of its own span and
+    /// a query never copies a whole shard to read a few terms, however big
+    /// a sized shard is. A possibly compressed shard is read and decoded
+    /// whole, as before.
+    fn whole_posting_blob(&self, blob_id: usize) -> Option<BlobSource> {
+        if self.posting_spans {
+            let mut file =
+                fs::File::open(self.segment_dir.join(posting_blob_file_for_id(blob_id))).ok()?;
+            // Readers have always unwrapped a KIZC-wrapped shard whatever
+            // the footer says; such a file still goes the whole-read way.
+            let mut magic = [0u8; 4];
+            let wrapped = file.read_exact(&mut magic).is_ok()
+                && magic == COMPRESSED_INVERTED_MAGIC.to_le_bytes();
+            if !wrapped {
+                return Some(BlobSource::File(file));
+            }
+        }
+        self.read_posting_blob(blob_id).map(BlobSource::Whole)
+    }
+
     /// The shard as a [`BlobSource`]: the whole local file when there is
     /// one (it always wins), otherwise — raw-shard segments only — the
     /// spans cached for it. `None` when neither exists.
     fn open_posting_blob(&self, blob_id: usize) -> Option<BlobSource> {
-        if let Some(blob) = self.read_posting_blob(blob_id) {
-            return Some(BlobSource::Whole(blob));
+        if let Some(blob) = self.whole_posting_blob(blob_id) {
+            return Some(blob);
         }
         if !self.posting_spans {
             return None;
@@ -8048,7 +8309,7 @@ impl SplitInvertedIndex {
         if spans.is_empty() {
             // A promotion may have landed the whole shard and dropped the
             // spans between the two looks.
-            return self.read_posting_blob(blob_id).map(BlobSource::Whole);
+            return self.whole_posting_blob(blob_id);
         }
         Some(BlobSource::Spans(spans))
     }
@@ -8069,9 +8330,9 @@ impl SplitInvertedIndex {
         if !matches!(blob, BlobSource::Spans(_)) {
             return None;
         }
-        let whole = self.read_posting_blob(blob_id)?;
-        let end = off.checked_add(len).filter(|&e| e <= whole.len())?;
-        Some(std::borrow::Cow::Owned(whole[off..end].to_vec()))
+        self.whole_posting_blob(blob_id)?
+            .term_bytes(off, len)
+            .map(|bytes| std::borrow::Cow::Owned(bytes.into_owned()))
     }
 }
 
@@ -10463,6 +10724,21 @@ impl SegmentReader {
         let dv = Arc::new(dv);
         *cached = Some(Arc::clone(&dv));
         Ok(dv)
+    }
+
+    /// `doc_seq`'s stored `field` vector from the vector sidecar: a query
+    /// vector for a recall check (#805). `None` when the segment stores
+    /// vectors inline or the document has none for `field`.
+    pub fn stored_vector(&self, field: &str, doc_seq: u32) -> Result<Option<Vec<f32>>, KoshaError> {
+        if !self.footer.doc_vectors || doc_seq >= self.doc_count() {
+            return Ok(None);
+        }
+        let dv = self.doc_vectors()?;
+        Ok(dv
+            .vectors_for(doc_seq)?
+            .into_iter()
+            .find(|(name, _)| *name == field)
+            .map(|(_, vector)| vector))
     }
 
     /// The sidecar header if it is available locally (whole file or cached
@@ -14301,6 +14577,7 @@ fn parse_one_doc_record(cursor: &mut &[u8], doc_seq: u32) -> Result<DocRecord, K
             5 => FieldType::Boolean,
             6 => FieldType::Vector,
             7 => FieldType::GeoPoint,
+            8 => FieldType::SparseVector,
             _ => FieldType::Text,
         };
         let val_len = u64_of(cursor);

@@ -66,6 +66,10 @@ pub mod meter {
     /// hour (id `vectors/<namespace>/<hour>`). Read from each segment's
     /// footer once per segment, never per snapshot.
     pub const VECTOR_DIMENSIONS: &str = "vector_dimensions";
+    /// [`STORED_BYTES`] times the namespace's pinned replicas (G31,
+    /// #808), in the same hourly event: summed over hours it is pinned
+    /// byte-hours. Absent for an unpinned namespace.
+    pub const PINNED_BYTES: &str = "pinned_bytes";
 }
 
 /// One hour in milliseconds: the bucket width of [`UsageStore::hourly`].
@@ -535,7 +539,6 @@ pub use pg::PgUsageStore;
 mod pg {
     use super::{UsageBucket, UsageEvent, UsageGauge, UsageStore, HOUR_MS};
     use kosha_core::KoshaError;
-    use std::time::Duration;
 
     /// Meter rows per `INSERT`. Six array parameters per statement whatever
     /// the batch size, so this only bounds the statement's memory.
@@ -554,34 +557,24 @@ mod pg {
         u64::try_from(value).unwrap_or(0)
     }
 
-    /// `kosha.usage_events` (migration 005) behind its own small pool, like
-    /// the writer-lease store: usage writes must not wait behind manifest
-    /// traffic, nor the other way round.
+    /// `kosha.usage_events` (migration 005), on the process's shared pool
+    /// (`pg_pool`) but outside `AppState::controller`'s mutex: usage writes
+    /// never wait for the mutex manifest traffic holds, nor the other way
+    /// round.
     pub struct PgUsageStore {
-        pool: sqlx::PgPool,
-        rt: tokio::runtime::Runtime,
+        pg: std::sync::Arc<crate::pg_pool::PgPools>,
     }
 
     impl PgUsageStore {
-        /// A store that connects on first use, so a Postgres outage at boot
-        /// delays usage delivery (events wait in the pod's spool) instead
-        /// of failing startup. Assumes `kosha.usage_events` exists:
-        /// `PgStore::new` applies migration 005 at startup.
+        /// A store on the process's shared pool (`pg_pool`), which
+        /// connects on first use, so a Postgres outage at boot delays usage
+        /// delivery (events wait in the pod's spool) instead of failing
+        /// startup. Assumes `kosha.usage_events` exists: `PgStore::new`
+        /// applies migration 005 at startup.
         pub fn new(database_url: &str) -> Result<Self, String> {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
-            let pool = {
-                let _guard = rt.enter();
-                crate::postgres::writer_pool_options()
-                    .max_connections(2)
-                    .acquire_timeout(Duration::from_secs(5))
-                    .connect_lazy(database_url)
-                    .map_err(|e| format!("invalid postgres url: {e}"))?
-            };
-            Ok(Self { pool, rt })
+            Ok(Self {
+                pg: crate::pg_pool::shared(database_url)?,
+            })
         }
     }
 
@@ -594,10 +587,10 @@ mod pg {
             if rows.is_empty() {
                 return Ok(0);
             }
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 // One transaction: a batch is stored whole or not at all,
                 // so the caller can retry it as a unit.
-                let mut tx = self.pool.begin().await.map_err(control_plane_error)?;
+                let mut tx = self.pg.pool.begin().await.map_err(control_plane_error)?;
                 let mut stored = 0;
                 for chunk in rows.chunks(INSERT_CHUNK_ROWS) {
                     let ids: Vec<&str> = chunk.iter().map(|(e, _, _)| e.id.as_str()).collect();
@@ -637,7 +630,7 @@ mod pg {
             from_ms: u64,
             to_ms: u64,
         ) -> Result<Vec<UsageBucket>, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let rows: Vec<(String, String, i64, String, i64)> = sqlx::query_as(
                     "SELECT tenant_id, namespace, occurred_at_ms / $4 AS hour, meter, \
                             LEAST(SUM(quantity), 9223372036854775807)::bigint \
@@ -651,7 +644,7 @@ mod pg {
                 .bind(to_i64(to_ms))
                 .bind(tenant)
                 .bind(to_i64(HOUR_MS))
-                .fetch_all(&self.pool)
+                .fetch_all(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(rows
@@ -674,7 +667,7 @@ mod pg {
             from_ms: u64,
             to_ms: u64,
         ) -> Result<Vec<UsageGauge>, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let rows: Vec<(String, String, i64)> = sqlx::query_as(
                     "SELECT DISTINCT ON (tenant_id, namespace) tenant_id, namespace, quantity \
                      FROM kosha.usage_events \
@@ -686,7 +679,7 @@ mod pg {
                 .bind(to_i64(from_ms))
                 .bind(to_i64(to_ms))
                 .bind(tenant)
-                .fetch_all(&self.pool)
+                .fetch_all(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(rows

@@ -166,6 +166,7 @@ fn run(trigger_bp: Option<u32>, queries: &[Vec<f32>]) -> Vec<Cycle> {
                 filter: None,
                 scoring: None,
                 vectors: None,
+                exact: false,
             });
             let (r, stats) = searcher
                 .search_with_stats(&ns, &manifest, &query, Some(&manifest.tombstones))

@@ -4,7 +4,9 @@
 //! (`usage::PipelineStats`, `billing::BillingStats`); the collectors here
 //! read them at scrape time, so recording costs nothing more than it did.
 //! They are registered only on a pod where metering or billing is on, so
-//! the families are absent elsewhere. Documented in `docs/metrics.md`.
+//! the families are absent elsewhere. Also this process's Postgres
+//! connections (`kosha_control::pg_pool`), read from the pools at scrape
+//! time. Documented in `docs/metrics.md`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -29,6 +31,8 @@ pub(crate) fn server_metrics(usage: Option<&UsageMeter>, billing: Option<&Billin
     if let Some(billing) = billing {
         metrics.register_collector(Box::new(BillingCollector(Arc::clone(&billing.stats))));
     }
+    #[cfg(feature = "postgres")]
+    metrics.register_collector(Box::new(PostgresCollector));
     metrics
 }
 
@@ -239,6 +243,48 @@ impl Collector for BillingCollector {
     }
 }
 
+/// This process's Postgres connections, by pool. Absent until a Postgres
+/// store is open.
+#[cfg(feature = "postgres")]
+#[derive(Debug)]
+pub(crate) struct PostgresCollector;
+
+#[cfg(feature = "postgres")]
+impl Collector for PostgresCollector {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        let Some(pools) = kosha_control::pg_pool::connection_stats() else {
+            return Ok(());
+        };
+        let names = kosha_control::pg_pool::POOL_NAMES;
+        let mut family = encoder.encode_descriptor(
+            "kosha_postgres_connections",
+            "Open Postgres connections of this process, by pool (general: every store; \
+             leases: reserved for writer leases; hydration: reserved for hydration \
+             leases) and state (in_use or idle).",
+            None,
+            MetricType::Gauge,
+        )?;
+        for (pool, stats) in names.iter().zip(&pools) {
+            for (state, value) in [("in_use", stats.in_use), ("idle", stats.idle)] {
+                let labels = [("pool", *pool), ("state", state)];
+                ConstGauge::new(value as i64).encode(family.encode_family(&labels)?)?;
+            }
+        }
+        let mut family = encoder.encode_descriptor(
+            "kosha_postgres_connections_max",
+            "Most Postgres connections each pool of this process may open \
+             (KOSHA_PG_MAX_CONNECTIONS for general).",
+            None,
+            MetricType::Gauge,
+        )?;
+        for (pool, stats) in names.iter().zip(&pools) {
+            let labels = [("pool", *pool)];
+            ConstGauge::new(stats.max as i64).encode(family.encode_family(&labels)?)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +336,42 @@ mod tests {
                 assert!(
                     doc.contains(&sample.name),
                     "{} is not in docs/metrics.md",
+                    sample.name
+                );
+            }
+        }
+    }
+
+    /// The connection families render once a Postgres store is open, show
+    /// both pools' limits, and are documented. A lazily opened store holds
+    /// no connection, so no database is needed.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn postgres_connections_render_per_pool() {
+        let _store =
+            kosha_control::usage::PgUsageStore::new("postgres://k:x@127.0.0.1:1/metrics-test")
+                .unwrap();
+        let mut metrics = Metrics::default();
+        metrics.register_collector(Box::new(PostgresCollector));
+        let samples = parse_exposition(&metrics.render(&Scrape::default())).unwrap();
+        let get = |name: &str, labels: &[(&str, &str)]| value(&samples, name, labels);
+        // Other tests of this binary may hold pools too: at least ours.
+        let general = get("kosha_postgres_connections_max", &[("pool", "general")]).unwrap();
+        assert!(general >= f64::from(kosha_control::pg_pool::DEFAULT_MAX_CONNECTIONS));
+        let leases = get("kosha_postgres_connections_max", &[("pool", "leases")]).unwrap();
+        assert!(leases >= f64::from(kosha_control::pg_pool::LEASE_CONNECTIONS));
+        for pool in kosha_control::pg_pool::POOL_NAMES {
+            for state in ["in_use", "idle"] {
+                let labels = [("pool", pool), ("state", state)];
+                assert!(get("kosha_postgres_connections", &labels).is_some());
+            }
+        }
+        let doc = include_str!("../../../docs/metrics.md");
+        for sample in &samples {
+            if sample.name.starts_with("kosha_postgres_") {
+                assert!(
+                    doc.contains(&sample.name),
+                    "{} is undocumented",
                     sample.name
                 );
             }

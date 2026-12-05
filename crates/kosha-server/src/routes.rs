@@ -173,6 +173,18 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     public(
         "POST",
+        "/v1/namespaces/{namespace}/hint_cache_warm",
+        "KoshaService_HintCacheWarm",
+        Read,
+    ),
+    public(
+        "POST",
+        "/v1/namespaces/{namespace}/_debug/recall",
+        "KoshaService_DebugRecall",
+        Search,
+    ),
+    public(
+        "POST",
         "/v1/namespaces/{namespace}/schema",
         "KoshaService_PutNamespaceSchema",
         Write,
@@ -181,6 +193,18 @@ pub(crate) static ROUTES: &[Route] = &[
         "GET",
         "/v1/namespaces/{namespace}/schema",
         "KoshaService_GetNamespaceSchema",
+        Read,
+    ),
+    public(
+        "POST",
+        "/v1/namespaces/{namespace}/metadata",
+        "KoshaService_PutNamespaceMetadata",
+        Write,
+    ),
+    public(
+        "GET",
+        "/v1/namespaces/{namespace}/metadata",
+        "KoshaService_GetNamespaceMetadata",
         Read,
     ),
     public(
@@ -708,8 +732,20 @@ mod tests {
         ("POST /v1/namespaces/docs/flush HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/delete HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/stats HTTP/1.1", false, false),
+        (
+            "POST /v1/namespaces/docs/hint_cache_warm HTTP/1.1",
+            false,
+            false,
+        ),
+        (
+            "POST /v1/namespaces/docs/_debug/recall HTTP/1.1",
+            false,
+            true,
+        ),
         ("POST /v1/namespaces/docs/schema HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/schema HTTP/1.1", false, false),
+        ("POST /v1/namespaces/docs/metadata HTTP/1.1", true, false),
+        ("GET /v1/namespaces/docs/metadata HTTP/1.1", false, false),
         ("POST /v1/namespaces/docs/shards HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/branch HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/branches HTTP/1.1", false, false),

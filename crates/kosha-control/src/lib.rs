@@ -40,6 +40,9 @@ pub use api_key_store::{
 };
 
 #[cfg(feature = "postgres")]
+pub mod pg_pool;
+
+#[cfg(feature = "postgres")]
 mod postgres;
 
 #[cfg(feature = "postgres")]
@@ -377,6 +380,7 @@ impl Controller {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             branch: None,
             retired: Default::default(),
@@ -821,6 +825,7 @@ mod tests {
             wal_origin: Some("writer-a".into()),
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
@@ -991,6 +996,7 @@ mod tests {
                 wal_origin: None,
                 tombstones: Default::default(),
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 branch: None,
                 schema: None,
                 retired: Default::default(),
@@ -1014,6 +1020,7 @@ mod tests {
                 wal_origin: None,
                 tombstones: Default::default(),
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 branch: None,
                 schema: None,
                 retired: Default::default(),
@@ -1046,6 +1053,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
@@ -1070,6 +1078,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),

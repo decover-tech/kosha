@@ -16,15 +16,16 @@ use std::time::Duration;
 
 /// Postgres-backed store.
 ///
-/// Wraps an async `sqlx` pool behind a long-lived multi-thread Tokio runtime.
-/// Creating a fresh current-thread runtime per call is unsafe with sqlx: the
-/// pool's connections are tied to the runtime that created them, and dropping
-/// that runtime causes subsequent acquires to hang until `acquire_timeout`
-/// ("pool timed out while waiting for an open connection").
+/// Wraps the process's shared `sqlx` pool (`pg_pool`) behind its long-lived
+/// multi-thread Tokio runtime. Creating a fresh current-thread runtime per
+/// call is unsafe with sqlx: the pool's connections are tied to the runtime
+/// that created them, and dropping that runtime causes subsequent acquires
+/// to hang until `acquire_timeout` ("pool timed out while waiting for an
+/// open connection"). Every `PgStore` of one database URL in a process,
+/// clones or not, shares one pool.
 #[derive(Clone)]
 pub struct PgStore {
-    pool: sqlx::PgPool,
-    rt: std::sync::Arc<tokio::runtime::Runtime>,
+    pg: std::sync::Arc<crate::pg_pool::PgPools>,
 }
 
 /// JSON-serialisable segment entry stored inside the manifest text column.
@@ -36,11 +37,17 @@ struct SegmentEntry {
     footer: Option<Footer>,
 }
 
+/// Why [`PgStore::open`] failed: no connection, or anything after it.
+enum OpenError {
+    Connect(sqlx::Error),
+    Other(String),
+}
+
 fn control_plane_error(e: sqlx::Error) -> KoshaError {
     KoshaError::ControlPlane(e.to_string())
 }
 
-async fn is_writable(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+pub(crate) async fn is_writable(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only') = 'off'",
     )
@@ -123,6 +130,7 @@ fn decode_manifest(version: u64, segments_json: &str) -> Option<Manifest> {
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         branch: None,
         schema: None,
         retired: Default::default(),
@@ -482,46 +490,56 @@ async fn delete_namespace_rows(
 }
 
 impl PgStore {
-    /// Create a new Postgres-backed store.
+    /// Create a new Postgres-backed store on the process's shared pool for
+    /// `database_url` (see `pg_pool`).
     ///
-    /// Runs the schema migration on construction.
+    /// Runs the schema migration on construction. Fails, as before the pool
+    /// was shared, when no connection can be opened.
     pub fn new(database_url: &str) -> Result<Self, String> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
+        Self::open(database_url).map_err(|e| match e {
+            OpenError::Connect(e) => format!("failed to connect to postgres: {e}"),
+            OpenError::Other(e) => e,
+        })
+    }
 
-        let pool = rt
-            .block_on(
-                writer_pool_options()
-                    .max_connections(5)
-                    .acquire_timeout(Duration::from_secs(10))
-                    .connect(database_url),
-            )
-            .map_err(|e| format!("failed to connect to postgres: {e}"))?;
+    fn open(database_url: &str) -> Result<Self, OpenError> {
+        let pg = crate::pg_pool::shared(database_url).map_err(OpenError::Other)?;
+        let pool = &pg.pool;
+        // The pool opens connections on first use: open one now, so a
+        // store that cannot connect fails here. It is back in the pool for
+        // the migrations.
+        pg.rt
+            .block_on(crate::pg_pool::open(pool, 1))
+            .map_err(OpenError::Connect)?;
 
         // Run migrations inline (no external migrator dependency), serialized
-        // across processes by an advisory lock (#330).
-        rt.block_on(run_migrations(&pool))?;
+        // across processes by an advisory lock (#330), and within this one
+        // by `migrations`, so stores built at once do not each hold a
+        // connection of the shared pool while waiting for that lock.
+        {
+            let _one_at_a_time = pg.migrations.lock().unwrap_or_else(|e| e.into_inner());
+            pg.rt
+                .block_on(run_migrations(pool))
+                .map_err(OpenError::Other)?;
+        }
         // The migrations cannot fix ownership (002 is the admin's); say so
         // now if a table is out of this role's reach.
         // A pod builds several stores on one database: once is enough.
         static CHECKED: std::sync::Once = std::sync::Once::new();
-        CHECKED.call_once(|| rt.block_on(warn_about_unusable_relations(&pool)));
+        CHECKED.call_once(|| pg.rt.block_on(warn_about_unusable_relations(pool)));
 
-        Ok(Self {
-            pool,
-            rt: std::sync::Arc::new(rt),
-        })
+        Ok(Self { pg })
     }
 
     /// The tables and sequences of schema `kosha` this store's role cannot
     /// fully use (see [`UNUSABLE_RELATIONS_SQL`]). Empty on a healthy
     /// instance.
     pub fn unusable_relations(&self) -> Result<Vec<String>, String> {
-        self.rt
-            .block_on(sqlx::query_scalar::<_, String>(UNUSABLE_RELATIONS_SQL).fetch_all(&self.pool))
+        self.pg
+            .rt
+            .block_on(
+                sqlx::query_scalar::<_, String>(UNUSABLE_RELATIONS_SQL).fetch_all(&self.pg.pool),
+            )
             .map_err(|e| format!("privilege check failed: {e}"))
     }
 
@@ -566,35 +584,96 @@ impl PgStore {
     /// about a *genuinely* unreachable Postgres (see
     /// `main.rs`'s control-plane init, which now treats that as fatal
     /// rather than silently degrading).
+    ///
+    /// A Postgres that answers but has no free connection slot (every slot
+    /// taken, a `CONNECTION LIMIT` reached, starting up, or a read-only
+    /// endpoint mid-failover) is not counted against those attempts: it is
+    /// waited for, with backoff capped at 5 s, until
+    /// `KOSHA_POSTGRES_BUSY_WAIT_SECS` after this process first waited
+    /// (`pg_pool::busy_deadline`). The caller has not bound its listener
+    /// yet, so the pod stays not ready meanwhile, and it starts within
+    /// seconds of a slot freeing instead of after its restart back-off.
     pub fn connect_with_retry(database_url: &str) -> Result<Self, String> {
-        let mut backoffs = Self::connect_retry_backoff_schedule().into_iter();
-        let mut last_err = String::new();
-        for attempt in 1..=Self::CONNECT_MAX_ATTEMPTS {
-            match Self::new(database_url) {
+        Self::connect_patiently(database_url, Self::CONNECT_MAX_ATTEMPTS)
+    }
+
+    /// `new`, waiting while Postgres is busy as [`Self::connect_with_retry`]
+    /// does, but making one attempt when it is down. For a first connection
+    /// whose failure the caller tolerates (the API-key load at startup).
+    pub fn connect_waiting_for_slots(database_url: &str) -> Result<Self, String> {
+        Self::connect_patiently(database_url, 1)
+    }
+
+    fn connect_patiently(database_url: &str, attempts: u32) -> Result<Self, String> {
+        let mut backoffs = Self::connect_retry_backoff_schedule()
+            .into_iter()
+            .take(attempts.saturating_sub(1) as usize);
+        let mut busy_delay = Duration::from_millis(500);
+        let mut failures = 0u32;
+        loop {
+            let (error, busy) = match Self::open(database_url) {
                 Ok(store) => return Ok(store),
-                Err(e) => {
-                    last_err = e;
-                    if let Some(delay) = backoffs.next() {
-                        eprintln!(
-                            "WARN: postgres connect failed (attempt {attempt}/{}): {last_err}; \
-                             retrying in {delay:?}",
-                            Self::CONNECT_MAX_ATTEMPTS
-                        );
-                        std::thread::sleep(delay);
-                    }
+                Err(OpenError::Other(e)) => (e, None),
+                Err(OpenError::Connect(e)) => {
+                    let busy = match &e {
+                        // The pool retries refused connections and full
+                        // servers alike until it times out; ask directly.
+                        sqlx::Error::PoolTimedOut => Self::busy_reason(database_url),
+                        _ => None,
+                    };
+                    (format!("failed to connect to postgres: {e}"), busy)
                 }
+            };
+            if let Some(reason) = busy {
+                let deadline = crate::pg_pool::busy_deadline()?;
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(format!(
+                        "{error} (Postgres is reachable but has no connection for this \
+                         process: {reason}; stopped waiting after {}s)",
+                        crate::pg_pool::BUSY_WAIT_ENV
+                    ));
+                }
+                let delay = busy_delay.min(left);
+                eprintln!(
+                    "WARN: postgres is reachable but has no connection for this process \
+                     ({reason}); not ready, retrying in {delay:?} for up to {left:.0?} more \
+                     ({}): {error}",
+                    crate::pg_pool::BUSY_WAIT_ENV
+                );
+                std::thread::sleep(delay);
+                busy_delay = (busy_delay * 2).min(Duration::from_secs(5));
+                continue;
             }
+            failures += 1;
+            let Some(delay) = backoffs.next() else {
+                return Err(error);
+            };
+            eprintln!(
+                "WARN: postgres connect failed (attempt {failures}/{attempts}): {error}; \
+                 retrying in {delay:?}"
+            );
+            std::thread::sleep(delay);
         }
-        Err(last_err)
+    }
+
+    /// Why the pool timed out, when the reason is one that waiting cures
+    /// (`pg_pool::diagnose`); `None` when Postgres is down.
+    fn busy_reason(database_url: &str) -> Option<String> {
+        let pg = crate::pg_pool::shared(database_url).ok()?;
+        match crate::pg_pool::diagnose(database_url, &pg.rt) {
+            crate::pg_pool::Unavailable::Busy(reason) => Some(reason),
+            crate::pg_pool::Unavailable::Down(_) => None,
+        }
     }
 
     /// Delete every API key of a tenant, revoked ones included (tenant
     /// deletion, #347). Returns how many rows went.
     pub fn delete_api_keys(&self, tenant_id: &str) -> Result<u64, KoshaError> {
-        self.rt.block_on(async {
+        self.pg.rt.block_on(async {
             sqlx::query("DELETE FROM kosha.api_keys WHERE tenant_id = $1")
                 .bind(tenant_id)
-                .execute(&self.pool)
+                .execute(&self.pg.pool)
                 .await
                 .map(|done| done.rows_affected())
                 .map_err(control_plane_error)
@@ -604,15 +683,16 @@ impl PgStore {
 
 impl ControlStore for PgStore {
     fn check_writable(&self) -> Result<(), KoshaError> {
-        self.rt
-            .block_on(crate::writer_lease::check_writable(&self.pool))
+        self.pg
+            .rt
+            .block_on(crate::writer_lease::check_writable(&self.pg.pool))
     }
 
     fn create_namespace(&mut self, id: NamespaceId) -> Result<(), KoshaError> {
         let id_str = id.0.clone();
-        self.rt.block_on(async {
+        self.pg.rt.block_on(async {
             let io_error = |e: sqlx::Error| KoshaError::NotFound(e.to_string());
-            let mut tx = self.pool.begin().await.map_err(io_error)?;
+            let mut tx = self.pg.pool.begin().await.map_err(io_error)?;
             let inserted =
                 sqlx::query("INSERT INTO kosha.namespaces (id) VALUES ($1) ON CONFLICT DO NOTHING")
                     .bind(&id_str)
@@ -633,28 +713,39 @@ impl ControlStore for PgStore {
     }
 
     fn ensure_namespace(&mut self, id: NamespaceId) {
-        let id_str = id.0.clone();
-        self.rt.block_on(async {
-            let _ =
+        if let Err(error) = self.try_ensure_namespace(id.clone()) {
+            eprintln!(
+                "WARN: registering namespace {} in the control store failed: {error}",
+                id.0
+            );
+        }
+    }
+
+    fn try_ensure_namespace(&mut self, id: NamespaceId) -> Result<bool, KoshaError> {
+        let id_str = id.0;
+        self.pg.rt.block_on(async {
+            let inserted =
                 sqlx::query("INSERT INTO kosha.namespaces (id) VALUES ($1) ON CONFLICT DO NOTHING")
                     .bind(&id_str)
-                    .execute(&self.pool)
-                    .await;
-
-            let _ = sqlx::query(INSERT_INITIAL_MANIFEST)
+                    .execute(&self.pg.pool)
+                    .await
+                    .map_err(control_plane_error)?;
+            sqlx::query(INSERT_INITIAL_MANIFEST)
                 .bind(&id_str)
-                .execute(&self.pool)
-                .await;
-        });
+                .execute(&self.pg.pool)
+                .await
+                .map_err(control_plane_error)?;
+            Ok(inserted.rows_affected() > 0)
+        })
     }
 
     fn has_namespace(&self, id: &NamespaceId) -> bool {
         let id_str = id.0.clone();
-        self.rt.block_on(async {
+        self.pg.rt.block_on(async {
             let row: Option<(i64,)> =
                 sqlx::query_as("SELECT COUNT(*) FROM kosha.namespaces WHERE id = $1")
                     .bind(&id_str)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&self.pg.pool)
                     .await
                     .unwrap_or(None);
 
@@ -678,11 +769,11 @@ impl ControlStore for PgStore {
     /// missing namespace (#232).
     fn manifest_version(&self, id: &NamespaceId) -> Result<Option<u64>, KoshaError> {
         let id_str = id.0.clone();
-        self.rt.block_on(async {
+        self.pg.rt.block_on(async {
             let row: Option<(i64,)> = retry_manifest_read(|| {
                 sqlx::query_as("SELECT version FROM kosha.manifests WHERE namespace_id = $1")
                     .bind(&id_str)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&self.pg.pool)
             })
             .await?;
             Ok(row.map(|(version,)| version as u64))
@@ -692,10 +783,10 @@ impl ControlStore for PgStore {
     /// The query replicas' refresher poll: one small query for every
     /// namespace, independent of how many namespaces the pod serves.
     fn manifest_versions(&self) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
-        self.rt.block_on(async {
+        self.pg.rt.block_on(async {
             let rows: Vec<(String, i64)> = retry_manifest_read(|| {
                 sqlx::query_as("SELECT namespace_id, version FROM kosha.manifests")
-                    .fetch_all(&self.pool)
+                    .fetch_all(&self.pg.pool)
             })
             .await?;
             Ok(rows
@@ -711,13 +802,13 @@ impl ControlStore for PgStore {
 
     fn try_manifest_cloned(&self, id: &NamespaceId) -> Result<Option<Manifest>, KoshaError> {
         let id_str = id.0.clone();
-        self.rt.block_on(async {
+        self.pg.rt.block_on(async {
             let row: Option<(i64, String)> = retry_manifest_read(|| {
                 sqlx::query_as(
                     "SELECT version, segments_json FROM kosha.manifests WHERE namespace_id = $1",
                 )
                 .bind(&id_str)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&self.pg.pool)
             })
             .await?;
 
@@ -739,12 +830,12 @@ impl ControlStore for PgStore {
         let version = manifest.version as i64;
         let segments_json = serde_json::to_string(&manifest)?;
 
-        self.rt.block_on(async {
+        self.pg.rt.block_on(async {
             // kosha.manifests has a FK to kosha.namespaces — ensure the
             // namespace row exists first.
             sqlx::query("INSERT INTO kosha.namespaces (id) VALUES ($1) ON CONFLICT DO NOTHING")
                 .bind(&id_str)
-                .execute(&self.pool)
+                .execute(&self.pg.pool)
                 .await
                 .map_err(|e| KoshaError::NotFound(e.to_string()))?;
 
@@ -757,7 +848,7 @@ impl ControlStore for PgStore {
             .bind(&id_str)
             .bind(version)
             .bind(&segments_json)
-            .execute(&self.pool)
+            .execute(&self.pg.pool)
             .await
             .map_err(|e| KoshaError::NotFound(e.to_string()))?;
 
@@ -770,8 +861,8 @@ impl ControlStore for PgStore {
     /// namespace or the reverse.
     fn remove_namespace(&mut self, id: &NamespaceId) -> Result<Option<Manifest>, KoshaError> {
         let id_str = id.0.clone();
-        self.rt.block_on(async {
-            let mut tx = self.pool.begin().await.map_err(control_plane_error)?;
+        self.pg.rt.block_on(async {
+            let mut tx = self.pg.pool.begin().await.map_err(control_plane_error)?;
             let row: Option<(i64, String)> = sqlx::query_as(
                 "DELETE FROM kosha.manifests WHERE namespace_id = $1 \
                  RETURNING version, segments_json",
@@ -811,8 +902,9 @@ impl ControlStore for PgStore {
         holder: &str,
         ttl: Duration,
     ) -> Result<Option<u64>, KoshaError> {
-        self.rt
-            .block_on(crate::writer_lease::acquire(&self.pool, id, holder, ttl))
+        self.pg
+            .rt
+            .block_on(crate::writer_lease::acquire(&self.pg.pool, id, holder, ttl))
     }
 
     fn renew_writer_lease(
@@ -822,8 +914,12 @@ impl ControlStore for PgStore {
         token: u64,
         ttl: Duration,
     ) -> Result<bool, KoshaError> {
-        self.rt.block_on(crate::writer_lease::renew(
-            &self.pool, id, holder, token, ttl,
+        self.pg.rt.block_on(crate::writer_lease::renew(
+            &self.pg.pool,
+            id,
+            holder,
+            token,
+            ttl,
         ))
     }
 
@@ -833,8 +929,12 @@ impl ControlStore for PgStore {
         holder: &str,
         token: u64,
     ) -> Result<(), KoshaError> {
-        self.rt
-            .block_on(crate::writer_lease::release(&self.pool, id, holder, token))
+        self.pg.rt.block_on(crate::writer_lease::release(
+            &self.pg.pool,
+            id,
+            holder,
+            token,
+        ))
     }
 
     /// The plain CAS plus, with a token, the fencing check in the same
@@ -849,8 +949,8 @@ impl ControlStore for PgStore {
         let id_str = id.0.clone();
         let segments_json = serde_json::to_string(&new_manifest)?;
 
-        self.rt.block_on(retry_pg(|| async {
-            let mut tx = self.pool.begin().await?;
+        self.pg.rt.block_on(retry_pg(|| async {
+            let mut tx = self.pg.pool.begin().await?;
             if let Some(token) = token {
                 if let Some(conflict) = crate::writer_lease::fencing_conflict(&mut tx, id, token).await? {
                     return Ok(Err(conflict));
@@ -911,9 +1011,9 @@ impl ControlStore for PgStore {
         id: &NamespaceId,
         retire_at_least: u64,
     ) -> Result<(Manifest, u64), KoshaError> {
-        self.rt.block_on(async {
+        self.pg.rt.block_on(async {
             let io_error = |e: sqlx::Error| KoshaError::NotFound(e.to_string());
-            let mut tx = self.pool.begin().await.map_err(io_error)?;
+            let mut tx = self.pg.pool.begin().await.map_err(io_error)?;
             let deleted = delete_namespace_rows(&mut tx, id, retire_at_least).await?;
             tx.commit().await.map_err(io_error)?;
             Ok(deleted)
@@ -930,8 +1030,8 @@ impl ControlStore for PgStore {
         retire_at_least: u64,
         deletion: &NewDeletion,
     ) -> Result<(Manifest, u64, DeletionRecord), KoshaError> {
-        self.rt.block_on(async {
-            let mut tx = self.pool.begin().await.map_err(control_plane_error)?;
+        self.pg.rt.block_on(async {
+            let mut tx = self.pg.pool.begin().await.map_err(control_plane_error)?;
             let (manifest, retired) = delete_namespace_rows(&mut tx, id, retire_at_least).await?;
             sqlx::query("DELETE FROM kosha.hydration_leases WHERE starts_with(segment_key, $1)")
                 .bind(format!("{}/", id.0))
@@ -949,8 +1049,11 @@ impl ControlStore for PgStore {
         deletion: &NewDeletion,
         last_version: u64,
     ) -> Result<DeletionRecord, KoshaError> {
-        self.rt
-            .block_on(crate::deletion::insert(&self.pool, deletion, last_version))
+        self.pg.rt.block_on(crate::deletion::insert(
+            &self.pg.pool,
+            deletion,
+            last_version,
+        ))
     }
 
     fn record_deletion_attempt(
@@ -959,8 +1062,8 @@ impl ControlStore for PgStore {
         objects_deleted: u64,
         error: Option<&str>,
     ) -> Result<DeletionRecord, KoshaError> {
-        self.rt.block_on(crate::deletion::record_attempt(
-            &self.pool,
+        self.pg.rt.block_on(crate::deletion::record_attempt(
+            &self.pg.pool,
             deletion_id,
             objects_deleted,
             error,
@@ -968,12 +1071,15 @@ impl ControlStore for PgStore {
     }
 
     fn deletion(&self, deletion_id: &str) -> Result<Option<DeletionRecord>, KoshaError> {
-        self.rt
-            .block_on(crate::deletion::get(&self.pool, deletion_id))
+        self.pg
+            .rt
+            .block_on(crate::deletion::get(&self.pg.pool, deletion_id))
     }
 
     fn deletions(&self, filter: &DeletionFilter) -> Result<Vec<DeletionRecord>, KoshaError> {
-        self.rt.block_on(crate::deletion::list(&self.pool, filter))
+        self.pg
+            .rt
+            .block_on(crate::deletion::list(&self.pg.pool, filter))
     }
 
     fn deletions_after(
@@ -981,13 +1087,14 @@ impl ControlStore for PgStore {
         after: Option<&kosha_core::deletion::DeletionPosition>,
         limit: u32,
     ) -> Result<Vec<DeletionRecord>, KoshaError> {
-        self.rt
-            .block_on(crate::deletion::list_after(&self.pool, after, limit))
+        self.pg
+            .rt
+            .block_on(crate::deletion::list_after(&self.pg.pool, after, limit))
     }
 
     fn note_deletion_exports(&mut self, deletion_id: &str, count: u64) -> Result<(), KoshaError> {
-        self.rt.block_on(crate::deletion::note_exports(
-            &self.pool,
+        self.pg.rt.block_on(crate::deletion::note_exports(
+            &self.pg.pool,
             deletion_id,
             count,
         ))
@@ -997,13 +1104,14 @@ impl ControlStore for PgStore {
         &mut self,
         pod: &kosha_core::deletion::PodHeartbeat,
     ) -> Result<(), KoshaError> {
-        self.rt
-            .block_on(crate::deletion::heartbeat(&self.pool, pod))
+        self.pg
+            .rt
+            .block_on(crate::deletion::heartbeat(&self.pg.pool, pod))
     }
 
     fn acknowledge_deletion(&mut self, deletion_id: &str, pod_id: &str) -> Result<(), KoshaError> {
-        self.rt.block_on(crate::deletion::acknowledge(
-            &self.pool,
+        self.pg.rt.block_on(crate::deletion::acknowledge(
+            &self.pg.pool,
             deletion_id,
             pod_id,
         ))
@@ -1014,8 +1122,8 @@ impl ControlStore for PgStore {
         deletion_id: &str,
         live_within_ms: u64,
     ) -> Result<kosha_core::deletion::AckStatus, KoshaError> {
-        self.rt.block_on(crate::deletion::ack_status(
-            &self.pool,
+        self.pg.rt.block_on(crate::deletion::ack_status(
+            &self.pg.pool,
             deletion_id,
             live_within_ms,
         ))
@@ -1026,8 +1134,8 @@ impl ControlStore for PgStore {
         deletion_id: &str,
         live_within_ms: u64,
     ) -> Result<DeletionRecord, KoshaError> {
-        self.rt.block_on(crate::deletion::finalize(
-            &self.pool,
+        self.pg.rt.block_on(crate::deletion::finalize(
+            &self.pg.pool,
             deletion_id,
             live_within_ms,
         ))
@@ -1037,21 +1145,27 @@ impl ControlStore for PgStore {
         &mut self,
         export: &kosha_core::export::NewExport,
     ) -> Result<kosha_core::export::ExportRecord, KoshaError> {
-        self.rt.block_on(crate::export::create(&self.pool, export))
+        self.pg
+            .rt
+            .block_on(crate::export::create(&self.pg.pool, export))
     }
 
     fn export(
         &self,
         export_id: &str,
     ) -> Result<Option<kosha_core::export::ExportRecord>, KoshaError> {
-        self.rt.block_on(crate::export::get(&self.pool, export_id))
+        self.pg
+            .rt
+            .block_on(crate::export::get(&self.pg.pool, export_id))
     }
 
     fn exports(
         &self,
         filter: &kosha_core::export::ExportFilter,
     ) -> Result<Vec<kosha_core::export::ExportRecord>, KoshaError> {
-        self.rt.block_on(crate::export::list(&self.pool, filter))
+        self.pg
+            .rt
+            .block_on(crate::export::list(&self.pg.pool, filter))
     }
 
     fn update_export(
@@ -1059,8 +1173,9 @@ impl ControlStore for PgStore {
         export_id: &str,
         update: &kosha_core::export::ExportUpdate,
     ) -> Result<Option<kosha_core::export::ExportRecord>, KoshaError> {
-        self.rt
-            .block_on(crate::export::update(&self.pool, export_id, update))
+        self.pg
+            .rt
+            .block_on(crate::export::update(&self.pg.pool, export_id, update))
     }
 
     fn claim_export(
@@ -1069,8 +1184,8 @@ impl ControlStore for PgStore {
         holder: &str,
         stale_after_ms: u64,
     ) -> Result<Option<kosha_core::export::ExportRecord>, KoshaError> {
-        self.rt.block_on(crate::export::claim(
-            &self.pool,
+        self.pg.rt.block_on(crate::export::claim(
+            &self.pg.pool,
             export_id,
             holder,
             stale_after_ms,
@@ -1078,15 +1193,16 @@ impl ControlStore for PgStore {
     }
 
     fn delete_exports(&mut self, export_ids: &[String]) -> Result<u64, KoshaError> {
-        self.rt
-            .block_on(crate::export::delete(&self.pool, export_ids))
+        self.pg
+            .rt
+            .block_on(crate::export::delete(&self.pg.pool, export_ids))
     }
 
     fn list_namespaces(&self) -> Vec<NamespaceId> {
-        self.rt.block_on(async {
+        self.pg.rt.block_on(async {
             let rows: Vec<(String,)> =
                 sqlx::query_as("SELECT id FROM kosha.namespaces ORDER BY created_at DESC")
-                    .fetch_all(&self.pool)
+                    .fetch_all(&self.pg.pool)
                     .await
                     .unwrap_or_default();
 
@@ -1095,9 +1211,9 @@ impl ControlStore for PgStore {
     }
 
     fn namespace_count(&self) -> usize {
-        self.rt.block_on(async {
+        self.pg.rt.block_on(async {
             let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM kosha.namespaces")
-                .fetch_one(&self.pool)
+                .fetch_one(&self.pg.pool)
                 .await
                 .unwrap_or((0,));
 
@@ -1109,13 +1225,14 @@ impl ControlStore for PgStore {
 impl PgStore {
     /// Returns the operator-configured KMS key, if the tenant has one.
     pub fn tenant_kms_key_id(&self, tenant_id: &str) -> Result<Option<String>, KoshaError> {
-        self.rt
+        self.pg
+            .rt
             .block_on(
                 sqlx::query_scalar::<_, Option<String>>(
                     "SELECT kms_key_id FROM kosha.tenants WHERE tenant_id = $1",
                 )
                 .bind(tenant_id)
-                .fetch_optional(&self.pool),
+                .fetch_optional(&self.pg.pool),
             )
             .map(Option::flatten)
             .map_err(control_plane_error)
@@ -1124,7 +1241,7 @@ impl PgStore {
     /// The pool and the runtime that owns it, for sibling modules that
     /// run their own transactions (`namespace_rename`).
     pub(crate) fn pool_and_runtime(&self) -> (&sqlx::PgPool, &tokio::runtime::Runtime) {
-        (&self.pool, &self.rt)
+        (&self.pg.pool, &self.pg.rt)
     }
 }
 

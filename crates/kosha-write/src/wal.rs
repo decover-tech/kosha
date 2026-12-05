@@ -522,14 +522,6 @@ fn read_u64_meta(store: &dyn WalStore, name: &str) -> Result<Option<u64>, KoshaE
         .transpose()
 }
 
-fn read_sequence(store: &dyn WalStore) -> Result<u64, KoshaError> {
-    Ok(store
-        .read_meta("sequence")?
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0))
-}
-
 fn write_frontier(store: &dyn WalStore, epoch: u64, frontier: u64) -> Result<(), KoshaError> {
     store.write_meta(&frontier_name(epoch), frontier.to_string().as_bytes())
 }
@@ -837,8 +829,12 @@ impl WalReader {
     /// Read this namespace's records in `(after, through]`, in LSN order,
     /// stopping below the stream's frontier (see [`WalWriter`]).
     /// Only use a manifest checkpoint as `after` if its origin matches
-    /// [`Self::origin`]. A missing file during replay is an error: reclamation
-    /// may have won the race, so refresh the manifest before retrying.
+    /// [`Self::origin`]. An object deleted after the listing at or below the
+    /// reclamation mark is treated as reclaimed and skipped (see
+    /// [`read_listed`]): the writer deletes an object only once every
+    /// namespace in it is checkpointed past its records there, so it held
+    /// none of this namespace's records past a current `after`. One missing
+    /// above the mark is an error.
     ///
     /// This is not a publication fence. The caller must still coordinate
     /// with competing indexers and namespace deletion before committing.
@@ -868,7 +864,10 @@ impl WalReader {
             if key > through {
                 break;
             }
-            let file = decode_frames(&self.store.read(key)?, key)?;
+            let Some(bytes) = read_listed(self.store.as_ref(), key)? else {
+                continue;
+            };
+            let file = decode_frames(&bytes, key)?;
             if file.torn {
                 return Err(torn());
             }
@@ -906,7 +905,10 @@ impl WalReader {
             if frontier.is_some_and(|f| key >= f) {
                 break;
             }
-            let file = decode_frames(&self.store.read(key)?, key)?;
+            let Some(bytes) = read_listed(self.store.as_ref(), key)? else {
+                continue;
+            };
+            let file = decode_frames(&bytes, key)?;
             if file.torn {
                 return Err(torn());
             }
@@ -961,7 +963,10 @@ impl WalReader {
             if frontier.is_some_and(|f| key >= f) {
                 break;
             }
-            let file = decode_frames(&self.store.read(key)?, key)?;
+            let Some(bytes) = read_listed(self.store.as_ref(), key)? else {
+                continue;
+            };
+            let file = decode_frames(&bytes, key)?;
             if file.torn {
                 return Err(torn());
             }
@@ -993,6 +998,66 @@ fn read_origin(store: &dyn WalStore) -> Result<Option<String>, KoshaError> {
             Ok(origin)
         })
         .transpose()
+}
+
+/// The stream's `sequence` meta entry, 0 when absent: the writer's highest
+/// assigned LSN as of its last reclamation. It is one value for the whole
+/// stream and is NOT a consumed mark: objects nobody has indexed yet sit
+/// below it too. Its only guarantee is that every deletion of a group object
+/// (`clear_through`, `discard_namespace`, `clear`, and the discarded-only
+/// objects `open` removes) durably raises it to at least the object's key
+/// first.
+fn read_sequence(store: &dyn WalStore) -> Result<u64, KoshaError> {
+    Ok(store
+        .read_meta("sequence")?
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0))
+}
+
+fn is_not_found(error: &KoshaError) -> bool {
+    match error {
+        KoshaError::NotFound(_) => true,
+        KoshaError::Io(io) => io.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
+/// Read group object `key` that a `list()` of `store` returned. Every
+/// reader of a stream that is not its writer must use this, not
+/// [`WalStore::read`]: the writer reclaims objects concurrently.
+///
+/// Returns `Ok(None)` when the object is gone and its key is at or below the
+/// `sequence` reclamation mark (read after the miss, so it reflects the
+/// delete that caused it): it is treated as reclaimed. That is safe because
+/// only the stream's writer deletes group objects, and reclamation
+/// (`clear_through`) deletes only objects whose every namespace is
+/// checkpointed past its records there (or `discard_namespace`, a deleted
+/// namespace's): such an object holds nothing a reader still has to apply.
+/// The mark does not prove the object was consumed; an object deleted
+/// out-of-band below it is indistinguishable and is skipped too.
+///
+/// An object missing above the mark cannot have been deleted by the writer
+/// and stays an error. That guard is narrow: it covers only objects written
+/// since the writer's last reclamation.
+pub fn read_listed(store: &dyn WalStore, key: u64) -> Result<Option<Vec<u8>>, KoshaError> {
+    let error = match store.read(key) {
+        Ok(bytes) => return Ok(Some(bytes)),
+        Err(error) if is_not_found(&error) => error,
+        Err(error) => return Err(error),
+    };
+    let high = read_sequence(store)?;
+    if key > high {
+        return Err(KoshaError::NotFound(format!(
+            "{error}: vanished above the WAL reclamation mark {high}, so the writer did not \
+             delete it; its records may be lost"
+        )));
+    }
+    println!(
+        "WAL object {key} deleted after listing, at or below reclamation mark {high}; \
+         treated as reclaimed"
+    );
+    Ok(None)
 }
 
 impl WalWriter {
@@ -1928,8 +1993,7 @@ impl WalWriter {
     fn read_conflicting(&self, key: u64) -> Result<Option<Vec<u8>>, KoshaError> {
         match self.store.read(key) {
             Ok(stored) => Ok(Some(stored)),
-            Err(KoshaError::NotFound(_)) => Ok(None),
-            Err(KoshaError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if is_not_found(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -2322,7 +2386,11 @@ fn recover_from(store: &dyn WalStore) -> Result<Recovered, KoshaError> {
     };
     let mut previous = 0u64;
     for (n, file) in files.iter().enumerate() {
-        let data = store.read(*file)?;
+        // A previous writer of the stream (a pod being replaced) may still
+        // be reclaiming: an object it deleted is already checkpointed.
+        let Some(data) = read_listed(store, *file)? else {
+            continue;
+        };
         let decoded = decode_frames(&data, *file)?;
         if decoded.torn {
             if n + 1 != files.len() {
@@ -2405,6 +2473,7 @@ fn field_type_code(field_type: FieldType) -> u8 {
         FieldType::Boolean => 5,
         FieldType::Vector => 6,
         FieldType::GeoPoint => 7,
+        FieldType::SparseVector => 8,
     }
 }
 
@@ -2418,6 +2487,7 @@ fn field_type_from_code(code: u8) -> Result<FieldType, KoshaError> {
         5 => FieldType::Boolean,
         6 => FieldType::Vector,
         7 => FieldType::GeoPoint,
+        8 => FieldType::SparseVector,
         _ => return Err(invalid("unknown WAL field type")),
     })
 }
@@ -2965,6 +3035,21 @@ mod tests {
         );
         assert_eq!(decoded.documents[0].fields[1].value, "[1, 2.50]");
         assert_eq!(decoded.timestamp, record.timestamp);
+    }
+
+    #[test]
+    fn sparse_vectors_replay_with_their_type() {
+        let mut record = record("ns", "s");
+        let value = r#"{"indices":[3,7],"values":[1.0,2.0]}"#;
+        record.documents[0].fields = vec![Field {
+            name: "sv".into(),
+            field_type: FieldType::SparseVector,
+            value: value.into(),
+        }];
+        let decoded = decode_record(&encode_record(&record)).unwrap();
+        let field = &decoded.documents[0].fields[0];
+        assert_eq!(field.field_type, FieldType::SparseVector);
+        assert_eq!(field.value, value);
     }
 
     #[test]

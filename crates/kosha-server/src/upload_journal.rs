@@ -79,6 +79,8 @@ pub(crate) enum SweepMode {
     Journal,
     /// Probe every segment, as before #857 (recovery, audits).
     Full,
+    /// `Journal` before serving, then every segment in the background.
+    Background,
 }
 
 impl SweepMode {
@@ -92,10 +94,11 @@ impl SweepMode {
         match value.map(str::trim).unwrap_or("") {
             "" | "journal" => Self::Journal,
             "full" => Self::Full,
+            "background" => Self::Background,
             other => {
                 eprintln!(
-                    "WARN: KOSHA_BOOT_DURABILITY_SWEEP={other:?} is neither \"journal\" nor \
-                     \"full\"; running the full sweep"
+                    "WARN: KOSHA_BOOT_DURABILITY_SWEEP={other:?} is not \"journal\", \"full\" \
+                     or \"background\"; running the full sweep"
                 );
                 Self::Full
             }
@@ -435,6 +438,7 @@ mod tests {
         assert_eq!(SweepMode::parse(Some("")), SweepMode::Journal);
         assert_eq!(SweepMode::parse(Some(" journal ")), SweepMode::Journal);
         assert_eq!(SweepMode::parse(Some("full")), SweepMode::Full);
+        assert_eq!(SweepMode::parse(Some("background")), SweepMode::Background);
         assert_eq!(SweepMode::parse(Some("fast")), SweepMode::Full);
     }
 

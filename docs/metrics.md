@@ -44,6 +44,10 @@ plus `+Inf`.
 | `kosha_search_phase_seconds` | histogram | `phase` | Time a scored search spent in each phase. `queue`: waiting for a scoring slot. `hydrate`: making the segment files it needs local (near zero when warm). `score`: the scoring pass. The same numbers as `queue_ms`, `hydrate_ms` and `score_ms` in the `search timing:` log line. Result-cache hits are not observed |
 | `kosha_search_queue_depth` | gauge | none | Searches waiting for a scoring slot at scrape time |
 | `kosha_search_queue_rejections_total` | counter | none | Searches the scoring queue shed, whether because it was full (including a waiting search shed to make room for a tenant holding less of the full queue) or because the wait timed out. Each is also counted in `kosha_search_requests_total` as `rejected` or `timeout` |
+| `kosha_knn_recall_samples_total` | counter | none | kNN searches re-run exactly in the background to measure recall (#805), at `KOSHA_RECALL_SAMPLE_RATE` (default 0, off) |
+| `kosha_knn_recall_found_total` | counter | none | Exact top-k neighbours the sampled indexed searches also returned. `rate(found) / rate(expected)` is the live recall |
+| `kosha_pinned_fallback_total` | counter | none | Searches of a pinned namespace (#808) that a shared-pool query pod served itself because the pinned pool (`KOSHA_PINNED_POOL_URL`) was unreachable |
+| `kosha_knn_recall_expected_total` | counter | none | Exact top-k neighbours of the sampled searches |
 | `kosha_knn_degraded_segments_total` | counter | none | Segments a kNN search could not search by vector and skipped (the response's `knn_degraded_segments`, summed). Any increase means vector search silently returned fewer candidates |
 | `kosha_knn_failed_searches_total` | counter | `cause` | kNN searches answered 503 with `reason: knn_segments_unavailable` because segments were lost to errors (#488); each is also counted as `error` in `kosha_search_requests_total`. `segment_error`: a segment's vector postings could not be read when scored (evicted, a dropped span write, a failed ranged fetch); a retry can succeed. `corrupt_index`: at least one failed segment's vector index loaded corrupt, so the request also ran the self-heal (`kosha_knn_self_heals_total`). The ERROR log line of each names the segments |
 | `kosha_knn_self_heals_total` | counter | `outcome` | Self-heals of a segment whose vector index loaded corrupt (S3 builds), one per segment per `corrupt_index` 503. `evicted`: its fetched vector index files were evicted and the next search downloads them again. `reopened`: there was no fetched file to evict, so only the reader was reopened. `rate_limited`: it was healed less than 10 minutes ago and is still corrupt, so it is not fetched again yet; a steady rise means the object in S3 is itself corrupt. `in_use`: another search held the segment; a later 503 retries. `failed`: evicting the files failed |
@@ -189,6 +193,16 @@ Present only on a pod with `KOSHA_BILLING=on` (#349).
 | `kosha_billing_payments_collected_total` | counter | none | Invoices a dunning retry collected |
 | `kosha_billing_catalog_reloads_total` | counter | `outcome` | Plan catalog reloads: `applied`, or `rejected` (invalid, or drops a plan an account is on; the old catalog stays) |
 | `kosha_billing_refresh_failures_total` | counter | none | Standings refreshes that failed; the pod enforces its previous standings |
+
+### Postgres connections
+
+Present once the process has opened a Postgres store (`DATABASE_URL`, **postgres** build). Read
+from the pools at scrape time (`kosha_control::pg_pool`).
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `kosha_postgres_connections` | gauge | `pool`, `state` | Open connections of this process. `pool`: `general` (every store), `leases` (reserved for writer leases; opened only by writer roles) or `hydration` (reserved for hydration leases; opened only by query pods). `state`: `in_use` (lent to a query or transaction) or `idle`. Summed over pods, this is Kosha's share of the server's `max_connections` |
+| `kosha_postgres_connections_max` | gauge | `pool` | Most connections each pool may open: `KOSHA_PG_MAX_CONNECTIONS` for `general`, 2 each for `leases` and `hydration`. `in_use` pinned at the maximum means queries are queueing for a connection |
 
 ## Namespace labels
 

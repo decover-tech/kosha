@@ -619,8 +619,9 @@ impl Cache {
                 };
                 // The WAL, a local WAL kept after moving it to S3
                 // (`_wal.migrated-*`), the usage-metering spool (#348,
-                // `_usage`), namespace exports (#347, `_exports`) and the
-                // writer's confirmed-upload journal (#857, `_upload_journal`)
+                // `_usage`), namespace exports (#347, `_exports`), the writer's
+                // confirmed-upload journal (#857, `_upload_journal`) and the
+                // pending-upload journal earlier builds kept (`_pending_uploads`)
                 // are not cache content.
                 if dir == root
                     && entry.file_name().to_str().is_some_and(|name| {
@@ -628,6 +629,7 @@ impl Cache {
                             || name == "_usage"
                             || name == "_exports"
                             || name == "_upload_journal"
+                            || name == "_pending_uploads"
                             || name.starts_with("_wal.migrated-")
                     })
                 {
@@ -3721,7 +3723,14 @@ mod tests {
                 let counted = cache.total_size();
                 let mut files = Vec::new();
                 collect_files(&dir, &mut files);
-                let on_disk: u64 = files.iter().map(|(_, len)| len).sum();
+                // A file renamed into the tombstone during the walk can be
+                // seen in both directories; file names are unique here.
+                let on_disk: u64 = files
+                    .iter()
+                    .map(|(path, len)| (path.file_name().unwrap().to_owned(), *len))
+                    .collect::<HashMap<_, _>>()
+                    .values()
+                    .sum();
                 assert!(
                     counted >= on_disk,
                     "counted {counted} bytes with {on_disk} still on disk"

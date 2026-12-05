@@ -8,6 +8,7 @@ pub mod fuzzy;
 pub mod gc;
 pub mod rank;
 pub mod schema_evolution;
+pub mod stopwords;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -26,8 +27,8 @@ pub mod painless;
 pub mod sharding;
 pub mod tenancy;
 pub use analysis::{
-    AnalysisConfig, AnalyzerSpec, EmbeddingSpec, FieldSchema, NamespaceSchema, SegmentAnalysis,
-    TokenFilterSpec, TokenizerKind,
+    AnalysisConfig, AnalyzerSpec, EmbeddingSpec, FieldSchema, NamespaceSchema, Pinning,
+    SegmentAnalysis, TokenFilterSpec, TokenizerKind, MAX_PINNED_REPLICAS,
 };
 pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
@@ -47,6 +48,16 @@ pub trait ControlStore: Send + Sync {
 
     fn create_namespace(&mut self, id: NamespaceId) -> Result<(), KoshaError>;
     fn ensure_namespace(&mut self, id: NamespaceId);
+
+    /// [`ControlStore::ensure_namespace`] that says whether it worked, and
+    /// whether this call created the namespace (`Ok(true)`), for a caller
+    /// that remembers the namespace as registered afterwards. The default
+    /// cannot fail; stores that talk to a database override it.
+    fn try_ensure_namespace(&mut self, id: NamespaceId) -> Result<bool, KoshaError> {
+        let existed = self.has_namespace(&id);
+        self.ensure_namespace(id);
+        Ok(!existed)
+    }
     fn has_namespace(&self, id: &NamespaceId) -> bool;
     fn manifest(&self, id: &NamespaceId) -> Option<&Manifest>;
     fn manifest_mut(&mut self, id: &NamespaceId) -> Option<&mut Manifest>;
@@ -529,6 +540,9 @@ pub enum FieldType {
     /// copied into the filter columns as the canonical `"lat,lon"` text,
     /// where `geo_distance` filters and geo decays read it.
     GeoPoint,
+    /// A sparse vector (G07, #806): `{"indices": [u32..], "values":
+    /// [f32..]}`, searched exactly by dot product with `sparse_knn`.
+    SparseVector,
     /// A UUID (#825). Accepted on writes only: canonicalized to lowercase
     /// hyphenated form and stored as a `Keyword`. Filters compare it as a
     /// keyword, so `term`/`terms` must use that canonical form.
@@ -3510,6 +3524,15 @@ pub struct Footer {
     /// optional), so a rollback still reads these segments.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub posting_blobs_raw: bool,
+    /// Number of `postings-*.bin` shards when the writer sized it to the
+    /// segment (`KOSHA_POSTING_SHARD_LAYOUT=sized`); `None` means the fixed
+    /// 256. A copy of the `inverted.idx` header's count, which stays the
+    /// authority: hydration never names files from this one, it only tells
+    /// a presence miss that the header is worth reading (and the cache
+    /// policy's read hints, #389, which file a query touched). Older readers
+    /// ignore it, and reject the sized TOC itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posting_blob_shards: Option<u32>,
     /// The columnar filter index directory (#244): one entry per filter
     /// column, naming the `filters-NNN.col` file that holds it, plus its
     /// per-segment stats. `Some` means the segment's filter values live in
@@ -4563,6 +4586,10 @@ pub struct Manifest {
     /// readable for legacy manifests and is populated in memory by readers.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub deletion_vectors: HashMap<SegmentId, deletes::DeletionVector>,
+    /// All of `deletion_vectors` in one object, written with the manifest
+    /// so a reader loads a namespace's deletes with one read (#858).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_snapshot: Option<deletes::DeletionSnapshot>,
     /// Namespace schema (`POST /v1/namespaces/{ns}/schema`). Read by the
     /// segment writers (flush and compaction) for each field's analyzer
     /// and persisted embedding model id.
@@ -4676,6 +4703,7 @@ impl Manifest {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
@@ -4771,6 +4799,83 @@ impl Manifest {
     }
 }
 
+// ─── Sparse kNN query ─────────────────────────────────────────────────────
+
+/// A sparse vector: parallel `indices` (dimension ids) and `values`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SparseVector {
+    pub indices: Vec<u32>,
+    pub values: Vec<f32>,
+}
+
+impl SparseVector {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.indices.len() != self.values.len() {
+            return Err(format!(
+                "sparse vector has {} indices and {} values",
+                self.indices.len(),
+                self.values.len()
+            ));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.indices.len());
+        if let Some(dup) = self.indices.iter().find(|i| !seen.insert(**i)) {
+            return Err(format!("sparse vector repeats index {dup}"));
+        }
+        if self.values.iter().any(|v| !v.is_finite()) {
+            return Err("sparse vector values must be finite".into());
+        }
+        Ok(())
+    }
+
+    /// Dot product with `other`.
+    pub fn dot(&self, other: &SparseVector) -> f64 {
+        let lookup: std::collections::HashMap<u32, f32> = other
+            .indices
+            .iter()
+            .copied()
+            .zip(other.values.iter().copied())
+            .collect();
+        self.indices
+            .iter()
+            .zip(&self.values)
+            .filter_map(|(i, v)| lookup.get(i).map(|w| f64::from(*v) * f64::from(*w)))
+            .sum()
+    }
+}
+
+/// `sparse_knn` (G07, #806): the `k` documents whose `field` sparse vector
+/// has the highest dot product with `vector`, scored exactly. Only
+/// documents sharing a dimension with the query are candidates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SparseKnnQuery {
+    pub field: String,
+    #[serde(flatten)]
+    pub vector: SparseVector,
+    #[serde(default = "default_sparse_k")]
+    pub k: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<FilterClause>,
+}
+
+fn default_sparse_k() -> usize {
+    10
+}
+
+impl SparseKnnQuery {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.field.is_empty() {
+            return Err("sparse_knn.field is required".into());
+        }
+        if self.vector.indices.is_empty() {
+            return Err("sparse_knn needs at least one index".into());
+        }
+        if self.k == 0 || self.k > 10_000 {
+            return Err("sparse_knn.k must be in 1..=10000".into());
+        }
+        self.vector.validate()
+    }
+}
+
 // ─── kNN query ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4808,6 +4913,11 @@ pub struct KnnQuery {
     /// contributes no kNN hits and is counted in `knn_degraded_segments`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_model: Option<String>,
+    /// Score every document the filters let through exactly instead of
+    /// probing the ANN index: the ground truth `_debug/recall` (#805)
+    /// compares against. Costs a full scan of the vector column.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
 }
 
 /// `knn.scoring`.
@@ -4878,6 +4988,9 @@ impl KnnQuery {
                 "knn.vectors is a bag of token vectors and needs scoring \"late_interaction\""
                     .into(),
             );
+        }
+        if self.exact && self.is_late_interaction() {
+            return Err("knn.exact is not supported with late_interaction scoring".into());
         }
         if !self.is_late_interaction() {
             // `vector` used to be a required field; it may be omitted now
@@ -5016,6 +5129,8 @@ pub struct SearchQuery {
     pub match_phrase: Option<MatchPhraseQuery>,
     #[serde(default)]
     pub knn: Option<KnnQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_knn: Option<SparseKnnQuery>,
     /// `None` (default) defers to the engine-wide `KOSHA_EXACT_TOTAL_HITS`
     /// setting (itself `false` unless set) — `total_hits` is capped at
     /// `total_hits_cap` and reported with `relation: "gte"` once exceeded,
@@ -5576,6 +5691,28 @@ impl SearchQuery {
         self.bm25_params
             .validate()
             .map_err(KoshaError::InvalidQuery)?;
+        if let Some(sparse) = &self.sparse_knn {
+            sparse.validate().map_err(KoshaError::InvalidQuery)?;
+            if self.knn.is_some() || !self.query_text.trim().is_empty() {
+                return Err(KoshaError::InvalidQuery(
+                    "sparse_knn cannot be combined with knn or query_text".into(),
+                ));
+            }
+            let unsupported = [
+                ("search_after", self.search_after.is_some()),
+                ("sort", !self.sort.is_empty()),
+                ("aggs", !self.aggs.is_empty()),
+                ("highlight", self.highlight.is_some()),
+                ("collapse", self.collapse.is_some()),
+                ("limit_per", self.limit_per.is_some()),
+                ("rank_by", self.score_modifiers().is_some()),
+            ];
+            if let Some((name, _)) = unsupported.iter().find(|(_, set)| *set) {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "sparse_knn does not support {name}; page with from/max_results"
+                )));
+            }
+        }
         if let Some(rrf) = self.multi_rrf() {
             self.validate_multi_rrf(rrf)?;
         }
@@ -6008,6 +6145,7 @@ impl SearchQuery {
                 .composite_rank()
                 .is_some_and(|c| c.filter_clauses().next().is_some())
             || self.knn.as_ref().is_some_and(|k| k.filter.is_some())
+            || self.sparse_knn.is_some()
             || !self.aggs.is_empty()
             || self.sort.iter().any(|spec| {
                 spec.fields
@@ -6037,6 +6175,13 @@ impl SearchQuery {
         }
         if let Some(filter) = self.knn.as_ref().and_then(|k| k.filter.as_ref()) {
             filter.for_each_field(&mut add);
+        }
+        // `sparse_knn` finds its candidates in the field's dimension terms.
+        if let Some(sparse) = &self.sparse_knn {
+            add(&sparse.field);
+            if let Some(filter) = &sparse.filter {
+                filter.for_each_field(&mut add);
+            }
         }
         if let Some(composite) = self.composite_rank() {
             for (filter, _) in composite.filter_clauses() {
@@ -7223,6 +7368,7 @@ mod tests {
             text_filter_ignore_above: Some(256),
             doc_vectors: false,
             posting_blobs_raw: false,
+            posting_blob_shards: None,
             filter_columns: None,
             analysis: None,
             field_index: None,
@@ -7249,6 +7395,7 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
@@ -8546,6 +8693,7 @@ mod knn_query_text {
             r#"{"field": "e", "query_text": "  "}"#,
             r#"{"field": "e", "query_text": "x", "scoring": "late_interaction"}"#,
             r#"{"field": "e"}"#,
+            r#"{"field": "e", "vectors": [[1.0]], "scoring": "late_interaction", "exact": true}"#,
         ] {
             assert!(knn(bad).validate().is_err(), "{bad}");
         }

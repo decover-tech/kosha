@@ -196,8 +196,8 @@ fn reuploaded(s3: &FakeS3) -> BTreeSet<String> {
         .collect()
 }
 
-/// Everything the restore decides: the hydrated manifests, the synced
-/// set and the re-uploads.
+/// Everything the restore decides: the manifests (deletes not loaded,
+/// none read, #858), the synced set and the re-uploads.
 fn check(fixture: &Fixture, restored: &Restored) {
     assert_eq!(restored.manifests.len(), fixture.namespaces.len());
     let total: usize = fixture
@@ -210,11 +210,9 @@ fn check(fixture: &Fixture, restored: &Restored) {
         assert_eq!(ns, want_ns, "control-store order kept");
         for entry in &manifest.segments {
             let rel = manifest.segment_rel_dir(ns, &entry.segment_id);
-            let want = fixture.deleted.get(&rel);
-            assert_eq!(
-                manifest.tombstones.get(&entry.segment_id),
-                want,
-                "tombstones of {rel}"
+            assert!(
+                !manifest.tombstones.contains_key(&entry.segment_id),
+                "boot loads no tombstones of {rel}"
             );
             let key = synced_key(manifest, ns, &entry.segment_id);
             assert_eq!(
@@ -223,6 +221,15 @@ fn check(fixture: &Fixture, restored: &Restored) {
                 "synced state of {rel}"
             );
         }
+    }
+    let gets = fixture.s3.gets.lock().unwrap().clone();
+    for rel in fixture.deleted.keys() {
+        assert!(
+            !gets
+                .iter()
+                .any(|key| key.starts_with(rel.as_str()) && key.ends_with(".roaring")),
+            "boot read a deletion vector of {rel}"
+        );
     }
     assert_eq!(restored.reconciled_missing, fixture.local_only.len());
     assert_eq!(
@@ -267,17 +274,17 @@ fn parallel_restore_matches_sequential_and_is_faster() {
     );
 }
 
-/// A deletion vector that cannot be read still fails the boot, as it did
-/// when the restore ran one request at a time.
+/// A deletion vector that cannot be read no longer fails the boot: boot
+/// reads none, and the namespace fails on its first use instead (#858).
 #[test]
-#[should_panic(expected = "cannot restore manifest deletion bitmaps")]
-fn an_unreadable_deletion_vector_still_fails_the_boot() {
+fn an_unreadable_deletion_vector_does_not_fail_the_boot() {
     let template = template_segment();
     let fixture = fixture(&template, 2, 20, Duration::ZERO, false);
     let (ns, manifest) = &fixture.namespaces[1];
     let (segment, vector) = manifest.deletion_vectors.iter().next().unwrap();
     fs::remove_file(fixture.s3.root.join(vector.path(ns, segment).unwrap())).unwrap();
-    restore(&fixture, 16);
+    let (restored, _) = restore(&fixture, 16);
+    assert_eq!(restored.manifests.len(), 2);
 }
 
 /// The restore threads share the storage's one client: with an object
@@ -343,8 +350,8 @@ fn only_durable(mut fixture: Fixture) -> Fixture {
 }
 
 /// #857: with the upload journal confirming every segment, boot makes no
-/// durability request at all: exactly the requests of a restore without
-/// reconciliation (the deletion vectors), and every segment is synced.
+/// S3 request at all (deletion vectors load on first use, #858), and every
+/// segment is synced.
 #[test]
 fn a_journal_confirming_every_segment_makes_no_durability_request() {
     let template = template_segment();
@@ -353,22 +360,10 @@ fn a_journal_confirming_every_segment_makes_no_durability_request() {
     let fresh = || only_durable(fixture(&template, 3, 40, Duration::ZERO, false));
     let requests = |f: &Fixture| f.s3.requests.load(Ordering::SeqCst);
 
-    let unreconciled = fresh();
-    BootRestore {
-        data_dir: &unreconciled.data_dir,
-        s3: Some(&unreconciled.storage),
-        reconcile: false,
-        confirmed: None,
-        concurrency: 16,
-    }
-    .run(unreconciled.namespaces.clone());
-    let vectors_only = requests(&unreconciled);
-    assert!(vectors_only > 0);
-
     let journaled = fresh();
     let all: HashSet<_> = keys(&journaled).into_iter().map(|(key, _)| key).collect();
     let (restored, _) = restore_confirmed(&journaled, 16, Some(&all));
-    assert_eq!(requests(&journaled), vectors_only);
+    assert_eq!(requests(&journaled), 0);
     assert_eq!(restored.synced, all);
     assert_eq!(restored.reconciled_missing, 0);
     assert!(journaled.s3.puts.lock().unwrap().is_empty());
@@ -376,7 +371,7 @@ fn a_journal_confirming_every_segment_makes_no_durability_request() {
     // The full sweep over the same segments makes a LIST and a GET each.
     let swept = fresh();
     let (probed, _) = restore(&swept, 16);
-    assert!(requests(&swept) >= vectors_only + 2 * all.len());
+    assert!(requests(&swept) >= 2 * all.len());
     assert_eq!(probed.synced, all);
 }
 

@@ -138,6 +138,7 @@ fn build_corpus(root: &Path, ns: &NamespaceId, segs: usize, docs: usize, vocab: 
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         branch: None,
         schema: None,
         retired: Default::default(),
@@ -211,6 +212,7 @@ fn build_v1_twin(v2_root: &Path, v1_root: &Path, ns: &NamespaceId, manifest: &Ma
 
 fn mk_query(text: &str) -> SearchQuery {
     SearchQuery {
+        sparse_knn: None,
         query_text: text.into(),
         max_results: 10,
         from: 0,
