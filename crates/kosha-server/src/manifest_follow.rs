@@ -80,6 +80,16 @@ pub struct FollowStatus {
     confirmed: Instant,
 }
 
+/// A refresher install that failed ([`ManifestFollow::record_install_failure`]).
+struct InstallFailure {
+    /// The newest stored version that failed to install.
+    version: u64,
+    /// Consecutive failed installs.
+    failures: u32,
+    /// When `version` may be tried again.
+    due: Instant,
+}
+
 pub struct ManifestFollow {
     /// Background refresher cadence; `None` when disabled.
     pub interval: Option<Duration>,
@@ -89,9 +99,10 @@ pub struct ManifestFollow {
     last_error: Mutex<Option<(SystemTime, Instant, String)>>,
     last_poll_ok_at: Mutex<Option<SystemTime>>,
     warn: Mutex<(Option<Instant>, u64)>,
-    /// Namespaces whose last install by the refresher failed: consecutive
-    /// failures, and when the next attempt is due.
-    install_failures: Mutex<HashMap<NamespaceId, (u32, Instant)>>,
+    /// Namespaces whose last install by the refresher failed: the stored
+    /// version that failed, consecutive failures, and when the next attempt
+    /// at that version is due.
+    install_failures: Mutex<HashMap<NamespaceId, InstallFailure>>,
 }
 
 impl ManifestFollow {
@@ -108,14 +119,17 @@ impl ManifestFollow {
         }
     }
 
-    /// Whether the refresher may try to install `ns` at `now`: not while
-    /// it backs off a failed install.
-    pub fn install_due(&self, ns: &NamespaceId, now: Instant) -> bool {
+    /// Whether the refresher may try to install stored version `stored` of
+    /// `ns` at `now`: not while it backs off a failed install of that
+    /// version (or a newer one). A newer stored version is tried at once,
+    /// since what failed (a deletion vector it could not read) may not be
+    /// in it.
+    pub fn install_due(&self, ns: &NamespaceId, stored: u64, now: Instant) -> bool {
         self.install_failures
             .lock()
             .unwrap()
             .get(ns)
-            .is_none_or(|(_, due)| now >= *due)
+            .is_none_or(|failed| stored > failed.version || now >= failed.due)
     }
 
     /// The refresher could not install `ns` (a deletion vector it cannot
@@ -123,19 +137,31 @@ impl ManifestFollow {
     /// attempt, from twice the refresh interval doubling up to
     /// [`INSTALL_RETRY_MAX`], since every attempt re-reads the namespace's
     /// committed manifest and deletion vectors. Returns the consecutive
-    /// failures and the wait.
-    pub fn record_install_failure(&self, ns: &NamespaceId, now: Instant) -> (u32, Duration) {
+    /// failures and the wait. `version` is the stored version that failed:
+    /// a newer one is tried without waiting ([`Self::install_due`]), and
+    /// counts as one more consecutive failure if it fails too.
+    pub fn record_install_failure(
+        &self,
+        ns: &NamespaceId,
+        version: u64,
+        now: Instant,
+    ) -> (u32, Duration) {
         let base = self
             .interval
             .unwrap_or(Duration::from_millis(DEFAULT_REFRESH_MS));
         let mut failures = self.install_failures.lock().unwrap();
-        let entry = failures.entry(ns.clone()).or_insert((0, now));
-        entry.0 = entry.0.saturating_add(1);
+        let entry = failures.entry(ns.clone()).or_insert(InstallFailure {
+            version,
+            failures: 0,
+            due: now,
+        });
+        entry.version = entry.version.max(version);
+        entry.failures = entry.failures.saturating_add(1);
         let wait = base
-            .saturating_mul(1u32 << entry.0.min(16))
+            .saturating_mul(1u32 << entry.failures.min(16))
             .min(INSTALL_RETRY_MAX);
-        entry.1 = now + wait;
-        (entry.0, wait)
+        entry.due = now + wait;
+        (entry.failures, wait)
     }
 
     /// `ns` is installed (or gone): no backoff.
@@ -345,22 +371,47 @@ mod tests {
         let ns = NamespaceId("t/a".into());
         let other = NamespaceId("t/b".into());
         let t0 = Instant::now();
-        assert!(follow.install_due(&ns, t0));
+        assert!(follow.install_due(&ns, 7, t0));
         let waits: Vec<u64> = (0..8)
-            .map(|_| follow.record_install_failure(&ns, t0).1.as_millis() as u64)
+            .map(|_| follow.record_install_failure(&ns, 7, t0).1.as_millis() as u64)
             .collect();
         assert_eq!(
             waits,
             [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]
         );
-        assert!(!follow.install_due(&ns, t0 + Duration::from_secs(29)));
-        assert!(follow.install_due(&ns, t0 + Duration::from_secs(30)));
-        assert!(follow.install_due(&other, t0), "per namespace");
+        assert!(!follow.install_due(&ns, 7, t0 + Duration::from_secs(29)));
+        assert!(follow.install_due(&ns, 7, t0 + Duration::from_secs(30)));
+        assert!(follow.install_due(&other, 7, t0), "per namespace");
         follow.forget_install_failure(&ns);
-        assert!(follow.install_due(&ns, t0));
-        assert_eq!(follow.record_install_failure(&ns, t0).0, 1, "reset");
+        assert!(follow.install_due(&ns, 7, t0));
+        assert_eq!(follow.record_install_failure(&ns, 7, t0).0, 1, "reset");
         follow.forget(&ns);
-        assert!(follow.install_due(&ns, t0));
+        assert!(follow.install_due(&ns, 7, t0));
+    }
+
+    /// The backoff holds the version that failed, not the namespace: a
+    /// newer stored version is tried at once, and if it fails too the
+    /// backoff carries on from there.
+    #[test]
+    fn a_newer_stored_version_is_due_at_once_during_a_backoff() {
+        let follow = ManifestFollow::new(Some(Duration::from_millis(500)));
+        let ns = NamespaceId("t/a".into());
+        let t0 = Instant::now();
+        for _ in 0..6 {
+            follow.record_install_failure(&ns, 7, t0);
+        }
+        let during = t0 + Duration::from_secs(1);
+        assert!(!follow.install_due(&ns, 7, during));
+        assert!(!follow.install_due(&ns, 6, during), "an older version");
+        assert!(
+            follow.install_due(&ns, 8, during),
+            "the newer version waited"
+        );
+        let (failures, wait) = follow.record_install_failure(&ns, 8, during);
+        assert_eq!((failures, wait), (7, Duration::from_secs(30)));
+        assert!(!follow.install_due(&ns, 8, during));
+        assert!(!follow.install_due(&ns, 7, during));
+        assert!(follow.install_due(&ns, 9, during));
     }
 
     #[test]

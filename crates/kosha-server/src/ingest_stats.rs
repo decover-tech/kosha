@@ -219,6 +219,20 @@ impl IngestStats {
         self.lock().get(namespace).cloned()
     }
 
+    /// How long flushing and publishing `namespace` takes on this pod, as
+    /// measured: its last flush pass plus its slowest publication. For a
+    /// namespace with neither yet, the longest such figure of any
+    /// namespace; `None` while nothing has been measured.
+    pub(crate) fn flush_and_publish_estimate(&self, namespace: &NamespaceId) -> Option<Duration> {
+        let took = |ns: &NamespaceIngest| ns.last_flush_ms + ns.max_publish_ms;
+        let map = self.lock();
+        let ms = match map.get(namespace).map(took) {
+            Some(ms) if ms > 0.0 => ms,
+            _ => map.values().map(took).reduce(f64::max)?,
+        };
+        Some(Duration::from_micros((ms.max(0.0) * 1e3).round() as u64))
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<NamespaceId, NamespaceIngest>> {
         self.namespaces.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -309,6 +323,29 @@ mod tests {
             "upload ahead counts"
         );
         assert!(stats.namespace(&NamespaceId("b".into())).is_none());
+    }
+
+    #[test]
+    fn the_flush_estimate_is_the_namespaces_own_else_the_longest_measured() {
+        let (stats, _) = stats();
+        let (a, b) = (NamespaceId("a".into()), NamespaceId("b".into()));
+        assert_eq!(stats.flush_and_publish_estimate(&a), None);
+        let ms = Duration::from_millis;
+        let pass = |elapsed| FlushPass {
+            segments: 1,
+            documents: 1,
+            elapsed,
+        };
+        stats.flush_pass(&a, &pass(ms(40)));
+        stats.published(&a, ms(0), ms(500), ms(100), 1);
+        stats.published(&a, ms(0), ms(10), ms(10), 1);
+        stats.flush_pass(&b, &pass(ms(5)));
+        stats.published(&b, ms(0), ms(10), ms(5), 1);
+        // Its last flush plus its slowest publication.
+        assert_eq!(stats.flush_and_publish_estimate(&a), Some(ms(640)));
+        assert_eq!(stats.flush_and_publish_estimate(&b), Some(ms(20)));
+        let c = NamespaceId("c".into());
+        assert_eq!(stats.flush_and_publish_estimate(&c), Some(ms(640)));
     }
 
     #[test]

@@ -2297,6 +2297,87 @@ fn writes_left_buffered_at_the_deadline_replay_after_a_same_node_restart() {
     assert_eq!(committed_docs_or_none(&shared), Some(2));
 }
 
+/// A namespace a WAL replay left needing recovery hydration is not flushed
+/// at shutdown: that flush would first read every segment's id file (or
+/// download every segment, on S3) inside the grace. Its writes stay in the
+/// WAL, and the next restart replays and publishes all of them.
+#[test]
+fn a_namespace_recovering_a_wal_replay_is_left_to_the_wal_at_shutdown() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, store) = state(&shared, role::Role::Ingest, true);
+    let dir = ingest.data_dir.clone();
+    let restart = || {
+        AppState::with_options(
+            dir.clone(),
+            StateOptions {
+                control_store: Some(Box::new(store.clone())),
+                role: Some(role::Role::Ingest),
+                writer_lease_ttl: Some(Duration::from_secs(60)),
+                writer_lease: Some(true),
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(status(&write(&ingest, &["a"])), 200);
+    assert_eq!(status(&flush(&ingest)), 200);
+    assert_eq!(status(&write(&ingest, &["b", "c"])), 200);
+    ingest.shutdown.begin();
+    let report = finish_shutdown(&ingest, Instant::now());
+    assert_eq!((report.flushed, report.unflushed), (0, 1), "{report:?}");
+    drop(ingest);
+
+    let restarted = restart();
+    assert!(restarted.indexer.needs_recovery_hydration(&ns()));
+    restarted.shutdown.begin();
+    let report = finish_shutdown(
+        &restarted,
+        restarted.shutdown.deadline(Duration::from_secs(30)),
+    );
+    assert_eq!(
+        (report.flushed, report.unflushed, report.recovering),
+        (0, 1, 1),
+        "{report:?}"
+    );
+    assert_eq!(committed_docs(&shared), 1);
+    drop(restarted);
+
+    let again = restart();
+    assert_eq!(status(&flush(&again)), 200);
+    assert_eq!(committed_docs(&shared), 3, "a replayed write was lost");
+}
+
+/// The shutdown flush starts no namespace whose flush and publication, as
+/// measured on this pod, would end past the deadline: it used to start
+/// any flush before the deadline and run past it into the pod's SIGKILL
+/// slack. With room for it, the same flush runs.
+#[test]
+fn shutdown_starts_no_flush_its_measured_time_would_carry_past_the_deadline() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&ingest, &["a"])), 200);
+    assert_eq!(status(&flush(&ingest)), 200);
+    // This pod measured a 10 s publication of the namespace.
+    ingest.ingest_stats.published(
+        &ns(),
+        Duration::ZERO,
+        Duration::ZERO,
+        Duration::from_secs(10),
+        1,
+    );
+    assert_eq!(status(&write(&ingest, &["b"])), 200);
+    ingest.shutdown.begin();
+
+    let started = Instant::now();
+    let left = flush_buffered_until(&ingest, started + Duration::from_secs(5));
+    assert_eq!(left, (0, 1, 0));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(committed_docs(&shared), 1);
+
+    let roomy = flush_buffered_until(&ingest, Instant::now() + Duration::from_secs(30));
+    assert_eq!(roomy, (1, 0, 0));
+    assert_eq!(committed_docs(&shared), 2);
+}
+
 /// No compaction pass starts once shutdown has begun: the scheduler skips
 /// its tick and the API answers 503 so the caller retries on another pod.
 #[test]
@@ -2460,6 +2541,70 @@ fn split_mode_refresher_backs_off_an_install_it_cannot_complete() {
         "every tick re-read the deletion vectors of an install that cannot complete"
     );
     assert_eq!(ingest.indexer.published_version(&ns()), adopted);
+}
+
+/// Split mode: the refresher backs off a version it cannot install (a
+/// deletion vector it names cannot be read), but the backoff holds that
+/// version, not the namespace: a newer version that can install is
+/// installed at the next tick instead of after the wait (up to 30 s).
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_refresher_installs_a_newer_version_without_waiting_out_a_backoff() {
+    let (shared, s3, ingest, indexer) = split_pair("split-backoff-newer-bucket");
+    assert_eq!(status(&write_keyed(&ingest, &["a", "b"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    ingest.run_manifest_refresh_tick();
+    let adopted = ingest.indexer.published_version(&ns());
+    assert_eq!(status(&write_keyed(&ingest, &["a"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    assert!(!committed(&shared).deletion_vectors.is_empty());
+    let failed = committed(&shared).version;
+    fn deletes(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                deletes(&path, out);
+            } else if name.starts_with("deletes-") || name.ends_with(".snapshot") {
+                out.push(path);
+            }
+        }
+    }
+    let mut hidden = Vec::new();
+    deletes(&s3.root, &mut hidden);
+    assert!(!hidden.is_empty());
+    let aside = |path: &std::path::Path| path.with_extension("hidden");
+    for path in &hidden {
+        std::fs::rename(path, aside(path)).unwrap();
+    }
+    ingest.run_manifest_refresh_tick();
+    assert_eq!(ingest.indexer.published_version(&ns()), adopted);
+    // Hold the backoff on that version far beyond this test's run time.
+    for _ in 0..6 {
+        ingest
+            .manifest_follow
+            .record_install_failure(&ns(), failed, Instant::now());
+    }
+    ingest.run_manifest_refresh_tick();
+    assert_eq!(
+        ingest.indexer.published_version(&ns()),
+        adopted,
+        "backing off"
+    );
+
+    for path in &hidden {
+        std::fs::rename(aside(path), path).unwrap();
+    }
+    assert_eq!(status(&write_keyed(&ingest, &["c"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    let newer = committed(&shared).version;
+    assert!(newer > failed);
+    ingest.run_manifest_refresh_tick();
+    assert_eq!(
+        ingest.indexer.published_version(&ns()),
+        Some(newer),
+        "the newer version waited out the backoff of the one that failed"
+    );
 }
 
 /// Deleting a namespace drops its uploaded deletion-vector generations

@@ -4564,10 +4564,14 @@ impl AppState {
         let mut control_plane_ok = true;
         for (ns, stored) in versions {
             // An install that failed is not retried every tick: each attempt
-            // re-reads the manifest and every deletion vector it names.
+            // re-reads the manifest and every deletion vector it names. A
+            // newer stored version is tried at once.
             if !self.covers_stored_version(&ns, stored)
-                && !self.manifest_follow.install_due(&ns, Instant::now())
+                && !self
+                    .manifest_follow
+                    .install_due(&ns, stored, Instant::now())
             {
+                self.manifest_follow.note_stored_version(&ns, stored);
                 continue;
             }
             match self.follow_stored_version(&ns, stored, observed_at, true) {
@@ -4578,9 +4582,9 @@ impl AppState {
                         .record_error(&format!("fetch of '{}'", ns.0), &error);
                 }
                 Err(error) => {
-                    let (failures, wait) = self
-                        .manifest_follow
-                        .record_install_failure(&ns, Instant::now());
+                    let (failures, wait) =
+                        self.manifest_follow
+                            .record_install_failure(&ns, stored, Instant::now());
                     eprintln!(
                         "warn: manifest refresh: cannot install '{}' v{stored}: {error} — \
                          serving the previous version; next attempt in {} ms \
@@ -9187,6 +9191,9 @@ struct ShutdownReport {
     flushed: usize,
     /// Namespaces still holding buffered writes (they stay in the WAL).
     unflushed: usize,
+    /// Of those, the ones not flushed because a WAL replay at boot left
+    /// them needing recovery hydration ([`shutdown_flush_refusal`]).
+    recovering: usize,
     /// Background builds still running at the deadline, abandoned.
     abandoned_builds: usize,
     released: usize,
@@ -9196,9 +9203,9 @@ impl std::fmt::Display for ShutdownReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "released {} writer lease(s); flushed {} namespace(s), {} left in the WAL; \
-             {} background build(s) abandoned",
-            self.released, self.flushed, self.unflushed, self.abandoned_builds
+            "released {} writer lease(s); flushed {} namespace(s), {} left in the WAL ({} \
+             recovering a WAL replay); {} background build(s) abandoned",
+            self.released, self.flushed, self.unflushed, self.recovering, self.abandoned_builds
         )
     }
 }
@@ -9210,10 +9217,12 @@ impl std::fmt::Display for ShutdownReport {
 ///
 /// 1. No new background build starts (`AppState::shutdown`).
 /// 2. A pod that flushes its own writes flushes and publishes what it
-///    buffered, so the next owner has nothing to replay. What is still
-///    buffered at the deadline stays in the WAL, which the next owner (or
-///    this pod, restarted on the same disk) replays, exactly as after a
-///    crash.
+///    buffered, so the next owner has nothing to replay. A flush that
+///    would not end by the deadline, or that would first have to hydrate
+///    the namespace's segments ([`shutdown_flush_refusal`]), is not
+///    started. What is still buffered stays in the WAL, which the next
+///    owner (or this pod, restarted on the same disk) replays, exactly as
+///    after a crash.
 /// 3. Running WAL-indexer and compaction passes finish, or stop at their
 ///    next published checkpoint; one still running at the deadline is
 ///    abandoned as before (nothing it built was acknowledged).
@@ -9221,15 +9230,16 @@ impl std::fmt::Display for ShutdownReport {
 ///    instead of after `KOSHA_WRITER_LEASE_TTL_MS`.
 fn finish_shutdown(state: &AppState, deadline: Instant) -> ShutdownReport {
     state.shutdown.begin();
-    let (flushed, unflushed) = if state.flushes_own_writes() {
+    let (flushed, unflushed, recovering) = if state.flushes_own_writes() {
         flush_buffered_until(state, deadline)
     } else {
-        (0, 0)
+        (0, 0, 0)
     };
     if unflushed > 0 {
         eprintln!(
-            "WARN: shutdown: {unflushed} namespace(s) still buffer writes at the shutdown \
-             deadline; they stay in the WAL for the next owner to replay"
+            "WARN: shutdown: {unflushed} namespace(s) still buffer writes ({recovering} of them \
+             still need recovery hydration after a WAL replay, the rest did not fit before the \
+             shutdown deadline or failed); they stay in the WAL for the next owner to replay"
         );
     }
     let abandoned_builds = state.shutdown.wait_for_builds(deadline);
@@ -9246,21 +9256,24 @@ fn finish_shutdown(state: &AppState, deadline: Instant) -> ShutdownReport {
     ShutdownReport {
         flushed,
         unflushed,
+        recovering,
         abandoned_builds,
         released,
     }
 }
 
 /// Flush and publish every namespace holding buffered writes (or an
-/// unpublished local version), each once, until all are done or `deadline`
-/// passes. A namespace another thread is publishing is retried after it;
-/// one whose flush fails is left to the WAL. Returns (namespaces flushed,
-/// namespaces still pending).
-fn flush_buffered_until(state: &AppState, deadline: Instant) -> (usize, usize) {
+/// unpublished local version), each once, starting none that
+/// [`shutdown_flush_refusal`] refuses. A namespace another thread is
+/// publishing is retried after it; one whose flush fails is left to the
+/// WAL. Returns (namespaces flushed, namespaces still pending, of those
+/// the ones left because they still need recovery hydration).
+fn flush_buffered_until(state: &AppState, deadline: Instant) -> (usize, usize, usize) {
     let pending =
         |ns: &NamespaceId| state.indexer.pending_doc_count(ns) > 0 || state.publication_behind(ns);
     let mut done = std::collections::HashSet::new();
     let mut flushed = 0;
+    let mut recovering = 0;
     loop {
         let todo: Vec<NamespaceId> = state
             .indexer
@@ -9273,8 +9286,11 @@ fn flush_buffered_until(state: &AppState, deadline: Instant) -> (usize, usize) {
         }
         let mut busy = false;
         for ns in todo {
-            if Instant::now() >= deadline {
-                break;
+            // Counted, not logged one by one: a pod can hold thousands.
+            if let Some(refusal) = shutdown_flush_refusal(state, &ns, deadline) {
+                recovering += usize::from(refusal == ShutdownFlushRefusal::Recovering);
+                done.insert(ns);
+                continue;
             }
             match flush_and_publish_local(state, &ns, false) {
                 Ok(true) => flushed += 1,
@@ -9303,7 +9319,50 @@ fn flush_buffered_until(state: &AppState, deadline: Instant) -> (usize, usize) {
         .iter()
         .filter(|ns| pending(ns))
         .count();
-    (flushed, unflushed)
+    (flushed, unflushed, recovering)
+}
+
+/// Why the shutdown does not start flushing a namespace
+/// ([`shutdown_flush_refusal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShutdownFlushRefusal {
+    /// A WAL replay at boot left the namespace needing recovery hydration:
+    /// its flush would first read the id file of every segment and, if
+    /// that cannot resolve it, download every segment.
+    Recovering,
+    /// Its flush and publication, as measured on this pod, would end past
+    /// the shutdown deadline.
+    NoTime,
+}
+
+/// Whether a shutdown with `deadline` ahead should leave `ns`'s buffered
+/// writes in the WAL rather than start flushing them now. Leaving them
+/// loses nothing: every one is in the WAL, whose files are reclaimed only
+/// once a committed manifest checkpoints every namespace they hold
+/// (`WalWriter::clear_through`), and the next owner (or this pod restarted
+/// on its disk) replays them as after a crash. A flush is a cost the
+/// shutdown takes on only if it fits:
+///
+/// - A namespace that still needs recovery hydration would spend the
+///   grace reading every segment's id file or downloading every segment
+///   before writing a byte; the next owner replays the same records anyway.
+/// - The flush and publication must end by `deadline`: no new one starts
+///   once less time is left than this pod measured it taking
+///   ([`ingest_stats::IngestStats::flush_and_publish_estimate`]); with no
+///   measurement yet, only once the deadline has passed.
+pub(crate) fn shutdown_flush_refusal(
+    state: &AppState,
+    ns: &NamespaceId,
+    deadline: Instant,
+) -> Option<ShutdownFlushRefusal> {
+    if state.indexer.needs_recovery_hydration(ns) {
+        return Some(ShutdownFlushRefusal::Recovering);
+    }
+    let takes = state
+        .ingest_stats
+        .flush_and_publish_estimate(ns)
+        .unwrap_or_default();
+    (Instant::now() + takes >= deadline).then_some(ShutdownFlushRefusal::NoTime)
 }
 
 /// How long [`flush_buffered_until`] waits for another thread's publication.
