@@ -323,7 +323,30 @@ pub(crate) fn split_nonempty_namespace(
                 (root_ver, vers)
             };
 
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
             let new_root_ver = final_root.version.max(expected_root_ver) + 1;
+            // Record segments handed off to the shards as `held_by_branch` so
+            // GC re-stamps their grace window when the last shard drops them
+            // (sharding v2 P3-5 / m3).
+            let mut handed_off_retired = final_root.retired.clone();
+            for entry in &final_root.segments {
+                if !final_root.is_inherited_segment(root, &entry.segment_id)
+                    && !handed_off_retired.iter().any(|r| {
+                        r.segment_id == entry.segment_id && r.deletion_generation.is_none()
+                    })
+                {
+                    handed_off_retired.push(kosha_core::gc::RetiredObject {
+                        segment_id: entry.segment_id.clone(),
+                        deletion_generation: None,
+                        retired_at_ms: now_ms,
+                        retired_in_version: new_root_ver,
+                        held_by_branch: true,
+                    });
+                }
+            }
             let new_root = Manifest {
                 version: new_root_ver,
                 segments: Vec::new(),
@@ -336,7 +359,7 @@ pub(crate) fn split_nonempty_namespace(
                 deletion_vectors: Default::default(),
                 deletion_snapshot: None,
                 schema: final_root.schema.clone(),
-                retired: Default::default(),
+                retired: handed_off_retired,
                 shards: Some(shards),
                 branch: None,
                 min_reader_version: final_root.min_reader_version,

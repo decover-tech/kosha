@@ -108,12 +108,36 @@ pub fn tombstone_ratio(manifest: &Manifest, entry: &ManifestEntry) -> f64 {
     deleted_docs(manifest, entry) as f64 / entry.doc_count as f64
 }
 
-/// Whether `entry` is at or above the policy's tombstone ratio (#464).
+/// Whether `entry` is an inherited/shared segment (referenced via
+/// `branch.segment_homes`, e.g. after online split or grow, sharding v2 P3-5).
+pub fn is_shared_segment(manifest: &Manifest, entry: &ManifestEntry) -> bool {
+    manifest
+        .branch
+        .as_ref()
+        .is_some_and(|b| b.segment_homes.contains_key(&entry.segment_id))
+}
+
+/// A shared/inherited segment whose route mask tombstones at least 10% of its
+/// documents is eligible for single-segment rewrite into a shard-owned segment
+/// so split/grow shards naturally shed shared parent segments (sharding v2 P3-5).
+fn shared_rewrite_eligible(manifest: &Manifest, entry: &ManifestEntry) -> bool {
+    if !is_shared_segment(manifest, entry) || entry.doc_count == 0 {
+        return false;
+    }
+    let deleted = deleted_docs(manifest, entry);
+    deleted > 0 && deleted * 10 >= entry.doc_count as u64
+}
+
+/// Whether `entry` is at or above the policy's tombstone ratio (#464), or is a
+/// masked shared segment eligible for rewrite out of its parent prefix (P3-5).
 fn over_tombstone_ratio(
     manifest: &Manifest,
     policy: &CompactionPolicy,
     entry: &ManifestEntry,
 ) -> bool {
+    if shared_rewrite_eligible(manifest, entry) {
+        return true;
+    }
     let Some(bp) = policy.tombstone_ratio_bp else {
         return false;
     };

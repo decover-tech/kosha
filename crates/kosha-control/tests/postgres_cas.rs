@@ -186,6 +186,7 @@ fn postgres_round_trips_retirement_records_and_gc_prunes_them_by_cas() {
         deletion_generation: None,
         retired_at_ms: 1_700_000_000_000,
         retired_in_version: 2,
+        held_by_branch: false,
     }];
     store
         .compare_and_swap_manifest(&ns, 1, compacted.clone())

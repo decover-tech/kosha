@@ -1633,14 +1633,17 @@ impl Indexer {
             .collect()
     }
 
-    /// Add `segments`' flushed ids to `index`, in manifest order. Segments
-    /// are read on a few threads at a time (a cold namespace can have
-    /// hundreds), then inserted in order so each id's newest location stays
-    /// last. Each segment's ids come from its `doc_store.offsets`
+    /// Add `segments`' live flushed ids to `index`, in manifest order,
+    /// excluding positions already tombstoned/masked in `tombstones` (sharding
+    /// v2 P3-5 / M2: a split shard's IdIndex holds only its own ~1/N live ids
+    /// from shared segments). Segments are read on a few threads at a time,
+    /// then inserted in order so each id's newest location stays last. Each
+    /// segment's ids come from its `doc_store.offsets`
     /// ([`kosha_segment::segment_doc_ids`]), not a full segment open.
     fn index_segments(
         index: &mut IdIndex,
         segments: &[(SegmentId, PathBuf)],
+        tombstones: &HashMap<SegmentId, HashSet<u32>>,
     ) -> Result<(), KoshaError> {
         type SegmentIds = Vec<(Box<str>, u32)>;
         fn read(dir: &Path, id: &SegmentId) -> Result<SegmentIds, KoshaError> {
@@ -1680,8 +1683,18 @@ impl Indexer {
             };
             for ((segment, _), ids) in batch.iter().zip(read_batch) {
                 let ids = ids?;
-                index.reserve(ids.len());
-                index.push_segment(segment, ids.iter().map(|(id, seq)| (&**id, *seq)));
+                let dead = tombstones.get(segment);
+                let live_count = ids
+                    .iter()
+                    .filter(|(_, seq)| dead.is_none_or(|d| !d.contains(seq)))
+                    .count();
+                index.reserve(live_count);
+                index.push_segment(
+                    segment,
+                    ids.iter()
+                        .filter(|(_, seq)| dead.is_none_or(|d| !d.contains(seq)))
+                        .map(|(id, seq)| (&**id, *seq)),
+                );
             }
         }
         Ok(())
@@ -1735,7 +1748,7 @@ impl Indexer {
             .unwrap_or_default();
         let segments = Self::id_index_segments(state, namespace, data_dir);
         let missing = Self::id_index_gap(&mut index, &segments);
-        match Self::index_segments(&mut index, &missing) {
+        match Self::index_segments(&mut index, &missing, &state.tombstones) {
             Ok(()) => {
                 state.id_index = Some(Arc::new(index));
                 Ok(())
@@ -1774,7 +1787,7 @@ impl Indexer {
             return Ok(false);
         }
         let _build = handle.id_index_build.lock().unwrap();
-        let (mut index, mut segments) = {
+        let (mut index, mut segments, mut tombstones) = {
             let mut state = handle.state.lock().unwrap();
             if state.id_index.is_some() {
                 return Ok(true);
@@ -1785,6 +1798,7 @@ impl Indexer {
             (
                 index,
                 Self::id_index_segments(&state, namespace, &self.data_dir),
+                state.tombstones.clone(),
             )
         };
         let started = Instant::now();
@@ -1794,7 +1808,9 @@ impl Indexer {
             if !missing.is_empty() {
                 rounds += 1;
                 absorbed += missing.len();
-                if let Err(error) = self.read_missing_ids(namespace, &mut index, &missing) {
+                if let Err(error) =
+                    self.read_missing_ids(namespace, &mut index, &missing, &tombstones)
+                {
                     let mut state = handle.state.lock().unwrap();
                     state.id_index_catching_up = false;
                     if state.id_index.is_none() && state.id_index_base.is_none() {
@@ -1828,6 +1844,7 @@ impl Indexer {
                 return Ok(true);
             }
             segments = current;
+            tombstones = state.tombstones.clone();
         }
     }
 
@@ -1838,6 +1855,7 @@ impl Indexer {
         namespace: &NamespaceId,
         index: &mut IdIndex,
         missing: &[(SegmentId, PathBuf)],
+        tombstones: &HashMap<SegmentId, HashSet<u32>>,
     ) -> Result<(), KoshaError> {
         if let Some(fetcher) = self.doc_id_fetcher.get() {
             let remote: Vec<PathBuf> = missing
@@ -1849,7 +1867,22 @@ impl Indexer {
                 fetcher.fetch_doc_ids(namespace, &remote)?;
             }
         }
-        Self::index_segments(index, missing)
+        Self::index_segments(index, missing, tombstones)
+    }
+
+    /// Number of distinct ids currently held in `namespace`'s in-memory
+    /// `IdIndex`, if built (for tests verifying M2 shared-segment filtering).
+    #[cfg(test)]
+    pub fn id_index_len(&self, namespace: &NamespaceId) -> Option<usize> {
+        let handle = self.namespaces.lock().unwrap().get(namespace)?.clone();
+        let len = handle
+            .state
+            .lock()
+            .unwrap()
+            .id_index
+            .as_ref()
+            .map(|i| i.len());
+        len
     }
 
     fn remember_flushed_ids_in(state: &mut NamespaceState, seg_id: &SegmentId, docs: &[Document]) {
@@ -11288,6 +11321,140 @@ mod tests {
         live.sort();
         assert_eq!(live, ["d2", "d3"], "d1 must remain deleted after A->B->A");
         drop(pod_a_reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn id_index_excludes_masked_docs_in_shared_segments() {
+        let dir = std::env::temp_dir().join(format!("kosha-m2-idindex-{}", uuid::Uuid::new_v4()));
+        let root = NamespaceId("acme/shared".into());
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(1000);
+        let docs: Vec<Document> = (0..200)
+            .map(|i| Document {
+                id: DocumentId(format!("doc-{i:04}")),
+                fields: vec![Field::text("title", format!("item {i}"))],
+            })
+            .collect();
+        idx.index_documents(root.clone(), docs).unwrap();
+        idx.flush_namespace(&root).unwrap();
+        let root_m = idx.manifest(&root).unwrap();
+        let seg = root_m.segments[0].clone();
+        let seg_dir = root_m.segment_dir(&dir, &root, &seg.segment_id);
+
+        // Build 4 shard manifests referencing the shared segment with route masks.
+        let masks =
+            route_masks_for_segment_dir(&seg_dir, seg.doc_count, None, &[0, 1, 2, 3], 4).unwrap();
+        let mut total_indexed_across_shards = 0usize;
+        for s in 0..4u32 {
+            let shard_ns = kosha_core::sharding::shard_namespace(&root, s);
+            let dead: HashSet<u32> = masks[&s].iter().collect();
+            let expected_live = (seg.doc_count as usize) - dead.len();
+            let shard_manifest = Manifest {
+                version: 1,
+                segments: vec![seg.clone()],
+                tombstones: HashMap::from([(seg.segment_id.clone(), dead)]),
+                branch: Some(kosha_core::branch::BranchInfo {
+                    parent: root.clone(),
+                    parent_version: root_m.version,
+                    segment_homes: HashMap::from([(seg.segment_id.clone(), root.clone())]),
+                }),
+                ..Default::default()
+            };
+            idx.restore_manifest(shard_ns.clone(), shard_manifest);
+            // Trigger IdIndex build via `existing_ids`.
+            let _ = idx
+                .existing_ids(&shard_ns, &[DocumentId("doc-0000".into())])
+                .unwrap();
+            let indexed = idx.id_index_len(&shard_ns).expect("id index built");
+            assert_eq!(
+                indexed, expected_live,
+                "shard {s} IdIndex must hold only its {expected_live} live docs, not all {}",
+                seg.doc_count
+            );
+            total_indexed_across_shards += indexed;
+        }
+        assert_eq!(total_indexed_across_shards, 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_moves_live_docs_out_of_shared_segments() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-shared-compact-{}", uuid::Uuid::new_v4()));
+        let root = NamespaceId("acme/compact-shared".into());
+        let shard0 = kosha_core::sharding::shard_namespace(&root, 0);
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(1000);
+        let docs: Vec<Document> = (0..80)
+            .map(|i| Document {
+                id: DocumentId(format!("doc-{i:04}")),
+                fields: vec![Field::text("title", format!("shared doc {i}"))],
+            })
+            .collect();
+        idx.index_documents(root.clone(), docs).unwrap();
+        idx.flush_namespace(&root).unwrap();
+        let root_m = idx.manifest(&root).unwrap();
+        let seg = root_m.segments[0].clone();
+        let seg_dir = root_m.segment_dir(&dir, &root, &seg.segment_id);
+        let masks =
+            route_masks_for_segment_dir(&seg_dir, seg.doc_count, None, &[0, 1, 2, 3], 4).unwrap();
+        let dead: HashSet<u32> = masks[&0].iter().collect();
+        let expected_live: Vec<String> = (0..80)
+            .map(|i| format!("doc-{i:04}"))
+            .filter(|id| kosha_core::sharding::shard_for_document(id, 4) == 0)
+            .collect();
+
+        let shard_manifest = Manifest {
+            version: 1,
+            segments: vec![seg.clone()],
+            tombstones: HashMap::from([(seg.segment_id.clone(), dead)]),
+            branch: Some(kosha_core::branch::BranchInfo {
+                parent: root.clone(),
+                parent_version: root_m.version,
+                segment_homes: HashMap::from([(seg.segment_id.clone(), root.clone())]),
+            }),
+            ..Default::default()
+        };
+        idx.restore_manifest(shard0.clone(), shard_manifest);
+
+        // Even with a single shared segment and default CompactionPolicy
+        // (tombstone_ratio_bp = None), tiered compaction recognizes the masked
+        // shared segment and rewrites shard 0's live docs into a shard-owned segment!
+        let m_before = idx.manifest(&shard0).unwrap();
+        let policy = crate::compaction::CompactionPolicy {
+            tombstone_ratio_bp: None,
+            ..Default::default()
+        };
+        assert!(
+            crate::compaction::needs_compaction(&m_before, &policy),
+            "masked shared segment must trigger tiered compaction"
+        );
+        let res = idx
+            .compact_namespace_with_options(
+                &shard0,
+                crate::compaction::CompactOptions::tiered(policy),
+            )
+            .unwrap();
+        assert!(res.merged, "shared segment must be rewritten");
+        assert!(res.output.is_some());
+
+        let m_after = idx.manifest(&shard0).unwrap();
+        assert_eq!(m_after.segments.len(), 1);
+        let owned = &m_after.segments[0];
+        assert_ne!(owned.segment_id, seg.segment_id);
+        assert!(
+            !m_after.is_inherited_segment(&shard0, &owned.segment_id),
+            "compacted output must be shard-owned, not inherited"
+        );
+        assert_eq!(owned.doc_count as usize, expected_live.len());
+        assert!(m_after.tombstones.is_empty());
+        let mut actual_live: Vec<String> = live_records(&dir, &shard0, &m_after)
+            .into_iter()
+            .map(|r| r.doc_id.0)
+            .collect();
+        actual_live.sort();
+        let mut expected_sorted = expected_live;
+        expected_sorted.sort();
+        assert_eq!(actual_live, expected_sorted);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
