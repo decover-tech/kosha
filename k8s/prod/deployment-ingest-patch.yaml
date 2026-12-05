@@ -47,6 +47,11 @@ spec:
               value: "50000"
             - name: KOSHA_FLUSH_MAX_AGE_MS
               value: "30000"
+            # One background flush worker per shard of the largest sharded
+            # namespace (8): with 4, shards' backlogs crossed 2x the flush
+            # trigger and writes flushed inline for 23-64 s.
+            - name: KOSHA_FLUSH_WORKERS
+              value: "8"
             # Bound the local (NVMe) segment cache. Unset means unbounded: ingest
             # kept every segment it wrote until the 1.7 TB instance store filled
             # and every write failed with ENOSPC. Segments are durable in S3, and
