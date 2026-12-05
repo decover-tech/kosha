@@ -582,7 +582,9 @@ pub enum LoginError {
     InvalidCredentials,
     /// The password is right but the address is not verified yet.
     Unverified,
-    Store(String),
+    /// The store failed; [`OrgError::Unavailable`] when it could not be
+    /// reached.
+    Store(OrgError),
 }
 
 /// The user `email` and `password` identify.
@@ -602,7 +604,7 @@ pub fn password_login(
         let credentials = tx.credentials(&user.id)?;
         Ok(Some((user, credentials)))
     })
-    .map_err(|e| LoginError::Store(e.to_string()))?;
+    .map_err(LoginError::Store)?;
     let (user, credentials) = match found {
         Some((user, Some(c))) if c.password_hash.is_some() => (user, c),
         _ => {

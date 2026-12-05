@@ -1226,3 +1226,25 @@ fn a_namespace_is_acknowledged_only_after_its_storage_is_verified() {
     let record = record_of(&writer, &id);
     assert!(record.is_completed(), "{record:?}");
 }
+
+/// A control store that cannot be reached is the retryable 503
+/// (`details.reason: "control_store"`) on every route that has no more
+/// specific answer for it. Creating a namespace answered a 500
+/// `internal`, which clients do not retry.
+#[test]
+fn a_control_store_outage_is_a_retryable_503_not_a_500() {
+    let state = AppState::new(crate::tests::test_dir());
+    *state.controller.lock().unwrap() = Box::new(Unreachable);
+    let created = crate::handle_create_namespace(br#"{"namespace": "docs"}"#, "acme", &state);
+    let (head, body) = created.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 503"), "{created}");
+    assert!(head.contains("\r\nretry-after: "), "{created}");
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body["code"], "unavailable", "{body}");
+    assert_eq!(body["retryable"], true, "{body}");
+    assert_eq!(body["details"]["reason"], "control_store", "{body}");
+    assert!(
+        !body["error"].as_str().unwrap().contains("unreachable"),
+        "{body}"
+    );
+}

@@ -9,8 +9,16 @@ use crate::orgs::{
 };
 use crate::PgStore;
 
+/// A Postgres failure as an [`OrgError`]: transient (the store could not
+/// be reached, see `postgres::control_plane_error`) is
+/// [`OrgError::Unavailable`], a retryable 503; anything else a store
+/// failure (500).
 pub(crate) fn store_error(e: sqlx::Error) -> OrgError {
-    OrgError::Store(e.to_string())
+    if crate::postgres::transient_pg_error(&e) {
+        OrgError::Unavailable(e.to_string())
+    } else {
+        OrgError::Store(e.to_string())
+    }
 }
 
 /// A unique violation (SQLSTATE 23505) on an insert is the collision

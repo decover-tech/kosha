@@ -13,7 +13,7 @@ Every non-2xx JSON response from the Kosha API, on every route, has this body (`
 |---|---|
 | `error` | Human-readable. Not stable: never parse it. |
 | `code` | The stable machine contract (table below). |
-| `retryable` | The identical request may succeed later, and the server did not apply it. A forwarded write whose outcome is unknown (the ingest pod may have applied it) says `retryable: false` and `details.outcome: "unknown"`, whatever its code; retry it only if the operation is idempotent. |
+| `retryable` | Replaying the identical request is safe and may succeed. Usually the server applied nothing. A write that may have taken effect says `details.outcome: "unknown"` whatever its code (see [Writes whose outcome is unknown](#writes-whose-outcome-is-unknown)). It is still `retryable: true` when a replay is harmless, such as a plain upsert. It says `retryable: false` when a replay is not harmless (a scripted update, a `not_exists` or `lt` conditional write), and for a write forwarded to the ingest pod whose answer was lost; retry those only if you know the operation is idempotent. |
 | `retry_after_ms` | Present exactly when `retryable` is true. The `Retry-After` header carries the same delay in whole seconds (at least 1). |
 | `request_id` | Equals the `X-Request-Id` response header (the caller's, sanitized, or a generated one). Quote it in bug reports. |
 | `details` | Code-specific; keys are only ever added. |
@@ -58,6 +58,24 @@ Every response, success or error, carries `X-Request-Id` and `Kosha-Api-Version`
 | `not_implemented` | 501 | no | This server was built or configured without the feature (an embedding provider, s3, postgres). |
 | `upstream_error` | 502 | yes | A provider the server called (embedding, rerank) failed. |
 | `unavailable` | 503 | yes | A dependency is unavailable (`details.reason`: control_store, hydration_failed, object_store, writer_lease, ingest_unreachable, ...). |
+
+## Writes whose outcome is unknown
+
+`details.outcome: "unknown"` can be added to an error of any code on a write route. It means part or all of the write may already have taken effect. The status and `code` still say what failed, for example a 429 `overloaded` shed, a 409 `write_conflict`, a 500 `internal`, or a 503 `object_store` or `control_store`. It is set when:
+
+- one shard of a sharded write (index, replace, conditional write, update, delete by filter) applied its part and another failed;
+- the write's records were already durable in the write-ahead log when a later step failed, for example a publication that lost to another writer (409);
+- a write forwarded to another pod (the ingest pod, a shard's owner) was sent and its answer never arrived.
+
+`retryable` is then true only when replaying the write is harmless: plain upserts, deletes, `doc` merges, and `lte`/`eq` conditional writes. It is false for a scripted update and for a `not_exists` or `lt` conditional write. Read the documents back before replaying those.
+
+## Control-store failures
+
+A control store (Postgres) that cannot be reached is `unavailable` with `details.reason: "control_store"`, retryable. That covers no connection, a pool timeout, too many connections, the server starting up or shutting down, a read-only endpoint during failover, and a cancelled statement or lock timeout. A failure that a retry cannot fix, such as a constraint violation or a schema mismatch, is `internal` (500) and not retryable. A search of a namespace this pod has already loaded keeps answering from the last manifest it loaded while the control store is failing.
+
+## Object-store reads
+
+Every object-store GET has deadlines. Its response headers must arrive within `KOSHA_S3_GET_FIRST_BYTE_TIMEOUT_MS` (default 5 s) per attempt. Its body must arrive within that time plus its length at `KOSHA_S3_GET_MIN_BYTES_PER_SEC` (default 256 KiB/s). A GET that misses either deadline is a transient failure: it is retried, and if every retry fails the request answers `unavailable` with `details.reason: "object_store"`, retryable. A permanent answer, such as access denied or a missing object, is not retried.
 
 ## Object-store failures on writes
 

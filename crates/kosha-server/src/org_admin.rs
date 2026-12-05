@@ -139,12 +139,15 @@ impl OrgBackend {
 }
 
 fn error_response(e: &OrgError) -> String {
+    if let OrgError::Unavailable(m) = e {
+        return crate::control_store_unavailable(&format!("control plane unavailable: {m}"));
+    }
     let status = match e {
         OrgError::Invalid(_) => 400,
         OrgError::Forbidden(_) => 403,
         OrgError::NotFound(_) => 404,
         OrgError::Conflict(_) => 409,
-        OrgError::Store(_) => 500,
+        OrgError::Store(_) | OrgError::Unavailable(_) => 500,
     };
     api_error_status(status, &e.to_string())
 }
