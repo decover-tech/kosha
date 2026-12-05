@@ -3,6 +3,8 @@
 //! postings — then Reassign to fix any NPA violations the new centroids
 //! created in the neighborhood (Figure 4 in the paper).
 
+use std::collections::{HashMap, HashSet};
+
 use crate::kmeans::balanced_bisect;
 use crate::ops::reassign::run_reassign;
 use crate::posting::{Posting, PostingEntry, PostingId};
@@ -15,19 +17,24 @@ use crate::ClusterIndex;
 /// 64 is a defensive margin, not a realistic depth.
 const MAX_CASCADE_DEPTH: usize = 64;
 
+pub(crate) struct SplitOutcome {
+    pub(crate) sibling: PostingId,
+    pub(crate) grown: HashSet<PostingId>,
+}
+
 /// Returns whether the posting was actually bisected (`false` when GC alone
 /// brought it back under `max_posting_size`, or it would not separate).
 pub(crate) fn split_posting(index: &mut ClusterIndex, posting_id: PostingId, depth: usize) -> bool {
     split_posting_sibling(index, posting_id, depth).is_some()
 }
 
-/// [`split_posting`], returning the id of the new sibling posting (the
-/// right half) when a split happened.
+/// [`split_posting`], returning the new sibling posting id and the postings
+/// that grew during Reassign when a split happened.
 pub(crate) fn split_posting_sibling(
     index: &mut ClusterIndex,
     posting_id: PostingId,
     depth: usize,
-) -> Option<PostingId> {
+) -> Option<SplitOutcome> {
     assert!(
         depth < MAX_CASCADE_DEPTH,
         "LIRE split cascade exceeded MAX_CASCADE_DEPTH ({MAX_CASCADE_DEPTH}) — this should be \
@@ -48,40 +55,36 @@ pub(crate) fn split_posting_sibling(
         return None;
     }
 
-    let members: Vec<(u32, &[f32])> = {
+    let result = {
         let posting = index.postings[posting_id].as_ref().unwrap();
-        posting
+        let members: Vec<(u32, &[f32])> = posting
             .entries
             .iter()
             .map(|e| (e.id, e.vector.as_slice()))
-            .collect()
+            .collect();
+        balanced_bisect(&members, index.config.dim, &index.config, &mut index.rng)
     };
-    let result = balanced_bisect(&members, index.config.dim, &index.config, &mut index.rng);
     if result.left_ids.is_empty() || result.right_ids.is_empty() {
         // Degenerate (e.g. every remaining vector numerically identical) —
         // leave the posting oversized rather than create an empty one.
         return None;
     }
 
-    let entries_by_id = |posting: &Posting, ids: &[u32]| -> Vec<PostingEntry> {
-        ids.iter()
-            .map(|id| {
-                posting
-                    .entries
-                    .iter()
-                    .find(|e| e.id == *id)
-                    .expect("id came from this posting")
-                    .clone()
-            })
-            .collect()
-    };
-
     let (left_entries, right_entries) = {
-        let posting = index.postings[posting_id].as_ref().unwrap();
-        (
-            entries_by_id(posting, &result.left_ids),
-            entries_by_id(posting, &result.right_ids),
-        )
+        let posting = index.postings[posting_id].as_mut().unwrap();
+        let mut by_id: HashMap<u32, PostingEntry> =
+            posting.entries.drain(..).map(|e| (e.id, e)).collect();
+        let left: Vec<PostingEntry> = result
+            .left_ids
+            .iter()
+            .map(|id| by_id.remove(id).expect("id came from this posting"))
+            .collect();
+        let right: Vec<PostingEntry> = result
+            .right_ids
+            .iter()
+            .map(|id| by_id.remove(id).expect("id came from this posting"))
+            .collect();
+        (left, right)
     };
 
     let right_id = index.alloc_slot(Posting {
@@ -102,6 +105,9 @@ pub(crate) fn split_posting_sibling(
         index.owner_map.insert(*id, posting_id);
     }
 
-    run_reassign(index, &[old_centroid], &[posting_id, right_id], depth);
-    Some(right_id)
+    let grown = run_reassign(index, &[old_centroid], &[posting_id, right_id], depth);
+    Some(SplitOutcome {
+        sibling: right_id,
+        grown,
+    })
 }
