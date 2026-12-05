@@ -313,6 +313,11 @@ struct AppState {
     /// role (#857); `None` elsewhere. See [`AppState::note_synced`].
     #[cfg(feature = "s3")]
     upload_journal: Option<upload_journal::UploadJournal>,
+    /// Segments a durability check found not durable and no upload has
+    /// repaired since (#857). Adopting a committed manifest that still
+    /// lists one does not make it synced: only an upload or a check can.
+    #[cfg(feature = "s3")]
+    not_durable: Mutex<SyncedSegments>,
     /// Relative S3 paths of deletion-vector generations already uploaded
     /// (Phase V.1). Each generation path is immutable, so skipping paths in
     /// this set avoids re-reading and re-uploading every deletion vector in
@@ -2558,6 +2563,21 @@ impl AppState {
         #[cfg(feature = "s3")]
         let mut synced_segments = boot.synced;
         #[cfg(feature = "s3")]
+        let not_durable: SyncedSegments = if is_ingest_role && s3_storage.is_some() {
+            boot.manifests
+                .iter()
+                .flat_map(|(ns, manifest)| {
+                    manifest
+                        .segments
+                        .iter()
+                        .map(move |entry| synced_key(manifest, ns, &entry.segment_id))
+                })
+                .filter(|key| !synced_segments.contains(key))
+                .collect()
+        } else {
+            SyncedSegments::new()
+        };
+        #[cfg(feature = "s3")]
         let reconciled_missing = boot.reconciled_missing;
         let mut restored = 0usize;
         #[cfg(feature = "s3")]
@@ -2961,6 +2981,8 @@ impl AppState {
             synced_segments,
             #[cfg(feature = "s3")]
             upload_journal,
+            #[cfg(feature = "s3")]
+            not_durable: Mutex::new(not_durable),
             #[cfg(feature = "s3")]
             synced_deletion_vectors: Mutex::new(boot_deletion_objects.into_iter().collect()),
             #[cfg(feature = "s3")]
@@ -4359,11 +4381,14 @@ impl AppState {
                              ({durability:?}): {rel}"
                         );
                     }
-                    Err(e) => eprintln!(
-                        "WARN: durability sweep found segment {rel} not durable in S3 \
-                         ({durability:?}) and could not re-upload it ({e}) — data loss unless \
-                         another copy exists"
-                    ),
+                    Err(e) => {
+                        self.not_durable.lock().unwrap().insert(key);
+                        eprintln!(
+                            "WARN: durability sweep found segment {rel} not durable in S3 \
+                             ({durability:?}) and could not re-upload it ({e}) — data loss \
+                             unless another copy exists"
+                        )
+                    }
                 }
             }
         }
@@ -5571,6 +5596,12 @@ impl AppState {
     /// through here.
     #[cfg(feature = "s3")]
     fn note_synced(&self, keys: Vec<(NamespaceId, kosha_core::SegmentId)>) {
+        {
+            let mut not_durable = self.not_durable.lock().unwrap();
+            for key in &keys {
+                not_durable.remove(key);
+            }
+        }
         let added: Vec<_> = {
             let mut synced = self.synced_segments.lock().unwrap();
             keys.into_iter()
@@ -5584,16 +5615,20 @@ impl AppState {
     }
 
     /// [`Self::note_synced`] for every segment of `manifest`, one another
-    /// writer committed: durable by the publish protocol.
+    /// writer committed: durable by the publish protocol, except a segment
+    /// a check here already found not durable (`not_durable`).
     #[cfg(feature = "s3")]
     fn note_manifest_synced(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) {
-        self.note_synced(
+        let keys = {
+            let not_durable = self.not_durable.lock().unwrap();
             manifest
                 .segments
                 .iter()
                 .map(|entry| synced_key(manifest, ns, &entry.segment_id))
-                .collect(),
-        );
+                .filter(|key| !not_durable.contains(key))
+                .collect()
+        };
+        self.note_synced(keys);
     }
 
     /// Segments of `manifest` (of `ns`) not yet durable in S3.
