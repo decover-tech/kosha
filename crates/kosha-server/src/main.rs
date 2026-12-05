@@ -1135,7 +1135,7 @@ fn doc_store_promotion_landed(seg: &Path) -> bool {
 
 /// Whether a kNN on `field` needs `doc_vectors.bin`'s header local in a
 /// segment with this footer: a legacy segment's always (its field table
-/// binds the unnamed index), and a quantized column's, because every kNN
+/// binds the unnamed index), and a rescored (i8 / RaBitQ) column's, because every kNN
 /// rescores its shortlist from exact vectors read by range, and a range
 /// needs the header to locate it (F42). Fetching it here, with the
 /// scoring files, makes it part of every kNN's scoring set (planned,
@@ -1149,7 +1149,7 @@ fn knn_wants_doc_vectors_header(footer: Option<&kosha_core::Footer>, field: &str
             f.doc_vectors
                 && f.vector_fields.as_ref().is_some_and(|cols| {
                     cols.iter()
-                        .any(|c| c.name == field && !c.quantization.is_f32())
+                        .any(|c| c.name == field && c.quantization.rescores())
                 })
         })
 }
