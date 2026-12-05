@@ -6,40 +6,17 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
-## [0.6.2] - 2026-12-04
+## [0.7.0] - 2026-12-04
 
-A fix for publish stalls on an ingest pod whose disk cache is over its bound,
-plus split-mode write fixes, faster boots, a bounded Postgres connection
-budget, fewer objects per flushed segment (opt-in), and the turbopuffer
-high-impact gaps (language analyzers, `hint_cache_warm`, a recall API, sparse
-vectors, namespace pinning, private-only organizations). The HTTP API contract
-moves from 1.9.0 to 1.10.1; every change is additive (see `api/CHANGELOG.md`).
-
-### Cache: no eviction on the write path
-
-- Recording a written or hydrated file in the disk cache no longer runs an
-  eviction pass on the caller's thread. Over budget, an ingest pod used to run
-  a pass of up to 64 victims inside every hydrated file's accounting, including
-  while a rebase held the namespace's publication lock, so after an indexer
-  compaction every write to the namespace stalled for ~130 s (the same step
-  takes ~0.1 s within budget) and clients timed out. Writes now only account
-  and wake the background evictor, which starts as soon as a write crosses the
-  bound (#870).
-- Victims are chosen in batches of up to 64 under one hold of the cache locks,
-  with a per-pass cursor through each tenant's LRU, so an entry that cannot be
-  evicted (pinned, or a segment not yet durable in S3) is looked at once per
-  pass instead of once per victim. A hold stops after 4,096 entries or 2 ms.
-  Files are unlinked outside the selection locks. In the regression test a
-  write waited 1.68 s behind one pass before and stays under 150 ms now (#870).
-- Entries that count no bytes (a zero-length file, a key whose file is gone, a
-  file never sized) no longer use up a pass's slots; a pass used to be able to
-  report `files: 64, freed_bytes: 0` forever. `freed_bytes` in the eviction log
-  is now the bytes the pass itself removed, not the net change of the total,
-  which concurrent hydration and uploads offset (#870).
-- The background evictor runs passes of up to 4,096 files (#870).
-- `k8s/prod`: the ingest cache bound (`KOSHA_CACHE_MAX_BYTES`) is 1.5 TB, a
-  stopgap applied before the fix above. Its comment says to revert to 1.2 TB
-  once the fix ships; that is left to a later change (#868).
+Everything merged to `main` since 0.6.1 apart from the two changes that
+shipped as the 0.6.2 hotfix (#868, #870; `main` carries those too):
+split-mode write fixes, faster boots, a bounded Postgres connection budget,
+fewer objects per flushed segment (opt-in), and the turbopuffer high-impact
+gaps (language analyzers, `hint_cache_warm`, a recall API, sparse vectors,
+namespace pinning, private-only organizations). The HTTP API contract moves
+from 1.9.0 to 1.10.1; every change is additive (see `api/CHANGELOG.md`).
+Sparse-vector fields add a new WAL/segment field code (8) that older servers
+reject, so read the upgrade notes before writing them.
 
 ### Writes and split mode
 
@@ -135,7 +112,7 @@ moves from 1.9.0 to 1.10.1; every change is additive (see `api/CHANGELOG.md`).
 - A cache eviction test counts each file once when sampling the disk during an
   eviction (#867).
 
-### Upgrading from 0.6.1
+### Upgrading from 0.6.x
 
 - No migration. New environment variables, all optional:
   `KOSHA_BOOT_DURABILITY_SWEEP`, `KOSHA_PG_MAX_CONNECTIONS`,
@@ -147,12 +124,12 @@ moves from 1.9.0 to 1.10.1; every change is additive (see `api/CHANGELOG.md`).
   its HPA maximum, plus rollout surge. If you raise
   `KOSHA_POSTGRES_BUSY_WAIT_SECS` past about half the startup-probe budget,
   raise `startupProbe.failureThreshold` with it.
-- Roll every reader (query, ingest, indexer) to 0.6.2 before writing sparse
+- Roll every reader (query, ingest, indexer) to 0.7.0 before writing sparse
   vectors (new WAL/segment field code 8) or using a non-English analyzer;
   older servers reject sparse fields and would stem other languages as
   English.
 - `KOSHA_POSTING_SHARD_LAYOUT=sized` is a one-way door for the server
-  version: enable it only once every pod runs 0.6.2, and before rolling back
+  version: enable it only once every pod runs 0.7.0, and before rolling back
   to an older release run `scripts/sized_posting_segments.py` and confirm it
   reports 0 sized segments.
 - `Manifest.deletion_snapshot` is optional and ignored by older pods, which
@@ -161,6 +138,26 @@ moves from 1.9.0 to 1.10.1; every change is additive (see `api/CHANGELOG.md`).
 - Multi-writer deployments: writes acknowledged on one pod after the
   namespace was deleted on another, before that writer learns of the delete,
   are now discarded instead of re-creating the namespace (#845).
+
+## [0.6.2] - 2026-12-04
+
+Hotfix on the 0.6.1 line, tagged from branch `release/0.6.x`: only the two
+changes below. `main` carries both as well, so 0.7.0 includes them.
+
+### Fixed
+
+- Disk cache: recording a hydrated or uploaded file no longer runs an eviction
+  pass on the caller's thread; it wakes the background evictor instead. Over
+  its bound, an ingest pod used to stall every write to a namespace for ~130 s
+  whenever a rebase hydrated id files while holding the namespace's
+  publication lock. Victims are now picked in batches with short lock holds,
+  entries that count no bytes are settled instead of re-evicted, and
+  `freed_bytes` reports only what a pass freed (#870).
+
+### Operations
+
+- Prod ingest `KOSHA_CACHE_MAX_BYTES` raised to 1.5 TB as a stopgap for the
+  stall above (#868).
 
 ## [0.6.1] - 2026-12-04
 
