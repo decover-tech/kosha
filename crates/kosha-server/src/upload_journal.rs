@@ -391,6 +391,36 @@ impl UploadJournal {
             }
         }
     }
+
+    /// Rewrite the journal from `live`, the synced set after a key left
+    /// it (a segment found not durable), so the next boot checks that
+    /// segment again. On failure recording stops: the old journal would
+    /// still vouch for it.
+    pub(crate) fn retract(&self, live: &HashSet<Key>) {
+        let mut inner = self.inner.lock().unwrap();
+        match rewrite(&self.data_dir, &self.storage, live) {
+            Ok((file, len)) => {
+                inner.file = Some(file);
+                inner.len = len;
+                inner.appended = 0;
+                inner.live = live.len();
+            }
+            Err(e) => {
+                inner.file = None;
+                if let Err(remove) = std::fs::remove_file(path(&self.data_dir)) {
+                    eprintln!(
+                        "WARN: upload journal: cannot drop a segment found not durable ({e}) \
+                         nor remove the journal ({remove}); the next boot may skip it"
+                    );
+                } else {
+                    eprintln!(
+                        "WARN: upload journal: cannot drop a segment found not durable ({e}); \
+                         removed the journal, so the next boot checks every segment"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -576,6 +606,21 @@ mod tests {
         UploadJournal::create(&dir, STORE, &new).unwrap();
         assert_eq!(confirmed(load(&dir, STORE)).0, new);
         assert!(!dir.join(DIR).join(TEMP).exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// A key retracted from the live set (a segment found not durable) is
+    /// no longer vouched for, and later appends still land.
+    #[test]
+    fn a_retracted_key_is_checked_at_the_next_boot() {
+        let dir = dir("retract");
+        let all = keys(3);
+        let journal = UploadJournal::create(&dir, STORE, &all.iter().cloned().collect()).unwrap();
+        let live: HashSet<Key> = all[1..].iter().cloned().collect();
+        journal.retract(&live);
+        assert_eq!(confirmed(load(&dir, STORE)).0, live);
+        journal.record(&all[..1], || unreachable!());
+        assert_eq!(confirmed(load(&dir, STORE)).0.len(), 3);
         fs::remove_dir_all(dir).ok();
     }
 

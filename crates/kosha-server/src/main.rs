@@ -4337,8 +4337,16 @@ impl AppState {
                     seen.remove(&key);
                     break;
                 };
-                // Not a copy of S3 until re-uploaded: the LRU keeps it.
-                self.synced_segments.lock().unwrap().remove(&key);
+                // Not a copy of S3 until re-uploaded: the LRU keeps it, and
+                // the journal stops vouching for it (#857).
+                let live = {
+                    let mut synced = self.synced_segments.lock().unwrap();
+                    synced.remove(&key);
+                    synced.clone()
+                };
+                if let Some(journal) = &self.upload_journal {
+                    journal.retract(&live);
+                }
                 match sync_segment_dir_to_s3(s3, &self.data_dir, &path) {
                     Ok(()) => {
                         self.note_synced(vec![key]);
