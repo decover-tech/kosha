@@ -14593,6 +14593,34 @@ fn handle_put_shards_with_ns(
         Ok(n) => n,
         Err(_) => return api_error(ErrorCode::InvalidArgument, "shards out of range"),
     };
+    // Online grow of an existing sharded namespace N -> N' (sharding v2 P4-1).
+    if let Some(existing) = state.indexer.shard_count(&ns) {
+        if shards == existing {
+            return json_ok(&serde_json::json!({
+                "namespace": namespace,
+                "shards": shards,
+                "changed": false,
+            }));
+        }
+        if shards < existing {
+            return api_error(
+                ErrorCode::InvalidArgument,
+                &format!(
+                    "cannot shrink shard count from {existing} to {shards}; shrinking is not supported"
+                ),
+            );
+        }
+        if state.split_config.grow_enabled {
+            return match shard_split::grow_sharded_namespace(state, &ns, shards) {
+                Ok(changed) => json_ok(&serde_json::json!({
+                    "namespace": namespace,
+                    "shards": shards,
+                    "changed": changed,
+                })),
+                Err(response) => response,
+            };
+        }
+    }
     // Online split of a non-empty unsharded namespace (sharding v2 P3-4).
     if state.split_config.split_enabled && state.indexer.shard_count(&ns).is_none() {
         let has_data = state

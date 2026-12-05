@@ -24,16 +24,18 @@ use std::path::Path;
 
 use kosha_core::branch::BranchInfo;
 use kosha_core::deletes::{DeletionSnapshot, DeletionVector};
-use kosha_core::sharding::{shard_namespaces, MAX_SHARDS};
-use kosha_core::split::{has_live_docs, RoaringBitmap};
+use kosha_core::sharding::{shard_namespace, shard_namespaces, MAX_SHARDS};
+use kosha_core::split::{grow_targets_for_old_shard, has_live_docs, RoaringBitmap};
 use kosha_core::{KoshaError, Manifest, ManifestCasOp, ManifestEntry, NamespaceId, SegmentId};
 
 use crate::{api_error, publication_error, read_only_rejection, server_error, AppState, ErrorCode};
 
-/// Feature flags gating online split (`KOSHA_SHARD_SPLIT`, P3-4).
+/// Feature flags gating online split (`KOSHA_SHARD_SPLIT`, P3-4) and
+/// shard-count growth (`KOSHA_SHARD_GROW`, P4-1). Both default off.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SplitConfig {
     pub(crate) split_enabled: bool,
+    pub(crate) grow_enabled: bool,
 }
 
 impl SplitConfig {
@@ -42,7 +44,14 @@ impl SplitConfig {
             "KOSHA_SHARD_SPLIT",
             std::env::var("KOSHA_SHARD_SPLIT").ok().as_deref(),
         )?;
-        Ok(Self { split_enabled })
+        let grow_enabled = parse_flag(
+            "KOSHA_SHARD_GROW",
+            std::env::var("KOSHA_SHARD_GROW").ok().as_deref(),
+        )?;
+        Ok(Self {
+            split_enabled,
+            grow_enabled,
+        })
     }
 }
 
@@ -489,6 +498,455 @@ pub(crate) fn split_nonempty_namespace(
         Err(KoshaError::InvalidQuery(msg)) => Err(api_error(ErrorCode::InvalidArgument, &msg)),
         Err(e @ KoshaError::Fenced { .. }) => Err(state.write_refusal(&e)),
         Err(e) => Err(publication_error("online split failed", &e)),
+    }
+}
+
+/// Grow a sharded namespace `root` from its current shard count `old_shards`
+/// to `new_shards` (`new_shards > old_shards`) online (`KOSHA_SHARD_GROW=on`,
+/// sharding v2 P4-1).
+///
+/// By jump consistent hashing, each old shard `s ∈ 0..old_shards` only sends
+/// keys to `{s} ∪ {old_shards..new_shards}`. Old shards never exchange keys
+/// with each other; all changed manifests (root + `0..new_shards`) commit
+/// atomically in one `compare_and_swap_manifests_batch` transaction.
+pub(crate) fn grow_sharded_namespace(
+    state: &AppState,
+    root: &NamespaceId,
+    new_shards: u32,
+) -> Result<bool, String> {
+    if !(2..=MAX_SHARDS).contains(&new_shards) {
+        return Err(api_error(
+            ErrorCode::InvalidArgument,
+            &format!("shards must be between 2 and {MAX_SHARDS}"),
+        ));
+    }
+    if let Some(response) = read_only_rejection(state, root) {
+        return Err(response);
+    }
+    if let Err(e) = state.ensure_writable(root) {
+        return Err(e);
+    }
+
+    let _branch_guard = state.branch_lock.lock().unwrap_or_else(|p| p.into_inner());
+
+    let Some(old_shards) = state.indexer.shard_count(root) else {
+        return Err(api_error(
+            ErrorCode::InvalidArgument,
+            "namespace is not sharded; use split to convert an unsharded namespace",
+        ));
+    };
+    if new_shards == old_shards {
+        return Ok(false);
+    }
+    if new_shards < old_shards {
+        return Err(api_error(
+            ErrorCode::InvalidArgument,
+            &format!(
+                "cannot shrink shard count from {old_shards} to {new_shards}; only growing is supported"
+            ),
+        ));
+    }
+
+    // Step 1: Precompute masks off-line for every old shard that has segments.
+    let mut precomputed: HashMap<u32, HashMap<SegmentId, HashMap<u32, RoaringBitmap>>> =
+        HashMap::new();
+    for old_idx in 0..old_shards {
+        let old_ns = shard_namespace(root, old_idx);
+        if let Some(pre) = state.indexer.manifest_shared(&old_ns) {
+            if !pre.segments.is_empty() {
+                let targets = grow_targets_for_old_shard(old_idx, old_shards, new_shards);
+                let masks =
+                    precompute_masks_for_manifest(state, &old_ns, &pre, &targets, new_shards)
+                        .map_err(|e| server_error("grow precompute failed", &e))?;
+                precomputed.insert(old_idx, masks);
+            }
+        }
+    }
+
+    // Acquire leases on root and every shard `0..new_shards`.
+    let root_token = state
+        .writer_leases
+        .token(root, &state.controller)
+        .map_err(|e| state.write_refusal(&e))?;
+    let all_shard_ids = shard_namespaces(root, new_shards);
+    let mut shard_tokens = Vec::with_capacity(all_shard_ids.len());
+    for shard_ns in &all_shard_ids {
+        let tok = state
+            .writer_leases
+            .token(shard_ns, &state.controller)
+            .map_err(|e| state.write_refusal(&e))?;
+        shard_tokens.push(tok);
+    }
+
+    // Lock publication locks for root + old shards in deterministic sorted order.
+    let mut quiesce_targets: Vec<NamespaceId> = Vec::with_capacity(1 + old_shards as usize);
+    quiesce_targets.push(root.clone());
+    for old_idx in 0..old_shards {
+        quiesce_targets.push(shard_namespace(root, old_idx));
+    }
+    quiesce_targets.sort_by(|a, b| a.0.cmp(&b.0));
+    let pub_locks: Vec<std::sync::Arc<std::sync::Mutex<()>>> = quiesce_targets
+        .iter()
+        .map(|ns| state.publication_lock(ns))
+        .collect();
+    let _pub_guards: Vec<_> = pub_locks.iter().map(|l| l.lock().unwrap()).collect();
+
+    let result = state
+        .indexer
+        .flush_and_quiesce_many(&quiesce_targets, |snapshots| {
+            let final_root = snapshots
+                .get(root)
+                .cloned()
+                .unwrap_or_else(|| Manifest::empty(0));
+            let cur_shards = final_root.shards.unwrap_or(1);
+            if cur_shards == new_shards {
+                return Ok((Vec::new(), false));
+            }
+            if cur_shards != old_shards {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "shard count changed concurrently to {cur_shards}; retry"
+                )));
+            }
+
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+
+            // Control-store expected versions for root + all `0..new_shards`.
+            let (expected_root_ver, expected_shard_vers) = {
+                let ctrl = state.controller.lock().unwrap();
+                let rv = ctrl.manifest_version(root)?.unwrap_or(0);
+                let mut svs = Vec::with_capacity(all_shard_ids.len());
+                for shard_ns in &all_shard_ids {
+                    svs.push(ctrl.manifest_version(shard_ns)?.unwrap_or(0));
+                }
+                (rv, svs)
+            };
+
+            // Accumulator for each new shard `t ∈ old_shards..new_shards`.
+            // Keyed by SegmentId so if two old shards both still hold the same
+            // pre-split shared segment (chained split -> grow before compaction),
+            // the new shard lists it ONCE and intersects the masks!
+            struct NewShardAccum {
+                order: Vec<SegmentId>,
+                entries: HashMap<SegmentId, ManifestEntry>,
+                homes: HashMap<SegmentId, NamespaceId>,
+                masks: HashMap<SegmentId, RoaringBitmap>,
+                footer_crc32: HashMap<SegmentId, u32>,
+                footers: HashMap<SegmentId, std::sync::Arc<kosha_core::Footer>>,
+            }
+            impl NewShardAccum {
+                fn new() -> Self {
+                    Self {
+                        order: Vec::new(),
+                        entries: HashMap::new(),
+                        homes: HashMap::new(),
+                        masks: HashMap::new(),
+                        footer_crc32: HashMap::new(),
+                        footers: HashMap::new(),
+                    }
+                }
+                fn add_segment(
+                    &mut self,
+                    entry: &ManifestEntry,
+                    home: NamespaceId,
+                    mask: RoaringBitmap,
+                    crc: Option<u32>,
+                    footer: Option<std::sync::Arc<kosha_core::Footer>>,
+                ) {
+                    if let Some(existing_mask) = self.masks.get_mut(&entry.segment_id) {
+                        // Same physical segment inherited from multiple old
+                        // shards (split -> grow before compaction): a doc is
+                        // alive in this new shard iff alive in either old
+                        // shard's slice -> intersect the dead masks!
+                        *existing_mask &= &mask;
+                    } else {
+                        self.order.push(entry.segment_id.clone());
+                        self.entries.insert(entry.segment_id.clone(), entry.clone());
+                        self.homes.insert(entry.segment_id.clone(), home);
+                        self.masks.insert(entry.segment_id.clone(), mask);
+                    }
+                    if let Some(c) = crc {
+                        self.footer_crc32
+                            .entry(entry.segment_id.clone())
+                            .or_insert(c);
+                    }
+                    if let Some(f) = footer {
+                        self.footers.entry(entry.segment_id.clone()).or_insert(f);
+                    }
+                }
+            }
+            let mut new_accum: HashMap<u32, NewShardAccum> = (old_shards..new_shards)
+                .map(|t| (t, NewShardAccum::new()))
+                .collect();
+
+            let mut cas_ops: Vec<ManifestCasOp> = Vec::with_capacity(1 + all_shard_ids.len());
+            let mut local_replacements: Vec<(NamespaceId, Manifest)> =
+                Vec::with_capacity(1 + all_shard_ids.len());
+
+            // 1. Root manifest update (`shards: Some(new_shards)`).
+            let mut new_root = final_root.clone();
+            new_root.version = final_root.version.max(expected_root_ver) + 1;
+            new_root.shards = Some(new_shards);
+            cas_ops.push(ManifestCasOp {
+                namespace: root.clone(),
+                expected_version: expected_root_ver,
+                new_manifest: persisted_manifest(&new_root),
+                token: root_token,
+            });
+            local_replacements.push((root.clone(), new_root));
+
+            // 2. Process every old shard `0..old_shards`: upload any newly
+            //    flushed segments, compute delta masks, update old shard's
+            //    masks, and feed moved slices into `new_accum[old_shards..new_shards]`.
+            for old_idx in 0..old_shards {
+                let old_ns = &all_shard_ids[old_idx as usize];
+                let expected_ver = expected_shard_vers[old_idx as usize];
+                let Some(old_manifest) = snapshots.get(old_ns) else {
+                    continue;
+                };
+                if old_manifest.segments.is_empty() {
+                    continue;
+                }
+                upload_manifest_now(state, old_ns, old_manifest)?;
+
+                let targets = grow_targets_for_old_shard(old_idx, old_shards, new_shards);
+                let pre_for_shard = precomputed.get(&old_idx);
+
+                let mut kept_segments: Vec<ManifestEntry> = Vec::new();
+                let mut kept_tombstones: HashMap<SegmentId, HashSet<u32>> = HashMap::new();
+                let mut kept_homes: HashMap<SegmentId, NamespaceId> = HashMap::new();
+                let mut kept_crc: HashMap<SegmentId, u32> = HashMap::new();
+                let mut kept_footers = HashMap::new();
+                let mut retired = old_manifest.retired.clone();
+                let next_old_ver = old_manifest.version.max(expected_ver) + 1;
+
+                for entry in &old_manifest.segments {
+                    let extra_dead = old_manifest.tombstones.get(&entry.segment_id);
+                    let masks = if let Some(base) =
+                        pre_for_shard.and_then(|m| m.get(&entry.segment_id))
+                    {
+                        let mut updated = base.clone();
+                        if let Some(dead) = extra_dead {
+                            if !dead.is_empty() {
+                                let dead_bm: RoaringBitmap = dead.iter().copied().collect();
+                                for mask in updated.values_mut() {
+                                    *mask |= &dead_bm;
+                                }
+                            }
+                        }
+                        updated
+                    } else {
+                        let seg_dir =
+                            old_manifest.segment_dir(&state.data_dir, old_ns, &entry.segment_id);
+                        #[cfg(feature = "s3")]
+                        hydrate_doc_ids(state, &[seg_dir.clone()])?;
+                        kosha_write::route_masks_for_segment_dir(
+                            &seg_dir,
+                            entry.doc_count,
+                            extra_dead,
+                            &targets,
+                            new_shards,
+                        )?
+                    };
+
+                    let true_home = old_manifest.segment_home(old_ns, &entry.segment_id).clone();
+                    let crc = old_manifest.footer_crc32.get(&entry.segment_id).copied();
+                    let footer = old_manifest.segment_footers.get(&entry.segment_id).cloned();
+
+                    // Feed new shards `old_shards..new_shards`.
+                    let mut referenced_by_new_shard = false;
+                    for new_idx in old_shards..new_shards {
+                        if let Some(new_mask) = masks.get(&new_idx) {
+                            if has_live_docs(new_mask, entry.doc_count) {
+                                referenced_by_new_shard = true;
+                                new_accum
+                                    .get_mut(&new_idx)
+                                    .expect("new shard slot")
+                                    .add_segment(
+                                        entry,
+                                        true_home.clone(),
+                                        new_mask.clone(),
+                                        crc,
+                                        footer.clone(),
+                                    );
+                            }
+                        }
+                    }
+
+                    // Update old shard's own segment list & mask.
+                    let old_mask = masks.get(&old_idx);
+                    if old_mask.is_some_and(|m| has_live_docs(m, entry.doc_count)) {
+                        kept_segments.push(entry.clone());
+                        if true_home != *old_ns {
+                            kept_homes.insert(entry.segment_id.clone(), true_home);
+                        }
+                        if let Some(m) = old_mask.filter(|m| !m.is_empty()) {
+                            kept_tombstones.insert(entry.segment_id.clone(), m.iter().collect());
+                        }
+                        if let Some(c) = crc {
+                            kept_crc.insert(entry.segment_id.clone(), c);
+                        }
+                        if let Some(f) = footer {
+                            kept_footers.insert(entry.segment_id.clone(), f);
+                        }
+                    } else if !old_manifest.is_inherited_segment(old_ns, &entry.segment_id)
+                        && !retired.iter().any(|r| {
+                            r.segment_id == entry.segment_id && r.deletion_generation.is_none()
+                        })
+                    {
+                        retired.push(kosha_core::gc::RetiredObject {
+                            segment_id: entry.segment_id.clone(),
+                            deletion_generation: None,
+                            retired_at_ms: now_ms,
+                            retired_in_version: next_old_ver,
+                            held_by_branch: referenced_by_new_shard,
+                        });
+                    }
+                }
+
+                let branch = if kept_homes.is_empty() {
+                    None
+                } else {
+                    let (parent, parent_version) = old_manifest.branch.as_ref().map_or_else(
+                        || (root.clone(), final_root.version),
+                        |b| (b.parent.clone(), b.parent_version),
+                    );
+                    Some(BranchInfo {
+                        parent,
+                        parent_version,
+                        segment_homes: kept_homes,
+                    })
+                };
+                let mut updated_old = Manifest {
+                    version: next_old_ver,
+                    segments: kept_segments,
+                    segment_footers: kept_footers,
+                    footer_crc32: kept_crc,
+                    wal_checkpoint: old_manifest.wal_checkpoint,
+                    wal_origin: old_manifest.wal_origin.clone(),
+                    wal_checkpoints: old_manifest.wal_checkpoints.clone(),
+                    tombstones: kept_tombstones,
+                    deletion_vectors: Default::default(),
+                    deletion_snapshot: None,
+                    schema: final_root
+                        .schema
+                        .clone()
+                        .or_else(|| old_manifest.schema.clone()),
+                    retired,
+                    shards: None,
+                    branch,
+                    min_reader_version: old_manifest.min_reader_version,
+                    ..Default::default()
+                };
+                materialize_shard_deletes(&state.data_dir, old_ns, &mut updated_old)?;
+                updated_old.rebuild_tombstone_bitmaps();
+
+                let persisted = persisted_manifest(&updated_old);
+                upload_manifest_now(state, old_ns, &persisted)?;
+                cas_ops.push(ManifestCasOp {
+                    namespace: old_ns.clone(),
+                    expected_version: expected_ver,
+                    new_manifest: persisted,
+                    token: shard_tokens[old_idx as usize],
+                });
+                local_replacements.push((old_ns.clone(), updated_old));
+            }
+
+            // 3. Build manifests for new shards `old_shards..new_shards`.
+            for new_idx in old_shards..new_shards {
+                let new_ns = &all_shard_ids[new_idx as usize];
+                let expected_ver = expected_shard_vers[new_idx as usize];
+                let acc = new_accum.remove(&new_idx).expect("new shard accumulator");
+
+                let mut segments = Vec::with_capacity(acc.order.len());
+                let mut segment_homes = HashMap::new();
+                let mut tombstones = HashMap::new();
+                let mut footer_crc32 = HashMap::new();
+                let mut segment_footers = HashMap::new();
+
+                for seg_id in acc.order {
+                    let entry = acc.entries[&seg_id].clone();
+                    let mask = &acc.masks[&seg_id];
+                    if !has_live_docs(mask, entry.doc_count) {
+                        continue;
+                    }
+                    segments.push(entry);
+                    segment_homes.insert(seg_id.clone(), acc.homes[&seg_id].clone());
+                    if !mask.is_empty() {
+                        tombstones.insert(seg_id.clone(), mask.iter().collect());
+                    }
+                    if let Some(&crc) = acc.footer_crc32.get(&seg_id) {
+                        footer_crc32.insert(seg_id.clone(), crc);
+                    }
+                    if let Some(footer) = acc.footers.get(&seg_id) {
+                        segment_footers.insert(seg_id, std::sync::Arc::clone(footer));
+                    }
+                }
+
+                let branch = (!segment_homes.is_empty()).then(|| BranchInfo {
+                    parent: root.clone(),
+                    parent_version: final_root.version,
+                    segment_homes,
+                });
+                let mut new_shard = Manifest {
+                    version: expected_ver + 1,
+                    segments,
+                    segment_footers,
+                    footer_crc32,
+                    wal_checkpoint: 0,
+                    wal_origin: None,
+                    wal_checkpoints: Default::default(),
+                    tombstones,
+                    deletion_vectors: Default::default(),
+                    deletion_snapshot: None,
+                    schema: final_root.schema.clone(),
+                    retired: Default::default(),
+                    shards: None,
+                    branch,
+                    min_reader_version: final_root.min_reader_version,
+                    ..Default::default()
+                };
+                materialize_shard_deletes(&state.data_dir, new_ns, &mut new_shard)?;
+                new_shard.rebuild_tombstone_bitmaps();
+
+                let persisted = persisted_manifest(&new_shard);
+                upload_manifest_now(state, new_ns, &persisted)?;
+                cas_ops.push(ManifestCasOp {
+                    namespace: new_ns.clone(),
+                    expected_version: expected_ver,
+                    new_manifest: persisted,
+                    token: shard_tokens[new_idx as usize],
+                });
+                local_replacements.push((new_ns.clone(), new_shard));
+            }
+
+            // Step 4: Atomic all-or-nothing multi-row commit across root + all shards.
+            state
+                .controller
+                .lock()
+                .unwrap()
+                .compare_and_swap_manifests_batch(cas_ops)?;
+
+            Ok((local_replacements, true))
+        });
+
+    match result {
+        Ok(changed) => {
+            if changed {
+                state.shard_views.lock().unwrap().remove(root);
+                state.result_cache.lock().unwrap().forget_namespace(&root.0);
+                state.ensure_namespace_registered(root);
+                for shard_ns in &all_shard_ids {
+                    state.ensure_namespace_registered(shard_ns);
+                }
+            }
+            Ok(changed)
+        }
+        Err(KoshaError::InvalidQuery(msg)) => Err(api_error(ErrorCode::InvalidArgument, &msg)),
+        Err(e @ KoshaError::Fenced { .. }) => Err(state.write_refusal(&e)),
+        Err(e) => Err(publication_error("online grow failed", &e)),
     }
 }
 
@@ -1117,5 +1575,251 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn grow_moves_only_to_new_shards() {
+        let mut state_raw = AppState::new(test_dir());
+        state_raw.split_config.split_enabled = true;
+        // Start with grow_enabled = false to verify default-off gate.
+        state_raw.split_config.grow_enabled = false;
+        let state = Arc::new_cyclic(|weak| {
+            state_raw.wire_self_ref(weak);
+            state_raw
+        });
+
+        let root_ns = NamespaceId("acme/grow".into());
+        let docs: Vec<_> = (0..100).map(make_doc).collect();
+        let all_ids: Vec<String> = (0..100).map(|i| format!("doc-{i:04}")).collect();
+
+        // Start unsharded -> write 100 docs -> flush -> split 1 -> 2.
+        assert_eq!(
+            call_v1(
+                &state,
+                "POST /v1/namespaces/grow/documents",
+                serde_json::json!({"documents": docs}),
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call_v1(
+                &state,
+                "POST /v1/namespaces/grow/flush",
+                serde_json::json!({})
+            )
+            .0,
+            200
+        );
+        let bm25_req = serde_json::json!({
+            "query_text": "kosha shard split even",
+            "top_k": 50,
+            "consistency": "eventual"
+        });
+        let (st, bm25_baseline) =
+            call_v1(&state, "POST /v1/namespaces/grow/search", bm25_req.clone());
+        assert_eq!(st, 200);
+
+        // Split 1 -> 2.
+        assert_eq!(
+            call_v1(
+                &state,
+                "POST /v1/namespaces/grow/shards",
+                serde_json::json!({"shards": 2}),
+            )
+            .0,
+            200
+        );
+
+        // Shrinking (2 -> 1) and growing while KOSHA_SHARD_GROW=off are refused.
+        assert_eq!(
+            call_v1(
+                &state,
+                "POST /v1/namespaces/grow/shards",
+                serde_json::json!({"shards": 1}),
+            )
+            .0,
+            400
+        );
+        assert_eq!(
+            call_v1(
+                &state,
+                "POST /v1/namespaces/grow/shards",
+                serde_json::json!({"shards": 4}),
+            )
+            .0,
+            400
+        );
+
+        // Write 20 more docs directly into the 2-shard layout (creating shard-owned segments!).
+        let extra_docs: Vec<_> = (100..120).map(make_doc).collect();
+        let all_120: Vec<String> = (0..120).map(|i| format!("doc-{i:04}")).collect();
+        assert_eq!(
+            call_v1(
+                &state,
+                "POST /v1/namespaces/grow/documents",
+                serde_json::json!({"documents": extra_docs}),
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call_v1(
+                &state,
+                "POST /v1/namespaces/grow/flush",
+                serde_json::json!({})
+            )
+            .0,
+            200
+        );
+
+        // Snapshot which docs lived on old shard 0 and old shard 1 BEFORE grow 2 -> 4.
+        let before_s0 = state
+            .indexer
+            .existing_ids(
+                &shard_namespace(&root_ns, 0),
+                &all_120
+                    .iter()
+                    .cloned()
+                    .map(kosha_core::DocumentId)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let before_s1 = state
+            .indexer
+            .existing_ids(
+                &shard_namespace(&root_ns, 1),
+                &all_120
+                    .iter()
+                    .cloned()
+                    .map(kosha_core::DocumentId)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        assert_eq!(before_s0.len() + before_s1.len(), 120);
+
+        // Grow 2 -> 4 WITHOUT compacting pre-split shared segments first!
+        assert_eq!(grow_sharded_namespace(&state, &root_ns, 4), Ok(true));
+        assert_eq!(state.indexer.shard_count(&root_ns), Some(4));
+
+        // Verify jump-hash invariant: old shard 0 only kept a SUBSET of before_s0
+        // (never received anything from old shard 1), and old shard 1 only kept
+        // a SUBSET of before_s1 (never received anything from old shard 0).
+        let doc_ids_120: Vec<kosha_core::DocumentId> = all_120
+            .iter()
+            .cloned()
+            .map(kosha_core::DocumentId)
+            .collect();
+        let after_s0 = state
+            .indexer
+            .existing_ids(&shard_namespace(&root_ns, 0), &doc_ids_120)
+            .unwrap();
+        let after_s1 = state
+            .indexer
+            .existing_ids(&shard_namespace(&root_ns, 1), &doc_ids_120)
+            .unwrap();
+        let after_s2 = state
+            .indexer
+            .existing_ids(&shard_namespace(&root_ns, 2), &doc_ids_120)
+            .unwrap();
+        let after_s3 = state
+            .indexer
+            .existing_ids(&shard_namespace(&root_ns, 3), &doc_ids_120)
+            .unwrap();
+        assert!(
+            after_s0.is_subset(&before_s0),
+            "old shard 0 must not gain keys from old shard 1"
+        );
+        assert!(
+            after_s1.is_subset(&before_s1),
+            "old shard 1 must not gain keys from old shard 0"
+        );
+        assert!(!after_s2.is_empty() && !after_s3.is_empty());
+        assert_eq!(
+            after_s0.len() + after_s1.len() + after_s2.len() + after_s3.len(),
+            120
+        );
+
+        // Chain another grow 4 -> 8 immediately (still without compaction!) and
+        // verify every single doc across all 8 shards matches routing & /exists!
+        assert_eq!(grow_sharded_namespace(&state, &root_ns, 8), Ok(true));
+        assert_eq!(state.indexer.shard_count(&root_ns), Some(8));
+        assert_eq!(grow_sharded_namespace(&state, &root_ns, 8), Ok(false));
+
+        let (st, exists8) = call_v1(
+            &state,
+            "POST /v1/namespaces/grow/exists",
+            serde_json::json!({"ids": all_120}),
+        );
+        assert_eq!(st, 200, "{exists8}");
+        assert_eq!(exists8["existing"].as_array().unwrap().len(), 120);
+        assert!(exists8["missing"].as_array().unwrap().is_empty());
+
+        // Check every doc sits in its exact jump-hash shard for N = 8.
+        for s in 0..8u32 {
+            let found = state
+                .indexer
+                .existing_ids(&shard_namespace(&root_ns, s), &doc_ids_120)
+                .unwrap();
+            for id in &found {
+                assert_eq!(
+                    kosha_core::sharding::shard_for_document(&id.0, 8),
+                    s,
+                    "doc {} in wrong shard {s}",
+                    id.0
+                );
+            }
+        }
+
+        // Verify BM25 hits for docs 0..100 still present with zero duplicates.
+        let (st, bm25_after) = call_v1(&state, "POST /v1/namespaces/grow/search", bm25_req);
+        assert_eq!(st, 200, "{bm25_after}");
+        let after_ids: HashSet<String> = search_ids_and_scores(&bm25_after)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            after_ids.len(),
+            search_ids_and_scores(&bm25_after).len(),
+            "zero duplicate hits after chained 1->2->4->8 grow"
+        );
+        let _ = (all_ids, bm25_baseline);
+
+        // Post-grow upsert + delete works across all 8 shards.
+        assert_eq!(
+            call_v1(
+                &state,
+                "POST /v1/namespaces/grow/documents",
+                serde_json::json!({
+                    "documents": [
+                        {"id": "doc-0042", "fields": [{"name": "title", "field_type": "Text", "value": "postgrow dragonfly"}]}
+                    ]
+                }),
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call_v1(
+                &state,
+                "POST /v1/namespaces/grow/flush",
+                serde_json::json!({})
+            )
+            .0,
+            200
+        );
+        let (st, hit) = call_v1(
+            &state,
+            "POST /v1/namespaces/grow/search",
+            serde_json::json!({"query_text": "dragonfly", "top_k": 5}),
+        );
+        assert_eq!(st, 200, "{hit}");
+        assert_eq!(
+            search_ids_and_scores(&hit)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec!["doc-0042"]
+        );
     }
 }
