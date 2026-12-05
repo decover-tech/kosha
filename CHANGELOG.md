@@ -6,6 +6,23 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.6.2] - 2026-12-04
+
+Hotfix on the 0.6.1 line (branch `release/0.6.x`): only the two changes below.
+
+### Fixed
+
+- Disk cache: recording a hydrated or uploaded file no longer runs an eviction pass on the
+  caller's thread; it wakes the background evictor instead. Over its bound, an ingest pod used
+  to stall every write to a namespace for ~130 s whenever a rebase hydrated id files while
+  holding the namespace's publication lock. Victims are now picked in batches with short lock
+  holds, entries that count no bytes are settled instead of re-evicted, and `freed_bytes`
+  reports only what a pass freed (#870).
+
+### Operations
+
+- Prod ingest `KOSHA_CACHE_MAX_BYTES` raised to 1.5 TB as a stopgap for the stall above (#868).
+
 ## [0.6.1] - 2026-12-04
 
 Faster ingest startup, a retryable answer for transient object-store failures,
