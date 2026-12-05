@@ -961,7 +961,8 @@ pub struct S3Storage {
     rt: tokio::runtime::Runtime,
     client: aws_sdk_s3::Client,
     custom_endpoint: bool,
-    /// `S3Config::endpoint`, for [`Self::journal_identity`].
+    /// `S3Config::endpoint` (else `AWS_ENDPOINT_URL_S3`), for
+    /// [`Self::journal_identity`].
     endpoint: Option<String>,
     sse: SseConfig,
     tenant_kms_key_lookup: Option<Box<TenantKmsKeyLookup>>,
@@ -1023,7 +1024,12 @@ impl S3Storage {
             rt,
             client,
             custom_endpoint: config.endpoint.is_some(),
-            endpoint: config.endpoint.clone(),
+            // The SDK also honours the S3-only override.
+            endpoint: config.endpoint.clone().or_else(|| {
+                std::env::var("AWS_ENDPOINT_URL_S3")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            }),
             gcs: config.gcs,
             sse: config.sse,
             tenant_kms_key_lookup: None,
