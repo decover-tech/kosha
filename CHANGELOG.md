@@ -6,6 +6,24 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.6.3] - 2026-12-04
+
+Hotfix on the 0.6.2 line (branch `release/0.6.x`): only the change below.
+
+### Fixed
+
+- Writes after an ingest restart no longer download the whole namespace first. The first write
+  to a namespace on a restarted pod made every segment local (vectors included) before it could
+  build the id index and vector dimensions it checks against; on a large bulk-loaded namespace
+  bigger than the pod's disk-cache bound the download thrashed against the evictor and no write
+  completed, and concurrent writes each started their own. The writer now builds the id index
+  from each segment's id files (`footer.json`, `doc_store.offsets`, `_COMMIT`), learns vector
+  dimensions from the footers, and resolves a pending WAL recovery through the id index, once per
+  namespace however many writes arrive together. An upsert of an existing id still deletes the
+  old copy by position. Flushes (`POST /flush`, the idle-flush timer, flush workers) resolve a
+  WAL recovery the same way instead of making every segment local. Full hydration remains the
+  fallback when the id files cannot be fetched.
+
 ## [0.6.2] - 2026-12-04
 
 Hotfix on the 0.6.1 line (branch `release/0.6.x`): only the two changes below.
