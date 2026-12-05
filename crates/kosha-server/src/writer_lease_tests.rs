@@ -1707,10 +1707,17 @@ fn split_mode_refresher_install_keeps_the_ingests_unpublished_delete() {
     let published = ingest.hydrated_remote_manifest(&ns()).unwrap().unwrap();
     assert!(published.version > newer, "the delete was never published");
     let total: u32 = published.segments.iter().map(|e| e.doc_count).sum();
-    assert_eq!(
-        total - live_docs(&published),
-        before as u32,
+    assert!(
+        total - live_docs(&published) >= before as u32,
         "the committed manifest lost the ingest's delete"
+    );
+    // `b` and `c`, once each. The delete's flush wrote the ingest's
+    // buffered `c` into a segment of its own; the indexer had committed
+    // `c` too, so the rebase onto its version tombstones that copy.
+    assert_eq!(
+        live_docs(&published),
+        2,
+        "the delete was lost or `c` is live twice"
     );
 }
 
