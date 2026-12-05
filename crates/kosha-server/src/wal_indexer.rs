@@ -25,13 +25,16 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use kosha_core::{KoshaError, NamespaceId};
 use kosha_write::wal::StripedWalReader;
 
 use crate::{role, AppState};
+
+/// How often a skip of a deleted namespace's WAL records is logged.
+const DELETED_SKIP_WARN_EVERY: Duration = Duration::from_secs(300);
 
 /// Summary of one WAL-indexer poll tick (logged and asserted in tests).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -251,11 +254,20 @@ fn index_one_namespace(
     if stored.is_none() {
         let retired = state.controller.lock().unwrap().retired_version(ns)?;
         if let Some(retired) = retired {
-            eprintln!(
-                "WARN: WAL indexer: ns={} has WAL records but was deleted (retired at version \
-                 {retired}); not re-creating it from them",
-                ns.0
-            );
+            // Every tick until the stream's writer discards them, so at most
+            // one line per `DELETED_SKIP_WARN_EVERY` for all namespaces.
+            static LAST_WARN: Mutex<Option<Instant>> = Mutex::new(None);
+            let mut last = LAST_WARN.lock().unwrap();
+            if last.is_none_or(|at| at.elapsed() >= DELETED_SKIP_WARN_EVERY) {
+                *last = Some(Instant::now());
+                eprintln!(
+                    "WARN: WAL indexer: ns={} has WAL records but was deleted (retired at \
+                     version {retired}); not re-creating it from them (such skips are logged \
+                     at most every {}s)",
+                    ns.0,
+                    DELETED_SKIP_WARN_EVERY.as_secs()
+                );
+            }
             return Ok(0);
         }
         state.ensure_namespace_registered(ns);

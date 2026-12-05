@@ -436,6 +436,41 @@ mod pg {
                 let new_version = renamed_version(version, to_retired.map(|(v,)| v as u64));
                 let new_json = renamed_segments_json(&segments_json, from, to, new_version)?;
 
+                // `to`'s lease row before its namespace and manifest rows: a fenced
+                // CAS creating `to` takes the lease row first too, so the two never
+                // wait on each other in a cycle.
+                let lease_token = match lease {
+                    Some((holder, token, expires_at)) => {
+                        let (carried,): (i64,) = sqlx::query_as(
+                            "INSERT INTO kosha.writer_leases AS l \
+                                 (namespace_id, holder, token, expires_at) \
+                             VALUES ($1, $2, $3, $4) \
+                             ON CONFLICT (namespace_id) DO UPDATE SET \
+                                 holder = EXCLUDED.holder, \
+                                 token = GREATEST(l.token, EXCLUDED.token), \
+                                 expires_at = EXCLUDED.expires_at \
+                             RETURNING token",
+                        )
+                        .bind(&to.0)
+                        .bind(&holder)
+                        .bind(token)
+                        .bind(expires_at)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(control_plane_error)?;
+                        // Fence whoever still holds `from`.
+                        sqlx::query(
+                            "UPDATE kosha.writer_leases SET token = token + 1, expires_at = now() \
+                             WHERE namespace_id = $1",
+                        )
+                        .bind(&from.0)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(control_plane_error)?;
+                        Some(carried as u64)
+                    }
+                    None => None,
+                };
                 let inserted = sqlx::query(
                     "INSERT INTO kosha.namespaces (id, created_at) \
                      SELECT $2, created_at FROM kosha.namespaces WHERE id = $1 \
@@ -486,38 +521,6 @@ mod pg {
                 .await
                 .map_err(control_plane_error)?;
 
-                let lease_token = match lease {
-                    Some((holder, token, expires_at)) => {
-                        let (carried,): (i64,) = sqlx::query_as(
-                            "INSERT INTO kosha.writer_leases AS l \
-                                 (namespace_id, holder, token, expires_at) \
-                             VALUES ($1, $2, $3, $4) \
-                             ON CONFLICT (namespace_id) DO UPDATE SET \
-                                 holder = EXCLUDED.holder, \
-                                 token = GREATEST(l.token, EXCLUDED.token), \
-                                 expires_at = EXCLUDED.expires_at \
-                             RETURNING token",
-                        )
-                        .bind(&to.0)
-                        .bind(&holder)
-                        .bind(token)
-                        .bind(expires_at)
-                        .fetch_one(&mut *tx)
-                        .await
-                        .map_err(control_plane_error)?;
-                        // Fence whoever still holds `from`.
-                        sqlx::query(
-                            "UPDATE kosha.writer_leases SET token = token + 1, expires_at = now() \
-                             WHERE namespace_id = $1",
-                        )
-                        .bind(&from.0)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(control_plane_error)?;
-                        Some(carried as u64)
-                    }
-                    None => None,
-                };
                 tx.commit().await.map_err(control_plane_error)?;
                 Ok(RenameOutcome {
                     manifest: decode(new_version, &new_json),
@@ -608,6 +611,40 @@ mod pg {
                         new_version,
                     )?;
 
+                    // `to`'s lease row before its namespace and manifest rows: a fenced
+                    // CAS creating `to` takes the lease row first too, so the two never
+                    // wait on each other in a cycle.
+                    let lease_token = match lease {
+                        Some((holder, token, expires_at)) => {
+                            let (carried,): (i64,) = sqlx::query_as(
+                                "INSERT INTO kosha.writer_leases AS l \
+                                     (namespace_id, holder, token, expires_at) \
+                                 VALUES ($1, $2, $3, $4) \
+                                 ON CONFLICT (namespace_id) DO UPDATE SET \
+                                     holder = EXCLUDED.holder, \
+                                     token = GREATEST(l.token, EXCLUDED.token), \
+                                     expires_at = EXCLUDED.expires_at \
+                                 RETURNING token",
+                            )
+                            .bind(&to.0)
+                            .bind(&holder)
+                            .bind(token)
+                            .bind(expires_at)
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(control_plane_error)?;
+                            sqlx::query(
+                                "UPDATE kosha.writer_leases SET token = token + 1, expires_at = now() \
+                                 WHERE namespace_id = $1",
+                            )
+                            .bind(&from.0)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(control_plane_error)?;
+                            Some(carried as u64)
+                        }
+                        None => None,
+                    };
                     let inserted = sqlx::query(
                         "INSERT INTO kosha.namespaces (id, created_at) \
                          SELECT $2, created_at FROM kosha.namespaces WHERE id = $1 \
@@ -656,37 +693,6 @@ mod pg {
                     .await
                     .map_err(control_plane_error)?;
 
-                    let lease_token = match lease {
-                        Some((holder, token, expires_at)) => {
-                            let (carried,): (i64,) = sqlx::query_as(
-                                "INSERT INTO kosha.writer_leases AS l \
-                                     (namespace_id, holder, token, expires_at) \
-                                 VALUES ($1, $2, $3, $4) \
-                                 ON CONFLICT (namespace_id) DO UPDATE SET \
-                                     holder = EXCLUDED.holder, \
-                                     token = GREATEST(l.token, EXCLUDED.token), \
-                                     expires_at = EXCLUDED.expires_at \
-                                 RETURNING token",
-                            )
-                            .bind(&to.0)
-                            .bind(&holder)
-                            .bind(token)
-                            .bind(expires_at)
-                            .fetch_one(&mut *tx)
-                            .await
-                            .map_err(control_plane_error)?;
-                            sqlx::query(
-                                "UPDATE kosha.writer_leases SET token = token + 1, expires_at = now() \
-                                 WHERE namespace_id = $1",
-                            )
-                            .bind(&from.0)
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(control_plane_error)?;
-                            Some(carried as u64)
-                        }
-                        None => None,
-                    };
                     results[idx] = Some((
                         to.clone(),
                         RenameOutcome {
