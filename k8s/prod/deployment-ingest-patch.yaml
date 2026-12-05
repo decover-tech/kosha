@@ -53,8 +53,12 @@ spec:
             # since 0.6.0 (#855) only S3-durable segment files are evicted, in
             # the background, never at startup. Leaves ~0.5 TB for in-flight
             # flushes and hydration.
+            # Raised to 1.5 TB (~340 GB headroom on the 1.84 TB store) as a
+            # stopgap: over budget, recording each hydrated file runs an
+            # eviction pass on the caller's thread, which stalled a namespace's
+            # publish for ~130 s per rebase. Revert to 1.2 TB once that fix ships.
             - name: KOSHA_CACHE_MAX_BYTES
-              value: "1200000000000"
+              value: "1500000000000"
             # Bulk backfill: one large namespace seals a 50k-row segment
             # every ~30 s, and each segment's upload takes 40-90 s, so the
             # default 30 s publication-lag bound (#831) refuses almost every
