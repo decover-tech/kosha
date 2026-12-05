@@ -717,9 +717,9 @@ scripts/staging_hold.sh off                         # as soon as the run ends
 
 A hold is the ConfigMap `kosha-deploy-hold` in namespace `kosha`
 (`until` in RFC 3339 UTC, `reason`, `by`). While it is active, the
-`deploy-staging` job still builds and pushes `:main` but skips the
-`kubectl apply` / rollout, succeeding with a "staging deploy held" warning
-that links the run. Holds end by themselves: past `until` they are ignored,
+release still builds and pushes `:main` (the `build-amd64` / `merge` jobs),
+but `deploy-staging` skips the `kubectl apply` / rollout and succeeds with a
+"staging deploy held" warning. Holds end by themselves: past `until` they are ignored,
 and a hold whose `until` is more than 12h away (a hand-edited ConfigMap) is
 ignored with a warning, so a forgotten hold cannot block deploys for more
 than 12h. Renew with `on` if a run needs longer.
@@ -728,8 +728,11 @@ than 12h. Renew with `on` if a run needs longer.
   (`deploy.yml`) run always deploys — that is how a test branch is put on
   staging during a hold. Production deploys are unaffected.
 - A held deploy is not retried. After `off`, staging stays on the build it
-  had until the next push to `main`, or re-run the held job from the run the
-  warning links.
+  had until the next push to `main`. To deploy `main` right away, run
+  `gh workflow run deploy.yml -R decover-tech/kosha --ref main -f environment=staging`.
+  Do not re-run an older held job: it checks out that run's commit (its
+  `k8s/stage` manifests) but resolves `:main` at run time, pairing old
+  manifests with a newer image.
 - If the job cannot read the ConfigMap (RBAC, API error), it fails instead
   of deploying through a hold it could not see.
 
