@@ -27,6 +27,10 @@ pub const DEFAULT_REFRESH_MS: u64 = 500;
 /// At most one control-plane warning per this window; the rest are counted.
 const WARN_EVERY: Duration = Duration::from_secs(10);
 
+/// Longest wait before the refresher tries again to install a namespace
+/// whose install keeps failing ([`ManifestFollow::record_install_failure`]).
+const INSTALL_RETRY_MAX: Duration = Duration::from_secs(30);
+
 /// `KOSHA_MANIFEST_REFRESH_MS` (default 500; `0` disables the background
 /// refresher, and query pods then check the control store before every
 /// search, the pre-#232 behavior).
@@ -85,6 +89,9 @@ pub struct ManifestFollow {
     last_error: Mutex<Option<(SystemTime, Instant, String)>>,
     last_poll_ok_at: Mutex<Option<SystemTime>>,
     warn: Mutex<(Option<Instant>, u64)>,
+    /// Namespaces whose last install by the refresher failed: consecutive
+    /// failures, and when the next attempt is due.
+    install_failures: Mutex<HashMap<NamespaceId, (u32, Instant)>>,
 }
 
 impl ManifestFollow {
@@ -97,7 +104,43 @@ impl ManifestFollow {
             last_error: Mutex::new(None),
             last_poll_ok_at: Mutex::new(None),
             warn: Mutex::new((None, 0)),
+            install_failures: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Whether the refresher may try to install `ns` at `now`: not while
+    /// it backs off a failed install.
+    pub fn install_due(&self, ns: &NamespaceId, now: Instant) -> bool {
+        self.install_failures
+            .lock()
+            .unwrap()
+            .get(ns)
+            .is_none_or(|(_, due)| now >= *due)
+    }
+
+    /// The refresher could not install `ns` (a deletion vector it cannot
+    /// read, a writer's rebase that aborts): back off before the next
+    /// attempt, from twice the refresh interval doubling up to
+    /// [`INSTALL_RETRY_MAX`], since every attempt re-reads the namespace's
+    /// committed manifest and deletion vectors. Returns the consecutive
+    /// failures and the wait.
+    pub fn record_install_failure(&self, ns: &NamespaceId, now: Instant) -> (u32, Duration) {
+        let base = self
+            .interval
+            .unwrap_or(Duration::from_millis(DEFAULT_REFRESH_MS));
+        let mut failures = self.install_failures.lock().unwrap();
+        let entry = failures.entry(ns.clone()).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        let wait = base
+            .saturating_mul(1u32 << entry.0.min(16))
+            .min(INSTALL_RETRY_MAX);
+        entry.1 = now + wait;
+        (entry.0, wait)
+    }
+
+    /// `ns` is installed (or gone): no backoff.
+    pub fn forget_install_failure(&self, ns: &NamespaceId) {
+        self.install_failures.lock().unwrap().remove(ns);
     }
 
     /// The namespace's local manifest was at least `stored_version` as of
@@ -139,6 +182,7 @@ impl ManifestFollow {
     /// next search on it is a cold load.
     pub fn forget(&self, ns: &NamespaceId) {
         self.namespaces.lock().unwrap().remove(ns);
+        self.forget_install_failure(ns);
     }
 
     /// Time since the namespace was last confirmed current; `None` if never.
@@ -293,6 +337,30 @@ mod tests {
         assert_eq!(follow.lag(&ns, later), Some(Duration::from_secs(1)));
         follow.note_stored_version(&ns, 9);
         assert_eq!(follow.status(&ns).unwrap().stored_version, 9);
+    }
+
+    #[test]
+    fn a_failing_install_backs_off_doubling_to_a_cap_until_it_succeeds() {
+        let follow = ManifestFollow::new(Some(Duration::from_millis(500)));
+        let ns = NamespaceId("t/a".into());
+        let other = NamespaceId("t/b".into());
+        let t0 = Instant::now();
+        assert!(follow.install_due(&ns, t0));
+        let waits: Vec<u64> = (0..8)
+            .map(|_| follow.record_install_failure(&ns, t0).1.as_millis() as u64)
+            .collect();
+        assert_eq!(
+            waits,
+            [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]
+        );
+        assert!(!follow.install_due(&ns, t0 + Duration::from_secs(29)));
+        assert!(follow.install_due(&ns, t0 + Duration::from_secs(30)));
+        assert!(follow.install_due(&other, t0), "per namespace");
+        follow.forget_install_failure(&ns);
+        assert!(follow.install_due(&ns, t0));
+        assert_eq!(follow.record_install_failure(&ns, t0).0, 1, "reset");
+        follow.forget(&ns);
+        assert!(follow.install_due(&ns, t0));
     }
 
     #[test]

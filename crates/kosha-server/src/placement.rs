@@ -235,8 +235,10 @@ pub(crate) fn planned_handoff_shard(state: &AppState, shard: &NamespaceId) {
 }
 
 /// Graceful SIGTERM handoff: flush & publish every held shard, release all
-/// leases, and deregister this pod from `kosha.ingest_members`.
-pub(crate) fn shutdown_handoff(state: &AppState) {
+/// leases, and deregister this pod from `kosha.ingest_members`. Past
+/// `deadline` (the shutdown budget) a shard's lease is released without
+/// the flush: its buffered writes stay in the WAL for the next owner.
+pub(crate) fn shutdown_handoff(state: &AppState, deadline: std::time::Instant) {
     if !state.placement.is_rendezvous() {
         return;
     }
@@ -247,7 +249,11 @@ pub(crate) fn shutdown_handoff(state: &AppState) {
         .filter(is_managed_shard)
         .collect();
     for shard in held_shards {
-        planned_handoff_shard(state, &shard);
+        if std::time::Instant::now() < deadline {
+            planned_handoff_shard(state, &shard);
+        } else {
+            state.writer_leases.release(&shard, &state.controller);
+        }
     }
     if let Some(self_member) = state.placement.member.as_ref() {
         let _ = state

@@ -147,6 +147,7 @@ mod segment_commit;
 mod segment_gc;
 #[cfg(all(test, feature = "s3"))]
 mod segment_pin_tests;
+mod shutdown;
 mod span_writes;
 mod tenant_key_admin;
 mod tenant_limits;
@@ -471,6 +472,9 @@ struct AppState {
     /// Namespaces with an offsets-backfill job currently running — one job
     /// per namespace at a time.
     backfill_jobs: Mutex<std::collections::HashSet<String>>,
+    /// Background builds (WAL-indexer and compaction passes) that SIGTERM
+    /// waits for, and whether shutdown has begun (see `shutdown`).
+    shutdown: shutdown::Shutdown,
     /// Compaction jobs and per-namespace scheduler state (#242): every pass,
     /// scheduled or requested through the API, is registered here, so the
     /// global concurrency budget and one-pass-per-namespace hold across both.
@@ -3114,6 +3118,7 @@ impl AppState {
             internal_auth_key,
             self_ref: Weak::new(),
             backfill_jobs: Mutex::new(std::collections::HashSet::new()),
+            shutdown: shutdown::Shutdown::default(),
             compaction: compaction_sched::CompactionRegistry::new(
                 compaction_sched::SchedulerConfig::from_env(),
             ),
@@ -3367,10 +3372,7 @@ impl AppState {
     /// buffers, so they never start it. An explicit `/flush` stays an
     /// immediate visibility barrier.
     fn spawn_idle_flush_timer(self: &Arc<Self>) {
-        if !self.role.accepts_writes()
-            || (self.role == role::Role::Ingest
-                && self.wal_indexing == role::WalIndexingMode::Indexer)
-        {
+        if !self.flushes_own_writes() {
             return;
         }
         let Some(max_age) = flush_max_age_from_env() else {
@@ -3390,15 +3392,21 @@ impl AppState {
             .expect("failed to spawn idle-flush thread");
     }
 
+    /// Whether this pod cuts segments from its own buffered writes: a
+    /// writer, except a split-mode ingest (`KOSHA_WAL_INDEXING=indexer`),
+    /// whose writes indexer pods build from the WAL.
+    fn flushes_own_writes(&self) -> bool {
+        self.role.accepts_writes()
+            && !(self.role == role::Role::Ingest
+                && self.wal_indexing == role::WalIndexingMode::Indexer)
+    }
+
     /// Start the background flush workers (#785) on a pod that flushes its
     /// own writes: `KOSHA_FLUSH_WORKERS` threads (default 4, `0` none)
     /// that flush and publish the namespaces writes queue in
     /// `flush_queue`. See [`bg_flush`].
     fn spawn_flush_workers(self: &Arc<Self>) {
-        if !self.role.accepts_writes()
-            || (self.role == role::Role::Ingest
-                && self.wal_indexing == role::WalIndexingMode::Indexer)
-        {
+        if !self.flushes_own_writes() {
             return;
         }
         let workers = bg_flush::workers_from_env();
@@ -4199,20 +4207,12 @@ impl AppState {
         observed_at: Instant,
         warm: bool,
     ) -> Result<(), KoshaError> {
-        let writer = self.role.accepts_writes();
-        // A writer's local version also counts its unpublished changes; what
-        // it has adopted is the version it last published or rebased onto.
-        let local = if writer {
-            self.indexer.published_version(ns)
-        } else {
-            self.indexer.manifest_version(ns)
-        };
-        if local.is_some_and(|local| local >= stored) {
+        if self.covers_stored_version(ns, stored) {
             self.manifest_follow.confirm(ns, stored, observed_at);
             return Ok(());
         }
         self.manifest_follow.note_stored_version(ns, stored);
-        if writer {
+        if self.role.accepts_writes() {
             return self.adopt_stored_version(ns, observed_at, warm);
         }
         let Some(mut manifest) = self.controller.lock().unwrap().try_manifest_cloned(ns)? else {
@@ -4247,6 +4247,18 @@ impl AppState {
         }
         self.manifest_follow.confirm(ns, version, observed_at);
         Ok(())
+    }
+
+    /// Whether this pod already holds version `stored` of `ns` or a newer
+    /// one. A writer's local version also counts its unpublished changes;
+    /// what it has adopted is the version it last published or rebased onto.
+    fn covers_stored_version(&self, ns: &NamespaceId, stored: u64) -> bool {
+        let local = if self.role.accepts_writes() {
+            self.indexer.published_version(ns)
+        } else {
+            self.indexer.manifest_version(ns)
+        };
+        local.is_some_and(|local| local >= stored)
     }
 
     /// [`Self::follow_stored_version`] on a pod that accepts writes: adopt
@@ -4551,18 +4563,32 @@ impl AppState {
         }
         let mut control_plane_ok = true;
         for (ns, stored) in versions {
+            // An install that failed is not retried every tick: each attempt
+            // re-reads the manifest and every deletion vector it names.
+            if !self.covers_stored_version(&ns, stored)
+                && !self.manifest_follow.install_due(&ns, Instant::now())
+            {
+                continue;
+            }
             match self.follow_stored_version(&ns, stored, observed_at, true) {
-                Ok(()) => {}
+                Ok(()) => self.manifest_follow.forget_install_failure(&ns),
                 Err(error @ KoshaError::ControlPlane(_)) => {
                     control_plane_ok = false;
                     self.manifest_follow
                         .record_error(&format!("fetch of '{}'", ns.0), &error);
                 }
-                Err(error) => eprintln!(
-                    "warn: manifest refresh: cannot install '{}' v{stored}: {error} — \
-                     serving the previous version",
-                    ns.0
-                ),
+                Err(error) => {
+                    let (failures, wait) = self
+                        .manifest_follow
+                        .record_install_failure(&ns, Instant::now());
+                    eprintln!(
+                        "warn: manifest refresh: cannot install '{}' v{stored}: {error} — \
+                         serving the previous version; next attempt in {} ms \
+                         ({failures} consecutive failure(s))",
+                        ns.0,
+                        wait.as_millis()
+                    )
+                }
             }
         }
         if control_plane_ok {
@@ -4878,11 +4904,18 @@ impl AppState {
         // transient segment go too.
         self.drop_cached_tail(ns);
         #[cfg(feature = "s3")]
-        self.synced_segments
-            .lock()
-            .unwrap()
-            .retain(|(cached, _)| cached != ns);
+        {
+            self.synced_segments
+                .lock()
+                .unwrap()
+                .retain(|(cached, _)| cached != ns);
+            self.synced_deletion_vectors
+                .lock()
+                .unwrap()
+                .retain(|path| deletion_vector_home(path) != Some(ns.0.as_str()));
+        }
         self.publication_lag.forget(ns);
+        self.manifest_follow.forget_install_failure(ns);
     }
 
     /// The fencing token this writer presents for `ns`, refusing one it
@@ -9130,25 +9163,151 @@ fn main() {
         config.max_connections, config.max_inflight
     );
 
-    if let Err(error) = serve_until(
-        listener,
-        Arc::clone(&state),
-        config,
-        http::os_shutdown_signal(),
-    ) {
+    let grace = config.shutdown_grace;
+    let signalled = Arc::clone(&state);
+    if let Err(error) = serve_until(listener, Arc::clone(&state), config, async move {
+        http::os_shutdown_signal().await;
+        // No background build starts from here on; running ones finish
+        // while HTTP drains (see `shutdown`).
+        signalled.shutdown.begin();
+    }) {
         fatal(&format!("HTTP server failed: {error}"));
     }
     // SIGTERM/SIGINT: the listener is closed and in-flight requests are
-    // drained (or the grace period ran out). Hand writer leases back so the
-    // next writer pod can take them now instead of after
-    // KOSHA_WRITER_LEASE_TTL_MS. Unflushed writes stay in the WAL, which the
-    // next owner replays, exactly as after a crash.
-    placement::shutdown_handoff(&state);
-    let released = state.writer_leases.release_all(&state.controller);
-    state.flush_usage_on_shutdown();
-    println!("kosha-server stopped; released {released} writer lease(s)");
+    // drained (or the grace period ran out).
+    let report = finish_shutdown(&state, state.shutdown.deadline(grace));
+    println!("kosha-server stopped; {report}");
     std::process::exit(0);
 }
+
+/// What [`finish_shutdown`] did, for the last log line.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ShutdownReport {
+    /// Namespaces whose buffered writes were flushed and published.
+    flushed: usize,
+    /// Namespaces still holding buffered writes (they stay in the WAL).
+    unflushed: usize,
+    /// Background builds still running at the deadline, abandoned.
+    abandoned_builds: usize,
+    released: usize,
+}
+
+impl std::fmt::Display for ShutdownReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "released {} writer lease(s); flushed {} namespace(s), {} left in the WAL; \
+             {} background build(s) abandoned",
+            self.released, self.flushed, self.unflushed, self.abandoned_builds
+        )
+    }
+}
+
+/// The rest of a graceful shutdown once HTTP has drained, all of it by
+/// `deadline` (`KOSHA_HTTP_SHUTDOWN_GRACE_SECS` after the signal, the
+/// budget the drain shares; `terminationGracePeriodSeconds` must exceed it
+/// plus any `preStop` sleep, see `docs/configuration.md`):
+///
+/// 1. No new background build starts (`AppState::shutdown`).
+/// 2. A pod that flushes its own writes flushes and publishes what it
+///    buffered, so the next owner has nothing to replay. What is still
+///    buffered at the deadline stays in the WAL, which the next owner (or
+///    this pod, restarted on the same disk) replays, exactly as after a
+///    crash.
+/// 3. Running WAL-indexer and compaction passes finish, or stop at their
+///    next published checkpoint; one still running at the deadline is
+///    abandoned as before (nothing it built was acknowledged).
+/// 4. Writer leases are handed back so the next writer takes them now
+///    instead of after `KOSHA_WRITER_LEASE_TTL_MS`.
+fn finish_shutdown(state: &AppState, deadline: Instant) -> ShutdownReport {
+    state.shutdown.begin();
+    let (flushed, unflushed) = if state.flushes_own_writes() {
+        flush_buffered_until(state, deadline)
+    } else {
+        (0, 0)
+    };
+    if unflushed > 0 {
+        eprintln!(
+            "WARN: shutdown: {unflushed} namespace(s) still buffer writes at the shutdown \
+             deadline; they stay in the WAL for the next owner to replay"
+        );
+    }
+    let abandoned_builds = state.shutdown.wait_for_builds(deadline);
+    if abandoned_builds > 0 {
+        eprintln!(
+            "WARN: shutdown: {abandoned_builds} background build(s) still running at the \
+             shutdown deadline are abandoned; their input stays in the WAL or the committed \
+             manifest for the next owner"
+        );
+    }
+    placement::shutdown_handoff(state, deadline);
+    let released = state.writer_leases.release_all(&state.controller);
+    state.flush_usage_on_shutdown();
+    ShutdownReport {
+        flushed,
+        unflushed,
+        abandoned_builds,
+        released,
+    }
+}
+
+/// Flush and publish every namespace holding buffered writes (or an
+/// unpublished local version), each once, until all are done or `deadline`
+/// passes. A namespace another thread is publishing is retried after it;
+/// one whose flush fails is left to the WAL. Returns (namespaces flushed,
+/// namespaces still pending).
+fn flush_buffered_until(state: &AppState, deadline: Instant) -> (usize, usize) {
+    let pending =
+        |ns: &NamespaceId| state.indexer.pending_doc_count(ns) > 0 || state.publication_behind(ns);
+    let mut done = std::collections::HashSet::new();
+    let mut flushed = 0;
+    loop {
+        let todo: Vec<NamespaceId> = state
+            .indexer
+            .namespaces()
+            .into_iter()
+            .filter(|ns| !done.contains(ns) && pending(ns))
+            .collect();
+        if todo.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        let mut busy = false;
+        for ns in todo {
+            if Instant::now() >= deadline {
+                break;
+            }
+            match flush_and_publish_local(state, &ns, false) {
+                Ok(true) => flushed += 1,
+                // Another thread (a flush worker, a compaction) is
+                // publishing it: try again after it.
+                Ok(false) => {
+                    busy = true;
+                    continue;
+                }
+                Err(error) => eprintln!(
+                    "WARN: shutdown: flush of namespace {} failed: {error}; its writes stay in \
+                     the WAL",
+                    ns.0
+                ),
+            }
+            done.insert(ns);
+        }
+        if busy {
+            let left = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(SHUTDOWN_FLUSH_RETRY.min(left));
+        }
+    }
+    let unflushed = state
+        .indexer
+        .namespaces()
+        .iter()
+        .filter(|ns| pending(ns))
+        .count();
+    (flushed, unflushed)
+}
+
+/// How long [`flush_buffered_until`] waits for another thread's publication.
+const SHUTDOWN_FLUSH_RETRY: Duration = Duration::from_millis(50);
 
 /// Serve HTTP on `listener` until `shutdown` resolves, then drain (see
 /// `http.rs`). Every request runs [`dispatch`] on the server's bounded
@@ -16080,6 +16239,13 @@ fn compact_one(
     } else {
         None
     };
+    // SIGTERM waits for this pass; once shutdown has begun none starts.
+    let Some(build) = state.shutdown.start_build() else {
+        return Err((
+            503,
+            "the server is shutting down; retry the compaction on another pod".into(),
+        ));
+    };
     let job_id = match state.compaction.try_start(
         ns,
         compact_mode_name(mode),
@@ -16110,12 +16276,17 @@ fn compact_one(
         let ns = ns.clone();
         std::thread::Builder::new()
             .name("kosha-compaction-job".into())
-            .spawn(move || run_compaction_job(&job_state, &ns, opts, &job_id))
+            .spawn(move || {
+                let _build = build;
+                run_compaction_job(&job_state, &ns, opts, &job_id)
+            })
             .expect("failed to spawn compaction job thread");
         return Ok(response);
     }
 
-    match run_compaction_job(state, ns, opts, &job_id) {
+    let outcome = run_compaction_job(state, ns, opts, &job_id);
+    drop(build);
+    match outcome {
         Ok(outcome) => Ok(serde_json::json!({
             "job_id": job_id,
             "namespace": ns.0,
@@ -16418,6 +16589,15 @@ fn compaction_pass_with(
         |paths: &[PathBuf]| -> u64 { paths.iter().filter_map(|path| local_dir_bytes(path)).sum() };
 
     loop {
+        // Every published group is a safe point: on SIGTERM the pass stops
+        // here rather than hydrate and merge another (`shutdown`).
+        if state.shutdown.draining() {
+            println!(
+                "compaction: ns={} stopping after {} group(s): shutting down",
+                ns.0, outcome.groups
+            );
+            break;
+        }
         let Some(manifest) = state.indexer.manifest_cloned(ns) else {
             break;
         };
@@ -16573,6 +16753,10 @@ fn evict_superseded_inputs(
 /// registry pick the due ones under the global budget, and start a tiered
 /// pass on a background thread for each. Never blocks on a merge.
 fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<NamespaceId> {
+    // Shutting down: no new pass (`shutdown`).
+    if state.shutdown.draining() {
+        return Vec::new();
+    }
     // An indexer (#254) learns namespaces and their new segments from the
     // control store, not from writes.
     if state.role == role::Role::Indexer {
@@ -16594,6 +16778,11 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
         .collect();
     let mut started = Vec::new();
     for ns in state.compaction.select_due(&candidates, now) {
+        // Taken before anything else, so SIGTERM waits for this pass or it
+        // never starts.
+        let Some(build) = state.shutdown.start_build() else {
+            break;
+        };
         let holds_compaction_lease = if state.role == role::Role::Indexer {
             if !state
                 .writer_leases
@@ -16627,6 +16816,7 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
         let spawned = std::thread::Builder::new()
             .name("kosha-compaction-job".into())
             .spawn(move || {
+                let _build = build;
                 let _ = run_compaction_job(&job_state, &job_ns, opts, &job_id);
                 if holds_compaction_lease {
                     job_state
