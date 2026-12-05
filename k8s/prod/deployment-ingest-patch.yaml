@@ -53,12 +53,15 @@ spec:
             # since 0.6.0 (#855) only S3-durable segment files are evicted, in
             # the background, never at startup. Leaves ~0.5 TB for in-flight
             # flushes and hydration.
-            # Raised to 1.5 TB (~340 GB headroom on the 1.84 TB store) as a
+            # 3 TB on the i4i.4xlarge's 3.75 TB store (was 1.5 TB on the 1.84 TB
+            # store, raised from 1.2 TB as a stopgap: over budget, recording each
+            # hydrated file used to run an eviction pass on the caller's thread).
+            # Original note: raised to 1.5 TB (~340 GB headroom on the 1.84 TB store) as a
             # stopgap: over budget, recording each hydrated file runs an
             # eviction pass on the caller's thread, which stalled a namespace's
             # publish for ~130 s per rebase. Revert to 1.2 TB once that fix ships.
             - name: KOSHA_CACHE_MAX_BYTES
-              value: "1500000000000"
+              value: "3000000000000"
             # Bulk backfill: one large namespace seals a 50k-row segment
             # every ~30 s, and each segment's upload takes 40-90 s, so the
             # default 30 s publication-lag bound (#831) refuses almost every
@@ -79,12 +82,14 @@ spec:
           # Allow 2 hours until the restore is parallel and lazy.
           startupProbe:
             failureThreshold: 720
+          # Sized for an i4i.4xlarge (16 vCPU, 128 GiB) ingest node, shared
+          # with the SaaS cell's small ingest pod (limits 2 CPU / 4Gi).
           resources:
             requests:
-              cpu: "2"
-              memory: "32Gi"
+              cpu: "4"
+              memory: "64Gi"
               ephemeral-storage: "5Gi"
             limits:
-              cpu: "6"
-              memory: "48Gi"
+              cpu: "13"
+              memory: "110Gi"
               ephemeral-storage: "50Gi"
