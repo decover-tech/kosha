@@ -46,10 +46,12 @@ spec:
         # Karpenter consolidation evicted indexers four times in about an
         # hour on staging (2026-12-04, "Evicted pod: Underutilized"): the
         # pod is small next to its node, so its node is always a
-        # consolidation candidate. Each eviction abandons the segment build
-        # or merge in flight (SIGTERM releases the leases and exits; the
-        # work restarts from zero on the next pod) and reopens the Postgres
-        # pools. Its inputs (S3 segments, and the S3 WAL when it indexes
+        # consolidation candidate. Each eviction stops the pod: SIGTERM
+        # lets the segment build or merge group in flight finish within
+        # KOSHA_HTTP_SHUTDOWN_GRACE_SECS (unset here: 25 s, inside the
+        # default terminationGracePeriodSeconds of 30 s), then releases the
+        # leases and exits; a build that cannot finish in time restarts from
+        # zero on the next pod, and the Postgres pools reopen. Its inputs (S3 segments, and the S3 WAL when it indexes
         # the WAL) are untouched, so nothing acknowledged is lost; the cost
         # is wasted work and churn. This keeps the node the indexer is
         # on out of consolidation and drift, as on the query pods. Not a

@@ -2202,3 +2202,545 @@ fn r2_retake_under_new_token_after_takeover_and_release() {
         "A published nothing"
     );
 }
+
+// ─── Graceful shutdown of background builds ──────────────────────────────────
+
+/// Hold the next group-object GET made inside a WAL-indexer build (a
+/// [`shutdown::Build`] held) for `hold`, after telling `started`: a build
+/// reading its WAL tail when SIGTERM arrives. GETs outside a build (the
+/// tick's discovery scan) pass and re-arm the hook.
+fn hold_next_build_read(
+    backend: kosha_write::object_wal::MemoryObjectBackend,
+    indexer: Arc<AppState>,
+    started: std::sync::mpsc::Sender<()>,
+    hold: Duration,
+) {
+    let rearm = backend.clone();
+    backend.before_next_group_get(move || {
+        if indexer.shutdown.builds() == 0 {
+            hold_next_build_read(rearm, indexer, started, hold);
+            return;
+        }
+        started.send(()).unwrap();
+        std::thread::sleep(hold);
+    });
+}
+
+/// An ingest with three acknowledged writes in the object WAL, and an
+/// indexer whose WAL-index tick runs on its own thread with its build held
+/// for `hold` once it started (`started` fires).
+#[allow(clippy::type_complexity)]
+fn wal_build_in_progress(
+    hold: Duration,
+) -> (
+    Arc<Mutex<kosha_control::Controller>>,
+    Arc<dyn kosha_write::wal::WalStore>,
+    Arc<AppState>,
+    std::thread::JoinHandle<wal_indexer::WalIndexTickReport>,
+) {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0")
+            .unwrap(),
+    );
+    let ttl = Duration::from_secs(30);
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let (indexer, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+    let indexer = Arc::new(indexer);
+    assert_eq!(status(&write(&ingest, &["a", "b", "c"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
+
+    let (started, building) = std::sync::mpsc::channel();
+    hold_next_build_read(backend, Arc::clone(&indexer), started, hold);
+    let tick = {
+        let indexer = Arc::clone(&indexer);
+        std::thread::spawn(move || wal_indexer::run_wal_indexer_tick(&indexer))
+    };
+    building
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the WAL-index build never started");
+    (shared, wal, indexer, tick)
+}
+
+/// SIGTERM on an indexer pod while a WAL-index build runs (deploy, HPA
+/// scale-down, spot reclaim): shutdown waits for the build, which
+/// publishes, then hands the writer lease back. Before, the process exited
+/// right after the HTTP drain and the build was thrown away, for the next
+/// indexer to redo once it took the lease.
+#[test]
+fn sigterm_lets_a_wal_index_build_in_progress_publish() {
+    let (shared, _wal, indexer, tick) = wal_build_in_progress(Duration::from_millis(400));
+    // SIGTERM: `main` begins shutdown when the signal arrives and runs the
+    // rest once HTTP has drained.
+    assert!(indexer.shutdown.begin());
+    let report = finish_shutdown(&indexer, indexer.shutdown.deadline(Duration::from_secs(30)));
+
+    assert_eq!(report.abandoned_builds, 0, "{report:?}");
+    assert_eq!(
+        committed_docs_or_none(&shared),
+        Some(3),
+        "the build running at SIGTERM was not published before exit"
+    );
+    assert!(indexer.writer_leases.held_namespaces().is_empty());
+    let tick = tick.join().unwrap();
+    assert_eq!((tick.indexed_records, tick.errors), (1, 0));
+    // Nothing new starts once shutdown has begun.
+    assert_eq!(
+        wal_indexer::run_wal_indexer_tick(&indexer),
+        wal_indexer::WalIndexTickReport::default()
+    );
+}
+
+/// A build that cannot finish within the shutdown grace is abandoned at the
+/// deadline, as before: shutdown does not overrun the pod's
+/// `terminationGracePeriodSeconds`, the lease is released, and the
+/// acknowledged writes are still in the WAL for the next indexer.
+#[test]
+fn sigterm_abandons_a_build_still_running_at_the_deadline_and_loses_nothing() {
+    let (shared, wal, indexer, tick) = wal_build_in_progress(Duration::from_secs(3));
+    indexer.shutdown.begin();
+    let started = Instant::now();
+    let report = finish_shutdown(&indexer, started + Duration::from_millis(300));
+    let took = started.elapsed();
+
+    assert_eq!(report.abandoned_builds, 1, "{report:?}");
+    assert!(
+        took < Duration::from_secs(2),
+        "shutdown overran its grace: {took:?}"
+    );
+    assert!(indexer.writer_leases.held_namespaces().is_empty());
+    assert_eq!(
+        committed_docs_or_none(&shared).unwrap_or(0),
+        0,
+        "nothing published yet"
+    );
+
+    // The process exits here; its build dies with it. Another indexer
+    // takes the released lease and publishes every acknowledged write.
+    let (replacement, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(wal),
+        Duration::from_secs(30),
+    );
+    let report = wal_indexer::run_wal_indexer_tick(&replacement);
+    assert_eq!(report.errors, 0, "{report:?}");
+    assert_eq!(committed_docs_or_none(&shared), Some(3));
+    drop(tick);
+}
+
+/// SIGTERM on a writer holding acknowledged, unflushed writes: shutdown
+/// flushes and publishes them, so the next owner has nothing to replay.
+/// Before, they were left to the WAL even with time to spare.
+#[test]
+fn sigterm_flushes_and_publishes_buffered_writes() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    assert_eq!(committed_docs_or_none(&shared).unwrap_or(0), 0, "buffered");
+
+    ingest.shutdown.begin();
+    let report = finish_shutdown(&ingest, ingest.shutdown.deadline(Duration::from_secs(30)));
+    assert_eq!(
+        (report.flushed, report.unflushed, report.released),
+        (1, 0, 1),
+        "{report:?}"
+    );
+    assert_eq!(committed_docs_or_none(&shared), Some(2));
+}
+
+/// Local WAL: writes still buffered at the shutdown deadline are not
+/// flushed, and a restart on the same disk replays every one of them.
+#[test]
+fn writes_left_buffered_at_the_deadline_replay_after_a_same_node_restart() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, store) = state(&shared, role::Role::Ingest, true);
+    let dir = ingest.data_dir.clone();
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+
+    ingest.shutdown.begin();
+    let report = finish_shutdown(&ingest, Instant::now());
+    assert_eq!((report.flushed, report.unflushed), (0, 1), "{report:?}");
+    assert_eq!(committed_docs_or_none(&shared).unwrap_or(0), 0);
+    drop(ingest);
+
+    let restarted = AppState::with_options(
+        dir,
+        StateOptions {
+            control_store: Some(Box::new(store)),
+            role: Some(role::Role::Ingest),
+            writer_lease_ttl: Some(Duration::from_secs(60)),
+            writer_lease: Some(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(status(&flush(&restarted)), 200);
+    assert_eq!(committed_docs_or_none(&shared), Some(2));
+}
+
+/// A namespace a WAL replay left needing recovery hydration is not flushed
+/// at shutdown: that flush would first read every segment's id file (or
+/// download every segment, on S3) inside the grace. Its writes stay in the
+/// WAL, and the next restart replays and publishes all of them.
+#[test]
+fn a_namespace_recovering_a_wal_replay_is_left_to_the_wal_at_shutdown() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, store) = state(&shared, role::Role::Ingest, true);
+    let dir = ingest.data_dir.clone();
+    let restart = || {
+        AppState::with_options(
+            dir.clone(),
+            StateOptions {
+                control_store: Some(Box::new(store.clone())),
+                role: Some(role::Role::Ingest),
+                writer_lease_ttl: Some(Duration::from_secs(60)),
+                writer_lease: Some(true),
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(status(&write(&ingest, &["a"])), 200);
+    assert_eq!(status(&flush(&ingest)), 200);
+    assert_eq!(status(&write(&ingest, &["b", "c"])), 200);
+    ingest.shutdown.begin();
+    let report = finish_shutdown(&ingest, Instant::now());
+    assert_eq!((report.flushed, report.unflushed), (0, 1), "{report:?}");
+    drop(ingest);
+
+    let restarted = restart();
+    assert!(restarted.indexer.needs_recovery_hydration(&ns()));
+    restarted.shutdown.begin();
+    let report = finish_shutdown(
+        &restarted,
+        restarted.shutdown.deadline(Duration::from_secs(30)),
+    );
+    assert_eq!(
+        (report.flushed, report.unflushed, report.recovering),
+        (0, 1, 1),
+        "{report:?}"
+    );
+    assert_eq!(committed_docs(&shared), 1);
+    drop(restarted);
+
+    let again = restart();
+    assert_eq!(status(&flush(&again)), 200);
+    assert_eq!(committed_docs(&shared), 3, "a replayed write was lost");
+}
+
+/// The shutdown flush starts no namespace whose flush and publication, as
+/// measured on this pod, would end past the deadline: it used to start
+/// any flush before the deadline and run past it into the pod's SIGKILL
+/// slack. With room for it, the same flush runs.
+#[test]
+fn shutdown_starts_no_flush_its_measured_time_would_carry_past_the_deadline() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&ingest, &["a"])), 200);
+    assert_eq!(status(&flush(&ingest)), 200);
+    // This pod measured a 10 s publication of the namespace.
+    ingest.ingest_stats.published(
+        &ns(),
+        Duration::ZERO,
+        Duration::ZERO,
+        Duration::from_secs(10),
+        1,
+    );
+    assert_eq!(status(&write(&ingest, &["b"])), 200);
+    ingest.shutdown.begin();
+
+    let started = Instant::now();
+    let left = flush_buffered_until(&ingest, started + Duration::from_secs(5));
+    assert_eq!(left, (0, 1, 0));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(committed_docs(&shared), 1);
+
+    let roomy = flush_buffered_until(&ingest, Instant::now() + Duration::from_secs(30));
+    assert_eq!(roomy, (1, 0, 0));
+    assert_eq!(committed_docs(&shared), 2);
+}
+
+/// No compaction pass starts once shutdown has begun: the scheduler skips
+/// its tick and the API answers 503 so the caller retries on another pod.
+#[test]
+fn no_compaction_starts_after_sigterm() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    for i in 0..10 {
+        assert_eq!(status(&write(&ingest, &[format!("d{i}").as_str()])), 200);
+        assert_eq!(status(&flush(&ingest)), 200);
+    }
+    let ingest = Arc::new(ingest);
+    ingest.shutdown.begin();
+    assert!(run_compaction_scheduler_tick(&ingest, Instant::now()).is_empty());
+    let mode = kosha_write::CompactMode::Tiered;
+    let opts = compact_options(&ingest, mode, None);
+    let refused = compact_one(&ingest, &ns(), mode, opts, false);
+    assert_eq!(
+        refused.as_ref().map_err(|(code, _)| *code),
+        Err(503),
+        "{refused:?}"
+    );
+    assert_eq!(committed(&shared).segments.len(), 10);
+}
+
+/// A compaction pass running at SIGTERM publishes the merge group in
+/// progress and stops there instead of hydrating and merging the next.
+#[test]
+fn a_compaction_pass_stops_after_the_group_in_progress_on_sigterm() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    for i in 0..6 {
+        assert_eq!(status(&write(&ingest, &[format!("d{i}").as_str()])), 200);
+        assert_eq!(status(&flush(&ingest)), 200);
+    }
+    let (indexer, _) = state(&shared, role::Role::Indexer, true);
+    let one = local_dir_bytes(&committed(&shared).segment_dir(
+        &ingest.data_dir,
+        &ns(),
+        &committed(&shared).segments[0].segment_id,
+    ))
+    .unwrap();
+    // Groups of two segments: three groups without a shutdown.
+    let opts = compact_options(
+        &indexer,
+        kosha_write::CompactMode::Full,
+        Some(one * 2 + one / 2),
+    );
+    let storage = IngestDirStorage {
+        remote: ingest.data_dir.clone(),
+        local: indexer.data_dir.clone(),
+        requested: Mutex::default(),
+        on_hydrate: Mutex::new(Some(Box::new(|| {
+            indexer.shutdown.begin();
+        }))),
+    };
+    let outcome = compaction_pass_with(&indexer, &storage, &ns(), opts, |_| {}).unwrap();
+    assert_eq!(outcome.groups, 1, "{outcome:?}");
+    assert_eq!(committed(&shared).segments.len(), 5);
+    assert_eq!(committed_docs(&shared), 6);
+}
+
+/// SIGTERM on an indexer while a scheduled compaction pass hydrates its
+/// inputs from S3: shutdown waits for the pass, which publishes.
+#[cfg(feature = "s3")]
+#[test]
+fn sigterm_lets_a_scheduled_compaction_in_progress_publish() {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let s3 = FakeS3::start(temp_dir("shutdown-compaction"));
+    let ingest = s3.attach(state(&shared, role::Role::Ingest, true).0);
+    for i in 0..10 {
+        assert_eq!(status(&write(&ingest, &[format!("d{i}").as_str()])), 200);
+        assert_eq!(status(&flush(&ingest)), 200);
+    }
+    assert_eq!(committed(&shared).segments.len(), 10);
+    let indexer = Arc::new(s3.attach(state(&shared, role::Role::Indexer, true).0));
+    s3.slow
+        .lock()
+        .unwrap()
+        .push(("doc_store.bin".into(), Duration::from_millis(300)));
+    s3.gets.lock().unwrap().clear();
+
+    let started = run_compaction_scheduler_tick(&indexer, Instant::now());
+    assert_eq!(started, vec![ns()]);
+    // The pass is hydrating its first group when SIGTERM arrives.
+    let waited = Instant::now();
+    while !s3
+        .gets
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|k| k.ends_with("doc_store.bin"))
+    {
+        assert!(
+            waited.elapsed() < Duration::from_secs(20),
+            "pass never hydrated"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    indexer.shutdown.begin();
+    let report = finish_shutdown(&indexer, indexer.shutdown.deadline(Duration::from_secs(30)));
+
+    assert_eq!(report.abandoned_builds, 0, "{report:?}");
+    let after = committed(&shared);
+    assert!(
+        after.segments.len() < 10,
+        "the pass running at SIGTERM was not published before exit: {:?}",
+        after.segments
+    );
+    assert_eq!(committed_docs(&shared), 10);
+    assert!(indexer.compaction.running_namespaces().is_empty());
+}
+
+/// Split mode: the ingest's refresher cannot install the indexer's newer
+/// version (a deletion vector it names cannot be read). It must not retry
+/// every tick (500 ms), re-reading every deletion vector and logging a
+/// warning each time: it backs off, and serves the version it has.
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_refresher_backs_off_an_install_it_cannot_complete() {
+    let (shared, s3, ingest, indexer) = split_pair("split-backoff-bucket");
+    assert_eq!(status(&write_keyed(&ingest, &["a", "b"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    ingest.run_manifest_refresh_tick();
+    let adopted = ingest.indexer.published_version(&ns());
+    // An upsert: the indexer's next version carries a new deletion vector.
+    assert_eq!(status(&write_keyed(&ingest, &["a"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    assert!(!committed(&shared).deletion_vectors.is_empty());
+    fn remove_deletes(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                remove_deletes(&path);
+            } else if name.starts_with("deletes-") || name.ends_with(".snapshot") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+    remove_deletes(&s3.root);
+    let deletion_reads = || {
+        s3.gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.contains("deletes-") || k.ends_with(".snapshot"))
+            .count()
+    };
+
+    ingest.run_manifest_refresh_tick();
+    let first = deletion_reads();
+    assert!(first > 0, "the install read the deletion vectors");
+    for _ in 0..5 {
+        ingest.run_manifest_refresh_tick();
+    }
+    assert_eq!(
+        deletion_reads(),
+        first,
+        "every tick re-read the deletion vectors of an install that cannot complete"
+    );
+    assert_eq!(ingest.indexer.published_version(&ns()), adopted);
+}
+
+/// Split mode: the refresher backs off a version it cannot install (a
+/// deletion vector it names cannot be read), but the backoff holds that
+/// version, not the namespace: a newer version that can install is
+/// installed at the next tick instead of after the wait (up to 30 s).
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_refresher_installs_a_newer_version_without_waiting_out_a_backoff() {
+    let (shared, s3, ingest, indexer) = split_pair("split-backoff-newer-bucket");
+    assert_eq!(status(&write_keyed(&ingest, &["a", "b"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    ingest.run_manifest_refresh_tick();
+    let adopted = ingest.indexer.published_version(&ns());
+    assert_eq!(status(&write_keyed(&ingest, &["a"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    assert!(!committed(&shared).deletion_vectors.is_empty());
+    let failed = committed(&shared).version;
+    fn deletes(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                deletes(&path, out);
+            } else if name.starts_with("deletes-") || name.ends_with(".snapshot") {
+                out.push(path);
+            }
+        }
+    }
+    let mut hidden = Vec::new();
+    deletes(&s3.root, &mut hidden);
+    assert!(!hidden.is_empty());
+    let aside = |path: &std::path::Path| path.with_extension("hidden");
+    for path in &hidden {
+        std::fs::rename(path, aside(path)).unwrap();
+    }
+    ingest.run_manifest_refresh_tick();
+    assert_eq!(ingest.indexer.published_version(&ns()), adopted);
+    // Its regular retry, an hour from now, failed too: the backoff on that
+    // version outlasts this test by far, and the window's early attempt
+    // is not spent.
+    ingest.manifest_follow.record_install_failure(
+        &ns(),
+        failed,
+        Instant::now() + Duration::from_secs(3600),
+    );
+    ingest.run_manifest_refresh_tick();
+    assert_eq!(
+        ingest.indexer.published_version(&ns()),
+        adopted,
+        "backing off"
+    );
+
+    for path in &hidden {
+        std::fs::rename(aside(path), path).unwrap();
+    }
+    assert_eq!(status(&write_keyed(&ingest, &["c"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    let newer = committed(&shared).version;
+    assert!(newer > failed);
+    ingest.run_manifest_refresh_tick();
+    assert_eq!(
+        ingest.indexer.published_version(&ns()),
+        Some(newer),
+        "the newer version waited out the backoff of the one that failed"
+    );
+}
+
+/// Deleting a namespace drops its uploaded deletion-vector generations
+/// from `synced_deletion_vectors` along with its other per-namespace
+/// state; before, they stayed for the life of the process.
+#[cfg(feature = "s3")]
+#[test]
+fn deleting_a_namespace_forgets_its_uploaded_deletion_vectors() {
+    let (shared, _s3, ingest, indexer) = split_pair("split-forget-dv-bucket");
+    assert_eq!(status(&write_keyed(&ingest, &["a", "b"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    assert_eq!(status(&write_keyed(&ingest, &["a"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    assert!(!committed(&shared).deletion_vectors.is_empty());
+    ingest.run_manifest_refresh_tick();
+    let home = |path: &String| deletion_vector_home(path) == Some(ns().0.as_str());
+    assert!(
+        ingest
+            .synced_deletion_vectors
+            .lock()
+            .unwrap()
+            .iter()
+            .any(home),
+        "the ingest recorded the adopted generations"
+    );
+
+    let deleted = call(
+        &ingest,
+        "DELETE /v1/namespaces/docs",
+        serde_json::Value::Null,
+    );
+    assert_eq!(status(&deleted), 200, "{deleted}");
+    let left: Vec<String> = ingest
+        .synced_deletion_vectors
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| home(p))
+        .cloned()
+        .collect();
+    assert!(left.is_empty(), "left after delete: {left:?}");
+}
