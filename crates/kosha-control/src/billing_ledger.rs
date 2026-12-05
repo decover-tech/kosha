@@ -771,9 +771,7 @@ mod pg {
     use crate::billing::{PlanChange, PlanHistory};
     use kosha_core::KoshaError;
 
-    fn control_plane_error(e: sqlx::Error) -> KoshaError {
-        KoshaError::ControlPlane(e.to_string())
-    }
+    use crate::postgres::control_plane_error;
 
     fn to_i64(value: u64) -> i64 {
         i64::try_from(value).unwrap_or(i64::MAX)

@@ -960,6 +960,8 @@ pub struct S3Storage {
     prefix: String,
     rt: tokio::runtime::Runtime,
     client: aws_sdk_s3::Client,
+    /// What every GET goes through: `client` with GET deadlines.
+    get: GetClient,
     custom_endpoint: bool,
     /// `S3Config::endpoint` (else `AWS_ENDPOINT_URL_S3`), for
     /// [`Self::journal_identity`].
@@ -1017,12 +1019,14 @@ impl S3Storage {
 
         println!("S3 server-side encryption: {}", config.sse.describe());
 
+        let get = GetClient::new(&client, GetTimeouts::from_env()?);
         Ok(Self {
             local,
             bucket: config.bucket,
             prefix: config.prefix,
             rt,
             client,
+            get,
             custom_endpoint: config.endpoint.is_some(),
             // The SDK also honours the S3-only override.
             endpoint: config.endpoint.clone().or_else(|| {
@@ -1047,6 +1051,14 @@ impl S3Storage {
             .retry_config(retry)
             .build();
         self.client = aws_sdk_s3::Client::from_conf(config);
+        self.get = GetClient::new(&self.client, self.get.timeouts);
+        self
+    }
+
+    /// This store with GET deadlines `timeouts` (tests: a stalled store).
+    #[cfg(test)]
+    pub(crate) fn with_get_timeouts(mut self, timeouts: GetTimeouts) -> Self {
+        self.get = GetClient::new(&self.client, timeouts);
         self
     }
 
@@ -1068,8 +1080,9 @@ impl S3Storage {
         ) {
             if let Some(key) = resolve(tenant)? {
                 headers.kms_key_id = Some(
-                    sse::validate_key_id("control-plane tenant KMS key", &key)
-                        .map_err(KoshaError::ControlPlane)?,
+                    sse::validate_key_id("control-plane tenant KMS key", &key).map_err(|e| {
+                        KoshaError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                    })?,
                 );
             }
         }
@@ -1115,7 +1128,7 @@ impl S3Storage {
 
     pub(crate) fn read_uncached(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
         self.rt.block_on(Self::read_remote_bytes(
-            &self.client,
+            &self.get,
             &self.bucket,
             &self.s3_key(path),
         ))
@@ -1125,13 +1138,13 @@ impl S3Storage {
         &self,
     ) -> impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static {
         let runtime = self.rt.handle().clone();
-        let client = self.client.clone();
+        let get = self.get.clone();
         let bucket = self.bucket.clone();
         let prefix = self.prefix.clone();
         move |path| {
             let key = join_s3_key(&prefix, path);
             runtime
-                .block_on(Self::read_remote_bytes(&client, &bucket, &key))
+                .block_on(Self::read_remote_bytes(&get, &bucket, &key))
                 .ok()
         }
     }
@@ -1500,7 +1513,7 @@ impl S3Storage {
         let local_root = self.local.root.clone();
         let bucket = self.bucket.clone();
         let prefix = self.prefix.clone();
-        let client = self.client.clone();
+        let get = self.get.clone();
         let budget = budget.cloned();
         let request = Arc::clone(request);
         let mut pending: std::collections::VecDeque<String> = paths.to_vec().into();
@@ -1514,23 +1527,16 @@ impl S3Storage {
                     let Some(path) = pending.pop_front() else {
                         return;
                     };
-                    let client = client.clone();
+                    let get = get.clone();
                     let bucket = bucket.clone();
                     let prefix = prefix.clone();
                     let local_root = local_root.clone();
                     let budget = budget.clone();
                     let request = Arc::clone(&request);
                     set.spawn(async move {
-                        let result = fetch_one(
-                            &client,
-                            &bucket,
-                            &prefix,
-                            &local_root,
-                            &path,
-                            budget,
-                            request,
-                        )
-                        .await;
+                        let result =
+                            fetch_one(&get, &bucket, &prefix, &local_root, &path, budget, request)
+                                .await;
                         (path, result)
                     });
                 };
@@ -1580,14 +1586,14 @@ impl S3Storage {
         let local_root = self.local.root.clone();
         let bucket = self.bucket.clone();
         let prefix = self.prefix.clone();
-        let client = self.client.clone();
+        let get = self.get.clone();
         let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
         let budget = budget.cloned();
 
         self.rt.block_on(async move {
             let mut set = tokio::task::JoinSet::new();
             for (idx, (path, offset, length)) in ranges.iter().enumerate() {
-                let (client, bucket, prefix) = (client.clone(), bucket.clone(), prefix.clone());
+                let (get, bucket, prefix) = (get.clone(), bucket.clone(), prefix.clone());
                 let local_root = local_root.clone();
                 let path = path.clone();
                 let (offset, length) = (*offset, *length);
@@ -1597,7 +1603,7 @@ impl S3Storage {
                 set.spawn(async move {
                     let _slot = limit.acquire_owned().await;
                     let result = fetch_range_one(
-                        &client,
+                        &get,
                         &bucket,
                         &prefix,
                         &local_root,
@@ -1633,7 +1639,7 @@ impl S3Storage {
     fn download_from_s3(&self, s3_key: &str, local_path: &Path) -> Result<Vec<u8>, KoshaError> {
         let data = self
             .rt
-            .block_on(Self::read_remote_bytes(&self.client, &self.bucket, s3_key))?;
+            .block_on(Self::read_remote_bytes(&self.get, &self.bucket, s3_key))?;
         if let Some(parent) = local_path.parent() {
             kosha_core::create_dir_named(parent)?;
         }
@@ -1650,11 +1656,12 @@ impl S3Storage {
     }
 
     async fn read_remote_bytes(
-        client: &aws_sdk_s3::Client,
+        get: &GetClient,
         bucket: &str,
         key: &str,
     ) -> Result<Vec<u8>, KoshaError> {
-        let resp = client
+        let resp = get
+            .client
             .get_object()
             .bucket(bucket)
             .key(key)
@@ -1667,17 +1674,7 @@ impl S3Storage {
                 )
             })?;
 
-        let bytes = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| {
-                read_body_failed(format!(
-                    "S3 read body: {}",
-                    log_s3_error("read body", key, &e)
-                ))
-            })?
-            .into_bytes();
+        let bytes = get.collect(resp, key).await?.into_bytes();
         Ok(bytes.to_vec())
     }
 
@@ -1984,12 +1981,13 @@ impl S3Storage {
     /// going through the segment cache. Returns its length.
     pub fn get_object_to_file(&self, logical_path: &str, dest: &Path) -> Result<u64, KoshaError> {
         use tokio::io::AsyncWriteExt;
-        let client = self.client.clone();
+        let get = self.get.clone();
         let bucket = self.bucket.clone();
         let key = self.s3_key(logical_path);
         let dest = dest.to_path_buf();
         self.rt.block_on(async move {
-            let resp = client
+            let resp = get
+                .client
                 .get_object()
                 .bucket(&bucket)
                 .key(&key)
@@ -2001,20 +1999,26 @@ impl S3Storage {
                         format!("S3 get_object: {}", log_get_object_error(&key, &e)),
                     )
                 })?;
+            let deadline = get.timeouts.body(content_length(&resp));
             let mut body = resp.body;
             let mut file = tokio::fs::File::create(&dest).await?;
-            let mut written = 0u64;
-            while let Some(chunk) = body.try_next().await.map_err(|e| {
-                read_body_failed(format!(
-                    "S3 read body: {}",
-                    log_s3_error("read body", &key, &e)
-                ))
-            })? {
-                file.write_all(&chunk).await?;
-                written += chunk.len() as u64;
-            }
-            file.flush().await?;
-            Ok(written)
+            let copy = async {
+                let mut written = 0u64;
+                while let Some(chunk) = body.try_next().await.map_err(|e| {
+                    read_body_failed(format!(
+                        "S3 read body: {}",
+                        log_s3_error("read body", &key, &e)
+                    ))
+                })? {
+                    file.write_all(&chunk).await?;
+                    written += chunk.len() as u64;
+                }
+                file.flush().await?;
+                Ok(written)
+            };
+            tokio::time::timeout(deadline, copy)
+                .await
+                .map_err(|_| body_timed_out(&key, deadline))?
         })
     }
 
@@ -2512,35 +2516,11 @@ impl S3Storage {
     /// local cache. For small control objects such as `_COMMIT`, where a
     /// stale local copy would defeat the point of asking S3.
     pub fn read_remote(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
-        let client = self.client.clone();
+        let get = self.get.clone();
         let bucket = self.bucket.clone();
         let key = self.s3_key(path);
-        self.rt.block_on(async move {
-            let resp = client
-                .get_object()
-                .bucket(&bucket)
-                .key(&key)
-                .send()
-                .await
-                .map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!("S3 get_object: {}", log_get_object_error(&key, &e)),
-                    )
-                })?;
-            let bytes = resp
-                .body
-                .collect()
-                .await
-                .map_err(|e| {
-                    read_body_failed(format!(
-                        "S3 read body: {}",
-                        log_s3_error("read body", &key, &e)
-                    ))
-                })?
-                .into_bytes();
-            Ok(bytes.to_vec())
-        })
+        self.rt
+            .block_on(async move { Self::read_remote_bytes(&get, &bucket, &key).await })
     }
 
     /// Like the `StorageBackend::list` trait method (same remote-first,
@@ -2597,6 +2577,184 @@ fn retry_backoff_schedule() -> Vec<std::time::Duration> {
     schedule
 }
 
+/// Deadlines for one S3 GET. The SDK's defaults bound only the TCP connect
+/// (3.1 s): a connection that never sends response headers, or stops
+/// sending its body, held its request slot and its hydration budget
+/// reservation forever, and each retry loop above it waited with it.
+///
+/// - Response headers, per attempt: `first_byte`
+///   (`KOSHA_S3_GET_FIRST_BYTE_TIMEOUT_MS`, default 5,000). S3 answers a
+///   GET's headers in tens to hundreds of milliseconds, a throttled one
+///   (`503 SlowDown`) as fast; 5 s is an order of magnitude past that, and
+///   the SDK's 3 attempts of it plus backoff (`operation`, about 18 s)
+///   stay inside the 30 s a request waits for in-flight hydration bytes,
+///   so a dead connection is retried on a fresh one before the request is
+///   shed for it.
+/// - The body: `first_byte` plus its length at `min_bytes_per_sec`
+///   (`KOSHA_S3_GET_MIN_BYTES_PER_SEC`, default 1 MiB/s, about 1% of one
+///   S3 connection's throughput). A 16 MiB download part gets 21 s, a
+///   64 KiB ranged read 5.06 s: a transfer slower than that has stalled.
+///   The length is the response's `Content-Length`, so the deadline grows
+///   with what was actually asked for.
+///
+/// A missed deadline is a transient store failure
+/// ([`KoshaError::StorageUnavailable`]): retried, then the API's
+/// retryable 503.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GetTimeouts {
+    pub(crate) first_byte: std::time::Duration,
+    pub(crate) min_bytes_per_sec: u64,
+}
+
+impl Default for GetTimeouts {
+    fn default() -> Self {
+        Self {
+            first_byte: Self::DEFAULT_FIRST_BYTE,
+            min_bytes_per_sec: Self::DEFAULT_MIN_BYTES_PER_SEC,
+        }
+    }
+}
+
+impl GetTimeouts {
+    const DEFAULT_FIRST_BYTE: std::time::Duration = std::time::Duration::from_secs(5);
+    const DEFAULT_MIN_BYTES_PER_SEC: u64 = 1 << 20;
+
+    /// From `KOSHA_S3_GET_FIRST_BYTE_TIMEOUT_MS` and
+    /// `KOSHA_S3_GET_MIN_BYTES_PER_SEC`; either unset or empty keeps its
+    /// default, and a value that is not a positive integer is refused.
+    fn from_env() -> Result<Self, KoshaError> {
+        Self::from_values(
+            std::env::var("KOSHA_S3_GET_FIRST_BYTE_TIMEOUT_MS")
+                .ok()
+                .as_deref(),
+            std::env::var("KOSHA_S3_GET_MIN_BYTES_PER_SEC")
+                .ok()
+                .as_deref(),
+        )
+        .map_err(|e| KoshaError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)))
+    }
+
+    pub(crate) fn from_values(
+        first_byte_ms: Option<&str>,
+        min_rate: Option<&str>,
+    ) -> Result<Self, String> {
+        let positive = |name: &str, raw: Option<&str>| -> Result<Option<u64>, String> {
+            match raw.map(str::trim).filter(|s| !s.is_empty()) {
+                None => Ok(None),
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(n) if n > 0 => Ok(Some(n)),
+                    _ => Err(format!("{name}={raw:?}: expected a positive integer")),
+                },
+            }
+        };
+        let defaults = Self::default();
+        Ok(Self {
+            first_byte: positive("KOSHA_S3_GET_FIRST_BYTE_TIMEOUT_MS", first_byte_ms)?
+                .map_or(defaults.first_byte, std::time::Duration::from_millis),
+            min_bytes_per_sec: positive("KOSHA_S3_GET_MIN_BYTES_PER_SEC", min_rate)?
+                .unwrap_or(defaults.min_bytes_per_sec),
+        })
+    }
+
+    /// The SDK's timeouts for a GET under `retry`: `first_byte` per
+    /// attempt, and for the whole operation every attempt plus the most
+    /// backoff the retry strategy sleeps between them. Keeps the client's
+    /// connect and read timeouts.
+    fn sdk(
+        &self,
+        base: Option<&aws_smithy_types::timeout::TimeoutConfig>,
+        retry: &aws_smithy_types::retry::RetryConfig,
+    ) -> aws_smithy_types::timeout::TimeoutConfig {
+        let attempts = retry.max_attempts().max(1);
+        let backoff: std::time::Duration = (1..attempts)
+            .map(|retry_number| {
+                retry
+                    .initial_backoff()
+                    .saturating_mul(1 << (retry_number - 1).min(16))
+                    .min(retry.max_backoff())
+            })
+            .sum();
+        base.map_or_else(aws_smithy_types::timeout::TimeoutConfig::builder, |base| {
+            base.to_builder()
+        })
+        .operation_attempt_timeout(self.first_byte)
+        .operation_timeout(self.first_byte.saturating_mul(attempts) + backoff)
+        .build()
+    }
+
+    /// How long reading a body of `bytes` may take.
+    pub(crate) fn body(&self, bytes: u64) -> std::time::Duration {
+        self.first_byte
+            + std::time::Duration::from_secs_f64(bytes as f64 / self.min_bytes_per_sec as f64)
+    }
+}
+
+/// The client every S3 GET goes through: the store's client with
+/// [`GetTimeouts`] as its SDK timeouts, and the body deadline. A separate
+/// client because a PUT's attempt includes sending its body, which a
+/// header deadline must not cut short. It shares the store's connection
+/// pool.
+#[derive(Clone)]
+pub(crate) struct GetClient {
+    client: aws_sdk_s3::Client,
+    timeouts: GetTimeouts,
+}
+
+impl GetClient {
+    fn new(client: &aws_sdk_s3::Client, timeouts: GetTimeouts) -> Self {
+        let config = client.config();
+        let retry = config
+            .retry_config()
+            .cloned()
+            .unwrap_or_else(aws_smithy_types::retry::RetryConfig::standard);
+        let sdk = timeouts.sdk(config.timeout_config(), &retry);
+        Self {
+            client: aws_sdk_s3::Client::from_conf(config.to_builder().timeout_config(sdk).build()),
+            timeouts,
+        }
+    }
+
+    /// `resp`'s whole body, within [`GetTimeouts::body`] of its length.
+    async fn collect(
+        &self,
+        resp: aws_sdk_s3::operation::get_object::GetObjectOutput,
+        key: &str,
+    ) -> Result<aws_sdk_s3::primitives::AggregatedBytes, KoshaError> {
+        let deadline = self.timeouts.body(content_length(&resp));
+        tokio::time::timeout(deadline, resp.body.collect())
+            .await
+            .map_err(|_| body_timed_out(key, deadline))?
+            .map_err(|e| {
+                read_body_failed(format!(
+                    "S3 read body: {}",
+                    log_s3_error("read body", key, &e)
+                ))
+            })
+    }
+}
+
+/// A GET response's `Content-Length` (0 when absent).
+fn content_length(resp: &aws_sdk_s3::operation::get_object::GetObjectOutput) -> u64 {
+    resp.content_length().unwrap_or(0).max(0) as u64
+}
+
+/// A body that did not arrive within its [`GetTimeouts::body`] deadline:
+/// transient, like a connection that dropped mid-body.
+fn body_timed_out(what: &str, deadline: std::time::Duration) -> KoshaError {
+    eprintln!("WARN: S3 read body of {what} stalled: not complete after {deadline:?}");
+    read_body_failed(format!(
+        "S3 read body: {what} not complete after {deadline:?}"
+    ))
+}
+
+/// Whether a failed GET is worth another attempt: only a transient store
+/// failure ([`KoshaError::StorageUnavailable`]). A refusal (403), a
+/// missing key (404), an object that changed, a local disk error or a
+/// shed request answers the same on every attempt.
+fn get_retryable(error: &KoshaError) -> bool {
+    matches!(error, KoshaError::StorageUnavailable { .. })
+}
+
 /// Fetch an object (or one `Range` of it) into memory with bounded retry.
 ///
 /// Whole-object hydration does **not** come through here — it streams to
@@ -2610,7 +2768,7 @@ fn retry_backoff_schedule() -> Vec<std::time::Duration> {
 /// ranged page-materialize GETs share the whole-file path's retry/backoff
 /// behavior instead of growing their own.
 async fn get_object_with_retry_ranged(
-    client: &aws_sdk_s3::Client,
+    get: &GetClient,
     bucket: &str,
     key: &str,
     range: Option<&str>,
@@ -2619,7 +2777,8 @@ async fn get_object_with_retry_ranged(
     let mut last_err = None;
     for attempt in 1..=FETCH_MAX_ATTEMPTS {
         let result: Result<_, KoshaError> = async {
-            let resp = client
+            let resp = get
+                .client
                 .get_object()
                 .bucket(bucket)
                 .key(key)
@@ -2627,15 +2786,13 @@ async fn get_object_with_retry_ranged(
                 .send()
                 .await
                 .map_err(|e| s3_error(&e, format!("S3 get_object: {e}")))?;
-            resp.body
-                .collect()
-                .await
-                .map_err(|e| read_body_failed(format!("S3 read body: {e}")))
+            get.collect(resp, key).await
         }
         .await;
 
         match result {
             Ok(bytes) => return Ok(bytes),
+            Err(e) if !get_retryable(&e) => return Err(e),
             Err(e) => {
                 if let Some(delay) = backoffs.next() {
                     eprintln!(
@@ -2690,7 +2847,7 @@ pub struct FetchStats {
 /// and each part reserves its own bytes against the process-wide in-flight
 /// cap while it streams.
 async fn fetch_one(
-    client: &aws_sdk_s3::Client,
+    get: &GetClient,
     bucket: &str,
     prefix: &str,
     local_root: &Path,
@@ -2723,7 +2880,7 @@ async fn fetch_one(
     }
 
     let source: Arc<dyn PartSource> = Arc::new(S3PartSource {
-        client: client.clone(),
+        get: get.clone(),
         bucket: bucket.to_string(),
         key: join_s3_key(prefix, path),
     });
@@ -2842,18 +2999,31 @@ trait PartSource: Send + Sync {
     /// ETag is still `if_match` when one is given. A store may answer with
     /// the whole object instead (no `Content-Range`); the caller checks.
     fn get(&self, start: u64, end: u64, if_match: Option<String>) -> PartFuture;
+
+    /// How long streaming a body of `bytes` may take; `None`: no bound.
+    fn body_deadline(&self, _bytes: u64) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 /// [`PartSource`] over one S3 object.
 struct S3PartSource {
-    client: aws_sdk_s3::Client,
+    get: GetClient,
     bucket: String,
     key: String,
 }
 
 impl PartSource for S3PartSource {
+    fn body_deadline(&self, bytes: u64) -> Option<std::time::Duration> {
+        Some(self.get.timeouts.body(bytes))
+    }
+
     fn get(&self, start: u64, end: u64, if_match: Option<String>) -> PartFuture {
-        let (client, bucket, key) = (self.client.clone(), self.bucket.clone(), self.key.clone());
+        let (client, bucket, key) = (
+            self.get.client.clone(),
+            self.bucket.clone(),
+            self.key.clone(),
+        );
         Box::pin(async move {
             let ranged = client
                 .get_object()
@@ -3056,6 +3226,7 @@ async fn get_part_with_retry(
     loop {
         match source.get(start, end, None).await {
             Ok(resp) => return Ok(resp),
+            Err(e) if !get_retryable(&e) => return Err(e),
             Err(e) => match backoffs.next() {
                 Some(delay) => {
                     eprintln!(
@@ -3137,7 +3308,18 @@ impl Part {
                     open_at(&self.tmp_path, self.start).await
                 }
                 .map_err(KoshaError::Io)?;
-                let streamed = stream_body_into(resp.body, file, self.start).await?;
+                let stream = stream_body_into(resp.body, file, self.start);
+                let streamed = match self.source.body_deadline(want) {
+                    Some(deadline) => {
+                        tokio::time::timeout(deadline, stream).await.map_err(|_| {
+                            body_timed_out(
+                                &format!("{} [{}, {})", self.path, self.start, self.end),
+                                deadline,
+                            )
+                        })??
+                    }
+                    None => stream.await?,
+                };
                 if streamed.bytes != want {
                     return Err(read_body_failed(format!(
                         "S3 read body: {} [{}, {}) ended after {} bytes",
@@ -3149,11 +3331,9 @@ impl Part {
             .await;
             match result {
                 Ok(streamed) => return Ok(streamed),
-                // A shed, or an object replaced mid-download: retrying
-                // cannot help.
-                Err(e @ (KoshaError::Overloaded(_) | KoshaError::CorruptSegment(_))) => {
-                    return Err(e)
-                }
+                // A shed, an object replaced mid-download, a refusal or a
+                // local disk error: retrying cannot help.
+                Err(e) if !get_retryable(&e) => return Err(e),
                 Err(e) => match backoffs.next() {
                     Some(delay) => {
                         eprintln!(
@@ -3338,7 +3518,7 @@ async fn wait_for_budget(
 /// only ever renamed into place complete), otherwise as an S3 ranged GET.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_range_one(
-    client: &aws_sdk_s3::Client,
+    get: &GetClient,
     bucket: &str,
     prefix: &str,
     local_root: &Path,
@@ -3377,7 +3557,7 @@ async fn fetch_range_one(
 
     let s3_key = join_s3_key(prefix, path);
     let range = format!("bytes={}-{}", offset, offset + length - 1);
-    let bytes = match get_object_with_retry_ranged(client, bucket, &s3_key, Some(&range)).await {
+    let bytes = match get_object_with_retry_ranged(get, bucket, &s3_key, Some(&range)).await {
         Ok(bytes) => bytes.into_bytes(),
         Err(e) => {
             request.refund(length);
@@ -4527,6 +4707,7 @@ pub(crate) mod capture {
             bucket: "bucket".into(),
             prefix: prefix.into(),
             rt: tokio::runtime::Runtime::new().unwrap(),
+            get: super::GetClient::new(&client, Default::default()),
             client,
             custom_endpoint: false,
             endpoint: None,
@@ -5371,13 +5552,15 @@ mod error_path_tests {
             .force_path_style(true)
             .retry_config(RetryConfig::disabled())
             .build();
+        let client = aws_sdk_s3::Client::from_conf(config);
         let storage = S3Storage {
             gcs: false,
             local: LocalStorage::new(root.clone()),
             bucket: "bucket".into(),
             prefix: "secret-prefix".into(),
             rt: tokio::runtime::Runtime::new().unwrap(),
-            client: aws_sdk_s3::Client::from_conf(config),
+            get: GetClient::new(&client, Default::default()),
+            client,
             custom_endpoint: false,
             endpoint: None,
             sse: SseConfig::default(),

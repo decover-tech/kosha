@@ -522,6 +522,69 @@ impl ApiError {
     }
 }
 
+/// `raw`, an error response this server or a shard peer rendered, for a
+/// write that may have taken effect although `raw` reports a failure:
+/// another shard of the write applied its part, or the write's records
+/// were already durable when the failure came. Its body says
+/// `details.outcome: "unknown"`, and, unless replaying the identical
+/// request is harmless (`replay_safe`, `WriteMode::replay_safe`),
+/// `retryable: false` with no `retry_after_ms` and no `Retry-After`: a
+/// retried scripted update would apply twice where it already landed.
+/// Status, `code` and every other field and header are kept, so the cause
+/// (a 429 shed, a 409 conflict) stays visible. Never makes a response
+/// retryable that was not.
+pub(crate) fn with_outcome_unknown(raw: &str, replay_safe: bool) -> String {
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+        // Every response this server renders has a head and a body.
+        return ApiError::new(ErrorCode::Internal, raw.to_string())
+            .detail("outcome", "unknown")
+            .into_raw();
+    };
+    let mut json = match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(object)) => object,
+        _ => {
+            let mut object = serde_json::Map::new();
+            object.insert("error".into(), body.into());
+            object
+        }
+    };
+    let details = json
+        .entry("details")
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    if !details.is_object() {
+        *details = serde_json::Value::Object(Default::default());
+    }
+    details["outcome"] = "unknown".into();
+    if !replay_safe {
+        json.insert("retryable".into(), false.into());
+        json.remove("retry_after_ms");
+    }
+    let body = serde_json::Value::Object(json).to_string();
+    let mut out = String::with_capacity(head.len() + body.len() + 32);
+    for (i, line) in head.split("\r\n").enumerate() {
+        let name = line
+            .split_once(':')
+            .map(|(name, _)| name.trim().to_ascii_lowercase());
+        let dropped = i > 0
+            && (name.as_deref() == Some("content-length")
+                || (!replay_safe && name.as_deref() == Some("retry-after")));
+        if !dropped {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str(&format!("content-length: {}\r\n\r\n{body}", body.len()));
+    out
+}
+
+/// Whether `raw` (an error response) says its write may have taken effect
+/// (`details.outcome: "unknown"`).
+pub(crate) fn says_outcome_unknown(raw: &str) -> bool {
+    raw.split_once("\r\n\r\n")
+        .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+        .is_some_and(|body| body["details"]["outcome"] == "unknown")
+}
+
 /// The raw response for `code` with `message` and nothing else.
 pub(crate) fn api_error(code: ErrorCode, message: &str) -> String {
     ApiError::new(code, message).into_raw()
@@ -646,6 +709,39 @@ mod tests {
         assert_eq!(body["retryable"], false);
         assert!(body.get("retry_after_ms").is_none());
         assert_eq!(header(&headers, "retry-after"), None);
+    }
+
+    /// A failure of a write that may have landed keeps its status, code and
+    /// reason, says `outcome: "unknown"`, and stops promising a safe retry
+    /// unless replaying is harmless.
+    #[test]
+    fn outcome_unknown_keeps_the_cause_and_drops_the_retry_promise() {
+        let shed = ApiError::new(ErrorCode::Overloaded, "unindexed backlog at its cap")
+            .detail("reason", "unindexed_backlog")
+            .into_raw();
+        let (status, headers, body) = parts(&with_outcome_unknown(&shed, false));
+        assert_eq!(status, 429);
+        assert_eq!(body["code"], "overloaded");
+        assert_eq!(body["details"]["reason"], "unindexed_backlog");
+        assert_eq!(body["details"]["outcome"], "unknown");
+        assert_eq!(body["retryable"], false);
+        assert!(body.get("retry_after_ms").is_none());
+        assert_eq!(header(&headers, "retry-after"), None);
+        assert!(says_outcome_unknown(&with_outcome_unknown(&shed, false)));
+        assert!(!says_outcome_unknown(&shed));
+
+        // Replay-safe: still retryable, but the outcome is not hidden.
+        let (_, headers, body) = parts(&with_outcome_unknown(&shed, true));
+        assert_eq!(body["retryable"], true);
+        assert_eq!(body["details"]["outcome"], "unknown");
+        assert_eq!(header(&headers, "retry-after"), Some("1"));
+
+        // Never turns a non-retryable answer retryable.
+        let invalid = api_error(ErrorCode::InvalidArgument, "bad vector");
+        let (status, _, body) = parts(&with_outcome_unknown(&invalid, true));
+        assert_eq!(status, 400);
+        assert_eq!(body["retryable"], false);
+        assert_eq!(body["details"]["outcome"], "unknown");
     }
 
     #[test]

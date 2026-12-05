@@ -22,8 +22,8 @@ use kosha_core::{
 use crate::{
     api_error, apply_condition_in, check_document_write, check_embedded_dims,
     conditional_write_mutex, delete_in, embed_documents, existing_ids_in, flush_and_publish_local,
-    index_into_with, json_ok, placement, read_only_rejection, replace_into, usage, AppState,
-    ErrorCode, WriteFailure, WriteMode,
+    index_into_with, json_ok, placement, read_only_rejection, replace_into, usage, ApiError,
+    AppState, ErrorCode, WriteFailure, WriteMode,
 };
 
 /// Single-hop guard header placed on forwarded shard requests.
@@ -119,6 +119,36 @@ impl InternalShardRequest {
             | Self::Delete { shard, .. }
             | Self::Flush { shard, .. } => shard,
         }
+    }
+
+    /// For a request that changes the shard, whether replaying it after it
+    /// took effect is harmless ([`WriteMode::replay_safe`]); `None` for a
+    /// read.
+    fn replay_safe(&self) -> Option<bool> {
+        match self {
+            Self::Write { replay_safe, .. } => Some(*replay_safe),
+            Self::Delete { .. } | Self::Flush { .. } => Some(true),
+            Self::Exists { .. } => None,
+        }
+    }
+}
+
+/// The 503 for a forwarded request whose peer did not answer. Once the
+/// request may have reached the peer (anything but a failed connect), a
+/// write may have been applied there: `outcome: "unknown"`, retryable only
+/// when replaying it is harmless, like a write forwarded to the ingest pod.
+fn forward_failed(req: &InternalShardRequest, message: String, maybe_reached: bool) -> String {
+    let error = ApiError::new(ErrorCode::Unavailable, message);
+    match req.replay_safe() {
+        Some(replay_safe) if maybe_reached => {
+            let error = error.detail("outcome", "unknown");
+            if replay_safe {
+                error.into_raw()
+            } else {
+                error.not_retryable().into_raw()
+            }
+        }
+        _ => error.into_raw(),
     }
 }
 
@@ -234,9 +264,10 @@ fn forward_request(
         let response = match builder.send() {
             Ok(resp) => resp,
             Err(e) => {
-                return ForwardOutcome::Forwarded(Err(api_error(
-                    ErrorCode::Unavailable,
-                    &format!("shard peer ({peer}) unreachable: {e}"),
+                return ForwardOutcome::Forwarded(Err(forward_failed(
+                    req,
+                    format!("shard peer ({peer}) unreachable: {e}"),
+                    !e.is_connect(),
                 )));
             }
         };
@@ -244,9 +275,12 @@ fn forward_request(
         let body = match response.text() {
             Ok(b) => b,
             Err(e) => {
-                return ForwardOutcome::Forwarded(Err(api_error(
-                    ErrorCode::Unavailable,
-                    &format!("reading shard peer ({peer}) answer: {e}"),
+                // The peer answered: an error status it sent applied
+                // nothing, a success did.
+                return ForwardOutcome::Forwarded(Err(forward_failed(
+                    req,
+                    format!("reading shard peer ({peer}) answer: {e}"),
+                    status.is_success(),
                 )));
             }
         };

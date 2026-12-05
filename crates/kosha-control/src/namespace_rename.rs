@@ -307,9 +307,7 @@ mod pg {
     use super::*;
     use crate::PgStore;
 
-    fn control_plane_error(e: sqlx::Error) -> KoshaError {
-        KoshaError::ControlPlane(e.to_string())
-    }
+    use crate::postgres::control_plane_error;
 
     /// The `segments_json` text stored under `to`: the manifest with its
     /// references re-keyed and its new version. A legacy row (a bare JSON
