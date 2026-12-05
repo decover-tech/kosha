@@ -69,14 +69,56 @@ impl AppState {
         ns: &NamespaceId,
         manifest: &mut Manifest,
     ) -> Result<(), KoshaError> {
-        kosha_core::deletes::hydrate(manifest, |segment, vector| {
-            let path = vector.path(ns, segment)?;
+        let read = |path: &str| -> Result<Vec<u8>, KoshaError> {
             #[cfg(feature = "s3")]
             if let Some(ref s3) = self.s3_storage {
-                return s3.read(&path);
+                return s3.read(path);
             }
             Ok(std::fs::read(self.data_dir.join(path))?)
-        })
+        };
+        // One read for the namespace's snapshot (#858); a bitmap it lacks,
+        // or every bitmap if it cannot be read, comes from its own object.
+        let mut bundled = std::collections::HashMap::new();
+        if let Some(snapshot) = manifest.deletion_snapshot.clone() {
+            if !manifest.deletion_vectors.is_empty() {
+                // Not kept on disk: it is outside the cache's budget, and
+                // each publication with deletes supersedes it (#858).
+                let read_snapshot = |path: &str| -> Result<Vec<u8>, KoshaError> {
+                    let local = self.data_dir.join(path);
+                    if local.is_file() {
+                        return Ok(std::fs::read(local)?);
+                    }
+                    #[cfg(feature = "s3")]
+                    if let Some(ref s3) = self.s3_storage {
+                        return s3.read_uncached(path);
+                    }
+                    Ok(std::fs::read(local)?)
+                };
+                match snapshot
+                    .path(ns)
+                    .and_then(|path| read_snapshot(&path))
+                    .and_then(|bytes| snapshot.decode(&bytes))
+                {
+                    Ok(bitmaps) => bundled = bitmaps,
+                    Err(error) => eprintln!(
+                        "WARN: deletion snapshot of {} unreadable, reading each bitmap: {error}",
+                        ns.0
+                    ),
+                }
+            }
+        }
+        let (mut from_snapshot, mut from_object) = (0usize, 0usize);
+        let hydrated = kosha_core::deletes::hydrate(manifest, |segment, vector| {
+            if let Some(bytes) = bundled.get(&vector.generation) {
+                from_snapshot += 1;
+                return Ok(bytes.clone());
+            }
+            from_object += 1;
+            read(&vector.path(ns, segment)?)
+        });
+        self.metrics
+            .record_deletion_vectors(from_snapshot, from_object);
+        hydrated
     }
 
     /// Create `child` as a branch of `parent`. `Err` is a ready-to-send
@@ -98,16 +140,10 @@ impl AppState {
         let Some(source) = source else {
             return Err(crate::namespace_not_found(short_name(parent)));
         };
-        // A sharded root (#207) lists no segments of its own; branching it
-        // would need every shard branched with it, which is not supported.
-        if source.shards.is_some_and(|n| n > 1) {
-            return Err(api_error(
-                ErrorCode::InvalidArgument,
-                &format!(
-                    "namespace '{}' is sharded; sharded namespaces cannot be branched yet",
-                    short_name(parent)
-                ),
-            ));
+        // A sharded root (#207, sharding v2 P4-2): branch the root and every
+        // shard atomically in one multi-row batch transaction.
+        if let Some(shards) = source.shards.filter(|&n| n > 1) {
+            return self.branch_sharded_root(parent, child, &source, shards);
         }
         let child_exists = self
             .controller
@@ -191,12 +227,8 @@ impl AppState {
             Some(manifest) => manifest,
             None => {
                 let mut manifest = stored.clone();
-                self.hydrate_deletes(child, &mut manifest).map_err(|e| {
-                    api_error(
-                        ErrorCode::Internal,
-                        &format!("branch deletes unreadable: {e}"),
-                    )
-                })?;
+                self.hydrate_deletes(child, &mut manifest)
+                    .map_err(|e| crate::server_error("branch deletes unreadable", &e))?;
                 manifest
             }
         };
@@ -209,6 +241,175 @@ impl AppState {
             stored.segments.len()
         );
         Ok(stored)
+    }
+
+    /// Branch a sharded root namespace (`shards > 1`, sharding v2 P4-2) by
+    /// branching the root and every shard `0..shards` atomically via
+    /// `compare_and_swap_manifests_batch`. Caller holds `self.branch_lock` and
+    /// has already flushed & published `parent`.
+    fn branch_sharded_root(
+        &self,
+        parent: &NamespaceId,
+        child: &NamespaceId,
+        source: &Manifest,
+        shards: u32,
+    ) -> Result<Manifest, String> {
+        let child_shards = kosha_core::sharding::shard_namespaces(child, shards);
+        let parent_shards = kosha_core::sharding::shard_namespaces(parent, shards);
+
+        // Verify neither the child root nor any child shard already exists.
+        {
+            let ctrl = self.controller.lock().unwrap();
+            for target in std::iter::once(child).chain(&child_shards) {
+                let exists = ctrl
+                    .manifest_version(target)
+                    .map_err(|e| crate::control_store_unavailable(&format!("control store: {e}")))?
+                    .is_some()
+                    || self.indexer.manifest_version(target).is_some()
+                    || self.indexer.pending_doc_count(target) > 0;
+                if exists {
+                    return Err(api_error(
+                        ErrorCode::AlreadyExists,
+                        &format!("namespace '{}' already exists", short_name(child)),
+                    ));
+                }
+            }
+        }
+
+        // Snapshot each parent shard's committed manifest and build the
+        // copy-on-write child manifests + atomic multi-row CAS batch.
+        let mut parent_shard_manifests: Vec<Option<Manifest>> = Vec::with_capacity(shards as usize);
+        {
+            let ctrl = self.controller.lock().unwrap();
+            for ps in &parent_shards {
+                let m = ctrl.try_manifest_cloned(ps).map_err(|e| {
+                    crate::control_store_unavailable(&format!("control store: {e}"))
+                })?;
+                parent_shard_manifests.push(m);
+            }
+        }
+
+        let mut cas_ops = Vec::with_capacity(1 + shards as usize);
+        let child_root = source.branch_from(parent, 1);
+        cas_ops.push(kosha_core::ManifestCasOp {
+            namespace: child.clone(),
+            expected_version: 0,
+            new_manifest: child_root,
+            token: None,
+        });
+
+        let mut child_shard_parents: Vec<(NamespaceId, NamespaceId)> =
+            Vec::with_capacity(shards as usize);
+        for (i, (ps, cs)) in parent_shards.iter().zip(&child_shards).enumerate() {
+            let child_shard_manifest = match parent_shard_manifests[i].as_ref() {
+                Some(pm) => pm.branch_from(ps, 1),
+                None => {
+                    let mut empty = Manifest::empty(1);
+                    empty.schema = source.schema.clone();
+                    empty.branch = Some(kosha_core::branch::BranchInfo {
+                        parent: ps.clone(),
+                        parent_version: 0,
+                        segment_homes: Default::default(),
+                    });
+                    empty
+                }
+            };
+            cas_ops.push(kosha_core::ManifestCasOp {
+                namespace: cs.clone(),
+                expected_version: 0,
+                new_manifest: child_shard_manifest,
+                token: None,
+            });
+            child_shard_parents.push((ps.clone(), cs.clone()));
+        }
+
+        // If `child` (or any of its shards) reuses the name of a previously
+        // deleted branch (#305), its first incarnation must start above the
+        // retired version reported in `ManifestConflict { actual: Some(at) }`.
+        let max_attempts = cas_ops.len() + 1;
+        for attempt in 0..max_attempts {
+            let res = self
+                .controller
+                .lock()
+                .unwrap()
+                .compare_and_swap_manifests_batch(cas_ops.clone());
+            match res {
+                Ok(()) => break,
+                Err(KoshaError::ManifestConflict {
+                    ref namespace,
+                    actual: Some(at),
+                    ..
+                }) if attempt + 1 < max_attempts => {
+                    let existing = self
+                        .controller
+                        .lock()
+                        .unwrap()
+                        .try_manifest_cloned(namespace)
+                        .map_err(|e| {
+                            crate::control_store_unavailable(&format!("control store: {e}"))
+                        })?;
+                    if existing.is_some() {
+                        return Err(api_error(
+                            ErrorCode::AlreadyExists,
+                            &format!("namespace '{}' already exists", short_name(child)),
+                        ));
+                    }
+                    if let Some(op) = cas_ops.iter_mut().find(|o| &o.namespace == namespace) {
+                        op.expected_version = at;
+                        op.new_manifest.version = at + 1;
+                    } else {
+                        return Err(branch_commit_error(
+                            &KoshaError::ManifestConflict {
+                                namespace: namespace.clone(),
+                                expected: 0,
+                                actual: Some(at),
+                            },
+                            Some(at),
+                        ));
+                    }
+                }
+                Err(e) => return Err(branch_commit_error(&e, None)),
+            }
+        }
+
+        let mut committed_ops = cas_ops.into_iter();
+        let child_root = committed_ops.next().expect("root op present").new_manifest;
+
+        // Hydrate & install each child shard manifest and the child root into
+        // the local indexer.
+        for ((ps, cs), op) in child_shard_parents.into_iter().zip(committed_ops) {
+            let stored_shard = op.new_manifest;
+            let local_parent = self.indexer.manifest_shared(&ps);
+            let from_memory = local_parent.as_ref().and_then(|local| {
+                let mut manifest = stored_shard.clone();
+                kosha_core::deletes::hydrate(&mut manifest, |segment, _| {
+                    let ids = local.tombstones.get(segment).cloned().unwrap_or_default();
+                    Ok(kosha_core::deletes::DeletionVector::encode(&ids)?.1)
+                })
+                .ok()?;
+                manifest.carry_segment_footers_from(local);
+                Some(manifest)
+            });
+            let hydrated = match from_memory {
+                Some(manifest) => manifest,
+                None => {
+                    let mut manifest = stored_shard.clone();
+                    self.hydrate_deletes(&cs, &mut manifest)
+                        .map_err(|e| crate::server_error("hydrating shard branch deletes", &e))?;
+                    manifest
+                }
+            };
+            self.indexer.restore_manifest(cs.clone(), hydrated);
+            self.ensure_namespace_registered(&cs);
+        }
+        self.indexer
+            .restore_manifest(child.clone(), child_root.clone());
+        self.ensure_namespace_registered(child);
+        println!(
+            "sharded namespace branched: parent={} version={} branch={} shards={shards}",
+            parent.0, source.version, child.0
+        );
+        Ok(child_root)
     }
 
     /// Delete the branch `ns` and reclaim its unreferenced objects. `Err`
@@ -252,6 +453,89 @@ impl AppState {
         // Publish whatever was written to the branch, so the writer holds
         // nothing a restart could replay into a resurrected namespace.
         flush_and_publish_namespace(self, ns)?;
+        // A branched sharded root (sharding v2 P4-2) also removes all of its
+        // child shard namespaces and reclaims any objects unique to them.
+        let mut shard_reclaimed = Reclaimed::default();
+        if let Some(shards) = stored.shards.filter(|&n| n > 1) {
+            for shard_ns in kosha_core::sharding::shard_namespaces(ns, shards) {
+                let shard_stored = self
+                    .controller
+                    .lock()
+                    .unwrap()
+                    .try_manifest_cloned(&shard_ns)
+                    .map_err(|e| {
+                        crate::control_store_unavailable(&format!("control store: {e}"))
+                    })?;
+                if let Some(shard_manifest) = shard_stored {
+                    let shard_lock = self.publication_lock(&shard_ns);
+                    let _shard_pub = shard_lock.lock().unwrap();
+                    let shard_req = kosha_core::deletion::NewDeletion::branch(
+                        &shard_ns.0,
+                        namespace_tenant(&shard_ns.0),
+                        parent,
+                    )
+                    .with_acks(self.deletion_requires_acks());
+                    let mut shard_outcome = Reclaimed::default();
+                    self.indexer
+                        .drop_branch_namespace(&shard_ns, || {
+                            let mut controller = self.controller.lock().unwrap();
+                            let mut refs = References::default();
+                            let mut live = std::collections::HashSet::new();
+                            for (other, _) in controller.manifest_versions()? {
+                                if other == shard_ns {
+                                    continue;
+                                }
+                                if let Some(m) = controller.try_manifest_cloned(&other)? {
+                                    refs.add(&other, &m)?;
+                                }
+                                live.insert(other);
+                            }
+                            let (removed_shard, _) = match controller.delete_namespace_recorded(
+                                &shard_ns,
+                                shard_manifest.version,
+                                &shard_req,
+                            ) {
+                                Ok((r, _, rec)) => (r, rec),
+                                Err(KoshaError::NamespaceNotFound(_)) => (
+                                    shard_manifest.clone(),
+                                    controller
+                                        .begin_deletion(&shard_req, shard_manifest.version)?,
+                                ),
+                                Err(e) => return Err(e),
+                            };
+                            drop(controller);
+                            let mut prefixes = vec![shard_ns.clone()];
+                            for home in removed_shard
+                                .branch
+                                .iter()
+                                .flat_map(|b| b.segment_homes.values())
+                                .chain(
+                                    removed_shard
+                                        .deletion_vectors
+                                        .values()
+                                        .filter_map(|v| v.namespace.as_ref()),
+                                )
+                            {
+                                if home != &shard_ns
+                                    && !live.contains(home)
+                                    && !prefixes.contains(home)
+                                {
+                                    prefixes.push(home.clone());
+                                }
+                            }
+                            for prefix in &prefixes {
+                                shard_outcome.absorb(self.reclaim_namespace_objects(prefix, &refs));
+                            }
+                            Ok(())
+                        })
+                        .map_err(|e| crate::server_error("shard branch deletion failed", &e))?;
+                    self.forget_namespace_caches(&shard_ns);
+                    self.purge_deleted_from_memory(&shard_ns.0);
+                    shard_reclaimed.absorb(shard_outcome);
+                }
+            }
+            self.shard_views.lock().unwrap().remove(ns);
+        }
         let lock = self.publication_lock(ns);
         let _publication = lock.lock().unwrap();
         let request =
@@ -322,12 +606,10 @@ impl AppState {
                 KoshaError::ControlPlane(message) => {
                     crate::control_store_unavailable(&format!("control store: {message}"))
                 }
-                other => api_error(
-                    ErrorCode::Internal,
-                    &format!("branch deletion failed: {other}"),
-                ),
+                other => crate::server_error("branch deletion failed", &other),
             })?;
         let (removed, mut reclaimed, record) = outcome.expect("drop_namespace ran the removal");
+        reclaimed.absorb(shard_reclaimed);
         // Parsed segments, corpus statistics and ceilings go now on this
         // pod (#347); other pods purge theirs from the record.
         self.forget_namespace_caches(ns);
@@ -467,6 +749,9 @@ impl AppState {
         }
         #[cfg(feature = "s3")]
         if let Some(ref s3) = self.s3_storage {
+            // No segment upload under the prefix lands after the erasure
+            // below, even one running ahead of the publication lock.
+            let _erasing = self.upload_gate.erase(&ns.0);
             match s3.list_objects_remote(&format!("{}/", ns.0)) {
                 Ok(objects) => {
                     out.kept += objects.iter().filter(|o| refs.holds_file(&o.path)).count()
@@ -494,7 +779,10 @@ impl AppState {
             .unwrap_or_default();
         let mut out = Vec::new();
         for (ns, _) in controller.manifest_versions()? {
-            if !ns.0.starts_with(&tenant_prefix) || &ns == parent {
+            if !ns.0.starts_with(&tenant_prefix)
+                || &ns == parent
+                || kosha_core::sharding::shard_index_of(&ns).is_some()
+            {
                 continue;
             }
             if let Some(manifest) = controller.try_manifest_cloned(&ns)? {
@@ -615,6 +903,9 @@ pub(crate) fn handle_branch_list(namespace: &str, tenant: &str, state: &AppState
 /// `DELETE /v1/namespaces/{ns}/branch`
 pub(crate) fn handle_branch_delete(namespace: &str, tenant: &str, state: &AppState) -> String {
     let ns = NamespaceId(tenant_namespace(tenant, namespace));
+    if let Some(response) = crate::read_only_rejection(state, &ns) {
+        return response;
+    }
     match state.delete_branch_recorded(&ns, None) {
         Ok((manifest, reclaimed, record)) => json_ok(&serde_json::json!({
             "deleted": namespace,
@@ -705,7 +996,7 @@ mod tests {
         let (status, body) = call(
             state,
             &format!("POST /v1/namespaces/{ns}/search"),
-            serde_json::json!({"query_text": text, "top_k": 50, "no_cache": true}),
+            serde_json::json!({"query_text": text, "max_results": 50, "no_cache": true}),
         );
         assert_eq!(status, 200, "{body}");
         serde_json::to_string(&body["results"]).unwrap()
@@ -1060,10 +1351,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             branch: None,
             retired: Default::default(),
             shards: Default::default(),
+            ..Default::default()
         };
         for i in 0..40 {
             manifest.segments.push(kosha_core::ManifestEntry {
@@ -1233,6 +1526,117 @@ mod tests {
             serde_json::json!({}),
         );
         assert!(body.get("branch").is_none());
+        let _ = std::fs::remove_dir_all(&state.data_dir);
+    }
+
+    #[test]
+    fn branch_of_sharded_root_matches_parent() {
+        let state = test_state();
+        let (st, _) = call(
+            &state,
+            "POST /v1/namespaces/sprod/shards",
+            serde_json::json!({"shards": 4}),
+        );
+        assert_eq!(st, 200);
+
+        let initial: Vec<(String, String)> = (0..40)
+            .map(|i| (format!("sdoc-{i:03}"), format!("alpha sharded item {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = initial
+            .iter()
+            .map(|(id, t)| (id.as_str(), t.as_str()))
+            .collect();
+        index(&state, "sprod", &refs);
+        delete(&state, "sprod", "sdoc-003");
+        delete(&state, "sprod", "sdoc-017");
+
+        let before = tree(&state.data_dir);
+        let parent_before = search(&state, "sprod", "alpha");
+        let parent_ids_before = ids(&parent_before);
+        assert_eq!(parent_ids_before.len(), 38);
+
+        // Branch the 4-shard root: zero bytes copied under acme/sbranch!
+        let (st, body) = call(
+            &state,
+            "POST /v1/namespaces/sprod/branch",
+            serde_json::json!({"name": "sbranch"}),
+        );
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(body["name"], "sbranch");
+        assert_eq!(body["parent"], "sprod");
+        assert!(
+            prefix(&tree(&state.data_dir), "acme/sbranch").is_empty(),
+            "branching a sharded root must copy zero segment bytes"
+        );
+
+        // Branch listing shows `sbranch` and never leaks internal `_shard-XXXX`.
+        let (st, listed) = call(
+            &state,
+            "GET /v1/namespaces/sprod/branches",
+            serde_json::json!({}),
+        );
+        assert_eq!(st, 200, "{listed}");
+        let names: Vec<&str> = listed["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["sbranch"]);
+
+        // Search and /exists on the branched sharded root match the parent identically!
+        let branch_initial = search(&state, "sbranch", "alpha");
+        assert_eq!(branch_initial, parent_before);
+
+        // Mutate branch and parent independently -> complete isolation!
+        index(
+            &state,
+            "sbranch",
+            &[
+                ("sdoc-005", "branchonly phoenix"),
+                ("sdoc-new-branch", "alpha branchonly phoenix"),
+            ],
+        );
+        delete(&state, "sbranch", "sdoc-010");
+        index(&state, "sprod", &[("sdoc-new-parent", "alpha parentonly")]);
+
+        assert_eq!(
+            ids(&search(&state, "sbranch", "phoenix")),
+            ["sdoc-005", "sdoc-new-branch"]
+        );
+        assert!(ids(&search(&state, "sprod", "phoenix")).is_empty());
+        assert_eq!(
+            ids(&search(&state, "sprod", "parentonly")),
+            ["sdoc-new-parent"]
+        );
+        assert!(ids(&search(&state, "sbranch", "parentonly")).is_empty());
+        assert!(ids(&search(&state, "sprod", "alpha")).contains(&"sdoc-010".to_string()));
+        assert!(!ids(&search(&state, "sbranch", "alpha")).contains(&"sdoc-010".to_string()));
+
+        // Delete the sharded branch: parent remains completely intact, branch
+        // shards & files are cleaned up.
+        let (st, del_body) = call(
+            &state,
+            "DELETE /v1/namespaces/sbranch/branch",
+            serde_json::json!({}),
+        );
+        assert_eq!(st, 200, "{del_body}");
+        assert!(prefix(&tree(&state.data_dir), "acme/sbranch").is_empty());
+        assert_eq!(
+            ids(&search(&state, "sprod", "alpha")).len(),
+            39,
+            "parent must keep all 38 original docs + sdoc-new-parent"
+        );
+
+        // Re-branching with the deleted branch's name succeeds above the retired versions.
+        let (st, rebranched) = call(
+            &state,
+            "POST /v1/namespaces/sprod/branch",
+            serde_json::json!({"name": "sbranch"}),
+        );
+        assert_eq!(st, 200, "{rebranched}");
+        assert_eq!(ids(&search(&state, "sbranch", "alpha")).len(), 39);
+        let _ = before;
         let _ = std::fs::remove_dir_all(&state.data_dir);
     }
 }

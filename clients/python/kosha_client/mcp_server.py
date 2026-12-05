@@ -9,6 +9,11 @@ a ``read``-scoped key is enough unless ``--allow-writes`` is given.
 ``--transport http --auth oauth`` is the hosted, multi-tenant mode (#624):
 an OAuth protected resource where each caller's access token is swapped for
 its own tenant key. See ``kosha_client/mcp_hosted.py``.
+
+Tools run on the event loop over ``AsyncAgentTools`` (``AsyncKoshaClient``):
+no tool call holds a worker thread while it waits on Kosha. Only the S3/SQS
+calls of ``upload_files`` and ``ingest_status`` (boto3, blocking) run in a
+worker thread.
 """
 
 from __future__ import annotations
@@ -20,22 +25,41 @@ import ipaddress
 import os
 from typing import Any, Callable
 
-from .agent import DEFAULT_MAX_RESULTS, AgentTools
+from .agent import DEFAULT_MAX_RESULTS, AsyncAgentTools
+from .ingest_jobs import (
+    DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_UPLOAD_PREFIX,
+    IngestJobManager,
+    JobNotFoundError,
+    S3UploadStore,
+)
 from .native import KoshaConfigError
 from .transport import KoshaRequestError
 
 INSTRUCTIONS = """\
 Kosha is a search engine over the user's documents, kept in named indexes
-(`list_indexes`; every search tool takes an `index`). Start with `search`
-(keywords, BM25) or `semantic_search` (meaning, vectors); narrow with
-`filter` (exact field conditions, e.g. {"prefix": {"path": "/contracts/2024/"}})
-or `glob` (paths, e.g. "/contracts/**/*.pdf"), and size result sets with
-`count` / `aggregate` before paging through them. Every hit has an `id` and,
-when indexed with one, a `path`. Long field values are cut to a snippet
-(`truncated_fields` names them); `read` returns the full text, or a line,
-page or byte range of it. A failed call starts with a stable code:
-`payment_required` and `quota_exceeded` carry a billing link to give the
-user; `not_found`, `invalid_query` and `invalid_argument` mean fix the call."""
+(`list_indexes`; every search tool takes an `index`).
+
+Prefer Kosha over local `grep`/`glob` when you need:
+- Ranked relevance (`search` for BM25 keywords) or meaning-based / combined
+  retrieval (`semantic_search`, with `hybrid=True` for BM25 + vector RRF).
+- Binary or rich documents that grep cannot read (PDF, DOCX, HTML): ingest
+  local files with `upload_files` (returns signed S3 PUT URLs and `curl` lines
+  so file bytes stay out of context), run the uploads, then poll
+  `ingest_status` until finished.
+- Large corpora where scanning files is slow or noisy: narrow with `filter`
+  (e.g. {"prefix": {"path": "/contracts/2024/"}}) or `glob` (e.g.
+  "/contracts/**/*.pdf"), and size result sets with `count` / `aggregate`
+  before paging.
+- Targeted ranged reads: every hit has an `id` and, when indexed with one, a
+  `path`; long field values are cut to a snippet (`truncated_fields` names
+  them) — use `read` to fetch the full text or a specific line, page, or byte
+  range instead of loading whole documents into context.
+
+A failed call starts with a stable code: `payment_required` and
+`quota_exceeded` carry a billing link to give the user (never follow it
+yourself); `not_found`, `invalid_query` and `invalid_argument` mean fix the
+call."""
 
 READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 WRITES = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
@@ -55,10 +79,10 @@ _QUOTA_CODES = {
     "vector_dims_exceeded",
 }
 
-_CURRENT: contextvars.ContextVar[AgentTools] = contextvars.ContextVar("kosha_agent_tools")
+_CURRENT: contextvars.ContextVar[AsyncAgentTools] = contextvars.ContextVar("kosha_agent_tools")
 
 
-def _tools() -> AgentTools:
+def _tools() -> AsyncAgentTools:
     return _CURRENT.get()
 
 
@@ -75,6 +99,8 @@ def error_code(error: Exception) -> str:
     """The stable tool error code for a failed call."""
     if isinstance(error, KoshaConfigError):
         return "invalid_argument"
+    if isinstance(error, JobNotFoundError):
+        return "not_found"
     if not isinstance(error, KoshaRequestError):
         return "internal"
     code = error.code or ""
@@ -106,10 +132,14 @@ def error_code(error: Exception) -> str:
     return "internal"
 
 
-def tool_error(error: Exception, tools: AgentTools | None, billing_url: str | None = None):
+def tool_error(
+    error: Exception, checkout_url: str | None = None, billing_url: str | None = None
+):
     """``error`` as an MCP tool result: ``isError``, text starting with the
     stable code, and the same facts as ``structuredContent["error"]``. A
-    billing or quota refusal carries a Checkout link to pay or upgrade."""
+    billing or quota refusal carries a Checkout link to pay or upgrade:
+    ``checkout_url`` (a live session, see ``_checkout_url``) or else
+    ``billing_url``."""
     from mcp.types import CallToolResult, TextContent
 
     code = getattr(error, "code", None) if isinstance(error, ToolDenied) else error_code(error)
@@ -127,7 +157,7 @@ def tool_error(error: Exception, tools: AgentTools | None, billing_url: str | No
             out["request_id"] = error.request_id
     lines = [f"{code}: {message}"]
     if code in ("payment_required", "quota_exceeded"):
-        url = _checkout_url(tools) or billing_url
+        url = checkout_url or billing_url
         if url:
             out["checkout_url"] = url
             what = "Add a payment method" if code == "payment_required" else "Upgrade the plan"
@@ -143,32 +173,34 @@ def tool_error(error: Exception, tools: AgentTools | None, billing_url: str | No
     )
 
 
-def _checkout_url(tools: AgentTools | None) -> str | None:
+async def _checkout_url(tools: AsyncAgentTools | None) -> str | None:
     # Checkout is open to every tenant whatever it owes (billing never
     # gates it), so it works for the very refusal being reported.
     if tools is None:
         return None
     try:
-        return tools.billing_link("checkout").get("url")
+        return (await tools.billing_link("checkout")).get("url")
     except Exception:  # noqa: BLE001 - the original error is what matters
         return None
 
 
-# Takes the scopes a tool needs; returns its AgentTools and whether the
-# caller may be handed billing links (`kosha:billing`).
-Resolver = Callable[[tuple], "tuple[AgentTools, bool]"]
+# Takes the scopes a tool needs; returns its AsyncAgentTools, whether the
+# caller may be handed billing links (`kosha:billing`), and whether the call
+# owns those tools (and closes them, with their client, when it is done).
+Resolver = Callable[[tuple], "tuple[AsyncAgentTools, bool, bool]"]
 
 
-def _fixed(tools: AgentTools) -> Resolver:
-    return lambda _scopes: (tools, True)
+def _fixed(tools: AsyncAgentTools) -> Resolver:
+    return lambda _scopes: (tools, True, False)
 
 
-def oauth_resolver(tools_for_key: Callable[[str], AgentTools]) -> Resolver:
+def oauth_resolver(tools_for_key: Callable[[str], AsyncAgentTools]) -> Resolver:
     """Hosted mode: the caller's token must carry the tool's scope, and
-    calls go out with the tenant key its grant was swapped for."""
+    calls go out with the tenant key its grant was swapped for. Each call
+    gets its own tools from ``tools_for_key`` and closes them afterwards."""
     from mcp.server.auth.middleware.auth_context import get_access_token
 
-    def resolve(scopes: tuple) -> tuple[AgentTools, bool]:
+    def resolve(scopes: tuple) -> tuple[AsyncAgentTools, bool, bool]:
         token = get_access_token()
         api_key = getattr(token, "api_key", None)
         if token is None or not api_key:
@@ -180,37 +212,73 @@ def oauth_resolver(tools_for_key: Callable[[str], AgentTools]) -> Resolver:
                 "permission_denied",
                 f"this connection was not granted {names}; reconnect and approve it",
             )
-        return tools_for_key(api_key), SCOPE_BILLING in token.scopes
+        return tools_for_key(api_key), SCOPE_BILLING in token.scopes, True
 
     return resolve
 
 
+async def _caller_identity(
+    tools: AsyncAgentTools, default_tenant: str | None = None
+) -> tuple[str, str | None]:
+    """Return ``(tenant, grant)`` for the active tool call."""
+    try:
+        from mcp.server.auth.middleware.auth_context import get_access_token
+
+        token = get_access_token()
+    except Exception:  # noqa: BLE001
+        token = None
+    grant = getattr(token, "grant", None) if token is not None else None
+    tenant = getattr(token, "tenant", None) if token is not None else None
+    if not tenant:
+        try:
+            acct = await tools.account()
+            if isinstance(acct, dict) and isinstance(acct.get("tenant"), str) and acct["tenant"]:
+                tenant = acct["tenant"]
+        except Exception:  # noqa: BLE001
+            tenant = None
+    if not tenant:
+        tenant = default_tenant or grant or "default"
+    return str(tenant), grant
+
+
 def build_server(
-    tools: AgentTools | None,
+    tools: AsyncAgentTools | None,
     allow_writes: bool = False,
     *,
     resolver: Resolver | None = None,
     billing_url: str | None = None,
+    ingest_manager: IngestJobManager | None = None,
+    default_tenant: str | None = None,
     **settings: Any,
 ):
     """An ``mcp`` ``FastMCP`` server whose tools call ``tools`` (or, in
-    hosted mode, the ``AgentTools`` ``resolver`` returns for each call)."""
+    hosted mode, the ``AsyncAgentTools`` ``resolver`` returns for each
+    call)."""
     import anyio
     from mcp.server.fastmcp import FastMCP
 
     if resolver is None:
         if tools is None:
             raise ValueError("build_server needs `tools` or a `resolver`")
+        if not isinstance(tools, AsyncAgentTools):
+            # Blocking AgentTools would fail on the first await (and the
+            # caller-identity lookup would quietly fall back to the default
+            # tenant), so refuse them up front.
+            raise TypeError("build_server needs AsyncAgentTools, not the blocking AgentTools")
         resolver = _fixed(tools)
     server = FastMCP("kosha", instructions=INSTRUCTIONS, **settings)
 
-    def run(fn: Callable, tools: AgentTools, may_bill: bool, kwargs: dict) -> Any:
-        _CURRENT.set(tools)
+    async def run(fn: Callable, tools: AsyncAgentTools, may_bill: bool, kwargs: dict) -> Any:
+        # This call's tools, for this task only (each call runs in its own).
+        current = _CURRENT.set(tools)
         try:
-            return fn(**kwargs)
-        except (KoshaRequestError, KoshaConfigError) as e:
+            return await fn(**kwargs)
+        except (KoshaRequestError, KoshaConfigError, JobNotFoundError) as e:
             # A live Checkout session only for callers granted billing.
-            return tool_error(e, tools if may_bill else None, billing_url)
+            checkout = await _checkout_url(tools) if may_bill else None
+            return tool_error(e, checkout, billing_url)
+        finally:
+            _CURRENT.reset(current)
 
     def tool(scope: str | tuple, annotations: dict) -> Callable:
         scopes = scope if isinstance(scope, tuple) else (scope,)
@@ -219,15 +287,14 @@ def build_server(
             @functools.wraps(fn)
             async def call(**kwargs: Any) -> Any:
                 try:
-                    tools, may_bill = resolver(scopes)
+                    tools, may_bill, owned = resolver(scopes)
                 except ToolDenied as e:
-                    return tool_error(e, None)
-                # Off the event loop (the client is blocking) and with this
-                # call's tools in its own context.
-                ctx = contextvars.copy_context()
-                return await anyio.to_thread.run_sync(
-                    ctx.run, run, fn, tools, may_bill, kwargs
-                )
+                    return tool_error(e)
+                try:
+                    return await run(fn, tools, may_bill, kwargs)
+                finally:
+                    if owned:
+                        await tools.aclose()
 
             server.tool(annotations=annotations)(call)
             return call
@@ -235,7 +302,7 @@ def build_server(
         return register
 
     @tool(SCOPE_READ, READ_ONLY)
-    def search(
+    async def search(
         query: str,
         index: str | None = None,
         filter: dict | None = None,
@@ -247,10 +314,10 @@ def build_server(
         {"term": {"status": "final"}} or {"bool": {"must": [...]}}; `fields`
         restricts matching to those text fields; `include_fields` limits the
         stored fields returned."""
-        return _tools().search(query, index, filter, fields, max_results, include_fields)
+        return await _tools().search(query, index, filter, fields, max_results, include_fields)
 
     @tool(SCOPE_READ, READ_ONLY)
-    def semantic_search(
+    async def semantic_search(
         field: str,
         query: str | None = None,
         vector: list[float] | None = None,
@@ -263,12 +330,12 @@ def build_server(
         """Vector (kNN) search on the vector `field`, for `query` (embedded
         by the server) or a raw `vector`. `hybrid` also runs `query` as
         keyword search and fuses the two rankings (RRF)."""
-        return _tools().semantic_search(
+        return await _tools().semantic_search(
             field, query, vector, index, filter, k, hybrid, include_fields
         )
 
     @tool(SCOPE_READ, READ_ONLY)
-    def filter(
+    async def filter(
         filter: dict,
         index: str | None = None,
         sort: list | None = None,
@@ -280,10 +347,10 @@ def build_server(
         prefix, exists, bool, ... `sort` (e.g. [{"date": {"order": "desc"}}])
         pages: pass the previous page's `next_search_after` as
         `search_after`."""
-        return _tools().filter(filter, index, sort, max_results, search_after, include_fields)
+        return await _tools().filter(filter, index, sort, max_results, search_after, include_fields)
 
     @tool(SCOPE_READ, READ_ONLY)
-    def glob(
+    async def glob(
         pattern: str,
         index: str | None = None,
         case_insensitive: bool = False,
@@ -295,12 +362,24 @@ def build_server(
         order: `*`, `?` and [classes] stay within one directory, `**` spans
         any number, {pdf,docx} is alternation. Returns ids and paths; page
         with the previous page's `next_search_after` as `search_after`."""
-        return _tools().glob(
+        return await _tools().glob(
             pattern, index, case_insensitive, max_results, search_after, include_fields
         )
 
     @tool(SCOPE_READ, READ_ONLY)
-    def read(
+    async def ls(
+        prefix: str = "/",
+        index: str | None = None,
+        filter: dict | None = None,
+        limit: int = DEFAULT_MAX_RESULTS,
+    ) -> dict:
+        """List immediate subdirectories (with document counts) and direct files
+        under `prefix` (default "/"), sorted directories first. Composes with an
+        optional `filter` clause."""
+        return await _tools().ls(prefix, index, filter, limit)
+
+    @tool(SCOPE_READ, READ_ONLY)
+    async def read(
         id: str | None = None,
         path: str | None = None,
         index: str | None = None,
@@ -317,64 +396,64 @@ def build_server(
         `byte_start`..`byte_end`. `field` defaults to the text field. A cut
         over `max_bytes` (default 64 KiB) is marked `truncated`; continue
         with `byte_start` = the returned `byte_end`."""
-        return _tools().read(
+        return await _tools().read(
             id, path, index, field, start_line, end_line, page, byte_start, byte_end, max_bytes
         )
 
     @tool(SCOPE_READ, READ_ONLY)
-    def count(filter: dict | None = None, query: str = "", index: str | None = None) -> dict:
+    async def count(filter: dict | None = None, query: str = "", index: str | None = None) -> dict:
         """The exact number of documents matching `query` and `filter`."""
-        return _tools().count(filter, query, index)
+        return await _tools().count(filter, query, index)
 
     @tool(SCOPE_READ, READ_ONLY)
-    def aggregate(
+    async def aggregate(
         aggs: dict, filter: dict | None = None, query: str = "", index: str | None = None
     ) -> dict:
         """Aggregations over the matching documents, Elasticsearch-style:
         {"by_type": {"terms": {"field": "type"}}}, range, date_histogram,
         stats, cardinality, ..."""
-        return _tools().aggregate(aggs, filter, query, index)
+        return await _tools().aggregate(aggs, filter, query, index)
 
     @tool(SCOPE_READ, READ_ONLY)
-    def list_branches(index: str | None = None) -> dict:
+    async def list_branches(index: str | None = None) -> dict:
         """The index's copy-on-write branches."""
-        return _tools().list_branches(index)
+        return await _tools().list_branches(index)
 
     @tool(SCOPE_READ, READ_ONLY)
-    def account() -> dict:
+    async def account() -> dict:
         """The caller's tenant, plan and account standing (`state`: active,
         past_due, read_only, suspended, ...)."""
-        return _tools().account()
+        return await _tools().account()
 
     @tool(SCOPE_READ, READ_ONLY)
-    def list_indexes() -> dict:
+    async def list_indexes() -> dict:
         """The caller's indexes and their document counts."""
-        return _tools().list_indexes()
+        return await _tools().list_indexes()
 
     @tool(SCOPE_BILLING, READ_ONLY)
-    def usage() -> dict:
+    async def usage() -> dict:
         """Metered usage this billing period, in total and per index."""
-        return _tools().usage()
+        return await _tools().usage()
 
     @tool(SCOPE_BILLING, {**READ_ONLY, "openWorldHint": True})
-    def billing_link(kind: str = "auto", return_url: str | None = None) -> dict:
+    async def billing_link(kind: str = "auto", return_url: str | None = None) -> dict:
         """A link for the user to open, never to follow yourself: `checkout`
         (add a payment method or upgrade), `portal` (invoices, cards,
         cancel), or `auto` (the portal once there is a billing customer,
         else checkout)."""
-        return _tools().billing_link(kind, return_url)
+        return await _tools().billing_link(kind, return_url)
 
     if allow_writes:
 
         @tool(SCOPE_WRITE, WRITES)
-        def branch(name: str, index: str | None = None) -> dict:
+        async def branch(name: str, index: str | None = None) -> dict:
             """Create a copy-on-write branch `name` of the index: instant,
             copies nothing, and later writes to it leave the parent
             unchanged. Needs an admin key."""
-            return _tools().branch(name, index)
+            return await _tools().branch(name, index)
 
         @tool(SCOPE_WRITE, DESTRUCTIVE)
-        def index_documents(
+        async def index_documents(
             documents: list[dict],
             index: str | None = None,
             keyword_fields: list[str] | None = None,
@@ -385,25 +464,25 @@ def build_server(
             listed in `keyword_fields` (exact-match; `path` always is).
             Replaces any document with the same id. Creates the index if it
             does not exist."""
-            return _tools().index_documents(documents, index, keyword_fields, flush)
+            return await _tools().index_documents(documents, index, keyword_fields, flush)
 
         @tool(SCOPE_WRITE, WRITES)
-        def create_index(index: str, schema: dict | None = None) -> dict:
+        async def create_index(index: str, schema: dict | None = None) -> dict:
             """Create an empty index. `schema` is optional: field types are
             inferred from the first documents written, e.g.
             {"fields": {"title": {"type": "Text"}, "tag": {"type": "Keyword"}}}."""
-            return _tools().create_index(index, schema)
+            return await _tools().create_index(index, schema)
 
         @tool(SCOPE_WRITE, DESTRUCTIVE)
-        def delete_index(index: str) -> dict:
+        async def delete_index(index: str) -> dict:
             """Permanently delete the index and every document in it. Confirm
             with the user first; this cannot be undone."""
-            return _tools().delete_index(index)
+            return await _tools().delete_index(index)
 
         # A new key outlives the OAuth grant and may carry billing access, so
         # minting one needs both scopes.
         @tool((SCOPE_WRITE, SCOPE_BILLING), WRITES)
-        def create_api_key(
+        async def create_api_key(
             description: str = "",
             scopes: list[str] | None = None,
             indexes: list[str] | None = None,
@@ -413,7 +492,53 @@ def build_server(
             `scopes` from read, write, admin (default read); `indexes` limits
             it to those; `expires_at` is Unix seconds. The secret (`api_key`)
             is shown once: hand it to the user and do not repeat it later."""
-            return _tools().create_api_key(description, scopes, indexes, expires_at)
+            return await _tools().create_api_key(description, scopes, indexes, expires_at)
+
+    if ingest_manager is not None:
+
+        @tool(SCOPE_READ, READ_ONLY)
+        async def ingest_status(job_id: str) -> dict:
+            """Report per-file progress and errors for an upload ingest job
+            started by `upload_files`."""
+            tenant, _ = await _caller_identity(_tools(), default_tenant)
+            # boto3 (S3/SQS) is blocking: off the event loop.
+            return await anyio.to_thread.run_sync(
+                functools.partial(ingest_manager.get_status, tenant=tenant, job_id=job_id)
+            )
+
+        if allow_writes:
+
+            @tool(SCOPE_WRITE, WRITES)
+            async def upload_files(
+                files: list[dict],
+                index: str | None = None,
+                per_page: bool = False,
+                force: bool = False,
+            ) -> dict:
+                """Request signed S3 PUT URLs (15-minute expiry, size-capped)
+                and ready-to-run `curl` commands to upload local PDF, DOCX,
+                HTML or text files into a hosted index. Each entry in `files`
+                is {"path": "/contracts/a.pdf", "size_bytes": 12345,
+                "local_path": "./contracts/a.pdf"} (`size_bytes` and
+                `local_path` are optional; passing `size_bytes` enforces the
+                exact size in the signed URL). Uploads land under your tenant
+                prefix and enqueue a background ingest job; poll progress with
+                `ingest_status(job_id)`."""
+                active = _tools()
+                target_index = active._ns(index)
+                tenant, grant = await _caller_identity(active, default_tenant)
+                # boto3 (S3/SQS) is blocking: off the event loop.
+                return await anyio.to_thread.run_sync(
+                    functools.partial(
+                        ingest_manager.create_upload_job,
+                        tenant=tenant,
+                        index=target_index,
+                        files=files,
+                        grant=grant,
+                        per_page=per_page,
+                        force=force,
+                    )
+                )
 
     @server.custom_route("/healthz", methods=["GET"])
     async def healthz(_request: Any) -> Any:
@@ -511,13 +636,60 @@ def main(argv: list[str] | None = None) -> None:
         help="billing page for payment_required/quota_exceeded errors when Kosha "
         "cannot start a Checkout (KOSHA_BILLING_URL)",
     )
+    parser.add_argument(
+        "--upload-bucket",
+        default=os.environ.get("KOSHA_UPLOAD_BUCKET"),
+        help="S3 bucket for signed file uploads (`upload_files` / `ingest_status`; "
+        "KOSHA_UPLOAD_BUCKET)",
+    )
+    parser.add_argument(
+        "--upload-prefix",
+        default=os.environ.get("KOSHA_UPLOAD_PREFIX", DEFAULT_UPLOAD_PREFIX),
+        help="key prefix inside --upload-bucket (KOSHA_UPLOAD_PREFIX, default ingest/)",
+    )
+    parser.add_argument(
+        "--upload-region",
+        default=os.environ.get("KOSHA_UPLOAD_REGION") or os.environ.get("AWS_REGION"),
+        help="AWS region for --upload-bucket (KOSHA_UPLOAD_REGION / AWS_REGION)",
+    )
+    parser.add_argument(
+        "--upload-endpoint-url",
+        default=os.environ.get("KOSHA_UPLOAD_ENDPOINT_URL"),
+        help="custom S3 endpoint URL for --upload-bucket (KOSHA_UPLOAD_ENDPOINT_URL)",
+    )
+    parser.add_argument(
+        "--upload-sqs-queue-url",
+        default=os.environ.get("KOSHA_UPLOAD_SQS_QUEUE_URL"),
+        help="optional SQS queue URL notified when an upload job is enqueued "
+        "(KOSHA_UPLOAD_SQS_QUEUE_URL)",
+    )
+    parser.add_argument(
+        "--upload-max-file-bytes",
+        type=int,
+        default=int(os.environ.get("KOSHA_UPLOAD_MAX_FILE_BYTES", str(DEFAULT_MAX_FILE_BYTES))),
+        help="maximum size in bytes of one uploaded file (KOSHA_UPLOAD_MAX_FILE_BYTES)",
+    )
     args = parser.parse_args(argv)
+
+    ingest_manager: IngestJobManager | None = None
+    if args.upload_bucket:
+        store = S3UploadStore(
+            args.upload_bucket,
+            region=args.upload_region,
+            endpoint_url=args.upload_endpoint_url,
+            sqs_queue_url=args.upload_sqs_queue_url,
+        )
+        ingest_manager = IngestJobManager(
+            store,
+            prefix=args.upload_prefix,
+            max_file_bytes=args.upload_max_file_bytes,
+        )
 
     settings: dict[str, Any] = {"host": args.host, "port": args.port}
     if args.auth == "oauth":
         if args.transport != "http":
             parser.error("--auth oauth needs --transport http")
-        from .client import KoshaClient
+        from .async_client import AsyncKoshaClient
         from .mcp_hosted import hosted_settings
 
         try:
@@ -534,21 +706,31 @@ def main(argv: list[str] | None = None) -> None:
             parser.error(str(e))
         namespace = args.namespace
 
-        def tools_for_key(api_key: str) -> AgentTools:
-            return AgentTools(KoshaClient(api_key=api_key), namespace=namespace)
+        def tools_for_key(api_key: str) -> AsyncAgentTools:
+            # One client per call, closed when the call ends (oauth_resolver).
+            return AsyncAgentTools(
+                AsyncKoshaClient(api_key=api_key), namespace=namespace, owns_client=True
+            )
 
         server = build_server(
             None,
             allow_writes=True,
             resolver=oauth_resolver(tools_for_key),
             billing_url=args.billing_url,
+            ingest_manager=ingest_manager,
             **settings,
         )
     else:
         if args.transport == "http" and not args.allow_remote and not _is_loopback(args.host):
             parser.error(f"--host {args.host} is not loopback; pass --allow-remote to bind it")
-        tools = AgentTools(namespace=args.namespace)
-        server = build_server(tools, args.allow_writes, billing_url=args.billing_url, **settings)
+        tools = AsyncAgentTools(namespace=args.namespace)
+        server = build_server(
+            tools,
+            args.allow_writes,
+            billing_url=args.billing_url,
+            ingest_manager=ingest_manager,
+            **settings,
+        )
     server.run("streamable-http" if args.transport == "http" else "stdio")
 
 

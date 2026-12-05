@@ -47,10 +47,12 @@ use kosha_segment::span_cache::{self, SpanHolds, SpanIndex};
 use crate::doc_spans::{RangeFetcher, ReadMode, SpanConfig};
 use crate::span_writes::SpanWriteQueue;
 
-/// Default tuning: postings of one shard are usually close together (terms
-/// hash to shards, so one query's terms rarely share one), so the gap
-/// mostly matters for repeated queries over neighbouring terms. A shard is
-/// promoted after 32 ranged GETs or 8 MiB.
+/// Default tuning: in a 256-shard segment one query's terms rarely share a
+/// shard, so the gap mostly matters for repeated queries over neighbouring
+/// terms; in a sized segment (`KOSHA_POSTING_SHARD_LAYOUT=sized`, often one
+/// shard) they do, and a 64 KiB gap (~1 ms of transfer) is fetched rather
+/// than paying another GET (~30 ms). A shard is promoted after 32 ranged
+/// GETs or 8 MiB.
 pub fn default_config() -> SpanConfig {
     SpanConfig {
         coalesce_gap: 64 * 1024,
@@ -652,10 +654,12 @@ mod tests {
                 wal_origin: None,
                 tombstones: Default::default(),
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 schema: None,
                 retired: Default::default(),
                 shards: None,
                 branch: None,
+                ..Default::default()
             },
             segs: seg_dirs,
         }

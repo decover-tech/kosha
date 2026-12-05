@@ -22,8 +22,17 @@ type (
 	ListNamespacesResponse  = V1ListNamespacesResponse
 	ListedNamespace         = V1ListedNamespace
 	DeleteNamespaceResponse = V1DeleteNamespaceResponse
-	GetSchemaResponse       = V1GetNamespaceSchemaResponse
-	PutSchemaResponse       = V1PutNamespaceSchemaResponse
+
+	// WhoAmIResponse names the tenant and key a client authenticates as.
+	WhoAmIResponse = V1WhoAmIResponse
+	WhoAmIKey      = V1WhoAmIKey
+	// EmbeddingModel is one model a schema's embedding may name.
+	EmbeddingModel              = V1EmbeddingModel
+	ListEmbeddingModelsResponse = V1ListEmbeddingModelsResponse
+	GetSchemaResponse           = V1GetNamespaceSchemaResponse
+	PutSchemaResponse           = V1PutNamespaceSchemaResponse
+	PutShardsRequest            = KoshaServicePutShardsBody
+	PutShardsResponse           = V1PutShardsResponse
 
 	IndexDocumentsResponse   = V1IndexDocumentsResponse
 	ReplaceDocumentsResponse = V1ReplaceDocumentsResponse

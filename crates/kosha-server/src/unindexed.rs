@@ -46,9 +46,34 @@ use crate::AppState;
 /// Prefix of transient tail segment ids (and directories). Never published.
 pub const TAIL_SEGMENT_PREFIX: &str = kosha_core::TAIL_SEGMENT_PREFIX;
 
-/// How many times a strong search asks for a tail matching its manifest
-/// version before giving up (each retry refreshes a query pod's manifest).
-const TAIL_ATTEMPTS: u32 = 6;
+/// `KOSHA_STRONG_PUBLICATION_WAIT_MS` default: how long a strong search
+/// waits for the writer's tail and this node's manifest to agree on a
+/// version (each retry refreshes a query pod's manifest) before it serves
+/// the published manifest with `diagnostics.consistency_fallback` (#690).
+/// A normal publication (an S3 upload plus one control-store CAS) settles
+/// well within it.
+const DEFAULT_PUBLICATION_WAIT: Duration = Duration::from_millis(2_000);
+
+fn publication_wait() -> Duration {
+    static WAIT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        std::env::var("KOSHA_STRONG_PUBLICATION_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(if cfg!(test) {
+                Duration::from_millis(200)
+            } else {
+                DEFAULT_PUBLICATION_WAIT
+            })
+    })
+}
+
+/// The pause before strong-search attempt `attempt` (1-based retries):
+/// 5, 10, 20, 40, 80, then 100 ms.
+fn tail_retry_delay(attempt: u32) -> Duration {
+    Duration::from_millis((5u64 << (attempt - 1).min(4)).min(100))
+}
 
 /// `KOSHA_MAX_UNINDEXED_BYTES` default: turbopuffer's 2 GB unindexed cap.
 pub const DEFAULT_MAX_UNINDEXED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -212,6 +237,7 @@ impl TailSegment {
                     .entry(segment.clone())
                     .or_default()
                     .extend(seqs.iter().copied());
+                manifest.tombstone_bitmaps.remove(segment);
             }
         }
         if let Some((segment_id, footer)) = &self.segment {
@@ -328,6 +354,19 @@ pub fn remove_stale_tail_segments(data_dir: &Path) {
     walk(data_dir, 3);
 }
 
+/// The namespace as a backpressure message names it: without its tenant
+/// prefix (ADR-350 §b).
+fn backpressure_name(namespace: &NamespaceId) -> &str {
+    match kosha_core::tenancy::tenant_of_namespace(&namespace.0) {
+        kosha_core::tenancy::LEGACY_TENANT => namespace.0.as_str(),
+        _ => namespace
+            .0
+            .trim_start_matches('/')
+            .split_once('/')
+            .map_or(namespace.0.as_str(), |(_, rest)| rest),
+    }
+}
+
 /// Percent-encode one path segment (namespaces contain `/`).
 pub(crate) fn encode_path_segment(raw: &str) -> String {
     raw.bytes()
@@ -361,22 +400,15 @@ impl AppState {
     }
 
     /// 429 for a write to a namespace whose unindexed backlog is at the cap
-    /// (#255), with a `retry-after` hint. `None` when the write may proceed.
+    /// (#255), or whose publication is too far behind
+    /// ([`Self::publication_backpressure`]), with a `retry-after` hint.
+    /// `None` when the write may proceed.
     pub fn unindexed_backpressure(&self, namespace: &NamespaceId) -> Option<String> {
         let (docs, bytes) = self.indexer.unindexed_usage(namespace);
         if !self.unindexed_cap.exceeded(docs, bytes) {
-            return None;
+            return self.publication_backpressure(namespace);
         }
-        // The message names the namespace without its tenant prefix (ADR-350
-        // §b); `Retry-After` comes from the retry hint, once.
-        let name = match kosha_core::tenancy::tenant_of_namespace(&namespace.0) {
-            kosha_core::tenancy::LEGACY_TENANT => namespace.0.as_str(),
-            _ => namespace
-                .0
-                .trim_start_matches('/')
-                .split_once('/')
-                .map_or(namespace.0.as_str(), |(_, rest)| rest),
-        };
+        let name = backpressure_name(namespace);
         let response = crate::ApiError::new(
             crate::ErrorCode::Overloaded,
             format!(
@@ -396,11 +428,105 @@ impl AppState {
         Some(response)
     }
 
+    /// 429 for a write to a namespace whose publication trails this
+    /// writer's acknowledged writes by more than
+    /// `KOSHA_MAX_PUBLICATION_LAG_MS` ([`crate::publish_lag`]), the same
+    /// retryable answer as the unindexed cap. Acknowledging more would only
+    /// lengthen the gap: in the 12-03 publish wedge every write was
+    /// acknowledged while query pods stayed 26 min behind. A refused
+    /// namespace is queued for publication, so it catches up whatever else
+    /// happens. `None` when the write may proceed.
+    ///
+    /// Cost when caught up: two version reads and one map lookup. Behind,
+    /// the not-yet-uploaded segments are counted once per manifest version.
+    fn publication_backpressure(&self, namespace: &NamespaceId) -> Option<String> {
+        let bound = self.publication_lag.bound()?;
+        let (Some(published), Some(local)) = (
+            self.indexer.published_version(namespace),
+            self.indexer.manifest_version(namespace),
+        ) else {
+            return None;
+        };
+        let behind = local > published;
+        let now = std::time::Instant::now();
+        let age = self.publication_lag.observe(namespace, behind, now);
+        if !behind {
+            return None;
+        }
+        let unsynced = self.unsynced_segments(namespace, local);
+        let rate = self.publication_lag.rate(namespace);
+        let why = crate::publish_lag::over_limit(Some(bound), age, unsynced, rate)?;
+        if self.flush_queue.active() {
+            self.flush_queue.push_publish(namespace);
+        } else if let Err(error) = self.try_publish_namespace(namespace) {
+            eprintln!(
+                "WARN: publication of namespace {} after a lag refusal failed: {error}",
+                namespace.0
+            );
+        }
+        let name = backpressure_name(namespace);
+        let failure = self.publication_lag.last_error(namespace);
+        let failing = failure
+            .as_ref()
+            .map(|f| format!("; its last publication failed: {}", f.public))
+            .unwrap_or_default();
+        self.publication_refusals.record(now, || {
+            format!(
+                "namespace {} (manifest version {local}, published {published}): {why}{}",
+                namespace.0,
+                failure
+                    .as_ref()
+                    .map(|f| format!("; last publication error: {}", f.detail))
+                    .unwrap_or_default()
+            )
+        });
+        let public = format!(
+            "write backpressure: namespace '{name}' is not published fast enough: {why}, over \
+             the bound (KOSHA_MAX_PUBLICATION_LAG_MS={}){failing}; retry after \
+             {BACKPRESSURE_RETRY_AFTER_SECS}s with backoff",
+            bound.as_millis()
+        );
+        let mut response = crate::ApiError::new(
+            crate::ErrorCode::Overloaded,
+            match &failure {
+                Some(f) => format!("{public} (last publication error: {})", f.detail),
+                None => public.clone(),
+            },
+        );
+        if let Some(f) = &failure {
+            response = response
+                .redact(public)
+                .detail("last_publication_error", f.public);
+        }
+        let response = response
+            .detail("reason", "publication_backlog")
+            .retry_after(Duration::from_secs(BACKPRESSURE_RETRY_AFTER_SECS))
+            .into_raw();
+        Some(response)
+    }
+
+    /// Segments of `namespace`'s local manifest (at `version`) not yet
+    /// durable in S3; `0` without S3, where publishing uploads nothing.
+    fn unsynced_segments(&self, namespace: &NamespaceId, version: u64) -> usize {
+        #[cfg(feature = "s3")]
+        if self.s3_storage.is_some() {
+            return self.publication_lag.unsynced(namespace, version, || {
+                self.indexer
+                    .manifest_shared(namespace)
+                    .map_or(0, |manifest| self.count_unsynced(namespace, &manifest))
+            });
+        }
+        let _ = (namespace, version);
+        0
+    }
+
     /// The manifest (and, under `Strong`, the unindexed tail) a search of
     /// `namespace` runs over. `Ok(None)`: the namespace does not exist.
     /// `Err`: a ready-to-send error response — under `Strong` a tail that
-    /// cannot be read consistently fails the search (503) instead of
-    /// silently degrading to `eventual`.
+    /// cannot be fetched fails the search (503) instead of silently
+    /// degrading to `eventual`. A tail whose manifest version still
+    /// disagrees with this node's after `KOSHA_STRONG_PUBLICATION_WAIT_MS`
+    /// is served as the published manifest with a `fallback` reason.
     ///
     /// On a query replica each manifest involved is first brought within
     /// `max_staleness` of the control store. A sharded namespace (#207) is
@@ -455,12 +581,18 @@ impl AppState {
                 }
             }
         }
-        let base = Arc::new(kosha_core::sharding::merge_shard_manifests(&root, &bases));
+        let base = Arc::new(kosha_core::sharding::merge_shard_manifests_for(
+            Some(namespace),
+            &root,
+            &bases,
+        ));
         let search = if tails.is_empty() {
             Arc::clone(&base)
         } else {
-            Arc::new(kosha_core::sharding::merge_shard_manifests(
-                &root, &searched,
+            Arc::new(kosha_core::sharding::merge_shard_manifests_for(
+                Some(namespace),
+                &root,
+                &searched,
             ))
         };
         Ok(Some(SearchView {
@@ -488,12 +620,17 @@ impl AppState {
             return Ok(self.indexer.manifest_shared(namespace).map(plain));
         }
         let mut last_mismatch = None;
-        for attempt in 0..TAIL_ATTEMPTS {
+        let deadline = std::time::Instant::now() + publication_wait();
+        let mut attempt = 0u32;
+        loop {
             if attempt > 0 {
-                // 5, 10, 20, 40, 80 ms: a publish in flight is an S3 upload
-                // plus one control-store CAS.
-                std::thread::sleep(Duration::from_millis(5 << (attempt - 1).min(4)));
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep(tail_retry_delay(attempt).min(deadline - now));
             }
+            attempt += 1;
             let Some(base) = self.indexer.manifest_shared(namespace) else {
                 return Ok(None);
             };
@@ -525,6 +662,8 @@ impl AppState {
                     if let Err(e) = self.refresh_query_namespace(namespace, false) {
                         return Err(crate::search_error_response(&e));
                     }
+                } else if self.shard_forward.enabled || self.placement.is_rendezvous() {
+                    let _ = self.refresh_write_manifest(namespace);
                 }
                 continue;
             }
@@ -542,48 +681,44 @@ impl AppState {
                 return Ok(Some(plain(base)));
             }
             let built = self.install_tail(namespace, &base, tail).map_err(|e| {
-                crate::api_error(
-                    crate::ErrorCode::Internal,
+                crate::server_error(
                     &format!(
-                        "strong consistency: cannot build the unindexed tail of '{}': {e}",
+                        "strong consistency: cannot build the unindexed tail of '{}'",
                         crate::tenant_relative(&namespace.0)
                     ),
+                    &e,
                 )
             })?;
             return self.view_with_tail(namespace, base, built).map(Some);
         }
         let (writer, local) = last_mismatch.unwrap_or_default();
-        // The writer is ahead of the newest manifest in the control store:
-        // it flushed (or compacted, or deleted) and has not published yet,
-        // or publication is failing. Its tail is relative to a version no
-        // reader can have, so the strong read is impossible until the
-        // publication lands; serve the last published manifest instead,
-        // as every search did before #255, and say so. (A writer that is
-        // behind, e.g. restarting, is waited out with a 503 below.)
-        if writer > local && self.ingest_host.is_some() {
-            if let Some(base) = self.indexer.manifest_shared(namespace) {
-                if base.version < writer {
-                    let mut view = plain(base);
-                    view.fallback = Some(format!(
-                        "eventual: the writer of '{}' is at manifest version {writer}, which \
-                         is not published yet; searched published version {}",
-                        crate::tenant_relative(&namespace.0),
-                        view.base.version
-                    ));
-                    return Ok(Some(view));
-                }
-            }
-        }
-        Err(crate::api_error(
-            crate::ErrorCode::Unavailable,
-            &format!(
-                "strong consistency: the writer's unindexed tail of '{}' is relative to \
-                 manifest version {writer} but this node searches version {local} (a \
-                 publication is in progress or failing) — retry, or search with \
-                 \"consistency\": \"eventual\"",
-                crate::tenant_relative(&namespace.0)
-            ),
-        ))
+        // The writer and this node still disagree on the manifest version:
+        // the writer flushed (or compacted, or deleted) and has not
+        // published yet, it is behind (restarting), or publication is
+        // failing. Its tail is relative to a version this node cannot
+        // search, so serve the published manifest instead, as every search
+        // did before #255, and say so in `diagnostics.consistency_fallback`
+        // rather than failing a normal publication with a 503 (#690).
+        let Some(base) = self.indexer.manifest_shared(namespace) else {
+            return Ok(None);
+        };
+        self.consistency_fallbacks
+            .record(std::time::Instant::now(), || {
+                format!(
+                    "namespace {}: the writer is at manifest version {writer}, this node at \
+                 {local}",
+                    namespace.0
+                )
+            });
+        let mut view = plain(base);
+        view.fallback = Some(format!(
+            "eventual: the writer of '{}' is at manifest version {writer} and this node \
+             searches version {local} (a publication is in progress or failing); \
+             searched published version {} without the unindexed tail",
+            crate::tenant_relative(&namespace.0),
+            view.base.version
+        ));
+        Ok(Some(view))
     }
 
     fn view_with_tail(
@@ -604,7 +739,8 @@ impl AppState {
     }
 
     /// The tail relative to `version`, from the local writer (ingest pod) or
-    /// the ingest pod's internal route (query pod).
+    /// the namespace's current leaseholder / ingest pod's internal route
+    /// (query pods and multi-pod ingest, sharding v2 P2-3).
     fn fetch_unindexed_tail(
         &self,
         namespace: &NamespaceId,
@@ -614,7 +750,36 @@ impl AppState {
         if let Some(fetch) = &self.unindexed.fetcher {
             return fetch(namespace, version, known).map_err(|e| e.to_string());
         }
-        let Some(host) = &self.ingest_host else {
+        // When multi-pod ingest records `holder_address` on the writer lease
+        // row, route strong-read tail fetches straight to that shard's
+        // leaseholder instead of a load-balanced `KOSHA_INGEST_HOST`.
+        let leaseholder_host = if self.ingest_host.is_some()
+            || self.shard_forward.enabled
+            || self.placement.is_rendezvous()
+        {
+            self.writer_leases
+                .lease_info(namespace, &self.controller)
+                .ok()
+                .flatten()
+                .and_then(|info| {
+                    let addr = info.holder_address?;
+                    let trimmed = addr.trim().trim_end_matches('/').to_string();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let is_self = self.ingest_host.is_none()
+                        && (info.holder == self.writer_leases.holder()
+                            || self
+                                .writer_leases
+                                .holder_address()
+                                .is_some_and(|own| own.trim_end_matches('/') == trimmed.as_str()));
+                    (!is_self).then_some(trimmed)
+                })
+        } else {
+            None
+        };
+        let target_host = leaseholder_host.as_deref().or(self.ingest_host.as_deref());
+        let Some(host) = target_host else {
             return self
                 .indexer
                 .unindexed_tail(namespace, Some(version), known)
@@ -622,11 +787,16 @@ impl AppState {
                 .ok_or_else(|| "the namespace is unknown to the writer".to_string());
         };
         let Some(key) = self.internal_service_key.as_deref() else {
-            return Err("KOSHA_INTERNAL_API_KEY is not set on this query pod; it \
+            return Err("KOSHA_INTERNAL_API_KEY is not set on this pod; it \
                         authenticates the read of the ingest pod's unindexed tail"
                 .to_string());
         };
-        let Some(client) = &self.unindexed.http else {
+        let Some(client) = self
+            .unindexed
+            .http
+            .as_ref()
+            .or(self.shard_forward.http.as_ref())
+        else {
             return Err("no HTTP client for the ingest pod".to_string());
         };
         let mut url = format!(
@@ -765,19 +935,33 @@ pub fn handle_internal_unindexed(namespace: &str, query: &str, state: &AppState)
         }
     }
     let namespace = NamespaceId(namespace.to_string());
-    match state
-        .indexer
-        .unindexed_tail(&namespace, manifest_version, if_none_match.as_deref())
-    {
+    let first =
+        state
+            .indexer
+            .unindexed_tail(&namespace, manifest_version, if_none_match.as_deref());
+    // #756 / Phase V.1: if an indexer published a newer manifest ahead of this
+    // ingest pod (`requested > local`), rebase the write manifest on demand so
+    // strong reads succeed immediately instead of stalling 2 s and falling back
+    // to eventual consistency.
+    let result = match first {
+        Ok(Some(ref tail))
+            if tail.stale
+                && manifest_version.is_some_and(|wanted| wanted > tail.manifest_version) =>
+        {
+            let _ = state.refresh_write_manifest(&namespace);
+            state
+                .indexer
+                .unindexed_tail(&namespace, manifest_version, if_none_match.as_deref())
+        }
+        other => other,
+    };
+    match result {
         Ok(Some(tail)) => crate::json_ok(&tail),
         Ok(None) => crate::api_error(
             crate::ErrorCode::NotFound,
             &format!("namespace '{}' not found", namespace.0),
         ),
-        Err(e) => crate::api_error(
-            crate::ErrorCode::Internal,
-            &format!("unindexed tail error: {e}"),
-        ),
+        Err(e) => crate::server_error("unindexed tail error", &e),
     }
 }
 

@@ -6,6 +6,9 @@ pub mod filter_eval;
 pub mod multivec;
 pub mod reorder;
 pub mod span_cache;
+mod span_filter;
+mod token_filter;
+pub use token_filter::MAX_PREFIX_EXPANSIONS;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
@@ -92,6 +95,13 @@ pub struct SegmentWriter {
     /// nodes can range-read single terms (#245); recorded as
     /// `Footer::posting_blobs_raw`. See [`posting_blobs_raw`].
     posting_blobs_raw: bool,
+    /// `Some(target)`: size the posting shard count to the segment's
+    /// postings ([`posting_blob_shards_for`], `target` bytes per shard)
+    /// instead of writing 256. See [`posting_shards_sized`].
+    posting_shard_target_bytes: Option<u64>,
+    /// Shards `write_inverted_index` wrote; recorded as
+    /// `Footer::posting_blob_shards` when not 256.
+    posting_blob_shards: usize,
     /// Sorted posting runs spilled so far, oldest (lowest doc_seq) first.
     runs: Vec<PathBuf>,
     /// First I/O error from streaming in `add_document`, which can't return
@@ -167,6 +177,9 @@ pub struct SegmentWriter {
     /// positions of consecutive `Text` values (#249). See
     /// [`field_index_enabled`].
     field_index: bool,
+    /// Store-only fields (`indexed: false`, #727): their values go to the
+    /// doc store and nowhere else.
+    unindexed_fields: std::collections::BTreeSet<String>,
     /// Per-field statistics for the footer's `field_index`.
     field_stats: BTreeMap<String, kosha_core::FieldStats>,
     /// Late-interaction bags (#205), written to `multivec.*` at finalize.
@@ -261,6 +274,9 @@ impl SegmentWriter {
                 .filter(|&fraction| fraction > 0.0 && fraction < 1.0),
             tier_build_params: Bm25Params::default(),
             posting_blobs_raw: posting_blobs_raw(),
+            posting_shard_target_bytes: posting_shards_sized()
+                .then_some(POSTING_SHARD_TARGET_BYTES),
+            posting_blob_shards: POSTING_BLOB_SHARDS,
             runs: Vec::new(),
             io_error: None,
             finalized: false,
@@ -291,6 +307,7 @@ impl SegmentWriter {
             analyzed_fields: BTreeMap::new(),
             default_analyzer_used: false,
             field_index: field_index_enabled(),
+            unindexed_fields: Default::default(),
             field_stats: BTreeMap::new(),
             multi_vectors: multivec::MultiVectorBuilder::default(),
             embedding_models: BTreeMap::new(),
@@ -370,7 +387,14 @@ impl SegmentWriter {
             .map(|(name, spec)| (name.clone(), Analyzer::new(spec)))
             .collect();
         self.embedding_models = config.embedding_models.clone();
+        self.unindexed_fields = config.unindexed.clone();
         self
+    }
+
+    /// Whether `name` is a store-only field (#727), directly or as the
+    /// `x.keyword` / `x.raw` view or nested path of one.
+    fn is_store_only(&self, name: &str) -> bool {
+        kosha_core::analysis::is_store_only_path(&self.unindexed_fields, name)
     }
 
     /// The footer's `analysis`: `None` when every `Text` value went
@@ -418,6 +442,22 @@ impl SegmentWriter {
     /// writers use `KOSHA_POSTINGS_RAW_BLOBS`; see [`posting_blobs_raw`].
     pub fn with_raw_posting_blobs(mut self, raw: bool) -> Self {
         self.posting_blobs_raw = raw;
+        self
+    }
+
+    /// Override whether the posting shard count is sized to the segment.
+    /// Production writers use `KOSHA_POSTING_SHARD_LAYOUT`; see
+    /// [`posting_shards_sized`].
+    pub fn with_sized_posting_shards(mut self, sized: bool) -> Self {
+        self.posting_shard_target_bytes = sized.then_some(POSTING_SHARD_TARGET_BYTES);
+        self
+    }
+
+    /// Sized shards with another per-shard target, so tests reach every
+    /// shard count without writing hundreds of MiB.
+    #[cfg(test)]
+    fn with_posting_shard_target_bytes(mut self, target: u64) -> Self {
+        self.posting_shard_target_bytes = Some(target);
         self
     }
 
@@ -666,6 +706,7 @@ impl SegmentWriter {
         // `(field index, where it was buffered)`; `None` for an empty
         // vector, which is never buffered.
         let mut needs_json: Vec<(usize, Option<VectorRef>)> = Vec::new();
+        let mut store_only_vectors: Vec<(usize, Vec<f32>)> = Vec::new();
         // Position of the next `Text` value's first token (#249): each
         // value starts `position_gap` past the previous one's last token,
         // so no phrase spans two values. Always 0 without a field index.
@@ -675,6 +716,16 @@ impl SegmentWriter {
         let mut doc_field_lengths: Vec<(usize, u32)> = Vec::new();
 
         for (index, field) in fields.iter().enumerate() {
+            if !self.unindexed_fields.is_empty() && self.is_store_only(&field.name) {
+                // A vector handed over apart from its (blanked) value, as
+                // compaction does, is kept inline: nothing indexes it.
+                if field.field_type == FieldType::Vector && field.value.is_empty() {
+                    if let Some((_, vec)) = vectors.iter_mut().find(|(i, _)| *i == index) {
+                        store_only_vectors.push((index, std::mem::take(vec)));
+                    }
+                }
+                continue;
+            }
             if field.field_type == FieldType::Text {
                 let analyzer = match self.field_analyzers.get(&field.name) {
                     Some(analyzer) => {
@@ -741,7 +792,7 @@ impl SegmentWriter {
                 }
             }
             match field.field_type {
-                FieldType::Keyword | FieldType::Boolean | FieldType::Date => {
+                FieldType::Keyword | FieldType::Uuid | FieldType::Boolean | FieldType::Date => {
                     self.filter_string
                         .entry(field.name.clone())
                         .or_default()
@@ -761,6 +812,21 @@ impl SegmentWriter {
                             .entry(field.name.clone())
                             .or_default()
                             .push((doc_seq, kosha_core::rank::canonical_geo(lat, lon)));
+                    }
+                }
+                FieldType::SparseVector => {
+                    // Each non-zero dimension is a filter term, so
+                    // `sparse_knn` finds its candidates with a terms
+                    // filter; scoring reads the stored vector.
+                    if let Ok(sparse) =
+                        serde_json::from_str::<kosha_core::SparseVector>(&field.value)
+                    {
+                        let column = self.filter_string.entry(field.name.clone()).or_default();
+                        for (index, value) in sparse.indices.iter().zip(&sparse.values) {
+                            if *value != 0.0 {
+                                column.push((doc_seq, index.to_string()));
+                            }
+                        }
                     }
                 }
                 FieldType::Integer => {
@@ -877,6 +943,14 @@ impl SegmentWriter {
         }
         for index in moved_to_sidecar {
             fields[index].value.clear();
+        }
+        for (index, vector) in store_only_vectors {
+            match serde_json::to_string(&vector) {
+                Ok(json) => fields[index].value = json,
+                Err(e) => {
+                    self.io_error.get_or_insert(e.into());
+                }
+            }
         }
         for (index, location) in needs_json {
             let vector = location.map_or(&[][..], |location| self.buffered_vector(location));
@@ -1292,6 +1366,24 @@ impl SegmentWriter {
         self.term_bloom = Some(build_term_bloom(combined_terms()));
         self.fuzzy_bloom = kosha_core::fuzzy::build_fuzzy_bloom(combined_terms());
 
+        // Postings were streamed into the 256 hash-space build blobs. A
+        // sized segment ([`posting_blob_shards_for`]) concatenates blobs
+        // `b ≡ s (mod shards)`, in ascending `b`, into shard `s`: `base[b]`
+        // is where blob `b` starts inside its shard. With 256 shards every
+        // base is 0 and the layout is the fixed one, byte for byte.
+        let shards = self
+            .posting_shard_target_bytes
+            .map_or(POSTING_BLOB_SHARDS, |target| {
+                shards_for_target(blob_lens.iter().sum(), target)
+            });
+        let mut base = vec![0u64; POSTING_BLOB_SHARDS];
+        let mut shard_lens = vec![0u64; shards];
+        for (blob_id, len) in blob_lens.iter().enumerate() {
+            base[blob_id] = shard_lens[blob_id % shards];
+            shard_lens[blob_id % shards] += len;
+        }
+        self.posting_blob_shards = shards;
+
         let table_len = entries.len() as u64 * SPLIT_INVERTED_TABLE_ENTRY_LEN as u64;
         let pool_base = INVERTED_HEADER_LEN as u64 + table_len;
 
@@ -1299,12 +1391,12 @@ impl SegmentWriter {
         buf.extend_from_slice(&INVERTED_MAGIC.to_le_bytes());
         buf.extend_from_slice(&write_version.to_le_bytes());
         buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(POSTING_BLOB_SHARDS as u32).to_le_bytes());
+        buf.extend_from_slice(&(shards as u32).to_le_bytes());
         for (term_off, term_len, blob_id, p_off, p_len, tier_record) in entries {
             buf.extend_from_slice(&(pool_base + term_off).to_le_bytes());
             buf.extend_from_slice(&term_len.to_le_bytes());
-            buf.extend_from_slice(&blob_id.to_le_bytes());
-            buf.extend_from_slice(&p_off.to_le_bytes());
+            buf.extend_from_slice(&(blob_id % shards as u32).to_le_bytes());
+            buf.extend_from_slice(&(base[blob_id as usize] + p_off).to_le_bytes());
             buf.extend_from_slice(&p_len.to_le_bytes());
             let tier_offset = if fraction.is_some() {
                 u32::try_from(pool_base + pool.len() as u64 + tier_record as u64)
@@ -1333,19 +1425,50 @@ impl SegmentWriter {
             maybe_compress_inverted(&buf)
         };
         self.backend.write("inverted.idx", &encoded_toc)?;
+        let mut written: Vec<Option<PathBuf>> = Vec::with_capacity(POSTING_BLOB_SHARDS);
         for (blob_id, blob) in blobs.into_iter().enumerate() {
-            let Some(blob) = blob else { continue };
-            let file = blob
-                .into_inner()
-                .map_err(|e| KoshaError::Io(e.into_error()))?;
-            drop(file);
-            let raw = build_dir.join(format!("blob-{blob_id}"));
-            let final_path = self.output_dir.join(posting_blob_file_for_id(blob_id));
+            written.push(match blob {
+                Some(blob) => {
+                    let file = blob
+                        .into_inner()
+                        .map_err(|e| KoshaError::Io(e.into_error()))?;
+                    drop(file);
+                    Some(build_dir.join(format!("blob-{blob_id}")))
+                }
+                None => None,
+            });
+        }
+        for (shard, &shard_len) in shard_lens.iter().enumerate() {
+            // Members in ascending blob id, the order `base` assumed. A
+            // shard no term hashed into is not written, as before.
+            let members: Vec<&PathBuf> = written
+                .iter()
+                .skip(shard)
+                .step_by(shards)
+                .flatten()
+                .collect();
+            let raw = match members.as_slice() {
+                [] => continue,
+                [only] => (*only).clone(),
+                _ => {
+                    // Streamed file to file: memory stays one copy buffer.
+                    let joined = build_dir.join(format!("shard-{shard}"));
+                    let mut out = std::io::BufWriter::new(fs::File::create(&joined)?);
+                    for member in &members {
+                        std::io::copy(&mut fs::File::open(member)?, &mut out)?;
+                        fs::remove_file(member)?;
+                    }
+                    out.into_inner()
+                        .map_err(|e| KoshaError::Io(e.into_error()))?;
+                    joined
+                }
+            };
+            let final_path = self.output_dir.join(posting_blob_file_for_id(shard));
             if self.posting_blobs_raw {
                 // Rangeable: the TOC's spans index these exact bytes.
                 fs::rename(&raw, &final_path)?;
             } else {
-                maybe_compress_inverted_file(&raw, &final_path, blob_lens[blob_id])?;
+                maybe_compress_inverted_file(&raw, &final_path, shard_len)?;
             }
         }
         for run in self.runs.drain(..) {
@@ -1506,13 +1629,21 @@ impl SegmentWriter {
             // to an older `KOSHA_VECTOR_WRITE_VERSION` for a rolling deploy
             // keeps writing f32, which every reader of that version reads.
             let requested = self.vector_quantization.for_field(&column.name);
-            let quantization = if write_version >= 4 {
+            // A quantized column is only searchable with its exact vectors
+            // in `doc_vectors.bin` to rescore from: inline vectors (JSON in
+            // the doc store) leave nothing to rescore, so the writer keeps
+            // such a column f32 instead (F42).
+            let inline = self.effective_vector_store_mode() == VectorStoreMode::Inline;
+            let quantization = if requested.is_f32() {
                 requested
-            } else {
-                if !requested.is_f32() {
-                    warn_quantization_needs_v4();
-                }
+            } else if write_version < 4 {
+                warn_quantization_needs_v4();
                 VectorQuantization::F32
+            } else if inline {
+                warn_quantization_needs_sidecar();
+                VectorQuantization::F32
+            } else {
+                requested
             };
             let seeds = self.vector_seeds.get(&column.name);
             let (idx_bytes, offsets_bytes, build) = Self::encode_vector_column(
@@ -1713,6 +1844,8 @@ impl SegmentWriter {
             text_filter_ignore_above: self.text_filter_ignore_above,
             doc_vectors: !self.doc_vector_entries.is_empty(),
             posting_blobs_raw: self.posting_blobs_raw,
+            posting_blob_shards: (self.posting_blob_shards != POSTING_BLOB_SHARDS)
+                .then_some(self.posting_blob_shards as u32),
             filter_columns: self.filter_columns_meta.clone(),
             analysis: self.segment_analysis(),
             field_index: self.field_index.then(|| kosha_core::FieldIndex {
@@ -2842,16 +2975,15 @@ pub fn knn_needs_doc_vectors(footer: Option<&Footer>) -> bool {
 /// Whether a query node should hold this segment's `doc_vectors.bin`
 /// WHOLE, i.e. whether background promotion and warm-up fetch it.
 ///
-/// Only a quantized (i8 / RaBitQ) column needs the whole file: the
-/// default per-segment kNN path rescores its shortlist from it, and
-/// without it returns quantized estimates as final scores
-/// ([`SegmentReader::rescores_quantized_locally`]). An f32 column never
+/// Only a quantized (i8 / RaBitQ) column keeps it whole: every kNN on it
+/// rescores its shortlist from it, and the whole file makes that read
+/// local. Without it the rescore reads the shortlisted vectors by range
+/// ([`SegmentReader::knn_exact_scores_fetching`]). An f32 column never
 /// rescores, and every other reader works from ranges — page documents'
 /// vectors ([`SegmentReader::doc_is_local`]), exact filtered kNN
-/// (`knn_exact_filtered_fetching`) and global rescoring
-/// (`knn_exact_scores_fetching`) — so for f32 columns the whole file (as
-/// large as the f32 vector index) is never worth its download or its
-/// disk. A legacy footer that lists no columns cannot say, so it keeps
+/// (`knn_exact_filtered_fetching`) and global rescoring — so for f32
+/// columns the whole file (as large as the f32 vector index) is never
+/// worth its download or its disk. A legacy footer that lists no columns cannot say, so it keeps
 /// the whole file as before. `false` when the segment has no sidecar.
 pub fn doc_vectors_kept_whole(footer: &Footer) -> bool {
     footer.doc_vectors
@@ -3621,6 +3753,9 @@ mod posting_scan_tests;
 
 #[cfg(test)]
 mod bound_stop_tests;
+
+#[cfg(test)]
+mod posting_shard_tests;
 
 #[cfg(test)]
 mod centroid_codes_tests;
@@ -5454,6 +5589,60 @@ fn warn_quantization_needs_v4() {
     });
 }
 
+/// The contradiction a server must refuse to start with (F42):
+/// `KOSHA_VECTOR_STORE=inline` together with an i8 or RaBitQ setting in
+/// `KOSHA_VECTOR_QUANTIZATION` / `KOSHA_VECTOR_QUANTIZATION_FIELDS`. A
+/// quantized column must be rescored from `doc_vectors.bin`, which inline
+/// vectors do not write. `None` when the settings agree. (A library writer
+/// configured this way keeps the column f32 instead, see
+/// [`warn_quantization_needs_sidecar`].)
+pub fn vector_store_quantization_conflict() -> Option<String> {
+    vector_store_quantization_conflict_of(
+        VectorStoreMode::from_env(),
+        VectorQuantizationConfig::from_env(),
+    )
+}
+
+fn vector_store_quantization_conflict_of(
+    mode: VectorStoreMode,
+    config: &VectorQuantizationConfig,
+) -> Option<String> {
+    if mode != VectorStoreMode::Inline {
+        return None;
+    }
+    let mut quantized: Vec<String> = config
+        .fields
+        .iter()
+        .filter(|(_, q)| !q.is_f32())
+        .map(|(field, q)| format!("{field}:{}", q.as_str()))
+        .collect();
+    if !config.default.is_f32() {
+        quantized.push(format!("default {}", config.default.as_str()));
+    }
+    quantized.sort();
+    (!quantized.is_empty()).then(|| {
+        format!(
+            "KOSHA_VECTOR_STORE=inline cannot be combined with vector quantization ({}): \
+             a quantized column is rescored from doc_vectors.bin, which inline vectors do \
+             not write; use KOSHA_VECTOR_STORE=sidecar or KOSHA_VECTOR_QUANTIZATION=f32",
+            quantized.join(", ")
+        )
+    })
+}
+
+/// Logged once: i8 or RaBitQ was asked for with `KOSHA_VECTOR_STORE=inline`,
+/// so the writer keeps writing f32 (a quantized column must be rescored
+/// from `doc_vectors.bin`, which inline vectors do not write).
+fn warn_quantization_needs_sidecar() {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    WARNED.get_or_init(|| {
+        eprintln!(
+            "WARN: i8/rabitq vector quantization needs KOSHA_VECTOR_STORE=sidecar (the default): \
+             inline vectors leave nothing to rescore from — writing f32 vectors"
+        );
+    });
+}
+
 /// Parsed `doc_vectors.bin` header: field names, entries and where each
 /// entry's vector starts in the file. Vectors themselves are read on
 /// demand, from the local file when it is whole, otherwise from the sparse
@@ -5621,32 +5810,6 @@ impl DocVectors {
             out.push((self.fields[field_idx as usize].as_str(), vector));
         }
         Ok(out)
-    }
-
-    /// `field`'s vector of `doc_seq` out of `buf`, the bytes of the
-    /// document's whole [`Self::doc_span`] (#381). `None` when the document
-    /// has no `field` vector or `buf` is not that span's length.
-    fn field_vector_in_span(&self, doc_seq: u32, field: &str, buf: &[u8]) -> Option<Vec<f32>> {
-        let (start, end) = self.entry_range(doc_seq);
-        let (span_start, span_end) = self.doc_span(doc_seq)?;
-        if buf.len() as u64 != span_end - span_start {
-            return None;
-        }
-        (start..end).find_map(|i| {
-            let (_, field_idx, dim) = self.entries[i];
-            if self.fields[field_idx as usize] != field {
-                return None;
-            }
-            let at = (self.offsets[i] - span_start) as usize;
-            Some(
-                buf[at..at + dim as usize * 4]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|b| f32::from_le_bytes(*b))
-                    .collect(),
-            )
-        })
     }
 
     /// Whether the sidecar holds any vector of `field`.
@@ -5917,7 +6080,116 @@ const INVERTED_TABLE_ENTRY_LEN: usize = 24;
 /// term_off u64 + term_len u32 + blob_id u32 + postings_off u64 +
 /// postings_len u32 + reserved u32.
 const SPLIT_INVERTED_TABLE_ENTRY_LEN: usize = 32;
+/// The most `postings-*.bin` shards a segment has, and the count every
+/// segment had before sized shards: a term's shard id in this space is its
+/// hash mod 256 ([`posting_blob_file_for_term`]). A segment with `n`
+/// shards (a power of two, so `n` divides 256) keeps that term in shard
+/// `id % n`; see [`posting_blob_shards_for`].
 pub const POSTING_BLOB_SHARDS: usize = 256;
+
+/// Logical postings bytes a sized writer puts in one shard, at most, on
+/// average (`KOSHA_POSTING_SHARD_LAYOUT=sized`).
+///
+/// Derived from object-store request economics, not from a benchmark: a GET
+/// costs about 30 ms before its first byte plus 20 ms per MiB transferred
+/// (Durner et al., VLDB 2023, §2.3; ~43 MB/s per GET measured on staging,
+/// research K5). Below `30 / 20 = 1.5 MiB` an object's fixed request cost
+/// exceeds its transfer time, so splitting postings further saves less read
+/// time than the extra request (and PUT) costs; above it, a whole-shard read
+/// starts paying more for bytes the query does not need than for the
+/// request. Shards are therefore at most this big on average (a whole-shard
+/// read costs at most twice a minimal GET) and, when a segment has more
+/// than one, at least half of it.
+pub const POSTING_SHARD_TARGET_BYTES: u64 = 3 * 1024 * 1024 / 2;
+
+/// Number of posting shards for a segment whose postings total
+/// `postings_bytes` (logical): the smallest power of two that keeps the
+/// average shard at or under [`POSTING_SHARD_TARGET_BYTES`], capped at
+/// [`POSTING_BLOB_SHARDS`]. Monotone in `postings_bytes`; a power of two so
+/// that it divides 256 and a term's shard follows from its 256-space id
+/// alone. Segments with over `256 × 1.5 MiB = 384 MiB` of postings keep the
+/// fixed 256-shard layout byte for byte.
+pub fn posting_blob_shards_for(postings_bytes: u64) -> usize {
+    shards_for_target(postings_bytes, POSTING_SHARD_TARGET_BYTES)
+}
+
+fn shards_for_target(postings_bytes: u64, target: u64) -> usize {
+    let wanted = postings_bytes.div_ceil(target.max(1));
+    usize::try_from(wanted)
+        .unwrap_or(POSTING_BLOB_SHARDS)
+        .clamp(1, POSTING_BLOB_SHARDS)
+        .next_power_of_two()
+}
+
+/// Whether a split TOC's shard count is one a writer can produce: a power
+/// of two from 1 to [`POSTING_BLOB_SHARDS`].
+fn valid_posting_blob_shards(shards: usize) -> bool {
+    shards.is_power_of_two() && shards <= POSTING_BLOB_SHARDS
+}
+
+/// The files of a segment with `shards` posting shards that hold the terms
+/// whose 256-space shard files are `files` (from
+/// [`posting_blob_file_for_term`] / [`all_posting_blob_files`]): each
+/// `postings-{id}.bin` becomes `postings-{id % shards}.bin`, deduplicated,
+/// in `files` order. Borrowed unchanged for a 256-shard segment. A name
+/// that is not a posting shard is kept as is.
+pub fn segment_posting_blob_files(
+    files: &[String],
+    shards: usize,
+) -> std::borrow::Cow<'_, [String]> {
+    if shards >= POSTING_BLOB_SHARDS || !valid_posting_blob_shards(shards) {
+        return std::borrow::Cow::Borrowed(files);
+    }
+    let mut seen = HashSet::new();
+    std::borrow::Cow::Owned(
+        files
+            .iter()
+            .map(|file| {
+                posting_blob_id_of_file(file)
+                    .map_or_else(|| file.clone(), |id| posting_blob_file_for_id(id % shards))
+            })
+            .filter(|file| seen.insert(file.clone()))
+            .collect(),
+    )
+}
+
+/// The shard id in a `postings-{id:02x}.bin` name.
+fn posting_blob_id_of_file(file: &str) -> Option<usize> {
+    let hex = file.strip_prefix("postings-")?.strip_suffix(".bin")?;
+    (hex.len() == 2)
+        .then(|| usize::from_str_radix(hex, 16).ok())
+        .flatten()
+}
+
+/// `KOSHA_POSTING_SHARD_LAYOUT`: `sized` makes every `SegmentWriter`
+/// (flush, compaction, `kosha-build-segments`) choose its posting shard
+/// count with [`posting_blob_shards_for`]; `fixed` (default) writes 256
+/// shards as every release before it. Readers of this release read both.
+/// Readers before it reject a sized segment's TOC (`unsupported shard
+/// count`: every search that reads the segment fails), so turn `sized`
+/// on only once every pod reads it. One-way for the server version:
+/// `fixed` stops new sized segments but nothing rewrites the existing ones
+/// (`scripts/sized_posting_segments.py` lists them). Read once.
+fn posting_shards_sized() -> bool {
+    static SIZED: OnceLock<bool> = OnceLock::new();
+    *SIZED.get_or_init(|| {
+        match std::env::var("KOSHA_POSTING_SHARD_LAYOUT")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") | Some("fixed") => false,
+            Some("sized") => true,
+            Some(other) => {
+                eprintln!(
+                    "WARN: KOSHA_POSTING_SHARD_LAYOUT={other} not supported (accepted: fixed, \
+                     sized) — writing fixed 256-shard postings"
+                );
+                false
+            }
+        }
+    })
+}
 
 /// Experimental split TOC with separate head and tail spans using v5 encoding.
 pub const TIERED_SPLIT_INVERTED_VERSION: u32 = 8;
@@ -6185,18 +6457,37 @@ pub fn postings_section_stats(segment_dir: &Path) -> Result<PostingsSectionStats
 }
 
 pub fn inverted_uses_posting_blobs(segment_dir: &Path) -> bool {
-    let Some(header) = read_inverted_header(&segment_dir.join("inverted.idx")) else {
-        return false;
-    };
+    split_inverted_header(segment_dir).is_some()
+}
+
+/// The local `inverted.idx` header when it is a split TOC.
+fn split_inverted_header(segment_dir: &Path) -> Option<[u8; INVERTED_HEADER_LEN]> {
+    let header = read_inverted_header(&segment_dir.join("inverted.idx"))?;
     if header[0..4] != INVERTED_MAGIC.to_le_bytes() {
-        return false;
+        return None;
     }
     let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
     // Delegates to the one canonical predicate — a version list that
     // drifts between this hydration gate and the reader is exactly the
     // PR #83 silent-zero-hits bug (cold reads skip posting-blob hydration
     // and score nothing).
-    is_split_inverted_version(version)
+    is_split_inverted_version(version).then_some(header)
+}
+
+/// The posting shard count in a local split segment's `inverted.idx`
+/// header (the count its reader validates every term's shard against), or
+/// `None` when the segment has no shards (not split, no local TOC). Reads
+/// only the header, like [`inverted_uses_posting_blobs`]. A count no writer
+/// produces reads as 256, so the reader, not hydration, reports the
+/// corruption.
+pub fn posting_blob_shard_count(segment_dir: &Path) -> Option<usize> {
+    let header = split_inverted_header(segment_dir)?;
+    let shards = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+    Some(if valid_posting_blob_shards(shards) {
+        shards
+    } else {
+        POSTING_BLOB_SHARDS
+    })
 }
 
 /// First [`INVERTED_HEADER_LEN`] bytes of the *logical* (uncompressed)
@@ -6301,6 +6592,8 @@ struct TierTerm {
 enum BlobSource {
     /// The whole shard (logical, decompressed bytes).
     Whole(Vec<u8>),
+    /// The whole local file of a raw shard, read one span at a time.
+    File(fs::File),
     /// Only fetched spans of a raw shard are local.
     Spans(span_cache::SpanIndex),
 }
@@ -6313,6 +6606,18 @@ impl BlobSource {
         let end = off.checked_add(len)?;
         match self {
             Self::Whole(blob) => blob.get(off..end).map(std::borrow::Cow::Borrowed),
+            Self::File(file) => {
+                // Bounds first, as `Whole` does: a corrupt span must not
+                // size an allocation.
+                if file.metadata().ok()?.len() < end as u64 {
+                    return None;
+                }
+                let mut file: &fs::File = file;
+                file.seek(SeekFrom::Start(off as u64)).ok()?;
+                let mut bytes = vec![0; len];
+                file.read_exact(&mut bytes).ok()?;
+                Some(std::borrow::Cow::Owned(bytes))
+            }
             Self::Spans(index) => index
                 .read(off as u64, end as u64)
                 .map(std::borrow::Cow::Owned),
@@ -7601,8 +7906,10 @@ impl SplitInvertedIndex {
             _ => return Err(corrupt(&format!("unsupported version {version}"))),
         };
         let term_count = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+        // 256 (fixed layout) or a sized power of two below it; every entry's
+        // blob id is checked against it below.
         let shard_count = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-        if shard_count != POSTING_BLOB_SHARDS {
+        if !valid_posting_blob_shards(shard_count) {
             return Err(corrupt(&format!("unsupported shard count {shard_count}")));
         }
         let table_end = INVERTED_HEADER_LEN
@@ -7636,7 +7943,7 @@ impl SplitInvertedIndex {
         };
         for i in 0..term_count {
             let (term_off, term_len, blob_id, _, _) = index.raw_entry(i);
-            if blob_id >= POSTING_BLOB_SHARDS {
+            if blob_id >= shard_count {
                 return Err(corrupt(&format!("table entry {i} has invalid blob id")));
             }
             let Some(term_end) = term_off
@@ -7965,12 +8272,34 @@ impl SplitInvertedIndex {
         read_inverted_payload(raw).ok()
     }
 
+    /// The whole local shard file, when there is one. A raw shard
+    /// (`posting_spans`) is opened, not read: its stored bytes are the
+    /// logical layout, so each term is a positioned read of its own span and
+    /// a query never copies a whole shard to read a few terms, however big
+    /// a sized shard is. A possibly compressed shard is read and decoded
+    /// whole, as before.
+    fn whole_posting_blob(&self, blob_id: usize) -> Option<BlobSource> {
+        if self.posting_spans {
+            let mut file =
+                fs::File::open(self.segment_dir.join(posting_blob_file_for_id(blob_id))).ok()?;
+            // Readers have always unwrapped a KIZC-wrapped shard whatever
+            // the footer says; such a file still goes the whole-read way.
+            let mut magic = [0u8; 4];
+            let wrapped = file.read_exact(&mut magic).is_ok()
+                && magic == COMPRESSED_INVERTED_MAGIC.to_le_bytes();
+            if !wrapped {
+                return Some(BlobSource::File(file));
+            }
+        }
+        self.read_posting_blob(blob_id).map(BlobSource::Whole)
+    }
+
     /// The shard as a [`BlobSource`]: the whole local file when there is
     /// one (it always wins), otherwise — raw-shard segments only — the
     /// spans cached for it. `None` when neither exists.
     fn open_posting_blob(&self, blob_id: usize) -> Option<BlobSource> {
-        if let Some(blob) = self.read_posting_blob(blob_id) {
-            return Some(BlobSource::Whole(blob));
+        if let Some(blob) = self.whole_posting_blob(blob_id) {
+            return Some(blob);
         }
         if !self.posting_spans {
             return None;
@@ -7980,7 +8309,7 @@ impl SplitInvertedIndex {
         if spans.is_empty() {
             // A promotion may have landed the whole shard and dropped the
             // spans between the two looks.
-            return self.read_posting_blob(blob_id).map(BlobSource::Whole);
+            return self.whole_posting_blob(blob_id);
         }
         Some(BlobSource::Spans(spans))
     }
@@ -8001,9 +8330,9 @@ impl SplitInvertedIndex {
         if !matches!(blob, BlobSource::Spans(_)) {
             return None;
         }
-        let whole = self.read_posting_blob(blob_id)?;
-        let end = off.checked_add(len).filter(|&e| e <= whole.len())?;
-        Some(std::borrow::Cow::Owned(whole[off..end].to_vec()))
+        self.whole_posting_blob(blob_id)?
+            .term_bytes(off, len)
+            .map(|bytes| std::borrow::Cow::Owned(bytes.into_owned()))
     }
 }
 
@@ -9359,6 +9688,20 @@ pub struct ExactRescore {
     pub ranged_spans: usize,
 }
 
+/// `1 / (1 + d²)` for the squared Euclidean distance `d²` of `a` and `b`
+/// (#815): 1 for identical vectors, falling toward 0 with distance.
+pub fn euclidean_score(a: &[f32], b: &[f32]) -> f64 {
+    let d2: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| {
+            let d = f64::from(*x) - f64::from(*y);
+            d * d
+        })
+        .sum();
+    1.0 / (1.0 + d2)
+}
+
 /// What a probe scored. A quantized column: every candidate, before any
 /// cut, with `errors[i]` the error bound of `scored[i]`'s score. An f32
 /// column (exact scores, nothing to rescore): its best `k` only, best
@@ -9395,8 +9738,11 @@ pub struct KnnScanStats {
     pub postings_scanned: usize,
     /// Budgeted postings `KOSHA_KNN_BOUND_STOP_ALPHA` skipped (#384).
     pub bound_skips: usize,
-    /// Quantized candidates successfully rescored from the local sidecar.
+    /// Quantized candidates rescored exactly from `doc_vectors.bin`.
     pub rescored: usize,
+    /// Quantized probes whose estimates were returned as final scores:
+    /// only with `KOSHA_VECTOR_RESCORE_FACTOR=0`, which disables rescoring.
+    pub unrescored: usize,
 }
 
 impl KnnScanStats {
@@ -9767,22 +10113,98 @@ fn rabitq_bound_shortlist_len(scored: &[(u32, f64)], errors: &[f32], k: usize) -
         .count()
 }
 
-/// [`exact_shortlist_len`], at least `rabitq_min` on a RaBitQ column (past
-/// its x8 cap: the floor is the point). See [`rabitq_rescore_min`].
-fn floored_shortlist_len(
-    scored: &[(u32, f64)],
+/// The candidates a quantized probe rescores exactly, best estimate first:
+/// the top [`exact_shortlist_len`] by estimate, except that on a RaBitQ
+/// column candidates with the same estimate and error bound, bit for bit,
+/// take one slot between them (at most `k` of them are kept: no more can
+/// be hits).
+///
+/// Why: identical vectors in a posting have one code, so one estimate and
+/// one estimate error, and the error bound covers each estimate, not the
+/// block. A block over-estimated past its bound used to fill the shortlist
+/// and push out the true neighbours below it (`knn-085`, exp-codes-rerank
+/// §4); counted once, it takes one slot. Without duplicates this is the
+/// old shortlist.
+///
+/// Returned as the slots, best first: each a group of candidates with one
+/// estimate, its representative first. [`SegmentReader::rescore_probed_shortlist`]
+/// reads every representative, and the other copies only of groups whose
+/// representative lands in the top `k`: at most `slots + k * (k - 1)`
+/// exact vectors per segment, whatever the duplication.
+fn rescore_shortlist_groups(
+    scored: Vec<(u32, f64)>,
     errors: &[f32],
     k: usize,
     factor_len: usize,
     rabitq: bool,
-    rabitq_min: usize,
-) -> usize {
-    let rule = exact_shortlist_len(scored, errors, k, factor_len, rabitq);
-    if rabitq {
-        rule.max(rabitq_min)
-    } else {
-        rule
+) -> Vec<Vec<(u32, f64)>> {
+    let slots = exact_shortlist_len(&scored, errors, k, factor_len, rabitq);
+    if !rabitq || errors.len() != scored.len() || slots == 0 || scored.len() <= slots {
+        return top_k_by_score_then_id(scored, slots)
+            .into_iter()
+            .map(|c| vec![c])
+            .collect();
     }
+    let by_estimate = |a: &(u32, f64, f32), b: &(u32, f64, f32)| {
+        b.1.total_cmp(&a.1)
+            .then(a.2.total_cmp(&b.2))
+            .then(a.0.cmp(&b.0))
+    };
+    let mut all: Vec<(u32, f64, f32)> = scored
+        .iter()
+        .zip(errors)
+        .map(|(&(id, s), &e)| (id, s, e))
+        .collect();
+    // The best `pool` estimates, widened while duplicates leave fewer than
+    // `slots` distinct ones among them (each pass is one select).
+    let mut pool = slots.saturating_mul(2);
+    loop {
+        let pool_len = pool.min(all.len());
+        if pool_len < all.len() {
+            all.select_nth_unstable_by(pool_len - 1, by_estimate);
+        }
+        let mut best = all[..pool_len].to_vec();
+        best.sort_unstable_by(by_estimate);
+        let mut out: Vec<Vec<(u32, f64)>> = Vec::new();
+        let mut last: Option<(u64, u32)> = None;
+        let mut complete = pool_len == all.len();
+        for &(id, s, e) in &best {
+            let key = (s.to_bits(), e.to_bits());
+            if last != Some(key) {
+                if out.len() == slots {
+                    // A new estimate past the last slot: every slot's run
+                    // ended inside the pool.
+                    complete = true;
+                    break;
+                }
+                out.push(Vec::new());
+                last = Some(key);
+            }
+            let group = out.last_mut().expect("pushed above");
+            if group.len() < k {
+                group.push((id, s));
+            }
+        }
+        if complete {
+            return out;
+        }
+        pool = pool.saturating_mul(4);
+    }
+}
+
+/// [`rescore_shortlist_groups`] flattened, for tests of the slot rule.
+#[cfg(test)]
+fn rescore_shortlist(
+    scored: Vec<(u32, f64)>,
+    errors: &[f32],
+    k: usize,
+    factor_len: usize,
+    rabitq: bool,
+) -> Vec<(u32, f64)> {
+    rescore_shortlist_groups(scored, errors, k, factor_len, rabitq)
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 fn exact_shortlist_len(
@@ -9821,6 +10243,25 @@ fn top_k_by_score(mut scored: Vec<(u32, f64)>, k: usize) -> Vec<(u32, f64)> {
         scored.truncate(k);
     }
     scored.sort_by(by_score_desc);
+    scored
+}
+
+/// The `k` highest-scoring of `scored`, best first, equal scores in
+/// ascending id: a total order, so which of several candidates tied at the
+/// `k`-th score are kept does not depend on `scored`'s order. Used where
+/// that order is not deterministic (exact scores collected from a hash
+/// map, candidates gathered by parallel scans), and where exact ties are
+/// common: a block of identical vectors has one exact score.
+fn top_k_by_score_then_id(mut scored: Vec<(u32, f64)>, k: usize) -> Vec<(u32, f64)> {
+    let order = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    if k == 0 {
+        return Vec::new();
+    }
+    if scored.len() > k {
+        scored.select_nth_unstable_by(k - 1, order);
+        scored.truncate(k);
+    }
+    scored.sort_unstable_by(order);
     scored
 }
 
@@ -9891,9 +10332,6 @@ pub struct SegmentReader {
     /// candidates at full precision (#210); `0` disables. See
     /// [`vector_rescore_factor`].
     vector_rescore_factor: usize,
-    /// Least candidates a RaBitQ column's probe rescores; see
-    /// [`SegmentReader::with_rabitq_rescore_min`].
-    rabitq_rescore_min: usize,
     /// Late-interaction fields (#205) opened so far, by footer index. Only
     /// success is cached, as for `doc_vectors`.
     multi_vectors: Mutex<HashMap<usize, Arc<multivec::MultiVectorIndex>>>,
@@ -9904,43 +10342,6 @@ pub struct SegmentReader {
     multi_vector_cache: multivec::IvfPostingCache,
 }
 
-/// Default of [`SegmentReader::with_rabitq_rescore_min`]:
-/// `KOSHA_KNN_RABITQ_RESCORE_MIN` (experimental), the least candidates a
-/// RaBitQ column's probe rescores exactly, on top of its bound rule. Unset
-/// or `0` (the default): the rule alone. A block of identical vectors
-/// shares one 1-bit code and so one estimate error, which the epsilon0
-/// bound covers per estimate, not per block; a floor deeper than the block
-/// (`400` passed every set in exp-codes-rerank) rescores past it. Costs up
-/// to that many `doc_vectors.bin` reads per probed segment.
-pub fn rabitq_rescore_min() -> usize {
-    static MIN: OnceLock<usize> = OnceLock::new();
-    *MIN.get_or_init(|| {
-        match std::env::var("KOSHA_KNN_RABITQ_RESCORE_MIN")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            None | Some("") => 0,
-            Some(raw) => match raw.parse() {
-                Ok(min) => {
-                    eprintln!(
-                        "INFO: KOSHA_KNN_RABITQ_RESCORE_MIN={min}: RaBitQ probes rescore at \
-                         least {min} candidates per segment (experimental)"
-                    );
-                    min
-                }
-                Err(_) => {
-                    eprintln!(
-                        "WARN: KOSHA_KNN_RABITQ_RESCORE_MIN={raw} not a non-negative integer — \
-                         using 0 (the bound rule alone)"
-                    );
-                    0
-                }
-            },
-        }
-    })
-}
-
 /// Default of [`SegmentReader::with_vector_rescore_factor`]:
 /// `KOSHA_VECTOR_RESCORE_FACTOR`, default `4`, `0` disables rescoring.
 /// Only i8-quantized vector columns (#210) are rescored — an f32 column's
@@ -9948,7 +10349,11 @@ pub fn rabitq_rescore_min() -> usize {
 pub fn vector_rescore_factor() -> usize {
     static FACTOR: OnceLock<usize> = OnceLock::new();
     *FACTOR.get_or_init(|| {
-        match std::env::var("KOSHA_VECTOR_RESCORE_FACTOR").ok().as_deref().map(str::trim) {
+        let factor = match std::env::var("KOSHA_VECTOR_RESCORE_FACTOR")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
             None | Some("") => DEFAULT_VECTOR_RESCORE_FACTOR,
             Some(raw) => raw.parse().unwrap_or_else(|_| {
                 eprintln!(
@@ -9956,7 +10361,14 @@ pub fn vector_rescore_factor() -> usize {
                 );
                 DEFAULT_VECTOR_RESCORE_FACTOR
             }),
+        };
+        if factor == 0 {
+            eprintln!(
+                "WARN: KOSHA_VECTOR_RESCORE_FACTOR=0: kNN over i8/RaBitQ columns returns \
+                 quantized ESTIMATES as final scores (no exact rescore)"
+            );
         }
+        factor
     })
 }
 
@@ -10082,7 +10494,6 @@ impl SegmentReader {
             doc_vectors: Mutex::new(None),
             field_lengths: Mutex::new(HashMap::new()),
             vector_rescore_factor: vector_rescore_factor(),
-            rabitq_rescore_min: rabitq_rescore_min(),
             multi_vectors: Mutex::new(HashMap::new()),
             multi_vector_cache: PostingsCache::new(
                 late_interaction_postings_cache_max_bytes(),
@@ -10183,33 +10594,6 @@ impl SegmentReader {
     pub fn with_vector_rescore_factor(mut self, factor: usize) -> Self {
         self.vector_rescore_factor = factor;
         self
-    }
-
-    /// Override the least candidates a RaBitQ column's probe rescores
-    /// (`0`: the bound rule alone). Readers default to
-    /// `KOSHA_KNN_RABITQ_RESCORE_MIN` (see [`rabitq_rescore_min`]).
-    pub fn with_rabitq_rescore_min(mut self, min: usize) -> Self {
-        self.rabitq_rescore_min = min;
-        self
-    }
-
-    /// [`floored_shortlist_len`] at this reader's floor.
-    fn rescore_shortlist_len(
-        &self,
-        scored: &[(u32, f64)],
-        errors: &[f32],
-        k: usize,
-        factor_len: usize,
-        rabitq: bool,
-    ) -> usize {
-        floored_shortlist_len(
-            scored,
-            errors,
-            k,
-            factor_len,
-            rabitq,
-            self.rabitq_rescore_min,
-        )
     }
 
     /// Bytes the decoded vector-posting cache holds right now (#210
@@ -10340,6 +10724,21 @@ impl SegmentReader {
         let dv = Arc::new(dv);
         *cached = Some(Arc::clone(&dv));
         Ok(dv)
+    }
+
+    /// `doc_seq`'s stored `field` vector from the vector sidecar: a query
+    /// vector for a recall check (#805). `None` when the segment stores
+    /// vectors inline or the document has none for `field`.
+    pub fn stored_vector(&self, field: &str, doc_seq: u32) -> Result<Option<Vec<f32>>, KoshaError> {
+        if !self.footer.doc_vectors || doc_seq >= self.doc_count() {
+            return Ok(None);
+        }
+        let dv = self.doc_vectors()?;
+        Ok(dv
+            .vectors_for(doc_seq)?
+            .into_iter()
+            .find(|(name, _)| *name == field)
+            .map(|(_, vector)| vector))
     }
 
     /// The sidecar header if it is available locally (whole file or cached
@@ -11689,10 +12088,11 @@ impl SegmentReader {
             Ok(probed) => probed,
             Err(e) => return Some(Err(e)),
         };
-        Some(Ok((
-            self.finish_probe(vi, query, probed.scored, &probed.errors, k),
-            probed.postings,
-        )))
+        let postings = probed.postings;
+        Some(
+            self.finish_probe(vi, query, probed, k, fetch)
+                .map(|hits| (hits, postings)),
+        )
     }
 
     /// The candidates half of a kNN probe over `field`'s column, for
@@ -11855,6 +12255,28 @@ impl SegmentReader {
         })())
     }
 
+    /// The exact scores of a quantized probe's shortlist, the one
+    /// rescoring path of every kNN over an i8 or RaBitQ column (the default
+    /// per-segment probe through [`Self::finish_probe`], and an RRF leg).
+    ///
+    /// Vectors come from `doc_vectors.bin` through
+    /// [`Self::knn_exact_scores_fetching`]: the local file when it is
+    /// whole, otherwise its header plus ranged reads of just the
+    /// shortlisted vectors via `fetch`. That is how a query node reads them
+    /// (it never holds the file whole, #454). Every representative of the
+    /// shortlist ([`rescore_shortlist_groups`]) is read, then the other
+    /// copies of groups whose representative is in the top `k`: at most
+    /// `slots + k * (k - 1)` vectors.
+    ///
+    /// A shortlisted vector that cannot be read fails the probe
+    /// ("exact kNN shortlist unavailable"): the caller reports the segment
+    /// as failed (503, or 429 when the request was shed) instead of
+    /// returning estimates as if exact (F42). Only
+    /// `KOSHA_VECTOR_RESCORE_FACTOR=0` returns estimates, by design.
+    ///
+    /// `hydration_limit` is this segment's share of the request's byte
+    /// ceiling: a shortlist past the factor-sized list is cut back to it
+    /// when its upper-bound bytes would not fit.
     #[allow(clippy::too_many_arguments)]
     fn rescore_probed_shortlist(
         &self,
@@ -11866,18 +12288,25 @@ impl SegmentReader {
         fetch: Option<VectorSpanFetch<'_>>,
         hydration_limit: ShortlistHydrationLimit,
     ) -> Result<(Vec<(u32, f64)>, usize), KoshaError> {
-        let factor_len = k.saturating_mul(self.vector_rescore_factor.max(1));
-        let limit =
-            self.rescore_shortlist_len(&probed.scored, &probed.errors, k, factor_len, rabitq);
-        let mut seqs: Vec<_> = top_k_by_score(probed.scored, limit)
-            .into_iter()
-            .map(|(seq, _)| seq)
-            .collect();
-        if seqs.is_empty() {
+        if self.vector_rescore_factor == 0 {
+            if !probed.scored.is_empty() {
+                KNN_SCAN_STATS.with(|stats| {
+                    if let Some(mut total) = stats.get() {
+                        total.unrescored += 1;
+                        stats.set(Some(total));
+                    }
+                });
+            }
+            return Ok((top_k_by_score_then_id(probed.scored, k), probed.postings));
+        }
+        let factor_len = k.saturating_mul(self.vector_rescore_factor);
+        let mut groups =
+            rescore_shortlist_groups(probed.scored, &probed.errors, k, factor_len, rabitq);
+        if groups.is_empty() {
             return Ok((Vec::new(), probed.postings));
         }
-        if seqs.len() > factor_len && hydration_limit.max_bytes != u64::MAX {
-            let mut sorted = seqs.clone();
+        if groups.len() > factor_len && hydration_limit.max_bytes != u64::MAX {
+            let mut sorted: Vec<u32> = groups.iter().map(|group| group[0].0).collect();
             sorted.sort_unstable();
             let fits = self.local_doc_vectors().is_some_and(|dv| {
                 let ranges = dv.field_vector_ranges(field, &sorted);
@@ -11891,20 +12320,98 @@ impl SegmentReader {
                     <= hydration_limit.max_bytes
             });
             if !fits {
-                seqs.truncate(factor_len);
+                groups.truncate(factor_len);
             }
         }
-        seqs.sort_unstable();
-        let exact = self
-            .knn_exact_from_sidecar(field, query, k, &seqs, fetch)
-            .filter(|result| result.vectors_scored == seqs.len())
-            .ok_or_else(|| {
-                KoshaError::NotFound(format!(
-                    "{}: exact kNN shortlist unavailable",
-                    self.segment_dir.display()
-                ))
-            })?;
-        Ok((exact.hits, probed.postings))
+        let representatives: Vec<u32> = groups.iter().map(|group| group[0].0).collect();
+        let mut exact = self.exact_scores_or_fail(field, query, &representatives, fetch)?;
+        // The representatives' order by exact score; copies of the top `k`.
+        let mut ranked: Vec<(usize, f64)> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, group)| (i, exact[&group[0].0]))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let copies: Vec<u32> = ranked
+            .iter()
+            .take(k)
+            .flat_map(|&(i, _)| groups[i][1..].iter().map(|&(id, _)| id))
+            .collect();
+        if !copies.is_empty() {
+            exact.extend(self.exact_scores_or_fail(field, query, &copies, fetch)?);
+        }
+        let rescored = exact.len();
+        KNN_SCAN_STATS.with(|stats| {
+            if let Some(mut total) = stats.get() {
+                total.rescored += rescored;
+                stats.set(Some(total));
+            }
+        });
+        // `exact` is a hash map: its iteration order varies by process, so
+        // ties at the `k`-th exact score (duplicate blocks) are broken by id.
+        Ok((
+            top_k_by_score_then_id(exact.into_iter().collect(), k),
+            probed.postings,
+        ))
+    }
+
+    /// [`Self::knn_exact_scores_fetching`] for `doc_seqs`, all or nothing:
+    /// any vector it could not read fails with "exact kNN shortlist
+    /// unavailable" and its reason (a fetch that failed or was shed, a span
+    /// evicted, a header not hydrated, or a sidecar without the field).
+    fn exact_scores_or_fail(
+        &self,
+        field: &str,
+        query: &[f32],
+        doc_seqs: &[u32],
+        fetch: Option<VectorSpanFetch<'_>>,
+    ) -> Result<HashMap<u32, f64>, KoshaError> {
+        let read = self.knn_exact_scores_fetching(field, query, doc_seqs, fetch);
+        if read.unavailable > 0 {
+            return Err(KoshaError::NotFound(format!(
+                "{}: exact kNN shortlist unavailable: {} of {} vectors not read ({})",
+                self.segment_dir.display(),
+                read.unavailable,
+                doc_seqs.len(),
+                read.reason.as_deref().unwrap_or("unknown"),
+            )));
+        }
+        Ok(read.scores.into_iter().collect())
+    }
+
+    /// Why this segment can never rescore `field`'s quantized column
+    /// exactly, whatever is fetched: it stores vectors inline (no
+    /// `doc_vectors.bin`), or its sidecar holds no `field` vectors (known
+    /// once the header is local). `None` when rescoring is possible or
+    /// disabled (`KOSHA_VECTOR_RESCORE_FACTOR=0`), and for an f32 column.
+    /// A structural fault, not a transient one: a retry cannot fix it.
+    pub fn quantized_rescore_unsupported(&self, field: &str) -> Option<String> {
+        if self.vector_rescore_factor == 0 {
+            return None;
+        }
+        let quantized = self
+            .vector_field(field)
+            .ok()
+            .flatten()
+            .is_some_and(|index| index.is_quantized());
+        if !quantized {
+            return None;
+        }
+        if !self.footer.doc_vectors {
+            return Some(format!(
+                "{}: '{field}' is quantized but its exact vectors are stored inline \
+                 (no {DOC_VECTORS_FILE}): kNN cannot rescore its estimates",
+                self.segment_dir.display()
+            ));
+        }
+        match self.local_doc_vectors() {
+            Some(dv) if !dv.has_field(field) => Some(format!(
+                "{}: {DOC_VECTORS_FILE} holds no '{field}' vectors: kNN cannot rescore \
+                 its quantized estimates",
+                self.segment_dir.display()
+            )),
+            _ => None,
+        }
     }
 
     /// Exact cosine similarity of `query` with `field`'s full-precision
@@ -11925,6 +12432,27 @@ impl SegmentReader {
         doc_seqs: &[u32],
         fetch: Option<VectorSpanFetch<'_>>,
     ) -> ExactRescore {
+        self.knn_exact_scores_fetching_with(field, query, doc_seqs, fetch, false)
+    }
+
+    /// [`Self::knn_exact_scores_fetching`] scoring by squared Euclidean
+    /// distance on the raw vectors instead when `euclidean` (#815), as
+    /// [`euclidean_score`].
+    pub fn knn_exact_scores_fetching_with(
+        &self,
+        field: &str,
+        query: &[f32],
+        doc_seqs: &[u32],
+        fetch: Option<VectorSpanFetch<'_>>,
+        euclidean: bool,
+    ) -> ExactRescore {
+        let score = |q: &[f32], v: &[f32]| {
+            if euclidean {
+                euclidean_score(q, v)
+            } else {
+                kosha_vector_spfresh::cosine_similarity(q, v) as f64
+            }
+        };
         let mut wanted: Vec<u32> = doc_seqs.to_vec();
         wanted.sort_unstable();
         wanted.dedup();
@@ -11960,10 +12488,7 @@ impl SegmentReader {
         if whole_local {
             let visited = dv.visit_field_vectors(field, &wanted, |doc_seq, v| {
                 if v.len() == query.len() {
-                    exact.insert(
-                        doc_seq,
-                        kosha_vector_spfresh::cosine_similarity(query, v) as f64,
-                    );
+                    exact.insert(doc_seq, score(query, v));
                 }
             });
             if let Err(e) = visited {
@@ -11971,26 +12496,33 @@ impl SegmentReader {
             }
         } else {
             out.ranged = true;
+            // Only `field`'s bytes of each document, fetched as the merged
+            // runs of adjacent ones (as exact filtered kNN and the RRF
+            // shortlist always fetched them), read back per document.
             let spans: Vec<(u32, (u64, u64))> = wanted
                 .iter()
-                .filter_map(|&doc_seq| dv.doc_span(doc_seq).map(|span| (doc_seq, span)))
+                .filter_map(|&doc_seq| {
+                    let range = dv.field_vector_ranges(field, &[doc_seq]).first().copied()?;
+                    Some((doc_seq, range))
+                })
                 .collect();
             // The span cache is listed once before the fetch and once after
             // it, never per candidate: a listing is a `read_dir` plus a stat
             // of every cached span, and the directory grows as rescoring
             // caches spans.
             let mut local = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
+            // The reloaded index holds whatever the fetch left only in
+            // memory, for as long as the reads below need it.
+            let mut _held = None;
             if let Some(fetch) = fetch {
-                let missing: Vec<(u64, u64)> = spans
-                    .iter()
-                    .map(|&(_, span)| span)
+                let missing: Vec<(u64, u64)> = dv
+                    .field_vector_ranges(field, &wanted)
+                    .into_iter()
                     .filter(|&(start, end)| !local.covers(start, end))
                     .collect();
                 if !missing.is_empty() {
                     out.ranged_spans = missing.len();
-                    // The reloaded index holds whatever the fetch left only
-                    // in memory, for as long as the reads below need it.
-                    let _held = fetch(&self.segment_dir, DOC_VECTORS_FILE, &missing);
+                    _held = Some(fetch(&self.segment_dir, DOC_VECTORS_FILE, &missing));
                     local = span_cache::SpanIndex::load(&self.segment_dir, DOC_VECTORS_FILE);
                 }
             }
@@ -12013,15 +12545,17 @@ impl SegmentReader {
                         end - start,
                     )
                 });
-                let Some(v) = buf.and_then(|buf| dv.field_vector_in_span(doc_seq, field, &buf))
-                else {
+                let Some(buf) = buf else {
                     continue;
                 };
+                let v: Vec<f32> = buf
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect();
                 if v.len() == query.len() {
-                    exact.insert(
-                        doc_seq,
-                        kosha_vector_spfresh::cosine_similarity(query, &v) as f64,
-                    );
+                    exact.insert(doc_seq, score(query, &v));
                 }
             }
         }
@@ -12274,10 +12808,8 @@ impl SegmentReader {
             fetch,
             None,
         )?;
-        Ok((
-            self.finish_probe(vi, query, probed.scored, &probed.errors, k),
-            probed.postings,
-        ))
+        let postings = probed.postings;
+        Ok((self.finish_probe(vi, query, probed, k, fetch)?, postings))
     }
 
     /// The probe half of [`Self::knn_search_within_lazy`]: every candidate
@@ -12333,10 +12865,11 @@ impl SegmentReader {
 
         // Only where the posting ceiling and `theta` are sound: stored radii
         // (older sidecars read them as 0), and a quantized column only when
-        // it has error bounds and its shortlist is rescored exactly.
+        // it has error bounds and its shortlist is rescored exactly (every
+        // probe rescores it, or fails, unless the factor is `0`).
         let stop_alpha = knn_bound_stop_alpha().filter(|_| {
             vi.version >= RADIUS_AWARE_VECTOR_INDEX_VERSION
-                && (!vi.quantized || (vi.rabitq && self.rescores_quantized_locally()))
+                && (!vi.quantized || (vi.rabitq && self.vector_rescore_factor > 0))
         });
         let mut sink = CandidateSink::new(vi, k);
         if stop_alpha.is_some() {
@@ -12462,7 +12995,7 @@ impl SegmentReader {
             query
         };
         let probed = self.probe_nprobe_lazy(vi, query, k, nprobe, accept, fetch)?;
-        Ok(self.finish_probe(vi, query, probed.scored, &probed.errors, k))
+        self.finish_probe(vi, query, probed, k, fetch)
     }
 
     /// The probe half of [`Self::knn_search_lazy`]. `postings` counts the
@@ -12588,14 +13121,12 @@ impl SegmentReader {
 
     /// The probe's top `k` of `scored`, best first.
     ///
-    /// An f32 column's scores are exact: sort and cut, as always. An i8
-    /// column's are approximate, so its best `k * rescore_factor` are
-    /// rescored with their full-precision vectors from `doc_vectors.bin`
-    /// (#210) before the cut — the quantization error then only decides
-    /// which candidates make that shortlist, not their final order.
-    /// Rescoring needs the sidecar locally and holding this field; without
-    /// it (inline-vector segments, a factor of `0`, a sidecar not yet
-    /// hydrated) the quantized scores stand.
+    /// An f32 column's scores are exact: sort and cut, as always. An i8 or
+    /// RaBitQ column's are approximate, so its shortlist is rescored with
+    /// full-precision vectors from `doc_vectors.bin` before the cut, by
+    /// [`Self::rescore_probed_shortlist`] (whole local file, or ranged
+    /// reads via `fetch`), and fails if any of them cannot be read. Only
+    /// a factor of `0` keeps the quantized scores.
     ///
     /// A RaBitQ column's shortlist grows to as many candidates as its error
     /// bounds (`errors[i]`, parallel to `scored`) cannot rule out of the
@@ -12606,98 +13137,26 @@ impl SegmentReader {
         &self,
         vi: &LazyVectorIndex,
         query: &[f32],
-        mut scored: Vec<(u32, f64)>,
-        errors: &[f32],
+        probed: ProbedCandidates,
         k: usize,
-    ) -> Vec<(u32, f64)> {
-        let by_score_desc = |a: &(u32, f64), b: &(u32, f64)| {
-            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-        };
-        if !vi.quantized || self.vector_rescore_factor == 0 {
-            scored.sort_by(by_score_desc);
+        fetch: Option<VectorSpanFetch<'_>>,
+    ) -> Result<Vec<(u32, f64)>, KoshaError> {
+        let (Some(field), true) = (vi.field.as_deref(), vi.quantized) else {
+            let mut scored = probed.scored;
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             scored.truncate(k);
-            return scored;
-        }
-        let factor_len = k.saturating_mul(self.vector_rescore_factor);
-        let shortlist_len = self.rescore_shortlist_len(&scored, errors, k, factor_len, vi.rabitq);
-        let mut shortlist = top_k_by_score(scored, shortlist_len);
-        if let Some(field) = vi.field.as_deref() {
-            let rescored = self.rescore_exact(field, query, &mut shortlist);
-            if rescored > 0 {
-                KNN_SCAN_STATS.with(|stats| {
-                    if let Some(mut total) = stats.get() {
-                        total.rescored += rescored;
-                        stats.set(Some(total));
-                    }
-                });
-            }
-        }
-        shortlist.sort_by(by_score_desc);
-        shortlist.truncate(k);
-        shortlist
-    }
-
-    /// Whether the default per-segment kNN path (`finish_probe`) would
-    /// rescore a quantized column's shortlist here (#381 observability):
-    /// the same gate as [`Self::rescore_exact`], i.e. rescoring is on and
-    /// the WHOLE `doc_vectors.bin` is local. When this is `false` the
-    /// per-segment path returns its quantized estimates as final scores.
-    pub fn rescores_quantized_locally(&self) -> bool {
-        self.vector_rescore_factor > 0
-            && self.footer.doc_vectors
-            && self.segment_dir.join(DOC_VECTORS_FILE).exists()
-    }
-
-    /// Replaces each candidate's score with the cosine similarity of
-    /// `query` and its full-precision vector in `doc_vectors.bin`, where
-    /// the sidecar has one. Returns how many were rescored; `0` (scores
-    /// untouched) when the sidecar is absent, lacks `field`, or fails to
-    /// read.
-    fn rescore_exact(&self, field: &str, query: &[f32], candidates: &mut [(u32, f64)]) -> usize {
-        if candidates.is_empty()
-            || !self.footer.doc_vectors
-            || !self.segment_dir.join(DOC_VECTORS_FILE).exists()
-        {
-            return 0;
-        }
-        let dv = match self.doc_vectors() {
-            Ok(dv) if dv.has_field(field) => dv,
-            Ok(_) => return 0,
-            Err(e) => {
-                eprintln!(
-                    "WARN: cannot rescore quantized kNN candidates of {}: {e} — keeping quantized scores",
-                    self.segment_dir.display()
-                );
-                return 0;
-            }
+            return Ok(scored);
         };
-        let mut doc_seqs: Vec<u32> = candidates.iter().map(|(id, _)| *id).collect();
-        doc_seqs.sort_unstable();
-        doc_seqs.dedup();
-        let mut exact: HashMap<u32, f64> = HashMap::with_capacity(doc_seqs.len());
-        let visited = dv.visit_field_vectors(field, &doc_seqs, |doc_seq, v| {
-            if v.len() == query.len() {
-                exact.insert(
-                    doc_seq,
-                    kosha_vector_spfresh::cosine_similarity(query, v) as f64,
-                );
-            }
-        });
-        if let Err(e) = visited {
-            eprintln!(
-                "WARN: cannot rescore quantized kNN candidates of {}: {e} — keeping quantized scores",
-                self.segment_dir.display()
-            );
-            return 0;
-        }
-        let mut rescored = 0;
-        for (id, score) in candidates.iter_mut() {
-            if let Some(&s) = exact.get(id) {
-                *score = s;
-                rescored += 1;
-            }
-        }
-        rescored
+        self.rescore_probed_shortlist(
+            field,
+            query,
+            k,
+            vi.rabitq,
+            probed,
+            fetch,
+            ShortlistHydrationLimit::UNLIMITED,
+        )
+        .map(|(hits, _)| hits)
     }
 
     /// The segment's filter columns, parsed on first use (see
@@ -12754,6 +13213,95 @@ impl SegmentReader {
         self.filters.column(field, kind)
     }
 
+    /// Fast columnar lookup of a single condition field across a batch of
+    /// `doc_seq`s without decompressing `doc_store.bin` or `doc_vectors.bin`.
+    ///
+    /// Returns `Ok(Some(values))` (aligned with `doc_seqs`) when this segment
+    /// has columnar filters and `field` can be answered authoritatively from
+    /// one column:
+    /// - an `Integer` or `Float` column (when `field` has no other filter column
+    ///   kind in this segment), or
+    /// - a `String` column when `field` has no other filter column kind and
+    ///   is not a truncated `Text` field (either `text_filter_ignore_above` is
+    ///   unset, or the segment's per-field inverted index proves `field` is
+    ///   not a `Text` field).
+    ///
+    /// Returns `Ok(None)` when callers should fall back to `page_doc_record`
+    /// (legacy segment, mixed field types, or a potentially truncated text
+    /// field).
+    pub fn condition_field_values(
+        &self,
+        field: &str,
+        doc_seqs: &[u32],
+    ) -> Result<Option<Vec<Option<Field>>>, KoshaError> {
+        let Some(cols) = self.footer.filter_columns.as_ref() else {
+            return Ok(None);
+        };
+        let mut matching = cols.iter().filter(|c| c.name == field);
+        let Some(first) = matching.next() else {
+            // No filter column for `field`: could be a store-only, vector,
+            // or unindexed text field — fall back to doc_store.
+            return Ok(None);
+        };
+        if matching.next().is_some() {
+            // Mixed types across documents in this segment — fall back so
+            // last-field ordering in the document is preserved verbatim.
+            return Ok(None);
+        }
+        if first.kind == kosha_core::FilterColumnKind::String
+            && self.footer.text_filter_ignore_above.is_some()
+        {
+            // A `Text` field longer than `ignore_above` is omitted from its
+            // string filter column. If `field_index` is present and does not
+            // list `field` as a text field, the column is authoritative;
+            // otherwise fall back for docs missing from the column.
+            let is_known_non_text = self
+                .footer
+                .field_index
+                .as_ref()
+                .is_some_and(|fi| !fi.fields.contains_key(field));
+            if !is_known_non_text {
+                let Some(col) = self.filter_column(field, first.kind)? else {
+                    return Ok(None);
+                };
+                if let filter_columns::FilterColumn::String(sc) = col.as_ref() {
+                    let mut out = Vec::with_capacity(doc_seqs.len());
+                    for &seq in doc_seqs {
+                        let Some(v) = sc.value_for_doc(seq) else {
+                            // Could be truncated text rather than truly missing.
+                            return Ok(None);
+                        };
+                        out.push(Some(Field::keyword(field, v)));
+                    }
+                    return Ok(Some(out));
+                }
+                return Ok(None);
+            }
+        }
+        let Some(col) = self.filter_column(field, first.kind)? else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(doc_seqs.len());
+        match col.as_ref() {
+            filter_columns::FilterColumn::String(sc) => {
+                for &seq in doc_seqs {
+                    out.push(sc.value_for_doc(seq).map(|v| Field::keyword(field, v)));
+                }
+            }
+            filter_columns::FilterColumn::Integer(ic) => {
+                for &seq in doc_seqs {
+                    out.push(ic.value_for_doc(seq).map(|v| Field::integer(field, v)));
+                }
+            }
+            filter_columns::FilterColumn::Float(fc) => {
+                for &seq in doc_seqs {
+                    out.push(fc.value_for_doc(seq).map(|v| Field::float_val(field, v)));
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// The documents of this segment that pass `clause` (#244).
     ///
     /// The one entry point for search and delete-by-query. A columnar
@@ -12763,7 +13311,19 @@ impl SegmentReader {
     /// legacy `filters.bin` segment keeps the row scan of
     /// [`kosha_core::evaluate_filter`]. Both return the same set; a damaged
     /// column fails the call instead of matching nothing.
+    ///
+    /// A clause holding `contains_tokens` / `contains_token_sequence` is
+    /// answered from this segment's postings instead (see
+    /// [`token_filter`]); the clauses around it still read the columns.
     pub fn evaluate_filter(&self, clause: &FilterClause) -> Result<DocSet, KoshaError> {
+        if clause.has_token_clause() {
+            return self.evaluate_token_filter(clause);
+        }
+        self.evaluate_plain_filter(clause)
+    }
+
+    /// [`Self::evaluate_filter`] for a clause with no token clause in it.
+    fn evaluate_plain_filter(&self, clause: &FilterClause) -> Result<DocSet, KoshaError> {
         if self.has_filter_columns() {
             filter_eval::check_filter_columns(clause, self)?;
             return filter_eval::evaluate_filter_columns(clause, self, self.doc_count());
@@ -14017,6 +14577,7 @@ fn parse_one_doc_record(cursor: &mut &[u8], doc_seq: u32) -> Result<DocRecord, K
             5 => FieldType::Boolean,
             6 => FieldType::Vector,
             7 => FieldType::GeoPoint,
+            8 => FieldType::SparseVector,
             _ => FieldType::Text,
         };
         let val_len = u64_of(cursor);
@@ -14104,6 +14665,51 @@ pub fn doc_store_opens_lazily(segment_dir: &Path, footer: Option<&Footer>) -> bo
         (Some(compression), Some((_, trailer))) => parse_dict_trailer(&trailer)
             .is_some_and(|dict| dict.len() == compression.dict_bytes as usize),
     }
+}
+
+/// The files [`segment_doc_ids`] reads when the segment has a valid
+/// `doc_store.offsets`: the footer (for the doc count the sidecar is
+/// checked against) and the sidecar itself, which holds every document id
+/// in `doc_seq` order. Together they are a small fraction of a segment: no
+/// doc store, postings or vector files.
+pub const DOC_ID_FILES: [&str; 2] = ["footer.json", "doc_store.offsets"];
+
+/// Every document id of the segment at `segment_dir`, with its `doc_seq`,
+/// in `doc_seq` order: what a writer's id index needs from a segment.
+///
+/// Reads only [`DOC_ID_FILES`] when `doc_store.offsets` passes the same
+/// sanity check [`SegmentReader`] applies (declared doc count equal to the
+/// footer's). Otherwise (a legacy segment without the sidecar, or a broken
+/// one) it falls back to opening the segment, which needs `doc_store.bin`
+/// (and the inverted index files) local; [`doc_ids_readable`] tells a
+/// caller that fetches files first which case it is in.
+pub fn segment_doc_ids(segment_dir: &Path) -> Result<Vec<(Box<str>, u32)>, KoshaError> {
+    let footer = SegmentReader::read_footer(segment_dir)?;
+    if let Some(index) = try_read_doc_index(segment_dir, footer.doc_count) {
+        return Ok((0..index.entries.len())
+            .filter_map(|seq| Some((Box::<str>::from(index.id(seq)?), seq as u32)))
+            .collect());
+    }
+    let reader = SegmentReader::open_with_footer_options(
+        segment_dir.to_path_buf(),
+        false,
+        Some(footer),
+        None,
+    )?;
+    Ok(reader
+        .iter_doc_meta()
+        .map(|meta| (Box::<str>::from(meta.doc_id), meta.doc_seq))
+        .collect())
+}
+
+/// Whether [`segment_doc_ids`] can read `segment_dir` from the local
+/// [`DOC_ID_FILES`] alone (header check only; a sidecar truncated
+/// mid-record still passes, and then the read falls back to the open).
+pub fn doc_ids_readable(segment_dir: &Path) -> bool {
+    let Ok(footer) = SegmentReader::read_footer(segment_dir) else {
+        return false;
+    };
+    doc_store_offsets_header_count(segment_dir) == Some(footer.doc_count)
 }
 
 /// Cheap, header-only version of [`doc_store_opens_lazily`] for checks that
@@ -17523,6 +18129,93 @@ mod bounded_build_tests {
         }
     }
 
+    /// #727: a store-only field (`indexed: false`) reaches the doc store
+    /// and nothing else: no postings (combined or per-field), no norms, no
+    /// field statistics, no filter column and no bloom.
+    #[test]
+    fn store_only_fields_are_stored_but_not_indexed() {
+        let analysis = AnalysisConfig {
+            unindexed: ["secret".to_string(), "rank".to_string(), "meta".to_string()].into(),
+            ..AnalysisConfig::default()
+        };
+        let dir = scratch("store-only");
+        let mut writer = SegmentWriter::new(SegmentId("store-only".into()), dir.clone())
+            .with_field_index(true)
+            .with_analysis(&analysis);
+        writer.add_document(
+            DocumentId("0".into()),
+            vec![
+                Field::text("body", "visible words"),
+                Field::text("secret", "hidden"),
+                Field::integer("rank", 7),
+                Field::keyword("tag", "t1"),
+                Field::text("meta.note", "nested"),
+            ],
+        );
+        writer.finalize(Bm25Params::default()).unwrap();
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        assert!(reader.contains_term("visible"));
+        assert!(!reader.contains_term("hidden"));
+        assert!(!reader.contains_term("nested"));
+        assert!(reader.postings("hidden").is_none_or(|p| p.is_empty()));
+        let field_key = kosha_core::fields::field_term_key("secret", "hidden");
+        assert!(reader.postings(&field_key).is_none_or(|p| p.is_empty()));
+        let footer = reader.footer();
+        let index = footer.field_index.as_ref().unwrap();
+        assert!(index.fields.contains_key("body"));
+        assert!(!index.fields.contains_key("secret"));
+        let blooms = footer.filter_blooms.as_ref().unwrap();
+        assert!(blooms.contains_key("tag"));
+        assert!(!blooms.contains_key("secret") && !blooms.contains_key("rank"));
+        if let Some(columns) = footer.filter_columns.as_ref() {
+            assert!(columns.iter().any(|c| c.name == "tag"));
+            assert!(!columns
+                .iter()
+                .any(|c| c.name == "secret" || c.name == "rank"));
+        }
+        let record = reader.doc_record_full(0).unwrap().unwrap();
+        let value = |name: &str| {
+            record
+                .fields
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.value.clone())
+        };
+        assert_eq!(value("secret").as_deref(), Some("hidden"));
+        assert_eq!(value("rank").as_deref(), Some("7"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Compaction hands vectors over apart from their blanked values; a
+    /// store-only vector field keeps its value inline instead of losing it.
+    #[test]
+    fn store_only_vector_supplied_apart_is_kept_inline() {
+        let analysis = AnalysisConfig {
+            unindexed: ["emb".to_string()].into(),
+            ..AnalysisConfig::default()
+        };
+        let dir = scratch("store-only-vector");
+        let mut writer = SegmentWriter::new(SegmentId("store-only-vector".into()), dir.clone())
+            .with_field_index(true)
+            .with_analysis(&analysis);
+        let mut blank = Field::vector("emb", Vec::new());
+        blank.value.clear();
+        writer.add_document_with_vectors(
+            DocumentId("0".into()),
+            vec![Field::text("body", "words"), blank],
+            vec![(1, vec![0.5, 0.25])],
+        );
+        writer.finalize(Bm25Params::default()).unwrap();
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        let record = reader.doc_record_full(0).unwrap().unwrap();
+        let emb = record.fields.iter().find(|f| f.name == "emb").unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<f32>>(&emb.value).unwrap(),
+            vec![0.5, 0.25]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn v7_review_cache_charge_counts_allocated_positions() {
         let dir = scratch("positions-cache-charge");
@@ -19295,11 +19988,19 @@ mod global_rescore_tests {
         let fetched = reader.knn_exact_scores_fetching("emb", &query, &seqs, Some(&fetch));
         assert!(fetched.ranged);
         assert_eq!(fetched.unavailable, 0, "{:?}", fetched.reason);
-        assert_eq!(fetched.ranged_spans, seqs.len());
+        // Only the field's bytes, as the merged runs of nearby documents
+        // (the same ranges exact filtered kNN fetches), in one call.
+        let runs = reader
+            .local_doc_vectors()
+            .unwrap()
+            .field_vector_ranges("emb", &seqs)
+            .len();
+        assert!(runs >= 1 && runs <= seqs.len());
+        assert_eq!(fetched.ranged_spans, runs);
         assert_eq!(
             *calls.lock().unwrap(),
-            vec![(DOC_VECTORS_FILE.to_string(), seqs.len())],
-            "one fetch call for every missing span"
+            vec![(DOC_VECTORS_FILE.to_string(), runs)],
+            "one fetch call for every missing run"
         );
         for (doc_seq, score) in &fetched.scores {
             let want = cosine(&query, &vectors[*doc_seq as usize]);
@@ -19913,8 +20614,9 @@ mod rabitq_duplicate_cluster_tests {
     /// estimates as `VectorPosting::for_each_similarity` emits them, the
     /// shortlist of `rescore_probed_shortlist` (floor `k * 4`, bound
     /// shortlist at the code's epsilon0, cap x8), exact rescore, top `k`.
-    /// `floor`: `KOSHA_KNN_RABITQ_RESCORE_MIN` (0: the rule alone).
-    fn probe(q: &[f32], docs: &[Vec<f32>], estimator: RaBitQEstimator, floor: usize) -> Vec<u32> {
+    /// `dedup`: the engine's [`rescore_shortlist`]; `false` is the rule
+    /// before it, where every copy of a block takes a slot.
+    fn probe(q: &[f32], docs: &[Vec<f32>], estimator: RaBitQEstimator, dedup: bool) -> Vec<u32> {
         let rotation = RaBitQRotation::new(DIM);
         let mut centroid = vec![0f32; DIM];
         docs.iter()
@@ -19930,8 +20632,13 @@ mod rabitq_duplicate_cluster_tests {
             scored.push((id as u32, sim.clamp(-1.0, 1.0) as f64));
             errors.push(err);
         }
-        let limit = floored_shortlist_len(&scored, &errors, K, K * 4, true, floor);
-        let exact: Vec<(u32, f64)> = top_k_by_score(scored, limit)
+        let shortlist = if dedup {
+            rescore_shortlist(scored, &errors, K, K * 4, true)
+        } else {
+            let limit = exact_shortlist_len(&scored, &errors, K, K * 4, true);
+            top_k_by_score(scored, limit)
+        };
+        let exact: Vec<(u32, f64)> = shortlist
             .into_iter()
             .map(|(id, _)| {
                 (
@@ -19950,12 +20657,17 @@ mod rabitq_duplicate_cluster_tests {
     #[test]
     #[ignore]
     fn duplicate_block_miss_rate_by_estimator() {
-        let (mut l_only, mut p_only, mut both, mut n) = (0, 0, 0, 0);
+        let (mut l_only, mut p_only, mut both, mut n, mut dedup_misses) = (0, 0, 0, 0, 0);
         for h in 1000..1100u64 {
             for l in 5000..5060u64 {
                 let (q, docs) = posting(h, l, 20, 48);
-                let lm = !tenth_is_high(&probe(&q, &docs, RaBitQEstimator::Lut, 0), 20);
-                let pm = !tenth_is_high(&probe(&q, &docs, RaBitQEstimator::Popcount4, 0), 20);
+                let lm = !tenth_is_high(&probe(&q, &docs, RaBitQEstimator::Lut, false), 20);
+                let pm = !tenth_is_high(&probe(&q, &docs, RaBitQEstimator::Popcount4, false), 20);
+                for e in [RaBitQEstimator::Lut, RaBitQEstimator::Popcount4] {
+                    if !tenth_is_high(&probe(&q, &docs, e, true), 20) {
+                        dedup_misses += 1;
+                    }
+                }
                 n += 1;
                 match (lm, pm) {
                     (true, true) => {
@@ -19970,7 +20682,10 @@ mod rabitq_duplicate_cluster_tests {
                 }
             }
         }
-        println!("n={n} both={both} lut_only={l_only} pop_only={p_only}");
+        println!(
+            "n={n} both={both} lut_only={l_only} pop_only={p_only} \
+             duplicate_aware_misses={dedup_misses}"
+        );
     }
 
     /// Whether the 10th hit is a copy of the true 10th neighbour.
@@ -19978,54 +20693,254 @@ mod rabitq_duplicate_cluster_tests {
         ids.len() == K && (9..9 + high).contains(&(ids[9] as usize))
     }
 
-    /// What guards the tie is rescore depth, not the estimator.
+    /// A duplicate block is one slot in the rescore shortlist.
     ///
     /// The miss needs the low block's estimate to sit more than both
-    /// bounds above the high block's. The error comes from the 1-bit data
-    /// code, which both estimators share (Popcount4 only adds the query's
-    /// 4-bit rounding in quadrature, ~2% wider here), so they miss on
-    /// nearly the same inputs. Measured over 6,000 direction pairs of this
-    /// fixture (`h` 1000..1100 x `l` 5000..5060, 20 high / 48 low copies,
-    /// `duplicate_block_miss_rate_by_estimator`): LUT misses 24, Popcount4
-    /// 23; 15 both, 9 only LUT, 8 only Popcount4. The pair below is one
-    /// both miss. That Popcount4 passed `knn-085` in the
-    /// replay is one draw of this, not a property to rely on.
+    /// bounds above the high block's, with more copies than the shortlist
+    /// has slots. The error comes from the 1-bit data code, which both
+    /// estimators share (Popcount4 only adds the query's 4-bit rounding in
+    /// quadrature, ~2% wider here), so they miss on nearly the same inputs.
+    /// Measured over 6,000 direction pairs of this fixture (`h` 1000..1100
+    /// x `l` 5000..5060, 20 high / 48 low copies,
+    /// `duplicate_block_miss_rate_by_estimator`) with every copy taking a
+    /// slot: LUT misses 24, Popcount4 23 (15 both). With the duplicate-aware
+    /// shortlist: 0 under either. The pair below is one both missed.
     #[test]
-    fn duplicate_block_past_the_rescore_floor_needs_depth_not_an_estimator() {
+    fn duplicate_block_takes_one_rescore_slot_under_either_estimator() {
         let estimators = [RaBitQEstimator::Lut, RaBitQEstimator::Popcount4];
-        // Within the floor (9 + 20 + 20 <= k * 4 = 40): rescued either way.
+        // Within the floor (9 + 20 + 20 <= k * 4 = 40): found either way.
         let (q, docs) = posting(1021, 5041, 20, 20);
         for e in estimators {
-            assert!(tenth_is_high(&probe(&q, &docs, e, 0), 20), "{e:?}");
+            for dedup in [false, true] {
+                assert!(tenth_is_high(&probe(&q, &docs, e, dedup), 20), "{e:?}");
+            }
         }
-        // 48 copies of the over-estimated vector fill the shortlist past
-        // the floor, and the high block is outside both bounds: missed
-        // under the engine rule at epsilon0 1.9 by both estimators ...
+        // 48 copies of the over-estimated vector, past the floor, with the
+        // high block outside both bounds: missed by both estimators when
+        // every copy takes a slot ...
         let (q, docs) = posting(1021, 5041, 20, 48);
         for e in estimators {
-            let ids = probe(&q, &docs, e, 0);
+            let ids = probe(&q, &docs, e, false);
             assert!(!tenth_is_high(&ids, 20), "{e:?}: {ids:?}");
             assert!(
                 (9 + 20..9 + 20 + 48).contains(&(ids[9] as usize)),
                 "{e:?}: {ids:?}"
             );
         }
-        // ... and found under a rescore floor deeper than the block
-        // (`KOSHA_KNN_RABITQ_RESCORE_MIN=400`, past the rule's x8 cap).
+        // ... and found by both when the block takes one slot.
         for e in estimators {
-            assert!(tenth_is_high(&probe(&q, &docs, e, 400), 20), "{e:?}");
+            let ids = probe(&q, &docs, e, true);
+            assert!(tenth_is_high(&ids, 20), "{e:?}: {ids:?}");
         }
-        // The floor never shortens the rule's list, and leaves f32 alone.
-        let scored: Vec<(u32, f64)> = (0..1000).map(|i| (i, 1.0 - i as f64 * 1e-6)).collect();
-        let loose = vec![0.5f32; 1000];
+        // Without duplicates the shortlist is the old one; with them, a
+        // block is one slot of at most k copies, and the slots it frees go
+        // to the next distinct estimates.
+        let distinct: Vec<(u32, f64)> = (0..500).map(|i| (i, 0.9 - i as f64 * 1e-3)).collect();
+        let tight = vec![1e-4f32; 500];
+        let ids = |v: Vec<(u32, f64)>| v.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
         assert_eq!(
-            floored_shortlist_len(&scored, &loose, K, 40, true, 100),
-            320
+            ids(rescore_shortlist(distinct.clone(), &tight, K, 40, true)),
+            ids(top_k_by_score(distinct.clone(), 40))
         );
+        let mut dups = vec![(1000u32, 0.95f64); 100];
+        dups.iter_mut()
+            .enumerate()
+            .for_each(|(i, d)| d.0 += i as u32);
+        dups.extend(distinct);
+        let errors = vec![1e-4f32; 600];
+        // The rule counts the 100 copies (all within bound of the k-th):
+        // 100 slots, the block one of them.
+        let slots = exact_shortlist_len(&dups, &errors, K, 40, true);
+        assert_eq!(slots, 100);
+        let short = ids(rescore_shortlist(dups, &errors, K, 40, true));
         assert_eq!(
-            floored_shortlist_len(&scored, &loose, K, 40, true, 400),
-            400
+            short.len(),
+            K + slots - 1,
+            "k copies of the block + 99 distinct"
         );
-        assert_eq!(floored_shortlist_len(&scored, &[], K, 40, false, 400), 40);
+        assert_eq!(short[..K], (1000..1000 + K as u32).collect::<Vec<_>>()[..]);
+        assert_eq!(short[K..], (0..slots as u32 - 1).collect::<Vec<_>>()[..]);
+    }
+
+    /// A block far past the shortlist's x8 cap (1,000 copies over 320
+    /// slots), so the pool widens past its first pass.
+    #[test]
+    fn a_thousand_copy_block_is_one_slot_and_the_pool_widens() {
+        let mut dups: Vec<(u32, f64)> = (0..1000).map(|i| (10_000 + i, 0.95)).collect();
+        dups.extend((0..500).map(|i| (i, 0.9 - i as f64 * 1e-3)));
+        let errors = vec![1e-4f32; dups.len()];
+        let slots = exact_shortlist_len(&dups, &errors, K, 40, true);
+        assert_eq!(slots, 320, "the cap binds");
+        // First pass: 2 x 320 = 640 candidates, all copies of the block.
+        let short: Vec<u32> = rescore_shortlist(dups, &errors, K, 40, true)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(short.len(), K + 319);
+        assert!(short[..K].iter().all(|&id| id >= 10_000));
+        assert_eq!(short[K..], (0..319).collect::<Vec<_>>()[..]);
+    }
+
+    /// Engine level, on a written RaBitQ segment: 1,000 copies of a vector
+    /// 4e-5 below the true 10th neighbour (20 copies), searched with every
+    /// posting probed. The seed is the first whose on-disk codes put more
+    /// than the x8 cap (320) of candidates above every copy of the true
+    /// block by estimate, so a shortlist where each copy takes a slot
+    /// cannot reach it; the probe must still return it.
+    #[test]
+    fn written_segment_finds_the_true_tenth_under_a_block_past_the_cap() {
+        let (high, low) = (20usize, 1000usize);
+        let unit_q = unit(vector(42));
+        for l_seed in 5000..5040u64 {
+            let (q, docs) = posting(1021, l_seed, high, low);
+            let dir = std::env::temp_dir()
+                .join(format!("kosha-rabitq-dup-{}-{l_seed}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let mut w = SegmentWriter::new(SegmentId("dup".into()), dir.clone())
+                .with_vector_store_mode(VectorStoreMode::Sidecar)
+                .with_vector_quantization(
+                    VectorQuantizationConfig::default()
+                        .with_field("emb", VectorQuantization::RaBitQ),
+                );
+            for (i, d) in docs.iter().enumerate() {
+                w.add_document(
+                    DocumentId(format!("d{i:05}")),
+                    vec![Field::vector("emb", d.clone())],
+                );
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            // Estimates exactly as the probe makes them, from the files.
+            let idx = fs::read(dir.join("vector.idx")).unwrap();
+            let (dim, _, version) = parse_vector_idx_header(&idx).unwrap();
+            let postings =
+                parse_vector_offsets(&fs::read(dir.join("vector.offsets")).unwrap(), dim, version)
+                    .unwrap();
+            let query = rabitq_query_for(&unit_q);
+            let mut estimates = Vec::new();
+            for p in &postings {
+                let bytes = &idx[p.offset as usize..p.offset as usize + p.length as usize];
+                let VectorPosting::RaBitQ {
+                    code_bytes,
+                    ids,
+                    codes,
+                    bits,
+                } = decode_posting_entries(bytes, dim, version)
+                else {
+                    panic!("RaBitQ column");
+                };
+                let centroid_dot = kosha_vector_spfresh::dot(&unit_q, &p.centroid);
+                for (i, (&id, code)) in ids.iter().zip(&codes).enumerate() {
+                    let entry = &bits[i * code_bytes..(i + 1) * code_bytes];
+                    estimates.push((id as usize, query.estimate(code, entry, centroid_dot).0));
+                }
+            }
+            let is_high = |id: usize| (9..9 + high).contains(&id);
+            let best_high = estimates
+                .iter()
+                .filter(|(id, _)| is_high(*id))
+                .map(|(_, e)| *e)
+                .fold(f32::MIN, f32::max);
+            let above = estimates.iter().filter(|(_, e)| *e > best_high).count();
+            if above <= 320 {
+                fs::remove_dir_all(&dir).ok();
+                continue;
+            }
+            let reader = SegmentReader::open(dir.clone()).unwrap();
+            let (probe, scan) = with_knn_scan_stats(|| {
+                reader.knn_search_within_filtered("emb", &q, K, f32::MAX, usize::MAX, None)
+            });
+            let (hits, _) = probe.expect("lazy index").unwrap();
+            // Exact reads bounded by cause, whatever the duplication: one
+            // per slot (<= the x8 cap, 320) plus the other copies of the
+            // top-`k` groups (<= k * (k - 1)).
+            assert!(
+                scan.rescored > 0 && scan.rescored <= 320 + K * (K - 1),
+                "{}",
+                scan.rescored
+            );
+            let ids: Vec<usize> = hits.iter().map(|(id, _)| *id as usize).collect();
+            assert_eq!(ids[..9], (0..9).collect::<Vec<_>>()[..], "{ids:?}");
+            assert!(
+                is_high(ids[9]),
+                "{above} candidates above the true block: {ids:?}"
+            );
+            fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        panic!("no seed put the block above the true one past the cap");
+    }
+
+    /// A block of identical vectors straddling the `k`-th hit (exact ties)
+    /// returns the same ids on every search: the lowest ids of the block.
+    /// The exact scores pass through a hash map, whose iteration order
+    /// differs per map (`RandomState`); without an id tie-break the copies
+    /// kept at the cut followed it (#676 review).
+    #[test]
+    fn exact_ties_at_the_cut_return_the_same_ids_every_time() {
+        let q = unit(vector(42));
+        // 6 nearer documents, then 12 copies of the next neighbour: 4 of
+        // them make the top 10.
+        let mut docs: Vec<Vec<f32>> = (0..6)
+            .map(|i| at(&q, 0.95 - 0.01 * i as f32, 100 + i))
+            .collect();
+        docs.extend(std::iter::repeat_n(at(&q, 0.83, 500), 12));
+        for i in 0..200u64 {
+            docs.push(unit(vector(10_000 + i)));
+        }
+        let dir = std::env::temp_dir().join(format!("kosha-rabitq-ties-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut w = SegmentWriter::new(SegmentId("ties".into()), dir.clone())
+            .with_vector_store_mode(VectorStoreMode::Sidecar)
+            .with_vector_quantization(
+                VectorQuantizationConfig::default().with_field("emb", VectorQuantization::RaBitQ),
+            );
+        for (i, d) in docs.iter().enumerate() {
+            w.add_document(
+                DocumentId(format!("d{i:05}")),
+                vec![Field::vector("emb", d.clone())],
+            );
+        }
+        w.finalize(Bm25Params::default()).unwrap();
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        let search = || -> Vec<u32> {
+            reader
+                .knn_search_within_filtered("emb", &q, K, f32::MAX, usize::MAX, None)
+                .expect("lazy index")
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let first = search();
+        assert_eq!(
+            first,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+            "lowest ids of the block"
+        );
+        for _ in 0..32 {
+            assert_eq!(search(), first);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_store_with_quantization_is_a_config_conflict() {
+        let sidecar = VectorStoreMode::Sidecar;
+        let inline = VectorStoreMode::Inline;
+        let rabitq =
+            VectorQuantizationConfig::default().with_field("emb", VectorQuantization::RaBitQ);
+        let i8_default = VectorQuantizationConfig::all(VectorQuantization::I8);
+        let f32 = VectorQuantizationConfig::default();
+        assert!(vector_store_quantization_conflict_of(sidecar, &rabitq).is_none());
+        assert!(vector_store_quantization_conflict_of(inline, &f32).is_none());
+        let why = vector_store_quantization_conflict_of(inline, &rabitq).unwrap();
+        assert!(
+            why.contains("emb:rabitq") && why.contains("KOSHA_VECTOR_STORE=inline"),
+            "{why}"
+        );
+        assert!(vector_store_quantization_conflict_of(inline, &i8_default)
+            .unwrap()
+            .contains("default i8"));
     }
 }

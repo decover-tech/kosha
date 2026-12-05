@@ -661,7 +661,10 @@ class AsyncTransport(_BaseTransport):
                 started=started,
             )
             if sleep_ms is None:
-                logger.warning(
+                # A 4xx is the caller's to handle; see Transport.request.
+                level = logging.DEBUG if 400 <= error.status_code < 500 else logging.WARNING
+                logger.log(
+                    level,
                     "Kosha async request failed: %s %s → %s %s (attempts=%d)",
                     method, path, error.status_code, error.info or error.error, attempt,
                 )

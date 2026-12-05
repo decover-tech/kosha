@@ -40,6 +40,9 @@ pub use api_key_store::{
 };
 
 #[cfg(feature = "postgres")]
+pub mod pg_pool;
+
+#[cfg(feature = "postgres")]
 mod postgres;
 
 #[cfg(feature = "postgres")]
@@ -80,6 +83,9 @@ pub struct Controller {
     /// Rows are never removed: a released lease only expires, keeping its
     /// token for the next holder to exceed.
     writer_leases: HashMap<NamespaceId, WriterLease>,
+    /// Live ingest members (sharding v2 P2-1), the in-memory twin of
+    /// `kosha.ingest_members`.
+    ingest_members: HashMap<String, (kosha_core::IngestMember, Instant)>,
     /// Deletion records (#347), the in-memory twin of
     /// `kosha.deletion_records`.
     deletions: deletion::DeletionLog,
@@ -91,6 +97,7 @@ pub struct Controller {
 #[derive(Debug, Clone)]
 struct WriterLease {
     holder: String,
+    holder_address: Option<String>,
     token: u64,
     expires_at: Instant,
 }
@@ -106,6 +113,7 @@ impl Controller {
             namespaces: Vec::new(),
             retired: HashMap::new(),
             writer_leases: HashMap::new(),
+            ingest_members: HashMap::new(),
             deletions: deletion::DeletionLog::default(),
             exports: export::ExportLog::default(),
         }
@@ -286,15 +294,30 @@ impl Controller {
         holder: &str,
         ttl: Duration,
     ) -> Option<u64> {
+        self.acquire_writer_lease_with_address(id, holder, None, ttl)
+    }
+
+    /// See [`ControlStore::acquire_writer_lease_with_address`].
+    pub fn acquire_writer_lease_with_address(
+        &mut self,
+        id: &NamespaceId,
+        holder: &str,
+        holder_address: Option<&str>,
+        ttl: Duration,
+    ) -> Option<u64> {
         let now = Instant::now();
         match self.writer_leases.get_mut(id) {
             Some(lease) if lease.holder == holder => {
                 lease.expires_at = now + ttl;
+                if holder_address.is_some() {
+                    lease.holder_address = holder_address.map(str::to_owned);
+                }
                 Some(lease.token)
             }
             Some(lease) if lease.expires_at > now => None,
             Some(lease) => {
                 lease.holder = holder.to_owned();
+                lease.holder_address = holder_address.map(str::to_owned);
                 lease.token += 1;
                 lease.expires_at = now + ttl;
                 Some(lease.token)
@@ -304,6 +327,7 @@ impl Controller {
                     id.clone(),
                     WriterLease {
                         holder: holder.to_owned(),
+                        holder_address: holder_address.map(str::to_owned),
                         token: 1,
                         expires_at: now + ttl,
                     },
@@ -311,6 +335,43 @@ impl Controller {
                 Some(1)
             }
         }
+    }
+
+    /// See [`ControlStore::writer_lease_info`].
+    pub fn writer_lease_info(&self, id: &NamespaceId) -> Option<kosha_core::WriterLeaseInfo> {
+        let now = Instant::now();
+        let lease = self.writer_leases.get(id)?;
+        (lease.expires_at > now).then(|| kosha_core::WriterLeaseInfo {
+            holder: lease.holder.clone(),
+            holder_address: lease.holder_address.clone(),
+            token: lease.token,
+        })
+    }
+
+    /// See [`ControlStore::heartbeat_ingest_member`].
+    pub fn heartbeat_ingest_member(&mut self, member: &kosha_core::IngestMember, ttl: Duration) {
+        self.ingest_members.insert(
+            member.member_id.clone(),
+            (member.clone(), Instant::now() + ttl),
+        );
+    }
+
+    /// See [`ControlStore::list_live_ingest_members`].
+    pub fn list_live_ingest_members(&self) -> Vec<kosha_core::IngestMember> {
+        let now = Instant::now();
+        let mut live: Vec<kosha_core::IngestMember> = self
+            .ingest_members
+            .values()
+            .filter(|(_, exp)| *exp > now)
+            .map(|(m, _)| m.clone())
+            .collect();
+        live.sort_by(|a, b| a.member_id.cmp(&b.member_id));
+        live
+    }
+
+    /// See [`ControlStore::remove_ingest_member`].
+    pub fn remove_ingest_member(&mut self, member_id: &str) {
+        self.ingest_members.remove(member_id);
     }
 
     /// See [`ControlStore::renew_writer_lease`].
@@ -364,6 +425,71 @@ impl Controller {
         self.compare_and_swap_manifest(id, expected_version, new_manifest)
     }
 
+    /// See [`ControlStore::compare_and_swap_manifests_batch`].
+    /// Validates every op's fencing token and expected version before mutating
+    /// any row, guaranteeing all-or-nothing atomicity.
+    pub fn compare_and_swap_manifests_batch(
+        &mut self,
+        ops: Vec<kosha_core::ManifestCasOp>,
+    ) -> Result<(), KoshaError> {
+        let mut seen = std::collections::HashSet::with_capacity(ops.len());
+        for op in &ops {
+            if !seen.insert(&op.namespace) {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "duplicate namespace '{}' in batch manifest CAS",
+                    op.namespace.0
+                )));
+            }
+            if let (Some(token), Some(current)) = (op.token, self.writer_lease_token(&op.namespace))
+            {
+                if token != current {
+                    return Err(KoshaError::Fenced {
+                        namespace: op.namespace.clone(),
+                        token,
+                        current,
+                    });
+                }
+            }
+            match self.manifests.get(&op.namespace) {
+                Some(current) => {
+                    if current.same_contents(&op.new_manifest) {
+                        continue;
+                    }
+                    if current.version != op.expected_version
+                        || op.new_manifest.version <= op.expected_version
+                    {
+                        return Err(KoshaError::ManifestConflict {
+                            namespace: op.namespace.clone(),
+                            expected: op.expected_version,
+                            actual: Some(current.version),
+                        });
+                    }
+                }
+                None => {
+                    let initial = self.initial_version(&op.namespace);
+                    if op.expected_version != initial || op.new_manifest.version <= initial {
+                        return Err(KoshaError::ManifestConflict {
+                            namespace: op.namespace.clone(),
+                            expected: op.expected_version,
+                            actual: (initial > 0).then_some(initial),
+                        });
+                    }
+                }
+            }
+        }
+        for op in ops {
+            if !self.manifests.contains_key(&op.namespace) {
+                self.ensure_namespace(op.namespace.clone());
+            }
+            if let Some(current) = self.manifests.get_mut(&op.namespace) {
+                if !current.same_contents(&op.new_manifest) {
+                    *current = op.new_manifest;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Remove a namespace and its manifest; `None` if it did not exist.
     pub fn remove_namespace(&mut self, id: &NamespaceId) -> Option<Manifest> {
         let at = self.namespaces.iter().position(|ns| ns == id)?;
@@ -377,10 +503,12 @@ impl Controller {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             branch: None,
             retired: Default::default(),
             shards: Default::default(),
+            ..Default::default()
         }))
     }
 
@@ -549,6 +677,36 @@ impl ControlStore for Controller {
     ) -> Result<Option<u64>, KoshaError> {
         Ok(self.acquire_writer_lease(id, holder, ttl))
     }
+    fn acquire_writer_lease_with_address(
+        &mut self,
+        id: &NamespaceId,
+        holder: &str,
+        holder_address: Option<&str>,
+        ttl: Duration,
+    ) -> Result<Option<u64>, KoshaError> {
+        Ok(self.acquire_writer_lease_with_address(id, holder, holder_address, ttl))
+    }
+    fn writer_lease_info(
+        &self,
+        id: &NamespaceId,
+    ) -> Result<Option<kosha_core::WriterLeaseInfo>, KoshaError> {
+        Ok(self.writer_lease_info(id))
+    }
+    fn heartbeat_ingest_member(
+        &mut self,
+        member: &kosha_core::IngestMember,
+        ttl: Duration,
+    ) -> Result<(), KoshaError> {
+        self.heartbeat_ingest_member(member, ttl);
+        Ok(())
+    }
+    fn list_live_ingest_members(&self) -> Result<Vec<kosha_core::IngestMember>, KoshaError> {
+        Ok(self.list_live_ingest_members())
+    }
+    fn remove_ingest_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+        self.remove_ingest_member(member_id);
+        Ok(())
+    }
     fn renew_writer_lease(
         &mut self,
         id: &NamespaceId,
@@ -575,6 +733,12 @@ impl ControlStore for Controller {
         token: Option<u64>,
     ) -> Result<(), KoshaError> {
         self.compare_and_swap_manifest_fenced(id, expected_version, new_manifest, token)
+    }
+    fn compare_and_swap_manifests_batch(
+        &mut self,
+        ops: Vec<kosha_core::ManifestCasOp>,
+    ) -> Result<(), KoshaError> {
+        self.compare_and_swap_manifests_batch(ops)
     }
 }
 
@@ -821,10 +985,12 @@ mod tests {
             wal_origin: Some("writer-a".into()),
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         ctrl.compare_and_swap_manifest(&ns, 0, candidate.clone())
             .unwrap();
@@ -991,10 +1157,12 @@ mod tests {
                 wal_origin: None,
                 tombstones: Default::default(),
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 branch: None,
                 schema: None,
                 retired: Default::default(),
                 shards: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1014,10 +1182,12 @@ mod tests {
                 wal_origin: None,
                 tombstones: Default::default(),
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 branch: None,
                 schema: None,
                 retired: Default::default(),
                 shards: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1046,10 +1216,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
 
         // CAS with version 0 → should succeed (initial version is 0).
@@ -1070,11 +1242,201 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         assert!(ctrl.compare_and_swap_manifest(&ns, 0, manifest_v2).is_err());
+    }
+
+    #[test]
+    fn acquire_records_holder_address() {
+        let mut ctrl = Controller::new();
+        let ns = NamespaceId("acme/big/_shard-0000".into());
+
+        let token = ctrl
+            .acquire_writer_lease_with_address(
+                &ns,
+                "ingest-0/1",
+                Some("http://10.0.0.10:8080"),
+                Duration::from_secs(30),
+            )
+            .expect("lease granted");
+        assert_eq!(token, 1);
+
+        let info = ctrl.writer_lease_info(&ns).expect("live lease info");
+        assert_eq!(info.holder, "ingest-0/1");
+        assert_eq!(
+            info.holder_address.as_deref(),
+            Some("http://10.0.0.10:8080")
+        );
+        assert_eq!(info.token, 1);
+
+        // Another holder cannot steal while live.
+        assert_eq!(
+            ctrl.acquire_writer_lease_with_address(
+                &ns,
+                "ingest-1/2",
+                Some("http://10.0.0.11:8080"),
+                Duration::from_secs(30),
+            ),
+            None
+        );
+
+        // Release expires the lease; takeover records the new holder's address
+        // and raises the fencing token.
+        ctrl.release_writer_lease(&ns, "ingest-0/1", token);
+        assert_eq!(ctrl.writer_lease_info(&ns), None);
+
+        let token2 = ctrl
+            .acquire_writer_lease_with_address(
+                &ns,
+                "ingest-1/2",
+                Some("http://10.0.0.11:8080"),
+                Duration::from_secs(30),
+            )
+            .expect("takeover succeeds");
+        assert_eq!(token2, 2);
+        let info2 = ctrl.writer_lease_info(&ns).expect("new holder info");
+        assert_eq!(info2.holder, "ingest-1/2");
+        assert_eq!(
+            info2.holder_address.as_deref(),
+            Some("http://10.0.0.11:8080")
+        );
+        assert_eq!(info2.token, 2);
+    }
+
+    #[test]
+    fn members_expire_after_ttl() {
+        let mut ctrl = Controller::new();
+        let m0 = kosha_core::IngestMember {
+            member_id: "kosha-ingest-0".into(),
+            address: "http://10.0.0.10:8080".into(),
+            wal_writer_id: Some("kosha-ingest-0".into()),
+        };
+        let m1 = kosha_core::IngestMember {
+            member_id: "kosha-ingest-1".into(),
+            address: "http://10.0.0.11:8080".into(),
+            wal_writer_id: Some("kosha-ingest-1".into()),
+        };
+        ctrl.heartbeat_ingest_member(&m0, Duration::from_millis(30));
+        ctrl.heartbeat_ingest_member(&m1, Duration::from_secs(30));
+        assert_eq!(
+            ctrl.list_live_ingest_members(),
+            vec![m0.clone(), m1.clone()]
+        );
+
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(ctrl.list_live_ingest_members(), vec![m1.clone()]);
+
+        ctrl.remove_ingest_member(&m1.member_id);
+        assert!(ctrl.list_live_ingest_members().is_empty());
+    }
+
+    #[test]
+    fn multi_row_commit_is_all_or_nothing() {
+        let mut ctrl = Controller::new();
+        let root = NamespaceId("acme/split".into());
+        let s0 = NamespaceId("acme/split/_shard-0000".into());
+        let s1 = NamespaceId("acme/split/_shard-0001".into());
+        ctrl.create_namespace(root.clone()).unwrap();
+        ctrl.compare_and_swap_manifest(&root, 0, manifest_at(1, "seg-orig"))
+            .unwrap();
+        let tok = ctrl
+            .acquire_writer_lease(&root, "pod-0", Duration::from_secs(30))
+            .unwrap();
+
+        // Batch where op 2 has a conflicting expected version: op 0 (root) and
+        // op 1 (s0) MUST remain completely untouched!
+        ctrl.create_namespace(s1.clone()).unwrap();
+        ctrl.compare_and_swap_manifest(&s1, 0, manifest_at(2, "seg-other"))
+            .unwrap();
+
+        let mut new_root = Manifest::empty(2);
+        new_root.shards = Some(2);
+        let err = ctrl
+            .compare_and_swap_manifests_batch(vec![
+                kosha_core::ManifestCasOp {
+                    namespace: root.clone(),
+                    expected_version: 1,
+                    new_manifest: new_root.clone(),
+                    token: Some(tok),
+                },
+                kosha_core::ManifestCasOp {
+                    namespace: s0.clone(),
+                    expected_version: 0,
+                    new_manifest: manifest_at(1, "seg-orig"),
+                    token: None,
+                },
+                kosha_core::ManifestCasOp {
+                    namespace: s1.clone(),
+                    expected_version: 0, // conflicts with actual version 2
+                    new_manifest: manifest_at(1, "seg-orig"),
+                    token: None,
+                },
+            ])
+            .expect_err("conflicting third op must fail the whole batch");
+        assert!(
+            matches!(err, KoshaError::ManifestConflict { .. }),
+            "{err:?}"
+        );
+        assert_eq!(ctrl.manifest(&root).unwrap().version, 1);
+        assert_eq!(ctrl.manifest(&root).unwrap().shards, None);
+        assert!(
+            ctrl.manifest(&s0).is_none(),
+            "op 1 must not have created s0 when op 2 conflicted"
+        );
+        assert_eq!(ctrl.manifest(&s1).unwrap().version, 2);
+
+        // Batch with a stale fencing token on root must also leave every row untouched.
+        let err = ctrl
+            .compare_and_swap_manifests_batch(vec![
+                kosha_core::ManifestCasOp {
+                    namespace: s0.clone(),
+                    expected_version: 0,
+                    new_manifest: manifest_at(1, "seg-orig"),
+                    token: None,
+                },
+                kosha_core::ManifestCasOp {
+                    namespace: root.clone(),
+                    expected_version: 1,
+                    new_manifest: new_root.clone(),
+                    token: Some(tok + 99),
+                },
+            ])
+            .expect_err("fenced op must fail the whole batch");
+        assert!(matches!(err, KoshaError::Fenced { .. }), "{err:?}");
+        assert!(ctrl.manifest(&s0).is_none());
+        assert_eq!(ctrl.manifest(&root).unwrap().version, 1);
+
+        // Valid batch commits all rows atomically.
+        ctrl.compare_and_swap_manifests_batch(vec![
+            kosha_core::ManifestCasOp {
+                namespace: root.clone(),
+                expected_version: 1,
+                new_manifest: new_root,
+                token: Some(tok),
+            },
+            kosha_core::ManifestCasOp {
+                namespace: s0.clone(),
+                expected_version: 0,
+                new_manifest: manifest_at(1, "seg-orig"),
+                token: None,
+            },
+            kosha_core::ManifestCasOp {
+                namespace: s1.clone(),
+                expected_version: 2,
+                new_manifest: manifest_at(3, "seg-orig"),
+                token: None,
+            },
+        ])
+        .unwrap();
+        assert_eq!(ctrl.manifest(&root).unwrap().version, 2);
+        assert_eq!(ctrl.manifest(&root).unwrap().shards, Some(2));
+        assert_eq!(ctrl.manifest(&s0).unwrap().version, 1);
+        assert_eq!(ctrl.manifest(&s1).unwrap().version, 3);
     }
 }

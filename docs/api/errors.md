@@ -36,6 +36,7 @@ Every response, success or error, carries `X-Request-Id` and `Kosha-Api-Version`
 | `unauthenticated` | 401 | no | No API key, or an unknown one. The response carries `WWW-Authenticate`. |
 | `payment_required` | 402 | no | Billing (#349) refuses this operation for the tenant's account standing. |
 | `permission_denied` | 403 | no | The key may not do this: the admin or internal credential is required, or a scoped key lacks the scope or namespace. |
+| `ip_not_allowed` | 403 | no | The client address is outside the tenant's or the API key's IP allowlist (`/v1/admin/tenants/{tenant}/ip-allowlist`, `/v1/admin/api-keys/{key_id}/ip-allowlist`). |
 | `namespace_quota_exceeded` | 403 | no | The tenant is at its namespace quota. |
 | `doc_quota_exceeded` | 403 | no | The namespace is at its document quota. |
 | `vector_dims_exceeded` | 403 | no | A vector is wider than the tenant's limit. |
@@ -45,7 +46,7 @@ Every response, success or error, carries `X-Request-Id` and `Kosha-Api-Version`
 | `request_timeout` | 408 | yes | The request body did not arrive in time. |
 | `already_exists` | 409 | no | The namespace (or other named thing) already exists. |
 | `conflict` | 409 | no | A precondition does not hold, e.g. deleting a namespace that is not a branch. |
-| `write_conflict` | 409 | yes | A concurrent writer published first. Retrying the identical request is safe. |
+| `write_conflict` | 409 | yes | A concurrent writer published first (`details.reason`: segment_retired when a compaction replaced a segment the write read). Retrying the identical request is safe. |
 | `legacy_route_disabled` | 410 | no | An unversioned legacy route that is off for this tenant. `details.replacement` names the /v1 route. |
 | `payload_too_large` | 413 | no | The body exceeds the pod limit (`details.scope: "pod"`) or the tenant's (`"tenant"`). |
 | `tenant_qps_exceeded` | 429 | yes | The tenant's query rate limit. |
@@ -56,4 +57,13 @@ Every response, success or error, carries `X-Request-Id` and `Kosha-Api-Version`
 | `internal` | 500 | no | An unexpected server error. Quote `request_id` when reporting it. |
 | `not_implemented` | 501 | no | This server was built or configured without the feature (an embedding provider, s3, postgres). |
 | `upstream_error` | 502 | yes | A provider the server called (embedding, rerank) failed. |
-| `unavailable` | 503 | yes | A dependency is unavailable (`details.reason`: control_store, hydration_failed, writer_lease, ingest_unreachable, ...). |
+| `unavailable` | 503 | yes | A dependency is unavailable (`details.reason`: control_store, hydration_failed, object_store, writer_lease, ingest_unreachable, ...). |
+
+## Object-store failures on writes
+
+A transient object-store failure (throttling, a 5xx, a timeout, a dropped connection) is `unavailable` with `details.reason: "object_store"`. On a write route (index, replace, update) `details.outcome` says what happened to the write:
+
+| `outcome` | meaning | `retryable` |
+|---|---|---|
+| `not_applied` | Nothing of the write took effect: the store refused every attempt before acting on it (429, or a throttling code such as `503 SlowDown`), or the request failed before anything was written (a condition or update lookup). | yes |
+| `unknown` | The write may have taken effect: an attempt timed out, lost its connection or got a 5xx without a throttling code (a bare 503 included), the records were already durable in the write-ahead log when a later step failed, or another shard of a sharded write applied its part. | yes for plain upserts, deletes, `doc` merges and `lte`/`eq` conditional writes (a replay converges); no for a scripted update or a `{"not_exists": true}` or `lt` conditional write, whose replay finds the landed document and is not harmless |

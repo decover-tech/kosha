@@ -22,6 +22,8 @@ enum Filter {
     Lowercase,
     Stop(HashSet<String>),
     Stem(rust_stemmers::Stemmer),
+    AsciiFolding,
+    MaxLength(usize),
 }
 
 impl std::fmt::Debug for Analyzer {
@@ -32,6 +34,33 @@ impl std::fmt::Debug for Analyzer {
     }
 }
 
+/// The Snowball algorithm a footer's `Stem { language }` names. A name this
+/// binary does not know came from a newer one; English is still the best
+/// available reading of it (and was the only stemmer before G14).
+fn stem_algorithm(language: &str) -> rust_stemmers::Algorithm {
+    use rust_stemmers::Algorithm as A;
+    match language {
+        "arabic" => A::Arabic,
+        "danish" => A::Danish,
+        "dutch" => A::Dutch,
+        "finnish" => A::Finnish,
+        "french" => A::French,
+        "german" => A::German,
+        "greek" => A::Greek,
+        "hungarian" => A::Hungarian,
+        "italian" => A::Italian,
+        "norwegian" => A::Norwegian,
+        "portuguese" => A::Portuguese,
+        "romanian" => A::Romanian,
+        "russian" => A::Russian,
+        "spanish" => A::Spanish,
+        "swedish" => A::Swedish,
+        "tamil" => A::Tamil,
+        "turkish" => A::Turkish,
+        _ => A::English,
+    }
+}
+
 impl Analyzer {
     pub fn new(spec: &AnalyzerSpec) -> Self {
         let filters = spec
@@ -39,13 +68,12 @@ impl Analyzer {
             .iter()
             .map(|filter| match filter {
                 TokenFilterSpec::Lowercase => Filter::Lowercase,
+                TokenFilterSpec::AsciiFolding => Filter::AsciiFolding,
                 TokenFilterSpec::Stop { words } => Filter::Stop(words.iter().cloned().collect()),
-                // `AnalyzerSpec::resolve` only produces `english`; a footer
-                // naming anything else came from a newer binary, and
-                // English is still the best available reading of it.
-                TokenFilterSpec::Stem { .. } => Filter::Stem(rust_stemmers::Stemmer::create(
-                    rust_stemmers::Algorithm::English,
-                )),
+                TokenFilterSpec::Stem { language } => {
+                    Filter::Stem(rust_stemmers::Stemmer::create(stem_algorithm(language)))
+                }
+                TokenFilterSpec::Length { max } => Filter::MaxLength(*max as usize),
             })
             .collect();
         Self {
@@ -93,8 +121,26 @@ impl Analyzer {
                     emit(text, 0);
                 }
             }
+            TokenizerKind::PathHierarchy => {
+                for (i, _) in text.match_indices('/').filter(|&(i, _)| i > 0) {
+                    emit(&text[..i], 0);
+                }
+                if !text.is_empty() {
+                    emit(text, 0);
+                }
+            }
+            TokenizerKind::Cjk => {
+                for (position, token) in cjk_tokens(text).iter().enumerate() {
+                    emit(token, position as u32);
+                }
+            }
         }
         out
+    }
+
+    /// Whether the chain lower-cases its tokens.
+    pub fn lowercases(&self) -> bool {
+        self.filters.iter().any(|f| matches!(f, Filter::Lowercase))
     }
 
     pub fn analyze(&self, text: &str) -> Vec<String> {
@@ -130,6 +176,16 @@ impl Analyzer {
                         token = Cow::Owned(stemmed);
                     }
                 }
+                Filter::AsciiFolding => {
+                    if !token.is_ascii() {
+                        token = Cow::Owned(ascii_fold(&token));
+                    }
+                }
+                Filter::MaxLength(max) => {
+                    if token.len() > *max && token.chars().count() > *max {
+                        return None;
+                    }
+                }
             }
             if token.is_empty() {
                 return None;
@@ -137,6 +193,71 @@ impl Analyzer {
         }
         Some(token.into_owned())
     }
+}
+
+/// `asciifolding`: letters that don't decompose to ASCII get an explicit
+/// mapping; everything else is NFKD-decomposed with its combining marks
+/// dropped, kept only when that leaves ASCII (so Greek, Cyrillic and CJK
+/// letters are unchanged, as in Lucene).
+pub(crate) fn ascii_fold(token: &str) -> String {
+    use unicode_normalization::char::{decompose_compatible, is_combining_mark};
+    let mut out = String::with_capacity(token.len());
+    for c in token.chars() {
+        if c.is_ascii() {
+            out.push(c);
+            continue;
+        }
+        // A decomposed accent on a Latin letter (`e` + U+0301) folds like
+        // its precomposed form (`é`); marks on other scripts (Devanagari
+        // vowel signs) are part of the word and stay.
+        if is_combining_mark(c) && out.chars().last().is_some_and(|p| p.is_ascii_alphabetic()) {
+            continue;
+        }
+        let mapped = match c {
+            'ß' => "ss",
+            'ẞ' => "SS",
+            'æ' | 'ǽ' | 'ǣ' => "ae",
+            'Æ' | 'Ǽ' | 'Ǣ' => "AE",
+            'œ' => "oe",
+            'Œ' => "OE",
+            'ø' | 'ǿ' => "o",
+            'Ø' | 'Ǿ' => "O",
+            'đ' | 'ð' => "d",
+            'Đ' | 'Ð' => "D",
+            'ł' => "l",
+            'Ł' => "L",
+            'þ' => "th",
+            'Þ' => "TH",
+            'ı' => "i",
+            'ħ' => "h",
+            'Ħ' => "H",
+            'ŧ' => "t",
+            'Ŧ' => "T",
+            'ŋ' => "n",
+            'Ŋ' => "N",
+            'ĸ' => "q",
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' => "'",
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' => "\"",
+            '\u{2010}'..='\u{2015}' => "-",
+            _ => "",
+        };
+        if !mapped.is_empty() {
+            out.push_str(mapped);
+            continue;
+        }
+        let mut base = String::new();
+        decompose_compatible(c, |d| {
+            if !is_combining_mark(d) {
+                base.push(d);
+            }
+        });
+        if !base.is_empty() && base.is_ascii() {
+            out.push_str(&base);
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Legacy (`standard@1`) words: whitespace split, ASCII punctuation
@@ -210,6 +331,81 @@ where
 }
 
 /// The reference implementation [`unicode_words`] must agree with.
+/// Han, Hiragana, Katakana and Hangul: the scripts `cjk` bigrams.
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x11FF       // Hangul Jamo
+        | 0x3005..=0x3007     // 々 〆 〇
+        | 0x3040..=0x30FF     // Hiragana, Katakana
+        | 0x3130..=0x318F     // Hangul compatibility Jamo
+        | 0x31F0..=0x31FF     // Katakana phonetic extensions
+        | 0x3400..=0x4DBF     // CJK extension A
+        | 0x4E00..=0x9FFF     // CJK unified ideographs
+        | 0xAC00..=0xD7AF     // Hangul syllables
+        | 0xF900..=0xFAFF     // CJK compatibility ideographs
+        | 0xFF66..=0xFF9F     // Halfwidth Katakana
+        | 0x20000..=0x3134F) // CJK extensions B-G
+}
+
+/// The `cjk` tokenizer: UAX #29 words, except that each run of adjacent
+/// CJK words becomes overlapping character bigrams (a one-character run
+/// stays a unigram).
+fn cjk_tokens(text: &str) -> Vec<String> {
+    fn flush(run: &mut Vec<char>, out: &mut Vec<String>) {
+        match run.len() {
+            0 => {}
+            1 => out.push(run[0].to_string()),
+            _ => out.extend(run.windows(2).map(|w| w.iter().collect())),
+        }
+        run.clear();
+    }
+    let mut out = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+    let mut run_end = 0;
+    let base = text.as_ptr() as usize;
+    // `standard@2` words, each cut further where it switches between CJK
+    // and other characters (`서울2026` is `서울` then `2026`).
+    for word in unicode_words(text) {
+        let word_start = word.as_ptr() as usize - base;
+        let mut at = word_start;
+        let mut rest = word;
+        while let Some(first) = rest.chars().next() {
+            let cjk = is_cjk(first);
+            let len = rest
+                .char_indices()
+                .find(|&(_, c)| is_cjk(c) != cjk)
+                .map_or(rest.len(), |(i, _)| i);
+            let (piece, tail) = rest.split_at(len);
+            if cjk {
+                if at != run_end {
+                    flush(&mut run, &mut out);
+                }
+                run.extend(piece.chars());
+                run_end = at + len;
+            } else {
+                flush(&mut run, &mut out);
+                // A UAX #29 mid-word mark (`서울’Jazz`) is left at a CJK
+                // cut; the word's own edges (`_status`) are kept.
+                let mark = |c: char| !c.is_alphanumeric();
+                let mut piece = piece;
+                if at != word_start {
+                    piece = piece.trim_start_matches(mark);
+                }
+                if !tail.is_empty() {
+                    piece = piece.trim_end_matches(mark);
+                }
+                if !piece.is_empty() {
+                    out.push(piece.to_string());
+                }
+            }
+            at += len;
+            rest = tail;
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
 #[cfg(test)]
 fn unicode_words_reference(text: &str) -> impl Iterator<Item = &str> {
     text.unicode_words().flat_map(split_interior_separators)
@@ -334,6 +530,46 @@ mod tests {
         Analyzer::new(&spec(names)).analyze(text)
     }
 
+    #[test]
+    fn asciifolding_drops_decomposed_accents() {
+        assert_eq!(ascii_fold("cafe\u{301}"), "cafe");
+        assert_eq!(ascii_fold("Mu\u{308}ller"), "Muller");
+        assert_eq!(ascii_fold("\u{3b1}\u{301}"), "\u{3b1}\u{301}");
+        assert_eq!(ascii_fold("o\u{301}\u{323}"), "o");
+        // Devanagari vowel signs are combining marks but not accents.
+        assert_ne!(ascii_fold("दिन"), ascii_fold("दीन"));
+        assert_eq!(ascii_fold("दिन"), "दिन");
+    }
+
+    #[test]
+    fn asciifolding_folds_to_ascii() {
+        let chain = ["standard@2", "lowercase", "asciifolding"];
+        assert_eq!(
+            tokens(
+                &chain,
+                "Café Müller naïve Ångström Straße Æon ﬁle Øresund Łódź"
+            ),
+            ["cafe", "muller", "naive", "angstrom", "strasse", "aeon", "file", "oresund", "lodz"]
+        );
+        // Plain ASCII and letters with no ASCII form are unchanged.
+        assert_eq!(tokens(&chain, "plain words"), ["plain", "words"]);
+        assert_eq!(
+            tokens(&chain, "ελληνικά 東京 москва"),
+            ["ελληνικά", "東", "京", "москва"]
+        );
+        assert_eq!(ascii_fold("ＡＢＣ"), "ABC");
+        // Positions are the tokenizer's, so phrases still line up.
+        let positions = Analyzer::new(&spec(&chain)).analyze_with_positions("le café noir");
+        assert_eq!(
+            positions,
+            [("le".into(), 0), ("cafe".into(), 1), ("noir".into(), 2)]
+        );
+        // Index-time and query-time analysis agree.
+        assert_eq!(tokens(&chain, "CAFÉ"), tokens(&chain, "cafe"));
+        // Without the filter, accents are kept (existing chains unchanged).
+        assert_eq!(tokens(&["standard@2"], "café"), ["café"]);
+    }
+
     /// The #221 table.
     #[test]
     fn unicode_standard_tokenizer_table() {
@@ -356,6 +592,43 @@ mod tests {
         assert_eq!(tokens(&["standard"], "hello,world"), ["hello,world"]);
         assert_eq!(tokens(&["standard"], "foo(bar)"), ["foo(bar"]);
         assert_eq!(tokens(&["standard"], "naïve.café"), ["naïve.café"]);
+    }
+
+    #[test]
+    fn cjk_bigrams_runs_and_keeps_other_scripts_as_words() {
+        assert_eq!(
+            tokens(&["cjk"], "東京都に住んでいる"),
+            ["東京", "京都", "都に", "に住", "住ん", "んで", "でい", "いる"]
+        );
+        assert_eq!(
+            tokens(&["cjk"], "Kosha 検索エンジン v2!"),
+            ["kosha", "検索", "索エ", "エン", "ンジ", "ジン", "v2"]
+        );
+        assert_eq!(tokens(&["cjk"], "猫 and 犬"), ["猫", "and", "犬"]);
+        assert_eq!(
+            tokens(&["cjk"], "안녕하세요"),
+            ["안녕", "녕하", "하세", "세요"]
+        );
+        assert_eq!(tokens(&["cjk"], "我爱北京"), ["我爱", "爱北", "北京"]);
+        assert!(tokens(&["cjk"], "").is_empty());
+        assert_eq!(tokens(&["cjk"], "서울2026"), ["서울", "2026"]);
+        assert_eq!(
+            tokens(&["cjk"], "naïve.café 東京"),
+            ["naïve", "café", "東京"]
+        );
+        assert_eq!(tokens(&["cjk"], "時々"), ["時々"]);
+        assert_eq!(tokens(&["cjk"], "서울’Jazz"), ["서울", "jazz"]);
+        assert_eq!(tokens(&["cjk"], "_status status"), ["_status", "status"]);
+        let analyzer = Analyzer::new(&spec(&["cjk"]));
+        let doc = analyzer.analyze_with_positions("私は東京都に住む");
+        assert!(doc.windows(2).all(|w| w[1].1 == w[0].1 + 1), "{doc:?}");
+        // A phrase is its bigrams at consecutive positions.
+        let phrase = analyzer.analyze("東京都");
+        assert_eq!(phrase, ["東京", "京都"]);
+        let at = doc.iter().position(|(t, _)| t == "東京").unwrap();
+        assert_eq!(doc[at + 1].0, "京都");
+        // No single-character term, so one character does not match a word.
+        assert!(!doc.iter().any(|(t, _)| t == "京"));
     }
 
     #[test]
@@ -445,6 +718,45 @@ mod tests {
     }
 
     #[test]
+    fn language_stemmers_and_stopwords() {
+        assert_eq!(
+            tokens(
+                &["standard@2", "lowercase", "stem_french"],
+                "Chanteuses chanteuse"
+            ),
+            ["chanteux", "chanteux"]
+        );
+        // `german`: stopwords `die`, `und`, `das` dropped, both forms stemmed alike.
+        let german = tokens(&["german"], "Die Häuser und das Haus");
+        assert_eq!(german.len(), 2, "{german:?}");
+        assert_eq!(german[0], german[1]);
+        let spanish = tokens(&["spanish"], "los niños niño");
+        assert_eq!(spanish.len(), 2, "{spanish:?}");
+        assert_eq!(spanish[0], spanish[1]);
+        assert_eq!(tokens(&["standard@2", "stop_french"], "le chat"), ["chat"]);
+        // Every stemmer language resolves and builds; tamil has no list.
+        for language in kosha_core::analysis::STEM_LANGUAGES {
+            Analyzer::new(&spec(&[language]));
+            Analyzer::new(&spec(&["standard@2", &format!("stem_{language}")]));
+        }
+        assert!(AnalyzerSpec::resolve(&["standard".into(), "stop_tamil".into()], None).is_err());
+        assert!(AnalyzerSpec::resolve(&["standard".into(), "stem_klingon".into()], None).is_err());
+        assert!(AnalyzerSpec::resolve(&["klingon".into()], None).is_err());
+        // `str::to_lowercase` turns a word-final `Σ` into `ς`; the list holds both.
+        assert_eq!(tokens(&["greek"], "ΤΗΣ σπίτια").len(), 1);
+        // A footer naming a language this build lacks stems as English.
+        let fallback = rust_stemmers::Stemmer::create(stem_algorithm("klingon"));
+        assert_eq!(fallback.stem("running"), "run");
+        // A custom list makes `stop_<language>` valid for any stemmer language.
+        let custom = ["ன".to_string()];
+        assert!(AnalyzerSpec::resolve(&["tamil".into()], Some(&custom)).is_ok());
+        // ...and replaces a built-in one.
+        let own = ["chat".to_string()];
+        let french = Analyzer::new(&AnalyzerSpec::resolve(&["french".into()], Some(&own)).unwrap());
+        assert_eq!(french.analyze("le chat"), ["le"]);
+    }
+
+    #[test]
     fn stemming_and_keyword_and_whitespace() {
         assert_eq!(
             tokens(&["standard", "stem"], "Running runs"),
@@ -465,5 +777,66 @@ mod tests {
                 crate::tokenize_with_positions(text)
             );
         }
+    }
+
+    #[test]
+    fn path_hierarchy_emits_every_prefix() {
+        let spec = kosha_core::analysis::AnalyzerSpec::resolve(
+            &["path_hierarchy".to_string(), "lowercase".to_string()],
+            None,
+        )
+        .unwrap();
+        let a = Analyzer::new(&spec);
+        assert_eq!(a.analyze("/A/b/c"), ["/a", "/a/b", "/a/b/c"]);
+        assert_eq!(a.analyze("a/b"), ["a", "a/b"]);
+        assert!(a.analyze("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod max_token_length_tests {
+    use super::*;
+
+    fn analyze(names: &[&str], text: &str) -> Vec<(String, u32)> {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        Analyzer::new(&AnalyzerSpec::resolve(&names, None).unwrap()).analyze_with_positions(text)
+    }
+
+    #[test]
+    fn drops_long_tokens_and_keeps_their_position() {
+        assert_eq!(
+            analyze(&["standard@2", "max_token_length:5"], "short toolong end"),
+            [("short".to_string(), 0), ("end".to_string(), 2)]
+        );
+    }
+
+    #[test]
+    fn counts_characters_not_bytes() {
+        assert_eq!(
+            analyze(&["standard@2", "max_token_length:4"], "café naïve"),
+            [("café".to_string(), 0)]
+        );
+    }
+
+    #[test]
+    fn rejects_bad_lengths() {
+        for name in [
+            "max_token_length:0",
+            "max_token_length:70000",
+            "max_token_length:x",
+        ] {
+            let names = vec!["standard@2".to_string(), name.to_string()];
+            let err = AnalyzerSpec::resolve(&names, None).unwrap_err();
+            assert!(err.contains("max_token_length"), "{err}");
+        }
+    }
+
+    #[test]
+    fn footer_round_trips() {
+        let names = vec!["standard@2".to_string(), "max_token_length:255".to_string()];
+        let spec = AnalyzerSpec::resolve(&names, None).unwrap();
+        let json = serde_json::to_string(&spec).unwrap();
+        assert!(json.contains(r#"{"type":"length","max":255}"#), "{json}");
+        assert_eq!(serde_json::from_str::<AnalyzerSpec>(&json).unwrap(), spec);
     }
 }

@@ -138,6 +138,14 @@ func (n *Namespace) PutSchema(ctx context.Context, schema NamespaceSchema, opts 
 	return n.native.PutSchema(ctx, schema, opts...)
 }
 
+// SetShards configures the shard count (1..=256) before the first write.
+func (n *Namespace) SetShards(ctx context.Context, shards int64, opts ...CallOption) (*PutShardsResponse, error) {
+	if n.err != nil {
+		return nil, n.err
+	}
+	return n.native.SetShards(ctx, shards, opts...)
+}
+
 // Upsert writes whole documents: each replaces any stored document with its id.
 func (n *Namespace) Upsert(ctx context.Context, docs []Doc, opts ...CallOption) (int64, error) {
 	return n.write(ctx, "documents", docs, false, opts)
@@ -277,13 +285,41 @@ type SearchOptions struct {
 	NoHits bool
 	Offset int
 	// Sort is "field" or "-field" (descending), in order.
-	Sort        []string
-	Highlight   []string
+	Sort      []string
+	Highlight []string
+	// HighlightTags are the [pre, post] tags around each highlighted term
+	// (default "<b>", "</b>"; "", "" for plain text). Needs Highlight.
+	HighlightTags *[2]string
+	// Operator is how the words of text combine: "and" (every word must
+	// match) or "or" (any word; documents matching more words rank higher).
+	// Empty: the namespace schema's default_operator, else "and". Use "or"
+	// for natural-language questions.
+	Operator    QueryOperator
 	Rerank      map[string]any
 	Consistency Consistency
 	// ExactTotal counts every match instead of stopping at the server's cap.
 	ExactTotal bool
 	Timings    bool
+}
+
+// QueryOperator is how the words of a search's text combine.
+type QueryOperator string
+
+const (
+	OperatorAnd QueryOperator = "and"
+	OperatorOr  QueryOperator = "or"
+)
+
+// NaturalLanguageSchema is a namespace schema for agent memory and
+// natural-language questions: standard tokenizing, English stopwords and
+// stemming on every Text field, and match-any queries (documents matching
+// more words rank higher). Add Fields as needed and pass it to Create.
+func NaturalLanguageSchema() NamespaceSchema {
+	or := V1NamespaceSchemaDefaultOperatorOr
+	return NamespaceSchema{
+		DefaultAnalyzer: &[]string{"standard", "stop", "stem"},
+		DefaultOperator: &or,
+	}
 }
 
 // SearchBody is the native search body for text and o.
@@ -330,6 +366,21 @@ func SearchBody(text string, o SearchOptions) (map[string]any, error) {
 			f[h] = map[string]any{}
 		}
 		b["highlight"] = map[string]any{"fields": f}
+	}
+	if o.HighlightTags != nil {
+		h, ok := b["highlight"].(map[string]any)
+		if !ok {
+			return nil, configErrorf("HighlightTags needs Highlight (the fields to highlight)")
+		}
+		h["pre_tags"] = []string{o.HighlightTags[0]}
+		h["post_tags"] = []string{o.HighlightTags[1]}
+	}
+	switch o.Operator {
+	case "":
+	case OperatorAnd, OperatorOr:
+		b["operator"] = o.Operator
+	default:
+		return nil, configErrorf("Operator must be %q or %q, got %q", OperatorAnd, OperatorOr, o.Operator)
 	}
 	if o.Rerank != nil {
 		for k := range o.Rerank {

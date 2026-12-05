@@ -95,7 +95,7 @@ def test_create_translates_plain_mappings_and_ignores_settings(server, client):
         "type": "FIELD_TYPE_TEXT",
         "indexed": True,
         "stored": True,
-        "analyzer": ["english"],
+        "analyzer": ["standard", "stop", "stem"],
     }
     assert fields["sku"]["type"] == "FIELD_TYPE_KEYWORD"
     assert fields["qty"]["type"] == "FIELD_TYPE_INTEGER"
@@ -106,7 +106,7 @@ def test_create_translates_plain_mappings_and_ignores_settings(server, client):
     assert fields["internal"]["indexed"] is False
     # No Kosha equivalent: left out, never guessed.
     assert "location" not in fields
-    assert "author" not in fields
+    assert fields["author"]["type"] == "FIELD_TYPE_KEYWORD"
 
 
 def test_create_without_translatable_mappings_sends_no_schema(server, client):

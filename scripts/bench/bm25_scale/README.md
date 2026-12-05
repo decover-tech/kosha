@@ -101,6 +101,13 @@ open), never on the query path.
   gets. Each phase records Lance's object-store reads for the measured
   window (`io_stats`): fetching `id` for the top 10 reads the data files
   on S3 on every query, warm or not.
+- `warm_nocache_idmap` (`--id-source map`, ids runs only) is the
+  like-for-like warm phase next to Kosha. It builds a resident
+  `_rowid -> id` map before timing, the search returns only `_rowid` +
+  `_score`, and `split_ms` reports ranking and id-lookup percentiles
+  separately. Kosha's warm gate keeps its doc-id store resident in the same
+  way; its phase JSON's `remote_fetches` counts any posting/doc-store
+  object-store fetches in the measured window (#698).
 - The client calls Lance in-process. There is no HTTP hop, which slightly
   favors Lance against the Kosha and Lucene clients.
 - Pinned: pylance 14.0.3, lance-namespace 0.13.0, lance-namespace-impls
@@ -895,3 +902,22 @@ corpus. Those are doc-to-doc neighbours, not queries over passages.
 Memory is roughly 5x the f32 sample (a copy per representation), so
 about 4 GB at 100k x 1024. Results and caveats are in
 `docs/research/383-matryoshka-binary.md`.
+
+## Sustained throughput (#698)
+
+`query_bench.py --concurrency N` runs a closed loop: N workers, each sending
+its next request as soon as the previous one answers, for `--duration`
+seconds after `--ramp` seconds unmeasured. The summary adds `errors_by_kind`
+(HTTP status, so admission sheds show up as `429`), `client_cpu_cores` and
+`client_bound_suspect` (the single Python process is near one core, so it
+may be capping the QPS). The usual `internals.resources` block gives server
+CPU-ms per request and peak RSS.
+
+`vm/run_phases.sh` runs one closed-loop phase per level of
+`THROUGHPUT_CONCURRENCY` (bm25 only, result cache off, `tp_c<N>.json`),
+`THROUGHPUT_HOLD` seconds each; `THROUGHPUT_PERF_C=<level>` also records a
+60 s flat `perf` profile of the server inside that level (`perf_c<N>.txt`).
+The benchmark workflow's `throughput` input sets these
+(`c=8,16,32,64 hold=180 perf=32`). `throughput_report.py <dir>...` prints the
+table, including the CPU-bound ceiling: host cores × 1000 / CPU-ms per
+request.

@@ -35,6 +35,26 @@ pub(crate) struct Warming {
     /// (#232) installs new versions on its own schedule and would hide the
     /// segments they added.
     pub observed: Mutex<HashMap<String, Arc<kosha_core::Manifest>>>,
+    /// When each namespace was last hinted (#770); a repeat within
+    /// `hint_ttl` starts no second pass.
+    pub hints: Mutex<HashMap<String, Instant>>,
+    /// `KOSHA_WARM_HINT_TTL_SECS` (default 60).
+    pub hint_ttl: Duration,
+    /// Hint passes running now, at most [`MAX_HINT_PASSES`].
+    pub hint_passes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Concurrent warm-hint passes per pod; a hint beyond it is answered
+/// `busy` and starts nothing.
+pub(crate) const MAX_HINT_PASSES: usize = 2;
+
+/// What [`AppState::hint_cache_warm`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HintOutcome {
+    Accepted,
+    AlreadyHinted,
+    Busy,
+    NotFound,
 }
 
 impl Warming {
@@ -48,11 +68,21 @@ impl Warming {
             persist: Mutex::new(PersistStatus::default()),
             boot_namespaces: Mutex::new(Vec::new()),
             observed: Mutex::new(HashMap::new()),
+            hints: Mutex::new(HashMap::new()),
+            hint_ttl: Duration::from_secs(60),
+            hint_passes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
     pub fn from_env() -> Self {
-        Self::new(WarmConfig::from_env(), AccessConfig::from_env())
+        let mut warming = Self::new(WarmConfig::from_env(), AccessConfig::from_env());
+        if let Some(secs) = std::env::var("KOSHA_WARM_HINT_TTL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            warming.hint_ttl = Duration::from_secs(secs);
+        }
+        warming
     }
 }
 
@@ -325,10 +355,12 @@ impl AppState {
                     wal_origin: None,
                     tombstones: HashMap::new(),
                     deletion_vectors: HashMap::new(),
+                    deletion_snapshot: None,
                     schema: None,
                     retired: Default::default(),
                     shards: None,
                     branch: None,
+                    ..Default::default()
                 };
                 let o = self.hydrate_segments_for_search(
                     ns,
@@ -546,6 +578,19 @@ impl AppState {
         for ns in &self.warmup_namespaces {
             if seen.insert(ns.clone()) {
                 out.push((NamespaceId(ns.clone()), Source::Explicit));
+            }
+        }
+        // A pinned-pool pod (G31, #808) keeps every pinned namespace warm,
+        // ahead of the usage-ranked ones.
+        if self.pinned_pool {
+            for ns in self.indexer.namespaces() {
+                let pinned = self
+                    .indexer
+                    .manifest_shared(&ns)
+                    .is_some_and(|m| m.schema.as_ref().is_some_and(|s| s.pinning.is_some()));
+                if pinned && seen.insert(ns.0.clone()) {
+                    out.push((ns, Source::Explicit));
+                }
             }
         }
         if self.warming.cfg.usage {
@@ -913,6 +958,119 @@ impl AppState {
             kept.pop_front();
         }
         Some(report)
+    }
+
+    /// Record a warm hint for `ns` (#770): `false` when one was already
+    /// taken within the hint TTL.
+    pub(crate) fn claim_warm_hint(&self, ns: &NamespaceId) -> bool {
+        let ttl = self.warming.hint_ttl;
+        let now = Instant::now();
+        let mut hints = self.warming.hints.lock().unwrap();
+        hints.retain(|_, at| now.duration_since(*at) < ttl);
+        if hints.contains_key(&ns.0) {
+            return false;
+        }
+        hints.insert(ns.0.clone(), now);
+        true
+    }
+
+    /// Accept a warm hint: start a background [`Self::run_warm_hint`] for
+    /// an existing namespace not hinted within the TTL, at most
+    /// [`MAX_HINT_PASSES`] at a time.
+    pub(crate) fn hint_cache_warm(&self, ns: &NamespaceId) -> HintOutcome {
+        use std::sync::atomic::Ordering;
+        // A query pod's cached manifest can outlive the namespace, so only
+        // the ingest pod trusts its own.
+        let exists = matches!(
+            self.controller.lock().unwrap().manifest_version(ns),
+            Ok(Some(_))
+        ) || (self.ingest_host.is_none()
+            && self.indexer.manifest_shared(ns).is_some());
+        if !exists {
+            return HintOutcome::NotFound;
+        }
+        let passes = self.warming.hint_passes.clone();
+        if passes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < MAX_HINT_PASSES).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return HintOutcome::Busy;
+        }
+        if !self.claim_warm_hint(ns) {
+            passes.fetch_sub(1, Ordering::SeqCst);
+            return HintOutcome::AlreadyHinted;
+        }
+        let Some(state) = self.self_ref.upgrade() else {
+            passes.fetch_sub(1, Ordering::SeqCst);
+            return HintOutcome::Busy;
+        };
+        let ns = ns.clone();
+        let release = passes.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("kosha-warm-hint".into())
+            .spawn(move || {
+                state.run_warm_hint(&*state, &ns);
+                release.fetch_sub(1, Ordering::SeqCst);
+            })
+        {
+            passes.fetch_sub(1, Ordering::SeqCst);
+            eprintln!("warn: warmup[hint]: could not start: {e}");
+        }
+        HintOutcome::Accepted
+    }
+
+    /// One hinted namespace's warm pass: the boot pass's plan for a single
+    /// namespace, within what is left of the warm budget. Batches take
+    /// hydration permits one at a time, so live queries interleave with it.
+    pub(crate) fn run_warm_hint(&self, storage: &dyn WarmStorage, ns: &NamespaceId) -> WarmReport {
+        // A sharded namespace's segments live in its shards.
+        let refresh = |n: &NamespaceId| {
+            if self.ingest_host.is_some() {
+                if let Err(e) = self.refresh_query_namespace(n, false) {
+                    eprintln!("warn: warmup[hint]: '{}' manifest refresh failed: {e}", n.0);
+                }
+            }
+        };
+        refresh(ns);
+        let mut scope = vec![ns.clone()];
+        if let Some(shards) = self.indexer.shard_count(ns) {
+            for shard in kosha_core::sharding::shard_namespaces(ns, shards) {
+                refresh(&shard);
+                scope.push(shard);
+            }
+        }
+        // Segments a compaction replaced give their bytes back; the pass
+        // re-plans (and re-charges) the live ones, so only other
+        // namespaces' bytes count against it.
+        for n in &scope {
+            if let Some(manifest) = self.indexer.manifest_shared(n) {
+                let live = manifest
+                    .segments
+                    .iter()
+                    .map(|e| e.segment_id.0.clone())
+                    .collect();
+                self.warming.ledger.retain_segments(&n.0, &live);
+            }
+        }
+        let available = self
+            .warming
+            .cfg
+            .budget_bytes
+            .map(|b| b.saturating_sub(self.warming.ledger.total_excluding(&scope)));
+        let spec = WarmSpec {
+            ns: ns.clone(),
+            source: Source::Explicit,
+            only: None,
+        };
+        let report = self.run_warm_pass(storage, "hint", vec![spec], available);
+        let mut kept = self.warming.rewarms.lock().unwrap();
+        kept.push_back(report.clone());
+        while kept.len() > REWARM_REPORTS_KEPT {
+            kept.pop_front();
+        }
+        report
     }
 
     /// Write the role's warm set. Skipped while nothing is hot, so a pod

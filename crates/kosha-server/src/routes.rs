@@ -98,6 +98,13 @@ pub(crate) static ROUTES: &[Route] = &[
         Write,
     ),
     public("GET", "/v1/namespaces", "KoshaService_ListNamespaces", Read),
+    public("GET", "/v1/whoami", "KoshaService_WhoAmI", Read),
+    public(
+        "GET",
+        "/v1/embedding-models",
+        "KoshaService_ListEmbeddingModels",
+        Read,
+    ),
     public(
         "DELETE",
         "/v1/namespaces/{namespace}",
@@ -118,8 +125,20 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     public(
         "POST",
+        "/v1/namespaces/{namespace}/update",
+        "KoshaService_UpdateDocuments",
+        Write,
+    ),
+    public(
+        "POST",
         "/v1/namespaces/{namespace}/search",
         "KoshaService_Search",
+        Search,
+    ),
+    public(
+        "POST",
+        "/v1/namespaces/{namespace}/msearch",
+        "KoshaService_MultiSearch",
         Search,
     ),
     public(
@@ -154,6 +173,18 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     public(
         "POST",
+        "/v1/namespaces/{namespace}/hint_cache_warm",
+        "KoshaService_HintCacheWarm",
+        Read,
+    ),
+    public(
+        "POST",
+        "/v1/namespaces/{namespace}/_debug/recall",
+        "KoshaService_DebugRecall",
+        Search,
+    ),
+    public(
+        "POST",
         "/v1/namespaces/{namespace}/schema",
         "KoshaService_PutNamespaceSchema",
         Write,
@@ -162,6 +193,18 @@ pub(crate) static ROUTES: &[Route] = &[
         "GET",
         "/v1/namespaces/{namespace}/schema",
         "KoshaService_GetNamespaceSchema",
+        Read,
+    ),
+    public(
+        "POST",
+        "/v1/namespaces/{namespace}/metadata",
+        "KoshaService_PutNamespaceMetadata",
+        Write,
+    ),
+    public(
+        "GET",
+        "/v1/namespaces/{namespace}/metadata",
+        "KoshaService_GetNamespaceMetadata",
         Read,
     ),
     public(
@@ -383,6 +426,30 @@ pub(crate) static ROUTES: &[Route] = &[
         "DELETE",
         "/v1/admin/tenants/{tenant}",
         "AdminService_DeleteTenant",
+        Write,
+    ),
+    admin(
+        "GET",
+        "/v1/admin/tenants/{tenant}/ip-allowlist",
+        "AdminService_GetTenantIpAllowlist",
+        Read,
+    ),
+    admin(
+        "POST",
+        "/v1/admin/tenants/{tenant}/ip-allowlist",
+        "AdminService_SetTenantIpAllowlist",
+        Write,
+    ),
+    admin(
+        "GET",
+        "/v1/admin/api-keys/{key_id}/ip-allowlist",
+        "AdminService_GetApiKeyIpAllowlist",
+        Read,
+    ),
+    admin(
+        "POST",
+        "/v1/admin/api-keys/{key_id}/ip-allowlist",
+        "AdminService_SetApiKeyIpAllowlist",
         Write,
     ),
     admin(
@@ -659,18 +726,33 @@ mod tests {
         ("DELETE /v1/namespaces/docs HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/documents HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/search HTTP/1.1", false, true),
+        ("POST /v1/namespaces/docs/msearch HTTP/1.1", false, true),
         ("POST /v1/namespaces/docs/read HTTP/1.1", false, true),
         ("POST /v1/namespaces/docs/exists HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/flush HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/delete HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/stats HTTP/1.1", false, false),
+        (
+            "POST /v1/namespaces/docs/hint_cache_warm HTTP/1.1",
+            false,
+            false,
+        ),
+        (
+            "POST /v1/namespaces/docs/_debug/recall HTTP/1.1",
+            false,
+            true,
+        ),
         ("POST /v1/namespaces/docs/schema HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/schema HTTP/1.1", false, false),
+        ("POST /v1/namespaces/docs/metadata HTTP/1.1", true, false),
+        ("GET /v1/namespaces/docs/metadata HTTP/1.1", false, false),
         ("POST /v1/namespaces/docs/shards HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/branch HTTP/1.1", true, false),
         ("GET /v1/namespaces/docs/branches HTTP/1.1", false, false),
         ("DELETE /v1/namespaces/docs/branch HTTP/1.1", true, false),
         ("GET /v1/usage HTTP/1.1", false, false),
+        ("GET /v1/whoami HTTP/1.1", false, false),
+        ("GET /v1/embedding-models HTTP/1.1", false, false),
         ("GET /v1/billing HTTP/1.1", false, false),
         ("GET /v1/stats HTTP/1.1", false, false),
         ("GET /v1/admin/usage HTTP/1.1", false, false),
@@ -706,6 +788,26 @@ mod tests {
         ("POST /v1/admin/operators/revoke HTTP/1.1", true, false),
         ("POST /v1/admin/operators/rotate HTTP/1.1", true, false),
         ("DELETE /v1/admin/tenants/acme HTTP/1.1", true, false),
+        (
+            "GET /v1/admin/tenants/acme/ip-allowlist HTTP/1.1",
+            false,
+            false,
+        ),
+        (
+            "POST /v1/admin/tenants/acme/ip-allowlist HTTP/1.1",
+            true,
+            false,
+        ),
+        (
+            "GET /v1/admin/api-keys/k1/ip-allowlist HTTP/1.1",
+            false,
+            false,
+        ),
+        (
+            "POST /v1/admin/api-keys/k1/ip-allowlist HTTP/1.1",
+            true,
+            false,
+        ),
         ("GET /v1/admin/deletions HTTP/1.1", false, false),
         ("GET /v1/admin/deletions/d1 HTTP/1.1", false, false),
         ("POST /v1/admin/deletions/resume HTTP/1.1", true, false),
@@ -775,6 +877,41 @@ mod tests {
         ("POST /exists HTTP/1.1", true, false),
         ("POST /search HTTP/1.1", false, true),
         ("GET /search?ns=docs&q=x HTTP/1.1", false, true),
+        // OpenSearch-shaped routes (#722): searches.
+        ("POST /opensearch/docs/_search HTTP/1.1", false, true),
+        ("GET /opensearch/docs/_count HTTP/1.1", false, true),
+        ("POST /opensearch/docs/_msearch HTTP/1.1", false, true),
+        ("GET /opensearch HTTP/1.1", false, false),
+        // ... and document reads and writes.
+        ("GET /opensearch/docs/_doc/d1 HTTP/1.1", false, true),
+        ("POST /opensearch/docs/_mget HTTP/1.1", false, true),
+        ("PUT /opensearch/docs/_doc/d1 HTTP/1.1", true, false),
+        ("POST /opensearch/docs/_update/d1 HTTP/1.1", true, false),
+        ("POST /opensearch/_bulk HTTP/1.1", true, false),
+        ("DELETE /opensearch/docs/_doc/d1 HTTP/1.1", true, false),
+        ("POST /opensearch/docs/_refresh HTTP/1.1", true, false),
+        ("PUT /opensearch/docs HTTP/1.1", true, false),
+        ("DELETE /opensearch/docs HTTP/1.1", true, false),
+        ("POST /opensearch/docs/_flush HTTP/1.1", true, false),
+        ("GET /opensearch/docs/_mapping HTTP/1.1", false, true),
+        ("HEAD /opensearch/docs/_doc/d1 HTTP/1.1", false, true),
+        (
+            "POST /opensearch/docs/_update_by_query HTTP/1.1",
+            true,
+            false,
+        ),
+        (
+            "POST /opensearch/docs/_delete_by_query HTTP/1.1",
+            true,
+            false,
+        ),
+        ("POST /opensearch/_search/scroll HTTP/1.1", false, true),
+        ("DELETE /opensearch/_search/scroll HTTP/1.1", false, false),
+        (
+            "POST /opensearch/docs/_search/point_in_time HTTP/1.1",
+            false,
+            false,
+        ),
         ("GET /stats HTTP/1.1", false, false),
         ("GET /healthz HTTP/1.1", false, false),
     ];
@@ -798,8 +935,11 @@ mod tests {
     #[test]
     fn every_route_is_pinned() {
         for route in ROUTES {
-            if route.operation_id == "KoshaService_ReplaceDocuments" {
-                continue; // new in #350
+            if matches!(
+                route.operation_id,
+                "KoshaService_ReplaceDocuments" | "KoshaService_UpdateDocuments"
+            ) {
+                continue; // new in #350 and #719
             }
             assert!(
                 PINNED

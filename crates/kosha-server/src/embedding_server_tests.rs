@@ -549,8 +549,21 @@ fn embedding_errors_map_to_status_codes() {
     // `not_implemented`, not retryable, on both paths (ADR-350 §b: a
     // retry-on-retryable client would otherwise loop), and nothing is
     // written.
+    // The schema route refuses such a model up front (#692)...
     let state = state_with(EmbedderRegistry::default());
-    assert_eq!(put_schema(&state, "noprov", schema("mock-a", 16)).0, 200);
+    let (status, body) = put_schema(&state, "noprov", schema("mock-a", 16));
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("available models"),
+        "{body}"
+    );
+    // ...but a schema saved where the provider was enabled still reaches a
+    // pod without it.
+    let typed: kosha_core::NamespaceSchema = serde_json::from_value(schema("mock-a", 16)).unwrap();
+    state
+        .indexer
+        .set_schema(&NamespaceId("acme/noprov".into()), typed)
+        .unwrap();
     let (status, body) = index_texts(&state, "noprov", &DOCS[..1]);
     assert_eq!(status, 501, "{body}");
     assert_eq!(body["code"], "not_implemented", "{body}");

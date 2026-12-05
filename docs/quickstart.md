@@ -41,13 +41,19 @@ embedding model:
 pip install kosha-client
 ```
 
+<!-- tested -->
 ```python
 from kosha_client import Kosha
 
-docs = Kosha().namespace("quickstart-demo")
+kosha = Kosha()
+print(kosha.whoami())          # tenant, masked key, scopes: the setup check (CLI: kosha whoami)
+docs = kosha.namespace("quickstart-demo")
 docs.upsert([{"id": "1", "title": "breach of contract"}])
 print(docs.search("breach")["hits"])
+print(docs.search("who breached the contract?", operator="or")["hits"])  # natural-language question
 ```
+
+Hits are `{id, score, document, highlight}`; see [SDK.md](../clients/SDK.md#search-hits).
 
 Runnable Python, TypeScript and Go versions: [clients/examples/quickstart](../clients/examples/quickstart)
 (`run.sh published` installs the released packages in clean projects). The contract is
@@ -61,6 +67,36 @@ Query by text needs an embedding model configured on the namespace's vector fiel
 ```python
 docs.upsert([{"id": "1", "title": "breach of contract", "emb": [0.1] * 8}])
 docs.semantic_search("emb", vector=[0.1] * 8, k=5)
+```
+
+`kosha.list_embedding_models()` lists the models a schema may name. Kosha Cloud serves
+`all-minilm-l6-v2@1` (384 dims, cosine) on CPU. Write the text to embed into the vector field itself:
+
+```python
+notes = kosha.namespace("notes")
+notes.create(schema={"fields": {"emb": {"embedding": {"model": "all-minilm-l6-v2@1", "dims": 384, "provider": "onnx"}}}})
+notes.upsert([{"id": "1", "text": "A kitten naps on a rug", "emb": "A kitten naps on a rug"}])
+notes.semantic_search("emb", text="sleepy feline", k=5)
+notes.hybrid_search("kitten", "emb", semantic_text="small cat resting")
+```
+
+### Agent memory and RAG
+
+- [clients/examples/agent-memory](../clients/examples/agent-memory): remember / recall / forget
+  tools for a Claude tool loop, with an offline mode and an end-to-end test.
+- RAG in 30 lines, [clients/examples/rag](../clients/examples/rag): `kosha_client.rag.index_chunks`
+  packs paragraphs into overlapping, page-aware chunks with stable ids, so re-ingesting a file
+  replaces its old chunks:
+
+```python
+from kosha_client import NATURAL_LANGUAGE_SCHEMA, Kosha
+from kosha_client.rag import index_chunks
+
+docs = Kosha().namespace("rag")
+docs.create(schema=NATURAL_LANGUAGE_SCHEMA)
+index_chunks(docs, "handbook.pdf", path="handbook.pdf")
+for hit in docs.search("how many vacation days?", limit=5)["hits"]:
+    print(hit["document"]["page"], hit["document"]["text"])
 ```
 
 `scripts/quickstart.py` remains as a scripted alternative to the CLI flow.

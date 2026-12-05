@@ -30,6 +30,10 @@ use crate::{KoshaError, Manifest, NamespaceId, ObjectMeta, SegmentId, StorageBac
 /// first, so a half-deleted segment never looks durable.
 pub const COMMIT_FILE: &str = "_COMMIT";
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// One object a manifest stopped referencing: a whole segment prefix
 /// (`deletion_generation == None`) or one superseded deletion generation of
 /// a segment the manifest still lists.
@@ -42,6 +46,13 @@ pub struct RetiredObject {
     pub retired_at_ms: u64,
     /// The manifest version that stopped referencing it.
     pub retired_in_version: u64,
+    /// True while another namespace (branch or split/grow shard) still
+    /// references this segment under this namespace's prefix (sharding v2
+    /// P3-5 / m3). When the last referencing shard drops it, GC re-stamps
+    /// `retired_at_ms = now_ms` and flips this to `false` so in-flight readers
+    /// keep their full `grace_ms` window before deletion.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub held_by_branch: bool,
 }
 
 impl RetiredObject {
@@ -140,6 +151,7 @@ pub fn record_retirements(
                 deletion_generation: None,
                 retired_at_ms: retired_at_ms(id, None),
                 retired_in_version: next.version,
+                held_by_branch: false,
             });
         }
     }
@@ -159,6 +171,7 @@ pub fn record_retirements(
                 deletion_generation: Some(vector.generation.clone()),
                 retired_at_ms: retired_at_ms(seg, Some(&vector.generation)),
                 retired_in_version: next.version,
+                held_by_branch: false,
             });
         }
     }
@@ -173,7 +186,7 @@ pub fn record_retirements(
     // same candidate stays byte-identical.
     if let Some(newest) = out.iter().map(|o| o.retired_at_ms).max() {
         let cutoff = newest.saturating_sub(RETIRED_RECORD_TTL_MS);
-        out.retain(|o| o.retired_at_ms >= cutoff);
+        out.retain(|o| o.held_by_branch || o.retired_at_ms >= cutoff);
     }
     next.retired = out;
 }
@@ -208,6 +221,8 @@ pub struct GcConfig {
 pub enum CandidateKind {
     Segment,
     DeletionVector,
+    /// A superseded per-namespace deletion snapshot (#858).
+    DeletionSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -282,6 +297,23 @@ pub fn plan_namespace(
     other_namespaces: &[NamespaceId],
     config: &GcConfig,
 ) -> (Vec<GcCandidate>, Vec<GcSkipped>, Vec<RetiredObject>) {
+    let (candidates, skipped, stale, _restamp) =
+        plan_namespace_full(namespace, manifest, objects, other_namespaces, config);
+    (candidates, skipped, stale)
+}
+
+fn plan_namespace_full(
+    namespace: &NamespaceId,
+    manifest: &Manifest,
+    objects: &[ObjectMeta],
+    other_namespaces: &[NamespaceId],
+    config: &GcConfig,
+) -> (
+    Vec<GcCandidate>,
+    Vec<GcSkipped>,
+    Vec<RetiredObject>,
+    Vec<RetiredObject>,
+) {
     let root = format!("{}/", namespace.0);
     let listed: HashSet<&SegmentId> = manifest.segments.iter().map(|e| &e.segment_id).collect();
     let retired: HashMap<(SegmentId, Option<String>), &RetiredObject> =
@@ -305,6 +337,7 @@ pub fn plan_namespace(
 
     let mut candidates = Vec::new();
     let mut skipped = Vec::new();
+    let mut restamp = Vec::new();
     let mut present: HashSet<(SegmentId, Option<String>)> = HashSet::new();
     let age = |modified: u64| config.now_ms.saturating_sub(modified);
 
@@ -314,6 +347,42 @@ pub fn plan_namespace(
             .iter()
             .any(|other| other.0 == child_path || other.0.starts_with(&format!("{child_path}/")))
         {
+            continue;
+        }
+        if child == crate::deletes::SNAPSHOT_DIR {
+            // Deletion snapshots (#858): only the current manifest's is
+            // live. A superseded one may still be read by a replica that
+            // has not caught up (it falls back to the per-segment bitmaps
+            // when the read fails), so it waits out the orphan grace.
+            let current = manifest
+                .deletion_snapshot
+                .as_ref()
+                .map(|s| s.generation.as_str());
+            for (inner, meta) in &files {
+                let Some(generation) = crate::deletes::snapshot_generation_of(inner) else {
+                    continue;
+                };
+                if Some(generation) == current {
+                    continue;
+                }
+                if age(meta.last_modified_ms) < config.orphan_grace_ms {
+                    skipped.push(GcSkipped {
+                        path: meta.path.clone(),
+                        reason: "superseded deletion snapshot still inside the orphan grace".into(),
+                    });
+                    continue;
+                }
+                candidates.push(GcCandidate {
+                    kind: CandidateKind::DeletionSnapshot,
+                    reason: CandidateReason::Untracked,
+                    segment_id: child.to_string(),
+                    deletion_generation: Some(generation.to_string()),
+                    objects: vec![meta.path.clone()],
+                    bytes: meta.size,
+                    retired_at_ms: None,
+                    last_modified_ms: meta.last_modified_ms,
+                });
+            }
             continue;
         }
         let segment = SegmentId(child.to_string());
@@ -381,6 +450,7 @@ pub fn plan_namespace(
             continue;
         }
 
+        let record = retired.get(&(segment.clone(), None));
         if config.referenced_elsewhere.as_ref().is_some_and(|refs| {
             refs.holds_segment_dir(&child_path)
                 || files.iter().any(|(_, meta)| refs.holds_file(&meta.path))
@@ -389,7 +459,38 @@ pub fn plan_namespace(
                 path: child_path.clone(),
                 reason: "segment another namespace's manifest references (a branch)".into(),
             });
+            // Mark `held_by_branch = true` so once the last referencing shard
+            // or branch drops this segment, GC re-stamps its grace timer from
+            // `now_ms` rather than deleting it immediately (sharding v2 P3-5 / m3).
+            if record.is_none_or(|r| !r.held_by_branch) {
+                restamp.push(RetiredObject {
+                    segment_id: segment.clone(),
+                    deletion_generation: None,
+                    retired_at_ms: config.now_ms,
+                    retired_in_version: manifest.version,
+                    held_by_branch: true,
+                });
+            }
             continue;
+        }
+        // The last branch or split/grow shard just stopped referencing this
+        // segment: re-stamp `retired_at_ms = now_ms` and wait out the full
+        // grace window before deleting so in-flight readers stay safe (m3).
+        if let Some(r) = record {
+            if r.held_by_branch {
+                skipped.push(GcSkipped {
+                    path: child_path.clone(),
+                    reason: "shared segment dropped by last branch; grace window started".into(),
+                });
+                restamp.push(RetiredObject {
+                    segment_id: segment.clone(),
+                    deletion_generation: None,
+                    retired_at_ms: config.now_ms,
+                    retired_in_version: manifest.version,
+                    held_by_branch: false,
+                });
+                continue;
+            }
         }
         let newest = files
             .iter()
@@ -397,7 +498,6 @@ pub fn plan_namespace(
             .max()
             .unwrap_or(0);
         let has_commit = files.iter().any(|(inner, _)| *inner == COMMIT_FILE);
-        let record = retired.get(&(segment.clone(), None));
         let eligible = match record {
             Some(r) => age(r.retired_at_ms) >= config.grace_ms,
             None => {
@@ -453,7 +553,7 @@ pub fn plan_namespace(
         .filter(|o| !present.contains(&o.key()))
         .cloned()
         .collect();
-    (candidates, skipped, stale)
+    (candidates, skipped, stale, restamp)
 }
 
 /// Run GC over one namespace.
@@ -482,8 +582,8 @@ pub fn collect_namespace(
     };
     report.manifest_version = manifest.version;
     let objects = storage.list_objects(&format!("{}/", namespace.0))?;
-    let (candidates, skipped, stale) =
-        plan_namespace(namespace, &manifest, &objects, other_namespaces, config);
+    let (candidates, skipped, stale, restamp) =
+        plan_namespace_full(namespace, &manifest, &objects, other_namespaces, config);
     report.reclaimable_bytes = candidates.iter().map(|c| c.bytes).sum();
     report.candidates = candidates;
     report.skipped = skipped;
@@ -528,6 +628,7 @@ pub fn collect_namespace(
                 report.deletion_vectors_deleted += 1;
                 gone.insert((segment, candidate.deletion_generation.clone()));
             }
+            CandidateKind::DeletionSnapshot => {}
         }
     }
 
@@ -535,7 +636,19 @@ pub fn collect_namespace(
     let mut pruned = manifest.clone();
     pruned.retired.retain(|o| !gone.contains(&o.key()));
     let removed = before - pruned.retired.len();
-    if removed > 0 {
+    let mut restamped = false;
+    for updated in restamp {
+        if let Some(existing) = pruned.retired.iter_mut().find(|o| o.key() == updated.key()) {
+            if *existing != updated {
+                *existing = updated;
+                restamped = true;
+            }
+        } else {
+            pruned.retired.push(updated);
+            restamped = true;
+        }
+    }
+    if removed > 0 || restamped {
         pruned.version = manifest.version + 1;
         match commit(manifest.version, pruned) {
             Ok(()) => report.records_pruned = removed,
@@ -566,10 +679,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             retired: Default::default(),
             schema: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -637,12 +752,14 @@ mod tests {
                     deletion_generation: None,
                     retired_at_ms: 77,
                     retired_in_version: 4,
+                    held_by_branch: false,
                 },
                 RetiredObject {
                     segment_id: SegmentId("a".into()),
                     deletion_generation: Some(dv('1').generation),
                     retired_at_ms: 77,
                     retired_in_version: 4,
+                    held_by_branch: false,
                 },
             ]
         );
@@ -685,5 +802,237 @@ mod tests {
         );
         assert_eq!(deletion_generation_of("deletes-abc.roaring"), None);
         assert_eq!(deletion_generation_of("doc_store.bin"), None);
+    }
+
+    #[test]
+    fn gc_keeps_shared_segment_until_last_shard_drops_it() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug)]
+        struct MemStore(Mutex<HashMap<String, (Vec<u8>, u64)>>);
+        impl StorageBackend for MemStore {
+            fn write(&self, key: &str, data: &[u8]) -> Result<(), KoshaError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(key.into(), (data.to_vec(), 0));
+                Ok(())
+            }
+            fn read(&self, key: &str) -> Result<Vec<u8>, KoshaError> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .map(|(d, _)| d.clone())
+                    .ok_or_else(|| KoshaError::NotFound(key.into()))
+            }
+            fn exists(&self, key: &str) -> bool {
+                self.0.lock().unwrap().contains_key(key)
+            }
+            fn create_dir_all(&self, _path: &str) -> Result<(), KoshaError> {
+                Ok(())
+            }
+            fn delete(&self, key: &str) -> Result<(), KoshaError> {
+                self.0.lock().unwrap().remove(key);
+                Ok(())
+            }
+            fn list(&self, prefix: &str) -> Result<Vec<String>, KoshaError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .filter(|k| k.starts_with(prefix))
+                    .cloned()
+                    .collect())
+            }
+            fn list_objects(&self, prefix: &str) -> Result<Vec<ObjectMeta>, KoshaError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(prefix))
+                    .map(|(k, (d, ts))| ObjectMeta {
+                        path: k.clone(),
+                        size: d.len() as u64,
+                        last_modified_ms: *ts,
+                    })
+                    .collect())
+            }
+        }
+
+        let root_ns = NamespaceId("acme/big".into());
+        let s0_ns = NamespaceId("acme/big/_shard-0000".into());
+        let s1_ns = NamespaceId("acme/big/_shard-0001".into());
+        let seg = SegmentId("acme_big-seg-000001".into());
+
+        // Segment written long ago at t = 1_000 ms (way older than grace/orphan grace).
+        let store = MemStore(Mutex::new(HashMap::from([
+            (
+                format!("acme/big/{}/footer.json", seg.0),
+                (b"{}".to_vec(), 1_000),
+            ),
+            (
+                format!("acme/big/{}/_COMMIT", seg.0),
+                (b"ok".to_vec(), 1_000),
+            ),
+        ])));
+
+        let mut root_manifest = Manifest {
+            version: 2,
+            shards: Some(2),
+            retired: vec![RetiredObject {
+                segment_id: seg.clone(),
+                deletion_generation: None,
+                retired_at_ms: 2_000,
+                retired_in_version: 2,
+                held_by_branch: true,
+            }],
+            ..Default::default()
+        };
+        let shard_holding = |seg: &SegmentId| Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: seg.clone(),
+                doc_count: 10,
+            }],
+            branch: Some(crate::branch::BranchInfo {
+                parent: root_ns.clone(),
+                parent_version: 1,
+                segment_homes: HashMap::from([(seg.clone(), root_ns.clone())]),
+            }),
+            ..Default::default()
+        };
+        let s0 = shard_holding(&seg);
+        let s1 = shard_holding(&seg);
+
+        let grace_ms = 60_000u64;
+        let t_holding = 10_000_000u64; // far past initial retired_at_ms + grace
+
+        // 1. Both shards still reference seg -> GC keeps it.
+        let refs_both =
+            Arc::new(crate::branch::References::collect([(&s0_ns, &s0), (&s1_ns, &s1)]).unwrap());
+        let cfg1 = GcConfig {
+            dry_run: false,
+            grace_ms,
+            orphan_grace_ms: grace_ms * 2,
+            now_ms: t_holding,
+            referenced_elsewhere: Some(refs_both),
+        };
+        let current = Mutex::new(root_manifest.clone());
+        let r1 = collect_namespace(
+            &store,
+            &root_ns,
+            &[s0_ns.clone(), s1_ns.clone()],
+            &mut || Ok(Some(current.lock().unwrap().clone())),
+            &mut |_, m| {
+                *current.lock().unwrap() = m;
+                Ok(())
+            },
+            &cfg1,
+        )
+        .unwrap();
+        assert_eq!(r1.segments_deleted, 0);
+        assert!(store.exists(&format!("acme/big/{}/footer.json", seg.0)));
+
+        // 2. Shard 0 drops seg, shard 1 still holds it -> GC still keeps it.
+        let refs_one = Arc::new(crate::branch::References::collect([(&s1_ns, &s1)]).unwrap());
+        let cfg2 = GcConfig {
+            referenced_elsewhere: Some(refs_one),
+            now_ms: t_holding + 100_000,
+            ..cfg1.clone()
+        };
+        let r2 = collect_namespace(
+            &store,
+            &root_ns,
+            &[s0_ns.clone(), s1_ns.clone()],
+            &mut || Ok(Some(current.lock().unwrap().clone())),
+            &mut |_, m| {
+                *current.lock().unwrap() = m;
+                Ok(())
+            },
+            &cfg2,
+        )
+        .unwrap();
+        assert_eq!(r2.segments_deleted, 0);
+        assert!(store.exists(&format!("acme/big/{}/footer.json", seg.0)));
+
+        // 3. Last shard (shard 1) drops seg! First GC pass MUST NOT delete
+        //    immediately even though last_modified_ms and original retired_at_ms
+        //    are hours old; it re-stamps retired_at_ms = t_drop and waits full grace_ms!
+        let t_drop = t_holding + 500_000;
+        let refs_none = Arc::new(crate::branch::References::default());
+        let cfg3 = GcConfig {
+            referenced_elsewhere: Some(Arc::clone(&refs_none)),
+            now_ms: t_drop,
+            ..cfg1.clone()
+        };
+        let r3 = collect_namespace(
+            &store,
+            &root_ns,
+            &[s0_ns.clone(), s1_ns.clone()],
+            &mut || Ok(Some(current.lock().unwrap().clone())),
+            &mut |_, m| {
+                *current.lock().unwrap() = m;
+                Ok(())
+            },
+            &cfg3,
+        )
+        .unwrap();
+        assert_eq!(r3.segments_deleted, 0, "must not delete on drop pass (m3)");
+        assert!(store.exists(&format!("acme/big/{}/footer.json", seg.0)));
+        let cur_snap = current.lock().unwrap().clone();
+        let rec = cur_snap
+            .retired
+            .iter()
+            .find(|r| r.segment_id == seg)
+            .expect("restamped retired record");
+        assert!(!rec.held_by_branch);
+        assert_eq!(rec.retired_at_ms, t_drop);
+
+        // 4. Inside grace window (t_drop + grace_ms - 1): still kept!
+        let cfg4 = GcConfig {
+            referenced_elsewhere: Some(Arc::clone(&refs_none)),
+            now_ms: t_drop + grace_ms - 1,
+            ..cfg1.clone()
+        };
+        let r4 = collect_namespace(
+            &store,
+            &root_ns,
+            &[s0_ns.clone(), s1_ns.clone()],
+            &mut || Ok(Some(current.lock().unwrap().clone())),
+            &mut |_, m| {
+                *current.lock().unwrap() = m;
+                Ok(())
+            },
+            &cfg4,
+        )
+        .unwrap();
+        assert_eq!(r4.segments_deleted, 0);
+
+        // 5. After full grace window (t_drop + grace_ms): finally deleted!
+        let cfg5 = GcConfig {
+            referenced_elsewhere: Some(refs_none),
+            now_ms: t_drop + grace_ms,
+            ..cfg1
+        };
+        let r5 = collect_namespace(
+            &store,
+            &root_ns,
+            &[s0_ns, s1_ns],
+            &mut || Ok(Some(current.lock().unwrap().clone())),
+            &mut |_, m| {
+                *current.lock().unwrap() = m;
+                Ok(())
+            },
+            &cfg5,
+        )
+        .unwrap();
+        assert_eq!(r5.segments_deleted, 1);
+        assert!(!store.exists(&format!("acme/big/{}/footer.json", seg.0)));
+        let final_cur = current.lock().unwrap().clone();
+        root_manifest.version = final_cur.version;
+        assert!(final_cur.retired.is_empty());
     }
 }

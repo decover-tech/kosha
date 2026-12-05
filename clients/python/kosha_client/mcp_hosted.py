@@ -15,21 +15,22 @@ stateless process, so any replica can answer any request:
   ``{"api_key": ..., "tenant": ...}``, or 404/410 for an unknown or revoked
   grant). Keys are cached in memory only, for five minutes.
 - Each tool call builds its own Kosha client from that key.
+- Verification is async end to end: the JWKS and the grant exchange are
+  fetched with ``httpx`` on the event loop (both cached for five minutes),
+  and the signature check itself is microseconds of CPU, so no request
+  waits on a worker thread.
 
 Needs the ``hosted`` extra: ``pip install 'kosha-client[hosted]'``.
 """
 
 from __future__ import annotations
 
-import json
+import inspect
 import logging
 import os
-import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from mcp.server.auth.provider import AccessToken
 from pydantic import Field
@@ -56,9 +57,16 @@ class GrantRevoked(Exception):
     """The account service does not know the grant (revoked or never issued)."""
 
 
+def _http_client(timeout: float) -> Any:
+    import httpx
+
+    return httpx.AsyncClient(timeout=timeout)
+
+
 class GrantExchange:
     """Swaps a grant id for its tenant API key, caching each answer for
-    ``ttl`` seconds in this process's memory."""
+    ``ttl`` seconds in this process's memory. Async: the account service
+    is called with ``httpx`` on the event loop."""
 
     def __init__(
         self,
@@ -74,48 +82,105 @@ class GrantExchange:
         self.timeout = timeout
         self._clock = clock
         self._cache: dict[str, tuple[float, dict]] = {}
-        self._lock = threading.Lock()
+        self._http: Any = None
 
-    def key_for(self, grant: str) -> dict:
+    async def key_for(self, grant: str) -> dict:
         """``{"api_key", "tenant"?}`` for ``grant``; raises ``GrantRevoked``."""
         now = self._clock()
-        with self._lock:
-            hit = self._cache.get(grant)
-            if hit and hit[0] > now:
-                return hit[1]
-        entry = self._fetch(grant)
-        with self._lock:
-            self._cache[grant] = (now + self.ttl, entry)
-            if len(self._cache) > 10_000:
-                self._cache = {g: v for g, v in self._cache.items() if v[0] > now}
+        # No lock: there is no await between reading and writing the cache.
+        hit = self._cache.get(grant)
+        if hit and hit[0] > now:
+            return hit[1]
+        entry = await self._fetch(grant)
+        self._cache[grant] = (now + self.ttl, entry)
+        if len(self._cache) > 10_000:
+            self._cache = {g: v for g, v in self._cache.items() if v[0] > now}
         return entry
 
-    def _fetch(self, grant: str) -> dict:
-        req = urllib.request.Request(
+    async def _fetch(self, grant: str) -> dict:
+        if self._http is None:
+            self._http = _http_client(self.timeout)
+        resp = await self._http.post(
             self.url,
-            data=json.dumps({"grant": grant}).encode(),
-            method="POST",
+            json={"grant": grant},
             headers={
                 "authorization": f"Bearer {self._token}",
-                "content-type": "application/json",
                 "accept": "application/json",
             },
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = json.loads(resp.read() or b"{}")
-        except urllib.error.HTTPError as e:
-            if e.code in (404, 410):
-                raise GrantRevoked(grant) from None
-            raise RuntimeError(f"grant exchange failed: HTTP {e.code}") from None
+        if resp.status_code in (404, 410):
+            raise GrantRevoked(grant)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"grant exchange failed: HTTP {resp.status_code}")
+        body = resp.json() if resp.content else {}
         key = body.get("api_key")
         if not isinstance(key, str) or not key:
             raise RuntimeError("grant exchange answered without an api_key")
         return {"api_key": key, "tenant": body.get("tenant")}
 
 
+class AsyncJwks:
+    """The issuer's JWK set, fetched with ``httpx`` and cached for
+    ``lifespan`` seconds as a whole (per-key caching would keep trusting a
+    removed key). A ``kid`` missing from the cached set refetches it once,
+    as ``jwt.PyJWKClient`` does, so a rotated-in key works at once."""
+
+    def __init__(
+        self,
+        url: str,
+        lifespan: float = 300.0,
+        timeout: float = 5.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.url = url
+        self.lifespan = lifespan
+        self.timeout = timeout
+        self._clock = clock
+        self._keys: dict[str, Any] | None = None
+        self._expires = 0.0
+        self._http: Any = None
+
+    async def key_for(self, token: str) -> Any:
+        """The verification key for ``token``'s ``kid``."""
+        import jwt
+
+        kid = jwt.get_unverified_header(token).get("kid")
+        if not kid:
+            raise jwt.PyJWKClientError("token has no `kid` header")
+        keys = await self._signing_keys()
+        if kid not in keys:
+            keys = await self._signing_keys(refresh=True)
+        if kid not in keys:
+            raise jwt.PyJWKClientError(f"unknown signing key {kid!r}")
+        return keys[kid]
+
+    async def _signing_keys(self, refresh: bool = False) -> dict[str, Any]:
+        import jwt
+
+        now = self._clock()
+        if refresh or self._keys is None or now >= self._expires:
+            if self._http is None:
+                self._http = _http_client(self.timeout)
+            try:
+                resp = await self._http.get(self.url)
+                resp.raise_for_status()
+                jwk_set = jwt.PyJWKSet.from_dict(resp.json())
+            except Exception as e:  # noqa: BLE001 - surfaces as a refused token
+                raise jwt.PyJWKClientError(f"could not fetch the JWKS: {e}") from None
+            # Signing keys only, as jwt.PyJWKClient selects them.
+            self._keys = {
+                k.key_id: k.key
+                for k in jwk_set.keys
+                if k.key_id and k.public_key_use in ("sig", None)
+            }
+            self._expires = now + self.lifespan
+        return self._keys
+
+
 class JwtGrantVerifier:
-    """The MCP SDK ``TokenVerifier`` for hosted mode."""
+    """The MCP SDK ``TokenVerifier`` for hosted mode. ``key_resolver`` maps a
+    token to its verification key and may be sync or async (default: the
+    issuer's JWKS via ``AsyncJwks``)."""
 
     def __init__(
         self,
@@ -123,28 +188,27 @@ class JwtGrantVerifier:
         audiences: list[str],
         exchange: GrantExchange,
         jwks_url: str | None = None,
-        key_resolver: Callable[[str], Any] | None = None,
+        key_resolver: Callable[[str], Any | Awaitable[Any]] | None = None,
         leeway: float = 30.0,
     ) -> None:
         if key_resolver is None:
-            import jwt
-
-            # The JWK set is cached for five minutes as a whole; per-key
-            # caching (`cache_keys`) would keep trusting a removed key.
-            jwks = jwt.PyJWKClient(jwks_url or _jwks_url(issuer), cache_keys=False, lifespan=300)
-            key_resolver = lambda token: jwks.get_signing_key_from_jwt(token).key  # noqa: E731
+            key_resolver = AsyncJwks(jwks_url or _jwks_url(issuer)).key_for
         self.issuer = issuer
         self.audiences = list(audiences)
         self.exchange = exchange
         self._key = key_resolver
         self.leeway = leeway
 
-    def decode(self, token: str) -> dict:
+    async def decode(self, token: str) -> dict:
         import jwt
 
+        key = self._key(token)
+        if inspect.isawaitable(key):
+            key = await key
+        # The signature check is CPU only, and microseconds for RS256/ES256.
         return jwt.decode(
             token,
-            self._key(token),
+            key,
             algorithms=list(ALGORITHMS),
             audience=self.audiences,
             # The metadata advertises the issuer with a trailing slash
@@ -154,13 +218,13 @@ class JwtGrantVerifier:
             options={"require": ["exp", "iss", "aud", "grant"]},
         )
 
-    def verify(self, token: str) -> TenantAccessToken | None:
-        """Blocking: the token's access, or ``None`` (a 401) when it is
-        invalid, expired, for another audience, or its grant is revoked."""
+    async def verify_token(self, token: str) -> TenantAccessToken | None:
+        """The token's access, or ``None`` (a 401) when it is invalid,
+        expired, for another audience, or its grant is revoked."""
         import jwt
 
         try:
-            claims = self.decode(token)
+            claims = await self.decode(token)
         except (jwt.PyJWTError, ValueError) as e:
             logger.info("kosha-mcp: token refused: %s", e)
             return None
@@ -169,6 +233,8 @@ class JwtGrantVerifier:
             return None
         try:
             entry = self.exchange.key_for(grant)
+            if inspect.isawaitable(entry):
+                entry = await entry
         except GrantRevoked:
             logger.info("kosha-mcp: grant %s is revoked", grant)
             return None
@@ -187,11 +253,6 @@ class JwtGrantVerifier:
             tenant=entry.get("tenant"),
             api_key=entry["api_key"],
         )
-
-    async def verify_token(self, token: str) -> TenantAccessToken | None:
-        import anyio
-
-        return await anyio.to_thread.run_sync(self.verify, token)
 
 
 def _jwks_url(issuer: str) -> str:

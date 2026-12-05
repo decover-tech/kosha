@@ -110,6 +110,16 @@ def op_list_namespaces(c: KoshaClient, ns: str, a: dict) -> dict:
     return _ids({"ids": [n.get("name") for n in out.get("namespaces") or []]})
 
 
+def op_whoami(c: KoshaClient, ns: str, a: dict) -> dict:
+    out = c._transport.request("GET", "v1/whoami")
+    return _ids({"ids": (out.get("key") or {}).get("scopes") or []})
+
+
+def op_list_embedding_models(c: KoshaClient, ns: str, a: dict) -> dict:
+    out = c._transport.request("GET", "v1/embedding-models")
+    return _ids({"ids": [m.get("model") for m in out.get("models") or []]})
+
+
 def op_delete_namespace(c: KoshaClient, ns: str, a: dict) -> dict:
     c._transport.request("DELETE", ns_path(ns))
     return {}

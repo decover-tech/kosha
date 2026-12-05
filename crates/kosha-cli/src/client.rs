@@ -108,6 +108,10 @@ impl Client {
         self.request(Method::GET, "/v1/healthz", None)
     }
 
+    pub fn whoami(&self) -> Result<Value, RequestError> {
+        self.request(Method::GET, "/v1/whoami", None)
+    }
+
     pub fn stats(&self) -> Result<Value, RequestError> {
         self.request(Method::GET, "/v1/stats", None)
     }
@@ -126,6 +130,8 @@ impl Client {
         documents: Vec<Document>,
     ) -> Result<IndexResponse, RequestError> {
         let body = IndexRequest {
+            disable_backpressure: false,
+            condition: None,
             namespace: NamespaceId(namespace.to_string()),
             documents,
         };
@@ -226,6 +232,42 @@ impl Client {
             Method::POST,
             &format!("/v1/namespaces/{}/exists", encode_ns(namespace)),
             Some(serde_json::json!({ "ids": ids })),
+        )
+    }
+
+    /// `POST /v1/namespaces/{ns}/read` for line, page, or byte ranges inside a document.
+    pub fn read_document(&self, namespace: &str, body: Value) -> Result<Value, RequestError> {
+        self.request(
+            Method::POST,
+            &format!("/v1/namespaces/{}/read", encode_ns(namespace)),
+            Some(body),
+        )
+    }
+
+    /// `POST /v1/namespaces/{ns}/branch` — create a copy-on-write branch.
+    pub fn create_branch(&self, namespace: &str, name: &str) -> Result<Value, RequestError> {
+        self.request(
+            Method::POST,
+            &format!("/v1/namespaces/{}/branch", encode_ns(namespace)),
+            Some(serde_json::json!({ "name": name })),
+        )
+    }
+
+    /// `GET /v1/namespaces/{ns}/branches` — list branches of a namespace.
+    pub fn list_branches(&self, namespace: &str) -> Result<Value, RequestError> {
+        self.request(
+            Method::GET,
+            &format!("/v1/namespaces/{}/branches", encode_ns(namespace)),
+            None,
+        )
+    }
+
+    /// `DELETE /v1/namespaces/{ns}/branch` — delete a branch namespace.
+    pub fn delete_branch(&self, namespace: &str) -> Result<Value, RequestError> {
+        self.request(
+            Method::DELETE,
+            &format!("/v1/namespaces/{}/branch", encode_ns(namespace)),
+            None,
         )
     }
 

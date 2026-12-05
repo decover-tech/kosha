@@ -39,12 +39,18 @@ plus `+Inf`.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `kosha_search_requests_total` | counter | `outcome` | Search requests (`POST` and `GET`, every route form) by outcome. `ok`: HTTP 200. `rejected`: shed with HTTP 429, because the scoring queue was full (`KOSHA_SEARCH_QUEUE_DEPTH`, or the tenant's `KOSHA_SEARCH_QUEUE_DEPTH_PER_TENANT`) or the request hit a hydration or memory ceiling. `timeout`: shed with HTTP 429 after waiting `KOSHA_SEARCH_QUEUE_TIMEOUT_MS` for a scoring slot. `error`: any other status, including 4xx client errors |
+| `kosha_search_requests_total` | counter | `outcome` | Search requests (`POST` and `GET`, every route form) by outcome. `ok`: HTTP 200. `rejected`: shed with HTTP 429, because the scoring queue was full (`KOSHA_SEARCH_QUEUE_DEPTH`, or the tenant's `KOSHA_SEARCH_QUEUE_DEPTH_PER_TENANT`) or the request hit a hydration or memory ceiling or ran past `KOSHA_SEARCH_DEADLINE_MS`. `timeout`: shed with HTTP 429 after waiting `KOSHA_SEARCH_QUEUE_TIMEOUT_MS` for a scoring slot. `error`: any other status, including 4xx client errors |
 | `kosha_search_duration_seconds` | histogram | none | Server-side wall-clock time of searches with outcome `ok`, from the handler's start to the response being ready. Includes result-cache hits |
 | `kosha_search_phase_seconds` | histogram | `phase` | Time a scored search spent in each phase. `queue`: waiting for a scoring slot. `hydrate`: making the segment files it needs local (near zero when warm). `score`: the scoring pass. The same numbers as `queue_ms`, `hydrate_ms` and `score_ms` in the `search timing:` log line. Result-cache hits are not observed |
 | `kosha_search_queue_depth` | gauge | none | Searches waiting for a scoring slot at scrape time |
 | `kosha_search_queue_rejections_total` | counter | none | Searches the scoring queue shed, whether because it was full (including a waiting search shed to make room for a tenant holding less of the full queue) or because the wait timed out. Each is also counted in `kosha_search_requests_total` as `rejected` or `timeout` |
+| `kosha_knn_recall_samples_total` | counter | none | kNN searches re-run exactly in the background to measure recall (#805), at `KOSHA_RECALL_SAMPLE_RATE` (default 0, off) |
+| `kosha_knn_recall_found_total` | counter | none | Exact top-k neighbours the sampled indexed searches also returned. `rate(found) / rate(expected)` is the live recall |
+| `kosha_pinned_fallback_total` | counter | none | Searches of a pinned namespace (#808) that a shared-pool query pod served itself because the pinned pool (`KOSHA_PINNED_POOL_URL`) was unreachable |
+| `kosha_knn_recall_expected_total` | counter | none | Exact top-k neighbours of the sampled searches |
 | `kosha_knn_degraded_segments_total` | counter | none | Segments a kNN search could not search by vector and skipped (the response's `knn_degraded_segments`, summed). Any increase means vector search silently returned fewer candidates |
+| `kosha_knn_failed_searches_total` | counter | `cause` | kNN searches answered 503 with `reason: knn_segments_unavailable` because segments were lost to errors (#488); each is also counted as `error` in `kosha_search_requests_total`. `segment_error`: a segment's vector postings could not be read when scored (evicted, a dropped span write, a failed ranged fetch); a retry can succeed. `corrupt_index`: at least one failed segment's vector index loaded corrupt, so the request also ran the self-heal (`kosha_knn_self_heals_total`). The ERROR log line of each names the segments |
+| `kosha_knn_self_heals_total` | counter | `outcome` | Self-heals of a segment whose vector index loaded corrupt (S3 builds), one per segment per `corrupt_index` 503. `evicted`: its fetched vector index files were evicted and the next search downloads them again. `reopened`: there was no fetched file to evict, so only the reader was reopened. `rate_limited`: it was healed less than 10 minutes ago and is still corrupt, so it is not fetched again yet; a steady rise means the object in S3 is itself corrupt. `in_use`: another search held the segment; a later 503 retries. `failed`: evicting the files failed |
 
 ### Writes
 
@@ -53,6 +59,19 @@ plus `+Inf`.
 | `kosha_index_documents_total` | counter | none | Documents accepted by index and replace requests on this pod (the ingest pod; a query pod forwards writes) |
 | `kosha_flush_total` | counter | none | Flush requests that succeeded. The idle-flush timer is not counted |
 | `kosha_writer_fenced_total` | counter | none | Namespaces this writer fenced itself from because another writer took its writer lease (`KOSHA_WRITER_LEASE`). Any increase means two writers contended for a namespace; this one now refuses its writes |
+| `kosha_write_stage_seconds` | histogram | `stage` | Time index requests (`/documents`, `/index`, bulk) spent in each stage of the write path (#785). `hydrate`: making every segment of the namespace's manifest local before the write; grows with the segment count, and skipped once the namespace's id index is in memory. `lock_wait`: waiting for the namespace's write lock, which other writes to it hold only while they validate their batch and queue its WAL record. `wal_append`: waiting for the WAL group commit that carries the write (an fsync, or an S3 PUT with `KOSHA_WAL_MODE=s3`), including a commit already in flight on its stripe. `id_index`: bringing the namespace's id index up to date before the write takes the lock, for writes that had to (the first write to a namespace, or the first after a compaction or another manifest change replaced segments); after a compaction it reads only the merged segment's ids, fetching just its `footer.json` and `doc_store.offsets` when they are not local. `flush`: a flush the write ran or joined because the buffer crossed `KOSHA_FLUSH_THRESHOLD` or `KOSHA_FLUSH_BYTES`; with background flush workers (`KOSHA_FLUSH_WORKERS`) only when no worker runs or the namespace is already twice past its trigger. `publish`: publishing the manifest afterwards; a write that flushed nothing skips it while another publication of the namespace is running. `total`: the whole write, for writes that succeeded. A slow write shows which stage grew |
+| `kosha_wal_group_persist_seconds` | histogram | none | Time to persist one WAL group commit: one S3 PUT with `KOSHA_WAL_MODE=s3`, else a local fsync |
+| `kosha_wal_groups_total` | counter | `outcome` | WAL group commits, `ok` or `failed` |
+| `kosha_wal_group_records_total` | counter | none | Records in WAL group commits that succeeded. Divided by `kosha_wal_groups_total{outcome="ok"}`, the mean number of writes sharing one PUT |
+| `kosha_wal_group_bytes_total` | counter | none | Encoded (compressed) bytes of WAL group commits that succeeded |
+| `kosha_flush_pass_seconds` | histogram | none | Time of one namespace flush pass that wrote segments, before publication. Includes the idle-flush timer's and the WAL indexer's passes |
+| `kosha_flushed_segments_total` | counter | none | Segments written by flush passes. Its rate against `kosha_flushed_documents_total` is the mean flushed segment size; a high segment rate with small segments is flush sprawl |
+| `kosha_flushed_documents_total` | counter | none | Documents written by flush passes |
+| `kosha_publish_phase_seconds` | histogram | `phase` | Manifest publications that committed, by phase. `upload_ahead`: uploading the segments the namespace already had before the publication took its lock (most of a publication's upload when it has a backlog). `upload`: uploading, under the lock, the segments written meanwhile and the deletion vectors. `cas`: the control-store compare-and-swap. `total`: all three, the whole publication. Grows with the segment count of the namespace |
+| `kosha_segments` | gauge | none | Live segments over every namespace this pod holds a manifest for, at scrape time |
+| `kosha_namespace_segments_max` | gauge | none | Live segments of this pod's namespace with the most. A steady climb during a load means compaction is not keeping up |
+| `kosha_flush_queue_depth` | gauge | none | Namespaces whose write buffer filled and that wait for a background flush worker (`KOSHA_FLUSH_WORKERS`), including namespaces a worker put back because another thread was publishing them. Persistently above zero means the workers are behind; a namespace buffering twice its flush trigger is then flushed by the writing request itself |
+| `kosha_publication_lag_seconds_max` | gauge | none | Age of the oldest change this writer acknowledged but has not published yet, over its namespaces, at scrape time; 0 when every namespace is caught up. Writes to a namespace past `KOSHA_MAX_PUBLICATION_LAG_MS` get a retryable 429. A steady climb means publication (S3 upload or the control-store commit) is slower than the write rate |
 
 ### Tenant limits
 
@@ -70,12 +89,28 @@ plus `+Inf`.
 | `kosha_cache_hits_total` | counter | `cache` (`tenant`) | Lookups that found their entry (#342). `nvme`: a search's segment whose scoring files were already local, counted per segment checked by a hydration pass and, for a warm search served from the cached hydration verdict, per manifest segment. `segment`: a parsed segment found in memory. `result`: a search answered from the result cache. `corpus_stats`: a search whose namespace corpus statistics (BM25 totals) were cached for its manifest version. `ceiling`: the same for per-segment score ceilings. `postings`, `vector_postings`: a decoded text or vector posting found in memory (#197). `posting_blob_presence`: a segment whose posting shards (or terms, for ranged reads) a search needs were all already confirmed local for this manifest version, so no stat or term-table read was needed; counted per segment per lookup, and stays at zero without S3 |
 | `kosha_cache_misses_total` | counter | `cache` (`tenant`) | Lookups that did not (#342). `nvme`: a search's segment that had to be hydrated. `segment`: a segment opened and parsed. `result`: a cacheable search that ran. `corpus_stats`, `ceiling`: the manifest version's entry had to be built. `postings`, `vector_postings`: a posting that had to be read and decoded. `posting_blob_presence`: a segment whose posting shards had to be checked on disk or fetched. A falling hit ratio after warmup means evictions or failed span writes keep invalidating the cache |
 | `kosha_hydrations_total` | counter | `source` | Segment files a hydration needed, by where they came from. `s3`: fetched from the object store. `peer`: streamed from the replica holding the hydration lease. `local`: already in the local cache when the fetch ran. Ranged span reads of doc stores and postings are not counted. Stays at zero without S3 |
+| `kosha_deletion_vectors_loaded_total` | counter | `source` | Deletion bitmaps resolved while loading a namespace's deletes after boot (its first use, a refresh, a publish rebase, a branch), by where they came from (#858). `snapshot`: from the namespace's deletion snapshot. `object`: read from the bitmap's own object. A steadily rising `object` count on a large namespace means its manifests carry no snapshot or an unreadable one |
+| `kosha_namespace_loads_total` | counter | | Namespaces whose deletes were loaded after boot: the first use of one boot restored unloaded, or a namespace this process did not hold yet (#858) |
 | `kosha_hydration_lease_outcome_total` | counter | `outcome` | Cross-replica hydration lease claims (S3 and Postgres builds with `POD_IP` set). `won`: this replica fetches the file. `streamed_from_peer`: another replica held the lease and served the bytes. `timeout`: the holder did not serve the bytes within the peer-fetch budget (or the fetch failed), and the file was fetched from S3 instead |
 | `kosha_segment_checksum_failures_total` | counter | none | Hydrated segment files that failed their `_COMMIT` size or CRC check, refetch failures included. The same number as `segment_checksum_failures` in `GET /v1/stats` |
 | `kosha_span_writes_total` | counter | `outcome` | Fetched byte ranges (kNN postings, term postings, page documents, sidecar headers) by what became of their write into the span cache. `written`: written by the background span writer. `dropped`: the writer's queue (256 MiB) was full; the span was held in memory by the request that fetched it and not cached. `inline`: queue and held cap (1 GiB) both full; written on the fetching thread (a scoring thread for kNN), which brings back the disk stall this writer removes. Expected 0 at target load: **alert on any increase**, it means the cache disk is far behind the fetch rate. `failed`: a write that did not complete (it invalidates the posting presence cache). The same numbers as `span_writes` in `GET /v1/stats` |
 | `kosha_span_writes_dropped_bytes_total` | counter | none | Bytes of the `dropped` span writes above |
 | `kosha_span_write_queue_bytes` | gauge | none | Span bytes queued for the background writer (at most 256 MiB, plus never-dropped header spans) |
 | `kosha_span_held_bytes` | gauge | none | Bytes of dropped span writes held in memory by in-flight requests (at most 1 GiB) |
+
+### Process memory
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `kosha_process_resident_bytes` | gauge | none | Resident set size of the server process (`VmRSS`). Linux only; 0 elsewhere |
+| `kosha_process_resident_anon_bytes` | gauge | none | Its anonymous part (`RssAnon`): heap and thread stacks, without file mappings or the page cache. Linux only; 0 elsewhere |
+| `kosha_allocator_bytes` | gauge | `state` | The heap allocator (jemalloc, #785). `allocated`: bytes in live allocations. `active`: bytes in the pages that hold them. `resident`: the allocator's memory in RAM, including freed pages not yet returned to the OS. `retained`: returned to the OS but still mapped (virtual only) |
+
+`resident` well above `allocated` for minutes is memory the allocator has not returned yet;
+freed pages go back on a decay timer (10 s by default, tunable with
+`_RJEM_MALLOC_CONF=dirty_decay_ms:...,muzzy_decay_ms:...`). `allocated` growing with no
+matching workload is a leak in the server. `kosha_process_resident_anon_bytes` far above the
+allocator's `resident` is memory outside the heap allocator.
 
 Values that already exist elsewhere in the server (cache bytes, NVMe evictions, checksum
 failures, queue depth) are read when Prometheus scrapes, not counted twice.
@@ -161,15 +196,28 @@ Present only on a pod with `KOSHA_BILLING=on` (#349).
 | `kosha_billing_catalog_reloads_total` | counter | `outcome` | Plan catalog reloads: `applied`, or `rejected` (invalid, or drops a plan an account is on; the old catalog stays) |
 | `kosha_billing_refresh_failures_total` | counter | none | Standings refreshes that failed; the pod enforces its previous standings |
 
+### Postgres connections
+
+Present once the process has opened a Postgres store (`DATABASE_URL`, **postgres** build). Read
+from the pools at scrape time (`kosha_control::pg_pool`).
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `kosha_postgres_connections` | gauge | `pool`, `state` | Open connections of this process. `pool`: `general` (every store), `leases` (reserved for writer leases; opened only by writer roles) or `hydration` (reserved for hydration leases; opened only by query pods). `state`: `in_use` (lent to a query or transaction) or `idle`. Summed over pods, this is Kosha's share of the server's `max_connections` |
+| `kosha_postgres_connections_max` | gauge | `pool` | Most connections each pool may open: `KOSHA_PG_MAX_CONNECTIONS` for `general`, 2 each for `leases` and `hydration`. `in_use` pinned at the maximum means queries are queueing for a connection |
+
 ## Namespace labels
 
 `KOSHA_METRICS_NAMESPACE_LABELS=on` adds a `namespace` label to
-`kosha_search_requests_total`, and to no other metric. The label value is the internal,
-tenant-qualified namespace name (`tenant/namespace`).
+`kosha_search_requests_total`, and exports `kosha_namespace_segments` (gauge, live segments
+of each namespace this pod holds a manifest for, #785) and
+`kosha_namespace_publication_lag_seconds` (gauge, age of the oldest change of each namespace
+this writer acknowledged but has not published; 0 when caught up). No other metric gets the label. The
+label value is the internal, tenant-qualified namespace name (`tenant/namespace`).
 
 The trade-off:
 
-- **Cardinality.** Each namespace adds up to four series. Fine for tens of namespaces; for
+- **Cardinality.** Each namespace adds one series per search outcome and one per labelled gauge. Fine for tens of namespaces; for
   thousands it inflates Prometheus memory and query cost.
 - **Cross-tenant leakage.** Everyone who can read `/metrics` sees every tenant's namespace
   names and request rates. Pair it with `KOSHA_METRICS_AUTH=admin` if scrapers are not

@@ -884,12 +884,25 @@ pub(crate) fn run_snapshot_tick(state: &AppState, now_ms: u64) -> usize {
                 .sum::<Option<u64>>()
             {
                 Some(bytes) => {
+                    let mut meters = BTreeMap::from([(meter::STORED_BYTES.to_string(), bytes)]);
+                    // Pinned namespaces (G31, #808) also bill their bytes
+                    // once per reserved replica.
+                    if let Some(pinning) = state
+                        .indexer
+                        .manifest_shared(&NamespaceId(root.clone()))
+                        .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning))
+                    {
+                        meters.insert(
+                            meter::PINNED_BYTES.to_string(),
+                            bytes.saturating_mul(u64::from(pinning.replicas)),
+                        );
+                    }
                     let spooled = meter.emit(&UsageEvent {
                         id: format!("stored/{root}/{hour}"),
                         tenant: tenant.clone(),
                         namespace: namespace.clone(),
                         at_ms: hour * HOUR_MS,
-                        meters: BTreeMap::from([(meter::STORED_BYTES.to_string(), bytes)]),
+                        meters,
                     });
                     if spooled {
                         meter.snapshotted.lock().unwrap().insert(root.clone(), hour);

@@ -112,12 +112,13 @@ client-python-test:
 	$(PYTHON) -m pip install -e "clients/python[hosted,ingest]" pytest pyyaml
 	$(PYTHON) -m pytest clients/python/tests/ scripts/tests/ -q
 
-# ── TypeScript and Go SDKs (#351, ADR-351) ─────────────────────────────────
+# ── TypeScript, Go and Rust SDKs (#351, #757, ADR-351) ────────────────────
 #
 # Types are generated from the checked-in OpenAPI 3 document; the generated
 # files are committed and `clients-gen-check` (CI: clients.yml) fails on
 # drift. The Go generator is pinned in clients/go/tools/go.mod, the TS one in
-# clients/typescript/package-lock.json.
+# clients/typescript/package-lock.json, and the Rust one is stdlib Python in
+# clients/rust/tools/gen_types.py.
 
 .PHONY: clients-gen clients-gen-check clients-test clients-conformance clients-conformance-run
 
@@ -128,9 +129,10 @@ CLIENTS_COMPOSE := docker compose -f docker-compose.yml \
 clients-gen:
 	cd clients/typescript && npm ci --no-audit --no-fund && npm run gen
 	cd clients/go && $(GO) tool -modfile=tools/go.mod oapi-codegen -config oapi-codegen.yaml ../../$(API_SPEC_DIR)/kosha.openapi.json
+	$(PYTHON) clients/rust/tools/gen_types.py $(API_SPEC_DIR)/kosha.openapi.json clients/rust/src/generated.rs
 
 clients-gen-check: clients-gen
-	@git diff --exit-code --stat -- clients/typescript/src/generated clients/go/zz_generated_types.go || \
+	@git diff --exit-code --stat -- clients/typescript/src/generated clients/go/zz_generated_types.go clients/rust/src/generated.rs || \
 		(echo "generated SDK types are stale: run 'make clients-gen' and commit the result" && exit 1)
 	$(PYTHON) clients/conformance/check_coverage.py
 	@test "$$(cd clients/go && $(GO) list -m all)" = "github.com/decover-tech/kosha/clients/go" || \
@@ -139,6 +141,7 @@ clients-gen-check: clients-gen
 clients-test:
 	cd clients/typescript && npm ci --no-audit --no-fund && npm run typecheck && npm test
 	cd clients/go && $(GO) vet ./... && $(GO) test -race ./...
+	cd clients/rust && cargo clippy --all-targets -- -D warnings && cargo test
 
 # Brings up the read/write split stack with the conformance overlay, then
 # runs the Python, TypeScript and Go runners through faultproxy.py.
@@ -223,6 +226,9 @@ db-migrate: db-bootstrap
 	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/010_namespace_lifecycle.sql; \
 	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/011_billing_ledger.sql; \
 	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/012_admin_idempotency.sql; \
+	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/013_saml_and_verified_domains.sql; \
+	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/014_ip_allowlists.sql; \
+	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/015_ingest_placement.sql; \
 	psql "$$KOSHA_DB_URL" -v ON_ERROR_STOP=1 -f crates/kosha-control/migrations/002_grant_kosha_role.sql
 
 # ── All ────────────────────────────────────────────────────────────────────

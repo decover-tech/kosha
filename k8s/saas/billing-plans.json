@@ -5,9 +5,19 @@
     "unpaid": {
       "kind": "free",
       "meters": {
-        "queries": {},
-        "billable_bytes_written": {},
-        "stored_bytes": {}
+        "queries": {"included": 1000},
+        "billable_bytes_written": {"included": 10485760},
+        "stored_bytes": {"included": 10485760}
+      },
+      "limits": {
+        "qps": 5,
+        "concurrent_queries": 2,
+        "write_docs_per_sec": 100,
+        "write_bytes_per_sec": 1048576,
+        "namespaces": 2,
+        "docs_per_namespace": 1000,
+        "bytes_per_namespace": 10485760,
+        "max_body_bytes": 2097152
       }
     },
     "launch": {

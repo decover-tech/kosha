@@ -161,6 +161,39 @@ def counter_deltas(before: dict | None, after: dict | None, requests: int, hits:
     return out or None
 
 
+# Object-store fetches the server counts on the query path: ranged GETs and
+# whole-file fetches of postings and of the doc store. Footers, vector
+# postings and segment metadata are not in these counters.
+REMOTE_FETCH_KEYS = [
+    f"{group}.{kind}"
+    for group in ("posting_reads", "doc_store_reads")
+    for kind in ("ranged_gets", "whole_files")
+]
+
+
+def remote_fetches(before: dict | None, after: dict | None) -> dict | None:
+    """Posting + doc-store object-store fetches during the phase, from two
+    /v1/stats bodies. A warm phase that reports 0 here served every posting
+    and stored id from memory or local disk, so its rows must not be
+    labeled as S3 reads. None when either body or a counter is missing."""
+    if not before or not after:
+        return None
+    fb, fa = {}, {}
+    for key in ("posting_reads", "doc_store_reads"):
+        _flatten(key, before.get(key), fb)
+        _flatten(key, after.get(key), fa)
+    if any(k not in fb or k not in fa for k in REMOTE_FETCH_KEYS):
+        return None
+    out = {k: fa[k] - fb[k] for k in REMOTE_FETCH_KEYS}
+    out["total"] = sum(out.values())
+    out["bytes"] = sum(
+        fa.get(f"{g}.{b}", 0) - fb.get(f"{g}.{b}", 0)
+        for g in ("posting_reads", "doc_store_reads")
+        for b in ("ranged_bytes", "whole_bytes")
+    )
+    return out
+
+
 class ResourceSampler:
     """Samples the server process's CPU and RSS and host CPU once a second
     from /proc. The process is found by name (`kosha-server`, the bench

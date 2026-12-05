@@ -132,6 +132,7 @@ fn query(vector: Vec<f32>) -> SearchQuery {
         filter: None,
         scoring: None,
         vectors: None,
+        exact: false,
     });
     query
 }
@@ -342,4 +343,164 @@ fn namespace_lookup_keeps_probe_count_flat_and_recall_matches_the_old_plan() {
     stale.version += 1;
     let (_, stats) = routed.search_with_stats(&ns, &stale, &q, None).unwrap();
     assert_eq!(stats.knn_centroids_scanned, 1000);
+}
+
+#[test]
+fn sharded_knn_uses_namespace_centroids() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = Indexer::new(root.path().into()).with_wal(false);
+    let root_ns = NamespaceId("sharded-knn".into());
+    let shards = 4u32;
+
+    // Route documents across 4 shards into 16 segments per shard (64 total),
+    // half in the positive orthant and half in the negative orthant.
+    let mut all_docs = Vec::new();
+    for batch in 0..16 {
+        let mut by_shard: Vec<Vec<Document>> = vec![Vec::new(); shards as usize];
+        for j in 0..80 {
+            let i = batch * 80 + j;
+            let sign = if batch < 8 { 1.0 } else { -1.0 };
+            let offset = (j % 20) as f32 * 0.001 + (batch % 8) as f32 * 0.02;
+            let id = format!("doc-{i:05}");
+            let s = kosha_core::sharding::shard_for_document(&id, shards) as usize;
+            let doc = Document {
+                id: DocumentId(id),
+                fields: vec![Field::vector("emb", vec![sign, offset, 0.0, 0.0])],
+            };
+            all_docs.push(doc.clone());
+            by_shard[s].push(doc);
+        }
+        for (s, docs) in by_shard.into_iter().enumerate() {
+            if docs.is_empty() {
+                continue;
+            }
+            let shard_ns = kosha_core::sharding::shard_namespace(&root_ns, s as u32);
+            idx.index_documents(shard_ns.clone(), docs).unwrap();
+            idx.flush_namespace(&shard_ns).unwrap();
+        }
+    }
+
+    let shard_manifests: Vec<Option<Arc<Manifest>>> = (0..shards)
+        .map(|s| {
+            let shard_ns = kosha_core::sharding::shard_namespace(&root_ns, s);
+            Some(Arc::new(commit(&idx, &shard_ns)))
+        })
+        .collect();
+    let mut root_manifest = Manifest::empty(1);
+    root_manifest.shards = Some(shards);
+    let merged = kosha_core::sharding::merge_shard_manifests(&root_manifest, &shard_manifests);
+    let total_segs = merged.segments.len();
+    assert!(
+        total_segs >= 40,
+        "expected >=40 shard segments, got {total_segs}"
+    );
+
+    let q = query(vec![1.0, 0.045, 0.0, 0.0]);
+    let off = Searcher::new(root.path().into())
+        .with_knn_namespace_centroids(true)
+        .with_sharded_knn_centroids(false);
+    let (res_off, stats_off) = off.search_with_stats(&root_ns, &merged, &q, None).unwrap();
+
+    let on = Searcher::new(root.path().into())
+        .with_knn_namespace_centroids(true)
+        .with_sharded_knn_centroids(true);
+    let (res_on, stats_on) = on.search_with_stats(&root_ns, &merged, &q, None).unwrap();
+
+    // With sharded centroids enabled, only the matching orthant's centroids
+    // are scored (~half of total_segs), proving the merged centroid planner ran
+    // instead of falling back to scanning every segment.
+    assert!(
+        stats_on.knn_centroids_scanned < stats_off.knn_centroids_scanned,
+        "expected sharded centroid planner to scan fewer centroids: on={} off={}",
+        stats_on.knn_centroids_scanned,
+        stats_off.knn_centroids_scanned
+    );
+    assert_eq!(res_on.results.len(), 10);
+    let ids_off: HashSet<_> = res_off.results.iter().map(|h| &h.doc_id).collect();
+    let ids_on: HashSet<_> = res_on.results.iter().map(|h| &h.doc_id).collect();
+    assert_eq!(ids_on, ids_off);
+}
+
+#[test]
+fn knn_centroids_with_tombstones_recall_within_0_005() {
+    let root = tempfile::tempdir().unwrap();
+    let idx = Indexer::new(root.path().into()).with_wal(false);
+    let ns = NamespaceId("tombstone-centroids".into());
+    let mut all_docs = Vec::new();
+    for seg in 0..40 {
+        let docs = append(&idx, &ns, (seg * 20)..((seg + 1) * 20));
+        all_docs.extend(docs);
+    }
+    let manifest = commit(&idx, &ns);
+    assert_eq!(manifest.segments.len(), 40);
+
+    // Tombstone 50% of positions in every segment (even doc seqs), plus
+    // tombstone 100% of one segment to verify fully-deleted skipping.
+    let mut tombstones: HashMap<SegmentId, HashSet<u32>> = HashMap::new();
+    let mut dead_ids: HashSet<DocumentId> = HashSet::new();
+    for (seg_idx, entry) in manifest.segments.iter().enumerate() {
+        let mut del = HashSet::new();
+        for pos in 0..entry.doc_count {
+            if seg_idx == 0 || pos % 2 == 0 {
+                del.insert(pos);
+                let global_i = seg_idx * 20 + pos as usize;
+                dead_ids.insert(DocumentId(format!("doc-{global_i:05}")));
+            }
+        }
+        tombstones.insert(entry.segment_id.clone(), del);
+    }
+
+    let routed = Searcher::new(root.path().into()).with_knn_namespace_centroids(true);
+    let baseline = Searcher::new(root.path().into()).with_knn_namespace_centroids(false);
+
+    let targets = [0.0041f32, 0.0553, 0.0981, 0.1422, 0.1913];
+    let mut routed_hits = 0usize;
+    let mut base_hits = 0usize;
+    for target in targets {
+        let q = query(vec![1.0, target, 0.0, 0.0]);
+        let (r_res, r_stats) = routed
+            .search_with_stats(&ns, &manifest, &q, Some(&tombstones))
+            .unwrap();
+        let (b_res, b_stats) = baseline
+            .search_with_stats(&ns, &manifest, &q, Some(&tombstones))
+            .unwrap();
+        // Centroid planner stayed active even with tombstones present.
+        assert!(
+            r_stats.knn_centroids_scanned < b_stats.knn_centroids_scanned,
+            "tombstones should not disable centroid planning: routed={} baseline={}",
+            r_stats.knn_centroids_scanned,
+            b_stats.knn_centroids_scanned
+        );
+        // Compute exact top-10 among live documents.
+        let mut truth: Vec<_> = all_docs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| !dead_ids.contains(&d.id))
+            .map(|(i, doc)| {
+                let sign = if i / 20 < 10 { 1.0 } else { -1.0 };
+                let offset = (i % 20) as f32 * 0.001 + (i / 20 % 10) as f32 * 0.02;
+                let sim = (sign + target as f64 * offset as f64)
+                    / (1.0 + (offset as f64) * (offset as f64)).sqrt();
+                (&doc.id, sim)
+            })
+            .collect();
+        truth.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let truth: HashSet<_> = truth[..10].iter().map(|(id, _)| *id).collect();
+        routed_hits += r_res
+            .results
+            .iter()
+            .filter(|h| truth.contains(&h.doc_id))
+            .count();
+        base_hits += b_res
+            .results
+            .iter()
+            .filter(|h| truth.contains(&h.doc_id))
+            .count();
+    }
+    let routed_recall = routed_hits as f64 / (targets.len() * 10) as f64;
+    let base_recall = base_hits as f64 / (targets.len() * 10) as f64;
+    assert!(
+        (base_recall - routed_recall) <= 0.005,
+        "tombstone-aware centroid recall dropped: routed={routed_recall:.4} base={base_recall:.4}"
+    );
 }

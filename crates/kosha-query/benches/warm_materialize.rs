@@ -117,15 +117,18 @@ fn build_corpus(
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         branch: None,
         schema: None,
         retired: Default::default(),
         shards: None,
+        ..Default::default()
     }
 }
 
 fn mk_query(text: &str, topk: usize) -> SearchQuery {
     SearchQuery {
+        sparse_knn: None,
         query_text: text.into(),
         max_results: topk,
         from: 0,

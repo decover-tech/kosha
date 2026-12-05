@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: kosha-private-gcp
+  namespace: kosha
+  annotations:
+    # Internal passthrough LB that the PSC service attachment publishes.
+    # Delete this file and service-attachment-gcp.yaml on EKS.
+    networking.gke.io/load-balancer-type: Internal
+spec:
+  type: LoadBalancer
+  selector:
+    app: kosha
+    role: query
+  ports:
+    - name: https
+      port: 443
+      targetPort: 8080

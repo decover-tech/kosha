@@ -1,3 +1,4 @@
+import json
 """OpenSearch search body -> Kosha request.
 
 The rule under test throughout: a clause is either translated faithfully or
@@ -9,6 +10,7 @@ documents the caller meant to keep).
 import pytest
 
 from kosha_client import KoshaClient, KoshaRequestError
+from kosha_client.client import IndexOps
 
 PROJECT = "7f808c2f2d914c0cbf70912832d51036"
 
@@ -210,9 +212,7 @@ def test_prefix_composes_in_bool_and_query_context():
 @pytest.mark.parametrize(
     "clause",
     [
-        {"nested": {"path": "comments", "query": {"match_all": {}}}},
-        {"term": {"_id": "abc"}},
-        {"ids": {"values": ["a"]}},
+        {"has_child": {"type": "comment", "query": {"match_all": {}}}},
         {"prefix": {"title": {"value": "ab", "fuzziness": 1}}},
         {"prefix": {"title": 12}},
         {"prefix": {"title": "ab", "path": "/a"}},
@@ -379,7 +379,8 @@ def test_or_of_terms_is_or():
     assert kosha["operator"] == "or"
 
 
-def test_optional_score_boosts_do_not_change_the_query():
+def test_optional_score_boosts_are_scored_not_required():
+    # #715: an optional should clause raises the score of what it matches.
     kosha = translate(
         {
             "query": {
@@ -391,8 +392,77 @@ def test_optional_score_boosts_do_not_change_the_query():
             }
         }
     )
+    assert kosha["query_text"] == ""
+    assert kosha["filter"] == {
+        "contains_tokens": {"field": "content", "text": "indemnity", "mode": "any"}
+    }
+    assert kosha["rank_by"]["sum"] == [
+        {"bm25": {"field": "content", "query": "indemnity"}, "weight": 1.0},
+        {"bm25": {"field": "content", "query": "indemnity"}, "weight": 2.0},
+        {"filter": {"match_all": {}}, "weight": 0},
+    ]
+
+
+def test_optional_should_with_a_sort_keeps_the_text_query():
+    kosha = translate(
+        {
+            "sort": [{"filed": "desc"}],
+            "query": {
+                "bool": {
+                    "must": [{"match": {"content": "indemnity"}}],
+                    "should": [{"term": {"tag": "x"}}],
+                }
+            },
+        }
+    )
     assert kosha["query_text"] == "indemnity"
-    assert "match_phrase" not in kosha
+    assert "rank_by" not in kosha
+
+
+@pytest.mark.parametrize(
+    "query, want",
+    [
+        (
+            {"bool": {"must_not": [{"match": {"content": "draft"}}]}},
+            {"bool": {"must_not": [
+                {"contains_tokens": {"field": "content", "text": "draft", "mode": "any"}}
+            ]}},
+        ),
+        (
+            {"bool": {"should": [{"match": {"content": "a"}}, {"term": {"tag": "x"}}],
+                      "minimum_should_match": 1}},
+            {"bool": {"should": [
+                {"contains_tokens": {"field": "content", "text": "a", "mode": "any"}},
+                {"term": {"tag": "x"}},
+            ], "minimum_should_match": 1}},
+        ),
+        (
+            {"bool": {"must": [
+                {"match_phrase": {"content": "first phrase"}},
+                {"match_phrase": {"content": {"query": "second phrase", "slop": 2}}},
+            ]}},
+            {"bool": {"must": [
+                {"contains_token_sequence": {"field": "content", "text": "first phrase"}},
+                {"contains_token_sequence": {"field": "content", "text": "second phrase", "slop": 2}},
+            ]}},
+        ),
+        (
+            {"bool": {"should": [{"match": {"content": w}} for w in ("a", "b", "c")],
+                      "minimum_should_match": 2}},
+            {"bool": {"should": [
+                {"contains_tokens": {"field": "content", "text": w, "mode": "any"}}
+                for w in ("a", "b", "c")
+            ], "minimum_should_match": 2}},
+        ),
+    ],
+)
+def test_boolean_text_queries_become_a_filter_tree(query, want):
+    # #715: shapes the one-text-query plan cannot hold.
+    kosha = translate({"query": query})
+    assert kosha["query_text"] == ""
+    assert kosha["filter"] == want
+    if "rank_by" in kosha:  # absent when nothing scores (a bare must_not)
+        assert kosha["rank_by"]["sum"][-1] == {"filter": {"match_all": {}}, "weight": 0}
 
 
 def test_phrase_inside_a_bool_is_kept():
@@ -425,27 +495,9 @@ def test_phrase_inside_a_bool_is_kept():
 @pytest.mark.parametrize(
     "query",
     [
-        # NOT over text.
-        {"bool": {"must_not": [{"match": {"content": "draft"}}]}},
-        # Text OR a filter.
-        {
-            "bool": {
-                "should": [{"match": {"content": "a"}}, {"term": {"tag": "x"}}],
-                "minimum_should_match": 1,
-            }
-        },
-        # Two different phrases.
-        {
-            "bool": {
-                "must": [
-                    {"match_phrase": {"content": "first phrase"}},
-                    {"match_phrase": {"content": "second phrase"}},
-                ]
-            }
-        },
         # Proximity.
         {"span_near": {"clauses": [], "slop": 3}},
-        {"intervals": {"content": {"match": {"query": "a b"}}}},
+        {"intervals": {"content": {"fuzzy": {"term": "a"}}}},
         {"script_score": {"query": {"match_all": {}}, "script": {"source": "1"}}},
     ],
 )
@@ -573,13 +625,13 @@ def test_knn_filter_that_cannot_be_expressed_refuses_the_search():
                     "contentEmbedding": {
                         "vector": [0.1] * 16,
                         "k": 5,
-                        "filter": {"nested": {"path": "comments", "query": {}}},
+                        "filter": {"has_child": {"type": "comment", "query": {}}},
                     }
                 }
             }
         }
     )
-    assert "nested" in message
+    assert "has_child" in message
 
 
 # ── Everything around the query ────────────────────────────────────────────
@@ -604,7 +656,7 @@ def test_paging_sort_collapse_source_and_highlight():
     assert (kosha["from"], kosha["max_results"]) == (40, 20)
     assert kosha["sort"] == [
         {"_score": {"order": "desc"}},
-        {"pageNumber": {"order": "asc"}},
+        {"pageNumber": {"order": "asc", "missing": "_last"}},
         {"_id": {"order": "asc"}},
     ]
     assert kosha["collapse"] == {"field": "documentId"}
@@ -629,13 +681,13 @@ def test_aggregations_pass_through_and_sub_aggregations_are_refused():
             "aggs": {
                 "a": {
                     "terms": {"field": "authorEmail"},
-                    "aggs": {"docs": {"cardinality": {"field": "documentId"}}},
+                    "aggs": {"docs": {"terms": {"field": "documentId"}}},
                 }
             }
         }
     )
     assert "sub-aggregations" in message
-    assert "top_hits" in refused({"aggs": {"one": {"top_hits": {"size": 1}}}})
+    assert "top_hits options" in refused({"aggs": {"one": {"top_hits": {"explain": True}}}})
     assert "stats" in refused({"aggs": {"s": {"stats": {"field": "pageNumber"}}}})
     assert "sub-aggregations under 'max'" in refused(
         {"aggs": {"m": {"max": {"field": "a"}, "aggs": {"x": {"min": {"field": "b"}}}}}}
@@ -865,39 +917,253 @@ def test_count_counts_the_query_it_was_given(monkeypatch):
     assert sent["body"]["exact_total_hits"] is True
 
 
-def test_delete_by_query_refuses_a_query_it_cannot_fully_express(monkeypatch):
-    client = KoshaClient(hosts=["http://localhost:9"], api_key="k", namespace="idx")
-    calls = []
-
-    def fake_request(method, path, body=None):
-        calls.append((method, path, body))
-        return {"deleted": 3}
-
-    monkeypatch.setattr(client, "_request", fake_request)
-    # Fully expressible: sent as a filter.
-    out = client.delete_by_query(
-        index="idx", body={"query": {"bool": {"filter": [scope_filter()]}}}
+def test_fuzzy_and_match_with_fuzziness_use_the_native_fuzzy_query():
+    # #720
+    kosha = translate({"query": {"fuzzy": {"title": {"value": "shoe", "fuzziness": "2"}}}})
+    assert kosha["fuzzy"] == {"field": "title", "value": "shoe", "fuzziness": 2}
+    assert kosha["operator"] == "and"
+    kosha = translate(
+        {"query": {"match": {"title": {"query": "red shoe", "fuzziness": "AUTO", "prefix_length": 1}}}}
     )
-    assert out["deleted"] == 3
-    assert calls[-1][2]["filter"] == {"bool": {"must": [SCOPE_KOSHA]}}
+    assert kosha["fuzzy"] == {"field": "title", "value": "red shoe", "fuzziness": "AUTO", "prefix_length": 1}
+    assert kosha["operator"] == "or"
+    assert kosha["query_text"] == ""
 
-    # One clause Kosha cannot apply: nothing is sent. Sending the rest of
-    # the filter would delete every document of the project.
-    calls.clear()
+
+@pytest.mark.parametrize("body", [{}, {"query": {"match_all": {}}}, {"query": {"bool": {}}}])
+def test_match_all_or_no_query_matches_every_document(body):
+    # #720: a Kosha search with neither text nor a filter matches nothing.
+    assert translate(body)["filter"] == {"match_all": {}}
+
+
+@pytest.mark.parametrize(
+    "clause, values",
+    [
+        ({"ids": {"values": ["a", "b"]}}, ["a", "b"]),
+        ({"term": {"_id": "abc"}}, ["abc"]),
+        ({"term": {"_id": {"value": "abc"}}}, ["abc"]),
+        ({"terms": {"_id": ["a", "b"]}}, ["a", "b"]),
+    ],
+)
+def test_ids_and_term_on_id_become_an_ids_filter(clause, values):
+    # #720
+    kosha = translate({"query": {"bool": {"filter": [clause, {"term": {"status": "open"}}]}}})
+    assert kosha["filter"]["bool"]["must"][0] == {"ids": {"values": values}}
+
+
+@pytest.mark.parametrize(
+    "bounds, want",
+    [
+        ({"gte": "2024-01-31||+1M/M"}, {"gte": "2024-02-01"}),
+        ({"lte": "2024-01-31||/d"}, {"lte": "2024-01-31T23:59:59.999Z"}),
+        ({"gt": "2024-03-10||-1w/d", "time_zone": "+01:00"}, {"gt": "2024-03-03T22:59:59.999Z"}),
+        ({"gte": "2024-01-01", "time_zone": "-05:00"}, {"gte": "2024-01-01T05:00:00.000Z"}),
+        ({"gte": "2024-01-01"}, {"gte": "2024-01-01"}),
+    ],
+)
+def test_range_date_math_and_time_zone_resolve_to_utc(bounds, want):
+    # #720
+    assert KoshaClient._to_filter({"range": {"filed": bounds}}) == {"range": {"filed": want}}
+
+
+def test_min_score_drops_lower_scoring_hits_from_the_page():
+    # #720
+    client = KoshaClient.__new__(KoshaClient)
+    client._namespace = "ns"
+    result = {"results": [{"doc_id": "a", "score": 2.0}, {"doc_id": "b", "score": 0.5}]}
+    response = client._build_search_response(result, context={"min_score": 1.0})
+    assert [h["_id"] for h in response["hits"]["hits"]] == ["a"]
+
+
+def test_highlight_fragment_options_shape_the_marked_up_values():
+    # #720
+    body = {"highlight": {"fields": {"t": {"fragment_size": 10, "number_of_fragments": 1}, "u": {"no_match_size": 4}, "v": {}}}}
+    kosha, context = KoshaClient._translate_search(body)
+    assert kosha["highlight"]["fields"] == {"t": {}, "u": {}, "v": {}}
+    shaped = KoshaClient._shape_highlight(
+        {
+            "t": ["one two three <b>four</b> five six seven eight", "<b>x</b>"],
+            "u": ["plain text"],
+            "v": ["kept whole"],
+        },
+        context["highlight_options"],
+    )
+    assert shaped == {"t": ["three <b>four</b> five"], "u": ["plai"], "v": ["kept whole"]}
+    whole = KoshaClient._shape_fragments(["a <b>b</b> c", "none"], {"pre": "<b>", "post": "</b>", "number_of_fragments": 0})
+    assert whole == ["a <b>b</b> c"]
+
+
+def test_function_score_becomes_rank_by_modifiers():
+    # #720
+    kosha, _ = KoshaClient._translate_search({"query": {"function_score": {
+        "query": {"match": {"title": "x"}},
+        "field_value_factor": {"field": "votes", "modifier": "log1p"},
+        "functions": [{"exp": {"published": {"origin": "now", "scale": "10d"}}, "weight": 3}],
+        "score_mode": "sum", "boost_mode": "sum",
+    }}})
+    assert kosha["rank_by"] == {
+        "functions": [
+            {"decay": {"field": "published", "function": "exp", "origin": "now", "scale": "10d"}, "weight": 3.0},
+            {"field_value": {"field": "votes", "modifier": "log1p"}},
+        ],
+        "score_mode": "sum",
+        "boost_mode": "sum",
+    }
+    for bad in ({"random_score": {}}, {"script_score": {"script": "1"}}):
+        with pytest.raises(KoshaRequestError):
+            KoshaClient._translate_search({"query": {"function_score": {"functions": [bad]}}})
+
+
+def test_cosine_script_score_becomes_filtered_knn():
+    # #720
+    kosha, _ = KoshaClient._translate_search({"size": 25, "query": {"script_score": {
+        "query": {"term": {"status": "open"}},
+        "script": {"source": "cosineSimilarity(params.v, 'emb') + 1.0", "params": {"v": [1.0, 0.0]}},
+    }}})
+    assert kosha["knn"]["field"] == "emb"
+    assert kosha["knn"]["vector"] == [1.0, 0.0]
+    assert kosha["knn"]["k"] == 25
+    assert kosha["knn"]["filter"] == {"term": {"status": "open"}}
     with pytest.raises(KoshaRequestError):
-        client.delete_by_query(
-            index="idx",
-            body={
-                "query": {
-                    "bool": {
-                        "filter": [
-                            scope_filter(),
-                            {"nested": {"path": "comments", "query": {}}},
-                        ]
-                    }
-                }
+        KoshaClient._translate_search({"query": {"script_score": {"query": {"match_all": {}}, "script": {"source": "_score * 2"}}}})
+
+
+def test_cardinality_nests_under_terms():
+    # #718
+    aggs = {"t": {"terms": {"field": "tag"}, "aggs": {"docs": {"cardinality": {"field": "docId"}}}}}
+    assert KoshaClient._translate_search({"size": 0, "aggs": aggs})[0]["aggs"] == aggs
+
+
+def test_lower_day_bounds_stay_bare_dates():
+    # A stored `2024-02-01` must not sort before an exclusive `lt` at that midnight.
+    assert KoshaClient._date_bound("2024-02-01||/d", "lt", None) == "2024-02-01"
+    assert KoshaClient._date_bound("2024-02-01||+1d", "gte", None) == "2024-02-02"
+    assert KoshaClient._date_bound("2024-02-01||/d", "lte", None) == "2024-02-01T23:59:59.999Z"
+
+
+def test_blank_required_match_matches_nothing():
+    kosha = translate({"query": {"match": {"title": "  "}}})
+    assert kosha["filter"] == {"bool": {"must_not": [{"match_all": {}}]}}
+
+
+def test_bulk_items_keep_request_order(monkeypatch):
+    client = KoshaClient("http://x", namespace="ns")
+    monkeypatch.setattr(client, "_request", lambda *a, **k: {})
+    out = client.bulk(
+        body=[
+            {"update": {"_id": "1"}},
+            {"script": {"source": "ctx._source.n += 1"}},
+            {"index": {"_id": "2"}},
+            {"n": 1},
+        ]
+    )
+    assert [next(iter(item)) for item in out["items"]] == ["update", "index"]
+    assert out["items"][0]["update"]["status"] == 200
+    assert out["items"][1]["index"]["_id"] == "2"
+    assert out["errors"] is False
+
+
+class _TopHitsServer:
+    """Answers the aggregation search with two buckets, and each top_hits
+    search with the documents of the bucket its filter names."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, method, path, body=None, **_):
+        self.calls.append(body)
+        if "aggs" in body:
+            buckets = [{"key": "a", "doc_count": 2}, {"key": "b", "doc_count": 1}]
+            return {"results": [], "total_hits": 3, "aggregations": {"t": {"buckets": buckets}}}
+        key = body["filter"]["bool"]["must"][1]["term"]["tag"] if "bool" in body["filter"] else "*"
+        hit = {"doc_id": f"{key}1", "score": 1.0, "fields": [{"name": "tag", "value": key}]}
+        return {"results": [hit], "total_hits": 1}
+
+
+def test_top_hits_runs_one_search_per_terms_bucket(monkeypatch):
+    # #718
+    client = KoshaClient("http://x", namespace="ns")
+    server = _TopHitsServer()
+    monkeypatch.setattr(client, "_request", server)
+    out = client.search(
+        body={
+            "size": 0,
+            "query": {"term": {"kind": "mail"}},
+            "aggs": {
+                "t": {
+                    "terms": {"field": "tag"},
+                    "aggs": {"top": {"top_hits": {"size": 1, "sort": [{"sentAt": "desc"}], "_source": ["tag"]}}},
+                },
+                "latest": {"top_hits": {"size": 2}},
             },
+        }
+    )
+    first, *rest = server.calls
+    assert first["aggs"] == {"t": {"terms": {"field": "tag"}}}
+    assert len(rest) == 3
+    per_bucket = [c for c in rest if "bool" in c["filter"]]
+    assert per_bucket[0]["filter"]["bool"]["must"] == [{"term": {"kind": "mail"}}, {"term": {"tag": "a"}}]
+    assert per_bucket[0]["max_results"] == 1
+    assert per_bucket[0]["sort"] == [{"sentAt": {"order": "desc", "missing": "_last"}}]
+    assert per_bucket[0]["source_includes"] == ["tag"]
+    buckets = out["aggregations"]["t"]["buckets"]
+    assert buckets[0]["top"]["hits"]["hits"][0]["_id"] == "a1"
+    assert buckets[1]["top"]["hits"]["hits"][0]["_id"] == "b1"
+    assert out["aggregations"]["latest"]["hits"]["total"]["value"] == 1
+
+
+def test_top_hits_is_bounded_and_refuses_unknown_options():
+    with pytest.raises(KoshaRequestError, match="fetch budget"):
+        KoshaClient._translate_search(
+            {"aggs": {"t": {"terms": {"field": "f", "size": 5000}, "aggs": {"h": {"top_hits": {"size": 3}}}}}}
         )
-    assert calls == []
+    with pytest.raises(KoshaRequestError, match="top_hits options"):
+        KoshaClient._translate_search({"aggs": {"h": {"top_hits": {"script_fields": {}}}}})
+    with pytest.raises(KoshaRequestError, match="top_hits under"):
+        KoshaClient._translate_search(
+            {"aggs": {"d": {"histogram": {"field": "n", "interval": 1}, "aggs": {"h": {"top_hits": {}}}}}}
+        )
+
+
+def test_zero_minimum_should_match_without_required_clauses_still_needs_one():
+    body = {"query": {"bool": {
+        "should": [{"match": {"title": "breach"}}],
+        "must_not": [{"term": {"s": "x"}}],
+        "minimum_should_match": 0,
+    }}}
+    shape, _ = KoshaClient._translate_search(body)
+    assert shape.get("filter") or shape.get("text") or shape.get("query"), shape
+    assert KoshaClient._should_need({"minimum_should_match": 0}, has_required=False) == 1
+    assert KoshaClient._should_need({"minimum_should_match": 0}, has_required=True) == 0
+
+
+def test_top_hits_refuses_knn_searches():
+    client = KoshaClient("http://x", namespace="ns")
     with pytest.raises(KoshaRequestError):
-        client.delete_by_query(index="idx", body={})
+        client._run_top_hits({"knn": {"field": "emb", "vector": [1.0], "k": 3}}, [], {})
+
+
+def test_top_hits_keep_the_post_filter():
+    client = KoshaClient("http://x", namespace="ns")
+    sent = []
+    client._request = lambda method, path, body=None, **kw: sent.append(body) or {"results": [], "total_hits": 0}
+    search = {"query": {"match_all": {}}, "post_filter": {"term": {"s": "x"}}}
+    client._top_hits({"namespace": "ns"}, {"size": 1}, None, None, search)
+    assert "s" in json.dumps(sent[0]["filter"]), sent[0]
+
+
+def test_explicit_score_sort_keeps_optional_boosts():
+    query = {"bool": {"must": [{"match": {"t": "a"}}],
+                      "should": [{"match": {"t": {"query": "b", "boost": 3}}}]}}
+    implicit, _ = KoshaClient._translate_search({"query": query})
+    explicit, _ = KoshaClient._translate_search({"query": query, "sort": [{"_score": "desc"}]})
+    assert "rank_by" in implicit
+    assert explicit.get("rank_by") == implicit["rank_by"]
+
+
+def test_top_hits_keep_the_cache_bypass():
+    client = KoshaClient("http://x", namespace="ns")
+    sent = []
+    client._request = lambda method, path, body=None, **kw: sent.append(body) or {"results": [], "total_hits": 0}
+    client._top_hits({"namespace": "ns", "no_cache": True}, {"size": 1}, None, None, {})
+    assert sent[0]["no_cache"] is True

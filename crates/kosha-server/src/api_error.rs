@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// The contract revision (`info.version` of the checked-in OpenAPI
 /// documents), sent as `Kosha-Api-Version` on every response. A test keeps
 /// it equal to the spec.
-pub(crate) const API_VERSION: &str = "1.2.0";
+pub(crate) const API_VERSION: &str = "1.10.1";
 
 /// The delay a retryable error advertises when its call site knows no
 /// better one.
@@ -43,6 +43,7 @@ pub(crate) enum ErrorCode {
     Unauthenticated,
     PaymentRequired,
     PermissionDenied,
+    IpNotAllowed,
     NamespaceQuotaExceeded,
     DocQuotaExceeded,
     VectorDimsExceeded,
@@ -69,12 +70,13 @@ pub(crate) enum ErrorCode {
 impl ErrorCode {
     /// Every code, in the order docs/api/errors.md lists them.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const ALL: [ErrorCode; 26] = [
+    pub(crate) const ALL: [ErrorCode; 27] = [
         Self::InvalidArgument,
         Self::InvalidQuery,
         Self::Unauthenticated,
         Self::PaymentRequired,
         Self::PermissionDenied,
+        Self::IpNotAllowed,
         Self::NamespaceQuotaExceeded,
         Self::DocQuotaExceeded,
         Self::VectorDimsExceeded,
@@ -105,6 +107,7 @@ impl ErrorCode {
             Self::Unauthenticated => "unauthenticated",
             Self::PaymentRequired => "payment_required",
             Self::PermissionDenied => "permission_denied",
+            Self::IpNotAllowed => "ip_not_allowed",
             Self::NamespaceQuotaExceeded => "namespace_quota_exceeded",
             Self::DocQuotaExceeded => "doc_quota_exceeded",
             Self::VectorDimsExceeded => "vector_dims_exceeded",
@@ -135,6 +138,7 @@ impl ErrorCode {
             Self::Unauthenticated => 401,
             Self::PaymentRequired => 402,
             Self::PermissionDenied
+            | Self::IpNotAllowed
             | Self::NamespaceQuotaExceeded
             | Self::DocQuotaExceeded
             | Self::VectorDimsExceeded => 403,
@@ -186,6 +190,9 @@ impl ErrorCode {
             Self::PaymentRequired => {
                 "Billing (#349) refuses this operation for the tenant's account standing."
             }
+            Self::IpNotAllowed => {
+                "The client address is outside the tenant's or the API key's IP allowlist (`/v1/admin/tenants/{tenant}/ip-allowlist`, `/v1/admin/api-keys/{key_id}/ip-allowlist`)."
+            }
             Self::PermissionDenied => {
                 "The key may not do this: the admin or internal credential is required, or a scoped key lacks the scope or namespace."
             }
@@ -203,7 +210,7 @@ impl ErrorCode {
                 "A precondition does not hold, e.g. deleting a namespace that is not a branch."
             }
             Self::WriteConflict => {
-                "A concurrent writer published first. Retrying the identical request is safe."
+                "A concurrent writer published first (`details.reason`: segment_retired when a compaction replaced a segment the write read). Retrying the identical request is safe."
             }
             Self::LegacyRouteDisabled => {
                 "An unversioned legacy route that is off for this tenant. `details.replacement` names the /v1 route."
@@ -226,7 +233,7 @@ impl ErrorCode {
             }
             Self::UpstreamError => "A provider the server called (embedding, rerank) failed.",
             Self::Unavailable => {
-                "A dependency is unavailable (`details.reason`: control_store, hydration_failed, writer_lease, ingest_unreachable, ...)."
+                "A dependency is unavailable (`details.reason`: control_store, hydration_failed, object_store, writer_lease, ingest_unreachable, ...)."
             }
         }
     }
@@ -776,6 +783,26 @@ mod tests {
                 code.description()
             ));
         }
+        out.push_str(
+            "\n## Object-store failures on writes\n\n\
+             A transient object-store failure (throttling, a 5xx, a timeout, a dropped \
+             connection) is `unavailable` with `details.reason: \"object_store\"`. On a \
+             write route (index, replace, update) `details.outcome` says what happened \
+             to the write:\n\n\
+             | `outcome` | meaning | `retryable` |\n|---|---|---|\n\
+             | `not_applied` | Nothing of the write took effect: the store refused every \
+             attempt before acting on it (429, or a throttling code such as \
+             `503 SlowDown`), or the request failed before anything was written (a \
+             condition or update lookup). | yes |\n\
+             | `unknown` | The write may have taken effect: an attempt timed out, lost its \
+             connection or got a 5xx without a throttling code (a bare 503 included), the \
+             records were already durable in the write-ahead log when a later step \
+             failed, or another shard of a sharded write applied its part. | yes for plain \
+             upserts, deletes, `doc` merges and `lte`/`eq` conditional writes (a replay \
+             converges); no for a scripted update or a `{\"not_exists\": true}` or `lt` \
+             conditional write, whose replay finds the landed document and is not \
+             harmless |\n",
+        );
         out
     }
 }

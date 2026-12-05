@@ -44,6 +44,7 @@ NOT_APIS = {
     "create_namespace",
     "list_namespaces",
     "delete_namespace",
+    "set_shards",
     "request",
 }
 
@@ -142,13 +143,15 @@ def test_each_filter_kind_is_translated(kind):
         "exists": {"field": "status"},
         "prefix": {"status": "op"},
         "bool": {"filter": [{"term": {"status": "open"}}]},
+        "ids": {"values": ["d1"]},
+        "nested": {"path": "a", "query": {"term": {"a.x": "1"}}},
     }[kind]
     assert KoshaClient._to_filter({kind: sample})
 
 
 def test_a_kind_outside_the_registry_is_refused():
-    with pytest.raises(KoshaRequestError, match="'nested' as a filter"):
-        KoshaClient._to_filter({"nested": {"path": "a", "query": {"match_all": {}}}})
+    with pytest.raises(KoshaRequestError, match="'has_child' as a filter"):
+        KoshaClient._to_filter({"has_child": {"type": "a", "query": {"match_all": {}}}})
     assert KoshaClient._text_leaf({"query_string": {"query": "a"}}) is None
 
 
@@ -163,7 +166,7 @@ def test_each_text_kind_is_a_text_leaf(kind):
     assert KoshaClient._text_leaf({kind: sample}) is not None
 
 
-@pytest.mark.parametrize("kind", sorted(AGG_KINDS))
+@pytest.mark.parametrize("kind", sorted(AGG_KINDS - {"nested", "reverse_nested"}))
 def test_each_aggregation_kind_is_passed_through(kind):
     spec = {"field": "priority"}
     assert KoshaClient._translate_aggs({"a": {kind: spec}}, parent=None) == {"a": {kind: spec}}

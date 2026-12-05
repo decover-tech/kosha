@@ -123,6 +123,7 @@ fn retire(manifest: &mut Manifest, segment: &str) {
         deletion_generation: None,
         retired_at_ms: NOW,
         retired_in_version: manifest.version,
+        held_by_branch: false,
     });
 }
 

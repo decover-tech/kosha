@@ -42,14 +42,22 @@ are durable in the write-ahead log (WAL). What "durable" means depends on
 | `local` (the default) | process crash and pod restart on the same node and disk. The WAL file is fsynced, and so is its directory, before the ack | loss of the node's disk before the next flush uploads a segment to S3. The server says this at startup: "acked writes are not S3-durable until flushed" |
 | `s3` | loss of the node. Each group commit is a conditional PUT (`If-None-Match: *`) to `_wal/{writer_id}/` in the bucket, and the ack waits for it | nothing short of losing the bucket. A PUT that fails or times out fails the write (HTTP 500), and nothing in it is acked. The server will not start against a store that ignores conditional PUT |
 
-Concurrent writes share a commit. One leader collects the records that are
-waiting, writes them as one WAL file (or one PUT), syncs once, and then acks
-every caller in the group. A lone writer never waits for the window.
+Concurrent writes share a commit, including writes to the same namespace
+(#785). One leader collects the records that are waiting, writes them as one
+WAL file (or one PUT), syncs once, and then acks every caller in the group. A
+lone writer never waits for the window. A write takes its place in the WAL
+order under its namespace's write lock, then waits for the commit with no
+lock held. Its documents enter the write buffer, and become visible to
+searches, only after the commit succeeds, and in WAL order, so the buffer
+always holds what WAL replay would rebuild. If the commit fails, the write
+fails and nothing of it is buffered. Each WAL stripe (`KOSHA_WAL_STRIPES`)
+has one commit in flight at a time, so a write that arrives during a commit
+waits for it and then rides the next one.
 
 | Setting | Value | Source |
 | --- | --- | --- |
 | Group-commit window | 2 ms | `crates/kosha-write/src/wal.rs` (`GroupCommitConfig::default`), override `KOSHA_WAL_GROUP_COMMIT_MS` |
-| Group-commit size cut | 4 MiB | `crates/kosha-write/src/wal.rs` (`GroupCommitConfig::default`), override `KOSHA_WAL_GROUP_COMMIT_BYTES` |
+| Group-commit size cut | 16 MiB | `crates/kosha-write/src/wal.rs` (`GroupCommitConfig::default`), override `KOSHA_WAL_GROUP_COMMIT_BYTES` |
 | S3 WAL PUT timeout | 10 s | `crates/kosha-server/src/s3_wal.rs` (`timeout_from_env`), override `KOSHA_WAL_S3_TIMEOUT_MS` |
 
 Ack latency:
@@ -69,6 +77,41 @@ fsync per 16 appends. They are not production numbers.
   comes from a simulated PUT model (`crates/kosha-write/benches/s3_wal_ack.rs`),
   not from a bucket.
 
+### Writes that race a namespace delete
+
+A delete wins over the writes it races, on a writer that holds the
+namespace's writer lease (#254). When a namespace (or its tenant) is
+deleted by another pod while this writer still holds acknowledged writes
+to it that it has not published, those writes are discarded, not
+published into a new incarnation. The writer drops its whole state of the
+deleted incarnation (write buffer, unpublished segments, WAL records,
+local segment files) and logs a WARN naming the namespace and how many
+acknowledged documents it discarded, at the first of:
+
+- its next publication of the namespace, which finds no stored manifest;
+- its next write to the namespace after it has forgotten that the
+  namespace is registered, which then finds that the write re-created it.
+  The writer forgets this when it purges the deletion record
+  (`KOSHA_DELETION_PURGE_INTERVAL_MS`); the purge itself drops nothing.
+
+Until then, writes to the namespace are still acknowledged, and they are
+discarded too. A write after the drop starts a new incarnation holding only
+what is written from then on.
+
+This is a change from earlier releases for deployments with more than one
+writer pod: there, every write re-created the deleted namespace in the
+control store, so writes acknowledged after a delete on another pod (and,
+on that writer's next publication, writes acknowledged before it) were
+published into a new incarnation. In the reference deployment (one ingest
+pod; query pods forward writes and deletes to it) the window does not
+exist: the namespace's own writer handles the delete and drops its state
+in the delete request itself.
+
+Not covered: with `KOSHA_WAL_INDEXING=indexer`, an indexer pod registers a
+namespace before it indexes WAL records for it and does not check whether
+that registration re-created it, so WAL records written before a delete
+can re-create the namespace. That is unchanged from earlier releases.
+
 ### Consistency
 
 - **Read-your-writes is the default.** A search with no `consistency` field
@@ -82,10 +125,15 @@ fsync per 16 appends. They are not production numbers.
   is `eventual`. An explicit `"consistency": "strong"` on such a pod fails
   with a message that says why. Set the internal key on every pod to get
   read-your-writes everywhere.
-- **Exception: a writer ahead of the published manifest.** If the tail and
-  the manifest disagree, the search retries and then returns 503. If the
-  writer has moved past the manifest the query pod has, the search falls
-  back to `eventual` and sets `consistency_fallback` in the response.
+- **Exception: a publication in flight.** If the tail and the manifest
+  disagree on a version (a flush, compaction or delete is publishing, or
+  the writer is restarting), the search refreshes its manifest and retries
+  for up to `KOSHA_STRONG_PUBLICATION_WAIT_MS` (default 2000 ms; a normal
+  publication settles in tens of milliseconds). If they still disagree, it
+  serves the published manifest without the tail and sets
+  `diagnostics.consistency_fallback` (`consistency_fallback` in the result)
+  instead of returning 503. Only a tail that cannot be fetched at all
+  returns 503.
 - **`eventual`** searches only what has been flushed into segments and
   published in the manifest. See write-to-searchable latency below.
 
@@ -102,32 +150,52 @@ its last good manifest.
 A search can ask for fresher data with `max_staleness_seconds`. That makes
 the pod check the manifest version before it answers.
 
+`flush()` writes the namespace's buffered documents to a segment and
+publishes it before it returns. It is never needed for a strong read. After
+it returns, an `eventual` read on the pod that flushed sees the write; an
+`eventual` read on another query pod sees it after that pod's next manifest
+poll (up to 500 ms), or at once with `max_staleness_seconds: 0`
+(`flush_makes_eventual_reads_current_on_the_flushing_pod_only` in
+`crates/kosha-server/src/main.rs`). On Kosha Cloud, ingest and query run on
+separate pods, so an `eventual` read right after `flush()` can miss the
+write for up to one poll interval; use `strong` to read your own writes.
+
 ### Write-to-searchable latency
 
 | Read | Visible after |
 | --- | --- |
 | `strong` (the default) | the write's acknowledgement. The tail scan sees it immediately |
-| `eventual`, same pod | the next flush, plus the time to build the segment. A flush is triggered by the idle-flush timer, by the size threshold below, by a delete-by-query on the namespace (it flushes the buffer and publishes), or by an explicit flush |
+| `eventual`, same pod | the next flush, plus the time to build the segment. A flush is triggered by the idle-flush timer, by the size thresholds below (run by a background flush worker, #785), by a delete-by-query on the namespace (it flushes the buffer and publishes), or by an explicit flush |
 | `eventual`, another query pod | the next flush, plus up to one manifest poll interval |
 
 | Setting | Value | Source |
 | --- | --- | --- |
 | Idle flush | 1000 ms | `crates/kosha-server/src/main.rs` (`DEFAULT_FLUSH_MAX_AGE_MS`), override `KOSHA_FLUSH_MAX_AGE_MS` (`0` disables the timer) |
-| Size flush | 1000 docs per namespace | `crates/kosha-server/src/main.rs` (`flush_threshold`), override `KOSHA_FLUSH_THRESHOLD` |
+| Size flush | 1000 docs or 64 MiB per namespace, whichever comes first | `crates/kosha-server/src/main.rs` (`flush_threshold`, `flush_bytes`), override `KOSHA_FLUSH_THRESHOLD`, `KOSHA_FLUSH_BYTES` |
 | Idle flush check | every 250 ms (a quarter of the idle flush, at least 50 ms) | `crates/kosha-server/src/main.rs` (`idle_flush_tick`), follows `KOSHA_FLUSH_MAX_AGE_MS` |
 
 The idle timer measures a namespace's age from its oldest pending document.
 With no other trigger, a namespace becomes due for an idle flush about
 1.25 s after its oldest pending write (1000 ms plus one 250 ms check). That
-is when the flush starts, not when the document is visible, and there is no
-upper bound on visibility. One timer thread flushes and publishes every due
-namespace in turn and waits one check interval after each pass, so a
-document also waits for its own segment build and publish and for the
-flushes and publishes of every namespace ahead of it in that pass and the
-one before. With many active namespaces or large buffers this adds seconds.
-That is the likely source of the tail in the first measurement below (21
+is when the flush starts, not when the document is visible. With background
+flush workers (`KOSHA_FLUSH_WORKERS`, the default) the timer only queues due
+namespaces for them, so a document waits for a free worker, its own segment
+build and its publication; without workers the timer flushes and publishes
+due namespaces itself, in turn, skipping one whose publication is already
+running. Neither the timer nor a worker waits on another namespace's
+publication: one that finds a namespace being published by another thread
+puts it back and retries it after one check interval. A namespace whose
+publication failed or was put back stays due (a manifest ahead of its last
+publication counts, not only a pending buffer). The measurements below
+predate these changes: the timer then flushed and published every due
+namespace itself, in turn, which is the likely source of their tail (21
 namespaces, p99 4.6 s); that run did not record flush timings.
 A document written while older ones are pending is published sooner.
+
+How far publication may fall behind is bounded by
+`KOSHA_MAX_PUBLICATION_LAG_MS` (default 30 s; see Limits): past it, writes to
+the namespace get a retryable 429 until it catches up, instead of being
+acknowledged while query pods fall further behind.
 
 | Measurement | p50 | p99 | Result file |
 | --- | --- | --- | --- |
@@ -229,11 +297,13 @@ not apply it, so it is safe to retry.
 | Requests in flight | 256 | 503 `unavailable`, retryable, with `Retry-After` (below) | `crates/kosha-server/src/http.rs` (`Config::new`), override `KOSHA_HTTP_MAX_INFLIGHT` |
 | Concurrent searches | 8 | queued up to the search queue depth (below), then 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission), override `KOSHA_MAX_CONCURRENT_SEARCHES` |
 | Search queue wait | 10,000 ms | 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission), override `KOSHA_SEARCH_QUEUE_TIMEOUT_MS` |
+| Search run time | 30,000 ms | 429 `overloaded`, retryable, at the next stage boundary | `crates/kosha-server/src/main.rs` (`Searcher::with_search_deadline`), override `KOSHA_SEARCH_DEADLINE_MS` (`0` disables) |
 | Request body read timeout | 300 s | 408 `request_timeout`, retryable | `crates/kosha-server/src/main.rs` (`io_timeout_secs`), override `KOSHA_HTTP_IO_TIMEOUT_SECS` |
 | Search queue depth | 4 × permits | 429 `overloaded`, retryable | `crates/kosha-server/src/main.rs` (search admission, `permits * 4`), override `KOSHA_SEARCH_QUEUE_DEPTH` |
 | Unindexed backlog per namespace | 2 GiB | index and replace get 429 `overloaded`, retryable, with `Retry-After` (below) until flushes catch up | `crates/kosha-server/src/unindexed.rs` (`DEFAULT_MAX_UNINDEXED_BYTES`), override `KOSHA_MAX_UNINDEXED_BYTES` (`0` disables) |
+| Publication lag per namespace | 30 s: oldest unpublished change, or the projected upload time of the segments not yet in S3 at the namespace's measured upload rate | index and replace get 429 `overloaded` (`details.reason: "publication_backlog"`), retryable, with `Retry-After` (below), until the publication catches up | `crates/kosha-server/src/publish_lag.rs` (`DEFAULT_MAX_PUBLICATION_LAG_MS`), override `KOSHA_MAX_PUBLICATION_LAG_MS` (`0` disables) |
 | Connection and in-flight shed `Retry-After` | 1 s | sent with the 503 | `crates/kosha-server/src/api_error.rs` (`DEFAULT_RETRY_AFTER`, which `busy` in `http.rs` uses because it sets no delay of its own), no override |
-| Unindexed backlog `Retry-After` | 1 s | sent with the 429 | `crates/kosha-server/src/unindexed.rs` (`BACKPRESSURE_RETRY_AFTER_SECS`), no override |
+| Unindexed backlog and publication lag `Retry-After` | 1 s | sent with the 429 | `crates/kosha-server/src/unindexed.rs` (`BACKPRESSURE_RETRY_AFTER_SECS`), no override |
 
 Memory admission (`KOSHA_SEGMENT_LIVE_MAX_BYTES`, `KOSHA_ADMISSION_TIMEOUT_MS`)
 and the per-search hydration ceiling (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`) also

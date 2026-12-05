@@ -4,6 +4,8 @@ How the numbers in the README were produced, which comparisons do not exist yet,
 
 ## What to quote
 
+Next to other engines, quote the 2026-11-28/29 same-corpus table under [Same-corpus OpenSearch and Elasticsearch](#same-corpus-opensearch-and-elasticsearch) (Kosha, OpenSearch, Elasticsearch, Lance). The Kosha-only rows below are the earlier November runs, kept for history and for kNN.
+
 Kosha, 8 QPS open loop, top 10, 30 minutes per phase, recorded 2026-11-20/21 on `main` after pulls #362 and #373.
 
 | Workload | Phase | p50 | p90 | p99 | Errors | Run |
@@ -19,7 +21,7 @@ Recall@10 of that kNN run against exact brute force, 100 queries: mean 0.90, med
 
 "Fresh pod" waits until `/readyz`, which is after the namespace has been preloaded. It is not an on-demand cold read. The BM25 preload of the 23 GB working set took 7.3 minutes on that run. The vector namespace (~249 GB) took 1h55m and the following run hit the 2h warmup timeout. Warm cache-on and cache-off kNN medians match, so those kNN responses do not look like result-cache hits.
 
-Per-request logs for runs from 44892212058 on are in `s3://decoverai-bench-corpus-cache/runs/<run_id>/`. That bucket is private.
+Per-request logs for runs from 44892212058 on are archived under `runs/<run_id>/` in the bench corpus bucket, which is private.
 
 ### Hardware and build
 
@@ -50,7 +52,7 @@ Do not subtract these from the MS MARCO rows.
 
 ### Same-corpus OpenSearch and Elasticsearch
 
-Recorded 2026-11-29 on one `m7i.8xlarge`, the same 10M MS MARCO corpus (`s3://decoverai-bench-corpus-cache/msmarco-10m`), the same `queries.txt` (1,677 queries), open-loop 8 QPS, top 10, 1,800 seconds per phase, ids only (`_source: false`). Client latency is `query_bench.py`'s percentile. 14,401 requests, 0 errors, 0 zero-hit responses in every phase. Request-cache hit deltas were 0 in every phase, including the defaults phases, so those two phases are not a result-cache comparison. Kosha's cache-on row above is a result-cache hit path.
+Recorded 2026-11-29 on one `m7i.8xlarge`, the same 10M MS MARCO corpus (the bench corpus cache's `msmarco-10m`), the same `queries.txt` (1,677 queries), open-loop 8 QPS, top 10, 1,800 seconds per phase, ids only (`_source: false`). Client latency is `query_bench.py`'s percentile. 14,401 requests, 0 errors, 0 zero-hit responses in every phase. Request-cache hit deltas were 0 in every phase, including the defaults phases, so those two phases are not a result-cache comparison. Kosha's cache-on row above is a result-cache hit path.
 
 | Engine | Phase | p50 | p90 | p99 | Run |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -58,12 +60,16 @@ Recorded 2026-11-29 on one `m7i.8xlarge`, the same 10M MS MARCO corpus (`s3://de
 | OpenSearch 3.10.1 | warm, request cache at default | 6.4 ms | 8.4 ms | 10.6 ms | 46225911925 |
 | Elasticsearch 9.5.7 | warm, request cache off | 6.4 ms | 9.8 ms | 13.3 ms | [46230873683](https://github.com/decover-tech/kosha/actions/runs/46230873683) |
 | Elasticsearch 9.5.7 | warm, request cache at default | 6.4 ms | 9.7 ms | 13.2 ms | 46230873683 |
+| Kosha (segments on S3, warmed to RAM + local disk) | warm, result cache off | 13.8 ms | 23.7 ms | 36.3 ms | [46119479389](https://github.com/decover-tech/kosha/actions/runs/46119479389) |
+| Kosha | warm, result cache on | 2.1 ms | 9.8 ms | 24.5 ms | 46119479389 |
+| Lance 14.0.3 on S3, Iceberg REST catalog, top-10 ids read from S3 per query | warm, no result cache | 41.2 ms | 68.9 ms | 116.9 ms | [46238888714](https://github.com/decover-tech/kosha/actions/runs/46238888714) |
+| Lance, same | cold first pass (1,678 requests) | 109.2 ms | 173.1 ms | 362.8 ms | 46238888714 |
 
 One node, heap `-Xms31g -Xmx31g`, 8 primary shards, 0 replicas, `refresh_interval: -1`, one refresh, then `_forcemerge?max_num_segments=1`. BM25 `k1=1.2` / `b=0.75`. Analyzer `kosha_standard` (whitespace, lowercase, ASCII edge punctuation), not Lucene's `standard` analyzer. Security off. The query cache stayed at the engine default. Translog durability and the codec stayed at the engine default.
 
 OpenSearch store size 19.93 GB, bulk 174.1 s, refresh 3.5 s, force-merge 103.2 s. Both force-merge calls reported 8/8 shards successful, and `_stats` still said 175 segments. Elasticsearch store size 9.88 GB, bulk 160.2 s, refresh 3.2 s, force-merge 73.0 s, 8 segments. Elasticsearch refused `search.concurrent_segment_search.enabled` (not a recognized persistent setting). OpenSearch accepted `search.concurrent_segment_search.mode=all`. Lucene versions reported by the nodes: OpenSearch 10.6.0, Elasticsearch 10.5.2.
 
-These rows are not the same boot as Kosha run 44892212058. No `suite=bm25` re-run was in this campaign. Kosha's published index is about 200 segments and a 48 GiB in-process segment cache. These engines use a 31 GiB heap and the page cache, and OpenSearch was still on 175 segments. Ranking was not compared. The August table above is a different corpus and a different cluster.
+The Kosha rows are a same-campaign `suite=bm25` run (`mode=restore`, `bm25_docs=10m`, `warm_gate=queries`, `return_fields=ids`) on 2026-11-28 at 76aa3bd; the other engines ran on 2026-11-29 at 440022a / 1631178, and only bench scripts changed between those commits. They replace the 44892212058 rows above as the numbers to quote next to the Lucene engines. Kosha's published index is about 200 segments and a 48 GiB in-process segment cache. These engines use a 31 GiB heap and the page cache, and OpenSearch was still on 175 segments. Ranking was not compared. The August table above is a different corpus and a different cluster.
 
 Both engines, one node, heap `-Xms31g -Xmx31g` (the compressed-oops ceiling; the rest of the 128 GiB is the page cache). Index: 8 primary shards, 0 replicas, `refresh_interval: -1` for the load and for the measured window, one `_refresh`, then `_forcemerge?max_num_segments=1` (one segment per shard). BM25 `k1=1.2` / `b=0.75`. Analyzer `kosha_standard`: whitespace, lowercase, ASCII punctuation stripped from token edges, empty tokens dropped — Kosha's `standard` chain, not Lucene's `standard` analyzer. Translog durability and the codec stay at each engine's default. Security is off. `search.concurrent_segment_search` is set to OpenSearch `mode=all` and Elasticsearch `enabled=true`; with one segment per shard that setting does not add threads inside a shard, and the 8 shards are the per-query parallelism. A refusal from either engine is stored on `load.json` and the run continues.
 
@@ -101,6 +107,23 @@ Fairness, for anyone quoting the 2026-11-29 table next to the November Kosha row
 - Ranking is not compared. The analyzer is aligned with Kosha `standard` so the token stream is the same kind of work, not so the top-10 ids match.
 - Elasticsearch 9.5.7 is Elastic License 2.0 and is pulled at runtime. OpenSearch 3.10.1 is Apache-2.0.
 
+### Lance over an Iceberg REST catalog
+
+**Fairness correction (2026-11-30, [#698](https://github.com/decover-tech/kosha/issues/698)).** The Kosha and Lance warm rows above did not do the same work per query. Kosha's `warm_gate=queries` warmup loads its working set into memory and local disk before timing, so its timed queries do not read postings or stored ids from S3. The Lance warm phase projected `id` in the search, so every query read the 10 external ids from the data files on S3. An external reproduction on pylance 14.0.3 split the 41.2 ms p50 into about 10.5 ms of BM25 ranking and 30.9 ms of id reads from S3. With a resident `_rowid -> id` map, it measured Lance 15.0.0 at 6.2 ms p50 (2 partitions) and 3.8 ms (17 partitions). Don't quote the 41.2 ms row as Lance's warm latency. Two changes to the harness:
+
+- `run_lance.sh` adds a `warm_nocache_idmap` phase (`query_bench_lance.py --id-source map`). It builds the id map once, before timing, and records the map's build time and Arrow bytes. The search returns only `_rowid` and `_score`, and the summary's `split_ms` gives ranking and id-lookup percentiles separately. The original `warm_nocache` (`--id-source take`) still runs for comparison.
+- Kosha phase JSONs now include `remote_fetches`: posting and doc-store object-store fetches (ranged GETs and whole files, plus bytes) in the measured window, diffed from `/v1/stats`. A warm row should be labeled "on S3" only if that count is non-zero.
+
+This harness still does not run a sustained-throughput or peak-RSS phase. The external run measured one at a 180 s hold: Kosha 174.8 QPS at C32 (40.6% HTTP 429 at C64), Lance 1,204–1,438 QPS, and peak RSS of 11.0 GiB vs 6.6–8.6 GiB. That phase is tracked in #698.
+
+
+Recorded 2026-11-29, run [46238888714](https://github.com/decover-tech/kosha/actions/runs/46238888714), `suite=lance` (`vm/run_lance.sh`). The rows are in the same-corpus table above. pylance 14.0.3, lance-namespace 0.13.0, lance-namespace-impls 0.4.2. The table lives on S3 in the bench stack's segment bucket. It is declared in, and found through, `apache/iceberg-rest-fixture:1.10.1`. Iceberg's spec only allows Parquet, ORC and Avro data files, so this is a Lance table cataloged in Iceberg, not Lance files inside an Iceberg table. Load: 10,000,000 rows written in 738 s, one INVERTED (BM25) index built in 67 s, 14.6 GB on S3.
+
+- **Analyzer.** The indexed column is the passage with Kosha's `standard@1` edge trim already applied. The index then uses Lance's whitespace tokenizer, lowercase, and no stemming, stop words or folding. Queries get the same trim.
+- **Phases.** Each phase is its own process. `cold_first_pass` starts with empty Lance caches and makes one pass over the 1,677 queries; its 1,678 requests made 48,876 object-store reads (1.74 GB). `warm_nocache` runs `prewarm_index` and one unmeasured pass, then 1,800 s with a 64 GiB index cache. It still made 80,530 object-store reads over 14,401 requests (about 5.6 per query), because fetching the top-10 ids reads the data files. Lance has no result cache.
+- **Client.** The client calls Lance in-process, with no HTTP hop, which slightly favors Lance against the Kosha and Lucene clients.
+- **Catalog shims.** lance-namespace's Iceberg implementation calls `/v1/<warehouse>/...`, and the reference fixture only routes `/v1/...`, so `iceberg_prefix_proxy.py` strips that segment. It sits on the catalog path only, never the query path. The table's S3 location comes from the catalog. Lance is then given that URI, because with pylance 14.0.3 a namespace client on an `s3://` path crashes in a storage-options callback (run 46236430104).
+
 ### turbopuffer's published figures
 
 turbopuffer's full-text figures (warm 13/18/29 ms, cold 316/381/559 ms) are for **1M docs, ~300 MB**, not 10M. Their vector figures (warm 14/17/27 ms) are for 10M docs. Older sections of RESULTS.md compared Kosha at 10M BM25 against the 1M full-text figures. The results file's 2026-11-21 correction says to treat the 10M BM25 rows as a scale result, not a like-for-like comparison. A 1M slice is a workflow input (`bm25_docs: 1m`) and had not been published as a result row when this page was written. All turbopuffer numbers are vendor-reported.
@@ -124,7 +147,7 @@ Full protocol, warm-gate modes, and the CI workflow inputs are in [scripts/bench
 1. Fetch MS MARCO with `scripts/bench/bm25_scale/fetch_msmarco.py` (and `fetch_msmarco_embeddings.py` for the vector suite). The synthetic stand-in is `generate_corpus.py --docs 10000000 --avg-bytes 900 --seed 42`.
 2. Build segments with the offline builder, or load through `load_corpus.py`. On the server set `KOSHA_FLUSH_THRESHOLD` high (the README suggests `50000`), `KOSHA_FLUSH_MAX_AGE_MS=0`, and `KOSHA_COMPACTION_INTERVAL_MS=0` during the load so the idle flush and the compaction scheduler do not cut the run apart.
 3. Dispatch `.github/workflows/benchmark.yml` (`workflow_dispatch`). Default suite is both BM25 and vector, `mode=restore` from a snapshot, `qps=8`. `duration=1800` is the publication-length phase; the workflow default of 300 is a short check. The job needs the bench AWS credentials and the infra repo token named in the workflow file. It tears the VM down on success.
-4. OpenSearch or Elasticsearch on the same corpus: dispatch `suite=opensearch` or `suite=elasticsearch` as in the section above (`run_lucene.sh` on the bench VM). `load_corpus_opensearch.py` and `query_bench_opensearch.py` are the pieces that script runs. A same-corpus pair is not in git yet.
+4. OpenSearch or Elasticsearch on the same corpus: dispatch `suite=opensearch` or `suite=elasticsearch` as in the section above (`run_lucene.sh` on the bench VM). `load_corpus_opensearch.py` and `query_bench_opensearch.py` are the pieces that script runs. The 2026-11-29 table above is that same-corpus run.
 
 Query the engine the way the harness does: open-loop 8 QPS, top 10, BM25 `operator: or` on the MS MARCO workload (the August runs were AND, and the results file records that AND returned zero hits on about a third of natural-language queries).
 
@@ -133,3 +156,5 @@ Query the engine the way the harness does: open-loop 8 QPS, top 10, BM25 `operat
 [scripts/bench/compare](../scripts/bench/compare/README.md) starts OpenSearch 2.18.0 and `decoverai/kosha:0.1.0`, generates a few thousand synthetic documents, and runs [scripts/bench/run_benchmark.py](../scripts/bench/run_benchmark.py) against both. That measures one laptop-sized corpus. It does not replace the table above. The publication-scale single-node run is the Lucene suite in the benchmark workflow, described above. The result file in `scripts/bench/compare` is a placeholder until someone runs that laptop script and commits the machine description with the JSON.
 
 `run_benchmark.py` is also the older single-client microbench (lexical and kNN). It expects you to pass `--corpus` and `--queries` and to already have both servers listening. It does not send an API key, so the Kosha process has to be started with `KOSHA_AUTH=disabled` or the compare compose file.
+
+[scripts/bench/compare/chroma](../scripts/bench/compare/chroma/README.md) is a small local vector comparison against Chroma (`chromadb==1.5.9` HTTP server vs release `kosha-server` standalone) on 10,000 × 384-d synthetic clustered vectors with exact brute-force recall@10 for unfiltered, equality-filtered (10% selectivity), and compound-filtered (~5% selectivity) kNN. Recorded local results live in [scripts/bench/compare/chroma/RESULTS.md](../scripts/bench/compare/chroma/RESULTS.md).

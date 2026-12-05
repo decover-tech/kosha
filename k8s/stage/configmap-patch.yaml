@@ -24,3 +24,13 @@ metadata:
 data:
   KOSHA_LEGACY_ROUTES: "off"
   KOSHA_KNN_PROBE_RADIUS_ALPHA: "0"
+  # Metering and billing (#348, #349), Stripe test mode. Checkout and the
+  # portal send users back to the staging kosha-web dashboard; redirect URLs
+  # kosha-web passes must share this origin.
+  KOSHA_USAGE_METERING: "on"
+  KOSHA_BILLING: "on"
+  KOSHA_BILLING_PLANS_FILE: /etc/kosha/plans/billing-plans.json
+  KOSHA_BILLING_PLANS_WATCH: "on"
+  KOSHA_BILLING_PROVIDER: stripe
+  KOSHA_BILLING_SCHEDULER: "on"
+  KOSHA_BILLING_RETURN_URL: https://preview.kosha-website.pages.dev/dashboard/

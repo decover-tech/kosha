@@ -7,6 +7,244 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.10.1]
+
+### Added
+
+- `pinning` in the `GET /v1/namespaces/{namespace}/stats` response (#808):
+  the namespace's pinning, or `null` when it is not pinned. The server
+  already sent it; the spec now lists it.
+
+## [1.10.0]
+
+### Added
+
+- `POST /v1/namespaces/{namespace}/hint_cache_warm` (#770): start warming a
+  namespace before its first query; answers with `status` `accepted`,
+  `already_hinted` or `busy` (at most two passes per pod), or 404 for an
+  unknown namespace.
+- Language analyzers and `stem_<language>` / `stop_<language>` filters for
+  18 Snowball languages (#804).
+- `POST /v1/namespaces/{namespace}/_debug/recall` (#805): kNN recall of the
+  index against an exact search, over sampled or given query vectors.
+- `knn.exact` (#805): score every document the filters let through exactly
+  instead of probing the vector index.
+- `GET`/`POST /v1/namespaces/{namespace}/metadata` (#808): namespace
+  pinning, `{"pinning": {"replicas": N}}` (1 to 16; `0` or `null`
+  unpins, admin key). A shared-pool query pod forwards searches of a
+  pinned namespace to the pinned pool (`KOSHA_PINNED_POOL_URL`) and serves
+  them itself when that pool is unreachable.
+- Private-only organizations (#807): tenants on
+  `KOSHA_PRIVATE_ONLY_TENANTS` get 403 `permission_denied` unless the
+  request comes from `KOSHA_PRIVATE_NETWORK_CIDRS` (the AWS PrivateLink /
+  GCP PSC subnets). See k8s/README.md.
+- `SparseVector` document fields and `sparse_knn` search (#806): exact
+  dot-product search over `{"indices": [..], "values": [..]}` vectors,
+  with an optional `filter`.
+
+## [1.9.0]
+
+Phase T OpenSearch application compatibility, continued.
+
+### Added
+
+- The `spans` filter clause: positional span queries (`term`, `match`,
+  `prefix`, `wildcard`, `near`, `or`, `not`, `first`) over a text field's
+  positions, OpenSearch's `span_*` and `intervals` queries (#716).
+- The `nested` filter clause, `{"nested": {"path": ..., "query": ...}}`:
+  one element of the object array at `path` has to pass the whole inner
+  filter, OpenSearch's `nested` query (#717).
+- The `nested` aggregation, `{"nested": {"path": ...}, "aggs": {...}}`,
+  running any aggregation over the elements of the object arrays at
+  `path`, and `reverse_nested` (`{}`) inside it, counting root documents
+  (#717).
+- `POST /v1/namespaces/{namespace}/update` (`UpdateDocuments`): update
+  documents by id with a script (a sandboxed Painless subset) or a partial
+  `doc`, with `upsert`, `scripted_upsert` and `doc_as_upsert`, executed on
+  the server in one all-or-nothing write; `ctx.op = 'noop'` writes nothing
+  (#719).
+- OpenSearch-shaped search routes outside `/v1`: `GET|POST
+  /opensearch/{index}/_search`, `_count` and `_msearch`, and `GET /opensearch`
+  (cluster info). They take OpenSearch request bodies and answer OpenSearch
+  responses, so a stock client works with `url_prefix="opensearch"`. The API
+  key may be sent as the HTTP Basic password (#722).
+- OpenSearch-shaped document routes: `PUT|POST /opensearch/{index}/_doc[/{id}]`,
+  `PUT|POST /opensearch/{index}/_create/{id}`, `GET|HEAD|DELETE
+  /opensearch/{index}/_doc/{id}`, `POST /opensearch/{index}/_update/{id}`,
+  `GET|POST /opensearch[/{index}]/_mget`, `POST /opensearch[/{index}]/_bulk`
+  and `POST /opensearch[/{index}]/_refresh`, answered as OpenSearch does
+  (`created` / `updated` / `deleted`, 404 for a missing document, 409 for an
+  existing `_create` id, per-item `_bulk` statuses) (#722).
+- `source_includes` / `source_excludes` entries may use `*` wildcards
+  (`meta.*`, `*_at`), as OpenSearch `_source` filters do; before, they matched
+  field names literally (#722).
+- OpenSearch-shaped index routes: `PUT|HEAD|GET|DELETE /opensearch/{index}`,
+  `GET|PUT /opensearch/{index}/_mapping`, `GET|PUT /opensearch/{index}/_settings`,
+  `POST /opensearch[/{index}]/_flush`, `POST /opensearch/{index}/_open|_close`
+  and `HEAD /opensearch/{index}/_doc/{id}`. `mappings` become the namespace
+  schema as `KoshaClient`'s `indices.create` builds it; an existing index is
+  400 `resource_already_exists_exception`; put-mapping and analysis settings
+  are answered `acknowledged: false` (not applied); open/close are no-ops.
+  Creating, deleting and changing an index needs the admin scope, as
+  `POST /v1/namespaces` does (#722).
+- OpenSearch-shaped `POST /opensearch/{index}/_delete_by_query`,
+  `POST /opensearch/{index}/_update_by_query` and `GET /opensearch/_tasks/{id}`.
+  A delete needs a query that translates as a filter; an update runs its
+  script on the server in batches of 1,000 over a snapshot of the matches.
+  `wait_for_completion=false` answers once the update has run, with a task
+  id whose result `_tasks` returns from the writer pod. `max_docs`, `routing`
+  and `slices` are refused (#722).
+- OpenSearch-shaped scroll and point in time: `_search?scroll=`,
+  `POST`/`DELETE /opensearch/_search/scroll`,
+  `POST /opensearch/{index}/_search/point_in_time`, a `pit` search on
+  `POST /opensearch/_search`, and `DELETE /opensearch/_search/point_in_time`
+  (and `/_all`). The id carries the cursor, so it works on any server until
+  its keep-alive (at most `1d`) runs out. Pages see writes made since the
+  cursor opened, and clearing an id does not revoke it (#722).
+
+## [1.8.1]
+
+### Changed
+
+- `path_hierarchy` is listed among the analyzers a text field may use
+  (#721).
+
+## [1.8.0]
+
+### Added
+
+- Column-oriented upserts on `POST /v1/namespaces/{namespace}/documents`
+  (#811): `columns` (field name to a value array, with a required `id`
+  column) and `types` (field name to type) instead of `documents`. The
+  rows written are the same as sending them in `documents`.
+- Client IP allowlists (#812): `GET`/`POST /v1/admin/tenants/{tenant}/ip-allowlist`
+  and `/v1/admin/api-keys/{key_id}/ip-allowlist` with `{"cidrs": [..],
+  "force": bool}`. A tenant-key request from outside its tenant's list or
+  its key's list gets 403 with the new error code `ip_not_allowed`. An
+  empty list allows every address.
+- `regex` filter clause (#813): `{"regex": {"path": "^src/.*\\.rs$"}}` or
+  `{"regex": {"path": {"value": "..", "case_insensitive": true}}}`. Rust
+  `regex` syntax, unanchored; look-around, backreferences and patterns over
+  1024 bytes are a 400.
+- `cjk` analyzer (#814): bigrams Chinese, Japanese and Korean text; other
+  scripts split like `standard@2`.
+- `knn.scoring: "euclidean_squared"` (#815): kNN ranked by squared
+  Euclidean distance on the raw vectors, similarity `1 / (1 + d²)`;
+  candidates from the cosine index, rescored exactly.
+
+### Changed
+
+- `documents` on `IndexDocumentsRequest` is no longer required; it is
+  required unless `columns` is given.
+
+## [1.7.0]
+
+Phase T OpenSearch application compatibility.
+
+### Added
+
+- `contains_tokens` takes `text` (analyzed with the field's analyzer per
+  segment, instead of pre-split `tokens`) and `minimum_should_match`;
+  `contains_token_sequence` takes `text` and `slop` (#715).
+- `rank_by` composite `filter` clauses may have weight `0` (#715).
+- The `ids` filter clause, `{"ids": {"values": [...]}}`, matching document
+  ids (#720).
+- `missing: "_first" | "_last"` on a sort field (#720).
+
+## [1.6.0]
+
+### Added
+
+- `disable_backpressure` on `IndexDocumentsRequest` and
+  `ReplaceDocumentsRequest` (#819): skips the unindexed-backlog 429 for
+  bulk loaders that accept eventual consistency.
+- `max_token_length:N` analyzer filter (#820): drops tokens longer than
+  `N` characters (1 to 65535); a dropped token keeps its position.
+- Base64 vectors (#822): a `vector` field value or a `knn.vector` may be a
+  standard base64 string of little-endian `f32`s instead of a JSON array.
+  Bad base64, a length that is not a multiple of 4 bytes, and NaN/Inf are
+  rejected with 400.
+- `NamespaceSchema.read_only` (#823): while set, writes and deletes to the
+  namespace return 403 `PERMISSION_DENIED`; searches and reads still work.
+- `explain` on search (#821): `"explain": true` adds `plan` to the
+  response (retrieval kind, WAND vs exhaustive BM25, kNN mode/cutoff and
+  segment counts, range-pruned segments). Hits are unchanged.
+- `compute` on search (#824): up to 256 named `vector_dist` values
+  (cosine distance or `euclidean_squared`) evaluated on the returned page
+  and returned per hit as `computed`.
+- Non-string ids and `Uuid` fields (#825): a document `id` may be a
+  non-negative integer, stored as its decimal string (`1` and `"1"` are the
+  same document). `field_type: "Uuid"` values are validated and stored as
+  canonical lowercase hyphenated `Keyword`s; `term`/`terms` filters must
+  use that canonical form. `uint` and `bytes` types are not implemented yet.
+
+## [1.5.0]
+
+### Added
+
+- `ingest` on `GET /v1/namespaces/{namespace}/stats` (#785): on a writer pod,
+  the namespace's flush passes (count, segments and documents written, last
+  pass time) and manifest publications (count, last and slowest time,
+  segments in the last one) since the pod started.
+
+## [1.4.1]
+
+### Added
+
+- `honours_indexed` on `NamespaceSchema` (#727): the marker 1.4.0 servers
+  already return on schemas they set, now declared in the contract.
+
+## [1.4.0]
+
+Phase U turbopuffer query primitives.
+
+### Added
+
+- `POST /v1/namespaces/{namespace}/msearch` (#730, beta): up to 64 searches
+  over one manifest snapshot, answered in order with per-query errors and
+  admitted as that many queries.
+- `condition` on `/documents` and `/replace` (#729): write a document only
+  when the stored version's field compares `lt` / `lte` / `eq` to the
+  incoming one, or when the id is absent; `results` reports each document
+  `applied` or `skipped`.
+- `rank_by: {"sum" | "max": [...]}` (#728): composite lexical ranking over
+  per-field BM25 clauses and constant-score filters.
+- `contains_tokens` and `contains_token_sequence` filter clauses (#726).
+
+### Changed
+
+- A schema field with `indexed: false` (#727) is stored only: new segments
+  build no postings, columns or vectors for it, and a query, filter, sort
+  or aggregation naming it is a 400. A field that leaves `indexed` out is
+  indexed (the canonical schema now spells it `true`, not `false`), and
+  schemas set from 1.4.0 carry `"honours_indexed": true`. Schemas stored
+  earlier have `indexed: false` as the old proto default, so it is ignored
+  there; a schema PUT that repeats such a stored `false` drops it.
+
+## [1.3.0]
+
+Phase R agent developer experience (#689).
+
+### Added
+
+- `GET /v1/whoami` (#693, beta): the tenant and key a request authenticated
+  as (masked key, scopes, namespaces), plan and account state.
+- `GET /v1/embedding-models` (#692, beta): the embedding models a schema may
+  declare on this deployment, with provider, dimensions and metric.
+- `NamespaceSchema.default_operator` (#682): `"and"` or `"or"`, the
+  operator of a search that names none.
+
+### Changed
+
+- Namespace creation and schema updates reject an embedding declaration this
+  deployment cannot serve with 400, naming the available models (#692);
+  before, the first write failed with 501.
+- A strong search during a manifest publication waits up to
+  `KOSHA_STRONG_PUBLICATION_WAIT_MS`, then serves the published manifest with
+  `consistency_fallback` instead of returning 503 (#690).
+- `SearchRequest.operator` is documented as defaulting to `"and"`, which the
+  server has always done (#682).
+
 ## [1.2.0]
 
 Phase L agent retrieval (#589).

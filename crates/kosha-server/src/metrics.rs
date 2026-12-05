@@ -271,6 +271,67 @@ pub(crate) enum LeaseOutcome {
     Timeout,
 }
 
+/// `kosha_knn_failed_searches_total{cause}`: why a kNN search was answered
+/// 503 `knn_segments_unavailable` (#488).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KnnFailure {
+    /// A segment's vector postings could not be read when scored (evicted,
+    /// a dropped span write, a failed ranged fetch). A retry can succeed.
+    SegmentError,
+    /// At least one failed segment's vector index loaded corrupt: the
+    /// request also runs the self-heal ([`KnnSelfHeal`]).
+    CorruptIndex,
+}
+
+impl KnnFailure {
+    const ALL: [KnnFailure; 2] = [Self::SegmentError, Self::CorruptIndex];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SegmentError => "segment_error",
+            Self::CorruptIndex => "corrupt_index",
+        }
+    }
+}
+
+/// `kosha_knn_self_heals_total{outcome}`: what the self-heal did for one
+/// segment whose vector index loaded corrupt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KnnSelfHeal {
+    /// Evicted the fetched vector index files; the next search downloads
+    /// them again.
+    Evicted,
+    /// No fetched vector index file to evict; the reader was reopened.
+    Reopened,
+    /// Healed less than `KNN_SELF_HEAL_INTERVAL` ago and still corrupt
+    /// (corrupt in S3?): not fetched again yet.
+    RateLimited,
+    /// Another search holds the segment; left for a later 503.
+    InUse,
+    /// Evicting the files failed.
+    Failed,
+}
+
+impl KnnSelfHeal {
+    const ALL: [KnnSelfHeal; 5] = [
+        Self::Evicted,
+        Self::Reopened,
+        Self::RateLimited,
+        Self::InUse,
+        Self::Failed,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Evicted => "evicted",
+            Self::Reopened => "reopened",
+            Self::RateLimited => "rate_limited",
+            Self::InUse => "in_use",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// One tenant's figures in one cache (one of [`CACHES`]).
 #[derive(Clone, Debug)]
 pub(crate) struct CacheTenantSample {
@@ -316,6 +377,15 @@ pub(crate) struct Scrape {
     pub decoded_caches: [kosha_segment::PostingsCacheStats; 2],
     /// The background span writer's totals (`span_writes`).
     pub span_writes: crate::span_writes::SpanWriteStats,
+    /// Live segments of each namespace this pod holds a manifest for (#785).
+    pub namespace_segments: Vec<(String, u64)>,
+    /// Allocator and process memory (#785).
+    pub memory: crate::memory::MemoryStats,
+    /// Namespaces waiting for a background flush worker (#785).
+    pub flush_queue_depth: u64,
+    /// Seconds each namespace's publication trails this writer's
+    /// acknowledged writes (0 when caught up). See `publish_lag`.
+    pub publication_lag: Vec<(String, f64)>,
 }
 
 /// Encodes the latest [`Scrape`]. Counters only move forward (`fetch_max`)
@@ -332,18 +402,36 @@ struct ScrapeCollector {
     span_dropped_bytes: AtomicU64,
     span_queued_bytes: AtomicU64,
     span_held_bytes: AtomicU64,
+    memory: Mutex<crate::memory::MemoryStats>,
     cache_tenants: Mutex<Vec<CacheTenantSample>>,
     /// Bytes, evictions, hits and misses of each of [`DECODED_CACHES`].
     decoded_caches: [[AtomicU64; 4]; 2],
     /// Label the `kosha_cache_*` families by tenant (#342).
     tenant_labels: bool,
+    /// Per-namespace segment counts (#785).
+    namespace_segments: Mutex<Vec<(String, u64)>>,
+    /// Export `kosha_namespace_segments` by namespace.
+    namespace_labels: bool,
+    flush_queue_depth: AtomicU64,
+    publication_lag: Mutex<Vec<(String, f64)>>,
 }
 
 impl ScrapeCollector {
     fn store(&self, s: &Scrape) {
         *self.cache_tenants.lock().unwrap_or_else(|e| e.into_inner()) = s.cache_tenants.clone();
+        *self
+            .namespace_segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = s.namespace_segments.clone();
+        *self
+            .publication_lag
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = s.publication_lag.clone();
+        *self.memory.lock().unwrap_or_else(|e| e.into_inner()) = s.memory;
         self.queue_depth
             .store(s.search_queue_depth, Ordering::Relaxed);
+        self.flush_queue_depth
+            .store(s.flush_queue_depth, Ordering::Relaxed);
         self.nvme_bytes.store(s.nvme_cache_bytes, Ordering::Relaxed);
         self.segment_bytes
             .store(s.segment_cache_bytes, Ordering::Relaxed);
@@ -516,6 +604,102 @@ impl Collector for ScrapeCollector {
             let gauge = ConstGauge::new(load(value));
             gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
         }
+
+        let memory = *self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        let segments = self
+            .namespace_segments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for (name, help, value) in [
+            (
+                "kosha_segments",
+                "Live segments over every namespace this pod holds a manifest for.",
+                segments.iter().map(|(_, n)| n).sum::<u64>(),
+            ),
+            (
+                "kosha_namespace_segments_max",
+                "Live segments of the namespace with the most.",
+                segments.iter().map(|(_, n)| *n).max().unwrap_or(0),
+            ),
+            (
+                "kosha_flush_queue_depth",
+                "Namespaces waiting for a background flush worker.",
+                load(&self.flush_queue_depth),
+            ),
+            (
+                "kosha_process_resident_bytes",
+                "Resident set size of the server process (VmRSS; Linux only, else 0).",
+                memory.process_resident,
+            ),
+            (
+                "kosha_process_resident_anon_bytes",
+                "Anonymous part of the resident set (RssAnon: heap and stacks, not file \
+                 mappings; Linux only, else 0).",
+                memory.process_resident_anon,
+            ),
+        ] {
+            let gauge = ConstGauge::new(value);
+            gauge.encode(encoder.encode_descriptor(name, help, None, gauge.metric_type())?)?;
+        }
+        if self.namespace_labels {
+            let mut family = encoder.encode_descriptor(
+                "kosha_namespace_segments",
+                "Live segments of each namespace.",
+                None,
+                MetricType::Gauge,
+            )?;
+            for (namespace, n) in &segments {
+                encode_value(
+                    &mut family,
+                    &[("namespace", namespace.as_str())],
+                    MetricType::Gauge,
+                    *n,
+                )?;
+            }
+        }
+        let lag = self
+            .publication_lag
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let max_lag = ConstGauge::new(lag.iter().map(|(_, s)| *s).fold(0.0, f64::max));
+        max_lag.encode(encoder.encode_descriptor(
+            "kosha_publication_lag_seconds_max",
+            "Age of the oldest change this writer acknowledged but has not published, over \
+             its namespaces (0 when every namespace is caught up).",
+            None,
+            max_lag.metric_type(),
+        )?)?;
+        if self.namespace_labels {
+            let mut family = encoder.encode_descriptor(
+                "kosha_namespace_publication_lag_seconds",
+                "Age of the oldest change of each namespace this writer acknowledged but has \
+                 not published.",
+                None,
+                MetricType::Gauge,
+            )?;
+            for (namespace, seconds) in &lag {
+                let labels = [("namespace", namespace.as_str())];
+                ConstGauge::new(*seconds).encode(family.encode_family(&labels)?)?;
+            }
+        }
+        let mut family = encoder.encode_descriptor(
+            "kosha_allocator_bytes",
+            "Heap allocator figures: allocated (live allocations), active (pages holding \
+             them), resident (allocator memory in RAM, including freed pages not yet \
+             returned to the OS) and retained (returned to the OS, still mapped).",
+            None,
+            MetricType::Gauge,
+        )?;
+        for (state, value) in [
+            ("allocated", memory.allocated),
+            ("active", memory.active),
+            ("resident", memory.allocator_resident),
+            ("retained", memory.retained),
+        ] {
+            encode_value(&mut family, &[("state", state)], MetricType::Gauge, value)?;
+        }
         Ok(())
     }
 }
@@ -552,15 +736,26 @@ pub(crate) struct Metrics {
     phase_hydrate: AtomicHistogram,
     phase_score: AtomicHistogram,
     queue_rejections: Counter,
+    recall_samples: Counter,
+    pinned_fallbacks: Counter,
+    recall_found: Counter,
+    recall_expected: Counter,
     index_documents: Counter,
     flushes: Counter,
     writer_fenced: Counter,
     hydrations: [Counter; 3],
     lease_outcomes: [Counter; 3],
+    /// `[snapshot, object]` (#858).
+    deletion_vectors_loaded: [Counter; 2],
+    namespace_loads: Counter,
     knn_degraded_segments: Counter,
+    knn_failed_searches: [Counter; KnnFailure::ALL.len()],
+    knn_self_heals: [Counter; KnnSelfHeal::ALL.len()],
     tenant_rejections: Family<Labels, Counter>,
     tenant_rejection_reasons: [Counter; crate::tenant_limits::RejectReason::ALL.len()],
     legacy_requests: Family<Labels, Counter>,
+    /// The write path's series (#785).
+    pub(crate) write: crate::ingest_stats::WriteMetrics,
 }
 
 impl Default for Metrics {
@@ -623,6 +818,26 @@ impl Metrics {
             "kosha_search_queue_rejections",
             "Searches the scoring queue shed, because it was full or the wait timed out",
         );
+        let recall_samples = counter(
+            &mut registry,
+            "kosha_knn_recall_samples",
+            "kNN searches re-run exactly in the background to measure recall (KOSHA_RECALL_SAMPLE_RATE)",
+        );
+        let pinned_fallbacks = counter(
+            &mut registry,
+            "kosha_pinned_fallback",
+            "Searches of a pinned namespace served by the shared pool because the pinned pool was unreachable",
+        );
+        let recall_found = counter(
+            &mut registry,
+            "kosha_knn_recall_found",
+            "Exact top-k neighbours the sampled indexed searches also returned",
+        );
+        let recall_expected = counter(
+            &mut registry,
+            "kosha_knn_recall_expected",
+            "Exact top-k neighbours of the sampled searches; found / expected is the recall",
+        );
         let index_documents = counter(
             &mut registry,
             "kosha_index_documents",
@@ -659,11 +874,53 @@ impl Metrics {
                 .clone()
         });
 
+        let deletion_family = Family::<Labels, Counter>::default();
+        registry.register(
+            "kosha_deletion_vectors_loaded",
+            "Deletion bitmaps resolved while loading a namespace's deletes, by source",
+            deletion_family.clone(),
+        );
+        let deletion_vectors_loaded = ["snapshot", "object"].map(|s| {
+            deletion_family
+                .get_or_create(&labels(&[("source", s)]))
+                .clone()
+        });
+        let namespace_loads = counter(
+            &mut registry,
+            "kosha_namespace_loads",
+            "Namespaces whose deletes were loaded after boot: first use of one restored unloaded, or one this process did not hold",
+        );
+
         let knn_degraded_segments = counter(
             &mut registry,
             "kosha_knn_degraded_segments",
             "Segments a kNN search could not search by vector and skipped",
         );
+
+        // Each label value resolved once (and so exported at 0 from the
+        // start): recording is an atomic add.
+        let knn_failed_family = Family::<Labels, Counter>::default();
+        registry.register(
+            "kosha_knn_failed_searches",
+            "kNN searches answered 503 because segments were lost to errors, by cause",
+            knn_failed_family.clone(),
+        );
+        let knn_failed_searches = KnnFailure::ALL.map(|c| {
+            knn_failed_family
+                .get_or_create(&labels(&[("cause", c.as_str())]))
+                .clone()
+        });
+        let knn_heal_family = Family::<Labels, Counter>::default();
+        registry.register(
+            "kosha_knn_self_heals",
+            "Corrupt vector index self-heals, per segment, by outcome",
+            knn_heal_family.clone(),
+        );
+        let knn_self_heals = KnnSelfHeal::ALL.map(|o| {
+            knn_heal_family
+                .get_or_create(&labels(&[("outcome", o.as_str())]))
+                .clone()
+        });
 
         let tenant_rejections = Family::<Labels, Counter>::default();
         registry.register(
@@ -690,8 +947,11 @@ impl Metrics {
             legacy_requests.clone(),
         );
 
+        let write = crate::ingest_stats::WriteMetrics::register(&mut registry);
+
         let scrape = Arc::new(ScrapeCollector {
             tenant_labels: config.tenant_labels,
+            namespace_labels: config.namespace_labels,
             ..ScrapeCollector::default()
         });
         registry.register_collector(Box::new(Arc::clone(&scrape)));
@@ -708,15 +968,24 @@ impl Metrics {
             phase_hydrate,
             phase_score,
             queue_rejections,
+            recall_samples,
+            pinned_fallbacks,
+            recall_found,
+            recall_expected,
             index_documents,
             flushes,
             writer_fenced,
             hydrations,
             lease_outcomes,
+            deletion_vectors_loaded,
+            namespace_loads,
             knn_degraded_segments,
+            knn_failed_searches,
+            knn_self_heals,
             tenant_rejections,
             tenant_rejection_reasons,
             legacy_requests,
+            write,
         }
     }
 
@@ -746,6 +1015,18 @@ impl Metrics {
         } else {
             self.tenant_rejection_reasons[reason as usize].inc();
         }
+    }
+
+    /// One sampled recall check: the indexed search returned `found` of
+    /// the exact top `expected`.
+    pub(crate) fn record_pinned_fallback(&self) {
+        self.pinned_fallbacks.inc();
+    }
+
+    pub(crate) fn record_recall_sample(&self, found: usize, expected: usize) {
+        self.recall_samples.inc();
+        self.recall_found.inc_by(found as u64);
+        self.recall_expected.inc_by(expected as u64);
     }
 
     /// Record one finished search request. `namespace` is consulted only
@@ -788,6 +1069,16 @@ impl Metrics {
         }
     }
 
+    /// One kNN search answered 503 `knn_segments_unavailable`.
+    pub(crate) fn record_knn_failed(&self, cause: KnnFailure) {
+        self.knn_failed_searches[cause as usize].inc();
+    }
+
+    /// One segment's corrupt-vector-index self-heal.
+    pub(crate) fn record_knn_self_heal(&self, outcome: KnnSelfHeal) {
+        self.knn_self_heals[outcome as usize].inc();
+    }
+
     pub(crate) fn record_queue_shed(&self) {
         self.queue_rejections.inc();
     }
@@ -815,6 +1106,28 @@ impl Metrics {
         if files > 0 {
             self.hydrations[source as usize].inc_by(files);
         }
+    }
+
+    /// Deletion bitmaps one load took from the namespace's deletion
+    /// snapshot and read from their own objects (#858).
+    pub(crate) fn record_deletion_vectors(&self, from_snapshot: usize, read: usize) {
+        self.deletion_vectors_loaded[0].inc_by(from_snapshot as u64);
+        self.deletion_vectors_loaded[1].inc_by(read as u64);
+    }
+
+    /// A namespace's deletes were loaded after boot (#858).
+    pub(crate) fn record_namespace_load(&self) {
+        self.namespace_loads.inc();
+    }
+
+    /// `(from snapshot, read on their own, namespace loads)` so far.
+    #[cfg(test)]
+    pub(crate) fn deletion_load_counts(&self) -> (u64, u64, u64) {
+        (
+            self.deletion_vectors_loaded[0].get(),
+            self.deletion_vectors_loaded[1].get(),
+            self.namespace_loads.get(),
+        )
     }
 
     pub(crate) fn record_lease(&self, outcome: LeaseOutcome) {
@@ -994,6 +1307,17 @@ pub(crate) mod tests {
                 held_bytes: 1024,
                 ..Default::default()
             },
+            namespace_segments: vec![("t/a".into(), 3), ("t/b".into(), 7)],
+            publication_lag: vec![("t/a".into(), 0.0), ("t/b".into(), 2.5)],
+            memory: crate::memory::MemoryStats {
+                allocated: 100,
+                active: 200,
+                allocator_resident: 300,
+                retained: 400,
+                process_resident: 500,
+                process_resident_anon: 450,
+            },
+            flush_queue_depth: 2,
         });
         parse_exposition(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
     }
@@ -1152,12 +1476,17 @@ pub(crate) mod tests {
             "kosha_hydrations_total",
             "kosha_hydration_lease_outcome_total",
             "kosha_knn_degraded_segments_total",
+            "kosha_knn_failed_searches_total",
+            "kosha_knn_self_heals_total",
             "kosha_segment_checksum_failures_total",
             "kosha_span_writes_total",
             "kosha_span_writes_dropped_bytes_total",
             "kosha_span_write_queue_bytes",
             "kosha_span_held_bytes",
             "kosha_tenant_rejections_total",
+            "kosha_process_resident_bytes",
+            "kosha_process_resident_anon_bytes",
+            "kosha_allocator_bytes",
         ] {
             assert!(names.contains(name), "{name} missing from {names:?}");
         }
@@ -1184,6 +1513,26 @@ pub(crate) mod tests {
             Some(4096.0)
         );
         assert_eq!(value(&samples, "kosha_span_held_bytes", &[]), Some(1024.0));
+        assert_eq!(
+            value(&samples, "kosha_process_resident_bytes", &[]),
+            Some(500.0)
+        );
+        assert_eq!(
+            value(&samples, "kosha_process_resident_anon_bytes", &[]),
+            Some(450.0)
+        );
+        for (state, expected) in [
+            ("allocated", 100.0),
+            ("active", 200.0),
+            ("resident", 300.0),
+            ("retained", 400.0),
+        ] {
+            assert_eq!(
+                value(&samples, "kosha_allocator_bytes", &[("state", state)]),
+                Some(expected),
+                "{state}"
+            );
+        }
         assert_eq!(
             value(&samples, "kosha_cache_bytes", &[("cache", "nvme")]),
             Some(4096.0)
@@ -1297,8 +1646,44 @@ pub(crate) mod tests {
             .all(|s| s.labels.contains_key("namespace")));
         assert!(samples
             .iter()
-            .filter(|s| !s.name.starts_with("kosha_search_requests"))
+            .filter(|s| !s.name.starts_with("kosha_search_requests")
+                && s.name != "kosha_namespace_segments"
+                && s.name != "kosha_namespace_publication_lag_seconds")
             .all(|s| !s.labels.contains_key("namespace")));
+        assert_eq!(
+            value(
+                &samples,
+                "kosha_namespace_segments",
+                &[("namespace", "t/b")]
+            ),
+            Some(7.0)
+        );
+        assert_eq!(
+            value(
+                &samples,
+                "kosha_namespace_publication_lag_seconds",
+                &[("namespace", "t/b")]
+            ),
+            Some(2.5)
+        );
+    }
+
+    #[test]
+    fn segment_gauges_sum_and_max_without_namespace_labels() {
+        let samples = rendered(&Metrics::default());
+        assert_eq!(value(&samples, "kosha_segments", &[]), Some(10.0));
+        assert_eq!(
+            value(&samples, "kosha_namespace_segments_max", &[]),
+            Some(7.0)
+        );
+        assert!(samples.iter().all(|s| s.name != "kosha_namespace_segments"));
+        assert_eq!(
+            value(&samples, "kosha_publication_lag_seconds_max", &[]),
+            Some(2.5)
+        );
+        assert!(samples
+            .iter()
+            .all(|s| s.name != "kosha_namespace_publication_lag_seconds"));
     }
 
     #[test]

@@ -107,6 +107,52 @@ pub(crate) fn audited(
     }
     response
 }
+/// Record an admin credential's state-changing request made for a tenant
+/// (`x-kosha-tenant`, see `acting_tenant` in main.rs): who, for which
+/// tenant, the method, path and status, never the body. Best effort, like
+/// [`audited`].
+pub(crate) fn acted_for_tenant(
+    orgs: &OrgBackend,
+    operator: &Actor,
+    tenant: &str,
+    method: &str,
+    path: &str,
+    status: u16,
+) {
+    let bare = path.split('?').next().unwrap_or(path);
+    let store = orgs.store();
+    let org_id = store.as_ref().ok().and_then(|store| {
+        let mut org = None;
+        let _ = store.transact(&mut |tx| {
+            org = tx.tenant(tenant)?.map(|link| link.org_id);
+            Ok(())
+        });
+        org
+    });
+    let event = NewAuditEvent {
+        org_id,
+        actor: operator.label(),
+        action: "admin.acted_for_tenant",
+        target_type: "tenant",
+        target_id: tenant.to_string(),
+        detail: serde_json::json!({
+            "method": method,
+            "path": bare.chars().take(256).collect::<String>(),
+            "status": status,
+        }),
+    };
+    let written = store.and_then(|store| {
+        store
+            .transact(&mut |tx| tx.insert_audit(&event))
+            .map_err(|e| e.to_string())
+    });
+    if let Err(e) = written {
+        eprintln!(
+            "admin audit: failed to record {method} {bare} for tenant {tenant} by {}: {e}",
+            event.actor
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

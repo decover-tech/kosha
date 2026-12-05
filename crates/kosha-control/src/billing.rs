@@ -2003,7 +2003,6 @@ pub use pg::PgBillingStore;
 mod pg {
     use super::{BillingAccount, BillingStore, Invoice, InvoiceStatus, LineItem};
     use kosha_core::KoshaError;
-    use std::time::Duration;
 
     fn control_plane_error(e: sqlx::Error) -> KoshaError {
         KoshaError::ControlPlane(e.to_string())
@@ -2079,42 +2078,31 @@ mod pg {
          paid_at_ms, provider_invoice_id";
 
     /// `kosha.billing_accounts` and `kosha.billing_invoices` (migration
-    /// 007) behind their own small pool, like the usage store.
+    /// 007), on the process's shared pool (`pg_pool`) like the usage store.
     pub struct PgBillingStore {
-        pool: sqlx::PgPool,
-        rt: tokio::runtime::Runtime,
+        pg: std::sync::Arc<crate::pg_pool::PgPools>,
     }
 
     impl PgBillingStore {
-        /// A store that connects on first use. Assumes the tables exist:
-        /// `PgStore::new` applies migration 007 at startup.
+        /// A store on the process's shared pool (`pg_pool`), which
+        /// connects on first use. Assumes the tables exist: `PgStore::new`
+        /// applies migration 007 at startup.
         pub fn new(database_url: &str) -> Result<Self, String> {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
-            let pool = {
-                let _guard = rt.enter();
-                crate::postgres::writer_pool_options()
-                    .max_connections(2)
-                    .acquire_timeout(Duration::from_secs(5))
-                    .connect_lazy(database_url)
-                    .map_err(|e| format!("invalid postgres url: {e}"))?
-            };
-            Ok(Self { pool, rt })
+            Ok(Self {
+                pg: crate::pg_pool::shared(database_url)?,
+            })
         }
     }
 
     impl BillingStore for PgBillingStore {
         fn account(&self, tenant: &str) -> Result<Option<BillingAccount>, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let row: Option<AccountRow> = sqlx::query_as(
                     "SELECT tenant_id, plan, provider_customer_id, created_at_ms \
                      FROM kosha.billing_accounts WHERE tenant_id = $1",
                 )
                 .bind(tenant)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(row.map(account_from))
@@ -2122,12 +2110,12 @@ mod pg {
         }
 
         fn accounts(&self) -> Result<Vec<BillingAccount>, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let rows: Vec<AccountRow> = sqlx::query_as(
                     "SELECT tenant_id, plan, provider_customer_id, created_at_ms \
                      FROM kosha.billing_accounts ORDER BY tenant_id",
                 )
-                .fetch_all(&self.pool)
+                .fetch_all(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(rows.into_iter().map(account_from).collect())
@@ -2135,7 +2123,7 @@ mod pg {
         }
 
         fn put_account(&self, account: &BillingAccount) -> Result<(), KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 sqlx::query(
                     "INSERT INTO kosha.billing_accounts \
                      (tenant_id, plan, provider_customer_id, created_at_ms) \
@@ -2151,7 +2139,7 @@ mod pg {
                 .bind(&account.plan)
                 .bind(&account.provider_customer_id)
                 .bind(to_i64(account.created_at_ms))
-                .execute(&self.pool)
+                .execute(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(())
@@ -2165,7 +2153,7 @@ mod pg {
             provider_customer_id: &str,
             now_ms: u64,
         ) -> Result<(), KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 sqlx::query(
                     "INSERT INTO kosha.billing_accounts \
                      (tenant_id, plan, provider_customer_id, created_at_ms) \
@@ -2178,7 +2166,7 @@ mod pg {
                 .bind(plan_if_new)
                 .bind(provider_customer_id)
                 .bind(to_i64(now_ms))
-                .execute(&self.pool)
+                .execute(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(())
@@ -2187,7 +2175,7 @@ mod pg {
 
         fn insert_invoice(&self, invoice: &Invoice) -> Result<bool, KoshaError> {
             let lines = serde_json::to_string(&invoice.lines).map_err(KoshaError::Serde)?;
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let result = sqlx::query(
                     "INSERT INTO kosha.billing_invoices \
                      (invoice_id, tenant_id, period, period_start_ms, period_end_ms, plan, \
@@ -2209,7 +2197,7 @@ mod pg {
                 .bind(invoice.status.as_str())
                 .bind(invoice.paid_at_ms.map(to_i64))
                 .bind(&invoice.provider_invoice_id)
-                .execute(&self.pool)
+                .execute(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(result.rows_affected() == 1)
@@ -2217,12 +2205,12 @@ mod pg {
         }
 
         fn invoice(&self, id: &str) -> Result<Option<Invoice>, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let row: Option<InvoiceRow> = sqlx::query_as(&format!(
                     "SELECT {INVOICE_COLUMNS} FROM kosha.billing_invoices WHERE invoice_id = $1"
                 ))
                 .bind(id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 row.map(invoice_from).transpose()
@@ -2230,14 +2218,14 @@ mod pg {
         }
 
         fn invoices(&self, tenant: Option<&str>) -> Result<Vec<Invoice>, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let rows: Vec<InvoiceRow> = sqlx::query_as(&format!(
                     "SELECT {INVOICE_COLUMNS} FROM kosha.billing_invoices \
                      WHERE ($1::text IS NULL OR tenant_id = $1) \
                      ORDER BY tenant_id, period"
                 ))
                 .bind(tenant)
-                .fetch_all(&self.pool)
+                .fetch_all(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 rows.into_iter().map(invoice_from).collect()
@@ -2249,14 +2237,14 @@ mod pg {
             id: &str,
             provider_invoice_id: &str,
         ) -> Result<bool, KoshaError> {
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let result = sqlx::query(
                     "UPDATE kosha.billing_invoices \
                      SET provider_invoice_id = $2, updated_at = now() WHERE invoice_id = $1",
                 )
                 .bind(id)
                 .bind(provider_invoice_id)
-                .execute(&self.pool)
+                .execute(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(result.rows_affected() == 1)
@@ -2272,7 +2260,7 @@ mod pg {
             let paid_at_ms = paid_at_ms
                 .filter(|_| status == InvoiceStatus::Paid)
                 .map(to_i64);
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 let result = sqlx::query(
                     "UPDATE kosha.billing_invoices \
                      SET status = $2, paid_at_ms = $3, updated_at = now() WHERE invoice_id = $1",
@@ -2280,7 +2268,7 @@ mod pg {
                 .bind(id)
                 .bind(status.as_str())
                 .bind(paid_at_ms)
-                .execute(&self.pool)
+                .execute(&self.pg.pool)
                 .await
                 .map_err(control_plane_error)?;
                 Ok(result.rows_affected() == 1)

@@ -44,8 +44,9 @@ pub(crate) enum LeaseBackend {
     /// Through the control store (in-memory `Controller`, or any store
     /// without its own lease client). In-memory calls never block.
     ControlStore,
-    /// Postgres, through a small pool of its own, so a renewal never waits
-    /// on (or holds) `AppState::controller`'s mutex.
+    /// Postgres, on connections reserved for leases (`pg_pool`), so a
+    /// renewal never waits on (or holds) `AppState::controller`'s mutex,
+    /// nor for a connection behind control-plane work.
     #[cfg(feature = "postgres")]
     Postgres(kosha_control::PgWriterLeaseStore),
 }
@@ -58,10 +59,30 @@ struct Held {
     valid_until: Instant,
 }
 
+/// Whether a lease held until `valid_until` still counts as live at `now`:
+/// until `valid_until` less a tenth of the TTL (3 s at the default 30 s).
+///
+/// `valid_until` is already taken before the store call, so it is never
+/// later than the store's expiry while the two clocks run at the same
+/// rate. The margin covers them not quite doing so: the database host's
+/// clock slewing ahead of this pod's monotonic clock. It must stay below
+/// TTL less the renewal interval (TTL/3), or a lease renewed on time would
+/// read as lapsed; TTL/10 leaves most of the TTL. Not covered: a database
+/// clock *step* larger than the margin, this host suspending (the monotonic
+/// clock stops), or an operator editing the lease row. In those cases the
+/// renewer still fences the namespace within one renewal interval, and
+/// every manifest compare-and-swap is fenced.
+fn live(valid_until: Instant, ttl: Duration, now: Instant) -> bool {
+    valid_until
+        .checked_sub(ttl / 10)
+        .is_some_and(|until| until > now)
+}
+
 /// Leases this process holds and namespaces it was fenced from.
 pub(crate) struct WriterLeases {
     enabled: bool,
     holder: String,
+    holder_address: Option<String>,
     ttl: Duration,
     backend: LeaseBackend,
     held: Mutex<HashMap<NamespaceId, Held>>,
@@ -87,10 +108,78 @@ impl WriterLeases {
         Self {
             enabled,
             holder: format!("{host}/{}/{nonce:x}-{seq}", std::process::id()),
+            holder_address: None,
             ttl,
             backend,
             held: Mutex::new(HashMap::new()),
             fenced: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub(crate) fn with_holder_address(mut self, address: Option<String>) -> Self {
+        self.holder_address = address;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn holder_address(&self) -> Option<&str> {
+        self.holder_address.as_deref()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn lease_info(
+        &self,
+        ns: &NamespaceId,
+        controller: &Controller,
+    ) -> Result<Option<kosha_core::WriterLeaseInfo>, KoshaError> {
+        match &self.backend {
+            LeaseBackend::ControlStore => controller.lock().unwrap().writer_lease_info(ns),
+            #[cfg(feature = "postgres")]
+            LeaseBackend::Postgres(store) => store.lease_info(ns),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn heartbeat_member(
+        &self,
+        member: &kosha_core::IngestMember,
+        ttl: Duration,
+        controller: &Controller,
+    ) -> Result<(), KoshaError> {
+        match &self.backend {
+            LeaseBackend::ControlStore => controller
+                .lock()
+                .unwrap()
+                .heartbeat_ingest_member(member, ttl),
+            #[cfg(feature = "postgres")]
+            LeaseBackend::Postgres(store) => store.heartbeat_member(member, ttl),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn list_live_members(
+        &self,
+        controller: &Controller,
+    ) -> Result<Vec<kosha_core::IngestMember>, KoshaError> {
+        match &self.backend {
+            LeaseBackend::ControlStore => controller.lock().unwrap().list_live_ingest_members(),
+            #[cfg(feature = "postgres")]
+            LeaseBackend::Postgres(store) => store.list_live_members(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn remove_member(
+        &self,
+        member_id: &str,
+        controller: &Controller,
+    ) -> Result<(), KoshaError> {
+        match &self.backend {
+            LeaseBackend::ControlStore => {
+                controller.lock().unwrap().remove_ingest_member(member_id)
+            }
+            #[cfg(feature = "postgres")]
+            LeaseBackend::Postgres(store) => store.remove_member(member_id),
         }
     }
 
@@ -139,18 +228,26 @@ impl WriterLeases {
         }
         let now = Instant::now();
         let previous = self.held.lock().unwrap().get(ns).copied();
-        if let Some(held) = previous.filter(|h| h.valid_until > now) {
+        if let Some(held) = previous.filter(|h| live(h.valid_until, self.ttl, now)) {
             return Ok(Some(held.token));
         }
         let granted = match &self.backend {
-            LeaseBackend::ControlStore => {
-                controller
-                    .lock()
-                    .unwrap()
-                    .acquire_writer_lease(ns, &self.holder, self.ttl)?
-            }
+            LeaseBackend::ControlStore => controller
+                .lock()
+                .unwrap()
+                .acquire_writer_lease_with_address(
+                    ns,
+                    &self.holder,
+                    self.holder_address.as_deref(),
+                    self.ttl,
+                )?,
             #[cfg(feature = "postgres")]
-            LeaseBackend::Postgres(store) => store.acquire(ns, &self.holder, self.ttl)?,
+            LeaseBackend::Postgres(store) => store.acquire_with_address(
+                ns,
+                &self.holder,
+                self.holder_address.as_deref(),
+                self.ttl,
+            )?,
         };
         match granted {
             Some(token) => {
@@ -195,6 +292,31 @@ impl WriterLeases {
     /// someone else took it over).
     pub(crate) fn held_before(&self, ns: &NamespaceId) -> bool {
         self.held.lock().unwrap().contains_key(ns)
+    }
+
+    /// Snapshot of all namespaces this process currently holds leases on.
+    pub(crate) fn held_namespaces(&self) -> Vec<NamespaceId> {
+        self.held.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Whether writes to `ns` may go ahead under a lease this process
+    /// already holds and that has not expired: always with leases off.
+    /// Takes nothing and asks no store.
+    pub(crate) fn holds_live(&self, ns: &NamespaceId) -> bool {
+        !self.enabled
+            || self
+                .held
+                .lock()
+                .unwrap()
+                .get(ns)
+                .is_some_and(|held| live(held.valid_until, self.ttl, Instant::now()))
+    }
+
+    /// The token this process last held for `ns`, if any (even if locally
+    /// expired). Used during publication to detect a silent takeover + release
+    /// by another holder while this process was paused (#254).
+    pub(crate) fn held_token(&self, ns: &NamespaceId) -> Option<u64> {
+        self.held.lock().unwrap().get(ns).map(|h| h.token)
     }
 
     /// Expire the lease row this process has on `ns` under `token`.
@@ -298,6 +420,51 @@ impl WriterLeases {
     }
 }
 
+/// Prefix for per-namespace compaction leases stored in `kosha.writer_leases`
+/// (#254). Keeps multi-replica `indexer` pods from racing each other's merges
+/// on the same namespace without colliding with the namespace's writer lease.
+const COMPACTION_LEASE_PREFIX: &str = "__compact__/";
+
+pub(crate) fn compaction_lease_id(ns: &NamespaceId) -> NamespaceId {
+    NamespaceId(format!("{COMPACTION_LEASE_PREFIX}{}", ns.0))
+}
+
+impl WriterLeases {
+    /// Claim the compaction lease for `ns` so another `indexer` replica skips
+    /// it while this pass runs. Returns `true` when leases are off or the
+    /// lease was acquired; `false` when another indexer holds it or the
+    /// control store could not be reached.
+    pub(crate) fn try_acquire_compaction_lease(
+        &self,
+        ns: &NamespaceId,
+        controller: &Controller,
+    ) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        let lease_id = compaction_lease_id(ns);
+        match self.token(&lease_id, controller) {
+            Ok(_) => true,
+            Err(KoshaError::Fenced { .. }) => false,
+            Err(error) => {
+                eprintln!(
+                    "WARN: compaction lease acquire for {} failed: {error}; skipping this tick",
+                    ns.0
+                );
+                false
+            }
+        }
+    }
+
+    /// Release the compaction lease for `ns` when a pass finishes.
+    pub(crate) fn release_compaction_lease(&self, ns: &NamespaceId, controller: &Controller) {
+        if !self.enabled {
+            return;
+        }
+        self.release(&compaction_lease_id(ns), controller);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +504,19 @@ mod tests {
         assert!(a.is_fenced(&ns));
         let off = WriterLeases::new(false, ttl, LeaseBackend::ControlStore);
         assert_eq!(off.token(&ns, &controller).unwrap(), None);
+    }
+
+    /// A lease within the clock-skew margin of its expiry is not live: the
+    /// writer re-takes it before relying on it.
+    #[test]
+    fn a_lease_within_the_skew_margin_is_not_live() {
+        let ttl = Duration::from_secs(30);
+        let now = Instant::now();
+        assert!(live(now + Duration::from_secs(10), ttl, now));
+        assert!(!live(now + Duration::from_secs(2), ttl, now));
+        assert!(!live(now + Duration::from_secs(3), ttl, now));
+        assert!(!live(now, ttl, now));
+        // The margin stays below TTL less the renewal interval.
+        assert!(ttl / 10 < ttl - ttl / 3);
     }
 }

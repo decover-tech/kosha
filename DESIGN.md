@@ -238,8 +238,10 @@ files that happen to be on local disk.
   bitmap and a CRC over its header and body; a damaged or truncated column fails the query
   rather than matching nothing. The footer also carries the column directory and per-column
   stats (value count, document count, distinct count, min, max), so a query node can plan
-  which columns to fetch without an extra round trip, and later work can skip segments by
-  range.
+  which columns to fetch without an extra round trip. A `range` filter also skips, before
+  hydration, every segment whose column min/max cannot overlap it (#702), so a time-bounded
+  log query reads only the segments in its window. A string column is skipped only when its
+  min/max prove it holds no list values, whose elements those bounds do not cover.
 
 A query node fetches only `filters.toc` and the columns the query names (filter, kNN filter,
 field sorts, collapse and aggregations; `x.keyword` also fetches `x`). On a columnar segment
@@ -460,9 +462,12 @@ Indexer
 - Across processes, the manifest CAS is the only coordination. A writer whose CAS loses
   (`ManifestConflict`) rebases its unpublished delta onto the committed manifest
   (`Indexer::rebase_onto`) and retries a bounded number of times. A compaction rebases only if
-  its inputs are still listed remotely with no new remote deletes. A remote compaction is accepted
-  only if it removed no segment with unpublished local deletes. Otherwise the publish fails with
-  409, and nothing is published that references a segment the remote manifest removed.
+  its inputs are still listed remotely with no new remote deletes. Unpublished local deletes on a
+  segment a remote compaction removed are re-applied by document id to the segments the remote
+  added (its output, hydrated first): an id is re-targeted only when none of its copies in the
+  removed segments is still live locally, so a newer local upsert survives and a later version the
+  compaction merged in is never deleted. Otherwise (e.g. the output cannot be read) the publish
+  fails with 409, and nothing is published that references a segment the remote manifest removed.
 
 **Merge memory (#242)**
 

@@ -19,35 +19,205 @@ pub(super) const NS: &str = "offsets-fallback";
 
 /// Path-style S3 that serves GetObject / HeadObject from a directory, 404s
 /// (`NoSuchKey`) anything absent, and records every key it was asked for.
-/// ListObjectsV2 returns the matching keys. Nothing else is implemented:
-/// the search path needs nothing else.
+/// ListObjectsV2 returns the matching keys in pages of at most 1,000, like S3
+/// (`continuation-token` is the index of the next key). PutObject stores
+/// the body (plain or `aws-chunked`) and records the key; a key matching
+/// [`FakeS3::hold_puts`] waits until it is cleared. ListObjectVersions
+/// (one `null` version per object), ListMultipartUploads (always empty) and
+/// DeleteObjects serve prefix erasure. A request matching a
+/// [`FakeS3::fail`] fault gets the fault instead. Nothing else is
+/// implemented.
 pub(super) struct FakeS3 {
     endpoint: String,
     /// `{root}/{key}` is the object `key`.
     pub(super) root: PathBuf,
     /// Every key fetched with GET, in order.
     pub(super) gets: Arc<Mutex<Vec<String>>>,
+    /// Every key stored with PUT, in completion order.
+    pub(super) puts: Arc<Mutex<Vec<String>>>,
+    /// PUTs of keys containing this wait while it is set.
+    hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
+    /// GETs of a key ending with one of these suffixes answer only after
+    /// the paired delay: a large object's download time.
+    pub(super) slow: Arc<Mutex<Vec<(String, std::time::Duration)>>>,
+    /// Every request waits this long before it is answered: an object
+    /// store's round trip.
+    pub(super) latency: Arc<Mutex<std::time::Duration>>,
+    /// Requests answered, of every kind.
+    pub(super) requests: Arc<std::sync::atomic::AtomicUsize>,
+    /// TCP connections accepted.
+    pub(super) connections: Arc<std::sync::atomic::AtomicUsize>,
+    faults: Faults,
+}
+
+/// What a faulted request gets instead of being served.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Fault {
+    /// An S3 error answer: status line and `<Code>`.
+    Status(&'static str, &'static str),
+    /// The connection is closed without an answer.
+    Reset,
+    /// A PUT that stores the object and then answers with an S3 error:
+    /// a put that landed although its answer says otherwise.
+    StoredThen(&'static str, &'static str),
+}
+
+/// `(method, key substring, fault, answers left)`.
+type Faults = Arc<Mutex<Vec<(&'static str, String, Fault, usize)>>>;
+
+/// The fault a request of `method` for `key` gets, if any, counting it.
+fn take_fault(faults: &Faults, method: &str, key: &str) -> Option<Fault> {
+    let mut faults = faults.lock().unwrap();
+    let rule = faults
+        .iter_mut()
+        .find(|(m, part, _, left)| *m == method && key.contains(part.as_str()) && *left > 0)?;
+    rule.3 -= 1;
+    Some(rule.2)
+}
+
+/// How the fake answers, shared by every connection.
+#[derive(Clone)]
+struct Serve {
+    root: PathBuf,
+    gets: Arc<Mutex<Vec<String>>>,
+    puts: Arc<Mutex<Vec<String>>>,
+    hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
+    slow: Arc<Mutex<Vec<(String, std::time::Duration)>>>,
+    latency: Arc<Mutex<std::time::Duration>>,
+    requests: Arc<std::sync::atomic::AtomicUsize>,
+    faults: Faults,
+    keep_alive: bool,
 }
 
 impl FakeS3 {
     pub(super) fn start(root: PathBuf) -> Self {
+        Self::start_with(root, false)
+    }
+
+    /// [`Self::start`], answering any number of requests per connection
+    /// when `keep_alive` (one per connection otherwise, `connection:
+    /// close`), so a test can count the connections a client opens.
+    pub(super) fn start_with(root: PathBuf, keep_alive: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let gets: Arc<Mutex<Vec<String>>> = Arc::default();
-        let (serve_root, serve_gets) = (root.clone(), Arc::clone(&gets));
+        let serve = Serve {
+            root: root.clone(),
+            gets: Arc::default(),
+            puts: Arc::default(),
+            hold: Arc::default(),
+            slow: Arc::default(),
+            latency: Arc::default(),
+            requests: Arc::default(),
+            faults: Arc::default(),
+            keep_alive,
+        };
+        let connections: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let accepted = Arc::clone(&connections);
+        let server = serve.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (root, gets) = (serve_root.clone(), Arc::clone(&serve_gets));
+                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let serve = server.clone();
                 std::thread::spawn(move || {
-                    let _ = serve_one(stream, &root, &gets);
+                    let _ = serve_connection(stream, &serve);
                 });
             }
         });
         Self {
             endpoint,
             root,
-            gets,
+            gets: serve.gets,
+            puts: serve.puts,
+            hold: serve.hold,
+            slow: serve.slow,
+            latency: serve.latency,
+            requests: serve.requests,
+            connections,
+            faults: serve.faults,
         }
+    }
+
+    /// Drop every fault: the store recovers.
+    pub(super) fn clear_faults(&self) {
+        self.faults.lock().unwrap().clear();
+    }
+
+    /// Answer the next `times` requests of `method` whose key contains
+    /// `key` (`""`: every key; a listing's key is empty) with `fault`.
+    pub(super) fn fail(&self, method: &'static str, key: &str, fault: Fault, times: usize) {
+        self.faults
+            .lock()
+            .unwrap()
+            .push((method, key.to_string(), fault, times));
+    }
+
+    /// Hold every PUT whose key contains `pattern` until [`Self::release_puts`].
+    pub(super) fn hold_puts(&self, pattern: &str) {
+        *self.hold.0.lock().unwrap() = Some(pattern.to_string());
+    }
+
+    pub(super) fn release_puts(&self) {
+        *self.hold.0.lock().unwrap() = None;
+        self.hold.1.notify_all();
+    }
+
+    /// An [`AppState`] in `dir` whose S3 is this bucket.
+    pub(super) fn attach(&self, state: AppState) -> AppState {
+        Self::attach_at(state, &self.endpoint)
+    }
+
+    /// [`Self::attach`] to the S3 endpoint at `endpoint`.
+    fn attach_at(mut state: AppState, endpoint: &str) -> AppState {
+        state.s3_storage = Some(Self::storage_at(&state.data_dir, endpoint));
+        state
+    }
+
+    /// An [`s3_storage::S3Storage`] on this bucket, caching under
+    /// `data_dir`.
+    pub(super) fn storage(&self, data_dir: &Path) -> s3_storage::S3Storage {
+        Self::storage_at(data_dir, &self.endpoint)
+    }
+
+    /// [`Self::storage`] for the S3 endpoint at `endpoint`.
+    fn storage_at(data_dir: &Path, endpoint: &str) -> s3_storage::S3Storage {
+        let cfg = s3_storage::S3Config {
+            gcs: false,
+            bucket: BUCKET.into(),
+            prefix: String::new(),
+            endpoint: Some(endpoint.to_string()),
+            force_path_style: true,
+            access_key: Some("test".into()),
+            secret_key: Some("test".into()),
+            region: Some("us-east-1".into()),
+            sse: Default::default(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(s3_storage::S3Storage::new(data_dir.to_path_buf(), cfg))
+            .unwrap()
+    }
+
+    /// [`Self::attach`] with the SDK making 2 attempts 1 ms apart, so a
+    /// test that outlasts the SDK's retries does not wait out its default
+    /// backoff (1 s base, 3 attempts).
+    pub(super) fn attach_fast_retry(&self, state: AppState) -> AppState {
+        self.attach_fast_retry_at(state, &self.endpoint)
+    }
+
+    /// [`Self::attach_fast_retry`] to the S3 endpoint at `endpoint`.
+    pub(super) fn attach_fast_retry_at(&self, state: AppState, endpoint: &str) -> AppState {
+        let mut state = Self::attach_at(state, endpoint);
+        let storage = state.s3_storage.take().unwrap();
+        state.s3_storage = Some(
+            storage.with_sdk_retry(
+                aws_sdk_s3::config::retry::RetryConfig::standard()
+                    .with_max_attempts(2)
+                    .with_initial_backoff(Duration::from_millis(1)),
+            ),
+        );
+        state
     }
 
     fn object_path(&self, key: &str) -> PathBuf {
@@ -66,19 +236,99 @@ impl FakeS3 {
     }
 }
 
-fn serve_one(
-    mut stream: std::net::TcpStream,
-    root: &Path,
-    gets: &Mutex<Vec<String>>,
-) -> std::io::Result<()> {
+/// An `aws-chunked` body's payload: `{hex size}[;ext]\r\n{data}\r\n`
+/// frames up to a zero-size one, then trailers.
+fn decode_aws_chunked(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(end) = body[at..].windows(2).position(|w| w == b"\r\n") {
+        let line = String::from_utf8_lossy(&body[at..at + end]).into_owned();
+        let size =
+            usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        at += end + 2;
+        if size == 0 {
+            break;
+        }
+        out.extend_from_slice(&body[at..(at + size).min(body.len())]);
+        at += size + 2;
+    }
+    out
+}
+
+/// A request body: `content-length` bytes, `aws-chunked` framing removed,
+/// after answering `Expect: 100-continue`.
+fn read_body(
+    stream: &mut std::net::TcpStream,
+    reader: &mut BufReader<std::net::TcpStream>,
+    headers: &HashMap<String, String>,
+) -> std::io::Result<Vec<u8>> {
+    if headers
+        .get("expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+    {
+        write!(stream, "HTTP/1.1 100 Continue\r\n\r\n")?;
+    }
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    std::io::Read::read_exact(reader, &mut body)?;
+    if headers.contains_key("x-amz-decoded-content-length") {
+        body = decode_aws_chunked(&body);
+    }
+    Ok(body)
+}
+
+fn serve_connection(mut stream: std::net::TcpStream, serve: &Serve) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+    loop {
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line)? == 0 {
+            return Ok(());
+        }
+        serve_one(&mut stream, &mut reader, &request_line, serve)?;
+        if !serve.keep_alive {
+            return Ok(());
+        }
+    }
+}
+
+fn serve_one(
+    stream: &mut std::net::TcpStream,
+    reader: &mut BufReader<std::net::TcpStream>,
+    request_line: &str,
+    serve: &Serve,
+) -> std::io::Result<()> {
+    let (root, gets, puts, hold, slow, faults) = (
+        serve.root.as_path(),
+        &*serve.gets,
+        &*serve.puts,
+        &*serve.hold,
+        &*serve.slow,
+        &serve.faults,
+    );
+    let connection = if serve.keep_alive {
+        "keep-alive"
+    } else {
+        "close"
+    };
+    let mut headers: HashMap<String, String> = HashMap::new();
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 || header == "\r\n" {
             break;
         }
+        if let Some((name, value)) = header.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    serve
+        .requests
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let latency = *serve.latency.lock().unwrap();
+    if !latency.is_zero() {
+        std::thread::sleep(latency);
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
@@ -100,7 +350,7 @@ fn serve_one(
         write!(
             stream,
             "HTTP/1.1 {status}\r\ncontent-length: {}\r\ncontent-type: {content_type}\r\n\
-             connection: close\r\n\r\n",
+             connection: {connection}\r\n\r\n",
             body.len()
         )?;
         if send_body {
@@ -109,47 +359,175 @@ fn serve_one(
         stream.flush()
     };
 
+    match take_fault(faults, &method, &path) {
+        // Dropped unread: the client sees the connection close or reset.
+        // An error ends a kept-alive connection too.
+        Some(Fault::Reset) => return Err(std::io::ErrorKind::ConnectionReset.into()),
+        Some(fault @ (Fault::Status(status, code) | Fault::StoredThen(status, code))) => {
+            if method == "PUT" || method == "POST" {
+                let body = read_body(stream, reader, &headers)?;
+                if matches!(fault, Fault::StoredThen(..)) {
+                    let dest = root.join(&path);
+                    fs::create_dir_all(dest.parent().unwrap())?;
+                    fs::write(&dest, &body)?;
+                }
+            }
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code>\
+                 <Message>injected</Message></Error>"
+            );
+            return respond(
+                stream,
+                status,
+                "application/xml",
+                body.as_bytes(),
+                method != "HEAD",
+            );
+        }
+        None => {}
+    }
+
     if query.contains("list-type=2") {
         let prefix = query
             .split('&')
             .find_map(|kv| kv.strip_prefix("prefix="))
             .unwrap_or("")
             .replace("%2F", "/");
+        let start: usize = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("continuation-token="))
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(0);
+        // Only the directory the prefix names can hold its keys; walking
+        // the whole bucket per LIST made a bucket of thousands of segments
+        // slow to list.
+        let dir = prefix.rfind('/').map_or("", |at| &prefix[..at]);
+        let mut keys: Vec<(String, u64)> = walk(&root.join(dir))
+            .into_iter()
+            .filter_map(|entry| {
+                let key = entry
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                key.starts_with(&prefix).then(|| {
+                    let size = fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
+                    (key, size)
+                })
+            })
+            .collect();
+        keys.sort();
+        const PAGE: usize = 1000;
+        let end = (start + PAGE).min(keys.len());
         let mut contents = String::new();
+        for (key, size) in keys.get(start..end).unwrap_or(&[]) {
+            contents.push_str(&format!(
+                "<Contents><Key>{key}</Key><Size>{size}</Size></Contents>"
+            ));
+        }
+        let truncated = end < keys.len();
+        let next = if truncated {
+            format!("<NextContinuationToken>{end}</NextContinuationToken>")
+        } else {
+            String::new()
+        };
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>\
+             <Name>{BUCKET}</Name><Prefix>{prefix}</Prefix><IsTruncated>{truncated}</IsTruncated>\
+             {next}{contents}</ListBucketResult>"
+        );
+        return respond(stream, "200 OK", "application/xml", body.as_bytes(), true);
+    }
+
+    let query_has = |name: &str| {
+        query
+            .split('&')
+            .any(|kv| kv == name || kv.starts_with(&format!("{name}=")))
+    };
+    let list_prefix = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("prefix="))
+        .unwrap_or("")
+        .replace("%2F", "/");
+    if method == "GET" && query_has("versions") {
+        let mut versions = String::new();
         for entry in walk(root) {
             let key = entry
                 .strip_prefix(root)
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
-            if key.starts_with(&prefix) {
+            if key.starts_with(&list_prefix) {
                 let size = fs::metadata(&entry).map(|m| m.len()).unwrap_or(0);
-                contents.push_str(&format!(
-                    "<Contents><Key>{key}</Key><Size>{size}</Size></Contents>"
+                versions.push_str(&format!(
+                    "<Version><Key>{key}</Key><VersionId>null</VersionId>\
+                     <IsLatest>true</IsLatest><Size>{size}</Size></Version>"
                 ));
             }
         }
         let body = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>\
-             <Name>{BUCKET}</Name><Prefix>{prefix}</Prefix><IsTruncated>false</IsTruncated>\
-             {contents}</ListBucketResult>"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListVersionsResult><Name>{BUCKET}</Name>\
+             <Prefix>{list_prefix}</Prefix><IsTruncated>false</IsTruncated>{versions}\
+             </ListVersionsResult>"
         );
-        return respond(
-            &mut stream,
-            "200 OK",
-            "application/xml",
-            body.as_bytes(),
-            true,
+        return respond(stream, "200 OK", "application/xml", body.as_bytes(), true);
+    }
+    if method == "GET" && query_has("uploads") {
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListMultipartUploadsResult>\
+             <Bucket>{BUCKET}</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"
         );
+        return respond(stream, "200 OK", "application/xml", body.as_bytes(), true);
+    }
+    if method == "POST" && query_has("delete") {
+        let body = read_body(stream, reader, &headers)?;
+        let text = String::from_utf8_lossy(&body);
+        let mut deleted = String::new();
+        for part in text.split("<Key>").skip(1) {
+            let key = part.split("</Key>").next().unwrap_or("");
+            let _ = fs::remove_file(root.join(key));
+            deleted.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+        }
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult>{deleted}</DeleteResult>"
+        );
+        return respond(stream, "200 OK", "application/xml", body.as_bytes(), true);
+    }
+    if method == "PUT" {
+        let body = read_body(stream, reader, &headers)?;
+        {
+            let mut held = hold.0.lock().unwrap();
+            while held.as_deref().is_some_and(|p| path.contains(p)) {
+                held = hold.1.wait(held).unwrap();
+            }
+        }
+        let dest = root.join(&path);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::write(&dest, &body)?;
+        puts.lock().unwrap().push(path.clone());
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\netag: \"fake\"\r\ncontent-length: 0\r\nconnection: {connection}\r\n\r\n"
+        )?;
+        return stream.flush();
     }
 
     let send_body = method != "HEAD";
     if method == "GET" {
         gets.lock().unwrap().push(path.clone());
+        let delay = slow
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(suffix, _)| path.ends_with(suffix.as_str()))
+            .map(|(_, delay)| *delay);
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
     }
     match fs::read(root.join(&path)) {
         Ok(bytes) => respond(
-            &mut stream,
+            stream,
             "200 OK",
             "application/octet-stream",
             &bytes,
@@ -161,7 +539,7 @@ fn serve_one(
                  <Message>The specified key does not exist.</Message><Key>{path}</Key></Error>"
             );
             respond(
-                &mut stream,
+                stream,
                 "404 Not Found",
                 "application/xml",
                 body.as_bytes(),
@@ -245,25 +623,7 @@ fn cold_query_node(s3: &FakeS3, manifest: kosha_core::Manifest) -> AppState {
 
 /// [`cold_query_node`] for namespace `ns`.
 pub(super) fn cold_node(s3: &FakeS3, ns: &str, manifest: kosha_core::Manifest) -> AppState {
-    let mut state = AppState::new(temp_dir("query"));
-    let cfg = s3_storage::S3Config {
-        bucket: BUCKET.into(),
-        prefix: String::new(),
-        endpoint: Some(s3.endpoint.clone()),
-        force_path_style: true,
-        access_key: Some("test".into()),
-        secret_key: Some("test".into()),
-        region: Some("us-east-1".into()),
-        sse: Default::default(),
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let storage = rt
-        .block_on(s3_storage::S3Storage::new(state.data_dir.clone(), cfg))
-        .unwrap();
-    state.s3_storage = Some(storage);
+    let state = s3.attach(AppState::new(temp_dir("query")));
     state
         .indexer
         .restore_manifest(NamespaceId(ns.into()), manifest);
@@ -509,4 +869,45 @@ fn locally_cached_rejected_sidecar_is_repaired_by_hydration() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(hit_ids(&body), expected_ids("alpha", 6));
     assert!(seg.join("doc_store.bin").exists());
+}
+
+/// A segment can hold more than 1,000 files (one `deletes-*.roaring` per upsert
+/// batch that tombstones its rows). Listing it must follow ListObjectsV2's
+/// continuation tokens: a single page dropped every file past the first
+/// 1,000, and hydration then never loaded the segment.
+#[test]
+fn list_remote_with_sizes_follows_continuation_pages() {
+    let root = temp_dir("s3-many-files");
+    let seg = root.join("acme/ns/seg-1");
+    fs::create_dir_all(&seg).unwrap();
+    for i in 0..1100 {
+        fs::write(seg.join(format!("deletes-{i:05}.roaring")), b"x").unwrap();
+    }
+    fs::write(seg.join("_COMMIT"), b"{}").unwrap();
+    let s3 = FakeS3::start(root);
+    let cfg = s3_storage::S3Config {
+        bucket: BUCKET.into(),
+        prefix: String::new(),
+        endpoint: Some(s3.endpoint.clone()),
+        force_path_style: true,
+        access_key: Some("test".into()),
+        secret_key: Some("test".into()),
+        region: Some("us-east-1".into()),
+        sse: Default::default(),
+        gcs: false,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let storage = rt
+        .block_on(s3_storage::S3Storage::new(
+            temp_dir("s3-many-files-cache"),
+            cfg,
+        ))
+        .unwrap();
+    let listed = storage.list_remote_with_sizes("acme/ns/seg-1").unwrap();
+    assert_eq!(listed.len(), 1101, "every file across pages");
+    assert!(listed.iter().any(|(f, _)| f == "deletes-01099.roaring"));
+    assert!(listed.iter().any(|(f, _)| f == "_COMMIT"));
 }

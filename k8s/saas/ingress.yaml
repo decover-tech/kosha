@@ -1,0 +1,29 @@
+# Public HTTPS Ingress for the multi-tenant SaaS API (api.getkosha.dev).
+#
+# decoverai-prod routes public HTTPS traffic through decoverai-prod-alb (ACM
+# TLS termination) -> ingress-nginx -> kosha-service:8080.
+# k8s/saas includes components/internal-tls (KOSHA_INTERNAL_TLS=required), so
+# kosha-service:8080 terminates HTTPS; ingress-nginx connects to pods over HTTPS.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kosha-api-ingress
+  namespace: kosha
+  annotations:
+    nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: api.getkosha.dev
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: kosha-service
+                port:
+                  number: 8080

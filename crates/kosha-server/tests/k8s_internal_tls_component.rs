@@ -42,7 +42,7 @@ fn probes_patch_covers_every_probe_of_every_deployment() {
     assert!(code_lines(&kustomization).contains(&"kind: Component"));
     // The one JSON patch is aimed at all three Deployments by name.
     assert!(
-        code_lines(&kustomization).contains(&"name: kosha(-query|-indexer)?"),
+        code_lines(&kustomization).contains(&"name: kosha(-query|-query-pinned|-indexer)?"),
         "{kustomization}"
     );
 
@@ -97,7 +97,7 @@ fn component_marks_the_metrics_scrape_as_https() {
         .expect("kustomization lists metrics-scheme-patch.yaml");
     // Aimed at the same three Deployments as the probes patch.
     assert!(
-        lines[at..].contains(&"name: kosha(-query|-indexer)?"),
+        lines[at..].contains(&"name: kosha(-query|-query-pinned|-indexer)?"),
         "{kustomization}"
     );
 
@@ -197,4 +197,39 @@ fn segment_gc_tls_settings_live_in_the_component() {
     ] {
         assert!(patch.contains(&line), "missing {line}");
     }
+}
+
+#[test]
+fn ingest_statefulset_manifests_are_consistent() {
+    let root = k8s();
+    let sts_raw = read(&root.join("base/statefulset-ingest.yaml"));
+    let sts = code_lines(&sts_raw);
+    for required in [
+        "kind: StatefulSet",
+        "name: kosha-ingest",
+        "serviceName: kosha-ingest-headless",
+        "podManagementPolicy: Parallel",
+        "- name: KOSHA_WAL_WRITER_ID",
+        "value: \"$(POD_NAME)\"",
+        "- name: KOSHA_INGEST_ADVERTISE_ADDR",
+        "- name: KOSHA_INGEST_PLACEMENT",
+        "- name: KOSHA_WRITE_FORWARDING",
+        "value: \"off\"",
+    ] {
+        assert!(sts.contains(&required), "statefulset missing {required}");
+    }
+    let headless_raw = read(&root.join("base/service-ingest-headless.yaml"));
+    let headless = code_lines(&headless_raw);
+    assert!(headless.contains(&"name: kosha-ingest-headless"));
+    assert!(headless.contains(&"clusterIP: None"));
+    let pdb_raw = read(&root.join("base/pdb-ingest.yaml"));
+    let pdb = code_lines(&pdb_raw);
+    assert!(pdb.contains(&"kind: PodDisruptionBudget"));
+    assert!(pdb.contains(&"name: kosha-ingest"));
+    assert!(pdb.contains(&"minAvailable: 1"));
+    let rbac = read(&root.join("base/rbac.yaml"));
+    assert!(
+        rbac.contains("\"statefulsets\""),
+        "rbac must allow deploying StatefulSets"
+    );
 }

@@ -15,6 +15,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 crc32c = "0.6"
 uuid = { version = "1", features = ["v4"] }
+zstd = "0.13"
 # Named failpoints on the durability path (#257). The macros compile to
 # nothing unless the `failpoints` feature is on, and even then every point
 # is inert until a test configures it.
@@ -33,8 +34,20 @@ proptest = "1"
 name = "interleavings"
 required-features = ["failpoints"]
 
+[[test]]
+name = "after_durable"
+required-features = ["failpoints"]
+
 [[bench]]
 name = "sustained_concurrent_flush"
+harness = false
+
+[[bench]]
+name = "log_firehose"
+harness = false
+
+[[bench]]
+name = "wide_schema"
 harness = false
 
 [[bench]]
@@ -47,4 +60,12 @@ harness = false
 
 [[bench]]
 name = "s3_wal_ack"
+harness = false
+
+[[bench]]
+name = "ingest_throughput"
+harness = false
+
+[[bench]]
+name = "bulk_load_s3_wal"
 harness = false

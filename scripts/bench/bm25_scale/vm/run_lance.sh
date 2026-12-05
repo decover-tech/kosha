@@ -111,17 +111,29 @@ echo "LOAD-COMPLETE lance"
 
 # Each phase is its own process, so the cold phase really starts with
 # empty Lance caches and the warm phase does its own prewarm + warmup.
-for PHASE in cold_first_pass warm_nocache; do
+#
+# <phase>:<id source>:<output name>. warm_nocache reads the top-10 ids from
+# the S3 data files on every query (the 2026-11-29 published setup).
+# warm_nocache_idmap resolves them from a resident _rowid -> id map built
+# before timing, the like-for-like warm setup next to Kosha, whose doc-id
+# store is resident after its warmup gate. The id map only serves ids, so
+# it is skipped when the run returns stored text.
+RUNS="cold_first_pass:take:cold_first_pass warm_nocache:take:warm_nocache"
+if [ "$RETURN_FIELDS" = ids ]; then
+  RUNS="$RUNS warm_nocache:map:warm_nocache_idmap"
+fi
+for RUN in $RUNS; do
+  IFS=: read -r PHASE ID_SOURCE NAME <<< "$RUN"
   "$PY" query_bench_lance.py \
     --root "$ROOT" \
     --region "$REGION" \
     --queries-file "$CORPUS/queries.txt" \
-    --phase "$PHASE" \
+    --phase "$PHASE" --id-source "$ID_SOURCE" \
     --qps "$QPS" --topk 10 --duration "$DURATION" --timeout 600 \
     --order "$ORDER" --return "$RETURN_FIELDS" \
-    --raw-out "$OUT/$PHASE.requests.jsonl.gz" \
-    --out "$OUT/$PHASE.json"
-  echo "PHASE-COMPLETE $PHASE"
+    --raw-out "$OUT/$NAME.requests.jsonl.gz" \
+    --out "$OUT/$NAME.json"
+  echo "PHASE-COMPLETE $NAME"
 done
 
 sudo docker logs --timestamps "$CATALOG" 2>&1 | gzip > "$OUT/server/catalog.log.gz" || true

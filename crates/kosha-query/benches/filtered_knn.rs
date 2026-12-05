@@ -123,10 +123,12 @@ fn build_corpus(
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         schema: None,
         retired: Default::default(),
         shards: None,
         branch: None,
+        ..Default::default()
     };
     (manifest, vectors)
 }
@@ -149,6 +151,7 @@ fn query(vector: Vec<f32>, k: usize, num_candidates: usize, field: &str) -> Sear
         }),
         scoring: None,
         vectors: None,
+        exact: false,
     });
     q
 }

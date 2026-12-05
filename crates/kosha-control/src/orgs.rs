@@ -301,6 +301,12 @@ pub trait OrgTx {
     fn insert_tenant(&mut self, tenant: &TenantLink) -> Result<(), OrgError>;
     fn tenants(&mut self, org_id: &str) -> Result<Vec<TenantLink>, OrgError>;
     fn insert_api_key(&mut self, key: &ApiKey) -> Result<(), OrgError>;
+    /// The client IP allowlist (#812) of a tenant (`scope` "tenant") or an
+    /// API key (`scope` "key", by key hash); empty: every address.
+    fn ip_allowlist(&mut self, scope: &str, id: &str) -> Result<Vec<String>, OrgError>;
+    /// Replace an allowlist; an empty list removes it.
+    fn put_ip_allowlist(&mut self, scope: &str, id: &str, cidrs: &[String])
+        -> Result<(), OrgError>;
     fn insert_audit(&mut self, event: &NewAuditEvent) -> Result<(), OrgError>;
     /// Newest first, at most `limit`, only ids below `before` when given.
     fn audit(
@@ -1171,6 +1177,7 @@ struct MemberRow {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MemoryState {
+    ip_allowlists: std::collections::HashMap<(String, String), Vec<String>>,
     pub(crate) users: Vec<User>,
     pub(crate) orgs: Vec<Organization>,
     members: Vec<MemberRow>,
@@ -1404,6 +1411,29 @@ impl OrgTx for MemoryState {
         tenants.sort_by(|a, b| a.tenant_id.cmp(&b.tenant_id));
         tenants.truncate(MAX_LIST as usize);
         Ok(tenants)
+    }
+
+    fn ip_allowlist(&mut self, scope: &str, id: &str) -> Result<Vec<String>, OrgError> {
+        Ok(self
+            .ip_allowlists
+            .get(&(scope.to_string(), id.to_string()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn put_ip_allowlist(
+        &mut self,
+        scope: &str,
+        id: &str,
+        cidrs: &[String],
+    ) -> Result<(), OrgError> {
+        let key = (scope.to_string(), id.to_string());
+        if cidrs.is_empty() {
+            self.ip_allowlists.remove(&key);
+        } else {
+            self.ip_allowlists.insert(key, cidrs.to_vec());
+        }
+        Ok(())
     }
 
     fn insert_api_key(&mut self, key: &ApiKey) -> Result<(), OrgError> {

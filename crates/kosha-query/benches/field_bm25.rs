@@ -58,10 +58,12 @@ fn build(root: &Path, docs: usize, field_index: bool) -> (Manifest, f64, u64) {
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         schema: None,
         retired: Default::default(),
         shards: None,
         branch: None,
+        ..Default::default()
     };
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let start = Instant::now();
@@ -107,6 +109,19 @@ fn query(text: &str, fields: &[&str]) -> SearchQuery {
         "no_cache": true,
     }))
     .unwrap()
+}
+
+/// A multi-field OR (#731): MaxScore-pruned to the top 10.
+fn query_or(text: &str, fields: &[&str]) -> SearchQuery {
+    let mut q = query(text, fields);
+    q.operator = Some(kosha_core::QueryOperator::Or);
+    q
+}
+
+/// `q` forced onto the exhaustive scorer, for comparison.
+fn exhaustive(mut q: SearchQuery) -> SearchQuery {
+    q.search_after = kosha_query::force_legacy_search_after();
+    q
 }
 
 fn phrase(text: &str, field: &str) -> SearchQuery {
@@ -187,6 +202,22 @@ fn main() {
         (
             "w900 fields [title^2, content]",
             query("w900", &["title^2", "content"]),
+        ),
+        (
+            "w3 w40 OR fields [title^2, content]",
+            query_or("w3 w40", &["title^2", "content"]),
+        ),
+        (
+            "  same, exhaustive",
+            exhaustive(query_or("w3 w40", &["title^2", "content"])),
+        ),
+        (
+            "w3 w40 w900 OR fields [title^2, content]",
+            query_or("w3 w40 w900", &["title^2", "content"]),
+        ),
+        (
+            "  same, exhaustive",
+            exhaustive(query_or("w3 w40 w900", &["title^2", "content"])),
         ),
         ("phrase \"w1 w2\" (any field)", phrase("w1 w2", "_all")),
         ("phrase \"w1 w2\" in content", phrase("w1 w2", "content")),

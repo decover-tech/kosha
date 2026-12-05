@@ -74,6 +74,9 @@ RETURN_FIELDS = "ids"
 # --raw-ids: also record each response's ranked doc_ids and scores in the
 # --raw-out records (#385 ranking parity, topk_parity.py).
 RAW_IDS = False
+# Errors by HTTP status (or exception type when there was no response), so
+# a saturation phase can tell admission sheds (429) from failures.
+ERROR_KINDS: dict[str, int] = {}
 
 
 def payload_for(namespace: str, query_text: str, topk: int, qidx: int = 0) -> dict:
@@ -255,9 +258,46 @@ def run_query(
     except Exception as e:  # noqa: BLE001 - benchmark tool, record and move on
         with lock:
             errors.append(str(e))
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            key = str(status) if status is not None else type(e).__name__
+            ERROR_KINDS[key] = ERROR_KINDS.get(key, 0) + 1
             if rec is not None:
                 rec.update(latency_ms=round((time.time() - t0) * 1000, 3), error=str(e)[:200])
                 raw.append(rec)
+
+
+def closed_loop(args, queries, next_qidx, headers, duration, sinks, raw, rows) -> int:
+    """Run args.concurrency workers back to back for `duration` seconds;
+    returns how many requests were sent. `sinks` None = a ramp whose
+    results are thrown away. Each worker has its own Session (one
+    keep-alive connection each) and draws from one shared query sequence."""
+    lock = threading.Lock() if sinks is None else sinks[4]
+    if sinks is None:
+        sinks = ([], [], [], [], lock)
+    results, errors, hit_counts, degraded_counts, _ = sinks
+    counter = {"i": 0}
+    start = time.time()
+    deadline = start + duration
+
+    def worker() -> None:
+        session = requests.Session()
+        while time.time() < deadline:
+            with lock:
+                seq = counter["i"]
+                counter["i"] += 1
+                qidx = next_qidx(seq)
+            run_query(
+                session, args.host, args.namespace, headers, queries[qidx],
+                args.topk, args.timeout, results, lock, errors, hit_counts,
+                degraded_counts, qidx, raw, seq, time.time(), start, rows,
+            )
+
+    workers = [threading.Thread(target=worker, daemon=True) for _ in range(args.concurrency)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(timeout=duration + args.timeout + 5)
+    return counter["i"]
 
 
 def main() -> None:
@@ -267,6 +307,22 @@ def main() -> None:
     ap.add_argument("--queries-file", required=True, type=Path)
     ap.add_argument("--api-key", default=None)
     ap.add_argument("--qps", type=float, default=8.0)
+    ap.add_argument(
+        "--concurrency",
+        type=int,
+        default=0,
+        help="closed-loop saturation mode (#698): N workers, each sending its "
+        "next request as soon as the previous one answers, for --duration "
+        "seconds after --ramp seconds unmeasured. Reports achieved QPS, "
+        "errors by status (429 = admission shed) and server CPU-ms per "
+        "request. 0 (default) = the open-loop --qps schedule",
+    )
+    ap.add_argument(
+        "--ramp",
+        type=float,
+        default=10.0,
+        help="with --concurrency: seconds of unmeasured load before the measured window",
+    )
     ap.add_argument("--topk", type=int, default=10)
     ap.add_argument("--duration", type=float, default=120.0, help="seconds")
     ap.add_argument("--timeout", type=float, default=30.0)
@@ -413,20 +469,33 @@ def main() -> None:
     next_qidx = query_order(
         len(queries), args.order, args.order_seed, args.zipf_s, args.zipf_rank_seed
     )
+    if args.concurrency > 0:
+        print(f"closed loop: concurrency={args.concurrency} ramp={args.ramp}s (unmeasured)")
     print(
         f"phase={args.phase} qps={args.qps} topk={args.topk} "
         f"duration={args.duration}s (~{int(args.qps * args.duration)} requests) order={args.order}"
     )
 
+    if args.concurrency > 0:
+        # Unmeasured ramp at the same concurrency: connections open, the
+        # server's thread pools spin up, no cold-start in the window.
+        closed_loop(args, queries, next_qidx, headers, args.ramp, None, None, None)
+        ERROR_KINDS.clear()
     stats_before = read_stats(session, args.host, args.stats_api_key)
     blocks_before = blocks_decoded(stats_before)
     sampler = None
     if not args.no_internals:
         sampler = bench_internals.ResourceSampler(args.server_process, args.server_pid).start()
+    client_cpu_before = time.process_time()
     start = time.time()
     next_send = start
     i = 0
-    while time.time() - start < args.duration:
+    if args.concurrency > 0:
+        i = closed_loop(
+            args, queries, next_qidx, headers, args.duration,
+            (results, errors, hit_counts, degraded_counts, lock), raw, rows,
+        )
+    while args.concurrency <= 0 and time.time() - start < args.duration:
         now = time.time()
         if now < next_send:
             time.sleep(next_send - now)
@@ -466,6 +535,7 @@ def main() -> None:
         th.join(timeout=args.timeout + 5)
 
     elapsed = time.time() - start
+    client_cpu_cores = (time.process_time() - client_cpu_before) / elapsed if elapsed > 0 else 0.0
     resources = sampler.stop(len(results)) if sampler is not None else None
     stats_after = read_stats(session, args.host, args.stats_api_key)
     blocks_after = blocks_decoded(stats_after)
@@ -512,11 +582,26 @@ def main() -> None:
         "knn_degraded_requests": knn_degraded_requests,
         "knn_degraded_rate": (knn_degraded_requests / n) if n else float("nan"),
         "knn_degraded_segments_total": knn_degraded_segments_total,
+        "errors_by_kind": dict(sorted(ERROR_KINDS.items())),
     }
+    if args.concurrency > 0:
+        summary["mode"] = "closed_loop"
+        summary["concurrency"] = args.concurrency
+        summary["target_qps"] = None
+        # One Python process: past ~0.8 of a core the load generator, not
+        # the server, may be what caps the measured QPS.
+        summary["client_cpu_cores"] = round(client_cpu_cores, 3)
+        summary["client_bound_suspect"] = client_cpu_cores > 0.8
     if blocks_before is not None and blocks_after is not None:
         delta = blocks_after - blocks_before
         summary["scoring_blocks_decoded"] = delta
         summary["scoring_blocks_decoded_per_request"] = (delta / len(results)) if results else float("nan")
+    fetches = bench_internals.remote_fetches(stats_before, stats_after)
+    if fetches is not None:
+        # Whether the measured window read postings/doc store from S3 at
+        # all. The warm gate preloads the working set, so a warm phase is
+        # expected to report 0: quote it as warm/resident, not "on S3".
+        summary["remote_fetches"] = fetches
     if rows is not None:
         # The engine taken apart: where each request's time went, the work
         # it did, and what the server used (bench_internals.py).
@@ -538,6 +623,11 @@ def main() -> None:
             print(f"  {e}")
     if zero_hit:
         print(f"\n{zero_hit}/{n} requests returned zero hits ({summary['zero_hit_rate']:.1%})")
+    if fetches is not None:
+        print(
+            f"\nobject-store fetches in the measured window (postings + doc store): "
+            f"{fetches['total']} ({fetches['bytes']:,} bytes)"
+        )
     if knn_degraded_requests:
         print(
             f"\n{knn_degraded_requests}/{n} requests had a degraded kNN segment "

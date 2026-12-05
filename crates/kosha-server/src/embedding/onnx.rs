@@ -13,6 +13,21 @@ pub(super) struct ModelConfig {
     model_path: PathBuf,
     tokenizer_path: PathBuf,
     sequence_length: usize,
+    /// `"mean"`: the graph outputs per-token embeddings `[1, sequence_length,
+    /// dims]` (a plain Hugging Face export) and Kosha averages them over the
+    /// attention mask. Unset: the graph outputs one pooled `[1, dims]`.
+    #[serde(default)]
+    pooling: Option<Pooling>,
+    /// Scale each vector to unit length (what sentence-transformers does for
+    /// cosine models).
+    #[serde(default)]
+    normalize: bool,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Pooling {
+    Mean,
 }
 
 enum Input {
@@ -27,6 +42,8 @@ pub(super) struct OnnxEmbedder {
     sequence_length: usize,
     tokenizer: Tokenizer,
     inputs: Vec<Input>,
+    pooling: Option<Pooling>,
+    normalize: bool,
     plan: Arc<TypedRunnableModel>,
 }
 
@@ -106,13 +123,18 @@ impl OnnxEmbedder {
         let dims = spec.dims as usize;
         let model = model.into_optimized().map_err(|e| not_configured(&e))?;
         let outputs = model.output_outlets().map_err(|e| not_configured(&e))?;
-        if outputs.len() != 1
+        let shape: &[usize] = match config.pooling {
+            None => &[1, dims],
+            Some(Pooling::Mean) => &[1, sequence_length, dims],
+        };
+        if outputs.is_empty()
+            || (config.pooling.is_none() && outputs.len() != 1)
             || !model.output_fact(0).is_ok_and(|fact| {
-                fact.datum_type == f32::datum_type() && fact.shape.as_concrete() == Some(&[1, dims])
+                fact.datum_type == f32::datum_type() && fact.shape.as_concrete() == Some(shape)
             })
         {
             return Err(not_configured(&format_args!(
-                "model must output a single float32 tensor of shape [1, {dims}]"
+                "model's first output must be a float32 tensor of shape {shape:?}"
             )));
         }
         Ok(Self {
@@ -121,6 +143,8 @@ impl OnnxEmbedder {
             sequence_length,
             tokenizer,
             inputs,
+            pooling: config.pooling,
+            normalize: config.normalize,
             plan: model.into_runnable().map_err(|e| not_configured(&e))?,
         })
     }
@@ -152,7 +176,18 @@ impl OnnxEmbedder {
         let vector = outputs[0]
             .to_plain_array_view::<f32>()
             .map_err(|_| failed("output decoding"))?;
-        Ok(vector.iter().copied().collect())
+        let mut vector: Vec<f32> = match self.pooling {
+            None => vector.iter().copied().collect(),
+            Some(Pooling::Mean) => mean_pool(
+                vector.as_slice().ok_or_else(|| failed("output decoding"))?,
+                encoding.get_attention_mask(),
+                self.dims,
+            ),
+        };
+        if self.normalize {
+            normalize(&mut vector);
+        }
+        Ok(vector)
     }
 }
 
@@ -167,5 +202,48 @@ impl Embedder for OnnxEmbedder {
 
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         texts.iter().map(|text| self.embed_one(text)).collect()
+    }
+}
+
+/// The average of the token vectors in `tokens` (row-major `[seq, dims]`)
+/// whose attention-mask entry is set.
+fn mean_pool(tokens: &[f32], mask: &[u32], dims: usize) -> Vec<f32> {
+    let mut sum = vec![0f32; dims];
+    let mut n = 0f32;
+    for (row, _) in tokens
+        .chunks_exact(dims)
+        .zip(mask)
+        .filter(|(_, m)| **m != 0)
+    {
+        for (s, v) in sum.iter_mut().zip(row) {
+            *s += v;
+        }
+        n += 1.0;
+    }
+    if n > 0.0 {
+        sum.iter_mut().for_each(|s| *s /= n);
+    }
+    sum
+}
+
+fn normalize(v: &mut [f32]) {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        v.iter_mut().for_each(|x| *x /= norm);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mean_pool_skips_padding_and_normalize_scales_to_unit_length() {
+        let tokens = [1.0, 2.0, 3.0, 4.0, 100.0, 100.0];
+        let mut v = mean_pool(&tokens, &[1, 1, 0], 2);
+        assert_eq!(v, vec![2.0, 3.0]);
+        normalize(&mut v);
+        assert!((v.iter().map(|x| x * x).sum::<f32>() - 1.0).abs() < 1e-6);
+        assert_eq!(mean_pool(&tokens, &[0, 0, 0], 2), vec![0.0, 0.0]);
     }
 }

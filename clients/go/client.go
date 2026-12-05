@@ -268,10 +268,29 @@ func (c *Client) CreateNamespace(ctx context.Context, name string, schema *Names
 	return result(&out, err)
 }
 
+// SetShards configures the shard count (1..=256) on an empty namespace before its first write.
+func (c *Client) SetShards(ctx context.Context, name string, shards int64, opts ...CallOption) (*PutShardsResponse, error) {
+	return c.NativeNamespace(name).SetShards(ctx, shards, opts...)
+}
+
 // ListNamespaces lists the tenant's namespaces.
 func (c *Client) ListNamespaces(ctx context.Context, opts ...CallOption) (*ListNamespacesResponse, error) {
 	var out ListNamespacesResponse
 	return result(&out, c.Do(ctx, http.MethodGet, "/v1/namespaces", nil, &out, opts...))
+}
+
+// WhoAmI reports the tenant, key (masked), scopes, plan and account state
+// the client authenticates as.
+func (c *Client) WhoAmI(ctx context.Context, opts ...CallOption) (*WhoAmIResponse, error) {
+	var out WhoAmIResponse
+	return result(&out, c.Do(ctx, http.MethodGet, "/v1/whoami", nil, &out, opts...))
+}
+
+// ListEmbeddingModels lists the embedding models a schema may name on this
+// deployment.
+func (c *Client) ListEmbeddingModels(ctx context.Context, opts ...CallOption) (*ListEmbeddingModelsResponse, error) {
+	var out ListEmbeddingModelsResponse
+	return result(&out, c.Do(ctx, http.MethodGet, "/v1/embedding-models", nil, &out, opts...))
 }
 
 // DeleteNamespace deletes a namespace and its documents.

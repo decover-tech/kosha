@@ -103,6 +103,9 @@ const OPS: Record<string, Op> = {
   create_namespace: async (k, ns, a, o) => (await k.createNamespace(ns, a.schema, o), {}),
   list_namespaces: async (k, _ns, _a, o) => withCount({ ids: ((await k.listNamespaces(o)).namespaces ?? []).map((n) => n.name ?? "") }),
   delete_namespace: async (k, ns, _a, o) => (await k.deleteNamespace(ns, o), {}),
+  whoami: async (k, _ns, _a, o) => withCount({ ids: (await k.whoami(o)).key?.scopes ?? [] }),
+  list_embedding_models: async (k, _ns, _a, o) =>
+    withCount({ ids: ((await k.listEmbeddingModels(o)).models ?? []).map((m) => m.model ?? "") }),
   put_schema: async (k, ns, a, o) => (await k.namespace(ns).native.putSchema(a.schema, o), {}),
   get_schema: async (k, ns, _a, o) => withCount({ ids: Object.keys((await k.namespace(ns).native.getSchema(o)).schema?.fields ?? {}).sort() }),
   upsert: async (k, ns, a, o) => ({ indexed: Number((await k.namespace(ns).native.upsert(documents(a.documents), o)).indexed_count) }),

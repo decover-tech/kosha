@@ -35,12 +35,17 @@ it, segments stay on local disk under `KOSHA_DATA_DIR`. Read in `S3Config::from_
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_S3_BUCKET` | Bucket holding segments. Setting it enables S3. `kosha-server migrate` requires it | unset (S3 disabled, local-only) | bucket name |
+| `KOSHA_OBJECT_STORE` | `s3`, or `gcs` for Google Cloud Storage through its S3-interoperable XML API (#816): endpoint `https://storage.googleapis.com`, path-style, flexible checksums off, per-object deletes, and `x-goog-if-generation-match: 0` for the WAL's create-unless-exists. Credentials are a GCS HMAC key (workload identity is not supported on this path). Namespace erasure deletes live objects only; with Object Versioning on, noncurrent generations follow the bucket's lifecycle rules | `s3` | `s3` / `gcs` |
+| `KOSHA_GCS_BUCKET` | Bucket under `KOSHA_OBJECT_STORE=gcs`; falls back to `KOSHA_S3_BUCKET` | unset | bucket name |
+| `KOSHA_GCS_HMAC_ACCESS_ID` / `KOSHA_GCS_HMAC_SECRET` | GCS HMAC key under `KOSHA_OBJECT_STORE=gcs`; fall back to `KOSHA_S3_ACCESS_KEY` / `KOSHA_S3_SECRET_KEY` | unset | string |
+| `KOSHA_GCS_REGION` | SigV4 signing region under `KOSHA_OBJECT_STORE=gcs` | `auto` | string |
 | `KOSHA_S3_PREFIX` | Key prefix inside the bucket, e.g. `kosha/` | empty | string |
 | `KOSHA_S3_ENDPOINT` | Custom S3-compatible endpoint (MinIO: `http://localhost:9000`). Falls back to `AWS_ENDPOINT_URL` | unset (real AWS) | URL |
 | `KOSHA_S3_FORCE_PATH_STYLE` | Path-style URLs (`endpoint/bucket/key`), needed by MinIO. `1`, `true` or `yes` turn it on; any other value turns it off | on when an endpoint is set, otherwise off | flag |
 | `KOSHA_S3_ACCESS_KEY` | Static access key. Falls back to `AWS_ACCESS_KEY_ID`, then the AWS SDK default credential chain | unset | string |
 | `KOSHA_S3_SECRET_KEY` | Static secret key. Falls back to `AWS_SECRET_ACCESS_KEY` | unset | string |
-| `KOSHA_UPLOAD_CONCURRENCY` | Files of one segment uploaded in parallel (`upload_concurrency`) | `16` | files |
+| `KOSHA_UPLOAD_CONCURRENCY` | Segment files uploaded in parallel by one publication (`upload_concurrency`). A publication with several segments to upload shares this window across them, and the bytes in flight never exceed its largest segment | `16` | files |
+| `KOSHA_BOOT_DURABILITY_SWEEP` | Which segments a writer (ingest or standalone) checks in S3 at boot, re-uploading from local disk any that is not durable. `journal` skips the segments listed in `{KOSHA_DATA_DIR}/_upload_journal/confirmed-uploads`, the local record of segments already confirmed durable in S3 (`upload_journal.rs`), and checks the rest. A missing, unreadable or torn journal, or one written for another object store, costs extra checks, never a skipped one. `full` checks every segment of every manifest before serving (the old boot sweep, one S3 LIST and one `_COMMIT` GET per segment). `background` runs the journal check before serving and the full check afterwards, while serving. Any other value means `full`, with a warning | `journal` | `journal`, `full` or `background` |
 | `KOSHA_DATA_DIR` | Local directory for segments, the WAL and the read-through cache. Also read by `migrate` | `/var/lib/kosha/data` | path |
 | `KOSHA_CACHE_DIR` | Accepted for older deployment overlays but **ignored**: segments always live in `KOSHA_DATA_DIR`. A different value only logs a warning | unset | path |
 
@@ -140,7 +145,7 @@ See `k8s/README.md` ("Encryption at rest") for an IAM policy and a StorageClass 
 
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
-| `KOSHA_CACHE_MAX_BYTES` | Size bound for the on-disk (NVMe) segment-file cache; past it, files are evicted least recently used first from the tenant furthest over its share (`AppState::new`) | unset (unbounded) | bytes |
+| `KOSHA_CACHE_MAX_BYTES` | Size bound for the on-disk (NVMe) segment-file cache; past it, files are evicted least recently used first from the tenant furthest over its share (`AppState::new`). Startup never evicts: a cache found over the bound is logged and brought under it by a background evictor once the server runs (#854). On a node that writes segments (`ingest`, `standalone`), a segment's files count and become evictable only once it is durable in S3; files of a segment not yet uploaded are never evicted | unset (unbounded) | bytes |
 | `KOSHA_CACHE_TENANT_MIN_BYTES` | Guaranteed floor per active tenant in the byte-bounded process-wide caches: NVMe, parsed segments and results (#342, `kosha_core::tenancy`). The parsed-segment cache counts shares and this floor in entries (the floor over the average entry size its budget allows) when its entry bound, not its byte bound, is the one exceeded. The entry-bounded corpus-statistics and score-ceiling caches split their entries by the same weights with a floor of one entry. Decoded postings are cached per open segment, so they leave memory with their segment. Each cache splits its budget across the tenants holding bytes in it by weight (the tenant's plan `weight` from `KOSHA_TENANT_LIMITS_FILE`, default 1), evicts from the tenant furthest over its share, and never takes a tenant below this floor while another tenant can give. Capped at an equal split of the cache's budget, so the floors always fit. Bare pre-tenant namespace ids share one `_legacy` tenant | `67108864` (64 MiB) | bytes |
 | `KOSHA_CACHE_POLICY` | Research (#389), experimental: eviction policy under `KOSHA_CACHE_MAX_BYTES`. `legacy` keeps #342's per-tenant least-recently-used order. `sieve` or `s3fifo` use per-search read hints so files read once do not displace re-read ones. The policy runs per tenant: #342 still picks which tenant gives up bytes (`KOSHA_CACHE_TENANT_MIN_BYTES`, fair shares), and that tenant's own SIEVE/S3-FIFO state picks the file, so one tenant's evictions never touch another tenant's policy state. No effect without `KOSHA_CACHE_MAX_BYTES` (`cache_reads.rs`) | unset (`legacy`) | `legacy` / `sieve` / `s3fifo` |
 | `KOSHA_CACHE_ACCOUNTING` | Research (#389). Superseded by #342: the cache now counts each tracked file once on every path, so `exact` changes nothing. Accepted so existing configs and bench inputs keep working | unset (`legacy`) | `legacy` / `exact` |
@@ -183,10 +188,13 @@ Peers share cold segments through hydration leases when the binary has **s3** an
 | `KOSHA_SEARCH_QUEUE_DEPTH` | Searches that may wait for a slot; beyond it requests are shed. A full queue is shared fairly: an arrival from a tenant holding less of it takes the place of the newest waiter of the tenant holding the most, which is shed instead | 4 × `KOSHA_MAX_CONCURRENT_SEARCHES` (`32`) | searches |
 | `KOSHA_SEARCH_QUEUE_TIMEOUT_MS` | How long a queued search waits for a slot; `0` waits without a deadline | `10000` | milliseconds |
 | `KOSHA_SEARCH_QUEUE_DEPTH_PER_TENANT` | Searches one tenant may have waiting for a slot; beyond it that tenant's searches are shed while other tenants still queue. Waiters are served round robin across tenants (#341, `fair_admission.rs`). `0`: only `KOSHA_SEARCH_QUEUE_DEPTH` applies | `0` | searches |
+| `KOSHA_SEARCH_THREADS_PER_QUERY` | Research knob (#698): run each search's per-segment work (hydration and scoring) on a private pool of this many threads instead of the shared rayon pool, to measure fan-out overhead against throughput. Pair it with a larger `KOSHA_MAX_CONCURRENT_SEARCHES`, since each running search then uses at most this many cores. `0`: the shared pool (one search may use every core) | `0` | threads |
 | `KOSHA_SEGMENT_LIVE_MAX_BYTES` | Limit on live segment memory (cached plus pinned by running searches). Searches wait for memory above it | 2 × `KOSHA_SEGMENT_CACHE_MAX_BYTES` (8 GiB) | bytes |
 | `KOSHA_ADMISSION_TIMEOUT_MS` | How long a search waits for live memory before HTTP 429 | `15000` (`kosha_query::DEFAULT_ADMISSION_TIMEOUT`) | milliseconds |
+| `KOSHA_SEARCH_DEADLINE_MS` | How long a search may run once it has asked for live memory (admission wait included) before HTTP 429. Checked after the kNN plan and before each segment is scored, so a search overruns it by at most the stage in progress. The queue and admission timeouts bound only the waits; this bounds how long a search on a starved pod keeps its scoring slot (`Searcher::with_search_deadline`). `0` disables it | `30000` | milliseconds |
 | `KOSHA_ADMISSION_TENANT_SHARES` | `on` (or `true`, `1`) splits `KOSHA_SEGMENT_LIVE_MAX_BYTES` between tenants while they compete for it (#342, `kosha_query::MemoryLedger`). Live and reserved bytes are counted per tenant either way. When on, a tenant that has a search running and already holds more than its weighted share (the weights of `KOSHA_TENANT_LIMITS_FILE`, split over the tenants holding or waiting for live memory) is not admitted again while another tenant's search waits for memory within that tenant's own share, so the memory its searches free goes to that waiter first. A waiter asking for more than its share (for one, a search larger than the whole limit) holds nobody back. A tenant held back first evicts its own idle cached segments, and goes ahead if that brings it back under its share; otherwise its search waits and is shed with HTTP 429 after `KOSHA_ADMISSION_TIMEOUT_MS`. Work-conserving: it binds only while another tenant waits, so a lone tenant (or a pod serving only pre-#262 bare namespaces) keeps the whole limit, and a tenant with no search running is never held back. Any other value stops startup | `off` | `on` / `off` |
 | `KOSHA_MAX_BODY_BYTES` | Largest accepted request body; HTTP 413 above it (`auth::max_body_bytes`) | `67108864` (64 MiB) | bytes |
+| `_RJEM_MALLOC_CONF` | Options for the server's heap allocator, jemalloc (#785), e.g. `dirty_decay_ms:5000,muzzy_decay_ms:5000` to return freed memory to the OS sooner. Its background purge threads are always on. See `kosha_allocator_bytes` in docs/metrics.md | jemalloc defaults (10 s decay) | jemalloc option string |
 
 A search the pod sheds gets HTTP 429 with `Retry-After: 1` and a JSON body
 `{"error", "reason", "retry_after_ms"}`. `reason` is `search_queue_full` (the whole queue is
@@ -194,8 +202,9 @@ at `KOSHA_SEARCH_QUEUE_DEPTH`), `search_queue_timeout` (no slot within
 `KOSHA_SEARCH_QUEUE_TIMEOUT_MS`), `tenant_queue_full` (the tenant is at
 `KOSHA_SEARCH_QUEUE_DEPTH_PER_TENANT`), `search_hydration_limit` (the query needs more
 segment data than one request may hydrate, `KOSHA_HYDRATE_REQUEST_MAX_BYTES`) or
-`search_overloaded` (no live memory within `KOSHA_ADMISSION_TIMEOUT_MS`, or another memory or
-hydration budget refused the search). `tenant_queue_full` is a tenant rejection: its body
+`search_overloaded` (no live memory within `KOSHA_ADMISSION_TIMEOUT_MS`, the search ran past
+`KOSHA_SEARCH_DEADLINE_MS`, whose `error` then starts with `search overloaded: overloaded: search
+deadline exceeded`, or another memory or hydration budget refused the search). `tenant_queue_full` is a tenant rejection: its body
 also has `limit`, and it is counted in `kosha_tenant_rejections_total` (see Tenant limits
 below).
 
@@ -294,15 +303,21 @@ Read once in `crates/kosha-query/src/lib.rs`.
 | `KOSHA_KNN_BUDGET_FRACTION` | Lower bound on the probe budget, as a fraction of the namespace's centroids. Must be > 0 | `0.05` | fraction |
 | `KOSHA_KNN_BUDGET_MAX_CAP` | Ceiling on that lower bound. A larger explicit `num_candidates` is still honored | `20000` | centroids |
 | `KOSHA_KNN_RABITQ_BUDGET_FRACTION` | Experimental (codes-scan kNN). Share of a RaBitQ column's postings a kNN probes, in `(0, 1]`, capped by the request's hydration byte ceiling; candidates are scored from the 1-bit codes and the shortlist rescored exactly. Unset, empty or out of range: off, and RaBitQ columns are budgeted with every other column by `KOSHA_KNN_BUDGET_FRACTION`. Read once in `crates/kosha-query/src/lib.rs` | unset (off) | fraction |
-| `KOSHA_KNN_RABITQ_RESCORE_MIN` | Experimental. Fewest candidates a RaBitQ column's probe rescores exactly per segment, on top of its error-bound shortlist rule. Identical vectors share one code and so one estimate error, which the bound covers per estimate, not per block; a floor deeper than such a block (`400` in the codes-rerank experiment) rescores past it. Costs up to that many `doc_vectors.bin` reads per probed segment. `0` or unset: the bound rule alone. Read once in `crates/kosha-segment/src/lib.rs` | `0` | candidates |
-| `KOSHA_KNN_NAMESPACE_CENTROIDS` | Experimental (#253). `1`, `true` or `on`: enable on the indexer and query nodes (or standalone). The indexer updates the directory when it observes a committed flush or publishes a compaction. Eligible unfiltered single-vector queries probe at most `num_candidates` postings across the namespace, without the fraction floor. Missing or stale directories, legacy columns, filters, deletes, and the relative cutoff use the ordinary planner. | off | flag |
+| `KOSHA_KNN_NAMESPACE_CENTROIDS` | Experimental (#253). `1`, `true` or `on`: enable on the indexer and query nodes (or standalone). The indexer updates the directory when it observes a committed flush or publishes a compaction. Eligible unfiltered single-vector queries probe at most `num_candidates` postings across the namespace, without the fraction floor. Missing or stale directories, legacy columns, filters, and the relative cutoff use the ordinary planner; tombstones widen the posting budget by live density. | off | flag |
+| `KOSHA_SHARDED_KNN_CENTROIDS` | `1`, `true` or `on`: load each shard's `namespace-centroids.v1.json` snapshot (matched against that shard's manifest version) and merge them at query time so sharded namespaces use namespace centroid planning instead of falling back to per-segment planning (sharding v2 P1-4). Requires `KOSHA_KNN_NAMESPACE_CENTROIDS`. | off | flag |
+| `KOSHA_INGEST_PLACEMENT` | Multi-pod shard lease placement (sharding v2 P2-2): `off` keeps lazy single-pod lease acquisition; `rendezvous` heartbeats this ingest pod into `kosha.ingest_members` and assigns shard namespaces (`.../_shard-XXXX`) by rendezvous (HRW) hashing over live members. Unsharded namespaces keep lazy acquisition. | `off` | `off` \| `rendezvous` |
+| `KOSHA_INGEST_ADVERTISE_ADDR` | Reachable HTTP(S) base URL advertised by this ingest pod in `kosha.ingest_members` and `kosha.writer_leases.holder_address` (for example `http://kosha-ingest-0.kosha-ingest-headless:8080`). Falls back to `{scheme}://{POD_IP}:{KOSHA_HTTP_PORT}` when unset (sharding v2 P2-2). | unset | URL |
+| `KOSHA_INGEST_HEARTBEAT_MS` | Interval at which an ingest pod refreshes its row in `kosha.ingest_members` and reconciles rendezvous shard leases when `KOSHA_INGEST_PLACEMENT=rendezvous` (minimum `250`, TTL is `3x` this interval; sharding v2 P2-2). | `5000` | ms |
+| `KOSHA_WRITE_FORWARDING` | Cross-pod shard forwarding (`on` / `off`, sharding v2 P2-3): when `on`, an ingest pod receiving writes, conditional writes, `/exists`, deletes, or flushes for a shard owned by another ingest pod forwards that shard slice to the leaseholder's `POST /internal/v1/shard-write` (retrying `409 not_leaseholder` internally). | `off` | `off` \| `on` |
+| `KOSHA_SHARD_SPLIT` | Enable online splitting of a non-empty unsharded namespace into `N` shards via `POST /v1/namespaces/{ns}/shards` (sharding v2 P3-4). Off by default, keeping non-empty resharding refused. | `off` | `off` \| `on` |
+| `KOSHA_SHARD_GROW` | Enable online shard-count growth (`N -> N'` where `N' > N`, shrinking stays refused) via `POST /v1/namespaces/{ns}/shards` (sharding v2 P4-1). Off by default. | `off` | `off` \| `on` |
 | `KOSHA_KNN_EXACT_THRESHOLD` | A filtered kNN with at most this many filter-passing documents namespace-wide scores every passing document's vector exactly instead of probing (#252). `0` disables exact filtered kNN | `50000` | documents |
 | `KOSHA_KNN_EXACT_FRACTION` | A segment where at most this fraction of documents pass the filter is searched exactly too (#252) | `0.01` | fraction |
 | `KOSHA_KNN_EXACT_COST_MODEL` | Experimental (#465): pick exact or probed per segment by estimated bytes read instead of `KOSHA_KNN_EXACT_THRESHOLD` / `KOSHA_KNN_EXACT_FRACTION` (a threshold of `0` still disables exact) | off | `1` / `true` / `on` |
 | `KOSHA_KNN_COST_POSTING_OVERHEAD_BYTES` | Cost model's fixed cost of one posting fetch, in bytes of sequential read | `4096` | bytes |
-| `KOSHA_KNN_GLOBAL_RESCORE` | Experimental (#381). `1`, `true` or `on`: an unfiltered kNN collects every segment's candidates with their error bounds, computes the `k`-th lower bound across the namespace, and rescores only the quantized candidates whose upper bound reaches it, reading f32 vectors from `doc_vectors.bin` locally or by ranged read. Candidates with no readable exact vector keep their estimate and their segment is counted in `knn_degraded_segments` (the default path returns them silently). Filtered, `limit_per` and late-interaction kNN keep the default path. With it on, a kNN also hydrates the `doc_vectors.bin` header of every segment whose queried column is quantized (with the scoring files, by range), and a failed ranged read of `doc_vectors.bin` is never retried as the whole file | off | flag |
+| `KOSHA_KNN_GLOBAL_RESCORE` | Experimental (#381). `1`, `true` or `on`: an unfiltered kNN collects every segment's candidates with their error bounds, computes the `k`-th lower bound across the namespace, and rescores only the quantized candidates whose upper bound reaches it, reading f32 vectors from `doc_vectors.bin` locally or by ranged read. Candidates with no readable exact vector keep their estimate and their segment is counted in `knn_degraded_segments` (the default path fails such a segment instead). Filtered, `limit_per` and late-interaction kNN keep the default path. A failed ranged read of `doc_vectors.bin` is never retried as the whole file. (Every kNN hydrates the `doc_vectors.bin` header of each segment whose queried column is quantized, with the scoring files, by range.) | off | flag |
 | `KOSHA_KNN_GLOBAL_RESCORE_MAX` | Experimental. With `KOSHA_KNN_GLOBAL_RESCORE`, the most quantized candidates one query reads exact vectors for. Without it every candidate the error bounds cannot rule out is rescored, which can be a large share of all candidates when estimates are close together. With it only the best by estimate are rescored and the rest dropped, so the result is no longer guaranteed by the bounds. `0` or unset: no cap | unset | count |
-| `KOSHA_KNN_RESCORE_STATS` | Experimental (#381), observability only. `1`, `true` or `on`: log `knn_seg_quantized=` / `knn_seg_unrescored=` for the default per-segment path and, when the global pass did not run, `knn_rescored=` for candidates successfully rescored from the local `doc_vectors.bin`. The `search timing:` line is printed only for slow searches unless `KOSHA_SLOW_SEARCH_LOG_MS=0`. Results are unchanged. Implied by `KOSHA_KNN_GLOBAL_RESCORE`, whose global pass already logs its own `knn_rescored=` | off | flag |
+| `KOSHA_KNN_RESCORE_STATS` | Experimental (#381), observability only. `1`, `true` or `on`: log `knn_seg_quantized=` / `knn_seg_unrescored=` for the default per-segment path (`knn_seg_unrescored` counts segments that returned estimates as final, which only `KOSHA_VECTOR_RESCORE_FACTOR=0` does) and, when the global pass did not run, `knn_rescored=` for candidates rescored exactly from `doc_vectors.bin` (whole or by range). The `search timing:` line is printed only for slow searches unless `KOSHA_SLOW_SEARCH_LOG_MS=0`. Results are unchanged. Implied by `KOSHA_KNN_GLOBAL_RESCORE`, whose global pass already logs its own `knn_rescored=` | off | flag |
 | `KOSHA_KNN_I8_BOUND` | Error bound of an i8 vector entry under `KOSHA_KNN_GLOBAL_RESCORE` (#381; read in `kosha-segment`): `strict` (`scale / 2 * ‖q‖₁`, guaranteed) or `probabilistic` (`1.9 * scale * ‖q‖₂ / √12`, not guaranteed, much tighter at high dimension) | `strict` | mode |
 | `KOSHA_KNN_FILTER_BUDGET_MAX_SCALE` | Most a filtered kNN widens the global probe budget by (`1 / selectivity`, #252) | `8` | multiplier |
 | `KOSHA_KNN_RELATIVE_CUTOFF_EPS` | Experimental (#384). Unfiltered kNN probes a posting only if its rank score is at most `(1 + eps)` times the best posting's score (SPANN's relative cutoff), never fewer than `KOSHA_KNN_RELATIVE_MIN_PROBES` postings and never more than the fixed budget. While on, each such search reports which rule set its cutoff (`timings.knn_cutoff_rule` and `knn_cutoff_rule=` on the `search timing:` line, which prints only for slow searches unless `KOSHA_SLOW_SEARCH_LOG_MS=0`: `budget`, `eps`, `floor` or `zero_best`). Unset, empty, negative or unparseable: off | unset (off) | ratio |
@@ -315,9 +330,11 @@ Read once in `crates/kosha-query/src/lib.rs`.
 | `KOSHA_LATE_INTERACTION_NPROBE` | Token-index postings probed per query token by a late-interaction (`knn.vectors`) search, before candidates are re-scored exactly (#205) | `16` | postings |
 | `KOSHA_LATE_INTERACTION_POSTINGS_CACHE_MAX_BYTES` | Decoded late-interaction token-index (`multivec.{i}.ivf`) postings LRU, per open segment, separate from the single-vector one; resident bytes count toward the query pod's live-bytes watermark like other postings caches; `0` disables (#205) | `33554432` (32 MiB) | bytes |
 | `KOSHA_DEFAULT_CONSISTENCY` | Consistency of a search that does not ask for one: `strong` (also search acknowledged but unindexed writes) or `eventual` (indexed segments only), #255. Unset: `strong`, except on a query pod without `KOSHA_INTERNAL_API_KEY`, which defaults to `eventual` | unset | enum |
+| `KOSHA_STRONG_PUBLICATION_WAIT_MS` | How long a strong search waits for the writer's unindexed tail and the node's manifest to agree on a version (a publication in flight) before it serves the published manifest and sets `diagnostics.consistency_fallback`, #690 | `2000` | u64 |
 | `KOSHA_TAIL_FETCH_TIMEOUT_MS` | Query pods: timeout of the fetch of the ingest pod's unindexed tail for a strong search (#255) | `10000` | ms |
-| `KOSHA_MAX_UNINDEXED_BYTES` | Per-namespace cap on acknowledged but unindexed writes; past it `/index` and `/replace` return 429 with `retry-after` (#255). `0` disables | `2147483648` (2 GiB) | bytes |
+| `KOSHA_MAX_UNINDEXED_BYTES` | Per-namespace cap on acknowledged but unindexed writes; past it `/index` and `/replace` return 429 with `retry-after` (#255), unless the write sets `"disable_backpressure": true` (#819). `0` disables | `2147483648` (2 GiB) | bytes |
 | `KOSHA_MAX_UNINDEXED_DOCS` | Per-namespace cap on unindexed documents, as above (#255) | unset | documents |
+| `KOSHA_MAX_PUBLICATION_LAG_MS` | Writer pods: bound on how far a namespace's published manifest may trail the writes this pod acknowledged. Past it, `/index` and `/replace` to that namespace return the same retryable 429 (`details.reason: "publication_backlog"`, `retry-after: 1`) and the namespace is queued for publication. A namespace is past the bound when its oldest unpublished change is older than this, or when its segments not yet in S3 would take longer than this to upload at the rate its last upload achieved. The default is the SDKs' per-attempt request timeout (30 s, `clients/conformance/RETRY.md`): `flush()` waits for the whole backlog to publish, so it stays inside one attempt. A publication pass that takes longer than this logs a WARN whether or not the bound is on. `0` disables the refusal | `30000` | milliseconds |
 
 ## Warmup
 
@@ -335,6 +352,13 @@ Query pods warm the listed namespaces before `/readyz` passes. Needs **s3**. Rea
 | `KOSHA_WARMSET_TOP_SEGMENTS` | Hottest segments kept per warm namespace | `512` | segments |
 | `KOSHA_WARMSET_MIN_HITS` | A namespace below this decayed read count is not warmed | `1.0` | reads |
 | `KOSHA_WARMSET_PERSIST_SECS` | How often the warm set is persisted; `0` disables | `60` | seconds |
+| `KOSHA_RECALL_SAMPLE_RATE` | Share of pure-kNN searches re-run exactly in the background, one at a time, to feed the `kosha_knn_recall_*` metrics (#805). `0` turns sampling off | `0` | 0..=1 |
+| `KOSHA_WARM_HINT_TTL_SECS` | A `hint_cache_warm` for a namespace within this long of the last one starts no second warm pass | `60` | seconds |
+| `KOSHA_QUERY_POOL` | `pinned` marks a query pod as part of the pinned pool (#808): it warms every pinned namespace ahead of usage-ranked ones and never forwards searches | unset (shared pool) | `pinned` |
+| `KOSHA_PINNED_POOL_URL` | On shared query pods, where searches of pinned namespaces are forwarded. Without a scheme it takes the pod's internal scheme (`https` under internal TLS). The search is served locally if the pinned pool is unreachable | unset (no forwarding) | URL or `host:port` |
+| `KOSHA_PRIVATE_NETWORK_CIDRS` | Client addresses that count as private: the AWS PrivateLink NLB subnets or the GCP PSC NAT subnet (#807). An unparsable entry fails startup | unset | comma-separated CIDRs |
+| `KOSHA_PRIVATE_ONLY_TENANTS` | Tenants whose tenant keys get 403 `permission_denied` unless the request comes from `KOSHA_PRIVATE_NETWORK_CIDRS`. Setting it without CIDRs fails startup | unset | comma-separated tenants |
+| `KOSHA_PRIVATE_CLIENT_IP_HEADER` | Header whose first entry is the client address for the private-network check, instead of the TCP peer. Set it only behind an in-VPC proxy that overwrites the header | unset (TCP peer) | header name |
 | `KOSHA_REWARM_INTERVAL_MS` | How often a query pod polls its hot namespaces' manifest versions to re-warm a new version; `0` disables | `5000` | milliseconds |
 | `KOSHA_ACCESS_HALF_LIFE_SECS` | Half-life of a read in the access counters that rank the warm set | `600` | seconds |
 | `KOSHA_ACCESS_MAX_SEGMENTS` | Most segments the access tracker follows; past it the coldest tenth is dropped | `50000` | segments |
@@ -347,6 +371,10 @@ The control plane is in memory unless `DATABASE_URL` is set in a binary built wi
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_POSTGRES_FALLBACK_ON_ERROR` | When `DATABASE_URL` is set but Postgres is unreachable at boot, fall back to the in-memory store instead of exiting. Emergency use only | off (exit) | flag |
+| `KOSHA_PG_MAX_CONNECTIONS` | Postgres connections this process may hold for everything but leases: manifests, namespaces, API keys, organizations, usage and billing share this one pool (`kosha_control::pg_pool`). Two small pools are reserved apart and opened only where used: 2 connections for writer leases (ingest, indexer, standalone; both opened at startup and never closed, so an idle writer's next write does not have to win a slot from a full server), so a renewal never queues behind control-plane work, and 2 for hydration leases (query pods with `POD_IP`; one kept open, as a claim's 100 ms cannot afford a handshake), whose deadline abandons claims mid-statement and must not leave a busy connection to a manifest read. A process therefore holds at most this many + 2, whatever it is doing. Other connections open on demand and close after 60 s unused; never for their age, so a running pod does not hand a connection it uses back to a full server (where a pod waiting at startup would take it). An idle process holds what its periodic work and its last burst opened, within this budget (measured: two, plus the two lease connections on a writer). Size the server's `max_connections` to the sum over pods at their HPA maximum, plus migrations and admin sessions. The default covers one process's concurrent Postgres work: the control store is used under one mutex, and the key refresh, usage flush, billing scheduler and manifest refresher are serial loops | `4` | connections |
+| `KOSHA_POSTGRES_BUSY_WAIT_SECS` | How long startup waits when Postgres answers but has no connection for this process (every slot taken, a role or database `CONNECTION LIMIT` reached, SQLSTATE class 53 or 57P03, or a read-only endpoint during failover). The pod logs each retry and stays not ready (it binds its port only after connecting), then exits as before once the wait is over. Any other failure (unreachable, wrong credentials, missing database, TLS) still fails after five attempts (about 8 s plus connect timeouts). The default is half the base manifests' 600 s startup-probe budget, leaving the other half for the manifest restore, and as long as the kubelet's longest restart back-off; raise the startup probe with it. `0`: do not wait | `300` | seconds |
+| `KOSHA_PG_MIGRATION_LOCK_TIMEOUT_SECS` | How long the schema migration each Postgres store runs at boot waits for its advisory lock, or a table lock, held by another session before failing with an error that names the wait (#854). Without a bound, one session that holds the lock and never ends (a connection left open by a pod on a lost node) stalls every booting pod silently. `0` waits forever | `60` | seconds |
+| `KOSHA_BOOT_RESTORE_CONCURRENCY` | Threads that restore manifests at boot, before the server listens (#847, `boot_restore.rs`): the S3 durability check on a writing role of the segments `KOSHA_BOOT_DURABILITY_SWEEP` selects (a LIST and a `_COMMIT` GET each, plus a re-upload of any segment that is not durable). Deletion vectors are not read at boot; each namespace loads them on first use (#858). All threads share the one S3 client and its connection pool. Progress is logged every 10 s and the total at the end. `1` makes one request at a time, the pre-#847 behaviour | `16` | threads |
 | `KOSHA_MANIFEST_REFRESH_MS` | How often query pods poll for new manifest versions; `0` disables the refresher and pods check before every search (`manifest_follow.rs`) | `500` | milliseconds |
 | `KOSHA_API_KEY_REFRESH_SECS` | How often API keys are reloaded from Postgres (`auth.rs`). Revocations made on another pod arrive with the next successful reload. A pod whose reloads keep failing refuses operator admin credentials once its snapshot is ten intervals old, until a reload succeeds; tenant keys keep working from the last snapshot | `30` | seconds |
 
@@ -743,6 +771,8 @@ far, and its invoices. `GET /v1/admin/billing/accounts` and
 | `KOSHA_API_KEY_SCRUB_GRACE_SECS` | How long the automatic scrub waits after the database last showed a sign of a pre-hashed-keys server: the first start of a server with the automatic scrub, or a key row such a server inserted. Longer than your slowest rolling deploy; `0` scrubs on the next round | `86400` | seconds |
 | `KOSHA_ADMIN_API_KEY` | Key for `/v1/admin/*` and global `/stats`. Unset disables those routes | unset | string |
 | `KOSHA_ADMIN_BOOTSTRAP_KEY` | `disabled` (or `off`, `false`, `0`) makes the server refuse `KOSHA_ADMIN_API_KEY` everywhere, so only per-operator credentials (`POST /v1/admin/operators`, Postgres) reach `/v1/admin/*`, global `/stats` and an admin-gated `/metrics`. Set it once every person and every automated caller of the shared key (the segment-GC CronJob, CI, scrapers) has its own operator credential: anything still sending the shared key gets `401`. Set it back to `enabled` to break glass. Any other value is a startup error (the value is not printed, in case it is a key). While the shared key is off (disabled here, or `KOSHA_ADMIN_API_KEY` unset), revoking or rotating operator credentials so that none stays usable, or the last one lapses within a day, is refused with `409` unless the request says `"force": true`. With it disabled the server warns at startup, and about hourly, when no operator credential is usable or the last one expires within a week; a disabled key also no longer counts as a configured credential for the fail-closed startup check | `enabled` | `enabled` \| `disabled` |
+| `KOSHA_TRUSTED_PROXIES` | Comma-separated CIDRs of load balancers / proxies whose `X-Forwarded-For` is believed for IP allowlists (#812): from such a peer the client is the right-most hop that is not itself trusted. From any other peer the header is ignored. With separate query and ingest pods, include the query pods' CIDR on the ingest pods: a forwarded write carries the client the query pod resolved as its only `X-Forwarded-For` hop. Trust only the query pods' own range, not a shared pod CIDR, and keep ingest reachable only from query pods (a NetworkPolicy): any trusted peer can name any client address | unset | CIDR list |
+| `KOSHA_IP_ALLOWLIST_CACHE_SECS` | How long a pod caches a tenant's or API key's IP allowlist (`/v1/admin/tenants/{tenant}/ip-allowlist`, `/v1/admin/api-keys/{key_id}/ip-allowlist`); a change reaches every pod within this bound | `10` | seconds |
 | `KOSHA_INTERNAL_API_KEY` | Key peers use for `GET /internal/segment/...` hydration. Unset disables peer-file access | unset | string |
 | `KOSHA_LEGACY_ROUTES` | Set to `on` (or `enabled`, `true`, `1`) to serve the deprecated unversioned Phase 1 routes (`/index`, `/search`, ...) for all tenants. Otherwise, non-allowlisted callers get 410 `legacy_route_disabled`. Served legacy requests are counted in `kosha_legacy_requests_total` (#350; see docs/api/versioning.md) | off | flag |
 | `KOSHA_LEGACY_ROUTES_TENANTS` | Comma-separated tenant ids that keep the legacy routes while `KOSHA_LEGACY_ROUTES=off` (a managed deployment turns the default off and lists only tenants still migrating). Read at startup | empty | list |
@@ -774,6 +804,7 @@ Postgres in production: without it accounts live in one process's memory.
 | `KOSHA_SESSION_TTL_HOURS` | Absolute lifetime of a console session | `24` | hours |
 | `KOSHA_SESSION_IDLE_MINUTES` | A session unused for this long ends | `120` | minutes |
 | `KOSHA_CONSOLE_SECRET_KEY` | 32 bytes (64 hex characters or base64) that seal organizations' OIDC client secrets in Postgres (AES-256-GCM). Unset: organization SSO is off. Keep it in a secret; changing it makes stored client secrets unreadable (owners re-enter them) | unset | key |
+| `KOSHA_DNS_SERVERS` | Comma-separated nameservers (`ip` or `ip:port`) the console asks for an organization's domain-verification TXT records. Unset or unparsable: the `nameserver` lines of `/etc/resolv.conf`, else `1.1.1.1` and `8.8.8.8` | unset | list |
 | `KOSHA_CONSOLE_CLIENT_IP_HEADER` | Header a trusted proxy puts the client address in (e.g. `x-forwarded-for`; the right-most entry is used), for the per-IP attempt limits. Unset: the TCP peer address. Set it only behind a proxy that overwrites the header | unset (peer address) | header name |
 | `KOSHA_MAILER` | `log` prints mails (with their links) to the server log, for development; `smtp` sends through `KOSHA_SMTP_*` (`mailer.rs`) | `log` | `log` \| `smtp` |
 | `KOSHA_SMTP_HOST` | SMTP relay host. Required with `KOSHA_MAILER=smtp` | unset | host |
@@ -832,8 +863,9 @@ read at startup; a renewed certificate takes effect when the pod restarts.
 
 Every pod also talks to the control-plane database: manifests, namespace and tenant names,
 leases and the API-key registry. That connection is configured in `DATABASE_URL` itself, with
-the usual Postgres parameters, and applies to every pool the server opens (control plane,
-writer lease, hydration leases, API keys) and to `migrate` and `migrate-namespace`:
+the usual Postgres parameters, and applies to every connection the server opens (control plane,
+writer lease, hydration leases, API keys; see `KOSHA_PG_MAX_CONNECTIONS`) and to `migrate` and
+`migrate-namespace`:
 
 | `sslmode=` | Encrypted | Server verified |
 | --- | --- | --- |
@@ -901,7 +933,7 @@ that, so a rolling upgrade with mixed peers works.
 | --- | --- | --- | --- |
 | `KOSHA_METRICS` | `off` (or `false`, `0`) makes `GET /metrics` return 404 | on | flag |
 | `KOSHA_METRICS_AUTH` | `admin` requires the `KOSHA_ADMIN_API_KEY` credential on `GET /metrics` (403 without it). `none` (or unset) leaves it open, like `/healthz`. Any other value is treated as `admin` | `none` | `none` \| `admin` |
-| `KOSHA_METRICS_NAMESPACE_LABELS` | `on` (or `true`, `1`) adds a `namespace` label to `kosha_search_requests_total`. One series per namespace and outcome, and it publishes tenant namespace names to whoever can scrape. See `metrics.md` | off | flag |
+| `KOSHA_METRICS_NAMESPACE_LABELS` | `on` (or `true`, `1`) adds a `namespace` label to `kosha_search_requests_total`, and exports `kosha_namespace_segments` per namespace (#785). One series per namespace and outcome, and it publishes tenant namespace names to whoever can scrape. See `metrics.md` | off | flag |
 | `KOSHA_METRICS_TENANT_LABELS` | `on` (or `true`, `1`) adds a `tenant` label to `kosha_tenant_rejections_total` and the `kosha_cache_*` families (#342). One series per tenant and reason (or cache), and it publishes tenant ids to whoever can scrape. See `metrics.md` | off | flag |
 | `KOSHA_SLOW_SEARCH_LOG_MS` | A search prints its `search timing:` log line (per-phase ms, S3 fetches, kNN counters) only when the larger of its `total_ms` (sum of the scored phases) and `wall_ms` (the handler's wall time up to the built response) is at least this. Result-cache hits never print it. `0` prints it for every search, as before; set it when a bench or eval reads those lines. Read once in `main.rs` (`slow_search_log_ms`); an unparseable value logs one `WARN:` at startup and falls back to the default | `1000` | ms |
 
@@ -921,13 +953,20 @@ with status 1 at startup.
 An unset `KOSHA_ROLE` keeps the pre-#254 rule and logs a warning: `KOSHA_INGEST_HOST` set means
 `query`, unset means `standalone`. The legacy value `compaction` is refused (it used to start a
 second, uncoordinated writer); use `indexer`. An indexer publishes compaction results with manifest
-CAS and rebase, without a WAL (`KOSHA_WAL_MODE=s3` is ignored there) and without a writer lease.
+CAS and rebase while holding a per-namespace compaction lease in `kosha.writer_leases` so multiple
+indexer replicas shard namespaces without duplicating merges. When `KOSHA_WAL_INDEXING=indexer`
+(with `KOSHA_WAL_MODE=s3`), indexer pods also consume durable WAL ranges into segments under
+per-namespace writer leases and fenced manifest CAS, while ingest pods only append to the S3 WAL
+and reclaim WAL files once committed manifests advance.
 
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_ROLE` | `query`, `ingest`, `indexer` or `standalone` (see above). `query` and `ingest` also name the persisted warm set | inferred from `KOSHA_INGEST_HOST` | enum |
 | `KOSHA_INGEST_HOST` | Query pods: the base URL every mutating route is forwarded to. Must be set exactly when the role is `query` | unset | URL |
 | `KOSHA_INGEST_PROXY_TIMEOUT_SECS` | Timeout for a forwarded write | `300` | seconds |
+| `KOSHA_WAL_INDEXING` | Which role turns WAL records into segments (#254): `ingest` (default, ingest flushes segments) or `indexer` (ingest appends to the S3 WAL; autoscaled `indexer` pods build segments under writer leases). `indexer` requires `KOSHA_WAL_MODE=s3` on `ingest` and `indexer` pods | `ingest` | enum |
+| `KOSHA_INDEXER_WAL_POLL_MS` | How often an `indexer` pod polls the durable S3 WAL stream when `KOSHA_WAL_INDEXING=indexer` (minimum 50) | `1000` | milliseconds |
+| `KOSHA_WAL_INDEXER_CONCURRENCY` | Maximum namespaces an `indexer` pod builds from the WAL concurrently per poll tick (Phase V.2, clamped to 1..=32) | `4` | workers |
 
 ## Writer lease and fencing
 
@@ -949,10 +988,100 @@ has lapsed. Writes it acknowledged but never published stay in its WAL.
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_FLUSH_THRESHOLD` | Buffered documents per namespace that trigger an auto-flush. Must be > 0 | `1000` | documents |
+| `KOSHA_FLUSH_BYTES` | Approximate buffered bytes per namespace (ids, field names and values, counted as `KOSHA_MAX_UNINDEXED_BYTES` counts them) that also trigger an auto-flush, whatever the document count (#785). Lets large-vector documents and small text documents both cut sensibly sized segments. `0` disables it. Ignored with `KOSHA_WAL_INDEXING=indexer`, like `KOSHA_FLUSH_THRESHOLD` | `67108864` (64 MiB) | bytes |
 | `KOSHA_FLUSH_MAX_AGE_MS` | Longest pending documents wait before an idle flush; `0` disables the timer | `1000` | milliseconds |
+| `KOSHA_FLUSH_WORKERS` | Background threads that flush and publish a namespace once a write takes it past `KOSHA_FLUSH_THRESHOLD` or `KOSHA_FLUSH_BYTES` (#785). The write returns once durable in the WAL instead of building the segment and publishing the manifest itself; a namespace already holding twice its trigger is still flushed by the write, as backpressure. `0` flushes on the writing request, the earlier behaviour. Writer pods only, and not with `KOSHA_WAL_INDEXING=indexer` | `4` | threads |
 | `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS` | Segment writers one flush round may run for one namespace; `1` means a single writer | `4` | writers |
 | `KOSHA_MIN_DOCS_PER_FLUSH_WRITER` | Backlog per writer before a flush splits across several writers | value of `KOSHA_FLUSH_THRESHOLD` | documents |
 | `KOSHA_SEGMENT_BUILD_MEMORY_BYTES` | In-memory postings per segment build before spilling sorted runs to disk (`kosha-segment`) | `268435456` (256 MiB) | bytes |
+| `KOSHA_BUFFERED_UPSERTS` | Keep ID-colliding upserts in the write buffer and tombstone superseded flushed copies atomically on flush instead of building a synchronous `-upsert-` segment (Phase V.1). Auto-enabled on `ingest` when `KOSHA_WAL_INDEXING=indexer` | `off` (`on` under `KOSHA_WAL_INDEXING=indexer`) | bool |
+
+### Bulk loads on an S3 WAL
+
+The defaults suit a steady trickle of writes: a 1,000-document or 1 s flush keeps writes visible
+quickly. A backfill of millions of documents with many concurrent writers needs fewer, larger
+segments, and enough concurrent writes to hide the S3 PUT latency (#785).
+
+How a write is acknowledged with `KOSHA_WAL_MODE=s3`: each write queues its WAL record and waits
+for the group commit (one conditional PUT) that carries it. It does not build segments or publish
+the manifest: a write that takes the namespace past a flush trigger hands it to a background flush
+worker (`KOSHA_FLUSH_WORKERS`), so concurrent writes no longer queue behind a publication. Concurrent writes share that PUT,
+whether they go to one namespace or to many. Each WAL stripe puts up to `KOSHA_WAL_INFLIGHT_GROUPS`
+groups at once (`KOSHA_WAL_INFLIGHT_BYTES` of frames), so a write that arrives while a PUT is in
+flight gathers with the writes around it (for `KOSHA_WAL_GROUP_COMMIT_MS`) and starts the next
+group's PUT instead of waiting for the one in flight. Groups are still acknowledged in log order: a
+group is acknowledged only once it and every group put before it have landed, and when one fails,
+every group put while it was in flight fails too. An acknowledgement therefore takes about one PUT
+round trip, plus one small GET when another group was in flight (see "Several groups in flight"
+below), and throughput grows with the number of concurrent writers, up to the 16 MiB group cut per PUT.
+A write whose group the object store did not take transiently (S3 throttling, a 5xx, a timeout),
+or that was put behind such a group, gets HTTP 503 `unavailable` with `reason: object_store`; its
+`details.outcome` follows the write's own put (see [errors.md](api/errors.md)): `not_applied` when it
+was never sent or refused before acting, `unknown` when it landed or its outcome is unknown. A
+permanent store answer (403, KMS access denied) stays a 500, and so do the groups put behind it.
+
+**Several groups in flight.** One namespace always uses one stripe, and that stays so: a namespace's
+`wal_checkpoint` is one position in one stream, so its records cannot be split over two streams
+without a merge order and a per-stream checkpoint. Instead, one stripe puts several groups at once,
+which gives a hot namespace the same concurrency. Three rules keep a later group's object, which can
+land before an earlier one's, from being read or acknowledged too soon (`WalWriter` in
+`crates/kosha-write/src/wal.rs`):
+
+- `_wal/{writer}/meta/frontier-{epoch}` is a key below which every group is resolved, one entry per
+  writer epoch (below). Indexer pods take the newest epoch's and read nothing at or past it, so they
+  never index (and checkpoint) past a group still being put, and a replaced pod's late write cannot
+  move it backwards. The ingest pod advances it from a background thread, one small PUT at a time, at
+  most every 100 ms (10 PUTs/s per stripe); readers poll once a second, so that delays nothing.
+- Every ingest process claims `_wal/{writer}/meta/epoch-{n}` (create-if-absent) when it opens the
+  stream, before listing it, and starts its LSNs 2^32 above what it listed. A group put while another
+  was in flight is acknowledged only after a GET of `meta/epoch-{n+1}`, started after the group
+  landed, finds nothing, so a replacement pod either lists that group or the old pod stops.
+- A group put alone is fenced by its key, as before: an opener also puts an empty object at the key
+  right after the newest object it listed, which is where the previous pod puts its next lone group.
+
+Readers trust a frontier only while the stream's gate (below) is listed, and read a stream without
+it whole, as before this change.
+
+Reader cost: each indexer poll reads the epoch hint and probes one epoch and one frontier entry (3
+small GETs per stripe) on top of the listing and the GET of every group object below the frontier
+that it already did.
+
+**Upgrades and rollbacks.** An indexer pod from before this change does not know the frontier and
+could index a later group past an earlier one still being put. So an ingest pod of this version also
+puts a 4-byte object at key `2^62` (`GATE_KEY`) when it opens the stream; older readers decode it as
+a torn group and fail every scan (`WARN: WAL indexer: failed to scan WAL stream`) until they are
+upgraded, so during a rollout indexing pauses instead of losing records. Rolling ingest back is safe:
+the older writer removes the object as a torn tail (keeping a copy under `_wal/{writer}/torn/`) and
+continues its LSNs above `2^62`; with the gate gone, upgraded indexers read its stream whole.
+
+`meta/epoch-{n}` entries (a few bytes, one per ingest process start) are kept: an old process is
+fenced by its successor's entry, so deleting one could let a stale process acknowledge again. An
+opener deletes the earlier epochs' `frontier-*` entries once it has written its own.
+
+Recommended settings for the ingest pod during a bulk load:
+
+| Variable | Bulk value | Why |
+| --- | --- | --- |
+| `KOSHA_FLUSH_THRESHOLD` | `20000` to `50000` | Fewer, larger segments: each flush adds a segment and a manifest publication that lists every segment |
+| `KOSHA_FLUSH_BYTES` | `67108864` (the default) to `268435456` | Caps a flushed segment, and the memory one namespace's buffer holds, when documents are large. 20,000 documents with 1536-d vectors are several hundred MB, so with vectors the byte limit, not the document count, decides |
+| `KOSHA_FLUSH_MAX_AGE_MS` | `5000` to `30000` | The idle-flush timer otherwise cuts a segment about every second under constant load. Writes are durable in the WAL either way; this only delays visibility |
+| `KOSHA_WAL_STRIPES` | `4` to `8` | Namespaces on different stripes commit in parallel PUTs. One namespace always uses one stripe |
+| `KOSHA_WAL_GROUP_COMMIT_MS` | `2` (the default) to `20` | Gathers more writers into each PUT once concurrency is seen. A lone writer never waits |
+| `KOSHA_FLUSH_WORKERS` | `4` (the default) to `8` | Namespaces flushed and published in parallel, off the write path |
+| `KOSHA_MAX_UNINDEXED_DOCS`, `KOSHA_MAX_UNINDEXED_BYTES` | leave set | The backpressure (429 with `Retry-After`) that stops a loader from outrunning flushes |
+
+On the loader side: run 8 to 32 concurrent writers, more than one per namespace when a namespace is
+large (they share PUTs), send batches of a few hundred to a few thousand documents, and back off on
+429. Restore the trickle defaults when the load ends, so small writes become visible quickly again.
+
+Watch `kosha_namespace_segments_max` and the per-namespace `segments` in `GET /v1/stats` (see
+[`metrics.md`](metrics.md#writes)). A namespace whose segment count keeps climbing during the load
+is flushing faster than compaction merges: raise the flush thresholds, or give the indexer more
+compaction capacity (`KOSHA_COMPACTION_MAX_CONCURRENT`, a shorter `KOSHA_COMPACTION_INTERVAL_MS`,
+more indexer replicas for the duration of the load). The indexer HPA in `k8s/` scales on CPU, which
+does not see merge debt; scaling it on segment count is not done yet.
+`kosha_write_stage_seconds{stage="wal_append"}` is the time a write waits for the WAL, and
+`kosha_wal_group_records_total / kosha_wal_groups_total{outcome="ok"}` how many writes share a PUT.
 
 ## WAL
 
@@ -960,10 +1089,14 @@ Read in `GroupCommitConfig::from_env` (`crates/kosha-write/src/wal.rs`).
 
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
-| `KOSHA_WAL_GROUP_COMMIT_MS` | How long a commit waits for more records once concurrent writers are seen; `0` commits when the previous fsync ends. A single writer never waits | `2` | milliseconds |
-| `KOSHA_WAL_GROUP_COMMIT_BYTES` | Size at which a commit group is cut | `4194304` (4 MiB) | bytes |
+| `KOSHA_WAL_GROUP_COMMIT_MS` | How long a commit waits for more records once concurrent writers are seen; `0` commits when the previous fsync (or PUT) ends. A single writer never waits. Writers to one namespace share commits too (#785) | `2` | milliseconds |
+| `KOSHA_WAL_GROUP_COMMIT_BYTES` | Size at which a commit group is cut | `16777216` (16 MiB) | bytes |
+| `KOSHA_WAL_INFLIGHT_GROUPS` | `KOSHA_WAL_MODE=s3`: groups each stripe puts at once (clamped to 1..=1024); `1` puts one group at a time (up to two PUT round trips per acknowledgement). With `D` slots a write that finds them busy waits on average `PUT / (2D)` for one, gathering the writes behind it into its group meanwhile: `4` bounds that to an eighth of a PUT (~6 ms on S3) while keeping groups large, and covers the four to six multi-MB PUTs that 10–20K chunks/s need in flight. More slots buy a few ms for many more, smaller PUTs. The local WAL always commits one group at a time | `4` | groups |
+| `KOSHA_WAL_INFLIGHT_BYTES` | `KOSHA_WAL_MODE=s3`: frame bytes each stripe has in flight (one more group may start below it, so the bound is this plus one group). Four 16 MiB groups: 20K chunks/s of 1536-d vectors is ~170 MB/s and a multi-MB group PUT took ~230 ms on staging, ~39 MB in flight. Each in-flight byte is held twice while its PUT runs (the frames and the SDK's request body). Capped (with `KOSHA_WAL_GROUP_COMMIT_BYTES`) at 4 GiB, so a replaced writer's groups in flight fit inside the 2^32 LSNs its successor skips | `67108864` (64 MiB) | bytes |
+| `KOSHA_WAL_COMPRESSION` | WAL v4 frame compression (`zstd`, `zstd:<1-19>`, or `none`/`off`). Compresses on caller threads outside the commit lock and falls back to v3 when compression does not shrink a record (Phase V.2) | `zstd` (level 1) | enum |
 | `KOSHA_WAL_MODE` | `local` keeps the WAL on the ingest pod's disk; `s3` writes every group-commit file to S3 (create-if-absent) before acknowledging it (#236). `s3` needs **s3** and `KOSHA_S3_BUCKET` (`main.rs`) | `local` | enum |
 | `KOSHA_WAL_WRITER_ID` | `KOSHA_WAL_MODE=s3`: the writer stream, stored under `_wal/{id}/`. Give each ingest writer its own | `default` | string |
+| `KOSHA_WAL_STRIPES` | `KOSHA_WAL_MODE=s3`: number of independent WAL stripes (`_wal/{writer}-s{0..N-1}/`, clamped to 1..=64) so distinct namespaces issue concurrent S3 PUTs in parallel (Phase V.2). `1` keeps the single `_wal/{writer}/` prefix | `1` | stripes |
 | `KOSHA_WAL_S3_TIMEOUT_MS` | `KOSHA_WAL_MODE=s3`: deadline for each S3 WAL call (`s3_wal.rs`) | `10000` | milliseconds |
 
 ## Compaction
@@ -1035,14 +1168,14 @@ before rolling back, until every reader understands the newer one. Read once in
 | `KOSHA_POSTINGS_WRITE_VERSION` | Inverted-postings version written by indexing and compaction: `4`, `5`, `6` (bit-packed full scoring blocks; default since #386: 10.3% smaller postings and 7-10% lower warm OR p50/p99 than `5` on 10M MS MARCO), or `7` (experimental: also packs positions and uses the skip entry for singleton scoring blocks). Readers before d7a6ec7 cannot read `6`: set `5` until every reader is newer, and before rolling back past it. Changing the setting affects new segments only; older binaries still cannot read segments already written in a newer format | `6` | version |
 | `KOSHA_VECTOR_WRITE_VERSION` | Vector-index write tier: `1` (flat), `2`–`4` (posting-based), or `5` (experimental #458, adds p50 and p90 alongside max in `vector.offsets`; on-disk headers 6–8 for f32/i8/RaBitQ). Enable tier 5 only after all readers support it. To roll back to older readers, restore tier 4 and rewrite tier 5 segments before downgrading | `4` | version |
 | `KOSHA_KNN_SEGMENT_SUMMARIES` | Set to `1` to write coarse vector centroids in segment footers during offline builds, flushes and compaction, for use by `KOSHA_KNN_SEGMENT_NPROBE`. Has no effect on flat vector indexes | off | flag |
-| `KOSHA_VECTOR_STORE` | Where vector field values are stored: `sidecar` (`doc_vectors.bin`) or `inline` (in `doc_store.bin`). Set `inline` before rolling back past #243 | `sidecar` | enum |
+| `KOSHA_VECTOR_STORE` | Where vector field values are stored: `sidecar` (`doc_vectors.bin`) or `inline` (in `doc_store.bin`). Set `inline` before rolling back past #243. With `inline`, the server refuses to start if `KOSHA_VECTOR_QUANTIZATION` or `KOSHA_VECTOR_QUANTIZATION_FIELDS` asks for i8 or rabitq (a quantized column must be rescored from `doc_vectors.bin`); a library writer configured that way writes the column f32 and logs once | `sidecar` | enum |
 | `KOSHA_DOC_STORE_COMPRESSION` | Experimental (research #388). `zstd`: new segments store each `doc_store.bin` record as its own zstd frame with a per-segment trained dictionary (kept in the `doc_store.offsets` trailer), and vectors always go to `doc_vectors.bin`. `auto`: fresh segments raw, merges keep their inputs' format. `none`: always raw (compact with this before rolling back past #388; older readers cannot read compressed segments) | `auto` | enum |
 | `KOSHA_DOC_STORE_ZSTD_LEVEL` | zstd level for a compressed doc store (1-22) | `3` | int |
 | `KOSHA_DOC_STORE_ZSTD_DICT_BYTES` | Dictionary size trained per segment; `0` compresses records without a dictionary | `65536` | bytes |
 | `KOSHA_DOC_STORE_ZSTD_SAMPLE_BYTES` | Record bytes sampled (even stride) to train the dictionary | 100x dictionary, max 16 MiB | bytes |
 | `KOSHA_VECTOR_QUANTIZATION` | How new segments store vector posting entries: `f32`, `i8` (scalar-quantized, vector index version 4, #210) or `rabitq` (RaBitQ 1-bit codes against the posting centroid, vector index version 5; ~30x smaller than `f32` at 1024 dims). Turn a quantized mode on only once every query pod reads its version; turn it off and compact before rolling back past it | `f32` | enum |
 | `KOSHA_VECTOR_QUANTIZATION_FIELDS` | Per-field overrides of `KOSHA_VECTOR_QUANTIZATION`, e.g. `body_emb:rabitq,title_emb:f32` | empty | list |
-| `KOSHA_VECTOR_RESCORE_FACTOR` | A quantized column rescores its best `k * factor` probe candidates with the f32 vectors in `doc_vectors.bin` (#210). A `rabitq` column also rescores every candidate its error bounds cannot rule out of the top `k`, up to `8 * k * factor`. Rescoring needs the whole `doc_vectors.bin` local; without it the estimates stand. `0` disables | `4` | multiplier |
+| `KOSHA_VECTOR_RESCORE_FACTOR` | A quantized column rescores its best `k * factor` probe candidates with the f32 vectors in `doc_vectors.bin` (#210). A `rabitq` column also rescores every candidate its error bounds cannot rule out of the top `k`, up to `8 * k * factor`. Exact vectors come from the whole `doc_vectors.bin` when it is local, otherwise from ranged reads of just the shortlisted vectors (a query node; the scoring set hydrates the sidecar's header). Duplicates (identical estimate and bound) take one slot: every representative is read, then the other copies of groups in the top `k`, at most `slots + k * (k - 1)` per segment. A vector that cannot be read fails the segment (503, or 429 when shed); a quantized column with no `doc_vectors.bin` (inline vectors) or a sidecar without the field fails the search as a non-retryable internal error. `0` disables rescoring: estimates are returned as final, logged at startup | `4` | multiplier |
 | `KOSHA_VECTOR_DOT_LANES` | Experimental (#382): accumulator lanes of the f32 dot that the SPFresh posting scans (exact restricted scan, `knn_search_within_lazy`, `knn_search_lazy`) score f32 posting entries with: `8`, `16`, `32` or `64`. Not covered: centroid ranking, quantized-column rescoring against `doc_vectors.bin`, sidecar/HNSW exact search. `8` is the existing kernel, bit for bit; wider ones differ in the last float bits. Meant to be measured together with an image built with `KOSHA_RUSTFLAGS` (Dockerfile build arg) | `8` | lanes |
 | `KOSHA_VECTOR_RABITQ_ESTIMATOR` | Experimental (#382): how a `rabitq` column's codes are scored at query time. `lut` reads a 256-entry f32 table per code byte (128 KiB per query at 1024 dims); `popcount` quantizes the rotated query to 4 bits and scores with AND + popcount (RaBitQ §3.3.2), with an error bound widened by the query rounding. Query-time only, same on-disk codes; unknown values fall back to `lut`. On the default baseline-x86-64 image there is no `popcnt` instruction, so the count is a software popcount; measure it with an image built with `KOSHA_RUSTFLAGS="-C target-cpu=x86-64-v3"` (or `+popcnt`). When either #382 variable is set, or the image is built above baseline x86-64, the server logs one `vector kernels (#382, experimental): ...` line at startup | `lut` | enum |
 | `KOSHA_VECTOR_BUILD_REFINE` | Whether a from-scratch vector index build (every flush, `KOSHA_VECTOR_COMPACTION=rebuild`, and compaction's fallback) refines balanced bisection's postings by nearest-centroid reassignment and a LIRE rebalance, tightening posting radii (#253). `off` builds exactly as before. Same on-disk format either way | `on` | enum |
@@ -1059,6 +1192,7 @@ before rolling back, until every reader understands the newer one. Read once in
 | `KOSHA_FIELD_INDEX` | Per-field inverted indexes (#249); `off` writes segments exactly as before. Set it and compact before rolling back past #249 | on | flag (default on) |
 | `KOSHA_FILTERS_WRITE_VERSION` | Filter index written: `1` (`filters.bin`) or `2` (columnar `filters.toc` + `filters-NNN.col`, #244) (`filter_columns.rs`) | `1` | version |
 | `KOSHA_POSTINGS_RAW_BLOBS` | Leave `postings-*.bin` shards uncompressed so a cold query can fetch term spans by range (#245); `0` keeps compressing them | on | flag |
+| `KOSHA_POSTING_SHARD_LAYOUT` | How many `postings-*.bin` shards a new segment's postings are split into. `fixed`: 256, whatever the segment's size. `sized`: the smallest power of two that keeps shards at or under 1.5 MiB of postings on average, at most 256. The 1.5 MiB is where an object-store GET's fixed cost (~30 ms) equals its transfer time (~20 ms/MiB). A 1,000-document flush is then 1 shard instead of 256 (265 → ~10 objects per segment), and segments over 384 MiB of postings are written exactly as `fixed`. The count is in the `inverted.idx` header (copied to `footer.json` as `posting_blob_shards`), and every reader since this setting reads both layouts. Ranged posting reads (the default) fetch the same term spans either way, and wildcard, fuzzy and prefix terms already fetch every shard. Reads that fetch a query term's shard whole (`KOSHA_POSTINGS_READ_MODE=whole`, compressed shards with `KOSHA_POSTINGS_RAW_BLOBS=0`, a failed range) get up to ~1.5 MiB per shard instead of a 256th of the postings: on 20 one-shard segments of 1,000 documents, a whole-mode query read ~60x the postings bytes (8.5 MB instead of 141 KB). Readers before this setting reject a sized segment: every search that reads it fails (`503 hydration_failed`, logged as `unsupported shard count`), so set `sized` on every writer (ingest and indexer pods, `kosha-build-segments`) only once every pod runs a release that has this setting. Turning it on is one-way for the server version: setting `fixed` again stops new sized segments, but compaction does not rewrite every existing one (a namespace's lone or small segments may never be merged), so roll back the setting, never the reader. Before deploying an older release anyway, `scripts/sized_posting_segments.py --bucket … --prefix …` must report 0 sized segments | `fixed` | enum |
 | `KOSHA_TWO_TIER_HEAD_FRACTION` | A fraction in `(0, 1)` opts new segment writers into v8 head/tail postings (#387), overriding the ordinary postings format. Enable only once every reader supports v8; disable and compact before rolling back | unset | fraction |
 
 ## Reranking
@@ -1091,6 +1225,7 @@ provider. The API key is never logged or returned.
 | --- | --- | --- | --- |
 | `KOSHA_EMBEDDING_PROVIDERS` | Enabled providers: `onnx` (local CPU inference), `http` (OpenAI-compatible server) and/or `mock` (deterministic hashed bag of words, for tests and local development only) | unset (no native embedding) | list |
 | `KOSHA_EMBEDDING_ONNX_MODELS` | Map of model IDs to local artifact paths and sequence lengths. Required for `onnx` | unset | JSON object |
+| `KOSHA_EMBEDDING_MODELS` | The models `GET /v1/embedding-models` lists and schemas may name (#692): `[{"model", "provider", "dims", "distance_metric"}]`. A schema naming any other model is a 400. Unset: every configured ONNX model, and any model (`"*"`) for an enabled `http` or `mock` provider | unset | JSON array |
 | `KOSHA_EMBEDDING_URL` | Base URL of the OpenAI-compatible server; `/embeddings` is appended. Required for `http` | unset | URL |
 | `KOSHA_EMBEDDING_API_KEY` | Sent as `Authorization: Bearer ...` | unset | string |
 | `KOSHA_EMBEDDING_TIMEOUT_MS` | Timeout of one provider request | `10000` | ms |
@@ -1106,12 +1241,23 @@ Build with `cargo build --release -p kosha-server --features onnx`. Enable
 ```
 
 Set the field's `embedding` to `{"model":"my-model@1","dims":384,"distance_metric":"cosine","provider":"onnx"}`.
-Kosha loads local files on first use; it does not download artifacts. The ONNX graph must take
+Kosha loads local files on first use; it does not download artifacts. A plain Hugging Face
+export outputs per-token vectors `[1, sequence_length, dims]`: add `"pooling": "mean"` to
+average them over the attention mask, and `"normalize": true` to scale each vector to unit
+length (what sentence-transformers does for cosine models). The ONNX graph must take
 `int64` `input_ids` and `attention_mask`, with optional `token_type_ids`, shaped
 `[1, sequence_length]`, and output one pooled `float32` tensor shaped `[1, dims]`. A
 tokenizer export must supply padding settings or contain a `[PAD]` token. Inputs are truncated
 and padded to the configured sequence length (1–512). Graphs that output per-token embeddings
 need to be exported with pooling before they can be used here.
+
+The release image is built with `onnx` and carries `all-MiniLM-L6-v2` (384 dims, cosine) at
+`/models/all-minilm-l6-v2`; Kosha Cloud serves it as `all-minilm-l6-v2@1` (`k8s/saas`). The model
+map that enables it:
+
+```json
+{"all-minilm-l6-v2@1": {"model_path": "/models/all-minilm-l6-v2/model.onnx", "tokenizer_path": "/models/all-minilm-l6-v2/tokenizer.json", "sequence_length": 256, "pooling": "mean", "normalize": true}}
+```
 
 Mount identical artifacts and use the same sequence length on every ingest and query pod.
 Treat a model ID as immutable: use a new ID for a different graph, tokenizer, or sequence length,
@@ -1167,7 +1313,7 @@ This measures scoring and ranking over synthetic centroids, not end-to-end searc
 Posting overlap is the fraction of the exact plan's selected postings retained
 after the 1-bit shortlist and f32 rerank. A shortlist smaller than the exact plan
 cannot reach full overlap. The RaBitQ confidence margin is not a guaranteed bound.
-| `KOSHA_BENCH_BATCH_SIZE`, `KOSHA_BENCH_BACKLOG_DOCS`, `KOSHA_BENCH_FLUSH_THRESHOLD`, `KOSHA_BENCH_MAX_CONCURRENT_FLUSH_WRITERS`, `KOSHA_BENCH_MIN_DOCS_PER_FLUSH_WRITER`, `KOSHA_BENCH_WAL_APPENDS`, `KOSHA_BENCH_WAL_ENABLED` | Write-path benches (`kosha-write`) |
+| `KOSHA_BENCH_BATCH_SIZE`, `KOSHA_BENCH_BACKLOG_DOCS`, `KOSHA_BENCH_FLUSH_THRESHOLD`, `KOSHA_BENCH_FLUSH_BYTES`, `KOSHA_BENCH_MAX_CONCURRENT_FLUSH_WRITERS`, `KOSHA_BENCH_MIN_DOCS_PER_FLUSH_WRITER`, `KOSHA_BENCH_WAL_APPENDS`, `KOSHA_BENCH_WAL_ENABLED`, `KOSHA_BENCH_WRITERS`, `KOSHA_BENCH_WRITES`, `KOSHA_BENCH_STRIPES` | Write-path benches (`kosha-write`) |
 
 ## Other environment variables
 

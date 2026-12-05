@@ -150,6 +150,9 @@ fn default_segment_is_byte_identical_to_pre_analyzer_segment() {
 #[test]
 fn explicit_standard_schema_is_byte_identical_to_pre_analyzer_segment() {
     let schema = NamespaceSchema {
+        read_only: false,
+        honours_indexed: false,
+        pinning: None,
         fields: BTreeMap::from([
             (
                 "body".to_string(),
@@ -168,6 +171,8 @@ fn explicit_standard_schema_is_byte_identical_to_pre_analyzer_segment() {
         ]),
         default_analyzer: vec!["standard".into()],
         default_stopwords: None,
+        default_operator: None,
+        ..Default::default()
     };
     let dir = temp_dir("standard");
     let footer = write(&dir, Some(&schema.resolve().unwrap()));
@@ -189,6 +194,9 @@ fn pre_analyzer_segment_reads_as_legacy() {
 #[test]
 fn non_default_chains_are_recorded_in_the_footer() {
     let schema = NamespaceSchema {
+        read_only: false,
+        honours_indexed: false,
+        pinning: None,
         fields: BTreeMap::from([(
             "title".to_string(),
             FieldSchema {
@@ -198,6 +206,8 @@ fn non_default_chains_are_recorded_in_the_footer() {
         )]),
         default_analyzer: vec!["standard@2".into()],
         default_stopwords: None,
+        default_operator: None,
+        ..Default::default()
     };
     let config = schema.resolve().unwrap();
     let dir = temp_dir("recorded");
@@ -227,6 +237,7 @@ fn schema_fields_that_never_occur_are_not_recorded() {
             AnalyzerSpec::resolve(&["keyword".to_string()], None).unwrap(),
         )]),
         embedding_models: Default::default(),
+        unindexed: Default::default(),
     };
     let dir = temp_dir("absent");
     let footer = write(&dir, Some(&config));

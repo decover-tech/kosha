@@ -113,6 +113,8 @@ fn main() {
 
     let mut table: Vec<(String, f64, f64)> = Vec::new();
     let mut agg_ms = Vec::new();
+    let mut bucket_agg_ms = Vec::new();
+    let mut top_hits_ms = Vec::new();
     for version in [1u32, 2] {
         let dir = work.join(format!("v{version}"));
         let seg_dir = dir.join("bench").join("s0");
@@ -161,10 +163,12 @@ fn main() {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let query: SearchQuery = serde_json::from_value(serde_json::json!({
             "query_text": "", "max_results": 0,
@@ -179,6 +183,40 @@ fn main() {
         black_box(searcher.search(&ns, &manifest, &query, None).unwrap());
         agg_ms.push(time_ms(iters.min(7), || {
             black_box(searcher.search(&ns, &manifest, &query, None).unwrap());
+        }));
+
+        // #718: 1,000 terms buckets, each with a cardinality sub-aggregation,
+        // over every document.
+        let query: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "", "max_results": 0, "filter": {"match_all": {}},
+            "aggs": {"by_bucket": {"terms": {"field": "bucket", "size": 1000},
+                     "aggs": {"pages": {"cardinality": {"field": "page"}}}}},
+            "exact_total_hits": true
+        }))
+        .unwrap();
+        black_box(searcher.search(&ns, &manifest, &query, None).unwrap());
+        bucket_agg_ms.push(time_ms(iters.min(5), || {
+            black_box(searcher.search(&ns, &manifest, &query, None).unwrap());
+        }));
+
+        // #718: top_hits under those 1,000 buckets as the client runs it, one
+        // search per bucket for its newest 10 documents (10,000 documents,
+        // the client's fetch budget).
+        let per_bucket: Vec<SearchQuery> = (0..1000)
+            .map(|b| {
+                serde_json::from_value(serde_json::json!({
+                    "query_text": "", "max_results": 10,
+                    "filter": {"term": {"bucket": format!("bucket-{b}")}},
+                    "sort": [{"createdMs": {"order": "desc"}}],
+                    "exact_total_hits": true
+                }))
+                .unwrap()
+            })
+            .collect();
+        top_hits_ms.push(time_ms(iters.min(3), || {
+            for q in &per_bucket {
+                black_box(searcher.search(&ns, &manifest, q, None).unwrap());
+            }
         }));
     }
 
@@ -197,6 +235,20 @@ fn main() {
         agg_ms[1],
         agg_ms[0] / agg_ms[1]
     );
+    println!(
+        "  {:<52} {:>12.3} {:>12.3} {:>8.1}x",
+        "search: terms(1000 buckets)+cardinality sub, all docs",
+        bucket_agg_ms[0],
+        bucket_agg_ms[1],
+        bucket_agg_ms[0] / bucket_agg_ms[1]
+    );
+    println!(
+        "  {:<52} {:>12.3} {:>12.3} {:>8.1}x",
+        "top_hits: 1000 bucket searches x 10 docs",
+        top_hits_ms[0],
+        top_hits_ms[1],
+        top_hits_ms[0] / top_hits_ms[1]
+    );
     let _ = std::fs::remove_dir_all(&work);
 }
 
@@ -213,6 +265,7 @@ fn build(seg_dir: &std::path::Path, version: u32, docs: usize) {
                 Field::text("t", "x"),
                 Field::keyword("matterId", format!("matter-{}", h % 100)),
                 Field::keyword("custodian", format!("custodian-{}", h % 20)),
+                Field::keyword("bucket", format!("bucket-{}", h % 1000)),
                 Field::keyword("documentId", format!("doc-{d:07}")),
                 Field::boolean("inScope", !h.is_multiple_of(3)),
                 Field::date_val(

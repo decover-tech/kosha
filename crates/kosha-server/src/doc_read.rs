@@ -231,81 +231,176 @@ pub(crate) fn handle_read_with_ns(
         }
         Some(n) => n as usize,
     };
-    // Filters cannot match `_id`, so an id is a one-hit seek instead: sort
-    // by `_id` descending from just after it, and the first hit is the id
-    // itself when the document exists.
-    let search = match (&req.id, &req.path) {
-        (Some(id), None) => serde_json::json!({
-            "query_text": "",
-            "max_results": 1,
-            "filter": {"match_all": {}},
-            "sort": [{"_id": {"order": "desc"}}],
-            "search_after": [format!("{id}\0")],
-            "source_includes": [field],
-        }),
+    let includes = [field, PAGE_FIELD, PAGE_COUNT_FIELD];
+    let (hit, per_page) = match (&req.id, &req.path) {
+        (Some(id), None) => match seek_id(namespace, tenant, state, id, &includes) {
+            Ok(Some(hit)) => (hit, false),
+            Ok(None) => {
+                return api_error(ErrorCode::NotFound, &format!("no document with id `{id}`"))
+            }
+            Err(response) => return response,
+        },
         (None, Some(path)) => {
             let path_field = req.path_field.as_deref().unwrap_or("path");
-            serde_json::json!({
+            let search = serde_json::json!({
                 "query_text": "",
-                "max_results": 2,
+                "max_results": 16,
                 "filter": {"term": {path_field: path}},
-                "source_includes": [field],
-            })
+                "source_includes": includes,
+            });
+            let hits = match run_search(namespace, tenant, state, &search) {
+                Ok(hits) => hits,
+                Err(response) => return response,
+            };
+            match hits.as_slice() {
+                [] => {
+                    return api_error(
+                        ErrorCode::NotFound,
+                        &format!("no document with path `{path}`"),
+                    )
+                }
+                // A file `kosha_client.ingest` stored one document per page
+                // (`<id>_p<n>`, #684): the path names the file, and `page`
+                // picks its page document.
+                [first, rest @ ..]
+                    if page_sibling(first, 1).is_some()
+                        && rest
+                            .iter()
+                            .all(|hit| page_sibling(hit, 1) == page_sibling(first, 1)) =>
+                {
+                    let page = req.page.unwrap_or(1);
+                    if page == 0 {
+                        return invalid("`page` is 1-based and must be at least 1");
+                    }
+                    let sibling = page_sibling(first, page).unwrap_or_default();
+                    match seek_id(namespace, tenant, state, &sibling, &includes) {
+                        Ok(Some(hit)) => (hit, true),
+                        Ok(None) => {
+                            let count = number_field(first, PAGE_COUNT_FIELD).unwrap_or(0);
+                            return api_error(
+                                ErrorCode::NotFound,
+                                &format!("path `{path}` has {count} pages, no page {page}"),
+                            );
+                        }
+                        Err(response) => return response,
+                    }
+                }
+                [hit] => (hit.clone(), false),
+                _ => {
+                    return invalid(&format!(
+                        "path `{path}` names more than one document; read by `id`"
+                    ))
+                }
+            }
         }
         _ => return invalid("set exactly one of `id` and `path`"),
     };
-    let response =
-        handle_search_post_with_ns(namespace, tenant, search.to_string().as_bytes(), state);
-    if !response.starts_with("HTTP/1.1 200") {
-        return response;
-    }
-    let found = response_body_json(&response);
-    let mut hits = found["results"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    if let Some(id) = &req.id {
-        hits = &hits[..hits
-            .iter()
-            .take_while(|h| h["doc_id"] == id.as_str())
-            .count()];
-    }
-    let hit = match hits {
-        [] => {
-            let what = req.id.as_ref().map_or_else(
-                || format!("path `{}`", req.path.as_deref().unwrap_or_default()),
-                |id| format!("id `{id}`"),
-            );
-            return api_error(ErrorCode::NotFound, &format!("no document with {what}"));
-        }
-        [hit] => hit,
-        _ => {
-            return invalid(&format!(
-                "path `{}` names more than one document; read by `id`",
-                req.path.as_deref().unwrap_or_default()
-            ))
-        }
-    };
     let doc_id = hit["doc_id"].as_str().unwrap_or_default();
-    let value = hit["fields"]
-        .as_array()
-        .and_then(|fields| fields.iter().find(|f| f["name"] == field))
-        .and_then(|f| f["value"].as_str());
+    let value = stored_field(&hit, field).and_then(serde_json::Value::as_str);
     let Some(value) = value else {
         return api_error(
             ErrorCode::NotFound,
             &format!("document `{doc_id}` has no stored field `{field}`"),
         );
     };
+    // A page document holds one page: `page` selected it, so its whole
+    // value is the page.
+    let range = if per_page && matches!(range, Range::Page(_)) {
+        Range::Whole
+    } else {
+        range
+    };
     match slice(value, range, max_bytes) {
         Ok(cut) => {
             let mut out = serde_json::to_value(&cut).unwrap_or_default();
             out["id"] = serde_json::json!(doc_id);
             out["field"] = serde_json::json!(field);
+            // A page document cites the source file's page and real page
+            // count, not its own single page.
+            if let (Some(page), Some(count)) = (
+                number_field(&hit, PAGE_FIELD),
+                number_field(&hit, PAGE_COUNT_FIELD),
+            ) {
+                if per_page || page_sibling(&hit, page).is_some() {
+                    out["page"] = serde_json::json!(page);
+                    out["total_pages"] = serde_json::json!(count);
+                }
+            }
             json_ok(&out)
         }
         Err(e) => invalid(&e),
     }
+}
+
+/// The per-page metadata `kosha_client.ingest(per_page=True)` stores.
+const PAGE_FIELD: &str = "page";
+const PAGE_COUNT_FIELD: &str = "page_count";
+
+fn run_search(
+    namespace: &str,
+    tenant: &str,
+    state: &AppState,
+    search: &serde_json::Value,
+) -> Result<Vec<serde_json::Value>, String> {
+    let response =
+        handle_search_post_with_ns(namespace, tenant, search.to_string().as_bytes(), state);
+    if !response.starts_with("HTTP/1.1 200") {
+        return Err(response);
+    }
+    let mut found = response_body_json(&response);
+    Ok(match found["results"].take() {
+        serde_json::Value::Array(hits) => hits,
+        _ => Vec::new(),
+    })
+}
+
+/// Filters cannot match `_id`, so an id is a one-hit seek instead: sort by
+/// `_id` descending from just after it, and the first hit is the id itself
+/// when the document exists.
+fn seek_id(
+    namespace: &str,
+    tenant: &str,
+    state: &AppState,
+    id: &str,
+    includes: &[&str],
+) -> Result<Option<serde_json::Value>, String> {
+    let search = serde_json::json!({
+        "query_text": "",
+        "max_results": 1,
+        "filter": {"match_all": {}},
+        "sort": [{"_id": {"order": "desc"}}],
+        "search_after": [format!("{id}\0")],
+        "source_includes": includes,
+    });
+    let hits = run_search(namespace, tenant, state, &search)?;
+    Ok(hits.into_iter().next().filter(|h| h["doc_id"] == id))
+}
+
+fn stored_field<'a>(hit: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    hit["fields"]
+        .as_array()?
+        .iter()
+        .find(|f| f["name"] == name)
+        .map(|f| &f["value"])
+}
+
+fn number_field(hit: &serde_json::Value, name: &str) -> Option<u32> {
+    match stored_field(hit, name)? {
+        serde_json::Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The id of page `page` of the file page document `hit` belongs to: its
+/// id is `<base>_p<n>` with `n` its `page` field. `None` for any other
+/// document.
+fn page_sibling(hit: &serde_json::Value, page: u32) -> Option<String> {
+    let own = number_field(hit, PAGE_FIELD)?;
+    number_field(hit, PAGE_COUNT_FIELD)?;
+    let id = hit["doc_id"].as_str()?;
+    let base = id.strip_suffix(&format!("_p{own}"))?;
+    Some(format!("{base}_p{page}"))
 }
 
 #[cfg(test)]

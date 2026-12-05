@@ -591,7 +591,11 @@ class Transport(_BaseTransport):
                 started=started,
             )
             if sleep_ms is None:
-                logger.warning(
+                # A 4xx is the caller's to handle (``create(exist_ok=True)`` turns a
+                # 409 into success): the raised error says it all, so log it at debug.
+                level = logging.DEBUG if 400 <= error.status_code < 500 else logging.WARNING
+                logger.log(
+                    level,
                     "Kosha request failed: %s %s → %s %s (attempts=%d)",
                     method, path, error.status_code, error.info or error.error, attempt,
                 )

@@ -16,39 +16,67 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        # production is deliberately not offered yet — no AWS role/EKS
-        # access set up for that account. Add it back to `options` once
-        # deploy-production in release.yml is re-enabled.
         description: "Environment to deploy to"
         required: true
         type: choice
         options:
           - staging
+          - production
         default: staging
+      overlay:
+        description: "Kustomize overlay (default: stage for staging, prod for production; saas = public SaaS cell in namespace kosha-saas, secrets from the <environment>-saas GitHub environment; 4pc = the 4PC client cluster's cell, production only, secrets from the 4pc GitHub environment)"
+        required: false
+        type: choice
+        options:
+          - default
+          - saas
+          - prod
+          - stage
+          - 4pc
+        default: default
       image_tag:
-        description: "Image tag to deploy (blank = main for staging, latest for production). Use this to redeploy a specific version."
+        description: "Image tag to deploy. Required for production: a release (v0.3.0) or main@sha256:<digest>. Blank = main for staging. Always deployed by digest."
         required: false
         type: string
 
 jobs:
   deploy:
     name: Deploy to EKS (${{ inputs.environment }})
-    runs-on: nonprod-runner-kosha
-    environment: ${{ inputs.environment }}
+    # 4pc is another AWS account: GitHub-hosted, as in release.yml's deploy-4pc.
+    runs-on: ${{ inputs.overlay == '4pc' && 'ubuntu-24.04' || (inputs.environment == 'production' && 'prod-runner-kosha' || 'nonprod-runner-kosha') }}
+    # The SaaS cell has its own database, keys, bucket and IRSA role, so its
+    # secrets live in a separate GitHub environment (production-saas) and can
+    # never be mixed with the Decover backend cell's.
+    # The 4PC cell's secrets (another AWS account) live in the 4pc environment.
+    environment: ${{ inputs.overlay == '4pc' && '4pc' || (inputs.overlay == 'saas' && format('{0}-saas', inputs.environment) || inputs.environment) }}
     permissions:
       contents: read
       id-token: write # AWS OIDC
     steps:
+      - name: 4pc runs released images only
+        if: inputs.overlay == '4pc' && inputs.environment != 'production'
+        run: |
+          echo "::error::overlay 4pc needs environment production (released Docker Hub image)"
+          exit 1
       - uses: actions/checkout@v4
       - uses: ./.github/actions/deploy-eks
         with:
           environment: ${{ inputs.environment }}
+          overlay: ${{ inputs.overlay }}
           image_tag: ${{ inputs.image_tag }}
           aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
           database_url: ${{ secrets.KOSHA_DATABASE_URL }}
           kosha_api_key: ${{ secrets.KOSHA_API_KEY }}
+          kosha_internal_api_key: ${{ secrets.KOSHA_INTERNAL_API_KEY }}
+          kosha_admin_api_key: ${{ secrets.KOSHA_ADMIN_API_KEY }}
           eks_cluster_name: ${{ secrets.EKS_CLUSTER_NAME }}
           s3_bucket: ${{ secrets.KOSHA_S3_BUCKET }}
           s3_prefix: ${{ secrets.KOSHA_S3_PREFIX }}
           irsa_role_arn: ${{ secrets.KOSHA_IRSA_ROLE_ARN }}
           aws_region: ${{ secrets.KOSHA_AWS_REGION }}
+          stripe_api_key: ${{ secrets.KOSHA_STRIPE_API_KEY }}
+          stripe_webhook_secret: ${{ secrets.KOSHA_STRIPE_WEBHOOK_SECRET }}
+          console_secret_key: ${{ secrets.KOSHA_CONSOLE_SECRET_KEY }}
+          kms_key_id: ${{ secrets.KOSHA_S3_SSE_KMS_KEY_ID }}
+          api_acm_cert_arn: ${{ secrets.KOSHA_API_ACM_CERT_ARN }}
+          api_host: ${{ secrets.KOSHA_API_HOST }}

@@ -1,0 +1,22 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: kosha-indexer
+  namespace: kosha
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: kosha-indexer
+  # Horizontally scales indexer pods (#254) independently of ingest and query.
+  # Per-namespace leases in Postgres (`kosha.writer_leases`) prevent duplicate
+  # compaction merges and fence WAL-to-segment builds across replicas.
+  minReplicas: 1
+  maxReplicas: 4
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

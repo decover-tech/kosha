@@ -1,20 +1,20 @@
 {
-  "describes": "kosha-client (Python): its translation of OpenSearch / Elasticsearch request bodies into Kosha's native /v1 API, and how that API answers them. Kosha has no server-side OpenSearch endpoint (_search, _bulk). The TypeScript and Go SDKs send native /v1 bodies only and do not translate the DSL.",
+  "describes": "kosha-client (Python): its translation of OpenSearch / Elasticsearch request bodies into Kosha's native /v1 API, and how that API answers them. The server's /opensearch/{index}/_search, _count and _msearch routes translate the same way (checked with stock opensearch-py). The TypeScript and Go SDKs send native /v1 bodies only and do not translate the DSL.",
   "generated_from": "scripts/conformance/dsl/cases.yaml",
   "generated_by": "scripts/conformance/dsl/run.py",
   "summary": {
     "query": {
-      "supported": 10,
+      "supported": 21,
       "partial": 6,
-      "rejected": 13
+      "rejected": 8
     },
     "filter": {
-      "supported": 10,
+      "supported": 14,
       "partial": 1,
-      "rejected": 3
+      "rejected": 2
     },
     "aggregation": {
-      "supported": 7,
+      "supported": 11,
       "partial": 1,
       "rejected": 3
     },
@@ -34,9 +34,9 @@
       "rejected": 0
     },
     "index_api": {
-      "supported": 9,
+      "supported": 11,
       "partial": 9,
-      "rejected": 2
+      "rejected": 1
     }
   },
   "cases": [
@@ -44,10 +44,9 @@
       "id": "query.match_all",
       "category": "query",
       "construct": "match_all alone, or no query",
-      "outcome": "partial",
-      "note": "Inside a bool next to other clauses it adds nothing, as in Elasticsearch.",
-      "divergence": "On its own (and likewise a body with no `query`) it matches no documents, so aggregations over it are empty too: the translator drops it, and a Kosha search with neither query text nor a filter matches nothing. Write it as a filter, `{\"bool\": {\"filter\": [{\"match_all\": {}}]}}`, to match every document.",
-      "verified": "live",
+      "outcome": "supported",
+      "note": "Matches every document, on its own or as a body with no `query`, sent as a `match_all` filter. Inside a bool next to other clauses it adds nothing, as in Elasticsearch.",
+      "verified": "exact",
       "es_body": {
         "query": {
           "match_all": {}
@@ -138,9 +137,9 @@
     {
       "id": "query.match.unsupported_options",
       "category": "query",
-      "construct": "match with fuzziness, minimum_should_match, analyzer, ...",
+      "construct": "match with minimum_should_match, analyzer, ...",
       "outcome": "rejected",
-      "note": "Only `query`, `operator` and `boost` are understood. Any other option is refused rather than ignored.",
+      "note": "Only `query`, `operator`, `boost` and the fuzzy options (see `fuzzy`) are understood. Any other option is refused rather than ignored.",
       "rejected_by": "client",
       "verified": "client",
       "es_body": {
@@ -148,7 +147,7 @@
           "match": {
             "body": {
               "query": "w0001",
-              "fuzziness": "AUTO"
+              "analyzer": "standard"
             }
           }
         }
@@ -234,10 +233,10 @@
       "id": "query.match_phrase.two_phrases",
       "category": "query",
       "construct": "two different phrases in one query",
-      "outcome": "rejected",
-      "note": "A Kosha query holds one phrase.",
-      "rejected_by": "client",
-      "verified": "client",
+      "outcome": "partial",
+      "note": "Each phrase is a `contains_token_sequence` filter (with `slop`) analyzed by the field's analyzer.",
+      "divergence": "A phrase inside a boolean tree scores as the BM25 of its terms, not of the phrase's frequency.",
+      "verified": "live",
       "es_body": {
         "query": {
           "bool": {
@@ -250,6 +249,220 @@
               {
                 "match_phrase": {
                   "body": "w0002 w0003"
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "query.span_near",
+      "category": "query",
+      "construct": "span_near over span_term / span_multi (prefix, wildcard), nested",
+      "outcome": "supported",
+      "note": "A `spans` filter evaluated on positions, Lucene's ordered / unordered span near. Prefix and wildcard expand to at most 1024 terms per segment.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "span_near": {
+            "clauses": [
+              {
+                "span_term": {
+                  "title": "w0000"
+                }
+              },
+              {
+                "span_near": {
+                  "clauses": [
+                    {
+                      "span_multi": {
+                        "match": {
+                          "prefix": {
+                            "title": {
+                              "value": "w000"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "span_multi": {
+                        "match": {
+                          "wildcard": {
+                            "title": {
+                              "value": "w00?1"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ],
+                  "slop": 2,
+                  "in_order": false
+                }
+              }
+            ],
+            "slop": 4,
+            "in_order": true
+          }
+        }
+      }
+    },
+    {
+      "id": "query.span_or",
+      "category": "query",
+      "construct": "span_or, span_not, span_first",
+      "outcome": "supported",
+      "note": "The span queries in a bool, with BM25 of their terms as the score.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "bool": {
+            "must": [
+              {
+                "span_or": {
+                  "clauses": [
+                    {
+                      "span_term": {
+                        "title": "w0001"
+                      }
+                    },
+                    {
+                      "span_term": {
+                        "title": "w0002"
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "span_first": {
+                  "match": {
+                    "span_term": {
+                      "title": "w0000"
+                    }
+                  },
+                  "end": 3
+                }
+              }
+            ],
+            "must_not": [
+              {
+                "span_not": {
+                  "include": {
+                    "span_term": {
+                      "title": "w0003"
+                    }
+                  },
+                  "exclude": {
+                    "span_term": {
+                      "title": "w0004"
+                    }
+                  },
+                  "dist": 1
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "query.intervals",
+      "category": "query",
+      "construct": "intervals (all_of, any_of, match, prefix, wildcard)",
+      "outcome": "supported",
+      "note": "`max_gaps` is the slop of a span near; no `filter`, `analyzer`, `use_field` or `fuzzy` rules.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "intervals": {
+            "title": {
+              "all_of": {
+                "ordered": true,
+                "max_gaps": 5,
+                "intervals": [
+                  {
+                    "match": {
+                      "query": "w0000",
+                      "max_gaps": 0
+                    }
+                  },
+                  {
+                    "any_of": {
+                      "intervals": [
+                        {
+                          "wildcard": {
+                            "pattern": "W000?"
+                          }
+                        },
+                        {
+                          "prefix": {
+                            "prefix": "w001"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "filter.nested",
+      "category": "filter",
+      "construct": "nested (path, inner bool/term/range/exists, score_mode)",
+      "outcome": "supported",
+      "note": "One element of the array has to pass the whole inner query. The inner query is a filter (term, terms, range, exists, prefix, bool); text queries inside `nested`, `inner_hits` and per-element scores (`score_mode`) are not supported. Each seeded doc n has contacts [{lead, owner n%20}, {reviewer, owner (n+1)%20}]: 20 of 400 have a reviewer owner01.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "nested": {
+            "path": "contacts",
+            "score_mode": "max",
+            "query": {
+              "bool": {
+                "must": [
+                  {
+                    "term": {
+                      "contacts.role": "reviewer"
+                    }
+                  },
+                  {
+                    "term": {
+                      "contacts.owner": "owner01"
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "query.object_flattened",
+      "category": "query",
+      "construct": "the same bool over an object array without nested",
+      "outcome": "supported",
+      "note": "Without `nested`, object arrays are flattened as in OpenSearch: the two terms may match different elements, so the docs with owner01 as the lead match too (40 hits, against 20 for filter.nested).",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "term": {
+                  "contacts.role": "reviewer"
+                }
+              },
+              {
+                "term": {
+                  "contacts.owner": "owner01"
                 }
               }
             ]
@@ -329,9 +542,9 @@
       "category": "query",
       "construct": "function_score",
       "outcome": "partial",
-      "note": "The inner query is translated as usual.",
-      "divergence": "`functions`, `boost_mode` and `score_mode` are ignored: hits are the inner query's, ranked by plain BM25.",
-      "verified": "exact",
+      "note": "`field_value_factor` and `gauss` / `exp` / `linear` decays, with `weight`, `score_mode` and `boost_mode`, become the native `rank_by` modifiers.",
+      "divergence": "The functions rescore the best hits by text score (the `rank_by` window, at least 100), not every hit. Per-function `filter`, `random_score`, `script_score`, `max_boost`, `score_mode: first` and `boost_mode` avg / max / min are refused.",
+      "verified": "live",
       "es_body": {
         "query": {
           "function_score": {
@@ -346,10 +559,21 @@
             "functions": [
               {
                 "field_value_factor": {
-                  "field": "priority"
+                  "field": "priority",
+                  "modifier": "log1p"
+                },
+                "weight": 2
+              },
+              {
+                "gauss": {
+                  "filed": {
+                    "origin": "2022-01-01",
+                    "scale": "30d"
+                  }
                 }
               }
             ],
+            "score_mode": "sum",
             "boost_mode": "multiply"
           }
         }
@@ -390,10 +614,9 @@
       "id": "query.bool.optional_should",
       "category": "query",
       "construct": "bool should next to must (score-only clauses)",
-      "outcome": "partial",
-      "note": "Optional clauses never change which documents match, in Elasticsearch or in Kosha.",
-      "divergence": "The optional clauses are dropped, so they do not raise the score of the documents that also match them.",
-      "verified": "exact",
+      "outcome": "supported",
+      "note": "Optional clauses never change which documents match; a score-ranked search adds each one's boost to the documents it matches (a composite `rank_by` sum).",
+      "verified": "live",
       "es_body": {
         "query": {
           "bool": {
@@ -454,10 +677,9 @@
       "id": "query.bool.must_not_text",
       "category": "query",
       "construct": "bool must_not over text",
-      "outcome": "rejected",
-      "note": "Only a filter can be negated; Kosha has no \"text must not match\".",
-      "rejected_by": "client",
-      "verified": "client",
+      "outcome": "supported",
+      "note": "The whole bool becomes a filter tree whose text leaves are `contains_tokens` clauses, analyzed per field by the server, scored by a composite `rank_by` sum of each scoring leaf's BM25.",
+      "verified": "live",
       "es_body": {
         "query": {
           "bool": {
@@ -483,10 +705,9 @@
       "id": "query.bool.text_or_filter",
       "category": "query",
       "construct": "bool should mixing text and filters",
-      "outcome": "rejected",
-      "note": "Text OR a filter has no Kosha equivalent.",
-      "rejected_by": "client",
-      "verified": "client",
+      "outcome": "supported",
+      "note": "A filter tree OR-ing a `contains_tokens` clause with the term; the term scores its boost.",
+      "verified": "live",
       "es_body": {
         "query": {
           "bool": {
@@ -511,10 +732,9 @@
       "id": "query.bool.msm_over_text",
       "category": "query",
       "construct": "bool minimum_should_match > 1 over text",
-      "outcome": "rejected",
-      "note": "Use `operator: and` when every term is required.",
-      "rejected_by": "client",
-      "verified": "client",
+      "outcome": "supported",
+      "note": "A filter tree `should` with `minimum_should_match`, scored by the sum of the matching clauses' BM25.",
+      "verified": "live",
       "es_body": {
         "query": {
           "bool": {
@@ -557,11 +777,11 @@
       }
     },
     {
-      "id": "query.nested",
+      "id": "query.has_child",
       "category": "query",
-      "construct": "nested, has_child, has_parent",
+      "construct": "has_child, has_parent, nested with a text query inside",
       "outcome": "rejected",
-      "note": "Kosha has no nested documents; an object field's leaves are indexed under dotted paths instead.",
+      "note": "Kosha has no parent/child joins. A `nested` query holds filters only (filter.nested); text inside an object array is not indexed per element.",
       "rejected_by": "client",
       "verified": "client",
       "es_body": {
@@ -596,15 +816,34 @@
     {
       "id": "query.fuzzy",
       "category": "query",
-      "construct": "fuzzy, regexp, match_phrase_prefix, match_bool_prefix",
+      "construct": "fuzzy, and match with fuzziness",
+      "outcome": "supported",
+      "note": "Kosha's native `fuzzy` query: `fuzziness` (an edit count or `AUTO`), `prefix_length`, `max_expansions` and `transpositions`. A `match` with `fuzziness` keeps its `operator` (OR by default).",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "fuzzy": {
+            "title": {
+              "value": "w0000",
+              "fuzziness": 1,
+              "prefix_length": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "query.regexp",
+      "category": "query",
+      "construct": "regexp, match_phrase_prefix, match_bool_prefix",
       "outcome": "rejected",
-      "note": "No fuzzy or regular-expression matching.",
+      "note": "No regular-expression or prefix-phrase matching.",
       "rejected_by": "client",
       "verified": "client",
       "es_body": {
         "query": {
-          "fuzzy": {
-            "title": "w0000"
+          "regexp": {
+            "title": "w00.*"
           }
         }
       }
@@ -612,16 +851,30 @@
     {
       "id": "query.ids",
       "category": "query",
-      "construct": "ids, and term / terms / prefix on _id",
-      "outcome": "rejected",
-      "note": "Use `client.get` / `client.mget` to fetch by id.",
-      "rejected_by": "client",
-      "verified": "client",
+      "construct": "ids, and term / terms on _id",
+      "outcome": "supported",
+      "note": "An `ids` filter on the document id, usable anywhere in a bool next to other clauses.",
+      "verified": "live",
       "es_body": {
         "query": {
-          "ids": {
-            "values": [
-              "d000001"
+          "bool": {
+            "must": [
+              {
+                "ids": {
+                  "values": [
+                    "d000001",
+                    "d000002",
+                    "d000003"
+                  ]
+                }
+              }
+            ],
+            "must_not": [
+              {
+                "term": {
+                  "_id": "d000002"
+                }
+              }
             ]
           }
         }
@@ -648,11 +901,53 @@
       }
     },
     {
+      "id": "query.script_score.cosine",
+      "category": "query",
+      "construct": "script_score with cosineSimilarity",
+      "outcome": "partial",
+      "note": "A kNN search on the field, filtered by the inner query.",
+      "divergence": "Scores are Kosha's vector similarity, not the script's value, and the nearest `size + from` (at least 10) are returned rather than every hit. Any other script is refused.",
+      "verified": "live",
+      "es_body": {
+        "size": 3,
+        "query": {
+          "script_score": {
+            "query": {
+              "bool": {
+                "filter": [
+                  {
+                    "term": {
+                      "status": "open"
+                    }
+                  }
+                ]
+              }
+            },
+            "script": {
+              "source": "cosineSimilarity(params.qv, 'emb') + 1.0",
+              "params": {
+                "qv": [
+                  0.1,
+                  0.2,
+                  0.3,
+                  0.4,
+                  0.5,
+                  0.6,
+                  0.7,
+                  0.8
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "query.script_score",
       "category": "query",
-      "construct": "script_score, script, more_like_this, span_*, intervals",
+      "construct": "script_score with another script, script, more_like_this, span_*, intervals",
       "outcome": "rejected",
-      "note": "No scripting, similarity or positional span queries.",
+      "note": "No scripting or similarity queries.",
       "rejected_by": "client",
       "verified": "client",
       "es_body": {
@@ -687,6 +982,31 @@
                     "lat": 40.0,
                     "lon": -70.0
                   }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "filter.ids",
+      "category": "filter",
+      "construct": "ids, and term / terms on _id",
+      "outcome": "supported",
+      "note": "An `ids` filter; ids no document has match nothing.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "ids": {
+                  "values": [
+                    "d000001",
+                    "d000002",
+                    "d000404"
+                  ]
                 }
               }
             ]
@@ -739,11 +1059,10 @@
     {
       "id": "filter.term.id",
       "category": "filter",
-      "construct": "term / terms / prefix on _id",
-      "outcome": "rejected",
-      "note": "Document ids are not filterable; use `client.get` / `client.mget`.",
-      "rejected_by": "client",
-      "verified": "client",
+      "construct": "term / terms on _id",
+      "outcome": "supported",
+      "note": "An `ids` filter on the document id. `prefix` on `_id` is refused.",
+      "verified": "live",
       "es_body": {
         "query": {
           "bool": {
@@ -859,9 +1178,9 @@
       "category": "filter",
       "construct": "range with format, time_zone, relation",
       "outcome": "partial",
-      "note": "The bounds are applied.",
-      "divergence": "`format`, `time_zone` and `relation` are dropped: bounds are compared as given, with no date math or time-zone shift. Any other option is refused.",
-      "verified": "exact",
+      "note": "The bounds are applied. `time_zone` shifts zone-less dates (and date-math rounding) to UTC, sent as RFC 3339 instants.",
+      "divergence": "`format` and `relation` are dropped: bounds must be ISO-8601. Any other option is refused.",
+      "verified": "live",
       "es_body": {
         "query": {
           "bool": {
@@ -872,6 +1191,30 @@
                     "gte": "2020-01-01",
                     "format": "yyyy-MM-dd",
                     "time_zone": "+05:00"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "filter.range.date_math",
+      "category": "filter",
+      "construct": "range with date math (now-1d/d, 2024-01-01||+1M)",
+      "outcome": "supported",
+      "note": "Resolved by the client when the request is translated: `+`/`-` units and `/` rounding (up for `gt` and `lte`, as in OpenSearch).",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "range": {
+                  "filed": {
+                    "gte": "now-30y/y",
+                    "lt": "2018-01-01||+100y"
                   }
                 }
               }
@@ -1035,7 +1378,7 @@
     {
       "id": "filter.unsupported",
       "category": "filter",
-      "construct": "nested, regexp, wildcard, script, geo_* as filters",
+      "construct": "regexp, wildcard, script, geo_* as filters",
       "outcome": "rejected",
       "note": "Refused, never dropped; dropping a filter would return documents the caller excluded.",
       "rejected_by": "client",
@@ -1088,7 +1431,7 @@
       "category": "aggregation",
       "construct": "metric sub-aggregations under a bucket aggregation",
       "outcome": "supported",
-      "note": "min, max, sum, avg and value_count can be nested under terms, composite, histogram and date_histogram.",
+      "note": "min, max, sum, avg, value_count, percentiles and cardinality can be nested under terms, composite, histogram and date_histogram.",
       "verified": "live",
       "es_body": {
         "size": 0,
@@ -1117,6 +1460,124 @@
               "mean_priority": {
                 "avg": {
                   "field": "priority"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "aggregation.terms.cardinality_sub",
+      "category": "aggregation",
+      "construct": "cardinality under a bucket aggregation",
+      "outcome": "supported",
+      "note": "Distinct values per bucket, counted exactly like the top-level `cardinality`.",
+      "verified": "live",
+      "es_body": {
+        "size": 0,
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "exists": {
+                  "field": "status"
+                }
+              }
+            ]
+          }
+        },
+        "aggs": {
+          "by_status": {
+            "terms": {
+              "field": "status"
+            },
+            "aggs": {
+              "owners": {
+                "cardinality": {
+                  "field": "owner"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "aggregation.top_hits",
+      "category": "aggregation",
+      "construct": "top_hits at the top level",
+      "outcome": "supported",
+      "note": "Run by the client as a second search with the aggregation's size, from, sort and _source.",
+      "verified": "live",
+      "es_body": {
+        "size": 0,
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "exists": {
+                  "field": "status"
+                }
+              }
+            ]
+          }
+        },
+        "aggs": {
+          "latest": {
+            "top_hits": {
+              "size": 2,
+              "sort": [
+                {
+                  "amount": "desc"
+                }
+              ],
+              "_source": [
+                "status",
+                "amount"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "aggregation.terms.top_hits",
+      "category": "aggregation",
+      "construct": "top_hits under terms",
+      "outcome": "supported",
+      "note": "Run by the client as one search per bucket; terms size x (from + size) is capped at 10,000 documents and refused above that. Under composite or histogram it is refused.",
+      "verified": "live",
+      "es_body": {
+        "size": 0,
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "exists": {
+                  "field": "status"
+                }
+              }
+            ]
+          }
+        },
+        "aggs": {
+          "by_status": {
+            "terms": {
+              "field": "status"
+            },
+            "aggs": {
+              "top": {
+                "top_hits": {
+                  "size": 1,
+                  "sort": [
+                    {
+                      "amount": "desc"
+                    }
+                  ],
+                  "_source": [
+                    "amount"
+                  ]
                 }
               }
             }
@@ -1410,9 +1871,49 @@
       }
     },
     {
+      "id": "aggregation.nested",
+      "category": "aggregation",
+      "construct": "nested, reverse_nested; terms / metrics / cardinality inside",
+      "outcome": "supported",
+      "note": "Sub-aggregations run over the elements, each counting as one document; `reverse_nested` counts the root documents of a bucket's elements. `reverse_nested` with a `path` or sub-aggregations, `nested` under a bucket, and `top_hits` inside `nested` are refused.",
+      "verified": "live",
+      "es_body": {
+        "size": 0,
+        "aggs": {
+          "contacts": {
+            "nested": {
+              "path": "contacts"
+            },
+            "aggs": {
+              "roles": {
+                "terms": {
+                  "field": "contacts.role"
+                },
+                "aggs": {
+                  "docs": {
+                    "reverse_nested": {}
+                  },
+                  "owners": {
+                    "cardinality": {
+                      "field": "contacts.owner"
+                    }
+                  }
+                }
+              },
+              "people": {
+                "cardinality": {
+                  "field": "contacts.owner"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "aggregation.unsupported",
       "category": "aggregation",
-      "construct": "stats, top_hits, filter(s), range, significant_terms, nested, ...",
+      "construct": "stats, filter(s), range, significant_terms, ...",
       "outcome": "rejected",
       "note": "Any other aggregation type is refused by name.",
       "rejected_by": "client",
@@ -1530,8 +2031,8 @@
       "category": "sort",
       "construct": "sort with missing, mode, unmapped_type, nested",
       "outcome": "partial",
-      "note": "Field and order are applied.",
-      "divergence": "The other options are dropped: a document without the field sorts first, and a multi-valued field sorts by its first value.",
+      "note": "Field, order and `missing` (`_first` or `_last`, by default `_last` as in OpenSearch) are applied. `unmapped_type` needs nothing: hits without the field sort as missing.",
+      "divergence": "A custom `missing` value is refused; `mode` and `nested` are dropped, so a multi-valued field always sorts by its smallest value ascending and its largest descending (OpenSearch's default `mode`).",
       "verified": "exact",
       "es_body": {
         "query": {
@@ -1773,12 +2274,29 @@
       }
     },
     {
+      "id": "body_key.min_score",
+      "category": "body_key",
+      "construct": "min_score",
+      "outcome": "partial",
+      "note": "Hits scoring below `min_score` are dropped from the returned page.",
+      "divergence": "Applied by the client to each page: `hits.total` still counts them and a page can come back short.",
+      "verified": "live",
+      "es_body": {
+        "query": {
+          "match": {
+            "title": "w0000"
+          }
+        },
+        "min_score": 0.0001
+      }
+    },
+    {
       "id": "body_key.highlight",
       "category": "body_key",
       "construct": "highlight",
       "outcome": "partial",
-      "note": "Every listed field is highlighted with its own or the top-level tags.",
-      "divergence": "Other highlighter options (`number_of_fragments`, `fragment_size`, `type`, ...) are dropped; they change only the markup, never which documents match.",
+      "note": "Every listed field is highlighted with its own or the top-level tags. `number_of_fragments` (0 for whole values), `fragment_size` and `no_match_size` are applied by the client to the marked-up values.",
+      "divergence": "Fragments are cut around the first match of each value, on word boundaries, not by OpenSearch's sentence fragmenter. Other highlighter options (`type`, `order`, ...) are dropped; they change only the markup, never which documents match.",
       "verified": "live",
       "es_body": {
         "query": {
@@ -1864,26 +2382,6 @@
       }
     },
     {
-      "id": "body_key.min_score",
-      "category": "body_key",
-      "construct": "min_score",
-      "outcome": "partial",
-      "note": "Not sent to Kosha.",
-      "divergence": "Ignored without an error; hits below the threshold are returned.",
-      "verified": "exact",
-      "es_body": {
-        "query": {
-          "multi_match": {
-            "query": "w0000",
-            "fields": [
-              "*"
-            ]
-          }
-        },
-        "min_score": 50
-      }
-    },
-    {
       "id": "body_key.ignored",
       "category": "body_key",
       "construct": "suggest, rescore, script_fields, terminate_after, timeout, explain, profile, ...",
@@ -1926,8 +2424,8 @@
       "category": "index_api",
       "construct": "indices.create (with mappings)",
       "outcome": "partial",
-      "note": "Creates the namespace (`POST /v1/namespaces`); plain mapping types become the namespace schema.",
-      "divergence": "`settings` are ignored (no shards, replicas or refresh interval), and object, nested and multi-field mappings are left out of the schema. A text field's `analyzer` is passed through, and the server refuses a name it does not have (language analyzers, custom analyzers) with a 400.",
+      "note": "Creates the namespace (`POST /v1/namespaces`); plain mapping types become the namespace schema. A `keyword` multi-field (`fields: {keyword: {type: keyword}}`) is declared as `name.keyword`, and `field.keyword` in term, terms, sort and aggregations reads the parent's exact values. Custom analyzers in `settings.analysis` (standard, whitespace, keyword and `path_hierarchy` tokenizers; lowercase, stop and English stemming filters) and `english` become the field's analyzer chain; a term filter on a `path_hierarchy` field matches the path and everything below it.",
+      "divergence": "Other `settings` are ignored (no shards, replicas or refresh interval), non-keyword multi-field mappings are left out of the schema, and an `object` or `nested` mapping becomes a keyword field holding the JSON of its values, which `get_mapping` reports as `keyword`. An analyzer, tokenizer or token filter Kosha has no equivalent for is refused with a 400.",
       "verified": "live",
       "api": "indices.create"
     },
@@ -1945,7 +2443,7 @@
       "category": "index_api",
       "construct": "indices.get_mapping, indices.get",
       "outcome": "supported",
-      "note": "The schema's fields with ES types; a namespace without a schema has empty properties. Fields are never guessed.",
+      "note": "The schema's fields with ES types, keyword multi-fields under their parent's `fields` and non-default analyzers by name (a custom analyzer by its tokenizer, e.g. `path_hierarchy`); a namespace without a schema has empty properties. Fields are never guessed.",
       "verified": "live",
       "api": "indices.get_mapping"
     },
@@ -1962,7 +2460,7 @@
     {
       "id": "api.indices.put_mapping",
       "category": "index_api",
-      "construct": "indices.put_mapping, indices.put_settings",
+      "construct": "indices.put_mapping",
       "outcome": "partial",
       "note": "Not applied; warns (`KoshaCompatibilityWarning`) and returns `acknowledged: false`, or raises under `KOSHA_COMPAT_STRICT=1`.",
       "divergence": "The schema is unchanged. Set the schema when creating the namespace.",
@@ -1981,12 +2479,21 @@
     {
       "id": "api.indices.flush",
       "category": "index_api",
-      "construct": "indices.flush, indices.close",
-      "outcome": "partial",
-      "note": "`flush` persists buffered writes (one `/flush`); `close` is not applied: it warns and returns `acknowledged: false`.",
-      "divergence": "Kosha has no closed indices; use `indices.refresh` to make writes searchable.",
+      "construct": "indices.flush",
+      "outcome": "supported",
+      "note": "`flush` persists buffered writes (one `/flush`).",
       "verified": "live",
       "api": "indices.flush"
+    },
+    {
+      "id": "api.indices.open_close",
+      "category": "index_api",
+      "construct": "indices.open, indices.close, indices.put_settings",
+      "outcome": "partial",
+      "note": "Acknowledged no-ops, as apps call them around kNN re-initialisation. `put_settings` with `analysis` warns and returns `acknowledged: false`.",
+      "divergence": "A closed namespace stays searchable; Kosha has no shard, replica, refresh or kNN settings to change. Set analyzers at create.",
+      "verified": "live",
+      "api": "indices.close"
     },
     {
       "id": "api.indices.delete",
@@ -2011,8 +2518,8 @@
       "category": "index_api",
       "construct": "bulk / helpers.bulk",
       "outcome": "partial",
-      "note": "index, create and update (partial `doc` merge) actions.",
-      "divergence": "`delete` actions are not applied: each comes back as an item error with status 501.",
+      "note": "index, create and update actions; an update with `script`, `upsert`, `doc_as_upsert` or `scripted_upsert` runs on the server (#719), and an unsupported script is an item error with status 400 that writes nothing.",
+      "divergence": "`delete` actions are not applied: each comes back as an item error with status 501. Scripted updates are applied after the other actions of the request.",
       "verified": "live",
       "api": "bulk"
     },
@@ -2030,9 +2537,8 @@
       "id": "api.count",
       "category": "index_api",
       "construct": "count",
-      "outcome": "partial",
-      "note": "Counts the documents matching the query, exactly.",
-      "divergence": "Without a query (or with `match_all`) it counts 0, for the reason in the `match_all` row; pass `{\"query\": {\"bool\": {\"filter\": [{\"match_all\": {}}]}}}` to count every document.",
+      "outcome": "supported",
+      "note": "Counts the documents matching the query, exactly; every document without one.",
       "verified": "live",
       "api": "count"
     },
@@ -2057,10 +2563,10 @@
     {
       "id": "api.update",
       "category": "index_api",
-      "construct": "update (doc)",
+      "construct": "update (doc, script, upsert, scripted_upsert)",
       "outcome": "partial",
-      "note": "Merges the partial `doc` into the stored document.",
-      "divergence": "`script`, `upsert` and `doc_as_upsert` are not interpreted.",
+      "note": "Merges a partial `doc`, or runs the script on the server, atomically per request (#719): array add/remove/de-duplicate, `if`/`else`, `ctx.op = 'noop'` (nothing is written), string methods, merging objects from `params`, `upsert`, `scripted_upsert` and `doc_as_upsert`.",
+      "divergence": "Scripts are a sandboxed Painless subset: a construct outside it (other classes and methods, `try`, `instanceof`, stored scripts) is refused with a 400 naming it, and nothing is written. `ctx.op = 'delete'` is refused. `_version` is not tracked.",
       "verified": "live",
       "api": "update"
     },
@@ -2078,18 +2584,18 @@
       "category": "index_api",
       "construct": "update_by_query, tasks.get",
       "outcome": "partial",
-      "note": "Runs synchronously, or as a task polled with `tasks.get`.",
-      "divergence": "Only simple assignments (`ctx._source.f = 'v'` or another field) and `params.<map>[_did]` lookups are understood; other Painless is refused. Tasks live in the client process.",
+      "note": "The script runs on the server per document, in batches of 1,000 written all-or-nothing; runs synchronously, or as a task polled with `tasks.get`.",
+      "divergence": "The same Painless subset as `update`. `wait_for_completion=false` runs the update before answering; the task result is kept in memory on the writer and lost on restart.",
       "verified": "live",
       "api": "update_by_query"
     },
     {
       "id": "api.scroll",
       "category": "index_api",
-      "construct": "scroll, clear_scroll",
-      "outcome": "rejected",
-      "note": "`scroll` raises NotImplementedError; walk results with `search_after` (or from / size). `clear_scroll` is a no-op.",
-      "rejected_by": "client",
+      "construct": "scroll, clear_scroll, create_pit, delete_pit, delete_all_pits",
+      "outcome": "partial",
+      "note": "Scroll and point-in-time ids carry their cursor, so they work on any server until their keep-alive (at most 1d) runs out.",
+      "divergence": "Not a snapshot: later pages see writes made since the cursor opened. `clear_scroll` and `delete_pit` cannot revoke an id before it expires.",
       "verified": "live",
       "api": "scroll"
     },

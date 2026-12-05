@@ -170,9 +170,14 @@ fn keys_invites_and_sso(store: &dyn IdentityStore) {
 
     // SSO config: admin settings, owner-only requirement, sealed secret kept.
     let settings = identity::SsoSettings {
+        protocol: identity::SsoProtocol::Oidc,
         issuer: "https://idp.example".into(),
         client_id: "client".into(),
         client_secret_sealed: Some("v1:sealed".into()),
+        sso_url: String::new(),
+        idp_certificates: Vec::new(),
+        sp_encryption_key_sealed: None,
+        sp_encryption_cert: None,
         allowed_domains: vec!["Example.com".into()],
         sso_required: false,
     };
@@ -184,7 +189,7 @@ fn keys_invites_and_sso(store: &dyn IdentityStore) {
     assert_eq!(config.client_secret_sealed, "v1:sealed");
     assert_eq!(config.allowed_domains, vec!["example.com".to_string()]);
 
-    // A just-in-time SSO member: a new account, address not verified.
+    // Unverified domain: JIT SSO sign-in is refused until ownership is proven (#546).
     let iss = "https://idp.example";
     let jit = ExternalIdentity {
         provider: format!("sso:{}", org.id),
@@ -192,6 +197,25 @@ fn keys_invites_and_sso(store: &dyn IdentityStore) {
         email: format!("kim-{}@example.com", unique()),
         display_name: "Kim".into(),
     };
+    assert!(matches!(
+        identity::sso_login(store, &org.id, iss, &jit, SsoIntent::SignIn),
+        Err(OrgError::Forbidden(_))
+    ));
+    let dom = identity::add_org_domain(store, &owner_actor, &org.id, "Example.com").unwrap();
+    assert!(dom.verified_at_ms.is_none());
+    assert!(dom
+        .verification_token
+        .starts_with(identity::DOMAIN_VERIFY_PREFIX));
+    // Still unverified -> still refused.
+    assert!(matches!(
+        identity::sso_login(store, &org.id, iss, &jit, SsoIntent::SignIn),
+        Err(OrgError::Forbidden(_))
+    ));
+    // Verify the domain -> now JIT succeeds.
+    let dom = identity::mark_domain_verified(store, &owner_actor, &org.id, "example.com").unwrap();
+    assert!(dom.verified_at_ms.is_some());
+
+    // A just-in-time SSO member: a new account, address not verified.
     let kim = identity::sso_login(store, &org.id, iss, &jit, SsoIntent::SignIn).unwrap();
     let kim_role = identity::user_orgs(store, &kim.id).unwrap();
     assert_eq!(kim_role[0].role, Role::ReadOnly);
@@ -306,9 +330,14 @@ fn sso_never_takes_over_existing_accounts(
         .0;
     identity::session_may_act_in(store, &kim_session_data, org_id).unwrap();
     let moved = identity::SsoSettings {
+        protocol: identity::SsoProtocol::Oidc,
         issuer: "https://attacker.example".into(),
         client_id: "client".into(),
         client_secret_sealed: None,
+        sso_url: String::new(),
+        idp_certificates: Vec::new(),
+        sp_encryption_key_sealed: None,
+        sp_encryption_cert: None,
         allowed_domains: vec!["example.com".into()],
         sso_required: true,
     };
@@ -344,6 +373,19 @@ fn sso_never_takes_over_existing_accounts(
         .unwrap()
         .is_none());
     assert!(identity::session_may_act_in(store, &data, org_id).is_err());
+
+    // SAML replay protection (#546): an assertion ID can only be used once.
+    let aid = format!("_assertion_{}", unique());
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 300_000;
+    identity::check_and_record_saml_replay(store, org_id, &aid, exp).unwrap();
+    assert!(matches!(
+        identity::check_and_record_saml_replay(store, org_id, &aid, exp),
+        Err(OrgError::Invalid(_))
+    ));
 }
 
 fn all(store: &dyn IdentityStore) {

@@ -1,0 +1,30 @@
+{
+  "name": "kosha",
+  "version": "0.1.0",
+  "description": "Add full-text (BM25), vector (kNN), and hybrid (RRF) search with Kosha Cloud MCP or self-hosted Kosha, index PDFs/DOCX, and wire Python/TypeScript/Go SDKs.",
+  "author": {
+    "name": "DecoverAI",
+    "email": "engineering@decoverai.com"
+  },
+  "homepage": "https://getkosha.dev",
+  "repository": "https://github.com/decover-tech/kosha",
+  "license": "Apache-2.0",
+  "keywords": [
+    "search",
+    "bm25",
+    "vector",
+    "hybrid-search",
+    "elasticsearch",
+    "opensearch",
+    "mcp",
+    "pdf",
+    "docx",
+    "kosha"
+  ],
+  "mcpServers": {
+    "kosha": {
+      "type": "http",
+      "url": "https://mcp.getkosha.dev/mcp"
+    }
+  }
+}

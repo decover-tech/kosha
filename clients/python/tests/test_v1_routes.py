@@ -39,11 +39,11 @@ def test_every_operation_uses_a_v1_path():
     paths = [path for _, path, _ in c._transport.calls]
     assert paths, "no requests made"
     for path in paths:
-        assert path.startswith("v1/"), path
+        assert path.startswith(("v1/", "opensearch/")), path
     assert "v1/namespaces/docs/documents" in paths
     assert "v1/namespaces/docs/replace" in paths
     assert "v1/namespaces/docs/search" in paths
-    assert "v1/namespaces/docs/delete" in paths
+    assert "opensearch/docs/_delete_by_query" in paths
     assert "v1/namespaces/docs/flush" in paths
     assert "v1/healthz" in paths
     # The namespace is in the path, not the body.
@@ -126,3 +126,16 @@ def test_a_current_servers_403_is_raised_not_sent_to_legacy():
     else:
         raise AssertionError("expected KoshaRequestError")
     assert [path for _, path, _ in c._transport.calls] == ["v1/namespaces/docs/replace"]
+
+
+def test_by_query_and_tasks_pass_through_to_the_server():
+    c = client()
+    script = {"source": "ctx._source.n += 1"}
+    c.update_by_query(index="a/b", body={"script": script}, wait_for_completion=False)
+    c.tasks.get(task_id="kosha:1")
+    c.delete_by_query(index="docs", body={"query": {"match_all": {}}}, refresh=True)
+    assert c._transport.calls == [
+        ("POST", "opensearch/a%2Fb/_update_by_query?wait_for_completion=false", {"script": script}),
+        ("GET", "opensearch/_tasks/kosha%3A1", None),
+        ("POST", "opensearch/docs/_delete_by_query?refresh=true", {"query": {"match_all": {}}}),
+    ]

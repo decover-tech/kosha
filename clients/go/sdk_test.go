@@ -258,3 +258,105 @@ func TestDeclaredIntegerKeepsInt64Precision(t *testing.T) {
 		t.Fatalf("filter %v", got)
 	}
 }
+
+func TestSearchOperatorAndHighlightTags(t *testing.T) {
+	tags := [2]string{"<mark>", "</mark>"}
+	b, err := SearchBody("what does the user prefer?", SearchOptions{Operator: OperatorOr, Highlight: []string{"body"}, HighlightTags: &tags})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b["operator"] != OperatorOr {
+		t.Fatalf("operator: %v", b)
+	}
+	h := b["highlight"].(map[string]any)
+	if got := h["pre_tags"].([]string)[0] + h["post_tags"].([]string)[0]; got != "<mark></mark>" {
+		t.Fatalf("tags: %v", h)
+	}
+	if b, _ := SearchBody("x", SearchOptions{}); b["operator"] != nil {
+		t.Fatalf("no operator by default: %v", b)
+	}
+	if _, err := SearchBody("x", SearchOptions{Operator: "any"}); err == nil {
+		t.Fatal("bad operator accepted")
+	}
+	if _, err := SearchBody("x", SearchOptions{HighlightTags: &tags}); err == nil {
+		t.Fatal("HighlightTags without Highlight accepted")
+	}
+	s := NaturalLanguageSchema()
+	if (*s.DefaultAnalyzer)[2] != "stem" || *s.DefaultOperator != "or" {
+		t.Fatalf("schema: %+v", s)
+	}
+}
+
+func TestWhoAmIAndEmbeddingModels(t *testing.T) {
+	ctx := context.Background()
+	c, calls := sdkServer(t, func(path string, _ map[string]any) (int, any) {
+		if path == "/v1/whoami" {
+			return 200, map[string]any{"tenant": "acme", "key": map[string]any{"masked": "sk-abc…wxyz"}}
+		}
+		return 200, map[string]any{"models": []any{map[string]any{"model": "*", "provider": "mock"}}}
+	})
+	who, err := c.WhoAmI(ctx)
+	if err != nil || *who.Tenant != "acme" || *who.Key.Masked != "sk-abc…wxyz" {
+		t.Fatalf("whoami: %+v %v", who, err)
+	}
+	models, err := c.ListEmbeddingModels(ctx)
+	if err != nil || *(*models.Models)[0].Provider != "mock" {
+		t.Fatalf("models: %+v %v", models, err)
+	}
+	if (*calls)[0].Path != "/v1/whoami" || (*calls)[1].Path != "/v1/embedding-models" {
+		t.Fatalf("calls: %+v", *calls)
+	}
+}
+
+func TestSetShardsThenWrite(t *testing.T) {
+	ctx := context.Background()
+	written := 0
+	c, calls := sdkServer(t, func(path string, body map[string]any) (int, any) {
+		switch path {
+		case "/v1/namespaces/big/shards":
+			return 200, map[string]any{"namespace": "big", "shards": body["shards"], "changed": true}
+		case "/v1/namespaces/big/documents":
+			written++
+			return 200, map[string]any{"indexed_count": 1}
+		default:
+			return 404, map[string]any{"code": "not_found", "error": "unexpected path"}
+		}
+	})
+	resp, err := c.SetShards(ctx, "big", 8)
+	if err != nil || *resp.Shards != 8 || !*resp.Changed {
+		t.Fatalf("SetShards: %+v %v", resp, err)
+	}
+	if _, err := c.Namespace("big").Upsert(ctx, []Doc{{"id": "1", "body": "hello"}}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if written != 1 || (*calls)[0].Path != "/v1/namespaces/big/shards" {
+		t.Fatalf("written=%d calls=%+v", written, *calls)
+	}
+	if _, err := c.SetShards(ctx, "big", 0); err == nil {
+		t.Fatal("expected config error for shards=0")
+	}
+}
+
+func TestSetShardsOnNonemptyIs400(t *testing.T) {
+	ctx := context.Background()
+	nonEmpty := false
+	c, _ := sdkServer(t, func(path string, _ map[string]any) (int, any) {
+		if path == "/v1/namespaces/used/documents" {
+			nonEmpty = true
+			return 200, map[string]any{"indexed_count": 1}
+		}
+		if path == "/v1/namespaces/used/shards" && nonEmpty {
+			return 400, map[string]any{"code": "invalid_argument", "error": "cannot shard non-empty namespace"}
+		}
+		return 200, map[string]any{"namespace": "used", "shards": 4, "changed": true}
+	})
+	ns := c.Namespace("used")
+	if _, err := ns.Upsert(ctx, []Doc{{"id": "1", "body": "x"}}); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	_, err := ns.SetShards(ctx, 4)
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != 400 {
+		t.Fatalf("expected 400 Error, got %v", err)
+	}
+}

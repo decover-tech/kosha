@@ -63,6 +63,7 @@ fn candidate(segment: &str, version: u64) -> Manifest {
         wal_checkpoint: 1,
         wal_origin: Some(segment.into()),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         branch: None,
         schema: None,
         retired: Default::default(),
@@ -70,6 +71,7 @@ fn candidate(segment: &str, version: u64) -> Manifest {
         tombstones: [(SegmentId(segment.into()), (0..256).collect())]
             .into_iter()
             .collect(),
+        ..Default::default()
     }
 }
 
@@ -184,6 +186,7 @@ fn postgres_round_trips_retirement_records_and_gc_prunes_them_by_cas() {
         deletion_generation: None,
         retired_at_ms: 1_700_000_000_000,
         retired_in_version: 2,
+        held_by_branch: false,
     }];
     store
         .compare_and_swap_manifest(&ns, 1, compacted.clone())
@@ -502,6 +505,8 @@ const MIGRATED_TABLES: &[&str] = &[
     // 007_billing
     "billing_accounts",
     "billing_invoices",
+    // 015_ingest_placement
+    "ingest_members",
 ];
 
 /// The migrations came from separate branches (#426): booting twice on

@@ -368,6 +368,10 @@ pub struct EmbedderRegistry {
     /// Embedders registered up front (tests), by model id. Consulted
     /// before the providers.
     fixed: HashMap<String, Arc<dyn Embedder>>,
+    /// `KOSHA_EMBEDDING_MODELS`: the models this deployment offers. Set, it
+    /// is what `GET /v1/embedding-models` lists and what a schema may
+    /// declare; unset, any model an enabled provider can serve is accepted.
+    catalog: Option<Vec<ModelInfo>>,
     /// One slot per key: a load holds only its own slot's lock, so loads of
     /// one model are not duplicated and do not block other models.
     built: Mutex<HashMap<BuiltKey, BuiltSlot>>,
@@ -426,7 +430,123 @@ impl EmbedderRegistry {
                 other => eprintln!("kosha: unknown embedding provider {other:?} ignored"),
             }
         }
+        if let Some(raw) = get("KOSHA_EMBEDDING_MODELS").filter(|raw| !raw.trim().is_empty()) {
+            match serde_json::from_str::<Vec<ModelInfo>>(&raw) {
+                Ok(models) => registry.catalog = Some(models),
+                Err(err) => eprintln!("kosha: KOSHA_EMBEDDING_MODELS ignored: {err}"),
+            }
+        }
         registry
+    }
+
+    /// The provider that serves `spec`: the named one, else `http`, else
+    /// `mock`, as [`Self::get`] picks.
+    fn provider_for(&self, spec: &EmbeddingSpec) -> Option<String> {
+        match spec.provider.as_deref().map(str::to_ascii_lowercase) {
+            Some(p) => Some(p),
+            None if self.http.is_some() => Some(PROVIDER_HTTP.to_string()),
+            None if self.mock => Some(PROVIDER_MOCK.to_string()),
+            None => None,
+        }
+    }
+
+    fn provider_enabled(&self, provider: &str) -> bool {
+        match provider {
+            PROVIDER_MOCK => self.mock,
+            PROVIDER_HTTP => self.http.is_some(),
+            #[cfg(feature = "onnx")]
+            PROVIDER_ONNX => !self.onnx.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// The models a schema may declare (`GET /v1/embedding-models`, #692).
+    /// `model: "*"` means the provider serves any model id (the HTTP
+    /// provider forwards it; mock embeds anything).
+    pub fn models(&self) -> Vec<ModelInfo> {
+        if let Some(catalog) = &self.catalog {
+            return catalog
+                .iter()
+                .filter(|m| self.provider_enabled(&m.provider))
+                .cloned()
+                .collect();
+        }
+        let mut models = Vec::new();
+        #[cfg(feature = "onnx")]
+        {
+            let mut names: Vec<&String> = self.onnx.keys().collect();
+            names.sort();
+            models.extend(
+                names
+                    .into_iter()
+                    .map(|name| ModelInfo::any(name, PROVIDER_ONNX)),
+            );
+        }
+        if self.http.is_some() {
+            models.push(ModelInfo::any("*", PROVIDER_HTTP));
+        }
+        if self.mock {
+            models.push(ModelInfo::any("*", PROVIDER_MOCK));
+        }
+        models
+    }
+
+    /// Whether `spec` can be served here, without loading a model: what
+    /// namespace creation and schema updates check, so an unservable
+    /// declaration is a 400 then rather than a 501 on the first write.
+    pub fn check(&self, spec: &EmbeddingSpec) -> Result<(), String> {
+        if self.fixed.contains_key(&spec.model) {
+            return Ok(());
+        }
+        let unavailable = |why: String| {
+            let available: Vec<String> = self.models().iter().map(ModelInfo::label).collect();
+            format!(
+                "{why}; available models: [{}] (GET /v1/embedding-models)",
+                available.join(", ")
+            )
+        };
+        let Some(provider) = self.provider_for(spec) else {
+            return Err(unavailable(format!(
+                "embedding model {} needs a provider, and this server has none enabled",
+                spec.model
+            )));
+        };
+        if !self.provider_enabled(&provider) {
+            return Err(unavailable(format!(
+                "embedding model {} needs provider {provider:?}, which is not enabled",
+                spec.model
+            )));
+        }
+        #[cfg(feature = "onnx")]
+        if provider == PROVIDER_ONNX && !self.onnx.contains_key(&spec.model) {
+            return Err(unavailable(format!(
+                "embedding model {} is not a configured onnx model",
+                spec.model
+            )));
+        }
+        if let Some(catalog) = &self.catalog {
+            let entry = catalog
+                .iter()
+                .find(|m| m.provider == provider && (m.model == spec.model || m.model == "*"));
+            match entry {
+                None => {
+                    return Err(unavailable(format!(
+                        "embedding model {} (provider {provider:?}) is not offered here",
+                        spec.model
+                    )))
+                }
+                Some(m) if m.dims.is_some_and(|dims| dims != spec.dims) => {
+                    return Err(unavailable(format!(
+                        "embedding model {} has {} dimensions, schema declares {}",
+                        spec.model,
+                        m.dims.unwrap_or_default(),
+                        spec.dims
+                    )))
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// A registry with only the `mock` provider enabled.
@@ -548,6 +668,41 @@ fn not_enabled(spec: &EmbeddingSpec, provider: &str) -> EmbedError {
          (KOSHA_EMBEDDING_PROVIDERS)",
         spec.model
     ))
+}
+
+/// One `GET /v1/embedding-models` entry, and one `KOSHA_EMBEDDING_MODELS`
+/// element: `{"model", "provider", "dims"?, "distance_metric"?}`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModelInfo {
+    pub model: String,
+    pub provider: String,
+    /// `None`: the provider takes the schema's `dims`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dims: Option<u32>,
+    #[serde(default = "cosine")]
+    pub distance_metric: String,
+}
+
+fn cosine() -> String {
+    "cosine".into()
+}
+
+impl ModelInfo {
+    fn any(model: &str, provider: &str) -> Self {
+        Self {
+            model: model.into(),
+            provider: provider.into(),
+            dims: None,
+            distance_metric: cosine(),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self.dims {
+            Some(dims) => format!("{}/{} ({dims} dims)", self.provider, self.model),
+            None => format!("{}/{}", self.provider, self.model),
+        }
+    }
 }
 
 /// A field value that is a vector already, rather than text to embed:

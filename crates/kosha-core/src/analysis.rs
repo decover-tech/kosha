@@ -34,6 +34,72 @@ pub const ENGLISH_STOPWORDS: &[&str] = &[
     "they", "this", "to", "was", "will", "with",
 ];
 
+/// Languages the `stem_<language>` filter (and the `<language>` analyzer
+/// shorthand) accepts: every Snowball stemmer `rust-stemmers` ships.
+pub const STEM_LANGUAGES: &[&str] = &[
+    "arabic",
+    "danish",
+    "dutch",
+    "english",
+    "finnish",
+    "french",
+    "german",
+    "greek",
+    "hungarian",
+    "italian",
+    "norwegian",
+    "portuguese",
+    "romanian",
+    "russian",
+    "spanish",
+    "swedish",
+    "tamil",
+    "turkish",
+];
+
+/// The built-in stopword list for `language`, or `None` for a language
+/// without one (`tamil`) or an unknown name.
+pub fn stopwords_for(language: &str) -> Option<&'static [&'static str]> {
+    use crate::stopwords as sw;
+    Some(match language {
+        "english" => ENGLISH_STOPWORDS,
+        "arabic" => sw::ARABIC,
+        "danish" => sw::DANISH,
+        "dutch" => sw::DUTCH,
+        "finnish" => sw::FINNISH,
+        "french" => sw::FRENCH,
+        "german" => sw::GERMAN,
+        "greek" => sw::GREEK,
+        "hungarian" => sw::HUNGARIAN,
+        "italian" => sw::ITALIAN,
+        "norwegian" => sw::NORWEGIAN,
+        "portuguese" => sw::PORTUGUESE,
+        "romanian" => sw::ROMANIAN,
+        "russian" => sw::RUSSIAN,
+        "spanish" => sw::SPANISH,
+        "swedish" => sw::SWEDISH,
+        "turkish" => sw::TURKISH,
+        _ => return None,
+    })
+}
+
+fn stop_filter(language: &str, custom: Option<&[String]>) -> TokenFilterSpec {
+    TokenFilterSpec::Stop {
+        words: match custom {
+            Some(words) => words.to_vec(),
+            None => stopwords_for(language)
+                .unwrap_or_default()
+                .iter()
+                .map(|w| w.to_string())
+                .collect(),
+        },
+    }
+}
+
+fn stem_language(name: &str) -> Option<&'static str> {
+    STEM_LANGUAGES.iter().copied().find(|l| *l == name)
+}
+
 /// The legacy `standard` tokenizer: split on whitespace, trim ASCII
 /// punctuation from each word's edges. Every segment written before
 /// analyzers were versioned used it.
@@ -56,6 +122,15 @@ pub enum TokenizerKind {
     Whitespace,
     /// The whole value is one token, untouched.
     Keyword,
+    /// Every `/`-delimited prefix of the value, all at position 0
+    /// (`/a/b/c` → `/a`, `/a/b`, `/a/b/c`): Lucene's `path_hierarchy`.
+    #[serde(rename = "path_hierarchy")]
+    PathHierarchy,
+    /// UAX #29 words, with each run of Han, Hiragana, Katakana or Hangul
+    /// split into overlapping bigrams (a lone character is a unigram), like
+    /// Lucene's `CJKBigramFilter` (#814). Dictionary-free, so it needs no
+    /// per-language data.
+    Cjk,
 }
 
 /// One token filter, applied in order after the tokenizer.
@@ -68,8 +143,15 @@ pub enum TokenFilterSpec {
     /// a phrase query keeps the gap (Lucene's position-increment
     /// semantics) and a phrase spanning a removed stopword still matches.
     Stop { words: Vec<String> },
-    /// Snowball stemmer (`rust-stemmers`). Only `english` exists today.
+    /// Snowball stemmer (`rust-stemmers`), one of [`STEM_LANGUAGES`].
     Stem { language: String },
+    /// Fold letters with diacritics and ligatures to their ASCII form
+    /// (`café` to `cafe`, `straße` to `strasse`), like Lucene's
+    /// `ASCIIFoldingFilter`. Characters with no ASCII form are kept.
+    AsciiFolding,
+    /// Drop tokens longer than `max` characters (#820), like Lucene's
+    /// `max_token_length`. A dropped token still consumes a position.
+    Length { max: u32 },
 }
 
 /// A fully resolved analysis chain: everything needed to reproduce a
@@ -109,9 +191,11 @@ impl AnalyzerSpec {
 
     /// Resolve a schema `analyzer` list: the first name picks the analyzer
     /// (`standard`, `standard@1`, `standard@2`, `keyword`, `lowercase`,
-    /// `whitespace`), every later name appends a filter (`lowercase`,
-    /// `stop`, `stem`). An empty list is `standard`. `stopwords`, when
-    /// given, replaces the built-in English list for `stop`.
+    /// `whitespace`, `cjk`, or a language from [`STEM_LANGUAGES`]: `standard@2`,
+    /// `lowercase`, that language's stopwords and stemmer), every later
+    /// name appends a filter (`lowercase`, `asciifolding`, `stop`, `stem`,
+    /// `stop_<language>`, `stem_<language>`). An empty list is `standard`.
+    /// `stopwords`, when given, replaces the built-in list for `stop`.
     pub fn resolve(names: &[String], stopwords: Option<&[String]>) -> Result<Self, String> {
         // Proto `repeated` fields cannot be absent, only empty.
         let stopwords = stopwords.filter(|words| !words.is_empty());
@@ -131,36 +215,82 @@ impl AnalyzerSpec {
                 version: 0,
                 filters: vec![TokenFilterSpec::Lowercase],
             },
+            Some("path_hierarchy") => Self {
+                tokenizer: TokenizerKind::PathHierarchy,
+                version: 0,
+                filters: Vec::new(),
+            },
+            // CJK bigrams, other scripts as `standard@2` words; lowercased.
+            Some("cjk") => Self {
+                tokenizer: TokenizerKind::Cjk,
+                version: 0,
+                filters: vec![TokenFilterSpec::Lowercase],
+            },
             // Whitespace split, case and punctuation preserved.
             Some("whitespace") => Self {
                 tokenizer: TokenizerKind::Whitespace,
                 version: 0,
                 filters: Vec::new(),
             },
+            // Elasticsearch's language analyzers: Unicode words, lowercase,
+            // the language's stopwords (where one ships), its stemmer.
+            Some(name) if stem_language(name).is_some() => {
+                let mut spec = Self::standard(STANDARD_TOKENIZER_V2);
+                if stopwords.is_some() || stopwords_for(name).is_some() {
+                    spec.filters.push(stop_filter(name, stopwords));
+                }
+                spec.filters.push(TokenFilterSpec::Stem {
+                    language: name.into(),
+                });
+                spec
+            }
             Some(other) => {
                 return Err(format!(
                     "unknown analyzer {other:?}; expected one of standard, standard@1, \
-                     standard@2, keyword, lowercase, whitespace"
+                     standard@2, keyword, lowercase, whitespace, path_hierarchy, cjk, or a language ({})",
+                    STEM_LANGUAGES.join(", ")
                 ))
             }
         };
         for name in names {
             let filter = match name {
                 "lowercase" => TokenFilterSpec::Lowercase,
-                "stop" => TokenFilterSpec::Stop {
-                    words: match stopwords {
-                        Some(words) => words.to_vec(),
-                        None => ENGLISH_STOPWORDS.iter().map(|w| w.to_string()).collect(),
-                    },
-                },
-                "stem" | "stem_english" => TokenFilterSpec::Stem {
+                "asciifolding" => TokenFilterSpec::AsciiFolding,
+                "stop" => stop_filter("english", stopwords),
+                "stem" => TokenFilterSpec::Stem {
                     language: "english".into(),
                 },
-                other => {
-                    return Err(format!(
-                        "unknown token filter {other:?}; expected lowercase, stop or stem"
-                    ))
-                }
+                other => match other.split_once('_') {
+                    Some(("stem", language)) if stem_language(language).is_some() => {
+                        TokenFilterSpec::Stem {
+                            language: language.into(),
+                        }
+                    }
+                    Some(("stop", language))
+                        if stem_language(language).is_some()
+                            && (stopwords.is_some() || stopwords_for(language).is_some()) =>
+                    {
+                        stop_filter(language, stopwords)
+                    }
+                    _ => match other.strip_prefix("max_token_length:") {
+                        Some(n) => match n.trim().parse::<u32>() {
+                            Ok(max @ 1..=65535) => TokenFilterSpec::Length { max },
+                            _ => {
+                                return Err(format!(
+                                    "{other:?}: max_token_length must be an integer from 1 to 65535"
+                                ))
+                            }
+                        },
+                        None => {
+                            return Err(format!(
+                            "unknown token filter {other:?}; expected lowercase, asciifolding, stop, stem, \
+                             stem_<language>, stop_<language> or max_token_length:N (languages: {}; no built-in \
+                             stopword list for tamil)",
+                            STEM_LANGUAGES.join(", ")
+                        ))
+                        }
+                    },
+                },
             };
             spec.filters.push(filter);
         }
@@ -178,7 +308,8 @@ impl AnalyzerSpec {
 
 /// Proto `NamespaceSchema`. Kosha is otherwise schemaless (clients send
 /// typed fields with every document), so only the analysis and embedding
-/// settings are honored; the other members are accepted and stored.
+/// settings and `indexed: false` (a store-only field, #727) are honored;
+/// the other members are accepted and stored.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NamespaceSchema {
     #[serde(default)]
@@ -192,6 +323,43 @@ pub struct NamespaceSchema {
     /// Stopword override for `default_analyzer`'s `stop` filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_stopwords: Option<Vec<String>>,
+    /// Kosha extension: how `query_text` terms combine when a search names
+    /// no `operator`. `None` keeps strict AND; `Some(Or)` makes the
+    /// namespace match-any for natural-language questions (BM25 still
+    /// ranks documents matching more terms higher).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_operator: Option<crate::QueryOperator>,
+    /// Set on schemas written by a server that honours `indexed: false`
+    /// (#727). Schemas stored earlier carry `indexed: false` as the proto
+    /// default on every field that left it out, and those fields were
+    /// indexed regardless, so without this marker `indexed` is ignored.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub honours_indexed: bool,
+    /// Namespace pinning (G31, #808): dedicated query replicas that keep
+    /// the namespace fully warm. `None` = served by the shared pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinning: Option<Pinning>,
+    /// Kosha extension (#823): refuse writes and deletes with 403 while
+    /// reads keep working, e.g. to freeze a namespace during a migration.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
+    /// Locked vector field dimensions (sharding v2 P1-5): maps field name to
+    /// its established flat vector dimension so concurrent first writes across
+    /// distinct shards cannot disagree on dimensions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vector_dims: BTreeMap<String, u32>,
+}
+
+/// Most pinned replicas one namespace may reserve.
+pub const MAX_PINNED_REPLICAS: u32 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pinning {
+    pub replicas: u32,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -278,6 +446,14 @@ impl NamespaceSchema {
         self.fields.get(field)?.embedding.as_ref()
     }
 
+    /// Locked vector dimension for `field`, from `vector_dims` or `embedding.dims`.
+    pub fn vector_dim_for(&self, field: &str) -> Option<u32> {
+        self.vector_dims
+            .get(field)
+            .copied()
+            .or_else(|| self.embedding_for(field).map(|spec| spec.dims))
+    }
+
     /// Check every field's `embedding` (#209).
     pub fn validate_embeddings(&self) -> Result<(), String> {
         for (name, spec) in self.embedded_fields() {
@@ -289,6 +465,16 @@ impl NamespaceSchema {
 
     /// Resolve every analyzer name now, so a bad schema is rejected when
     /// it is set rather than when a segment is written.
+    /// Whether `name` is a store-only field (`indexed: false` on a schema
+    /// that [honours it](Self::honours_indexed)).
+    pub fn store_only(&self, name: &str) -> bool {
+        self.honours_indexed
+            && self
+                .fields
+                .get(name)
+                .is_some_and(|f| f.indexed == Some(false))
+    }
+
     pub fn resolve(&self) -> Result<AnalysisConfig, String> {
         self.validate_embeddings()?;
         let default =
@@ -307,10 +493,17 @@ impl NamespaceSchema {
             .embedded_fields()
             .map(|(name, spec)| (name.clone(), spec.model.clone()))
             .collect();
+        let unindexed = self
+            .fields
+            .iter()
+            .filter(|(name, _)| self.store_only(name))
+            .map(|(name, _)| name.clone())
+            .collect();
         Ok(AnalysisConfig {
             default,
             fields,
             embedding_models,
+            unindexed,
         })
     }
 }
@@ -326,6 +519,24 @@ pub struct AnalysisConfig {
     /// (#209). The segment writer records the model in each such column's
     /// [`crate::VectorFieldMeta::embedding_model`].
     pub embedding_models: BTreeMap<String, String>,
+    /// Store-only fields (`indexed: false`, #727): kept in the doc store,
+    /// with no postings, filter column, bloom entry or vector index.
+    pub unindexed: std::collections::BTreeSet<String>,
+}
+
+/// Whether `name` is store-only given the store-only fields `unindexed`:
+/// one of them, its `x.keyword` / `x.raw` view, or a dotted path inside a
+/// store-only nested container (#206).
+pub fn is_store_only_path(unindexed: &std::collections::BTreeSet<String>, name: &str) -> bool {
+    if unindexed.is_empty() {
+        return false;
+    }
+    let base = crate::base_field_name(name);
+    unindexed.contains(name)
+        || unindexed.contains(base)
+        || base
+            .match_indices('.')
+            .any(|(at, _)| unindexed.contains(&base[..at]))
 }
 
 impl Default for AnalysisConfig {
@@ -334,11 +545,18 @@ impl Default for AnalysisConfig {
             default: AnalyzerSpec::legacy(),
             fields: BTreeMap::new(),
             embedding_models: BTreeMap::new(),
+            unindexed: Default::default(),
         }
     }
 }
 
 impl AnalysisConfig {
+    /// Whether values of `name` are indexed. A `x.keyword` / `x.raw` view
+    /// of a store-only `x` is store-only too.
+    pub fn is_indexed(&self, name: &str) -> bool {
+        !is_store_only_path(&self.unindexed, name)
+    }
+
     /// The chain for a `Text` field called `name`.
     pub fn spec_for(&self, name: &str) -> &AnalyzerSpec {
         self.fields.get(name).unwrap_or(&self.default)
@@ -392,6 +610,19 @@ pub fn segment_query_chains(analysis: Option<&SegmentAnalysis>) -> Vec<AnalyzerS
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paths_inside_a_store_only_container_are_store_only() {
+        let config = AnalysisConfig {
+            unindexed: ["metadata".to_string()].into(),
+            ..AnalysisConfig::default()
+        };
+        assert!(!config.is_indexed("metadata"));
+        assert!(!config.is_indexed("metadata.key"));
+        assert!(!config.is_indexed("metadata.a.b.keyword"));
+        assert!(config.is_indexed("metadatax.key"));
+        assert!(config.is_indexed("body"));
+    }
+
     use super::*;
 
     fn names(v: &[&str]) -> Vec<String> {
@@ -472,6 +703,21 @@ mod tests {
             let schema: NamespaceSchema = serde_json::from_str(&json).unwrap();
             assert!(schema.resolve().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn asciifolding_resolves_and_round_trips() {
+        let names: Vec<String> = ["standard@2", "lowercase", "asciifolding", "stop"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let spec = AnalyzerSpec::resolve(&names, None).unwrap();
+        assert!(spec.filters.contains(&TokenFilterSpec::AsciiFolding));
+        let json = serde_json::to_string(&spec).unwrap();
+        assert!(json.contains(r#"{"type":"asciifolding"}"#), "{json}");
+        assert_eq!(serde_json::from_str::<AnalyzerSpec>(&json).unwrap(), spec);
+        let err = AnalyzerSpec::resolve(&["standard".into(), "ascii".into()], None).unwrap_err();
+        assert!(err.contains("asciifolding"), "{err}");
     }
 
     #[test]

@@ -260,3 +260,16 @@ def test_per_page_writes_page_one_last(tmp_path):
     ingest(c, "docs", tmp_path, per_page=True)
     (write,) = [b for _, p, b in t.calls if p.endswith("/documents")]
     assert [d["id"].rsplit("_", 1)[1] for d in write["documents"]] == ["p2", "p2", "p1", "p1"]
+
+
+def test_ingest_accepts_the_native_client(tmp_path):
+    from kosha_client import AsyncKosha, Kosha, KoshaConfigError
+
+    (tmp_path / "a.txt").write_text("hello")
+    k = Kosha("http://kosha.test", api_key="k")
+    k._t = t = FakeTransport()
+    assert ingest(k, "docs", tmp_path).indexed == 1
+    assert t.calls[-1][1] == "v1/namespaces/docs/flush"
+    for bad in (object(), AsyncKosha("http://kosha.test", api_key="k")):
+        with pytest.raises(KoshaConfigError, match="Kosha"):
+            ingest(bad, "docs", tmp_path)

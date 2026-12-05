@@ -309,7 +309,11 @@ jobs:
   deploy-staging:
     name: Deploy to EKS (staging)
     needs: merge
-    if: github.ref == 'refs/heads/main'
+    # always(): build-arm64 is skipped on pushes to main, and a job whose
+    # `if` has no status function gets an implicit success(), which is false
+    # when any upstream job (not just `merge`) was skipped. Without it this
+    # job was silently skipped on every push to main.
+    if: always() && needs.merge.result == 'success' && github.ref == 'refs/heads/main'
     runs-on: nonprod-runner-kosha
     environment: staging
     permissions:
@@ -324,20 +328,21 @@ jobs:
           aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
           database_url: ${{ secrets.KOSHA_DATABASE_URL }}
           kosha_api_key: ${{ secrets.KOSHA_API_KEY }}
+          kosha_internal_api_key: ${{ secrets.KOSHA_INTERNAL_API_KEY }}
+          kosha_admin_api_key: ${{ secrets.KOSHA_ADMIN_API_KEY }}
           eks_cluster_name: ${{ secrets.EKS_CLUSTER_NAME }}
           s3_bucket: ${{ secrets.KOSHA_S3_BUCKET }}
           s3_prefix: ${{ secrets.KOSHA_S3_PREFIX }}
           irsa_role_arn: ${{ secrets.KOSHA_IRSA_ROLE_ARN }}
           aws_region: ${{ secrets.KOSHA_AWS_REGION }}
+          stripe_api_key: ${{ secrets.KOSHA_STRIPE_API_KEY }}
+          stripe_webhook_secret: ${{ secrets.KOSHA_STRIPE_WEBHOOK_SECRET }}
 
   deploy-production:
     name: Deploy to EKS (production)
     needs: merge
-    # Temporarily disabled — staging deploy is still being validated end to
-    # end, and production doesn't have its own AWS role/EKS access (or its
-    # own ARC runner — prod-runner-kosha doesn't exist yet) set up yet.
-    # Restore `startsWith(github.ref, 'refs/tags/v')` once that's done.
-    if: false
+    # always(): see deploy-staging.
+    if: always() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v')
     runs-on: prod-runner-kosha
     environment: production
     permissions:
@@ -348,19 +353,103 @@ jobs:
       - uses: ./.github/actions/deploy-eks
         with:
           environment: production
+          # The Decover backend cell (namespace kosha). k8s/saas would replace
+          # its Deployments in the same namespace; see deploy-eks.
+          overlay: prod
           image_tag: ${{ github.ref_name }}
           aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
           database_url: ${{ secrets.KOSHA_DATABASE_URL }}
           kosha_api_key: ${{ secrets.KOSHA_API_KEY }}
+          kosha_internal_api_key: ${{ secrets.KOSHA_INTERNAL_API_KEY }}
+          kosha_admin_api_key: ${{ secrets.KOSHA_ADMIN_API_KEY }}
+          eks_cluster_name: ${{ secrets.EKS_CLUSTER_NAME }}
+          s3_bucket: ${{ secrets.KOSHA_S3_BUCKET }}
+          s3_prefix: ${{ secrets.KOSHA_S3_PREFIX }}
+          irsa_role_arn: ${{ secrets.KOSHA_IRSA_ROLE_ARN }}
+          aws_region: ${{ secrets.KOSHA_AWS_REGION }}
+          stripe_api_key: ${{ secrets.KOSHA_STRIPE_API_KEY }}
+          stripe_webhook_secret: ${{ secrets.KOSHA_STRIPE_WEBHOOK_SECRET }}
+          console_secret_key: ${{ secrets.KOSHA_CONSOLE_SECRET_KEY }}
+          kms_key_id: ${{ secrets.KOSHA_S3_SSE_KMS_KEY_ID }}
+          api_acm_cert_arn: ${{ secrets.KOSHA_API_ACM_CERT_ARN }}
+          api_host: ${{ secrets.KOSHA_API_HOST }}
+
+  # The public SaaS cell (getkosha.dev, namespace kosha-saas) tracks releases
+  # too: every v* tag deploys both prod cells, from their own GitHub
+  # environments (production / production-saas), so neither ever runs a
+  # build that was not released.
+  deploy-production-saas:
+    name: Deploy to EKS (production, SaaS cell)
+    needs: merge
+    # always(): see deploy-staging.
+    if: always() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: prod-runner-kosha
+    environment: production-saas
+    permissions:
+      contents: read
+      id-token: write # AWS OIDC
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/deploy-eks
+        with:
+          environment: production
+          overlay: saas
+          image_tag: ${{ github.ref_name }}
+          aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
+          database_url: ${{ secrets.KOSHA_DATABASE_URL }}
+          kosha_api_key: ${{ secrets.KOSHA_API_KEY }}
+          kosha_internal_api_key: ${{ secrets.KOSHA_INTERNAL_API_KEY }}
+          kosha_admin_api_key: ${{ secrets.KOSHA_ADMIN_API_KEY }}
+          eks_cluster_name: ${{ secrets.EKS_CLUSTER_NAME }}
+          s3_bucket: ${{ secrets.KOSHA_S3_BUCKET }}
+          s3_prefix: ${{ secrets.KOSHA_S3_PREFIX }}
+          irsa_role_arn: ${{ secrets.KOSHA_IRSA_ROLE_ARN }}
+          aws_region: ${{ secrets.KOSHA_AWS_REGION }}
+          stripe_api_key: ${{ secrets.KOSHA_STRIPE_API_KEY }}
+          stripe_webhook_secret: ${{ secrets.KOSHA_STRIPE_WEBHOOK_SECRET }}
+          console_secret_key: ${{ secrets.KOSHA_CONSOLE_SECRET_KEY }}
+          kms_key_id: ${{ secrets.KOSHA_S3_SSE_KMS_KEY_ID }}
+          api_acm_cert_arn: ${{ secrets.KOSHA_API_ACM_CERT_ARN }}
+          api_host: ${{ secrets.KOSHA_API_HOST }}
+
+  # The API contract as release assets (#350, ADR-350 §d "Publishing"): on a
+  # `v*` tag, create the GitHub Release if none exists yet and attach both
+  # checked-in OpenAPI documents, the changelog and a Redoc HTML build.
+  # A client cluster's own Decover backend cell (k8s/4pc, namespace kosha),
+  # deployed on each release like prod. Its account-specific values (bucket,
+  # IRSA role, database URL, cluster, region, the deploy role in the client's
+  # account) are the `4pc` GitHub Environment's secrets, from that cluster's
+  # infra stack. Off until the repository variable DEPLOY_4PC is "true", so
+  # releases do not fail before that environment exists.
+  deploy-4pc:
+    name: Deploy to EKS (4pc)
+    needs: merge
+    if: always() && needs.merge.result == 'success' && startsWith(github.ref, 'refs/tags/v') && vars.DEPLOY_4PC == 'true'
+    runs-on: ubuntu-24.04
+    environment: 4pc
+    permissions:
+      contents: read
+      id-token: write # AWS OIDC, into the client's account
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/deploy-eks
+        with:
+          # "production" selects the released Docker Hub image and requires an
+          # explicit tag, as for prod.
+          environment: production
+          overlay: 4pc
+          image_tag: ${{ github.ref_name }}
+          aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
+          database_url: ${{ secrets.KOSHA_DATABASE_URL }}
+          kosha_api_key: ${{ secrets.KOSHA_API_KEY }}
+          kosha_internal_api_key: ${{ secrets.KOSHA_INTERNAL_API_KEY }}
+          kosha_admin_api_key: ${{ secrets.KOSHA_ADMIN_API_KEY }}
           eks_cluster_name: ${{ secrets.EKS_CLUSTER_NAME }}
           s3_bucket: ${{ secrets.KOSHA_S3_BUCKET }}
           s3_prefix: ${{ secrets.KOSHA_S3_PREFIX }}
           irsa_role_arn: ${{ secrets.KOSHA_IRSA_ROLE_ARN }}
           aws_region: ${{ secrets.KOSHA_AWS_REGION }}
 
-  # The API contract as release assets (#350, ADR-350 §d "Publishing"): on a
-  # `v*` tag, create the GitHub Release if none exists yet and attach both
-  # checked-in OpenAPI documents, the changelog and a Redoc HTML build.
   api-spec:
     name: Attach API spec to the release
     if: startsWith(github.ref, 'refs/tags/v')
@@ -393,3 +482,44 @@ jobs:
             api/CHANGELOG.md \
             build/api-docs/kosha-api.html \
             build/api-docs/kosha-admin-api.html
+
+  # Hosted MCP server image for staging (`kosha-web/api/k8s/mcp/stage` tracks
+  # `decoverai/kosha-mcp:main`). Tagged `clients/python/v*` releases publish
+  # `:<version>` and `:latest` via release-clients.yml.
+  mcp-image-main:
+    name: Docker Hub decoverai/kosha-mcp:main
+    if: github.ref == 'refs/heads/main'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions:
+      contents: read
+    env:
+      IMAGE: decoverai/kosha-mcp
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and smoke-test
+        uses: docker/build-push-action@v6
+        with:
+          context: clients/python
+          file: clients/python/Dockerfile.mcp
+          load: true
+          tags: ${{ env.IMAGE }}:main
+
+      - name: The image starts
+        run: docker run --rm --entrypoint kosha-mcp "$IMAGE:main" --help
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push
+        uses: docker/build-push-action@v6
+        with:
+          context: clients/python
+          file: clients/python/Dockerfile.mcp
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:main

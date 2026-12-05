@@ -2409,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-build-segments"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "kosha-core",
@@ -2422,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-cache"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
  "kosha-core",
  "serde",
@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-cli"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -2446,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-control"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
  "argon2",
  "getrandom 0.2.17",
@@ -2461,8 +2461,9 @@ dependencies = [
 
 [[package]]
 name = "kosha-core"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
+ "base64 0.22.1",
  "jiff",
  "regex",
  "roaring",
@@ -2473,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-grep"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
  "regex",
  "regex-automata",
@@ -2483,8 +2484,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kosha-opensearch"
+version = "0.7.0"
+dependencies = [
+ "chrono",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
 name = "kosha-query"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
  "cap",
  "criterion",
@@ -2502,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-segment"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
  "bytemuck",
  "cap",
@@ -2516,13 +2526,14 @@ dependencies = [
  "rust-stemmers",
  "serde",
  "serde_json",
+ "unicode-normalization",
  "unicode-segmentation",
  "zstd",
 ]
 
 [[package]]
 name = "kosha-server"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -2530,6 +2541,7 @@ dependencies = [
  "aws-sdk-s3",
  "aws-sigv4",
  "aws-smithy-runtime-api",
+ "aws-smithy-types",
  "base64 0.22.1",
  "crc32fast",
  "fail",
@@ -2542,6 +2554,7 @@ dependencies = [
  "kosha-cache",
  "kosha-control",
  "kosha-core",
+ "kosha-opensearch",
  "kosha-query",
  "kosha-segment",
  "kosha-write",
@@ -2553,15 +2566,20 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "sqlx",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
  "tokenizers",
  "tokio",
  "tokio-rustls 0.26.4",
  "tract-onnx",
+ "xmlparser",
+ "zstd",
 ]
 
 [[package]]
 name = "kosha-vector-spfresh"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
  "criterion",
  "instant-distance",
@@ -2572,7 +2590,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-write"
-version = "0.2.0"
+version = "0.7.0"
 dependencies = [
  "crc32c",
  "criterion",
@@ -2584,6 +2602,7 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -4509,6 +4528,37 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tikv-jemalloc-ctl"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "661f1f6a57b3a36dc9174a2c10f19513b4866816e13425d3e418b11cc37bc24c"
+dependencies = [
+ "libc",
+ "paste",
+ "tikv-jemalloc-sys",
+]
+
+[[package]]
+name = "tikv-jemalloc-sys"
+version = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "tikv-jemallocator"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a"
+dependencies = [
+ "libc",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]

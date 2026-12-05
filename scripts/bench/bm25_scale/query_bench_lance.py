@@ -22,6 +22,16 @@ Phases (vm/run_lance.sh):
   pass, then the measured window. Lance has no result cache, so this is
   the same configuration as Kosha's result-cache-off phase.
 
+``--id-source`` picks where the top-10 external ids come from
+(``lance_compare.ID_SOURCES``). ``take`` projects ``id`` in the search, so
+every query reads it from the data files on S3 (the 2026-11-29 setup).
+``map`` builds an in-memory ``_rowid -> id`` map once per process, before
+any timed query, and the search returns only ``_rowid`` + ``_score``. That
+is the like-for-like warm setup next to Kosha, which keeps its doc-id
+store resident after warmup. In ``map`` mode each request also records
+``rank_ms`` (the search call) and ``id_ms`` (the map lookup), and the
+summary has their percentiles.
+
 Each phase records Lance's object-store IO stats (read requests and bytes)
 for the measured window. A phase where every request returned zero hits
 exits non-zero, so a broken index can not pass as a fast one.
@@ -57,13 +67,32 @@ def open_table(root: str, region: str, index_cache: int, metadata_cache: int):
     return ds, (time.time() - t0) * 1000
 
 
-def one_search(ds, text: str, topk: int, columns: list[str]) -> tuple[float, int]:
+def build_id_map(ds) -> tuple[lance_compare.RowIdMap, float]:
+    """One scan of ``id`` with row ids, before any timed query."""
+    t0 = time.time()
+    table = ds.to_table(columns=["id"], with_row_id=True)
+    id_map = lance_compare.RowIdMap(table["_rowid"].to_numpy(), table["id"])
+    return id_map, time.time() - t0
+
+
+def one_search(
+    ds, text: str, topk: int, columns: list[str], id_map=None
+) -> tuple[float, int, float | None, float | None]:
+    """(latency_s, hits, rank_s, id_s). rank_s/id_s are only split out
+    when ids come from ``id_map``; with ``take`` the id read is inside the
+    one search call and can not be separated."""
     t0 = time.time()
     query = MatchQuery(
         lance_compare.normalize(text), lance_compare.INDEX_COLUMN, operator=FullTextOperator.OR
     )
-    table = ds.to_table(full_text_query=query, columns=columns, limit=topk)
-    return time.time() - t0, table.num_rows
+    if id_map is None:
+        table = ds.to_table(full_text_query=query, columns=columns, limit=topk)
+        return time.time() - t0, table.num_rows, None, None
+    table = ds.to_table(full_text_query=query, columns=columns, with_row_id=True, limit=topk)
+    t1 = time.time()
+    ids = id_map.lookup(table["_rowid"].to_numpy())
+    t2 = time.time()
+    return t2 - t0, len(ids), t1 - t0, t2 - t1
 
 
 def io_stats(ds) -> dict:
@@ -91,6 +120,12 @@ def main() -> None:
     ap.add_argument("--order", choices=["cycle", "shuffle", "zipf"], default="cycle")
     ap.add_argument("--order-seed", type=int, default=389)
     ap.add_argument("--return", dest="return_fields", choices=["ids", "source"], default="ids")
+    ap.add_argument(
+        "--id-source",
+        choices=list(lance_compare.ID_SOURCES),
+        default="take",
+        help="take: read ids from the S3 data files per query; map: resident _rowid -> id map",
+    )
     ap.add_argument("--index-cache-bytes", type=int, default=lance_compare.DEFAULT_INDEX_CACHE_BYTES)
     ap.add_argument("--metadata-cache-bytes", type=int, default=lance_compare.DEFAULT_METADATA_CACHE_BYTES)
     ap.add_argument("--warmup-workers", type=int, default=16)
@@ -101,12 +136,24 @@ def main() -> None:
     queries = [line.strip() for line in args.queries_file.read_text().splitlines() if line.strip()]
     if not queries:
         raise SystemExit(f"no queries in {args.queries_file}")
-    columns = lance_compare.projected_columns(args.return_fields)
+    try:
+        columns = lance_compare.search_columns(args.return_fields, args.id_source)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     ds, catalog_open_ms = open_table(
         args.root, args.region, args.index_cache_bytes, args.metadata_cache_bytes
     )
     print(f"opened {ds.uri} via Iceberg REST catalog in {catalog_open_ms:.1f} ms")
+
+    id_map = None
+    id_map_build_s = None
+    if args.id_source == "map":
+        id_map, id_map_build_s = build_id_map(ds)
+        print(
+            f"ID-MAP-READY {len(id_map)} rows, {id_map.nbytes / 2**20:.0f} MiB, "
+            f"built in {id_map_build_s:.1f}s (not measured)"
+        )
 
     duration = args.duration
     warmup_s = None
@@ -123,7 +170,7 @@ def main() -> None:
 
         def warm(text: str) -> None:
             try:
-                one_search(ds, text, args.topk, columns)
+                one_search(ds, text, args.topk, columns, id_map)
             except Exception as exc:  # noqa: BLE001
                 errors.append(str(exc))
 
@@ -138,6 +185,8 @@ def main() -> None:
     results: list[float] = []
     errors = []
     hit_counts: list[int] = []
+    rank_times: list[float] = []
+    id_times: list[float] = []
     raw: list[dict] | None = [] if args.raw_out else None
     lock = threading.Lock()
     threads: list[threading.Thread] = []
@@ -145,7 +194,8 @@ def main() -> None:
     next_qidx = query_order(len(queries), args.order, args.order_seed, 1.0, 389)
     print(
         f"engine=lance phase={args.phase} qps={args.qps} topk={args.topk} "
-        f"duration={duration:.0f}s return={args.return_fields} order={args.order}"
+        f"duration={duration:.0f}s return={args.return_fields} order={args.order} "
+        f"id_source={args.id_source}"
     )
 
     def run_query(text: str, qidx: int, seq: int, scheduled: float, start: float) -> None:
@@ -160,12 +210,17 @@ def main() -> None:
                 "send_lag_ms": round((t0 - scheduled) * 1000, 2),
             }
         try:
-            latency, hits = one_search(ds, text, args.topk, columns)
+            latency, hits, rank_s, id_s = one_search(ds, text, args.topk, columns, id_map)
             with lock:
                 results.append(latency)
                 hit_counts.append(hits)
+                if rank_s is not None:
+                    rank_times.append(rank_s)
+                    id_times.append(id_s)
                 if rec is not None:
                     rec.update(latency_ms=round(latency * 1000, 3), hits=hits)
+                    if rank_s is not None:
+                        rec.update(rank_ms=round(rank_s * 1000, 3), id_ms=round(id_s * 1000, 3))
                     raw.append(rec)
         except Exception as exc:  # noqa: BLE001
             with lock:
@@ -211,6 +266,7 @@ def main() -> None:
         "topk": args.topk,
         "order": args.order,
         "return_fields": args.return_fields,
+        "id_source": args.id_source,
         "duration_s": elapsed,
         "requests": sent,
         "successes": len(results),
@@ -228,6 +284,9 @@ def main() -> None:
         "index_cache_bytes": args.index_cache_bytes,
         "metadata_cache_bytes": args.metadata_cache_bytes,
         "io_stats": window_io,
+        "id_map_rows": len(id_map) if id_map is not None else None,
+        "id_map_bytes": id_map.nbytes if id_map is not None else None,
+        "id_map_build_s": id_map_build_s,
         "protocol": {
             "corpus": lance_compare.CORPUS_NAME,
             "operator": "or",
@@ -236,6 +295,13 @@ def main() -> None:
             "whitespace tokenizer, lowercase, no stemming/stop words/folding",
         },
     }
+    if rank_times:
+        # Where the time went with a resident id map: the search call
+        # (BM25 ranking, index reads) vs the id lookup.
+        summary["split_ms"] = {
+            name: {f"p{p}": percentile(xs, p) * 1000 for p in (50, 90, 99)}
+            for name, xs in (("rank", rank_times), ("id", id_times))
+        }
     print(json.dumps(summary, indent=2))
     if errors:
         print(f"\n{len(errors)} errors, first 5:")

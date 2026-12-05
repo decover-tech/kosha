@@ -899,10 +899,12 @@ mod tests {
                 wal_origin: None,
                 tombstones: Default::default(),
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 schema: None,
                 retired: Default::default(),
                 shards: None,
                 branch: None,
+                ..Default::default()
             },
         }
     }

@@ -40,7 +40,8 @@ Operational endpoints, unversioned and outside the spec (see
 [docs/operations/endpoints.md](../operations/endpoints.md)): `GET /healthz`
 and `GET /readyz` (unauthenticated probes, also served as `/v1/healthz` and
 `/v1/readyz`), `GET /metrics` ([docs/metrics.md](../metrics.md)) and
-`GET /dashboard` ([docs/dashboard.md](../dashboard.md)).
+`GET /dashboard` ([docs/dashboard.md](../dashboard.md)), and the
+Elasticsearch handshake `GET /` and `GET /_cluster/health` for log shippers.
 
 **Deleting a namespace** (`DELETE /v1/namespaces/{ns}`) runs on the ingest pod
 under the namespace's publication lock:

@@ -3,15 +3,17 @@
 //!
 //! Kosha stores documents with their own field types, and every segment
 //! records the analysis and embedding model it was written with (#220,
-//! #209). The engine reads a schema's analyzers and embeddings; `type`,
-//! `indexed` and `stored` are declarative only (stored, returned, never
-//! read when indexing or searching). That decides the rules:
+//! #209). The engine reads a schema's analyzers, embeddings and
+//! `indexed: false` (store-only fields, #727); `type` and `stored` are
+//! declarative only (stored, returned, never read when indexing or
+//! searching). That decides the rules:
 //!
 //! | Change | On a namespace with documents |
 //! | --- | --- |
 //! | Add a field (any settings) | online |
 //! | Remove a field from the schema | online: new segments use the defaults |
-//! | Change `type`, `indexed` or `stored` | online, reported as `declarative_changed`: the engine does not read them, so existing documents are unchanged |
+//! | Change `type` or `stored` | online, reported as `declarative_changed`: the engine does not read them, so existing documents are unchanged |
+//! | Set or clear `indexed: false` | online, reported as `indexing_changed`: new segments store the field without (or with) indexing it; existing segments keep what they indexed until compaction rewrites them |
 //! | Change a field's `analyzer` / `stopwords`, `default_analyzer`, `default_stopwords` | online, lazily: new segments use the new chain; existing segments answer with the chain their footer records until compaction re-analyzes them (or a reindex) |
 //! | Declare an `embedding` on a field that holds no vectors | online |
 //! | Drop a field's `embedding` | online: stored vectors stay; clients send vectors again |
@@ -41,7 +43,7 @@ use serde::Serialize;
 use crate::analysis::{EmbeddingSpec, FieldSchema, NamespaceSchema};
 
 /// Proto `FieldType` names (`proto/kosha/v1/kosha.proto`), by enum number.
-pub const FIELD_TYPE_NAMES: [&str; 8] = [
+pub const FIELD_TYPE_NAMES: [&str; 9] = [
     "FIELD_TYPE_UNSPECIFIED",
     "FIELD_TYPE_TEXT",
     "FIELD_TYPE_KEYWORD",
@@ -50,6 +52,7 @@ pub const FIELD_TYPE_NAMES: [&str; 8] = [
     "FIELD_TYPE_DATE",
     "FIELD_TYPE_BOOLEAN",
     "FIELD_TYPE_VECTOR",
+    "FIELD_TYPE_SPARSE_VECTOR",
 ];
 
 /// What the namespace already holds, as far as the rules need it.
@@ -91,7 +94,7 @@ pub struct SchemaChangeError {
 const REINDEX: &str = "create a new namespace with the new schema, re-ingest the documents (an \
      export returns them in the index API's form), then delete the old namespace";
 
-const DECLARATIVE: &str = "declarative only: the engine does not read type, indexed or stored, \
+const DECLARATIVE: &str = "declarative only: the engine does not read type or stored, \
      so existing and new documents are indexed and stored as before";
 
 /// A field type as its canonical `FIELD_TYPE_*` name (case-insensitive;
@@ -112,10 +115,9 @@ pub fn canonical_type(value: Option<&serde_json::Value>) -> Option<String> {
     (name != FIELD_TYPE_NAMES[0]).then_some(name)
 }
 
-fn declarative_of(field: &FieldSchema) -> (Option<String>, bool, bool) {
+fn declarative_of(field: &FieldSchema) -> (Option<String>, bool) {
     (
         canonical_type(field.field_type.as_ref()),
-        field.indexed.unwrap_or(true),
         field.stored.unwrap_or(true),
     )
 }
@@ -231,7 +233,8 @@ pub fn check(
                 // `"FIELD_TYPE_FLOAT"`, an absent flag and `true`).
                 let same = before.embedding == after.embedding
                     && analysis_of(Some(before)) == analysis_of(Some(after))
-                    && declarative_of(before) == declarative_of(after);
+                    && declarative_of(before) == declarative_of(after)
+                    && old.store_only(name) == new.store_only(name);
                 if before == after || same {
                     continue;
                 }
@@ -265,6 +268,16 @@ pub fn check(
                                  them (POST /v1/admin/compact-namespace) or a reindex",
                     });
                 }
+                if old.store_only(name) != new.store_only(name) {
+                    changes.push(SchemaChange {
+                        field: name.clone(),
+                        change: "indexing_changed",
+                        effect: "new segments apply indexed; existing segments keep what they \
+                                 indexed until compaction rewrites them \
+                                 (POST /v1/admin/compact-namespace). While indexed is false, \
+                                 queries naming the field are rejected",
+                    });
+                }
                 if declarative_of(before) != declarative_of(after) {
                     changes.push(SchemaChange {
                         field: name.clone(),
@@ -293,6 +306,44 @@ pub fn check(
                      the chain they recorded until compaction re-analyzes them \
                      (POST /v1/admin/compact-namespace) or a reindex",
         });
+    }
+    if old.default_operator != new.default_operator {
+        changes.push(SchemaChange {
+            field: "*".into(),
+            change: "settings_changed",
+            effect: "applies to searches immediately",
+        });
+    }
+    // Locked vector dimensions (sharding v2 P1-5): cannot change while the
+    // namespace holds vectors for that field.
+    for (field, &dims) in &new.vector_dims {
+        if dims == 0 {
+            return Err(refuse(
+                field,
+                "vector_dims_change",
+                "declaring 0 vector dims".into(),
+            ));
+        }
+        if data.has_documents {
+            if let Some(Some(existing)) = data.vector_fields.get(field) {
+                if *existing != dims {
+                    return Err(refuse(
+                        field,
+                        "vector_dims_change",
+                        format!("changing vector dims from {existing} to {dims}"),
+                    ));
+                }
+            }
+            if let Some(prev) = old.vector_dim_for(field) {
+                if prev != dims && data.vector_fields.contains_key(field) {
+                    return Err(refuse(
+                        field,
+                        "vector_dims_change",
+                        format!("changing vector dims from {prev} to {dims}"),
+                    ));
+                }
+            }
+        }
     }
     Ok(changes)
 }
@@ -375,14 +426,14 @@ mod tests {
         assert!(check(Some(&old), &old, &with_docs()).unwrap().is_empty());
     }
 
-    /// `type`, `indexed` and `stored` are not read by the engine: changing
-    /// them is online and reported as declarative (#347 review).
+    /// `type` and `stored` are not read by the engine: changing them is
+    /// online and reported as declarative (#347 review). `indexed` is
+    /// (#727), and is reported as an indexing change.
     #[test]
     fn declarative_settings_change_online_and_are_reported_as_such() {
         let old = schema(serde_json::json!({"fields": {"price": {"type": "FIELD_TYPE_FLOAT"}}}));
         for new in [
             serde_json::json!({"fields": {"price": {"type": 2}}}),
-            serde_json::json!({"fields": {"price": {"type": "float", "indexed": false}}}),
             serde_json::json!({"fields": {"price": {"type": "float", "stored": false}}}),
             serde_json::json!({"fields": {"price": {}}}),
         ] {
@@ -390,6 +441,17 @@ mod tests {
             assert_eq!(changes.len(), 1, "{new}");
             assert_eq!(changes[0].change, "declarative_changed", "{new}");
         }
+        let changes = check(
+            Some(&old),
+            &schema(serde_json::json!({
+                "fields": {"price": {"type": "float", "indexed": false}},
+                "honours_indexed": true,
+            })),
+            &with_docs(),
+        )
+        .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].change, "indexing_changed");
         // The same type spelled differently is no change.
         let same = schema(serde_json::json!({"fields": {"price": {"type": "float"}}}));
         assert!(check(Some(&old), &same, &with_docs()).unwrap().is_empty());

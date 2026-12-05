@@ -23,6 +23,10 @@ recovery drill, see [Backups and namespace point-in-time recovery](../docs/opera
                 fair admission, /v1 only, SSE-KMS, S3 WAL, metering,
                 billing, console, usage reconcile (see "Multi-tenant SaaS
                 cells" and ../docs/deployment-model.md)
+      ingest-worker/
+                sandboxed ingest worker pod (#629): parses untrusted uploads
+                from S3 with no catalog credentials, CPU/memory limits and
+                per-file timeouts; writes to Kosha with the tenant's key
 
 ## Query/ingest split and request routing
 
@@ -44,13 +48,18 @@ ConfigMap). The role is validated at startup (#254): `query` requires
   relying on it). A restarted pod that did not release its lease waits up to
   `KOSHA_WRITER_LEASE_TTL_MS` (30 s) before it accepts writes for a
   namespace the old pod held. It sets `KOSHA_COMPACTION_ON_INGEST=false`.
-- **`kosha-indexer`** (`role: indexer`) — compaction only
-  (`deployment-indexer.yaml`, #254). One replica, `Recreate`. Runs the
-  compaction scheduler, follows the Postgres manifests, merges segments it
-  hydrates from S3 and publishes by manifest CAS + rebase. Serves only
-  probes, `POST /v1/admin/compact*` and `GET /v1/admin/compaction-*`
-  (everything else is 404); no Service routes to it. Stage/prod overlays for
-  its resources are left to ops.
+- **`kosha-indexer`** (`role: indexer`) — horizontally-scaled compaction
+  and WAL-to-segment indexing (`deployment-indexer.yaml`, `hpa-indexer.yaml`,
+  #254). Uses `RollingUpdate` and scales independently via HPA. Runs the
+  compaction scheduler with per-namespace compaction leases in
+  `kosha.writer_leases` so peer indexers shard namespaces without racing
+  each other's merges, publishing by manifest CAS + rebase. With
+  `KOSHA_WAL_INDEXING=indexer` (and `KOSHA_WAL_MODE=s3`), indexer pods also
+  consume durable WAL ranges under per-namespace writer leases and fenced
+  manifest CAS; killing an indexer mid-build loses no acknowledged writes.
+  Serves only probes, `POST /v1/admin/compact*` and
+  `GET /v1/admin/compaction-*` (everything else is 404); no Service routes
+  to it. Stage/prod overlays for its resources are left to ops.
 - **`kosha-query`** (`role: query`) — stateless, horizontally-scaled reads.
   No hostPath, no NVMe pinning, an `emptyDir` cache that cold-starts from
   the Postgres manifest + S3 segments (bounded, ~15-20s for a full
@@ -80,6 +89,44 @@ One extra internal network hop per write (client → query pod → ingest pod
 → back) is the accepted tradeoff for zero client-side routing logic and no
 cross-repo config change. Writes aren't the CPU bottleneck here — search
 scoring is — so this is cheap.
+
+## Namespace pinning (dedicated query pool)
+
+`POST /v1/namespaces/{ns}/metadata {"pinning": {"replicas": N}}` (admin
+key, N 1 to 16; `0` or `null` unpins) marks a namespace pinned (#808). The
+opt-in component `components/pinned-pool` adds the `kosha-query-pinned`
+Deployment (`KOSHA_QUERY_POOL=pinned`, no HPA) and its internal Service, and
+sets `KOSHA_PINNED_POOL_URL` on the shared `kosha-query` pods:
+
+- Pinned-pool pods warm every pinned namespace ahead of usage-ranked ones.
+- Shared pods forward a pinned namespace's `search`/`msearch` to the pinned
+  pool. When it is unreachable they serve the search themselves and count it
+  in `kosha_pinned_fallback_total`.
+- Usage snapshots bill `pinned_bytes` = `stored_bytes` x replicas per hour.
+
+Size the pinned Deployment to the largest `pinning.replicas` in use.
+
+## Private networking (PrivateLink / PSC)
+
+The opt-in component `components/private-link` (#807) adds internal load
+balancers for private customer endpoints: `kosha-private-aws` (internal NLB,
+fronted by an AWS VPC endpoint service) and `kosha-private-gcp` plus the
+`kosha-psc` ServiceAttachment (GCP Private Service Connect). Keep only the
+cloud you run on. Then set on the query pods:
+
+- `KOSHA_PRIVATE_NETWORK_CIDRS`: the NLB subnets (AWS) or the PSC NAT subnet
+  (GCP). Requests from these addresses count as private.
+- `KOSHA_PRIVATE_ONLY_TENANTS`: tenants that may only call through the
+  private endpoint. Their tenant keys get 403 `permission_denied` from any
+  other address. Admin credentials are not restricted.
+- `KOSHA_PRIVATE_CLIENT_IP_HEADER` (optional): use this header's first entry
+  instead of the TCP peer, only behind an in-VPC proxy that overwrites it.
+
+The pod refuses to start if a CIDR does not parse, or if private-only tenants
+are set with no CIDRs. Done by hand, outside this repo: create the endpoint
+service on the NLB and allow each customer's AWS principal, or accept each
+consumer project on the service attachment, then give the customer the
+service name to create their endpoint.
 
 ## Contract with the infra / deploy environment
 
@@ -147,6 +194,75 @@ Consequences worth knowing:
 - **Prod needs the same pool before it deploys.** These constraints live in
   `base/`, so `k8s/prod` inherits them; without the label and taint on the
   prod cluster, the pod sits `Pending` forever.
+
+## Voluntary disruption (Karpenter)
+
+All three Deployments carry the pod annotation
+`karpenter.sh/do-not-disrupt: "true"` (Karpenter v1; the v0.x name
+`karpenter.sh/do-not-evict` is no longer read). Karpenter then never picks
+the pod's node for consolidation, and not for drift unless the NodePool
+sets `terminationGracePeriod`. It does not stop:
+
+- **Node expiry** (`expireAfter` on the NodePool) is forceful: Karpenter
+  taints the node `karpenter.sh/disrupted:NoSchedule`, drains its other
+  pods and waits for these. With a `terminationGracePeriod` on the NodePool
+  it deletes them when that runs out; without one it waits until something
+  else deletes them. Karpenter's disruption docs warn against `expireAfter`
+  without `terminationGracePeriod` when do-not-disrupt pods exist: it
+  "can result in partially drained nodes stuck in the cluster". For ingest,
+  see below: never leave an expiring node to the next deploy.
+- **Node auto repair** of an unhealthy node, **spot interruption** and
+  instance failure.
+- Deploys, `kubectl scale`, HPA scale-down and `kubectl drain`: they delete
+  or evict pods directly, without Karpenter. `scripts/kosha_cluster.py
+  upgrade` scales and sets images, never evicts, so neither this annotation
+  nor a PodDisruptionBudget changes it.
+
+Why each role has it:
+
+- **Ingest** is the single writer: a move stops writes until the pod is
+  back, and with the default local WAL loses acknowledged but unflushed
+  writes along with the old node.
+- **Indexer**: each eviction abandons the segment build or merge in flight
+  (SIGTERM releases the leases and exits; the next pod starts the work
+  again) and reopens the Postgres pools. Staging evicted it four times in
+  about an hour for `Underutilized` before this. Nothing acknowledged is
+  lost: its inputs are S3 segments and the S3 WAL. A PodDisruptionBudget
+  does not prevent this: it limits how many indexer pods are evicted at
+  once, not which, so with any replica count (the HPA runs 1 to 4; prod's
+  floor is 4) Karpenter still evicts them one by one and each eviction
+  still discards that pod's build.
+- **Query**: a replacement pod starts with an empty cache.
+
+Cost: the node under each such pod is never consolidated, so it stays even
+when its other pods could be packed elsewhere: at most one node per pod, and
+none extra when the pod shares a node with another pinned pod.
+
+**Replacing a node under ingest.** Use this whenever the ingest node is
+expiring or already marked for disruption (`karpenter.sh/disrupted` taint),
+has drift pending (an AMI or NodePool change), or has an instance
+retirement notice. Do not leave it to the next deploy: once the node is
+tainted, the deploy's `rollout restart` (Recreate) starts ingest on another
+node, and with a local WAL the acknowledged writes not yet flushed stay
+behind on the old node and are lost. Do it as its own step:
+
+1. With a local WAL (`KOSHA_WAL_MODE` not `s3`): stop writes to the cell
+   and flush every namespace (`POST /flush`) so the WAL checkpoint covers
+   every record. With the S3 WAL, skip this: the replacement replays the
+   stream.
+2. `kubectl cordon <node>` (Karpenter's taint does the same on a node it is
+   already disrupting) so the new pod cannot land back on it, then
+   `kubectl -n kosha delete pod -l app=kosha,role=ingest`. Karpenter starts
+   a node for the pending pod; the cold restore can take minutes (see the
+   startup probe in `base/deployment.yaml`).
+3. Wait for `kosha_cluster.py status` to report the cell healthy and resume
+   writes. The old node now holds no do-not-disrupt pod, so Karpenter
+   finishes its disruption, or, for a cordoned node it was not disrupting,
+   removes it as empty (for example, a NodePool with `WhenEmpty`
+   consolidation, as Decover's staging kosha pool has).
+
+For an indexer or query node, `kubectl cordon` and delete the pod; no write
+step is needed.
 
 ## Encryption at rest
 
@@ -406,7 +522,11 @@ prerequisites](#fresh-install-on-an-existing-cluster):
   way into `/v1/admin/*` on a fresh cell. The segment-GC CronJob reads
   `admin-api-key` instead; give it its own operator credential (or the same
   value as `admin-bootstrap-key` until operator credentials exist), so
-  revoking a GC credential never leaves it accepted as the bootstrap key. Use it to create per-operator credentials
+  revoking a GC credential never leaves it accepted as the bootstrap key. The
+  `deploy-eks` action writes `admin-api-key` on every deploy: the
+  `kosha_gc_api_key` input when set, otherwise the admin bootstrap key. A
+  value set by hand is overwritten, so pass an operator credential through
+  that input. Use it to create per-operator credentials
   (`POST /v1/admin/operators`) for people and automation, then set
   `KOSHA_ADMIN_BOOTSTRAP_KEY=disabled` in `kosha-config` and keep the shared
   key only for break-glass (see `docs/configuration.md`).
@@ -458,6 +578,41 @@ off, and with the launch catalog no new tenant could ever start.
    test card, waits for the webhook to move the tenant to `launch`, and checks
    that a write and a search then succeed.
 
+**Production SaaS cell (`us-east-1`, #631).** Follow the exact same steps as
+stage on the prod EKS cluster (`us-east-1`), with production credentials and
+observability wired before opening public sign-up:
+
+1. **Stripe live keys:** configure the prod webhook endpoint
+   `https://api.getkosha.dev/v1/billing/webhooks/stripe` in Stripe live mode and
+   store the live `stripe-api-key` (`sk_live_...`) and `stripe-webhook-secret`
+   (`whsec_...`) in `kosha-secret` alongside the prod RDS `database-url`
+   (`sslmode=verify-full` + `kosha-pg-ca`), `bootstrap-api-key`,
+   `admin-bootstrap-key`, and `internal-api-key`.
+2. **Install the cell:** run `scripts/kosha_cluster.py --context <prod-eks> install --overlay saas`
+   with the prod S3 segment bucket (`us-east-1`), prod IRSA role, prod KMS key,
+   `--console-public-url https://app.getkosha.dev`, and
+   `--billing-return-url https://app.getkosha.dev/dashboard/billing`.
+3. **Sandboxed ingest worker (`k8s/ingest-worker`):** deploy the dedicated
+   `kosha-ingest-worker` pod (`kustomize build k8s/ingest-worker`) with its own
+   `ServiceAccount` (`kosha-ingest-worker`) whose IRSA role grants access ONLY
+   to the upload bucket (never the segment bucket), and `kosha-ingest-worker-secret`
+   holding `mcp-internal-token` (no Postgres `DATABASE_URL`, no admin key).
+4. **Dashboards, alerts and runbooks:** load
+   [docs/operations/alerts.yml](../docs/operations/alerts.yml) into Prometheus
+   (validated with `promtool check rules` / `promtool test rules`), provision
+   the Grafana panels and on-call/status-page setup from
+   [docs/operations/managed-service.md](../docs/operations/managed-service.md).
+5. **Release gates:** run both end-to-end gate scripts against prod with a
+   throwaway tenant before opening sign-up:
+
+   ```sh
+   KOSHA_HOST=https://api.getkosha.dev KOSHA_ADMIN_KEY=<admin credential> \
+     python3 scripts/saas_checkout_gate.py
+
+   KOSHA_MCP_URL=https://mcp.getkosha.dev KOSHA_MCP_TOKEN=<access token> \
+     python3 scripts/saas_mcp_gate.py
+   ```
+
 **Onboarding a tenant** goes through the cell's control plane, never a new
 cluster: self-service through the console once sign-up is open, or an
 operator calls `POST /v1/admin/orgs`, then `.../projects`, `.../tenants` and
@@ -502,7 +657,11 @@ pod still runs a local WAL, the upgrade restart could come back elsewhere and
 lose acknowledged writes that were never flushed.
 
 1. Stop writes to the cell and flush every namespace (`POST /flush`) so the
-   WAL checkpoint covers every record.
+   WAL checkpoint covers every record. For local → s3, first check that the
+   ingest node is not being disrupted (no `karpenter.sh/disrupted` taint,
+   not cordoned: `kubectl describe node <node>`); if it is, the restart
+   below lands elsewhere and cannot copy the local WAL. Wait for the node
+   replacement in "Replacing a node under ingest" first.
 2. Change `KOSHA_WAL_MODE` in `kosha-config` and restart ingest on the
    **current** release (`kubectl -n kosha rollout restart deployment/kosha`).
    For local → s3 the pod must come back on the same node: on first start it
@@ -537,7 +696,7 @@ cloud accounts. See the decision record for how they stay possible.
 `.github/actions/deploy-eks`, which:
 
 1. Reads Environment secrets (DB URL, API key, S3, IRSA, cluster)
-2. `kustomize edit set image` + generates `kosha-secret`
+2. `kustomize edit set image` + applies `kosha-secret` via `kubectl apply --server-side` (never client-side `apply`, so `last-applied-configuration` never carries secret values)
 3. Patches ConfigMap / ServiceAccount with the env-specific S3 + IRSA values
 4. `kubectl apply -k` and rolls out **both** `deployment/kosha` (ingest) and
    `deployment/kosha-query` (query) in namespace `kosha`, waiting on each in
@@ -708,6 +867,29 @@ another namespace reads (#208); move or delete those by hand.
 
 Do this for each environment before it takes a build past #262, or right
 after (the data is invisible, not lost, until it is moved).
+
+#### Via GitHub Actions (recommended for EKS)
+
+Use the **Migrate Pre-#262 Namespaces** workflow
+(`.github/workflows/migrate-namespaces.yml`) from the Actions tab or via
+`gh workflow run migrate-namespaces.yml`:
+
+1. `mode=list-unreachable` — read-only; prints unreachable bare namespaces
+   in the step summary.
+2. `mode=dry-run` with either `tenant=<tenant>` (maps every bare id `b` to
+   `<tenant>/<b>`) or `namespace_map=bare1=tenant/name1,bare2=tenant/name2`
+   (or JSON). With `manage_writer=true` (default), the workflow stops
+   `deploy/kosha`, runs the Job, and always restores `deploy/kosha`
+   afterward. Set `skip_wal_check=true` if the cluster uses a local WAL.
+3. `mode=run` with the same `tenant` / `namespace_map` (defaults to
+   `keep_source=true`). On success it restores `deploy/kosha` and restarts
+   `deploy/kosha-query`.
+4. `mode=verify` (pass the same `namespace_map` for per-namespace checks,
+   or leave both blank to verify no unreachable bare namespaces remain).
+5. Once verified, rerun `mode=run` with `keep_source=false` to delete the
+   old S3 source objects.
+
+#### Manual `kubectl` procedure
 
 1. List what needs moving and pick the tenant for each namespace (the
    tenant of the API key its clients use; `default` for `KOSHA_API_KEY`).

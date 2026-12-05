@@ -83,10 +83,12 @@ fn build(root: &Path, docs: usize) -> Manifest {
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         schema: None,
         retired: Default::default(),
         shards: None,
         branch: None,
+        ..Default::default()
     };
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let per_segment = docs / SEGMENTS;

@@ -35,9 +35,33 @@ data:
   KOSHA_BILLING_PLANS_WATCH: "on"
   KOSHA_BILLING_PROVIDER: stripe
   KOSHA_BILLING_SCHEDULER: "on"
+  # Segment cache under its own subdirectory of the node's NVMe mount. In
+  # prod the SaaS ingest pod shares the single instance-store node (hostPath
+  # /var/lib/kosha-cache, mode 1777, SELinux-labelled by the node's user
+  # data) with the Decover backend cell, whose cache is data/ at the root.
+  # The engine creates saas/data itself, as its own uid. A separate hostPath
+  # would land on the root EBS volume, owned by root, and the pod could not
+  # write to it.
+  KOSHA_CACHE_DIR: /var/cache/kosha/saas
+  KOSHA_DATA_DIR: /var/cache/kosha/saas/data
+  # Where Stripe sends a user back after checkout or the billing portal: the
+  # getkosha.dev console (kosha-web). Without it self-service checkout is off
+  # and no new tenant could leave the `unpaid` plan.
+  KOSHA_BILLING_RETURN_URL: "https://getkosha.dev/dashboard/"
   # Built-in /console is off in SaaS cells (#623): customers sign in through
   # the kosha-web account service, which provisions users, organizations,
   # tenants and API keys via /v1/admin/*. Self-hosted deployments can still
   # enable the built-in console with KOSHA_CONSOLE=on.
   KOSHA_CONSOLE: "off"
   KOSHA_SIGNUP: "off"
+  # Native embedding (#691): the all-MiniLM-L6-v2 model baked into the image
+  # (Dockerfile), on CPU. Every ingest and query pod reads this same
+  # ConfigMap, as the model map must match across them.
+  KOSHA_EMBEDDING_PROVIDERS: onnx
+  KOSHA_EMBEDDING_ONNX_MODELS: >-
+    {"all-minilm-l6-v2@1": {"model_path": "/models/all-minilm-l6-v2/model.onnx",
+    "tokenizer_path": "/models/all-minilm-l6-v2/tokenizer.json",
+    "sequence_length": 256, "pooling": "mean", "normalize": true}}
+  KOSHA_EMBEDDING_MODELS: >-
+    [{"model": "all-minilm-l6-v2@1", "provider": "onnx", "dims": 384,
+    "distance_metric": "cosine"}]

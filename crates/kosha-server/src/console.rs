@@ -50,19 +50,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kosha_control::identity::{
-    self, ExternalIdentity, IdentityStore, LoginError, LoginFlow, Session, SignUp, SsoSettings,
+    self, ExternalIdentity, IdentityStore, LoginError, LoginFlow, Session, SignUp, SsoProtocol,
+    SsoSettings,
 };
 use kosha_control::orgs::{self, Actor, OrgError, Role};
 use kosha_control::Scopes;
 use serde_json::{json, Value};
 
 use crate::console_crypto::{constant_time_eq, pkce_challenge, random_url_token, SecretKey};
+use crate::console_dns::{verify_domain_txt, DnsTxtResolver, SystemDnsResolver};
 use crate::console_oauth::{self, AuthRequest, Discovery, GitHub, Google, OidcClient};
 use crate::mailer::Mailer;
 use crate::{http, url_decode, AppState};
 
 pub(crate) const SESSION_COOKIE: &str = "kosha_session";
 const OAUTH_COOKIE: &str = "kosha_oauth";
+#[allow(dead_code)] // TODO(#546): used once SAML ACS route is wired up.
+const SAML_COOKIE: &str = "kosha_saml";
 pub(crate) const CSRF_HEADER: &str = "x-kosha-console";
 /// How long a started OAuth/SSO sign-in may take.
 const LOGIN_FLOW_TTL_MS: i64 = 10 * 60 * 1000;
@@ -218,6 +222,8 @@ pub(crate) struct Console {
     google: Option<Google>,
     github: Option<GitHub>,
     oidc: OidcClient,
+    /// Resolves the TXT records that prove an organization owns a domain.
+    dns: Arc<dyn DnsTxtResolver>,
     limiter: RateLimiter,
     client_ip_header: Option<String>,
     /// Accept `http://` OIDC issuers (tests with a local fake provider).
@@ -248,6 +254,7 @@ impl Console {
             google: None,
             github: None,
             oidc: OidcClient::new(),
+            dns: Arc::new(SystemDnsResolver::new()),
             limiter: RateLimiter::new(),
             client_ip_header: None,
             allow_http_issuers: false,
@@ -287,6 +294,12 @@ impl Console {
     pub(crate) fn with_signup(mut self, on: bool, domains: &[&str]) -> Self {
         self.signup = on;
         self.signup_domains = domains.iter().map(|d| d.to_string()).collect();
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_dns(mut self, dns: Arc<dyn DnsTxtResolver>) -> Self {
+        self.dns = dns;
         self
     }
 
@@ -369,6 +382,7 @@ impl Console {
             google,
             github,
             oidc: OidcClient::new(),
+            dns: Arc::new(SystemDnsResolver::new()),
             limiter: RateLimiter::new(),
             client_ip_header: env("KOSHA_CONSOLE_CLIENT_IP_HEADER").map(|h| h.to_ascii_lowercase()),
             allow_http_issuers: false,
@@ -443,6 +457,18 @@ fn org_error(e: &OrgError) -> http::Response {
     error(status, &e.to_string())
 }
 
+/// A registered domain, with the TXT record that proves ownership.
+fn domain_view(d: &identity::OrgDomain) -> Value {
+    json!({
+        "domain": d.domain,
+        "verified": d.verified_at_ms.is_some(),
+        "verified_at_ms": d.verified_at_ms,
+        "created_at_ms": d.created_at_ms,
+        "txt_name": format!("_kosha-verify.{}", d.domain),
+        "txt_value": d.verification_token,
+    })
+}
+
 fn oe(e: OrgError) -> http::Response {
     org_error(&e)
 }
@@ -480,6 +506,21 @@ fn oauth_cookie(state: &str) -> String {
     format!(
         "{OAUTH_COOKIE}={state}; Path=/v1/console; HttpOnly; Secure; SameSite=Lax; Max-Age={}",
         LOGIN_FLOW_TTL_MS / 1000
+    )
+}
+
+#[allow(dead_code)] // TODO(#546): used once SAML ACS route is wired up.
+fn saml_cookie(state: &str) -> String {
+    format!(
+        "{SAML_COOKIE}={state}; Path=/v1/console/sso/saml/acs; HttpOnly; Secure; SameSite=None; Max-Age={}",
+        LOGIN_FLOW_TTL_MS / 1000
+    )
+}
+
+#[allow(dead_code)] // TODO(#546): used once SAML ACS route is wired up.
+fn clear_saml_cookie() -> String {
+    format!(
+        "{SAML_COOKIE}=; Path=/v1/console/sso/saml/acs; HttpOnly; Secure; SameSite=None; Max-Age=0"
     )
 }
 
@@ -1418,6 +1459,25 @@ impl Ctx<'_> {
                 let removed = identity::delete_sso_config(store, &actor, org).map_err(oe)?;
                 ok(json!({ "removed": removed }))
             }
+            // Verified domains (#546): SSO provisions newcomers only from a
+            // domain the organization proved it owns with a DNS TXT record.
+            ("GET", ["domains"]) => {
+                let domains = identity::list_org_domains(store, &actor, org).map_err(oe)?;
+                let views: Vec<Value> = domains.iter().map(domain_view).collect();
+                ok(json!({ "domains": views }))
+            }
+            ("POST", ["domains"]) => {
+                let body = self.req.json()?;
+                let domain = required(&body, "domain")?;
+                let record = identity::add_org_domain(store, &actor, org, domain).map_err(oe)?;
+                ok(domain_view(&record))
+            }
+            ("POST", ["domains", domain, "verify"]) => self.verify_domain(&actor, org, domain),
+            ("DELETE", ["domains", domain]) => {
+                let removed =
+                    identity::delete_org_domain(store, &actor, org, domain).map_err(oe)?;
+                ok(json!({ "removed": removed }))
+            }
             _ => Err(error(404, "not found")),
         }
     }
@@ -1628,6 +1688,36 @@ impl Ctx<'_> {
         Ok(reply(status, value))
     }
 
+    /// Look up the domain's TXT records and mark it verified when the
+    /// organization's token is there.
+    fn verify_domain(&self, actor: &Actor, org: &str, domain: &str) -> Answer {
+        let record = identity::get_org_domain(self.store, actor, org, domain).map_err(oe)?;
+        if record.verified_at_ms.is_some() {
+            return Ok(reply(200, domain_view(&record)));
+        }
+        // Each check is one or two DNS round trips from the server.
+        limit(self.console, &format!("domain-verify:{org}"), 60, 3600)?;
+        let found = verify_domain_txt(
+            self.console.dns.as_ref(),
+            &record.domain,
+            &record.verification_token,
+        )
+        .map_err(|e| error(502, &format!("DNS lookup failed: {e}")))?;
+        if !found {
+            return Err(error(
+                409,
+                &format!(
+                    "no TXT record with the verification token on _kosha-verify.{} or {} yet \
+                     (DNS changes can take a while to propagate)",
+                    record.domain, record.domain
+                ),
+            ));
+        }
+        let record =
+            identity::mark_domain_verified(self.store, actor, org, &record.domain).map_err(oe)?;
+        Ok(reply(200, domain_view(&record)))
+    }
+
     fn sso_view(&self, config: Option<identity::SsoConfig>) -> Value {
         match config {
             None => json!({
@@ -1702,11 +1792,16 @@ impl Ctx<'_> {
             actor,
             org,
             &SsoSettings {
+                protocol: SsoProtocol::Oidc,
                 // Exactly as the provider declares it: ID tokens carry this
                 // `iss` (with or without a trailing '/').
                 issuer: discovery.issuer,
                 client_id: client_id.to_string(),
                 client_secret_sealed: secret.map(|s| key.seal(org, s)),
+                sso_url: String::new(),
+                idp_certificates: Vec::new(),
+                sp_encryption_key_sealed: None,
+                sp_encryption_cert: None,
                 allowed_domains: domains,
                 sso_required: required_sso,
             },

@@ -53,9 +53,14 @@ impl Manifest {
         child.version = version;
         child.wal_checkpoint = 0;
         child.wal_origin = None;
+        child.wal_checkpoints.clear();
         // The parent's retirement records name objects under the parent's
         // prefix, which only the parent's GC may reclaim (#239).
         child.retired = Vec::new();
+        // Under the parent's prefix, which the parent's GC reclaims: the
+        // branch reads its inherited bitmaps one by one until it publishes
+        // a snapshot of its own (#858).
+        child.deletion_snapshot = None;
         let segment_homes = self
             .segments
             .iter()
@@ -201,10 +206,12 @@ mod tests {
             wal_origin: Some("ingest-0".into()),
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             branch: None,
             retired: Default::default(),
             shards: Default::default(),
+            ..Default::default()
         }
     }
 

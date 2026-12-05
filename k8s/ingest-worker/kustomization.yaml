@@ -1,0 +1,28 @@
+# Sandboxed ingest worker (#629): parses untrusted PDF, DOCX, HTML and text
+# uploads from the per-tenant S3 upload bucket and writes to Kosha with the
+# tenant's own API key.
+#
+# Security isolation:
+#   - Own ServiceAccount (`kosha-ingest-worker`) with IRSA scoped ONLY to the
+#     upload bucket (never the Kosha segment bucket or KMS segment keys).
+#   - No Postgres / catalog credentials (`kosha-secret` is never mounted).
+#   - No Kosha admin key: writes go through the public/internal Kosha API
+#     using the tenant's own key swapped via the grant exchange.
+#   - Per-pod CPU/memory limits + per-file subprocess timeout and memory cap.
+#
+# Prerequisites in namespace `kosha` (never committed):
+#   - Secret `kosha-ingest-worker-secret` with key `mcp-internal-token`
+#     (KOSHA_MCP_INTERNAL_TOKEN).
+#   - Patch `kosha-ingest-worker-config` with KOSHA_UPLOAD_BUCKET,
+#     KOSHA_UPLOAD_REGION, and KOSHA_HOST (plus KOSHA_MCP_ISSUER if not
+#     https://app.getkosha.dev), and annotate `serviceaccount/kosha-ingest-worker`
+#     with `eks.amazonaws.com/role-arn`.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: kosha
+
+resources:
+  - serviceaccount.yaml
+  - configmap.yaml
+  - deployment.yaml

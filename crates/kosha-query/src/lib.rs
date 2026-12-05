@@ -387,6 +387,7 @@ impl MemoryLedger {
                     ledger: Arc::clone(self),
                     tenant: tenant.to_string(),
                     remaining: Mutex::new(estimate),
+                    deadline: None,
                 });
             }
             if !fits && !tried_evict {
@@ -589,9 +590,33 @@ pub struct AdmissionPermit {
     /// The tenant the reservation is charged to (#342).
     tenant: String,
     remaining: Mutex<u64>,
+    /// `(started, limit)`: the search is shed once `limit` has passed since
+    /// `started` (see [`Searcher::with_search_deadline`]). `None`: no limit.
+    deadline: Option<(Instant, Duration)>,
 }
 
 impl AdmissionPermit {
+    /// `Err(Overloaded)` once the search has run past its deadline, checked
+    /// before `stage` starts: the search is shed with a retryable 429
+    /// rather than keep its scoring slot and memory reservation for
+    /// however long a starved pod takes to finish it. Rare path: the error
+    /// text is the log line (the server logs it with the request id).
+    fn check_deadline(&self, stage: &str) -> Result<(), KoshaError> {
+        let Some((started, limit)) = self.deadline else {
+            return Ok(());
+        };
+        let elapsed = started.elapsed();
+        if elapsed < limit {
+            return Ok(());
+        }
+        Err(KoshaError::Overloaded(format!(
+            "search deadline exceeded: {:.0} ms since admission, over the {} ms limit, \
+             before {stage} — retry with backoff",
+            elapsed.as_secs_f64() * 1e3,
+            limit.as_millis(),
+        )))
+    }
+
     fn consume(&self, bytes: u64) {
         let mut remaining = self.remaining.lock().unwrap();
         let take = (*remaining).min(bytes);
@@ -1364,7 +1389,15 @@ impl Bm25Scorer {
         let df = doc_frequency as f64;
         let tf = term_frequency as f64;
         let doc_len = doc_field_length as f64;
-        let avgdl = self.avg_field_length;
+        // `avgdl = 0` only when every document in scope has no text, so
+        // `doc_len` is 0 too: guarded as `tf_norm` is, so a filter-only
+        // match on a text-less corpus scores finitely instead of `0 / 0`.
+        // Any `avgdl > 0` scores exactly as before.
+        let avgdl = if self.avg_field_length > 0.0 {
+            self.avg_field_length
+        } else {
+            1.0
+        };
         let k1 = self.params.k1;
         let b = self.params.b;
         if tf == 0.0 || df == 0.0 || n == 0.0 {
@@ -1588,6 +1621,9 @@ pub struct QueryAnalysis {
     /// the per-segment hot path.
     legacy: Arc<AnalyzedQuery>,
     by_chain: Mutex<HashMap<AnalyzerSpec, Arc<AnalyzedQuery>>>,
+    /// A composite `rank_by`'s BM25 clauses (#728), in order: each its own
+    /// analysis, read as a one-field query with the clause's weight.
+    composite: Vec<(QueryAnalysis, Vec<FieldBoost>)>,
 }
 
 impl QueryAnalysis {
@@ -1601,8 +1637,36 @@ impl QueryAnalysis {
             phrase.as_deref(),
             fuzzy.as_ref().map(|fuzzy| fuzzy.value.as_str()),
         ));
+        let composite: Vec<(QueryAnalysis, Vec<FieldBoost>)> = query
+            .composite_rank()
+            .map(|c| {
+                c.bm25_clauses()
+                    .map(|(bm25, weight)| {
+                        let field = match bm25.field.trim() {
+                            "*" => kosha_core::fields::ALL_FIELD.to_string(),
+                            field => field.to_string(),
+                        };
+                        let mut child = query.clone();
+                        child.query_text = bm25.query.clone();
+                        child.fields.clear();
+                        child.rank_by = None;
+                        child.match_phrase = None;
+                        child.fuzzy = None;
+                        child.wildcard = None;
+                        (
+                            QueryAnalysis::new(&child),
+                            vec![FieldBoost {
+                                field,
+                                boost: weight,
+                            }],
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
-            has_text: !legacy.terms.is_empty(),
+            has_text: !legacy.terms.is_empty() || query.composite_rank().is_some(),
+            composite,
             text,
             phrase,
             fields: query.field_boosts(),
@@ -1715,6 +1779,12 @@ impl QueryAnalysis {
         self.phrase_fields.as_deref()
     }
 
+    /// A composite `rank_by`'s BM25 clauses (#728): each clause's analysis
+    /// and its one field, boosted by the clause's weight.
+    pub fn composite(&self) -> &[(QueryAnalysis, Vec<FieldBoost>)] {
+        &self.composite
+    }
+
     /// Whether the request reads per-field indexes at all.
     pub fn is_field_query(&self) -> bool {
         self.fields.is_some() || self.phrase_fields.is_some()
@@ -1755,6 +1825,22 @@ impl QueryAnalysis {
                     keys.extend(phrase.iter().map(|(term, _)| field_term_key(field, term)));
                 }
                 keys.push(field_norms_key(field));
+            }
+        }
+        for (child, fields) in &self.composite {
+            for boost in fields {
+                let reading = child.for_field(analysis, &boost.field);
+                if boost.is_all() {
+                    keys.extend(reading.terms.iter().cloned());
+                } else {
+                    keys.extend(
+                        reading
+                            .terms
+                            .iter()
+                            .map(|term| field_term_key(&boost.field, term)),
+                    );
+                    keys.push(field_norms_key(&boost.field));
+                }
             }
         }
         keys
@@ -2396,18 +2482,197 @@ fn score_fuzzy_query(
 /// matched when any field's term at that position occurs; with AND every
 /// slot some field reads a term at must be matched, in any of the fields.
 /// A field the segment doesn't have contributes nothing.
+/// Evaluates a filter clause over one segment (`TrackedSegment::filter_set`).
+type FilterSetFn<'a> = dyn Fn(&str, &FilterClause) -> Result<Arc<DocSet>, KoshaError> + 'a;
+
+/// A composite `rank_by` (#728) in one segment: each BM25 clause scored
+/// over its field's own postings and statistics (as a one-field OR query),
+/// each filter clause a constant `weight` for the documents it matches,
+/// combined by sum or max over the union of the clauses' matches.
+#[allow(clippy::too_many_arguments)]
+fn score_composite(
+    reader: &SegmentReader,
+    segment: &str,
+    analysis: &QueryAnalysis,
+    composite: &kosha_core::CompositeRankBy,
+    corpus: Option<&Arc<CorpusStats>>,
+    params: Bm25Params,
+    combined: &Bm25Scorer,
+    rejected: &dyn Fn(u32) -> bool,
+    filter_set: &FilterSetFn<'_>,
+    span_fetch: Option<VectorSpanFetch<'_>>,
+    top_k: Option<usize>,
+) -> Result<DocScores, KoshaError> {
+    let (combine, clauses) = composite.parts();
+    if combine == kosha_core::RankCombine::Sum && composite.all_bm25() {
+        // One OR over every clause's lists: a sum of BM25 clauses is the
+        // sum of their lists' scores, pruned with block-max ceilings.
+        let groups: Vec<(&QueryAnalysis, &[FieldBoost])> = analysis
+            .composite()
+            .iter()
+            .map(|(child, fields)| (child, fields.as_slice()))
+            .collect();
+        return score_field_query(
+            reader,
+            segment,
+            &groups,
+            kosha_core::QueryOperator::Or,
+            corpus,
+            params,
+            combined,
+            rejected,
+            span_fetch,
+            top_k,
+        );
+    }
+    let mut children = analysis.composite().iter();
+    let mut out = DocScores::default();
+    let merge = |scores: DocScores, out: &mut DocScores| {
+        for (doc, score) in scores {
+            let slot = out.entry(doc).or_insert(match combine {
+                kosha_core::RankCombine::Sum => 0.0,
+                kosha_core::RankCombine::Max => f64::NEG_INFINITY,
+            });
+            match combine {
+                kosha_core::RankCombine::Sum => *slot += score,
+                kosha_core::RankCombine::Max => *slot = slot.max(score),
+            }
+        }
+    };
+    for clause in clauses {
+        let scores = if clause.bm25.is_some() {
+            let Some((child, fields)) = children.next() else {
+                continue;
+            };
+            score_field_query(
+                reader,
+                segment,
+                &[(child, fields.as_slice())],
+                kosha_core::QueryOperator::Or,
+                corpus,
+                params.clone(),
+                combined,
+                rejected,
+                span_fetch,
+                None,
+            )?
+        } else if let Some(ref filter) = clause.filter {
+            let key = serde_json::to_string(filter).map_err(KoshaError::Serde)?;
+            let set = filter_set(&key, filter)?;
+            let weight = clause.weight();
+            set.iter()
+                .filter(|&doc| !rejected(doc))
+                .map(|doc| (doc, weight))
+                .collect()
+        } else {
+            continue;
+        };
+        merge(scores, &mut out);
+    }
+    Ok(out)
+}
+
+/// How one field of a field query is scored (`None`: the combined scorer
+/// and lengths, for `_all`).
+struct FieldScoring {
+    boost: f64,
+    scorer: Option<Bm25Scorer>,
+    lengths: Option<Arc<Vec<u32>>>,
+}
+
+/// Exact top-`k` of an OR over per-field posting lists (#731), each list
+/// scored `boost × BM25` with its field's scorer: MaxScore, term at a time.
+/// A list's ceiling is `boost × BM25(max tf, df, length 0)` (BM25 falls
+/// with length). Lists are taken in query order; once the k-th best
+/// partial score beats the sum of the remaining lists' ceilings, a
+/// document first seen in those lists cannot reach the top `k` and is not
+/// scored, only counted — with a 0 score, below every top-`k` hit — so
+/// `total_hits` stays exact and the top `k` (ties by id) match the
+/// exhaustive scorer.
+fn max_score_union(
+    mut lists: Vec<(
+        &FieldScoring,
+        &Bm25Scorer,
+        u32,
+        kosha_segment::ScoringPostingsRef<'_>,
+    )>,
+    k: usize,
+    segment: &str,
+    rejected: &dyn Fn(u32) -> bool,
+    length_of: &dyn Fn(&FieldScoring, u32) -> Option<u32>,
+) -> Result<DocScores, KoshaError> {
+    let ceiling = |(field, scorer, df, postings): &(
+        &FieldScoring,
+        &Bm25Scorer,
+        u32,
+        kosha_segment::ScoringPostingsRef<'_>,
+    )| {
+        let max_tf = match postings {
+            kosha_segment::ScoringPostingsRef::Blocked(blocked) => (0..blocked.block_count())
+                .map(|b| blocked.summary(b).max_tf)
+                .max()
+                .unwrap_or(0),
+            kosha_segment::ScoringPostingsRef::Decoded(decoded) => {
+                decoded.iter().map(|p| p.term_frequency).max().unwrap_or(0)
+            }
+        };
+        field.boost * scorer.score_term(max_tf, *df, 0)
+    };
+    // Taken in query order, not best ceiling first: each document then sums
+    // its terms in the order the exhaustive scorer does, so the scores are
+    // bit-identical to it.
+    let bounded: Vec<(f64, _)> = lists.drain(..).map(|l| (ceiling(&l), l)).collect();
+    let mut rest: Vec<f64> = vec![0.0; bounded.len() + 1];
+    for i in (0..bounded.len()).rev() {
+        rest[i] = rest[i + 1] + bounded[i].0;
+    }
+    let mut scores = DocScores::default();
+    let mut counted: HashSet<u32> = HashSet::new();
+    let mut block: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
+    let mut kth: Vec<f64> = Vec::new();
+    for (i, (_, (field, scorer, df, postings))) in bounded.iter().enumerate() {
+        let threshold = if scores.len() >= k {
+            kth.clear();
+            kth.extend(scores.values().copied());
+            let (_, nth, _) = kth.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+            *nth
+        } else {
+            f64::NEG_INFINITY
+        };
+        let prune = threshold > rest[i];
+        for_each_scoring_posting(postings, &mut block, segment, |doc_seq, tf| {
+            if rejected(doc_seq) {
+                return;
+            }
+            if prune && !scores.contains_key(&doc_seq) {
+                counted.insert(doc_seq);
+                return;
+            }
+            let Some(length) = length_of(field, doc_seq) else {
+                return;
+            };
+            *scores.entry(doc_seq).or_insert(0.0) +=
+                field.boost * scorer.score_term(tf, *df, length);
+        })?;
+    }
+    for doc_seq in counted {
+        scores.entry(doc_seq).or_insert(0.0);
+    }
+    Ok(scores)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_field_query(
     reader: &SegmentReader,
     segment: &str,
-    analysis: &QueryAnalysis,
-    fields: &[FieldBoost],
+    groups: &[(&QueryAnalysis, &[FieldBoost])],
     operator: kosha_core::QueryOperator,
     corpus: Option<&Arc<CorpusStats>>,
     params: Bm25Params,
     combined: &Bm25Scorer,
     rejected: &dyn Fn(u32) -> bool,
     span_fetch: Option<VectorSpanFetch<'_>>,
+    top_k: Option<usize>,
 ) -> Result<DocScores, KoshaError> {
     let Some(field_index) = reader.field_index() else {
         return Ok(DocScores::default());
@@ -2415,19 +2680,20 @@ fn score_field_query(
     let segment_analysis = reader.footer().analysis.as_ref();
 
     // How each field is scored, and which (slot, key) pairs it reads.
-    struct FieldScoring {
-        boost: f64,
-        scorer: Option<Bm25Scorer>,
-        lengths: Option<Arc<Vec<u32>>>,
-    }
-    let mut scoring: Vec<FieldScoring> = Vec::with_capacity(fields.len());
-    let mut slots: std::collections::BTreeMap<u32, Vec<(usize, String)>> =
+    let mut scoring: Vec<FieldScoring> = Vec::new();
+    // Slots are per group (a composite `rank_by` clause, #728): an AND
+    // query needs each of its own slots matched.
+    let mut slots: std::collections::BTreeMap<(usize, u32), Vec<(usize, String)>> =
         std::collections::BTreeMap::new();
-    for (i, field) in fields.iter().enumerate() {
+    let fields = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(g, (analysis, fields))| fields.iter().map(move |f| (g, *analysis, f)));
+    for (i, (group, analysis, field)) in fields.enumerate() {
         let reading = analysis.for_field(segment_analysis, &field.field);
         let present = field.is_all() || field_index.fields.contains_key(&field.field);
         for (term, slot) in &reading.positioned {
-            let entry = slots.entry(*slot).or_default();
+            let entry = slots.entry((group, *slot)).or_default();
             if present {
                 let key = if field.is_all() {
                     term.clone()
@@ -2464,6 +2730,34 @@ fn score_field_query(
         slots.values().flatten().map(|(_, key)| key.as_str()),
         span_fetch,
     );
+    let length_of = |field: &FieldScoring, doc_seq: u32| -> Option<u32> {
+        match field.lengths {
+            Some(ref lengths) => Some(lengths.get(doc_seq as usize).copied().unwrap_or(0)),
+            None => reader.doc_meta(doc_seq).map(|meta| meta.field_length),
+        }
+    };
+    if let (kosha_core::QueryOperator::Or, Some(k)) = (operator, top_k.filter(|&k| k > 0)) {
+        let mut lists = Vec::new();
+        for (i, key) in slots.values().flatten() {
+            if let Some((_, postings)) = reader
+                .read_scoring_postings_for_terms(std::slice::from_ref(key))?
+                .pop()
+            {
+                let field = &scoring[*i];
+                let scorer = field.scorer.as_ref().unwrap_or(combined);
+                let segment_df = u32::try_from(postings.doc_count()).unwrap_or(u32::MAX);
+                let df = scorer.doc_frequency(key, segment_df);
+                lists.push((field, scorer, df, postings));
+            }
+        }
+        if !reader.is_tiered() && reader.take_blob_read_failure() {
+            return Err(KoshaError::CorruptSegment(format!(
+                "segment {segment}: posting blob unreadable for a present field term \
+                 (evicted or corrupt) — retry after rehydration"
+            )));
+        }
+        return max_score_union(lists, k, segment, rejected, &length_of);
+    }
     // `(doc_seq, tf)` only: this scorer never reads positions (a phrase
     // restricted to fields is matched on the general path).
     let mut union = SlotUnion::new(
@@ -2499,12 +2793,8 @@ fn score_field_query(
                 if !union.wanted(doc_seq) || rejected(doc_seq) {
                     return;
                 }
-                let length = match field.lengths {
-                    Some(ref lengths) => lengths.get(doc_seq as usize).copied().unwrap_or(0),
-                    None => match reader.doc_meta(doc_seq) {
-                        Some(meta) => meta.field_length,
-                        None => return,
-                    },
+                let Some(length) = length_of(field, doc_seq) else {
+                    return;
                 };
                 union.add(doc_seq, field.boost * scorer.score_term(tf, df, length));
             })?;
@@ -3002,16 +3292,17 @@ fn effective_knn_budget(requested: usize, total_centroids: usize) -> usize {
 
 /// [`knn_rank_postings`] cut separately per encoding: the f32 sources
 /// (`columns[i]` is `None`) under `budgets.0`, the RaBitQ ones under
-/// `budgets.1`, rankings back in `sources` order. Returns the merged
-/// result and the budget the plan records: the looser of the two cutoffs
-/// and the larger budget, which only a segment left without a ranking
-/// (it could not be scored) plans by.
+/// `budgets.1`, rankings back in `sources` order. Also returns each
+/// encoding's `(cutoff, budget)` (`[f32, RaBitQ]`, `None` without such a
+/// source): a segment left without a ranking (it could not be scored)
+/// plans by its own encoding's. The merged `cutoff` is the f32 one when
+/// there is one.
 fn knn_rank_by_encoding<'a>(
     sources: &[ColumnPlanSource<'a>],
     columns: &[Option<kosha_segment::KnnColumnCost>],
     budgets: (usize, usize),
     rank: impl Fn(&[ColumnPlanSource<'a>], usize) -> KnnRankedPostings,
-) -> (KnnRankedPostings, usize) {
+) -> (KnnRankedPostings, [Option<(f32, usize)>; 2]) {
     let part = |rabitq: bool| -> Vec<ColumnPlanSource<'a>> {
         sources
             .iter()
@@ -3037,16 +3328,19 @@ fn knn_rank_by_encoding<'a>(
             next.and_then(Iterator::next).cloned().flatten()
         })
         .collect();
+    let cutoffs = [&f32_part, &rabitq_part].map(|p| p.as_ref().map(|(r, b)| (r.cutoff, *b)));
     let parts = || f32_part.iter().chain(rabitq_part.iter());
     let merged = KnnRankedPostings {
-        cutoff: parts()
-            .map(|(r, _)| r.cutoff)
-            .fold(f32::NEG_INFINITY, f32::max),
+        cutoff: cutoffs
+            .iter()
+            .flatten()
+            .next()
+            .map_or(f32::NEG_INFINITY, |c| c.0),
         rule: parts().find_map(|(r, _)| r.rule),
         rankings,
         exact_centroids: parts().map(|(r, _)| r.exact_centroids).sum(),
     };
-    (merged, parts().map(|(_, b)| *b).max().unwrap_or(0))
+    (merged, cutoffs)
 }
 
 /// Preflight of a codes-scan plan (K10 iii): the RaBitQ postings the plan
@@ -3272,6 +3566,16 @@ fn knn_segment_prune_from_env() -> bool {
     )
 }
 
+fn sharded_knn_centroids_from_env() -> bool {
+    matches!(
+        std::env::var("KOSHA_SHARDED_KNN_CENTROIDS")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("on")
+    )
+}
+
 fn knn_exact_threshold_from_env() -> usize {
     std::env::var("KOSHA_KNN_EXACT_THRESHOLD")
         .ok()
@@ -3472,6 +3776,21 @@ struct KnnPlan {
     cutoff_rule: Option<KnnCutoffRule>,
     /// See [`SearchPhaseStats::knn_plan_exact_centroids`].
     exact_centroids: usize,
+    /// Segments that plan by another `(cutoff, budget)` than `cutoff`
+    /// when they have no ranking: unscorable RaBitQ segments under the
+    /// codes-scan depth, which take the RaBitQ cut.
+    fallback_cutoffs: HashMap<kosha_core::SegmentId, (f32, usize)>,
+}
+
+impl KnnPlan {
+    /// The `(cutoff, budget)` a segment without a ranking plans by: its
+    /// own encoding's under the codes-scan depth, else the plan's.
+    fn cutoff_for(&self, segment_id: &kosha_core::SegmentId) -> Option<(f32, usize)> {
+        self.fallback_cutoffs
+            .get(segment_id)
+            .copied()
+            .or(self.cutoff)
+    }
 }
 
 /// One probed segment as kNN planning sees it: the scores of its
@@ -4221,8 +4540,11 @@ pub struct SearchPhaseStats {
     /// Segments whose quantized column the default per-segment kNN path
     /// probed (not the global pass).
     pub knn_seg_quantized: usize,
-    /// Of those, segments without a whole local `doc_vectors.bin`: their
-    /// quantized estimates were returned unrescored as final scores.
+    /// Of those, segments whose quantized estimates were returned
+    /// unrescored as final scores: only with rescoring disabled
+    /// (`KOSHA_VECTOR_RESCORE_FACTOR=0`). An exact vector that cannot be
+    /// read fails the segment instead (F42), counted in
+    /// `knn_failed_segments`.
     pub knn_seg_unrescored: usize,
     /// See `SearchResult::knn_mode`; `None` for a non-kNN query.
     pub knn_mode: Option<KnnMode>,
@@ -4245,6 +4567,10 @@ pub struct SearchPhaseStats {
     /// namespace-wide top-k floor, so no block of theirs was scored
     /// (issue #248).
     pub wand_segments_skipped: usize,
+    /// Segments skipped before opening because their footer's column stats
+    /// put every value outside the query's `range` (#702), where the filter
+    /// blooms alone would have kept them.
+    pub segments_pruned_by_range: usize,
     /// Whether segments shared one top-k floor and were visited in
     /// descending order of their score ceiling (issue #248). Only plain
     /// ranked lexical queries over more than one segment do.
@@ -4352,6 +4678,8 @@ struct OpenStatsCollector {
     wand_docs_scored: AtomicUsize,
     /// See [`SearchPhaseStats::wand_segments_skipped`].
     wand_segments_skipped: AtomicUsize,
+    /// See [`SearchPhaseStats::segments_pruned_by_range`].
+    segments_pruned_by_range: AtomicUsize,
     /// See [`SearchPhaseStats::and_join_early_exits`].
     and_join_early_exits: AtomicUsize,
     /// See [`SearchPhaseStats::and_join_members_past_cap`].
@@ -4403,8 +4731,14 @@ pub struct Searcher {
     /// Two-stage kNN planning over i8 centroid codes; see
     /// [`Searcher::with_knn_plan_i8`]. Default from `KOSHA_KNN_PLAN_I8`.
     knn_plan_i8: bool,
+    /// How long an admitted search may run; see
+    /// [`Searcher::with_search_deadline`]. Default `None`.
+    search_deadline: Option<Duration>,
     knn_segment_nprobe: usize,
     knn_namespace_centroids: bool,
+    /// Load and merge per-shard namespace centroid snapshots on sharded
+    /// namespaces (sharding v2 P1-4). Default from `KOSHA_SHARDED_KNN_CENTROIDS`, off.
+    sharded_knn_centroids: bool,
     namespace_centroids: Mutex<NamespaceCentroidCache>,
     namespace_centroid_source: Option<Box<NamespaceCentroidSource>>,
     /// Leaving segments out of the kNN plan by their score floors; see
@@ -4617,11 +4951,13 @@ impl Searcher {
             knn_global_rescore_max: knn_global_rescore_max_from_env(),
             rrf_shortlist_hydration_limit: ShortlistHydrationLimit::UNLIMITED,
             knn_plan_i8: kosha_segment::knn_plan_i8_from_env(),
+            search_deadline: None,
             knn_segment_nprobe: std::env::var("KOSHA_KNN_SEGMENT_NPROBE")
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0),
             knn_namespace_centroids: kosha_segment::namespace_centroids::enabled(),
+            sharded_knn_centroids: sharded_knn_centroids_from_env(),
             namespace_centroids: Mutex::new(NamespaceCentroidCache::default()),
             namespace_centroid_source: None,
             knn_segment_prune: knn_segment_prune_from_env(),
@@ -4780,6 +5116,19 @@ impl Searcher {
         self
     }
 
+    /// One segment's share of the request's byte ceiling for growing its
+    /// quantized rescore shortlist past the factor-sized list: the ceiling
+    /// split evenly over the manifest's `segments`, so the shares sum to at
+    /// most the ceiling and each is fixed by the manifest, not by which
+    /// segment fetches first. Unlimited without a ceiling (no S3).
+    fn segment_shortlist_limit(&self, segments: usize) -> ShortlistHydrationLimit {
+        let mut limit = self.rrf_shortlist_hydration_limit;
+        if limit.max_bytes != u64::MAX {
+            limit.max_bytes /= segments.max(1) as u64;
+        }
+        limit
+    }
+
     /// Caps how many quantized candidates global rescoring
     /// ([`Searcher::knn_global_rescore`]) reads exact vectors for, per
     /// query. Without a cap every candidate the error bounds cannot rule
@@ -4823,6 +5172,19 @@ impl Searcher {
         self
     }
 
+    /// Shed a search with [`KoshaError::Overloaded`] (HTTP 429 at the
+    /// server) once `deadline` has passed since it asked for memory
+    /// admission. Checked between stages (after the kNN plan, before each
+    /// segment is scored), so a search overruns it by at most the stage
+    /// in progress. Bounds how long one search holds its admission (and
+    /// the server's scoring slot) on a pod too starved to finish it in
+    /// time; the queue and admission timeouts bound only the waits before
+    /// that. `None` (the default): no limit.
+    pub fn with_search_deadline(mut self, deadline: Option<Duration>) -> Self {
+        self.search_deadline = deadline;
+        self
+    }
+
     /// Probe the nearest `nprobe` summarized segments, plus every segment
     /// without a usable summary. Zero (the default) disables coarse pruning.
     pub fn with_knn_segment_nprobe(mut self, nprobe: usize) -> Self {
@@ -4855,7 +5217,12 @@ impl Searcher {
         let Some(knn) = &query.knn else {
             return HashSet::new();
         };
-        if knn.is_late_interaction() || knn.filter.is_some() {
+        if knn.exact {
+            return HashSet::new();
+        }
+        // Centroid routing picks segments by distance alone; a filter can put
+        // its only passing documents anywhere.
+        if knn.is_late_interaction() || knn.filter.is_some() || query.filter.is_some() {
             return HashSet::new();
         }
         let footers: Vec<_> = manifest.segments.iter().map(&mut footer).collect();
@@ -4889,6 +5256,13 @@ impl Searcher {
         self
     }
 
+    /// Enable or disable per-shard namespace centroid planning on sharded
+    /// namespaces (sharding v2 P1-4, `KOSHA_SHARDED_KNN_CENTROIDS`, default off).
+    pub fn with_sharded_knn_centroids(mut self, on: bool) -> Self {
+        self.sharded_knn_centroids = on;
+        self
+    }
+
     pub fn with_namespace_centroid_source(
         mut self,
         source: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static,
@@ -4897,21 +5271,24 @@ impl Searcher {
         self
     }
 
-    fn namespace_centroid_snapshot(
+    fn load_centroid_snapshot(
         &self,
         namespace: &NamespaceId,
-        manifest: &Manifest,
+        version: u64,
+        segment_ids: &[&str],
     ) -> Option<Arc<NamespaceCentroidSnapshot>> {
-        let key @ (_, _, _, has_tail) = corpus_key(namespace, manifest);
-        // The published directory never contains transient tail segments.
-        if has_tail {
-            return None;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for id in segment_ids {
+            for &b in id.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
+        let key: CorpusKey = (namespace.0.clone(), version, h, false);
         let matches = |snapshot: &NamespaceCentroidSnapshot| {
-            snapshot.matches(
-                manifest.version,
-                manifest.segments.iter().map(|s| s.segment_id.0.as_str()),
-            )
+            snapshot.matches(version, segment_ids.iter().copied())
         };
         if let Some(hit) = self.namespace_centroids.lock().unwrap().get(&key, matches) {
             return hit;
@@ -4937,6 +5314,61 @@ impl Searcher {
             .unwrap()
             .insert(key, snapshot.clone(), bytes);
         snapshot
+    }
+
+    fn namespace_centroid_snapshot(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+    ) -> Option<Arc<NamespaceCentroidSnapshot>> {
+        let (_, _, _, has_tail) = corpus_key(namespace, manifest);
+        // The published directory never contains transient tail segments.
+        if has_tail {
+            return None;
+        }
+        let seg_ids: Vec<&str> = manifest
+            .segments
+            .iter()
+            .map(|s| s.segment_id.0.as_str())
+            .collect();
+        self.load_centroid_snapshot(namespace, manifest.version, &seg_ids)
+    }
+
+    /// Load each non-empty shard's `namespace-centroids.v1.json` snapshot,
+    /// matched against that shard's manifest version and segment list.
+    fn sharded_centroid_snapshots(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+    ) -> Option<Vec<(u32, Arc<NamespaceCentroidSnapshot>)>> {
+        if !self.sharded_knn_centroids || !manifest.shards.is_some_and(|n| n > 1) {
+            return None;
+        }
+        if manifest
+            .segments
+            .iter()
+            .any(|s| kosha_core::is_tail_segment_id(&s.segment_id.0))
+        {
+            return None;
+        }
+        let mut by_shard: std::collections::BTreeMap<u32, Vec<String>> = Default::default();
+        for entry in &manifest.segments {
+            let (shard_idx, local_seg) =
+                kosha_core::sharding::split_merged_segment_id(&entry.segment_id)?;
+            by_shard.entry(shard_idx).or_default().push(local_seg.0);
+        }
+        if by_shard.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(by_shard.len());
+        for (shard_idx, local_ids) in by_shard {
+            let version = *manifest.shard_manifest_versions.get(&shard_idx)?;
+            let shard_ns = kosha_core::sharding::shard_namespace(namespace, shard_idx);
+            let refs: Vec<&str> = local_ids.iter().map(String::as_str).collect();
+            let snap = self.load_centroid_snapshot(&shard_ns, version, &refs)?;
+            out.push((shard_idx, snap));
+        }
+        Some(out)
     }
 
     /// Whether kNN planning leaves out, unscored, every segment whose
@@ -5281,8 +5713,7 @@ impl Searcher {
         query: &SearchQuery,
         knn: &kosha_core::KnnQuery,
         pruned: &KnnPrunedSegments,
-        cutoff: Option<(f32, usize)>,
-        rankings: &HashMap<kosha_core::SegmentId, kosha_segment::KnnSegmentRanking>,
+        plan: &KnnPlan,
         tombstones: Option<
             &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
@@ -5297,10 +5728,10 @@ impl Searcher {
         // This pass runs unfiltered requests only, so the one restriction
         // a segment can have is its deleted documents.
         let refill = kosha_segment::KnnRefill::BudgetedSegments;
-        let budget_for = |segment_id: &kosha_core::SegmentId| match cutoff {
+        let budget_for = |segment_id: &kosha_core::SegmentId| match plan.cutoff_for(segment_id) {
             // The plan's ranking of this segment's postings (#436), when
             // it has one; the segment ranks its own otherwise.
-            Some((max_distance, max_probes)) => match rankings.get(segment_id) {
+            Some((max_distance, max_probes)) => match plan.rankings.get(segment_id) {
                 Some(ranking) => kosha_segment::KnnProbeBudget::Planned { ranking, refill },
                 None => kosha_segment::KnnProbeBudget::Within {
                     max_distance,
@@ -5488,6 +5919,8 @@ impl Searcher {
         permit: &AdmissionPermit,
         open_stats: &OpenStatsCollector,
     ) -> Result<KnnPlan, KoshaError> {
+        #[cfg(test)]
+        std::thread::sleep(KNN_PLAN_DELAY.with(|delay| delay.get()));
         let budgeted = knn_global_budget_enabled();
         let requested = knn.num_candidates.max(1);
         let prunable = query.has_prunable_filter();
@@ -5547,7 +5980,7 @@ impl Searcher {
                         SegmentReader::read_footer(&seg_dir).ok()
                     });
                     if let Some(footer) = footer.as_deref() {
-                        if !query.segment_may_match_filters(footer.filter_blooms.as_ref()) {
+                        if !query.segment_may_match_filters(footer) {
                             let status =
                                 kosha_segment::footer_vector_field_status(footer, &knn.field)
                                     .unwrap_or(VectorFieldStatus::Legacy { dim: None });
@@ -5668,6 +6101,11 @@ impl Searcher {
         let mut exact_segments = HashSet::new();
         let (mut exact_count, mut ann_count) = (0usize, 0usize);
         for info in per_segment.iter().filter(|info| info.probeable) {
+            if knn.exact {
+                exact_segments.insert(info.segment_id.clone());
+                exact_count += 1;
+                continue;
+            }
             let Some((passing, doc_count)) = info.passing else {
                 ann_count += 1;
                 continue;
@@ -5722,6 +6160,7 @@ impl Searcher {
             filtered_candidates,
             cutoff_rule: None,
             exact_centroids: 0,
+            fallback_cutoffs: HashMap::new(),
         };
 
         if !budgeted {
@@ -5771,7 +6210,6 @@ impl Searcher {
             && !restricted
             && !prunable
             && knn.vector.iter().all(|x| x.is_finite())
-            && tombstones.is_none_or(|t| t.values().all(HashSet::is_empty))
             && knn_relative_cutoff_eps().is_none()
             && rabitq.is_none()
             && !probed.is_empty()
@@ -5781,33 +6219,161 @@ impl Searcher {
                     || info.centroids.is_some()
             })
         {
-            if let Some(snapshot) = self.namespace_centroid_snapshot(namespace, manifest) {
-                let eligible: HashMap<_, _> = probed
-                    .iter()
-                    .map(|info| (info.segment_id.0.as_str(), info.centroids.unwrap()))
-                    .collect();
-                let directory = &snapshot.directory;
-                if eligible.iter().all(|(&id, &count)| {
-                    directory.posting_count(id, &knn.field, knn.vector.len()) == count
-                }) {
-                    let (hits, scored) = directory.lookup(
-                        &knn.field, &knn.vector, alpha, requested, |id| eligible.contains_key(id),
-                    );
+            // Sharding v2 (P1-4): tombstone-aware centroid planning. Skip
+            // fully-tombstoned segments and widen the posting budget when
+            // live density drops so recall stays within 0.005 of unsharded.
+            let doc_counts: HashMap<&str, u32> = manifest
+                .segments
+                .iter()
+                .map(|e| (e.segment_id.0.as_str(), e.doc_count))
+                .collect();
+            let mut eligible: HashMap<&str, usize> = HashMap::with_capacity(probed.len());
+            let mut total_docs: u64 = 0;
+            let mut live_docs: u64 = 0;
+            for info in &probed {
+                let seg_id = info.segment_id.0.as_str();
+                let docs = doc_counts.get(seg_id).copied().unwrap_or(0);
+                let deleted = tombstones
+                    .and_then(|t| t.get(info.segment_id))
+                    .map_or(0, HashSet::len)
+                    .min(docs as usize) as u32;
+                let live = docs.saturating_sub(deleted);
+                total_docs += u64::from(docs);
+                live_docs += u64::from(live);
+                if docs == 0 || live > 0 {
+                    eligible.insert(seg_id, info.centroids.unwrap());
+                }
+            }
+            let total_eligible_postings: usize = eligible.values().copied().sum();
+            let lookup_limit = if eligible.is_empty() || total_eligible_postings == 0 {
+                0
+            } else if live_docs < total_docs {
+                let live_fraction = (live_docs as f64 / total_docs.max(1) as f64).clamp(0.01, 1.0);
+                filtered_knn_budget(
+                    effective_knn_budget(requested, total_eligible_postings),
+                    Some(live_fraction),
+                )
+                .max(requested)
+                .min(total_eligible_postings)
+            } else {
+                requested
+            };
+
+            if lookup_limit > 0 {
+                type CentroidPlan = (Vec<(String, u32, f32)>, usize);
+                let is_sharded = manifest.shards.is_some_and(|n| n > 1);
+                let planned: Option<CentroidPlan> = if is_sharded {
+                    self.sharded_centroid_snapshots(namespace, manifest)
+                        .and_then(|shard_snaps| {
+                            let mut eligible_by_shard: HashMap<(u32, String), String> =
+                                HashMap::with_capacity(eligible.len());
+                            for (shard_idx, snap) in &shard_snaps {
+                                let directory = &snap.directory;
+                                for (&merged_id, &count) in &eligible {
+                                    if let Some((idx, local)) =
+                                        kosha_core::sharding::split_merged_segment_id(
+                                            &kosha_core::SegmentId(merged_id.to_string()),
+                                        )
+                                    {
+                                        if idx == *shard_idx {
+                                            if directory.posting_count(
+                                                &local.0,
+                                                &knn.field,
+                                                knn.vector.len(),
+                                            ) != count
+                                            {
+                                                return None;
+                                            }
+                                            eligible_by_shard.insert(
+                                                (*shard_idx, local.0),
+                                                merged_id.to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if eligible_by_shard.len() != eligible.len() {
+                                return None;
+                            }
+                            let dir_refs: Vec<(
+                                u32,
+                                &kosha_segment::namespace_centroids::Directory,
+                            )> = shard_snaps
+                                .iter()
+                                .map(|(idx, snap)| (*idx, &snap.directory))
+                                .collect();
+                            let (hits, scored) =
+                                kosha_segment::namespace_centroids::Directory::lookup_many(
+                                    &dir_refs,
+                                    &knn.field,
+                                    &knn.vector,
+                                    alpha,
+                                    lookup_limit,
+                                    |shard_idx, local_id| {
+                                        eligible_by_shard
+                                            .contains_key(&(shard_idx, local_id.to_string()))
+                                    },
+                                );
+                            let combined = hits
+                                .into_iter()
+                                .filter_map(|(shard_idx, hit)| {
+                                    let merged = eligible_by_shard
+                                        .get(&(shard_idx, hit.segment.to_string()))?;
+                                    Some((merged.clone(), hit.posting, hit.score))
+                                })
+                                .collect();
+                            Some((combined, scored))
+                        })
+                } else {
+                    self.namespace_centroid_snapshot(namespace, manifest)
+                        .and_then(|snapshot| {
+                            let directory = &snapshot.directory;
+                            if !eligible.iter().all(|(&id, &count)| {
+                                directory.posting_count(id, &knn.field, knn.vector.len()) == count
+                            }) {
+                                return None;
+                            }
+                            let (hits, scored) = directory.lookup(
+                                &knn.field,
+                                &knn.vector,
+                                alpha,
+                                lookup_limit,
+                                |id| eligible.contains_key(id),
+                            );
+                            let combined = hits
+                                .into_iter()
+                                .map(|h| (h.segment.to_string(), h.posting, h.score))
+                                .collect();
+                            Some((combined, scored))
+                        })
+                };
+
+                if let Some((hits, scored)) = planned {
                     if let Some(last) = hits.last() {
-                        let cutoff = last.score;
-                        let mut selected = HashMap::<&str, Vec<_>>::new();
-                        for hit in hits {
-                            selected.entry(hit.segment).or_default().push((hit.posting, hit.score));
+                        let cutoff = last.2;
+                        let mut selected = HashMap::<String, Vec<(u32, f32)>>::new();
+                        for (seg, posting, score) in hits {
+                            selected.entry(seg).or_default().push((posting, score));
                         }
-                        plan.rankings = probed.iter().map(|info| {
-                            let id = info.segment_id;
-                            let postings = eligible[id.0.as_str()];
-                            let candidates = selected.get(id.0.as_str()).map_or(&[][..], Vec::as_slice);
-                            (id.clone(), kosha_segment::KnnSegmentRanking::from_candidates(
-                                postings, candidates, cutoff, requested,
-                            ))
-                        }).collect();
-                        plan.cutoff = Some((cutoff, requested));
+                        plan.rankings = probed
+                            .iter()
+                            .map(|info| {
+                                let id = info.segment_id;
+                                let postings = info.centroids.unwrap();
+                                let candidates =
+                                    selected.get(&id.0).map_or(&[][..], Vec::as_slice);
+                                (
+                                    id.clone(),
+                                    kosha_segment::KnnSegmentRanking::from_candidates(
+                                        postings,
+                                        candidates,
+                                        cutoff,
+                                        lookup_limit,
+                                    ),
+                                )
+                            })
+                            .collect();
+                        plan.cutoff = Some((cutoff, lookup_limit));
                         plan.exact_centroids = scored;
                         open_stats.knn_centroids.fetch_add(scored, Ordering::Relaxed);
                         return Ok(plan);
@@ -5891,8 +6457,12 @@ impl Searcher {
                 self.knn_segment_prune,
             )
         };
-        let (ranked, budget) = match &rabitq {
-            None => (rank(&sources, budgets.0), budgets.0),
+        let (ranked, cutoffs) = match &rabitq {
+            None => {
+                let ranked = rank(&sources, budgets.0);
+                let cutoff = (ranked.cutoff, budgets.0);
+                (ranked, [Some(cutoff), None])
+            }
             Some(depth) => knn_rank_by_encoding(&sources, &depth.columns, budgets, rank),
         };
         // A segment that could not be scored gets no ranking and ranks its
@@ -5904,7 +6474,17 @@ impl Searcher {
         if let Some(depth) = &rabitq {
             knn_rabitq_preflight(depth, &sources, &ranked.rankings, max_bytes, namespace)?;
         }
-        plan.cutoff = Some((ranked.cutoff, budget));
+        plan.cutoff = cutoffs[0].or(cutoffs[1]);
+        // An unranked RaBitQ segment plans by the RaBitQ cut, not f32's.
+        if let (Some(depth), Some(cutoff)) = (&rabitq, cutoffs[1]) {
+            plan.fallback_cutoffs = probed
+                .iter()
+                .zip(&ranked.rankings)
+                .zip(&depth.columns)
+                .filter(|((_, ranking), column)| ranking.is_none() && column.is_some())
+                .map(|((info, _), _)| (info.segment_id.clone(), cutoff))
+                .collect();
+        }
         plan.cutoff_rule = ranked.rule;
         plan.exact_centroids = ranked.exact_centroids;
         plan.rankings = probed
@@ -6045,7 +6625,7 @@ impl Searcher {
                     // cache entry. A segment the filter prunes is never
                     // opened by the scoring pass, so it is opened lexical-only.
                     let load_vectors = query_reads_vector_columns(query)
-                        && query.segment_may_match_filters(footer.filter_blooms.as_ref());
+                        && query.segment_may_match_filters(&footer);
                     let reader = self
                         .open_segment(
                             &namespace.0,
@@ -6475,7 +7055,12 @@ impl Searcher {
                     .map(std::borrow::Cow::Owned),
             };
             if let Some(footer) = footer.as_deref() {
-                if !query.segment_may_match_filters(footer.filter_blooms.as_ref()) {
+                if !query.segment_may_match_filters(footer) {
+                    if query.segment_pruned_by_range(footer) {
+                        open_stats
+                            .segments_pruned_by_range
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     return Ok(None);
                 }
                 if let Some(mode) = term_prune {
@@ -6614,8 +7199,13 @@ impl Searcher {
             || query.match_phrase.is_some()
             || query.fuzzy.is_some();
         // A hybrid request whose text tokenizes to nothing has an empty
-        // lexical list, not a "match every filtered document" one.
-        let has_only_filter = !has_query && query.filter.is_some() && rrf.is_none();
+        // lexical list, not a "match every filtered document" one. Next to
+        // `knn` with no lexical query, the filter only scopes the vector
+        // list (see `SearchQuery::is_pure_knn`): every passing document
+        // listed with a constant score would pad the neighbours with
+        // non-neighbours.
+        let has_only_filter =
+            !has_query && query.filter.is_some() && rrf.is_none() && query.knn.is_none();
         // A filter-only request for no hits (`size: 0`), with no kNN leg
         // and nothing to aggregate, needs only the number of passing
         // documents, not each of them materialized as a candidate.
@@ -6683,6 +7273,7 @@ impl Searcher {
             .zip(reader.field_index());
         let _tier_holds = if reader.is_tiered() && (has_query || multi_reading) {
             if self.two_tier_exact
+                && query.composite_rank().is_none()
                 && !multi_reading
                 && wand_eligible_query(query, analysis.has_text())
                 && (operator == kosha_core::QueryOperator::Or || effective_terms.len() == 1)
@@ -6713,7 +7304,24 @@ impl Searcher {
         } else {
             None
         };
-        if let Some(ref fuzzy) = query.fuzzy {
+        let field_top_k =
+            field_wand_eligible(query).then(|| query.from.saturating_add(query.max_results));
+        if let Some(composite) = query.composite_rank() {
+            seg_hits = score_composite(
+                &reader,
+                &entry.segment_id.0,
+                analysis,
+                composite,
+                corpus,
+                params.clone(),
+                &scorer,
+                &rejected,
+                &|key, clause| reader.filter_set(key, clause),
+                vector_fetch,
+                field_top_k,
+            )?;
+            seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
+        } else if let Some(ref fuzzy) = query.fuzzy {
             let scored = score_fuzzy_query(
                 &reader,
                 &entry.segment_id.0,
@@ -6733,14 +7341,14 @@ impl Searcher {
             let scored = score_field_query(
                 &reader,
                 &entry.segment_id.0,
-                analysis,
-                fields,
+                &[(analysis, fields)],
                 operator,
                 corpus,
                 params.clone(),
                 &scorer,
                 &rejected,
                 vector_fetch,
+                field_top_k,
             )?;
             seg_hits = scored;
             seg_hits.retain(|&doc_seq, _| reader.doc_meta(doc_seq).is_some());
@@ -7991,6 +8599,14 @@ impl Searcher {
             } else {
                 knn.k
             };
+            // Euclidean (#815): a wider cosine shortlist, rescored exactly
+            // below and cut back to `keep_k`.
+            let keep_k = fetch_k;
+            let fetch_k = if knn.is_euclidean() {
+                fetch_k.max(knn.num_candidates).max(knn.k.saturating_mul(4))
+            } else {
+                fetch_k
+            };
             // `knn.num_candidates` is a WHOLE-QUERY probe budget, not a
             // per-segment one. When the query layer managed to compute a
             // global cutoff, probe only centroids inside it; the union
@@ -8100,12 +8716,20 @@ impl Searcher {
                     });
                     open_stats.add_knn_scan(&scan);
                     match exact {
+                        // A quantized column scored from its postings (the
+                        // sidecar header was not local) holds estimates, not
+                        // exact scores: a lost segment (503), never a 200.
                         Some(Ok(exact))
-                            if fused_shortlist.is_some()
-                                && index.is_quantized()
+                            if index.is_quantized()
                                 && reader.footer().doc_vectors
                                 && exact.source == kosha_segment::ExactKnnSource::Postings =>
                         {
+                            eprintln!(
+                                "WARN: exact knn on a quantized column of {} could not read its \
+                                 exact vectors (doc_vectors.bin header not local) — treating as \
+                                 a lost segment",
+                                reader.segment_dir().display()
+                            );
                             knn_segment_degraded = true;
                             knn_segment_failed = true;
                             Vec::new()
@@ -8138,19 +8762,30 @@ impl Searcher {
                     }
                 }
                 Ok(Some(index)) if index.has_lazy_index() => {
-                    // Observability only (#381, off by default): would this
-                    // segment's quantized shortlist be rescored, or its
-                    // estimates returned as final?
+                    // Observability only (#381, off by default).
                     if self.knn_rescore_stats_on() && index.is_quantized() {
                         open_stats.knn_seg_quantized.fetch_add(1, Ordering::Relaxed);
-                        if !reader.rescores_quantized_locally() {
-                            open_stats
-                                .knn_seg_unrescored
-                                .fetch_add(1, Ordering::Relaxed);
-                        }
                     }
-                    let fused = fused_shortlist
-                        .filter(|_| index.is_quantized() && reader.footer().doc_vectors);
+                    // A quantized column that can never be rescored (inline
+                    // vectors, a sidecar without the field) is a structural
+                    // fault a retry cannot fix: the search fails as an
+                    // internal error, not a retryable 503 (F42).
+                    if let Some(why) = reader.quantized_rescore_unsupported(&knn.field) {
+                        eprintln!("ERROR: {why}");
+                        return Err(KoshaError::CorruptSegment(why));
+                    }
+                    // Every quantized column rescores its shortlist through
+                    // one path (the segment's `rescore_probed_shortlist`),
+                    // with exact vectors read by range where the sidecar is
+                    // not whole. An RRF leg brings its share of the request's
+                    // byte ceiling; any other kNN takes an even share over
+                    // the manifest's segments, so the segments together stay
+                    // within the ceiling, whatever order they score in.
+                    let fused = index.is_quantized().then(|| {
+                        fused_shortlist.unwrap_or_else(|| {
+                            self.segment_shortlist_limit(manifest.segments.len())
+                        })
+                    });
                     let probe_mode = (fused, knn_cutoff);
                     let (probe, scan) = kosha_segment::with_knn_scan_stats(|| match probe_mode {
                         (Some(limit), _) => {
@@ -8252,6 +8887,14 @@ impl Searcher {
                             .knn_segment_rescored
                             .fetch_add(scan.rescored, Ordering::Relaxed);
                     }
+                    // Estimates returned as final: only with rescoring off
+                    // (`KOSHA_VECTOR_RESCORE_FACTOR=0`); an unreadable exact
+                    // vector fails the segment instead.
+                    if self.knn_rescore_stats_on() && scan.unrescored > 0 {
+                        open_stats
+                            .knn_seg_unrescored
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     match probe {
                         Some(Ok(results)) => results,
                         // As above: a client error is a 400.
@@ -8310,12 +8953,30 @@ impl Searcher {
                     Vec::new()
                 }
             };
+            let knn_results = if knn.is_euclidean() && !knn_results.is_empty() {
+                let seqs: Vec<u32> = knn_results.iter().map(|&(doc_seq, _)| doc_seq).collect();
+                let exact = reader.knn_exact_scores_fetching_with(
+                    &knn.field,
+                    &knn.vector,
+                    &seqs,
+                    vector_fetch,
+                    true,
+                );
+                if exact.unavailable > 0 {
+                    knn_segment_degraded = true;
+                }
+                let mut scored = exact.scores;
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                scored
+            } else {
+                knn_results
+            };
             let knn_results = late_results
                 .unwrap_or(knn_results)
                 .into_iter()
                 // Filters and tombstones were applied inside the probe.
                 .filter(|(doc_seq, _)| reader.doc_meta(*doc_seq).is_some())
-                .take(fetch_k);
+                .take(keep_k);
             if rrf.is_some() {
                 // Hybrid: fused by rank across the namespace, never here.
                 // Merging per segment is what issue #250 was about: a
@@ -8324,15 +8985,12 @@ impl Searcher {
                 // dropped from segments that had lexical matches.
                 knn_hits.extend(knn_results);
             } else {
-                // kNN alone, or kNN next to a filter with no query text.
-                // Either way every vector hit passed the filter and so is
-                // already in `seg_hits` (filter-only) or `seg_hits` is
-                // empty (pure kNN): one formula applies per request.
+                // kNN with no lexical query, so no other arm filled
+                // `seg_hits`: a top-level filter was applied inside the
+                // probe, as `knn.filter` is.
+                debug_assert!(seg_hits.is_empty());
                 for (doc_seq, score) in knn_results {
-                    seg_hits
-                        .entry(doc_seq)
-                        .and_modify(|lexical| *lexical = *lexical * 0.5 + score * 0.5 * 100.0)
-                        .or_insert((score + 1.0) * 10.0);
+                    seg_hits.insert(doc_seq, (score + 1.0) * 10.0);
                 }
             }
         }
@@ -8358,7 +9016,12 @@ impl Searcher {
             query
                 .aggs
                 .iter()
-                .map(|(name, agg)| Ok((name.clone(), aggregate_matches(src, &wanted, agg)?)))
+                .map(|(name, agg)| {
+                    Ok((
+                        name.clone(),
+                        aggregate_matches(src, &wanted, agg, Some(&reader))?,
+                    ))
+                })
                 .collect::<Result<_, KoshaError>>()?
         };
         let total_hits = filter_only_count.unwrap_or(seg_hits.len());
@@ -8381,8 +9044,10 @@ impl Searcher {
         // `window` hits by the query's own score, whatever the cursor or
         // group cap: the window is chosen by that score, and the cap and
         // cursor apply to the rescored order in `search_inner`.
+        // A composite `rank_by` (#728) is the query's own score, not a
+        // rescore window: it pages like a plain lexical query.
         let score_ranked = rrf.is_some()
-            || query.rank_by.is_some()
+            || (query.rank_by.is_some() && query.composite_rank().is_none())
             || (sort_is_default_ranking(&query.sort) && !has_cursor && group_cap.is_none());
         // Hybrid under `limit_per`: each retriever's list is diversified
         // before it is cut to the window, so the cut needs the group values
@@ -8531,7 +9196,10 @@ impl Searcher {
             let rank = |a: &HitCandidate, b: &HitCandidate| {
                 compare_candidates(a, b, &query.sort, sort_value_fields)
             };
-            debug_assert!(query.rank_by.is_none(), "rank_by segments are score-ranked");
+            debug_assert!(
+                query.rank_by.is_none() || query.composite_rank().is_some(),
+                "rescoring rank_by segments are score-ranked"
+            );
             // The group cap first, over everything this segment matched:
             // whether a hit survives depends on the hits of its group that
             // rank above it, including ones before a cursor. A hit in the
@@ -8587,6 +9255,195 @@ impl Searcher {
                 corrupt_index: knn_segment_corrupt,
             }),
         }))
+    }
+
+    /// Up to `n` stored `field` vectors spread evenly over `manifest`'s
+    /// segments: query vectors for a recall check (#805). Segments whose
+    /// vectors are not readable locally contribute none.
+    /// `sparse_knn` (G07, #806): exact dot-product scoring. Each segment's
+    /// candidates are the documents indexing any of the query's
+    /// dimensions (a terms filter over the field's dimension column),
+    /// narrowed by the query and kNN filters, minus tombstones; each is
+    /// scored from its stored sparse vector.
+    fn search_sparse(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        sparse: &kosha_core::SparseKnnQuery,
+        tombstones: Option<
+            &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
+        >,
+        doc_store_hydrator: DocStoreHydrator<'_>,
+    ) -> Result<SearchResult, KoshaError> {
+        let hydrated;
+        let manifest = if tombstones.is_none()
+            && manifest
+                .deletion_vectors
+                .keys()
+                .any(|segment| !manifest.tombstones.contains_key(segment))
+        {
+            let mut copy = manifest.clone();
+            kosha_core::deletes::hydrate(&mut copy, |segment, vector| {
+                Ok(std::fs::read(
+                    self.data_dir.join(vector.path(namespace, segment)?),
+                )?)
+            })?;
+            hydrated = copy;
+            &hydrated
+        } else {
+            manifest
+        };
+        let tombstones = tombstones.unwrap_or(&manifest.tombstones);
+        let dims = FilterClause::Terms {
+            terms: std::collections::HashMap::from([(
+                sparse.field.clone(),
+                sparse.vector.indices.iter().map(u32::to_string).collect(),
+            )]),
+        };
+        // Only the best `keep` candidates are retained (pruned whenever the
+        // buffer doubles), so a dimension matching most of the corpus does
+        // not hold every candidate's stored fields.
+        let keep = sparse.k.min(query.from.saturating_add(query.max_results));
+        let by_score = |a: &ScoredDocument, b: &ScoredDocument| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.doc_id.0.cmp(&b.doc_id.0))
+        };
+        let mut scored: Vec<ScoredDocument> = Vec::new();
+        let mut total_hits = 0usize;
+        for entry in &manifest.segments {
+            let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+            let reader = self.open_segment(
+                &namespace.0,
+                &entry.segment_id.0,
+                seg_dir.clone(),
+                false,
+                None,
+                None,
+                None,
+            )?;
+            let mut candidates = reader.evaluate_filter(&dims)?;
+            for filter in [query.filter.as_ref(), sparse.filter.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                candidates.intersect_with(&reader.evaluate_filter(filter)?);
+            }
+            if let Some(dead) = tombstones.get(&entry.segment_id) {
+                candidates.remove_all(dead);
+            }
+            // A cold replica fetches the candidates' doc-store spans first.
+            if let Some(hydrate) = doc_store_hydrator {
+                hydrate(&[PageSegment {
+                    segment_dir: &seg_dir,
+                    reader: &reader,
+                    doc_seqs: candidates.iter().collect(),
+                    // `doc_record_full` also reads the dense-vector sidecar.
+                    vectors: true,
+                }]);
+            }
+            for seq in candidates.iter() {
+                let Some(record) = reader.doc_record_full(seq)? else {
+                    continue;
+                };
+                let Some(vector) = record
+                    .fields
+                    .iter()
+                    .find(|f| f.name == sparse.field && f.field_type == FieldType::SparseVector)
+                    .and_then(|f| serde_json::from_str::<kosha_core::SparseVector>(&f.value).ok())
+                else {
+                    continue;
+                };
+                scored.push(ScoredDocument {
+                    doc_id: record.doc_id,
+                    score: sparse.vector.dot(&vector),
+                    fields: record.fields,
+                    highlights: None,
+                    highlight: None,
+                    rank_details: None,
+                    fused_score: None,
+                    rerank_score: None,
+                });
+                total_hits += 1;
+                if scored.len() >= keep.max(1) * 2 {
+                    scored.sort_by(by_score);
+                    scored.truncate(keep);
+                }
+            }
+        }
+        scored.sort_by(by_score);
+        let results = scored
+            .into_iter()
+            .take(sparse.k)
+            .skip(query.from)
+            .take(query.max_results)
+            .collect();
+        Ok(SearchResult {
+            results,
+            total_hits: total_hits.min(sparse.k),
+            total_hits_relation: kosha_core::TotalHitsRelation::Eq,
+            aggregations: None,
+            knn_degraded_segments: None,
+            rerank_degraded: None,
+            rerank_degraded_reason: None,
+            knn_mode: Some("exact".into()),
+            knn_filtered_candidates: Some(total_hits as u64),
+            exhaustive_search_count: 0,
+            consistency_fallback: None,
+        })
+    }
+
+    pub fn sample_vectors(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        field: &str,
+        n: usize,
+    ) -> Vec<Vec<f32>> {
+        let mut out = Vec::new();
+        if n == 0 || manifest.segments.is_empty() {
+            return out;
+        }
+        // Spread the quota over every segment, a stride of them when there
+        // are more segments than samples.
+        let segments = manifest.segments.len();
+        let picked: Vec<_> = if segments > n {
+            (0..n)
+                .map(|i| &manifest.segments[i * segments / n])
+                .collect()
+        } else {
+            manifest.segments.iter().collect()
+        };
+        let per_segment = n.div_ceil(picked.len());
+        for entry in picked {
+            let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+            let Ok(reader) = self.open_segment(
+                &namespace.0,
+                &entry.segment_id.0,
+                seg_dir,
+                false,
+                None,
+                None,
+                None,
+            ) else {
+                continue;
+            };
+            let docs = reader.doc_count() as usize;
+            let step = (docs / per_segment).max(1);
+            for start in (0..docs).step_by(step).take(per_segment) {
+                if out.len() == n {
+                    return out;
+                }
+                // The first document of each stride that has the field.
+                if let Some(vector) = (start..(start + step).min(docs))
+                    .find_map(|seq| reader.stored_vector(field, seq as u32).ok().flatten())
+                {
+                    out.push(vector);
+                }
+            }
+        }
+        out
     }
 
     pub fn search(
@@ -8739,6 +9596,19 @@ impl Searcher {
         // Out-of-range BM25 parameters are a client error, not something
         // to clamp: every entry point funnels through here.
         query.validate()?;
+        query.check_indexed(&manifest.analysis_config())?;
+        if let Some(sparse) = &query.sparse_knn {
+            return self
+                .search_sparse(
+                    namespace,
+                    manifest,
+                    query,
+                    sparse,
+                    tombstones,
+                    doc_store_hydrator,
+                )
+                .map(|result| (result, SearchPhaseStats::default()));
+        }
         if query.rerank.is_some() {
             // The searcher never calls a provider; ignoring the field would
             // silently return an unreranked page.
@@ -8797,7 +9667,9 @@ impl Searcher {
                 },
                 None => &[query_reads_vector_columns(query)],
             };
-            Some(self.admit_search(namespace, manifest, load_modes, pruned)?)
+            let mut permit = self.admit_search(namespace, manifest, load_modes, pruned)?;
+            permit.deadline = self.search_deadline.map(|limit| (t_admit, limit));
+            Some(permit)
         };
         let admit_wall_ms = permit
             .as_ref()
@@ -9080,8 +9952,10 @@ impl Searcher {
         // Under `rank_by` a group cap applies to the rescored window only:
         // capping by the unmodified score first could drop a hit the
         // modifiers would have promoted.
-        let pre_rescore_cap =
-            group_cap.filter(|_| query.limit_per.is_some() && query.rank_by.is_none());
+        let pre_rescore_cap = group_cap.filter(|_| {
+            query.limit_per.is_some()
+                && (query.rank_by.is_none() || query.composite_rank().is_some())
+        });
         // `"now"` is resolved once, here, so every hit decays from the same
         // instant.
         let rank_by = query.compiled_rank_by()?;
@@ -9140,6 +10014,7 @@ impl Searcher {
                     &open_stats,
                 )?;
                 phase_stats.knn_plan_ms = t_knn_plan.elapsed().as_secs_f64() * 1e3;
+                permit.check_deadline("scoring (after the kNN plan)")?;
                 plan
             }
             _ => KnnPlan::default(),
@@ -9173,8 +10048,7 @@ impl Searcher {
                     query,
                     knn,
                     pruned,
-                    knn_plan.cutoff,
-                    &knn_plan.rankings,
+                    &knn_plan,
                     tombstones,
                     permit,
                     &open_stats,
@@ -9230,6 +10104,7 @@ impl Searcher {
             if !pruned.is_empty() && pruned.contains(&entry.segment_id) {
                 return Ok(None);
             }
+            permit.check_deadline("scoring a segment")?;
             self.score_segment(
                 namespace,
                 entry,
@@ -9242,7 +10117,7 @@ impl Searcher {
                 manifest,
                 permit,
                 &open_stats,
-                knn_plan.cutoff,
+                knn_plan.cutoff_for(&entry.segment_id),
                 knn_plan.rankings.get(&entry.segment_id),
                 knn_plan.exact_segments.contains(&entry.segment_id),
                 knn_global
@@ -9292,6 +10167,9 @@ impl Searcher {
                 phase_stats.wand_global_threshold = false;
                 open_stats.wand_docs_scored.store(0, Ordering::Relaxed);
                 open_stats.wand_segments_skipped.store(0, Ordering::Relaxed);
+                open_stats
+                    .segments_pruned_by_range
+                    .store(0, Ordering::Relaxed);
                 open_stats.and_join_early_exits.store(0, Ordering::Relaxed);
                 open_stats
                     .and_join_members_past_cap
@@ -9321,6 +10199,8 @@ impl Searcher {
         phase_stats.wand_docs_scored = open_stats.wand_docs_scored.load(Ordering::Relaxed);
         phase_stats.wand_segments_skipped =
             open_stats.wand_segments_skipped.load(Ordering::Relaxed);
+        phase_stats.segments_pruned_by_range =
+            open_stats.segments_pruned_by_range.load(Ordering::Relaxed);
         phase_stats.and_join_early_exits = open_stats.and_join_early_exits.load(Ordering::Relaxed);
         phase_stats.and_join_members_past_cap =
             open_stats.and_join_members_past_cap.load(Ordering::Relaxed);
@@ -9637,6 +10517,8 @@ impl Searcher {
             };
             page_idx.push(i);
         }
+        // Page segments handed to the hydrator.
+        let mut hydrated: Vec<usize> = Vec::new();
         if let Some(ensure_doc_store) = doc_store_hydrator {
             let mut page_segs: Vec<(usize, Vec<u32>)> = Vec::new();
             for (cand, &i) in candidates.iter().zip(&page_idx) {
@@ -9654,6 +10536,7 @@ impl Searcher {
                 }
             }
             if !page_segs.is_empty() {
+                hydrated = page_segs.iter().map(|(i, _)| *i).collect();
                 let request: Vec<PageSegment<'_>> = page_segs
                     .into_iter()
                     .map(|(i, doc_seqs)| {
@@ -9669,9 +10552,12 @@ impl Searcher {
                 ensure_doc_store(&request);
             }
         }
-        // Fresh listings for the reads: the hydrator just added spans.
-        for (_, _, spans) in &mut page_readers {
-            *spans = Default::default();
+        // Fresh listings for the segments the hydrator just added spans to.
+        // The others keep theirs: every page document there was local when
+        // it was taken, and a read that misses (a span evicted since) lists
+        // again before giving up (`read_local_range_reusing`).
+        for i in hydrated {
+            page_readers[i].2 = Default::default();
         }
 
         // Materialize fields / highlights only for the returned page — the
@@ -10587,6 +11473,9 @@ thread_local! {
     /// Thread-local because `search_inner` checks it on the calling
     /// thread, so concurrently running tests are unaffected.
     static FORCE_WAND_POISON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook: a kNN plan this slow, as on a pod whose plan waited
+    /// tens of seconds for CPU and I/O. Read on the calling thread.
+    static KNN_PLAN_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
 
 /// One segment's view of the shared floor: the floor itself, and the
@@ -10948,7 +11837,7 @@ fn merge_vector_aggregations<'a>(
         for (name, agg) in &query.aggs {
             aggs.entry(name.clone())
                 .or_default()
-                .merge(aggregate_matches(src, &wanted, agg)?);
+                .merge(aggregate_matches(src, &wanted, agg, Some(reader))?);
         }
     }
     Ok(())
@@ -11192,6 +12081,25 @@ fn shape_scorer(
 /// query can use a namespace-wide top-k floor (issue #248); the rest of
 /// the gate is per segment (ordered postings, every required term present)
 /// and is still checked there.
+/// Whether a field query's OR (or a composite `rank_by` sum, #731) may
+/// return only its exact top `from + max_results` with the rest counted:
+/// the conditions of [`wand_eligible_query`] bar `fields`, plus no score
+/// modifiers rescoring past the page.
+fn field_wand_eligible(query: &SearchQuery) -> bool {
+    query.fuzzy.is_none()
+        && query.limit_per.is_none()
+        && query.wildcard.is_none()
+        && query.match_phrase.is_none()
+        && query.knn.is_none()
+        && query.search_after.as_ref().is_none_or(|a| a.is_empty())
+        && sort_is_default_ranking(&query.sort)
+        && query.collapse.is_none()
+        && query.aggs.is_empty()
+        && query.score_modifiers().is_none()
+        && query.multi_rrf().is_none()
+        && query.from.saturating_add(query.max_results) > 0
+}
+
 fn wand_eligible_query(query: &SearchQuery, has_text: bool) -> bool {
     has_text
         // `fields` (#249) and `fuzzy` (#201) score on exhaustive paths whose
@@ -11453,6 +12361,14 @@ struct AggregationState {
     /// The bucketing the indices above were computed with, so a merge can
     /// check that every segment bucketed alike.
     histogram_params: Option<HistogramParams>,
+    /// `nested`: the elements counted and their sub-aggregations (#717).
+    nested: Option<Box<NestedPartial>>,
+}
+
+#[derive(Default)]
+struct NestedPartial {
+    doc_count: usize,
+    subs: HashMap<String, AggregationState>,
 }
 
 impl AggregationState {
@@ -11486,6 +12402,13 @@ impl AggregationState {
             let mine = self.histogram_sub.entry(index).or_default();
             for (name, partial) in subs {
                 mine.entry(name).or_default().merge(&partial);
+            }
+        }
+        if let Some(theirs) = other.nested {
+            let mine = self.nested.get_or_insert_with(Default::default);
+            mine.doc_count += theirs.doc_count;
+            for (name, state) in theirs.subs {
+                mine.subs.entry(name).or_default().merge(state);
             }
         }
     }
@@ -11691,6 +12614,8 @@ struct MetricPartial {
     /// The values themselves, kept only for `percentiles` (see
     /// [`MetricPartial::observe`]); `None` for every other metric.
     quantiles: Option<Box<quantile::QuantileState>>,
+    /// The distinct values, kept only for a `cardinality` sub-aggregation.
+    distinct: Option<std::collections::BTreeSet<String>>,
 }
 
 impl Default for MetricPartial {
@@ -11702,6 +12627,7 @@ impl Default for MetricPartial {
             max: f64::NEG_INFINITY,
             dates: 0,
             quantiles: None,
+            distinct: None,
         }
     }
 }
@@ -11748,6 +12674,11 @@ impl MetricPartial {
             self.quantiles
                 .get_or_insert_with(Default::default)
                 .merge(theirs);
+        }
+        if let Some(theirs) = &other.distinct {
+            self.distinct
+                .get_or_insert_with(Default::default)
+                .extend(theirs.iter().cloned());
         }
     }
 
@@ -11799,6 +12730,12 @@ impl MetricPartial {
     fn render_for(&self, agg: &Aggregation) -> Option<serde_json::Value> {
         match agg {
             Aggregation::Percentiles { percentiles } => Some(self.render_percentiles(percentiles)),
+            Aggregation::Cardinality { .. } => Some(serde_json::json!({
+                "value": self.distinct.as_ref().map_or(0, |d| d.len())
+            })),
+            Aggregation::ReverseNested { .. } => Some(serde_json::json!({
+                "doc_count": self.distinct.as_ref().map_or(0, |d| d.len())
+            })),
             other => other.metric().map(|(kind, _)| self.render(kind)),
         }
     }
@@ -11873,7 +12810,9 @@ fn aggregation_sources(agg: &Aggregation) -> Vec<(String, String)> {
         | Aggregation::ValueCount { .. }
         | Aggregation::Percentiles { .. }
         | Aggregation::Histogram { .. }
-        | Aggregation::DateHistogram { .. } => Vec::new(),
+        | Aggregation::DateHistogram { .. }
+        | Aggregation::Nested { .. }
+        | Aggregation::ReverseNested { .. } => Vec::new(),
     }
 }
 
@@ -12127,12 +13066,25 @@ fn source_values(
 
 /// One segment's partial of `agg` over its matching documents `wanted`
 /// (sorted, distinct doc_seqs).
+///
+/// `roots` names the segment's documents, for `reverse_nested` (#717);
+/// `None` when `src` holds the elements of a `nested` aggregation, whose
+/// roots are in [`NESTED_ROOT`].
 fn aggregate_matches(
     src: AggSource<'_>,
     wanted: &[u32],
     agg: &Aggregation,
+    roots: Option<&SegmentReader>,
 ) -> Result<AggregationState, KoshaError> {
     let mut state = AggregationState::default();
+    match agg {
+        Aggregation::Nested { nested, aggs } => {
+            return aggregate_nested(src, wanted, &nested.path, aggs.as_ref(), roots)
+        }
+        // Only under `nested`: see `aggregate_nested`.
+        Aggregation::ReverseNested { .. } => return Ok(state),
+        _ => {}
+    }
     if let Some((kind, field)) = agg.metric() {
         visit_metric_values(src, field, kind, wanted, |_, sample| {
             state.metric.observe(kind, sample)
@@ -12214,6 +13166,120 @@ fn aggregate_matches(
     Ok(state)
 }
 
+/// The element field holding the id of the root document an element of a
+/// `nested` aggregation came from. No document field can have this name.
+const NESTED_ROOT: &str = "\u{0}nested_root";
+
+/// The `(doc_seq, JSON text)` values of string column `container` for the
+/// candidates `wanted`.
+fn container_entries(
+    src: AggSource<'_>,
+    container: &str,
+    wanted: &[u32],
+) -> Result<Vec<(u32, String)>, KoshaError> {
+    use kosha_segment::filter_columns::FilterColumn;
+    let wanted_doc = |d: &u32| wanted.binary_search(d).is_ok();
+    Ok(match src {
+        AggSource::Rows(store) => store
+            .string_fields
+            .get(container)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|(d, _)| wanted_doc(d))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+        AggSource::Columns(reader) => {
+            match reader.filter_column(container, kosha_core::FilterColumnKind::String)? {
+                Some(column) => match &*column {
+                    FilterColumn::String(c) => c
+                        .entries()
+                        .filter(|(d, _)| wanted_doc(d))
+                        .map(|(d, v)| (d, v.to_string()))
+                        .collect(),
+                    _ => Vec::new(),
+                },
+                None => Vec::new(),
+            }
+        }
+    })
+}
+
+/// The root document `seq` of `src` belongs to: its id, or for an element
+/// of an enclosing `nested` aggregation, that element's root.
+fn nested_root(src: AggSource<'_>, roots: Option<&SegmentReader>, seq: u32) -> String {
+    if let Some(reader) = roots {
+        if let Some(meta) = reader.doc_meta(seq) {
+            return meta.doc_id.to_string();
+        }
+    } else if let AggSource::Rows(store) = src {
+        if let Some((_, root)) = store
+            .string_fields
+            .get(NESTED_ROOT)
+            .and_then(|rows| rows.get(seq as usize))
+        {
+            return root.clone();
+        }
+    }
+    seq.to_string()
+}
+
+/// One segment's partial of a `nested` aggregation (#717): every element
+/// of the objects at `path` in the matched documents becomes one row of an
+/// element store, tagged with its root document, and `aggs` run over all
+/// of them. `reverse_nested` counts distinct roots.
+fn aggregate_nested(
+    src: AggSource<'_>,
+    wanted: &[u32],
+    path: &str,
+    aggs: Option<&HashMap<String, Aggregation>>,
+    roots: Option<&SegmentReader>,
+) -> Result<AggregationState, KoshaError> {
+    let mut elements = FilterStore::default();
+    let mut root_rows: Vec<(u32, String)> = Vec::new();
+    for (container, rest) in kosha_core::nested::container_splits(path) {
+        for (doc, value) in container_entries(src, container, wanted)? {
+            let Some(parsed) = kosha_core::nested::parse_container(&value) else {
+                continue;
+            };
+            let mut found = Vec::new();
+            kosha_core::nested::elements_at(&parsed, rest, &mut found);
+            if found.is_empty() {
+                continue;
+            }
+            let root = nested_root(src, roots, doc);
+            for element in found {
+                let seq = root_rows.len() as u32;
+                kosha_core::nested::append_element(&mut elements, seq, path, element);
+                root_rows.push((seq, root.clone()));
+            }
+        }
+    }
+    let doc_count = root_rows.len();
+    let all: Vec<u32> = (0..doc_count as u32).collect();
+    elements
+        .string_fields
+        .insert(NESTED_ROOT.to_string(), root_rows);
+    let mut subs = HashMap::new();
+    for (name, sub) in aggs.into_iter().flatten() {
+        let state = if let Aggregation::ReverseNested { .. } = sub {
+            let mut state = AggregationState::default();
+            for (_, root) in &elements.string_fields[NESTED_ROOT] {
+                state.buckets.insert(vec![root.clone()], 1);
+            }
+            state
+        } else {
+            aggregate_matches(AggSource::Rows(&elements), &all, sub, None)?
+        };
+        subs.insert(name.clone(), state);
+    }
+    Ok(AggregationState {
+        nested: Some(Box::new(NestedPartial { doc_count, subs })),
+        ..Default::default()
+    })
+}
+
 /// Metric sub-aggregation partials by name, each keyed by index into the
 /// segment's sorted candidate list.
 type SubPartials<'a> = Vec<(&'a String, HashMap<usize, MetricPartial>)>;
@@ -12227,6 +13293,28 @@ fn metric_sub_partials<'a>(
 ) -> Result<SubPartials<'a>, KoshaError> {
     let mut subs = Vec::new();
     for (name, sub) in agg.sub_aggregations().into_iter().flatten() {
+        let distinct = match sub {
+            Aggregation::Cardinality { cardinality } => Some(cardinality.field.as_str()),
+            // The distinct root documents of the bucket's elements.
+            Aggregation::ReverseNested { .. } => Some(NESTED_ROOT),
+            _ => None,
+        };
+        if let Some(field) = distinct {
+            // Exact, like the top-level `cardinality`: the distinct values
+            // per bucket, unioned across documents and segments.
+            let values = source_values(src, field, wanted)?;
+            let mut per_doc: HashMap<usize, MetricPartial> = HashMap::new();
+            for (wi, id) in &values.pairs {
+                per_doc
+                    .entry(*wi as usize)
+                    .or_default()
+                    .distinct
+                    .get_or_insert_with(Default::default)
+                    .insert(values.names[*id as usize].clone());
+            }
+            subs.push((name, per_doc));
+            continue;
+        }
         let Some((kind, field)) = sub.metric() else {
             continue;
         };
@@ -12627,6 +13715,87 @@ fn render_sub_aggregations(
         .collect()
 }
 
+/// The response of aggregation `name` from its merged partial.
+fn finish_aggregation(
+    name: &str,
+    agg: &Aggregation,
+    state: AggregationState,
+) -> Result<serde_json::Value, KoshaError> {
+    let value = match agg {
+        Aggregation::Terms { terms, .. } => {
+            let mut buckets: Vec<AggBucket> = state
+                .buckets
+                .into_iter()
+                .map(|(key, doc_count)| AggBucket {
+                    sub_aggregations: render_sub_aggregations(agg, state.sub.get(&key)),
+                    key: key[0].clone(),
+                    doc_count,
+                })
+                .collect();
+            buckets.sort_by(|a, b| {
+                b.doc_count
+                    .cmp(&a.doc_count)
+                    .then_with(|| a.key.cmp(&b.key))
+            });
+            buckets.truncate(terms.size);
+            serde_json::to_value(AggBucketResult { buckets }).unwrap()
+        }
+        Aggregation::Cardinality { .. } => serde_json::json!({"value": state.buckets.len()}),
+        Aggregation::Min { .. }
+        | Aggregation::Max { .. }
+        | Aggregation::Sum { .. }
+        | Aggregation::Avg { .. }
+        | Aggregation::ValueCount { .. }
+        | Aggregation::Percentiles { .. } => state.metric.render_for(agg).expect("metric variant"),
+        Aggregation::Histogram { .. } | Aggregation::DateHistogram { .. } => {
+            finish_histogram(name, agg, &state)?
+        }
+        Aggregation::Composite { composite, .. } => {
+            let sources = aggregation_sources(agg);
+            let after: Option<Vec<String>> = composite.after.as_ref().map(|cursor| {
+                sources
+                    .iter()
+                    .map(|(name, _)| cursor.get(name).cloned().unwrap_or_default())
+                    .collect()
+            });
+            let buckets: Vec<AggCompositeBucket> = state
+                .buckets
+                .into_iter()
+                .filter(|(key, _)| after.as_ref().is_none_or(|after| key > after))
+                .take(composite.size)
+                .map(|(key, doc_count)| AggCompositeBucket {
+                    sub_aggregations: render_sub_aggregations(agg, state.sub.get(&key)),
+                    key: sources
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .zip(key)
+                        .collect(),
+                    doc_count,
+                })
+                .collect();
+            let after_key = buckets.last().map(|b| b.key.clone());
+            serde_json::to_value(AggCompositeResult { buckets, after_key }).unwrap()
+        }
+        Aggregation::Nested { aggs, .. } => {
+            let mut partial = state.nested.map(|b| *b).unwrap_or_default();
+            let mut out = serde_json::Map::new();
+            out.insert("doc_count".into(), serde_json::json!(partial.doc_count));
+            for (sub_name, sub) in aggs.iter().flatten() {
+                let sub_state = partial.subs.remove(sub_name).unwrap_or_default();
+                out.insert(
+                    sub_name.clone(),
+                    finish_aggregation(sub_name, sub, sub_state)?,
+                );
+            }
+            serde_json::Value::Object(out)
+        }
+        Aggregation::ReverseNested { .. } => {
+            serde_json::json!({"doc_count": state.buckets.len()})
+        }
+    };
+    Ok(value)
+}
+
 fn finish_aggregations(
     query: &SearchQuery,
     mut states: HashMap<String, AggregationState>,
@@ -12637,65 +13806,7 @@ fn finish_aggregations(
     let mut output = serde_json::Map::new();
     for (name, agg) in &query.aggs {
         let state = states.remove(name).unwrap_or_default();
-        let value = match agg {
-            Aggregation::Terms { terms, .. } => {
-                let mut buckets: Vec<AggBucket> = state
-                    .buckets
-                    .into_iter()
-                    .map(|(key, doc_count)| AggBucket {
-                        sub_aggregations: render_sub_aggregations(agg, state.sub.get(&key)),
-                        key: key[0].clone(),
-                        doc_count,
-                    })
-                    .collect();
-                buckets.sort_by(|a, b| {
-                    b.doc_count
-                        .cmp(&a.doc_count)
-                        .then_with(|| a.key.cmp(&b.key))
-                });
-                buckets.truncate(terms.size);
-                serde_json::to_value(AggBucketResult { buckets }).unwrap()
-            }
-            Aggregation::Cardinality { .. } => serde_json::json!({"value": state.buckets.len()}),
-            Aggregation::Min { .. }
-            | Aggregation::Max { .. }
-            | Aggregation::Sum { .. }
-            | Aggregation::Avg { .. }
-            | Aggregation::ValueCount { .. }
-            | Aggregation::Percentiles { .. } => {
-                state.metric.render_for(agg).expect("metric variant")
-            }
-            Aggregation::Histogram { .. } | Aggregation::DateHistogram { .. } => {
-                finish_histogram(name, agg, &state)?
-            }
-            Aggregation::Composite { composite, .. } => {
-                let sources = aggregation_sources(agg);
-                let after: Option<Vec<String>> = composite.after.as_ref().map(|cursor| {
-                    sources
-                        .iter()
-                        .map(|(name, _)| cursor.get(name).cloned().unwrap_or_default())
-                        .collect()
-                });
-                let buckets: Vec<AggCompositeBucket> = state
-                    .buckets
-                    .into_iter()
-                    .filter(|(key, _)| after.as_ref().is_none_or(|after| key > after))
-                    .take(composite.size)
-                    .map(|(key, doc_count)| AggCompositeBucket {
-                        sub_aggregations: render_sub_aggregations(agg, state.sub.get(&key)),
-                        key: sources
-                            .iter()
-                            .map(|(name, _)| name.clone())
-                            .zip(key)
-                            .collect(),
-                        doc_count,
-                    })
-                    .collect();
-                let after_key = buckets.last().map(|b| b.key.clone());
-                serde_json::to_value(AggCompositeResult { buckets, after_key }).unwrap()
-            }
-        };
-        output.insert(name.clone(), value);
+        output.insert(name.clone(), finish_aggregation(name, agg, state)?);
     }
     // Preserve the historical named fields while retaining every arbitrary
     // aggregation name in the flattened `extra` map.
@@ -12851,7 +13962,23 @@ fn candidate_is_strictly_after_cursor(
                         .unwrap_or(std::cmp::Ordering::Equal)
                 }
                 "_id" => cand.doc_id.0.as_str().cmp(cursor.as_str()),
-                _ => candidate_sort_value(cand, field, sort_value_fields).compare_to_cursor(cursor),
+                _ => {
+                    let value = candidate_sort_value(cand, field, sort_value_fields);
+                    // An empty cursor value is a missing one. Missing values
+                    // sit together at one end, whatever the direction; two
+                    // missing values tie and fall through to the next key.
+                    let missing = matches!(value, SortValue::Missing);
+                    match (order.missing_first(), missing, cursor.is_empty()) {
+                        (_, true, true) => std::cmp::Ordering::Equal,
+                        (Some(first), true, false) => return !first,
+                        // A real empty string ties with an empty cursor.
+                        (Some(_), false, true) if matches!(value, SortValue::Text(t) if t.is_empty()) => {
+                            std::cmp::Ordering::Equal
+                        }
+                        (Some(first), false, true) => return first,
+                        _ => value.compare_to_cursor(cursor),
+                    }
+                }
             };
             // Interpret comparison in the field's sort direction: "greater"
             // means further along the result list.
@@ -12887,7 +14014,17 @@ fn compare_candidate_sort_keys(
                 _ => {
                     let a_val = candidate_sort_value(a, field, sort_value_fields);
                     let b_val = candidate_sort_value(b, field, sort_value_fields);
-                    a_val.compare(b_val)
+                    let a_missing = matches!(a_val, SortValue::Missing);
+                    let b_missing = matches!(b_val, SortValue::Missing);
+                    match order.missing_first() {
+                        Some(first) if a_missing != b_missing => {
+                            if a_missing == first {
+                                return std::cmp::Ordering::Less;
+                            }
+                            return std::cmp::Ordering::Greater;
+                        }
+                        _ => a_val.compare(b_val),
+                    }
                 }
             };
             let ord = if order.order == "desc" {
@@ -13031,6 +14168,7 @@ mod tests {
 
     fn mk_query(text: &str, max: usize) -> SearchQuery {
         SearchQuery {
+            sparse_knn: None,
             query_text: text.into(),
             max_results: max,
             from: 0,
@@ -13078,10 +14216,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         for (segment, docs) in [
             (
@@ -13125,6 +14265,178 @@ mod tests {
             manifest.remember_segment_footer(footer);
         }
         (root, ns, manifest)
+    }
+
+    fn sparse_corpus() -> (std::path::PathBuf, NamespaceId, Manifest) {
+        let (root, ns, mut manifest) = regression_corpus();
+        manifest.segments.clear();
+        let docs: [(&str, &str, &str, &str); 5] = [
+            ("s", "s1", "red", r#"{"indices":[1,5],"values":[1.0,2.0]}"#),
+            ("s", "s2", "blue", r#"{"indices":[5,9],"values":[3.0,1.0]}"#),
+            ("t", "s3", "red", r#"{"indices":[9],"values":[4.0]}"#),
+            ("t", "s4", "red", r#"{"indices":[2],"values":[9.0]}"#),
+            ("t", "s5", "blue", r#"{"indices":[1],"values":[0.5]}"#),
+        ];
+        for segment in ["s", "t"] {
+            let id = SegmentId(segment.into());
+            let mut writer = SegmentWriter::new(id.clone(), root.join("ns").join(segment));
+            for (_, doc, color, sparse) in docs.iter().filter(|d| d.0 == segment) {
+                writer.add_document(
+                    DocumentId((*doc).into()),
+                    vec![
+                        Field::keyword("color", *color),
+                        Field {
+                            name: "terms".into(),
+                            field_type: kosha_core::FieldType::SparseVector,
+                            value: (*sparse).into(),
+                        },
+                    ],
+                );
+            }
+            let footer = writer.finalize(Bm25Params::default()).unwrap();
+            manifest.segments.push(ManifestEntry {
+                segment_id: id,
+                doc_count: footer.doc_count,
+            });
+            manifest.remember_segment_footer(footer);
+        }
+        (root, ns, manifest)
+    }
+
+    fn sparse_query(spec: serde_json::Value) -> SearchQuery {
+        let mut query = mk_query("", 10);
+        query.sparse_knn = Some(serde_json::from_value(spec).unwrap());
+        query
+    }
+
+    fn sparse_ids(result: &SearchResult) -> Vec<(String, f64)> {
+        result
+            .results
+            .iter()
+            .map(|d| (d.doc_id.0.clone(), d.score))
+            .collect()
+    }
+
+    #[test]
+    fn sparse_knn_scores_exact_dot_products_across_segments() {
+        let (root, ns, manifest) = sparse_corpus();
+        let query = sparse_query(serde_json::json!({
+            "field": "terms", "indices": [1, 5, 9], "values": [1.0, 1.0, 1.0], "k": 3
+        }));
+        let result = Searcher::new(root.clone())
+            .search(&ns, &manifest, &query, None)
+            .unwrap();
+        // s1 = 1+2, s2 = 3+1, s3 = 4, s5 = 0.5; s4 shares no dimension.
+        assert_eq!(
+            sparse_ids(&result),
+            vec![("s2".into(), 4.0), ("s3".into(), 4.0), ("s1".into(), 3.0)]
+        );
+        assert_eq!(result.total_hits, 3);
+        assert_eq!(result.knn_filtered_candidates, Some(4));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sparse_knn_applies_filters_and_tombstones() {
+        let (root, ns, mut manifest) = sparse_corpus();
+        let query = sparse_query(serde_json::json!({
+            "field": "terms", "indices": [1, 9], "values": [2.0, 1.0],
+            "filter": {"term": {"color": "red"}}
+        }));
+        let searcher = Searcher::new(root.clone());
+        let result = searcher.search(&ns, &manifest, &query, None).unwrap();
+        assert_eq!(
+            sparse_ids(&result),
+            vec![("s3".into(), 4.0), ("s1".into(), 2.0)]
+        );
+        // s3 is doc 0 of segment t.
+        manifest
+            .tombstones
+            .insert(SegmentId("t".into()), std::collections::HashSet::from([0]));
+        let result = searcher.search(&ns, &manifest, &query, None).unwrap();
+        assert_eq!(sparse_ids(&result), vec![("s1".into(), 2.0)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sparse_knn_matches_brute_force() {
+        let (root, ns, manifest) = sparse_corpus();
+        let query_vec = kosha_core::SparseVector {
+            indices: vec![2, 5, 1],
+            values: vec![0.5, -1.0, 3.0],
+        };
+        let query = sparse_query(serde_json::json!({
+            "field": "terms", "indices": query_vec.indices, "values": query_vec.values, "k": 10
+        }));
+        let result = Searcher::new(root.clone())
+            .search(&ns, &manifest, &query, None)
+            .unwrap();
+        let stored = [
+            ("s1", vec![1, 5], vec![1.0, 2.0]),
+            ("s2", vec![5, 9], vec![3.0, 1.0]),
+            ("s4", vec![2], vec![9.0]),
+            ("s5", vec![1], vec![0.5]),
+        ];
+        let mut want: Vec<(String, f64)> = stored
+            .into_iter()
+            .map(|(id, indices, values)| {
+                let v = kosha_core::SparseVector { indices, values };
+                (id.to_string(), query_vec.dot(&v))
+            })
+            .collect();
+        want.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        assert_eq!(sparse_ids(&result), want);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sparse_knn_rejects_bad_queries() {
+        let (root, ns, manifest) = sparse_corpus();
+        let searcher = Searcher::new(root.clone());
+        for spec in [
+            serde_json::json!({"field": "terms", "indices": [1], "values": [1.0, 2.0]}),
+            serde_json::json!({"field": "terms", "indices": [1, 1], "values": [1.0, 2.0]}),
+            serde_json::json!({"field": "terms", "indices": [], "values": []}),
+            serde_json::json!({"field": "", "indices": [1], "values": [1.0]}),
+            serde_json::json!({"field": "terms", "indices": [1], "values": [1.0], "k": 0}),
+        ] {
+            let query = sparse_query(spec.clone());
+            assert!(
+                matches!(
+                    searcher.search(&ns, &manifest, &query, None),
+                    Err(KoshaError::InvalidQuery(_))
+                ),
+                "{spec}"
+            );
+        }
+        let mut query =
+            sparse_query(serde_json::json!({"field": "terms", "indices": [1], "values": [1.0]}));
+        query.query_text = "apple".into();
+        assert!(searcher.search(&ns, &manifest, &query, None).is_err());
+        // Result controls the exact sparse path does not apply are refused
+        // rather than ignored.
+        for extra in [
+            serde_json::json!({"search_after": ["1.0", "a"]}),
+            serde_json::json!({"sort": [{"year": {"order": "desc"}}]}),
+            serde_json::json!({"aggs": {"k": {"terms": {"field": "kind"}}}}),
+        ] {
+            let mut body = serde_json::json!({
+                "query_text": "",
+                "sparse_knn": {"field": "terms", "indices": [1], "values": [1.0]},
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let query: SearchQuery = serde_json::from_value(body).unwrap();
+            assert!(
+                matches!(
+                    searcher.search(&ns, &manifest, &query, None),
+                    Err(KoshaError::InvalidQuery(_))
+                ),
+                "{extra}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -13288,10 +14600,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -13393,10 +14707,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -13512,10 +14828,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -13607,10 +14925,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -13857,10 +15177,12 @@ mod tests {
                 wal_origin: None,
                 tombstones: Default::default(),
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 branch: None,
                 schema: None,
                 retired: Default::default(),
                 shards: None,
+                ..Default::default()
             },
             all,
         )
@@ -13896,6 +15218,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
 
         let (r, stats) = searcher
@@ -14170,6 +15493,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &q, None).unwrap();
         assert_eq!(r.results.len(), 5);
@@ -14237,6 +15561,7 @@ mod tests {
                 filter: None,
                 vectors: None,
                 scoring: None,
+                exact: false,
             });
             let (r, stats) = searcher
                 .search_with_stats(&ns, &manifest, &q, None)
@@ -14458,10 +15783,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
 
         // Reproduce the production regime exactly, independent of how this
@@ -14540,6 +15867,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
 
         // A kNN query now walks the segments TWICE: once in the zero-I/O
@@ -14623,10 +15951,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         (manifest, bytes)
     }
@@ -15408,10 +16738,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let result = searcher.search(
             &NamespaceId("test".into()),
@@ -15467,10 +16799,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -15543,10 +16877,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -15561,6 +16897,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let bm25_q = mk_query("alpha", 10);
 
@@ -15638,10 +16975,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let result = searcher
             .search(
@@ -15726,10 +17065,12 @@ mod tests {
                 wal_origin: None,
                 tombstones: Default::default(),
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 branch: None,
                 schema: None,
                 retired: Default::default(),
                 shards: None,
+                ..Default::default()
             },
         )
     }
@@ -15858,6 +17199,88 @@ mod tests {
     }
 
     #[test]
+    fn token_filter_clauses_work_with_text_filter_only_and_knn() {
+        let dir = std::env::temp_dir().join("kosha-test-token-filters");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ns, manifest) = mk_matter_corpus(&dir);
+        let searcher = Searcher::new(dir.clone());
+        let filter = |v: serde_json::Value| -> FilterClause { serde_json::from_value(v).unwrap() };
+        let breach =
+            serde_json::json!({"contains_tokens": {"field": "content", "tokens": ["breach"]}});
+        let phrase = serde_json::json!({"contains_token_sequence": {
+            "field": "content", "tokens": ["contract", "breach"]
+        }});
+
+        // Filter only: the two m1 page-1 chunks (one per segment).
+        let mut query = mk_query("", 10);
+        query.exact_total_hits = Some(true);
+        query.filter = Some(filter(phrase.clone()));
+        let r = searcher.search(&ns, &manifest, &query, None).unwrap();
+        assert_eq!(r.total_hits, 2);
+        assert!(r
+            .results
+            .iter()
+            .all(|d| field(d, "pageNumber") == Some("1")));
+        // Both words occur in "contract breach contract", but never as
+        // "contract contract".
+        query.filter = Some(filter(serde_json::json!({"contains_token_sequence": {
+            "field": "content", "tokens": ["contract", "contract"]
+        }})));
+        assert_eq!(
+            searcher
+                .search(&ns, &manifest, &query, None)
+                .unwrap()
+                .total_hits,
+            0
+        );
+
+        // Beside scored text, negated: every chunk holds "contract", 21 in all.
+        let mut query = mk_query("contract", 50);
+        query.exact_total_hits = Some(true);
+        query.filter = Some(filter(
+            serde_json::json!({"bool": {"must_not": [breach.clone()]}}),
+        ));
+        assert_eq!(
+            searcher
+                .search(&ns, &manifest, &query, None)
+                .unwrap()
+                .total_hits,
+            19
+        );
+        // Mixed with a column filter: m2 never says "breach".
+        query.filter = Some(filter(serde_json::json!({"bool": {"must": [
+            {"term": {"matterId": "m2"}}, breach.clone()
+        ]}})));
+        assert_eq!(
+            searcher
+                .search(&ns, &manifest, &query, None)
+                .unwrap()
+                .total_hits,
+            0
+        );
+
+        // Inside a kNN filter: the vector points at m2, the filter allows
+        // only the two "breach" chunks, so those are all it returns.
+        let mut query = mk_query("", 5);
+        query.knn = Some(kosha_core::KnnQuery {
+            query_text: None,
+            embedding_model: None,
+            field: "contentEmbedding".into(),
+            vector: vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            k: 5,
+            num_candidates: 100,
+            filter: Some(filter(breach)),
+            vectors: None,
+            scoring: None,
+            exact: false,
+        });
+        let r = searcher.search(&ns, &manifest, &query, None).unwrap();
+        assert_eq!(r.results.len(), 2);
+        assert!(r.results.iter().all(|d| field(d, "matterId") == Some("m1")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn knn_filter_is_applied_inside_the_probe() {
         let dir = std::env::temp_dir().join("kosha-test-knn-prefilter");
         let _ = std::fs::remove_dir_all(&dir);
@@ -15876,6 +17299,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &query, None).unwrap();
         assert_eq!(r.results.len(), 3);
@@ -15971,6 +17395,7 @@ mod tests {
                 field.to_string(),
                 SortOrder {
                     order: order.into(),
+                    missing: None,
                 },
             )]),
         };
@@ -16130,10 +17555,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut query = mk_query("", 10);
@@ -16188,10 +17615,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = mk_query("hello", 10);
@@ -16411,10 +17840,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
 
         // Generous entry-count cap (10) but a byte budget that fits s1 alone,
@@ -16481,6 +17912,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let (result, stats) = searcher
             .search_with_stats(&ns, &manifest, &q, None)
@@ -16538,13 +17970,16 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
+            sparse_knn: None,
             query_text: "".into(),
             max_results: 10,
             from: 0,
@@ -16613,10 +18048,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut q = mk_query("", 10);
@@ -16630,10 +18067,109 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &q, None).unwrap();
         assert_eq!(r.total_hits, 1);
         assert_eq!(r.results[0].doc_id.0, "d1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A search that runs past its deadline is shed with a retryable
+    /// `Overloaded` at the next stage boundary instead of holding its
+    /// admission until it finishes (run13: a 1.8M kNN planned for 45 s on a
+    /// starved pod, scored for another 16 s, and was never shed). Here the
+    /// plan is made slow artificially; without a deadline, or with one it
+    /// stays inside, the same search answers as before.
+    #[test]
+    fn search_past_its_deadline_is_shed_after_a_slow_knn_plan() {
+        let dir = std::env::temp_dir().join("kosha-test-knn-plan-deadline");
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("test".into());
+        let mut w = SegmentWriter::new(SegmentId("s1".into()), dir.join(&ns.0).join("s1"));
+        w.add_document(
+            DocumentId("d1".into()),
+            vec![
+                Field::text("body", "alpha"),
+                Field::vector("contentEmbedding", vec![1.0, 0.0, 0.0]),
+            ],
+        );
+        w.add_document(
+            DocumentId("d2".into()),
+            vec![
+                Field::text("body", "alpha"),
+                Field::vector("contentEmbedding", vec![0.0, 1.0, 0.0]),
+            ],
+        );
+        w.finalize(Bm25Params::default()).unwrap();
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: SegmentId("s1".into()),
+                doc_count: 2,
+            }],
+            segment_footers: Default::default(),
+            footer_crc32: Default::default(),
+            wal_checkpoint: 0,
+            wal_origin: None,
+            tombstones: Default::default(),
+            deletion_vectors: Default::default(),
+            deletion_snapshot: None,
+            branch: None,
+            schema: None,
+            retired: Default::default(),
+            shards: None,
+            ..Default::default()
+        };
+        let mut q = mk_query("", 10);
+        q.knn = Some(kosha_core::KnnQuery {
+            query_text: None,
+            embedding_model: None,
+            field: "contentEmbedding".into(),
+            vector: vec![1.0, 0.0, 0.0],
+            k: 1,
+            num_candidates: 10,
+            filter: None,
+            vectors: None,
+            scoring: None,
+            exact: false,
+        });
+        let searcher = |deadline| Searcher::new(dir.clone()).with_search_deadline(deadline);
+
+        KNN_PLAN_DELAY.with(|delay| delay.set(Duration::from_millis(200)));
+        let unlimited = searcher(None).search(&ns, &manifest, &q, None);
+        let within = searcher(Some(Duration::from_secs(60))).search(&ns, &manifest, &q, None);
+        let limited = searcher(Some(Duration::from_millis(50)));
+        let shed = limited.search(&ns, &manifest, &q, None);
+        KNN_PLAN_DELAY.with(|delay| delay.set(Duration::ZERO));
+
+        for (label, answered) in [("no deadline", unlimited), ("inside it", within)] {
+            let answered = answered.unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(answered.results[0].doc_id.0, "d1", "{label}");
+        }
+        match shed {
+            Err(KoshaError::Overloaded(message)) => {
+                assert!(
+                    message.contains("search deadline exceeded")
+                        && message.contains("after the kNN plan"),
+                    "{message}"
+                );
+            }
+            other => panic!("a search past its deadline must be shed, got {other:?}"),
+        }
+        // The shed search gave its admission back.
+        assert_eq!(limited.ledger.state.lock().unwrap().active, 0);
+        assert_eq!(limited.ledger.state.lock().unwrap().reserved, 0);
+
+        // A lexical search has no plan: it is shed before scoring a segment.
+        let lexical =
+            searcher(Some(Duration::ZERO)).search(&ns, &manifest, &mk_query("alpha", 10), None);
+        match lexical {
+            Err(KoshaError::Overloaded(message)) => {
+                assert!(message.contains("before scoring a segment"), "{message}");
+            }
+            other => panic!("a search past its deadline must be shed, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16675,10 +18211,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -16694,6 +18232,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let r = searcher.search(&ns, &manifest, &q, None).unwrap();
         assert_eq!(r.results.len(), 5);
@@ -16854,10 +18393,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mk_knn_q = |num_candidates: usize| {
@@ -16872,6 +18413,7 @@ mod tests {
                 filter: None,
                 vectors: None,
                 scoring: None,
+                exact: false,
             });
             q
         };
@@ -16964,10 +18506,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         (dir, ns, manifest, corpus)
     }
@@ -16998,6 +18542,7 @@ mod tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         q
     }
@@ -17168,11 +18713,14 @@ mod tests {
 
     #[test]
     fn knn_global_rescore_reports_missing_exact_vectors_as_degraded() {
-        // #381: the default path returns a quantized segment's estimates as
-        // final when `doc_vectors.bin` is not local, with no signal. Global
-        // rescoring keeps the estimates too (there is nothing better), but
-        // counts the segment in `knn_degraded_segments` and the candidates
-        // in `knn_rescore_unavailable`.
+        // #381 / F42: with `doc_vectors.bin` neither whole nor readable by
+        // range (no header, no fetcher), the default per-segment path
+        // fails the quantized segments (the server answers 503) instead of
+        // returning their estimates as final with no signal, as it did
+        // before F42. Global rescoring keeps the estimates (there is
+        // nothing better) and counts the segment in
+        // `knn_degraded_segments` and the candidates in
+        // `knn_rescore_unavailable`.
         use kosha_core::VectorQuantization::{F32, I8};
         let (dir, ns, manifest, _) = global_rescore_corpus("degraded", &[F32, I8, I8]);
         let sidecars: Vec<(PathBuf, Vec<u8>)> = manifest
@@ -17202,20 +18750,28 @@ mod tests {
         let q = global_rescore_query(global_rescore_vector(4242), 10);
 
         evict();
-        let (silent, silent_stats) = Searcher::new(dir.clone())
+        let (lost, lost_stats) = Searcher::new(dir.clone())
             .with_knn_global_rescore(false)
             .with_knn_rescore_stats(true)
             .search_with_hydrators(&ns, &manifest, &q, None, Some(&restore), None)
             .unwrap();
         assert_eq!(
-            silent.knn_degraded_segments,
-            Some(0),
-            "today's per-segment path: estimates returned silently"
+            lost.knn_degraded_segments,
+            Some(2),
+            "both i8 segments are lost, not answered with estimates"
         );
-        assert!(!silent_stats.knn_global_rescore);
-        assert!(silent_stats.knn_rescore_stats);
-        assert_eq!(silent_stats.knn_seg_unrescored, 2);
-        assert_eq!(silent_stats.knn_rescored, 0);
+        assert_eq!(
+            lost_stats.knn_failed_segments.len(),
+            2,
+            "a 503 at the server"
+        );
+        assert!(!lost_stats.knn_global_rescore);
+        assert!(lost_stats.knn_rescore_stats);
+        assert_eq!(
+            lost_stats.knn_seg_unrescored, 0,
+            "no estimate returned as final"
+        );
+        assert_eq!(lost_stats.knn_rescored, 0);
 
         evict();
         let (r, stats) = Searcher::new(dir.clone())
@@ -17301,6 +18857,179 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A query node's state for `formats` (F42): every segment's
+    /// `doc_vectors.bin` removed, only its header in the span cache, as
+    /// the server's scoring hydration leaves it. Returns the sidecars'
+    /// bytes, for a fetch stub to serve ranges from.
+    #[allow(clippy::type_complexity)]
+    fn query_node_corpus(
+        name: &str,
+        formats: &[kosha_core::VectorQuantization],
+    ) -> (
+        std::path::PathBuf,
+        NamespaceId,
+        Manifest,
+        Vec<(String, Vec<f32>)>,
+        HashMap<PathBuf, Vec<u8>>,
+    ) {
+        let (dir, ns, manifest, corpus) = global_rescore_corpus(name, formats);
+        let mut sidecars = HashMap::new();
+        for entry in &manifest.segments {
+            let seg_dir = manifest.segment_dir(&dir, &ns, &entry.segment_id);
+            let path = seg_dir.join(kosha_segment::DOC_VECTORS_FILE);
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let header_len = kosha_segment::doc_vectors_header_len(&bytes)
+                .unwrap()
+                .unwrap();
+            let spans =
+                kosha_segment::span_cache::spans_dir(&seg_dir, kosha_segment::DOC_VECTORS_FILE);
+            std::fs::create_dir_all(&spans).unwrap();
+            std::fs::write(
+                spans.join(kosha_segment::span_cache::span_file_name(0, header_len)),
+                &bytes[..header_len as usize],
+            )
+            .unwrap();
+            sidecars.insert(seg_dir, bytes);
+        }
+        (dir, ns, manifest, corpus, sidecars)
+    }
+
+    #[test]
+    fn quantized_knn_rescores_by_range_on_a_query_node() {
+        // F42: a query node never holds `doc_vectors.bin` whole (#454). The
+        // default per-segment path (global rescoring off: every backend
+        // query) used to return the quantized estimates as final there.
+        // It now reads the shortlisted vectors by range through the
+        // search's fetcher and answers exactly, for i8 and RaBitQ columns.
+        use kosha_core::VectorQuantization::{RaBitQ, I8};
+        for formats in [[I8, I8], [RaBitQ, RaBitQ]] {
+            let (dir, ns, manifest, corpus, sidecars) =
+                query_node_corpus(&format!("pod-{}", formats[0].as_str()), &formats);
+            let calls = Mutex::new(0usize);
+            let fetch = |seg: &Path, file: &str, ranges: &[(u64, u64)]| {
+                if file == kosha_segment::DOC_VECTORS_FILE {
+                    *calls.lock().unwrap() += 1;
+                    let spans = kosha_segment::span_cache::spans_dir(seg, file);
+                    for &(s, e) in ranges {
+                        std::fs::write(
+                            spans.join(kosha_segment::span_cache::span_file_name(s, e)),
+                            &sidecars[seg][s as usize..e as usize],
+                        )
+                        .unwrap();
+                    }
+                }
+                kosha_segment::span_cache::SpanHolds::new()
+            };
+            // The page's documents get their vectors back afterwards, as
+            // the server's page hydrator fetches them; scoring must not.
+            let restore = |_: &[PageSegment<'_>]| {
+                for (seg, bytes) in &sidecars {
+                    std::fs::write(seg.join(kosha_segment::DOC_VECTORS_FILE), bytes).unwrap();
+                }
+            };
+            let evict = || {
+                for seg in sidecars.keys() {
+                    let _ = std::fs::remove_file(seg.join(kosha_segment::DOC_VECTORS_FILE));
+                }
+            };
+            let searcher = Searcher::new(dir.clone())
+                .with_knn_global_rescore(false)
+                .with_knn_rescore_stats(true);
+            for seed in [5150u64, 77, 913] {
+                let query = global_rescore_vector(seed);
+                let q = global_rescore_query(query.clone(), 10);
+                evict();
+                let (r, stats) = searcher
+                    .search_with_hydrators(&ns, &manifest, &q, None, Some(&restore), Some(&fetch))
+                    .unwrap();
+                assert_eq!(r.knn_degraded_segments, Some(0), "{formats:?}");
+                assert!(stats.knn_failed_segments.is_empty());
+                assert_eq!(stats.knn_seg_quantized, 2);
+                assert_eq!(stats.knn_seg_unrescored, 0);
+                assert!(stats.knn_rescored > 0, "{formats:?}: rescored by range");
+                let want: Vec<(String, f64)> = global_rescore_brute_force(&corpus, &query, 10);
+                let got: Vec<(String, f64)> = r
+                    .results
+                    .iter()
+                    .map(|h| {
+                        let v = &corpus.iter().find(|(id, _)| *id == h.doc_id.0).unwrap().1;
+                        (h.doc_id.0.clone(), cosine_similarity(&query, v))
+                    })
+                    .collect();
+                // Tie-aware: every hit scores at least the true 10th.
+                let kth = want.last().unwrap().1;
+                assert!(
+                    got.iter().all(|(_, c)| *c >= kth - 1e-6),
+                    "{formats:?}: {got:?} vs {want:?}"
+                );
+            }
+            assert!(*calls.lock().unwrap() >= 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn quantized_knn_fails_the_segment_when_a_ranged_read_fails() {
+        // F42: a fetch that brings nothing back (failed, or its spans
+        // evicted before the read) loses the segment: a retryable 503 at
+        // the server, never estimates passed off as exact.
+        use kosha_core::VectorQuantization::RaBitQ;
+        let (dir, ns, manifest, _, sidecars) = query_node_corpus("pod-fail", &[RaBitQ, RaBitQ]);
+        let fetch =
+            |_: &Path, _: &str, _: &[(u64, u64)]| kosha_segment::span_cache::SpanHolds::new();
+        let restore = |_: &[PageSegment<'_>]| {
+            for (seg, bytes) in &sidecars {
+                std::fs::write(seg.join(kosha_segment::DOC_VECTORS_FILE), bytes).unwrap();
+            }
+        };
+        let (r, stats) = Searcher::new(dir.clone())
+            .with_knn_rescore_stats(true)
+            .search_with_hydrators(
+                &ns,
+                &manifest,
+                &global_rescore_query(global_rescore_vector(4242), 10),
+                None,
+                Some(&restore),
+                Some(&fetch),
+            )
+            .unwrap();
+        assert_eq!(stats.knn_failed_segments.len(), 2);
+        assert_eq!(r.knn_degraded_segments, Some(2));
+        assert_eq!(stats.knn_seg_unrescored, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quantized_column_without_exact_vectors_is_a_non_retryable_error() {
+        // F42: a quantized column whose segment stores vectors inline (no
+        // `doc_vectors.bin`: written before writers refused that) can
+        // never be rescored. A structural fault, not a lost segment: the
+        // search fails as an internal error (no 503 `Retry-After`).
+        use kosha_core::VectorQuantization::RaBitQ;
+        let (dir, ns, manifest, _) = global_rescore_corpus("inline-rq", &[RaBitQ]);
+        let seg_dir = manifest.segment_dir(&dir, &ns, &manifest.segments[0].segment_id);
+        let footer_path = seg_dir.join("footer.json");
+        let mut footer: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&footer_path).unwrap()).unwrap();
+        footer["doc_vectors"] = serde_json::Value::Bool(false);
+        std::fs::write(&footer_path, serde_json::to_vec(&footer).unwrap()).unwrap();
+        std::fs::remove_file(seg_dir.join(kosha_segment::DOC_VECTORS_FILE)).unwrap();
+        let err = Searcher::new(dir.clone())
+            .search(
+                &ns,
+                &manifest,
+                &global_rescore_query(global_rescore_vector(1), 10),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, KoshaError::CorruptSegment(why) if why.contains("stored inline")),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn namespace_mixing_f32_and_i8_segments_ranks_like_f32_brute_force() {
         // #210: an i8-quantized segment written next to f32 segments (a
@@ -17374,10 +19103,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let (mut hits_from_i8, mut total_recall) = (0usize, 0.0f64);
@@ -17397,6 +19128,7 @@ mod tests {
                 filter: None,
                 scoring: None,
                 vectors: None,
+                exact: false,
             });
             let r = searcher.search(&ns, &manifest, &q, None).unwrap();
             let got: Vec<String> = r.results.iter().map(|h| h.doc_id.0.clone()).collect();
@@ -17494,10 +19226,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let (mut hits_from_i8, mut hits_from_rabitq, mut total_recall) = (0usize, 0usize, 0.0f64);
@@ -17517,6 +19251,7 @@ mod tests {
                 filter: None,
                 scoring: None,
                 vectors: None,
+                exact: false,
             });
             let r = searcher.search(&ns, &manifest, &q, None).unwrap();
             let got: Vec<String> = r.results.iter().map(|h| h.doc_id.0.clone()).collect();
@@ -17616,10 +19351,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         // Rank of the target segment among all 51 by probe score, at an
         // explicit alpha (the process default would make this test depend
@@ -17709,10 +19446,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut q = mk_query("", 5);
@@ -17726,6 +19465,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
         let (r, stats) = searcher
             .search_with_stats(&ns, &manifest, &q, None)
@@ -17789,10 +19529,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut q = mk_query("", 5);
@@ -17806,6 +19548,7 @@ mod tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         });
 
         // First call: vector.idx is present, opens and hydrates normally,
@@ -17877,10 +19620,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         (dir, manifest)
     }
@@ -17888,6 +19633,7 @@ mod tests {
     fn mk_knn_circle_query(k: usize, filter: Option<kosha_core::FilterClause>) -> SearchQuery {
         let mut q = mk_query("", k);
         q.knn = Some(kosha_core::KnnQuery {
+            exact: false,
             query_text: None,
             embedding_model: None,
             field: "contentEmbedding".into(),
@@ -18004,10 +19750,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         // Fresh searcher (no warm in-memory segment cache) so opening the
         // segment for these searches goes through the real `try_read_doc_index`
@@ -18073,10 +19821,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut full = mk_query("hello", 10);
@@ -18162,10 +19912,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         // Fresh searcher so each segment is actually opened (Lazy), not
         // served from a warm cache populated by an earlier call here.
@@ -18314,10 +20066,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let calls: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -18401,10 +20155,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = mk_query("hello", 10);
@@ -18456,10 +20212,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = mk_query("hello", 10);
@@ -18519,10 +20277,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -18621,10 +20381,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let r = searcher
@@ -18670,10 +20432,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let r = searcher
@@ -18734,10 +20498,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         }
     }
 
@@ -18791,10 +20557,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         }
     }
 
@@ -19087,10 +20855,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -19223,10 +20993,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let run = |b: f64| {
@@ -19398,10 +21170,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let scores = |q: SearchQuery| -> Vec<(String, f64)> {
@@ -19562,10 +21336,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
 
         // Baseline (uncorrupted): "alpha beta" intersects, "beta" matches.
@@ -19672,10 +21448,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         // Open + warm the segment so the reader is cached, THEN evict
@@ -19730,10 +21508,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -19874,10 +21654,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -19942,10 +21724,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let r = searcher
@@ -20001,6 +21785,7 @@ mod tests {
                     field.into(),
                     kosha_core::SortOrder {
                         order: "asc".into(),
+                        missing: None,
                     },
                 )]),
             }];
@@ -20129,10 +21914,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let r = searcher
@@ -20183,10 +21970,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut custodian_sort = HashMap::new();
@@ -20194,6 +21983,7 @@ mod tests {
             "custodian".into(),
             SortOrder {
                 order: "asc".into(),
+                missing: None,
             },
         );
         let r = searcher
@@ -20201,6 +21991,7 @@ mod tests {
                 &ns,
                 &manifest,
                 &SearchQuery {
+                    sparse_knn: None,
                     query_text: "shared".into(),
                     max_results: 2,
                     from: 0,
@@ -20299,10 +22090,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut custodian_sort = HashMap::new();
@@ -20310,6 +22103,7 @@ mod tests {
             "custodian".into(),
             SortOrder {
                 order: "asc".into(),
+                missing: None,
             },
         );
         let r = searcher
@@ -20317,6 +22111,7 @@ mod tests {
                 &ns,
                 &manifest,
                 &SearchQuery {
+                    sparse_knn: None,
                     query_text: "shared".into(),
                     max_results: 10,
                     from: 0,
@@ -20389,10 +22184,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut id_sort = std::collections::HashMap::new();
@@ -20400,6 +22197,7 @@ mod tests {
             "_id".into(),
             SortOrder {
                 order: "asc".into(),
+                missing: None,
             },
         );
 
@@ -20408,6 +22206,7 @@ mod tests {
                 &ns,
                 &manifest,
                 &SearchQuery {
+                    sparse_knn: None,
                     query_text: "shared".into(),
                     max_results: 2,
                     from: 0,
@@ -20449,6 +22248,7 @@ mod tests {
                 &ns,
                 &manifest,
                 &SearchQuery {
+                    sparse_knn: None,
                     query_text: "shared".into(),
                     max_results: 2,
                     from: 0,
@@ -20529,10 +22329,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let filter = Some(kosha_core::FilterClause::Term {
@@ -20604,10 +22406,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let filter = Some(kosha_core::FilterClause::Term {
@@ -20662,10 +22466,12 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -20743,13 +22549,16 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
+            sparse_knn: None,
             query_text: "shared".into(),
             max_results: 10,
             from: 0,
@@ -20845,13 +22654,16 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
+            sparse_knn: None,
             query_text: "contract".into(),
             max_results: 5,
             from: 0,
@@ -20934,13 +22746,16 @@ mod tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
+            sparse_knn: None,
             query_text: "shared".into(),
             max_results: 10,
             from: 0,
@@ -21020,10 +22835,12 @@ mod columnar_filter_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -21211,10 +23028,12 @@ mod columnar_eval_differential_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -21475,7 +23294,7 @@ mod columnar_eval_differential_tests {
         let s1_footer = m.segment_footer(&SegmentId("s1".into())).unwrap();
         let nowhere = (0..)
             .map(|i| q(serde_json::json!({"term": {"matterId": format!("no-such-matter-{i}")}})))
-            .find(|q| !q.segment_may_match_filters(s1_footer.filter_blooms.as_ref()))
+            .find(|q| !q.segment_may_match_filters(s1_footer))
             .unwrap();
         let want = Searcher::new(root.clone())
             .search(&ns, &m, &matter, None)
@@ -21494,6 +23313,99 @@ mod columnar_eval_differential_tests {
             searcher.search(&ns, &m, &nowhere, None).unwrap().total_hits,
             0
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #702: a time-bounded query reads only the segments whose
+    /// timestamp stats overlap its range. 100 one-day segments, a query on
+    /// one day: the other 99 are deleted locally, as on a query node that
+    /// never hydrated them, and the search still answers in full. (A text
+    /// query would still read their term stats for namespace BM25, #246.)
+    #[test]
+    fn range_filter_prunes_segments_outside_the_time_window() {
+        let root =
+            std::env::temp_dir().join(format!("kosha-q-702-range-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ns = NamespaceId("ns".into());
+        // ISO 8601 ordinal dates: `2026-043` is day 43.
+        let day = |s: u32| format!("2026-{:03}", s + 1);
+        let mut entries = Vec::new();
+        for s in 0..100u32 {
+            let id = SegmentId(format!("s{s:03}"));
+            let mut w = SegmentWriter::new(id.clone(), root.join("ns").join(&id.0))
+                .with_filters_write_version(2);
+            for d in 0..10u32 {
+                w.add_document(
+                    DocumentId(format!("s{s}-d{d}")),
+                    vec![
+                        Field::text("message", format!("request served {d}")),
+                        Field::date_val("@timestamp", format!("{}T{:02}:00:00Z", day(s), d)),
+                        Field::integer("status", if d % 2 == 0 { 200 } else { 500 }),
+                    ],
+                );
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            entries.push(ManifestEntry {
+                segment_id: id,
+                doc_count: 10,
+            });
+        }
+        let mut m = Manifest {
+            version: 1,
+            segments: entries,
+            segment_footers: Default::default(),
+            footer_crc32: Default::default(),
+            wal_checkpoint: 0,
+            wal_origin: None,
+            tombstones: Default::default(),
+            deletion_vectors: Default::default(),
+            deletion_snapshot: None,
+            schema: None,
+            retired: Default::default(),
+            shards: None,
+            branch: None,
+            ..Default::default()
+        };
+        for entry in &m.segments {
+            let footer = SegmentReader::read_footer(&root.join("ns").join(&entry.segment_id.0));
+            m.segment_footers
+                .insert(entry.segment_id.clone(), Arc::new(footer.unwrap()));
+        }
+        let target = 42;
+        let q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "", "max_results": 100, "exact_total_hits": true,
+            "sort": [{"@timestamp": {"order": "desc"}}],
+            "filter": {"bool": {"must": [
+                {"range": {"@timestamp": {"gte": format!("{}T00:00:00Z", day(target)),
+                                          "lt": format!("{}T00:00:00Z", day(target + 1))}}},
+                {"term": {"status": "500"}}]}},
+            "aggs": {"n": {"value_count": {"field": "status"}}}}))
+        .unwrap();
+        let admitted: Vec<_> = m
+            .segments
+            .iter()
+            .filter(|e| q.segment_may_match_filters(m.segment_footer(&e.segment_id).unwrap()))
+            .map(|e| e.segment_id.0.clone())
+            .collect();
+        assert_eq!(admitted, vec![format!("s{target:03}")]);
+        let (want, stats) = Searcher::new(root.clone())
+            .search_with_stats(&ns, &m, &q, None)
+            .unwrap();
+        assert_eq!(want.total_hits, 5, "vacuous query");
+        assert_eq!(stats.segments_pruned_by_range, 99);
+        for entry in &m.segments {
+            if entry.segment_id.0 != admitted[0] {
+                std::fs::remove_dir_all(root.join("ns").join(&entry.segment_id.0)).unwrap();
+            }
+        }
+        let got = Searcher::new(root.clone())
+            .search(&ns, &m, &q, None)
+            .unwrap();
+        assert_eq!(summary(&got), summary(&want));
+        assert!(got
+            .results
+            .iter()
+            .all(|r| r.doc_id.0.starts_with(&format!("s{target}-"))));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -21630,10 +23542,12 @@ mod corpus_stats_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let ns = NamespaceId("ns".into());
         let other = NamespaceId("other".into());
@@ -21727,10 +23641,12 @@ mod corpus_stats_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         }
     }
 
@@ -23397,10 +25313,12 @@ mod rrf_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let mut locations = HashMap::new();
         for (g, docs) in groups.iter().enumerate() {
@@ -23435,6 +25353,7 @@ mod rrf_tests {
             serde_json::from_value(serde_json::json!({"query_text": text, "max_results": max}))
                 .unwrap();
         q.knn = Some(KnnQuery {
+            exact: false,
             query_text: None,
             embedding_model: None,
             field: "emb".into(),
@@ -24031,10 +25950,12 @@ mod rrf_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         for (g, docs) in groups.iter().enumerate() {
             let id = SegmentId(format!("seg-{g:03}"));
@@ -24105,6 +26026,7 @@ mod rrf_tests {
             filter: None,
             vectors: None,
             scoring: None,
+            exact: false,
         };
         println!(
             "{} docs in {SEGMENTS} segments, {QUERIES} queries, 10 relevant each",
@@ -24288,15 +26210,20 @@ mod analyzer_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         }
     }
 
     fn schema(default: &[&str], fields: &[(&str, &[&str])]) -> NamespaceSchema {
         NamespaceSchema {
+            read_only: false,
+            honours_indexed: false,
+            pinning: None,
             fields: fields
                 .iter()
                 .map(|(name, analyzer)| {
@@ -24311,6 +26238,8 @@ mod analyzer_tests {
                 .collect(),
             default_analyzer: default.iter().map(|s| s.to_string()).collect(),
             default_stopwords: None,
+            default_operator: None,
+            ..Default::default()
         }
     }
 
@@ -24723,10 +26652,12 @@ mod field_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -25146,6 +27077,9 @@ mod field_tests {
     fn each_field_reads_the_query_with_its_own_analyzer() {
         let root = temp_root("analyzers");
         let schema = NamespaceSchema {
+            read_only: false,
+            honours_indexed: false,
+            pinning: None,
             fields: [(
                 "title".to_string(),
                 FieldSchema {
@@ -25157,6 +27091,8 @@ mod field_tests {
             .collect(),
             default_analyzer: vec!["standard".into()],
             default_stopwords: None,
+            default_operator: None,
+            ..Default::default()
         };
         let config = schema.resolve().unwrap();
         let mut manifest = empty_manifest();
@@ -25195,10 +27131,65 @@ mod field_tests {
         );
     }
 
+    /// #814: a `cjk` field matches multi-character words by their bigrams,
+    /// a phrase by the bigrams in order, and not on one shared character.
+    #[test]
+    fn cjk_fields_match_bigrams_and_phrases() {
+        let root = temp_root("cjk");
+        let config = NamespaceSchema {
+            honours_indexed: false,
+            default_analyzer: vec!["cjk".into()],
+            ..Default::default()
+        }
+        .resolve()
+        .unwrap();
+        let mut manifest = empty_manifest();
+        add_segment(
+            &root,
+            &mut manifest,
+            Seg {
+                name: "s1",
+                field_index: true,
+                config: Some(&config),
+            },
+            vec![
+                doc("tokyo", "東京都に住む", "Kosha 検索"),
+                doc("kyoto", "京都の寺", "검색 엔진"),
+            ],
+        );
+        assert_eq!(
+            hits(&root, &manifest, &query("東京", &["title"])),
+            ["tokyo"]
+        );
+        assert_eq!(
+            hits(&root, &manifest, &query("の寺", &["title"])),
+            ["kyoto"]
+        );
+        // A run is indexed as bigrams only, so one character inside it is
+        // not a term.
+        assert!(hits(&root, &manifest, &query("東", &["title"])).is_empty());
+        assert!(hits(&root, &manifest, &query("寺", &["title"])).is_empty());
+        assert_eq!(
+            hits(&root, &manifest, &phrase("東京都", "title", 0)),
+            ["tokyo"]
+        );
+        assert!(hits(&root, &manifest, &phrase("都京", "title", 0)).is_empty());
+        assert_eq!(
+            hits(&root, &manifest, &query("kosha", &["content"])),
+            ["tokyo"]
+        );
+        assert_eq!(
+            hits(&root, &manifest, &query("검색", &["content"])),
+            ["kyoto"]
+        );
+    }
+
     #[test]
     fn field_query_keeps_restrictions_for_punctuation_only_keywords() {
         let root = temp_root("keyword-punctuation");
         let config = NamespaceSchema {
+            honours_indexed: false,
+            pinning: None,
             default_analyzer: vec!["keyword".into()],
             ..Default::default()
         }
@@ -25236,6 +27227,8 @@ mod field_tests {
     fn boosted_all_keeps_combined_keyword_matches() {
         let root = temp_root("boosted-all-keyword");
         let config = NamespaceSchema {
+            honours_indexed: false,
+            pinning: None,
             fields: [(
                 "title".into(),
                 FieldSchema {
@@ -25367,6 +27360,7 @@ mod field_tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         let result = run(&root, &manifest, &q);
         let lexical: Vec<&str> = result
@@ -25516,10 +27510,12 @@ mod limit_per_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let mut locations = HashMap::new();
         for s in 0..segments {
@@ -25574,6 +27570,7 @@ mod limit_per_tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         })
     }
 
@@ -26035,10 +28032,12 @@ mod rank_by_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let mut locations = HashMap::new();
         for s in 0..segments {
@@ -26476,6 +28475,7 @@ mod rank_by_tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         };
         let functions = json!([
             {"field_value": {"field": "votes", "modifier": "log1p"}, "weight": 2},
@@ -26732,10 +28732,12 @@ mod fuzzy_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -27075,9 +29077,14 @@ mod fuzzy_tests {
         let root = temp_root("analyzers");
         let mut manifest = empty_manifest();
         let stem: AnalysisConfig = NamespaceSchema {
+            read_only: false,
+            honours_indexed: false,
+            pinning: None,
             fields: Default::default(),
             default_analyzer: vec!["standard@2".into(), "stem".into()],
             default_stopwords: None,
+            default_operator: None,
+            ..Default::default()
         }
         .resolve()
         .unwrap();
@@ -27321,10 +29328,12 @@ mod nested_attribute_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         for (i, docs) in segments.iter().enumerate() {
             let id = SegmentId(format!("seg{i}"));
@@ -27450,6 +29459,125 @@ mod nested_attribute_tests {
         assert_eq!(f.sorted_ids(both("Ada", "acme")), vec!["d1"]);
         // Neither element of any document holds both values.
         assert!(f.ids(both("Cy", "beta")).is_empty());
+    }
+
+    #[test]
+    fn nested_and_reverse_nested_aggregations() {
+        // Over the `authors` elements of every document (#717): 7 elements,
+        // 3 of them named Bob, in 2 root documents (d1, d3).
+        let f = Fixture::new("nested-aggs");
+        let result = f.search(json!({"filter": {"match_all": {}}, "aggs": {"authors": {
+            "nested": {"path": "authors"},
+            "aggs": {
+                "names": {"terms": {"field": "authors.name"},
+                          "aggs": {"docs": {"reverse_nested": {}},
+                                   "orgs": {"cardinality": {"field": "authors.org"}}}},
+                "top": {"max": {"field": "authors.score"}},
+                "roots": {"reverse_nested": {}},
+            },
+        }}}));
+        let aggs = serde_json::to_value(result.aggregations.unwrap()).unwrap();
+        let authors = &aggs["authors"];
+        assert_eq!(authors["doc_count"], 7);
+        assert_eq!(authors["top"]["value"], 10.0);
+        assert_eq!(authors["roots"]["doc_count"], 4);
+        let buckets = authors["names"]["buckets"].as_array().unwrap();
+        assert_eq!(buckets[0]["key"], "Bob");
+        assert_eq!(buckets[0]["doc_count"], 3);
+        assert_eq!(buckets[0]["docs"]["doc_count"], 2);
+        assert_eq!(buckets[0]["orgs"]["value"], 2);
+        assert_eq!(buckets.len(), 3);
+        // Scoped by the query: only d3's two Bob elements.
+        let result = f.search(
+            json!({"filter": {"ids": {"values": ["d3"]}}, "aggs": {"a": {
+                "nested": {"path": "authors"},
+                "aggs": {"names": {"terms": {"field": "authors.name"},
+                                   "aggs": {"docs": {"reverse_nested": {}}}}},
+            }}}),
+        );
+        let aggs = serde_json::to_value(result.aggregations.unwrap()).unwrap();
+        assert_eq!(aggs["a"]["doc_count"], 2);
+        assert_eq!(aggs["a"]["names"]["buckets"][0]["docs"]["doc_count"], 1);
+    }
+
+    #[test]
+    fn nested_pattern_on_numeric_leaf_is_refused_under_must_not() {
+        let f = Fixture::new("nested-pattern");
+        let q: SearchQuery = serde_json::from_value(json!({"query_text": "", "max_results": 10,
+            "filter": {"bool": {"must_not": [{"nested": {"path": "authors",
+                "query": {"prefix": {"authors.score": "1"}}}}]}}}))
+        .unwrap();
+        assert!(Searcher::new(f.root.clone())
+            .search(&f.ns, &f.manifest, &q, None)
+            .is_err());
+    }
+
+    #[test]
+    fn nested_sum_counts_scalar_array_values_once() {
+        let f = Fixture::new("nested-scalar-array");
+        let result = f.search(json!({"filter": {"match_all": {}}, "aggs": {"a": {
+            "nested": {"path": "authors"},
+            "aggs": {"total": {"sum": {"field": "authors.score"}},
+                     "n": {"value_count": {"field": "authors.score"}}},
+        }}}));
+        let aggs = serde_json::to_value(result.aggregations.unwrap()).unwrap();
+        assert_eq!(aggs["a"]["total"]["value"], 19.0);
+        assert_eq!(aggs["a"]["n"]["value"], 4);
+    }
+
+    #[test]
+    fn reverse_nested_outside_nested_is_refused() {
+        let parse = |v: serde_json::Value| serde_json::from_value::<SearchQuery>(v);
+        let q = parse(json!({"query_text": "", "aggs": {"r": {"reverse_nested": {}}}})).unwrap();
+        assert!(q.aggs["r"].validate("r").is_err());
+        let q = parse(
+            json!({"query_text": "", "aggs": {"t": {"terms": {"field": "x"},
+            "aggs": {"r": {"reverse_nested": {}}}}}}),
+        )
+        .unwrap();
+        assert!(q.aggs["t"].validate("t").is_err());
+        assert!(parse(
+            json!({"query_text": "", "aggs": {"n": {"nested": {"path": "a"},
+            "aggs": {"r": {"reverse_nested": {"path": "a"}}}}}})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn nested_matches_within_one_element() {
+        // The counterexample above under `nested` (#717): one author has
+        // to hold both values.
+        let f = Fixture::new("nested");
+        let nested = |path: &str, clauses: serde_json::Value| json!({"filter": {"nested": {"path": path, "query": {"bool": {"must": clauses}}}}});
+        let both = |name: &str, org: &str| {
+            nested(
+                "authors",
+                json!([{"term": {"authors.name": name}}, {"term": {"authors.org": org}}]),
+            )
+        };
+        assert!(f.ids(both("Ada", "beta")).is_empty());
+        assert_eq!(f.sorted_ids(both("Ada", "acme")), vec!["d1"]);
+        assert_eq!(f.sorted_ids(both("Bob", "acme")), vec!["d3"]);
+        assert_eq!(
+            f.sorted_ids(nested(
+                "authors",
+                json!([{"range": {"authors.score": {"gte": "4", "lte": "6"}}},
+                       {"term": {"authors.name": "Bob"}}])
+            )),
+            vec!["d3"]
+        );
+        assert_eq!(
+            f.sorted_ids(nested("author", json!([{"term": {"author.org": "beta"}}]))),
+            vec!["d2", "d3"]
+        );
+        // Under must_not: documents with no such element, including those
+        // without the field.
+        assert_eq!(
+            f.sorted_ids(json!({"filter": {"bool": {"must_not": [
+                both("Bob", "acme")["filter"].clone()
+            ]}}})),
+            vec!["d1", "d2", "d4", "d5"]
+        );
     }
 
     #[test]
@@ -27652,16 +29780,19 @@ mod prefix_filter_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             retired: Default::default(),
             schema: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         (dir, ns, manifest)
     }
 
     fn query(text: &str, filter: &str) -> SearchQuery {
         SearchQuery {
+            sparse_knn: None,
             query_text: text.into(),
             max_results: 100,
             from: 0,
@@ -27782,6 +29913,7 @@ mod prefix_filter_tests {
             filter: Some(serde_json::from_str(IN_2026).unwrap()),
             scoring: None,
             vectors: None,
+            exact: false,
         });
         assert_eq!(
             ids(&searcher, &ns, &manifest, &q),
@@ -27806,6 +29938,87 @@ mod prefix_filter_tests {
                 "{filter}: {err}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #813: `regex` over the same two-segment corpus agrees with the
+    /// equivalent `glob` on lexical, filter-only, `bool` and `knn.filter`
+    /// paths, and is a query error on a numeric field.
+    #[test]
+    fn regex_filters_agree_with_equivalent_globs_across_segments() {
+        let (dir, ns, manifest) = corpus("regex");
+        let searcher = Searcher::new(dir.clone());
+        for (regex, glob) in [
+            (
+                r#"{"regex": {"path": "^/matters/2026/[^/]*$"}}"#,
+                r#"{"glob": {"path": "/matters/2026/*"}}"#,
+            ),
+            (
+                r#"{"regex": {"path": "^/matters/[^/]*/[a-l]$"}}"#,
+                r#"{"glob": {"path": "/matters/*/[a-l]"}}"#,
+            ),
+            (
+                r#"{"regex": {"path": {"value": "^/MATTERS/2026/(a|c)$", "case_insensitive": true}}}"#,
+                r#"{"glob": {"path": {"value": "/MATTERS/2026/{a,c}", "case_insensitive": true}}}"#,
+            ),
+            (
+                r#"{"regex": {"path": "^/x$"}}"#,
+                r#"{"glob": {"path": "/x"}}"#,
+            ),
+            (
+                r#"{"bool": {"must": [{"regex": {"path": "^/matters/"}},
+                                      {"range": {"page": {"gte": "3"}}}]}}"#,
+                r#"{"bool": {"must": [{"glob": {"path": "/matters/**"}},
+                                      {"range": {"page": {"gte": "3"}}}]}}"#,
+            ),
+            (
+                r#"{"bool": {"must_not": [{"regex": {"path": "^/matters/"}}]}}"#,
+                r#"{"bool": {"must_not": [{"glob": {"path": "/matters/**"}}]}}"#,
+            ),
+        ] {
+            for text in ["contract", ""] {
+                let want = ids(&searcher, &ns, &manifest, &query(text, glob));
+                assert!(!want.is_empty(), "{glob}");
+                assert_eq!(
+                    ids(&searcher, &ns, &manifest, &query(text, regex)),
+                    want,
+                    "{regex} query_text={text:?}"
+                );
+            }
+        }
+        let knn = |filter: &str| {
+            let mut q = query("", r#"{"match_all": {}}"#);
+            q.filter = None;
+            q.knn = Some(KnnQuery {
+                query_text: None,
+                embedding_model: None,
+                field: "contentEmbedding".into(),
+                vector: vec![1.0, 0.0, 0.0, 0.0],
+                k: 8,
+                num_candidates: 8,
+                filter: Some(serde_json::from_str(filter).unwrap()),
+                scoring: None,
+                vectors: None,
+                exact: false,
+            });
+            ids(&searcher, &ns, &manifest, &q)
+        };
+        assert_eq!(
+            knn(r#"{"regex": {"path": "^/matters/2026/.$"}}"#),
+            knn(r#"{"glob": {"path": "/matters/2026/?"}}"#)
+        );
+        let err = searcher
+            .search(
+                &ns,
+                &manifest,
+                &query("contract", r#"{"regex": {"page": "1"}}"#),
+                None,
+            )
+            .expect_err("regex on a numeric field");
+        assert!(
+            matches!(&err, KoshaError::InvalidQuery(msg) if msg.contains("numeric field")),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -27864,6 +30077,7 @@ mod prefix_filter_tests {
             filter: Some(serde_json::from_str(r#"{"glob": {"path": "/matters/2026/?"}}"#).unwrap()),
             scoring: None,
             vectors: None,
+            exact: false,
         });
         assert_eq!(
             ids(&searcher, &ns, &manifest, &q),
@@ -27930,10 +30144,12 @@ mod metric_aggregation_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             retired: Default::default(),
             schema: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -28563,6 +30779,42 @@ mod metric_aggregation_tests {
     }
 
     #[test]
+    fn cardinality_under_terms_counts_distinct_values_per_bucket() {
+        // #718: exact, a document's list values each count, and a value seen
+        // in several documents of one bucket counts once.
+        let mut store = FilterStore::default();
+        store.string_fields.insert(
+            "s".into(),
+            vec![
+                (0, "a".into()),
+                (1, "a".into()),
+                (2, "b".into()),
+                (3, "a".into()),
+            ],
+        );
+        store.string_fields.insert(
+            "o".into(),
+            vec![(0, "x".into()), (1, "[x, y]".into()), (2, "z".into())],
+        );
+        let wanted: Vec<u32> = (0..4).collect();
+        let agg: Aggregation = serde_json::from_value(serde_json::json!({
+            "terms": {"field": "s"},
+            "aggs": {"c": {"cardinality": {"field": "o"}}}
+        }))
+        .unwrap();
+        agg.validate("t").unwrap();
+        let sub = &agg.sub_aggregations().unwrap()["c"];
+        let state = aggregate_matches(AggSource::Rows(&store), &wanted, &agg, None).unwrap();
+        let value = |key: &str| {
+            state.sub[&vec![key.to_string()]]["c"]
+                .render_for(sub)
+                .unwrap()
+        };
+        assert_eq!(value("a"), serde_json::json!({"value": 2}));
+        assert_eq!(value("b"), serde_json::json!({"value": 1}));
+    }
+
+    #[test]
     fn percentiles_on_the_row_filter_store() {
         // The pre-columnar `FilterStore` path, driven directly: integer,
         // float, numeric text and list values all contribute, a document
@@ -28580,7 +30832,7 @@ mod metric_aggregation_tests {
             serde_json::json!({"percentiles": {"field": "n", "percents": [0, 50, 100]}}),
         )
         .unwrap();
-        let state = aggregate_matches(AggSource::Rows(&store), &wanted, &agg).unwrap();
+        let state = aggregate_matches(AggSource::Rows(&store), &wanted, &agg, None).unwrap();
         let out = state.metric.render_for(&agg).unwrap();
         assert_eq!(
             out,
@@ -29747,10 +31999,12 @@ mod vector_column_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -29772,6 +32026,7 @@ mod vector_column_tests {
             filter: None,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         q
     }
@@ -29863,6 +32118,45 @@ mod vector_column_tests {
                 Some((id.clone(), serde_json::from_str(&f.value).unwrap()))
             })
             .collect()
+    }
+
+    /// #815: `scoring: euclidean_squared` ranks by distance on the raw
+    /// vectors, where cosine ties vectors of one direction.
+    #[test]
+    fn euclidean_knn_ranks_by_raw_distance() {
+        let dir = temp_dir("euclidean");
+        let ns = NamespaceId("ns".into());
+        let docs: Vec<(String, Vec<Field>)> = [
+            ("near", vec![1.0, 0.0]),
+            ("far", vec![10.0, 0.0]),
+            ("tilted", vec![0.9, 0.1]),
+        ]
+        .into_iter()
+        .map(|(id, v)| {
+            (
+                id.to_string(),
+                vec![Field::text("body", id.to_string()), Field::vector("emb", v)],
+            )
+        })
+        .collect();
+        write_segment(&dir.join("ns"), "s1", &docs);
+        let manifest = manifest(&[("s1", 3)]);
+        let searcher = Searcher::new(dir.clone());
+        for k in [1, 3] {
+            let mut q = knn_query("emb", vec![1.0, 0.0], k);
+            q.knn.as_mut().unwrap().scoring = Some(kosha_core::KnnScoring::EuclideanSquared);
+            let r = searcher.search(&ns, &manifest, &q, None).unwrap();
+            let ids: Vec<&str> = r.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+            assert_eq!(ids, ["near", "tilted", "far"][..k]);
+            // A kNN-only hit's score is `(similarity + 1) * 10`, with
+            // similarity `1 / (1 + d²)` here.
+            assert!((r.results[0].score as f64 - 20.0).abs() < 1e-4);
+            if k == 3 {
+                let far = (1.0 / 82.0 + 1.0) * 10.0;
+                assert!((r.results[2].score as f64 - far).abs() < 1e-4);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -30187,6 +32481,17 @@ mod filtered_knn_tests {
     /// (global) has `s* = "y"` per [`SELECTIVITIES`], and `skew = "y"` for
     /// every document of segment 0 plus the first 10 of segment 1.
     fn corpus(dir: &Path, segments: usize, per_segment: usize, mode: VectorStoreMode) -> Corpus {
+        corpus_encoded(dir, segments, per_segment, mode, Default::default())
+    }
+
+    /// [`corpus`] with the vector column stored as `quantization`.
+    fn corpus_encoded(
+        dir: &Path,
+        segments: usize,
+        per_segment: usize,
+        mode: VectorStoreMode,
+        quantization: kosha_segment::VectorQuantizationConfig,
+    ) -> Corpus {
         let ns = NamespaceId("ns".into());
         let mut rng = Lcg(0x05ee_d252);
         let mut docs = Vec::new();
@@ -30194,7 +32499,8 @@ mod filtered_knn_tests {
         for seg in 0..segments {
             let id = format!("seg{seg}");
             let mut w = SegmentWriter::new(SegmentId(id.clone()), dir.join(&ns.0).join(&id))
-                .with_vector_store_mode(mode);
+                .with_vector_store_mode(mode)
+                .with_vector_quantization(quantization.clone());
             for local in 0..per_segment {
                 let i = seg * per_segment + local;
                 let vector = rng.vector();
@@ -30226,10 +32532,12 @@ mod filtered_knn_tests {
                 wal_origin: None,
                 tombstones: Default::default(),
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 schema: None,
                 retired: Default::default(),
                 shards: None,
                 branch: None,
+                ..Default::default()
             },
             docs,
         }
@@ -30257,6 +32565,7 @@ mod filtered_knn_tests {
             filter,
             scoring: None,
             vectors: None,
+            exact: false,
         });
         q
     }
@@ -30560,6 +32869,99 @@ mod filtered_knn_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Finding 39: `knn` plus a top-level filter and no lexical query used
+    /// to list every passing document with BM25's match-all score — NaN on
+    /// a segment with no text field (`0 / avgdl` with `avgdl = 0`) — and
+    /// blend the neighbours into that list, so the page came back as
+    /// passing documents in doc-id order with NaN scores. The top-level
+    /// filter scopes the vector list exactly as `knn.filter` does: same
+    /// neighbours, scores, `total_hits` and aggregations, on the exact and
+    /// probed paths, for f32 and RaBitQ columns.
+    #[test]
+    fn top_level_filter_scopes_knn_like_knn_filter() {
+        use kosha_core::VectorQuantization;
+        use kosha_segment::VectorQuantizationConfig;
+        for (encoding, quantization) in [
+            ("f32", VectorQuantizationConfig::default()),
+            (
+                "rabitq",
+                VectorQuantizationConfig::all(VectorQuantization::RaBitQ),
+            ),
+        ] {
+            let dir = temp_dir(&format!("top-level-{encoding}"));
+            let corpus = corpus_encoded(&dir, 2, 1_000, VectorStoreMode::Sidecar, quantization);
+            let query = Lcg(17).vector();
+            let truth = brute_force(&corpus, &query, 10, |i| i.is_multiple_of(20));
+            for (path, searcher) in [
+                ("exact", Searcher::new(dir.clone())),
+                (
+                    "probed",
+                    Searcher::new(dir.clone()).with_knn_exact_policy(0, 0.0),
+                ),
+            ] {
+                let label = format!("{encoding} {path}");
+                let mut top = knn_query(query.clone(), 10, None);
+                top.filter = Some(term("s5"));
+                top.max_results = 20;
+                top.aggs = serde_json::from_value(serde_json::json!({
+                    "skew": {"terms": {"field": "skew"}}
+                }))
+                .unwrap();
+                let mut scoped = knn_query(query.clone(), 10, Some(term("s5")));
+                scoped.max_results = top.max_results;
+                scoped.aggs = top.aggs.clone();
+                let a = searcher
+                    .search(&corpus.ns, &corpus.manifest, &top, None)
+                    .unwrap();
+                let b = searcher
+                    .search(&corpus.ns, &corpus.manifest, &scoped, None)
+                    .unwrap();
+                assert_eq!(ids(&a), ids(&b), "{label}: same neighbours");
+                if path == "exact" {
+                    assert_eq!(ids(&a), truth, "{label}: exact is exact");
+                }
+                for (x, y) in a.results.iter().zip(&b.results) {
+                    assert!(x.score.is_finite(), "{label}: score {}", x.score);
+                    assert_eq!(x.score, y.score, "{label}: {}", x.doc_id.0);
+                }
+                assert_eq!(a.total_hits, 10, "{label}: the neighbour set");
+                assert_eq!(a.total_hits, b.total_hits, "{label}");
+                assert_eq!(a.knn_mode, b.knn_mode, "{label}");
+                assert_eq!(
+                    serde_json::to_value(&a.aggregations).unwrap(),
+                    serde_json::to_value(&b.aggregations).unwrap(),
+                    "{label}: aggregations over the neighbours"
+                );
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A filter-only request on segments with no text field (`avgdl = 0`)
+    /// used to score every hit `0 / 0 = NaN` in BM25's length norm, which
+    /// serializes as a `null` score. Every hit now has the same finite
+    /// constant score, and the count is unchanged.
+    #[test]
+    fn filter_only_on_a_text_less_corpus_scores_finitely() {
+        let dir = temp_dir("filter-only-no-text");
+        let corpus = corpus(&dir, 2, 1_000, VectorStoreMode::Sidecar);
+        let mut q = knn_query(vec![0.0; DIM], 10, None);
+        q.knn = None;
+        q.filter = Some(term("s5"));
+        for scope in ["namespace", "segment"] {
+            q.bm25_params.stats = Some(serde_json::from_value(serde_json::json!(scope)).unwrap());
+            let r = Searcher::new(dir.clone())
+                .search(&corpus.ns, &corpus.manifest, &q, None)
+                .unwrap();
+            assert_eq!(r.total_hits, 100, "{scope}");
+            assert_eq!(r.results.len(), 10, "{scope}");
+            let first = r.results[0].score;
+            assert!(first.is_finite(), "{scope}: score {first}");
+            assert!(r.results.iter().all(|d| d.score == first), "{scope}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Deleted documents are not candidates, and do not count as passing.
     #[test]
     fn exact_path_skips_tombstoned_documents() {
@@ -30802,10 +33204,12 @@ mod sort_keys_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         (dir, ns, manifest)
     }
@@ -31149,10 +33553,12 @@ mod knn_rabitq_depth_tests {
                 wal_origin: None,
                 tombstones: Default::default(),
                 deletion_vectors: Default::default(),
+                deletion_snapshot: None,
                 schema: None,
                 retired: Default::default(),
                 shards: None,
                 branch: None,
+                ..Default::default()
             },
             docs,
         }
@@ -31193,6 +33599,7 @@ mod knn_rabitq_depth_tests {
             }),
             scoring: None,
             vectors: None,
+            exact: false,
         });
         q
     }
@@ -31442,12 +33849,13 @@ mod knn_rabitq_depth_tests {
             joint[0] + joint[1] < rabitq_postings,
             "and RaBitQ is squeezed: {joint:?}"
         );
-        let (split, budget) =
+        let (split, cutoffs) =
             knn_rank_by_encoding(&sources, &columns, (f32_budget, rabitq_postings), rank);
         let split = probed(&split);
         assert_eq!(split[2], f32_budget);
         assert_eq!(split[0] + split[1], rabitq_postings);
-        assert_eq!(budget, rabitq_postings.max(f32_budget));
+        assert_eq!(cutoffs[0].map(|c| c.1), Some(f32_budget));
+        assert_eq!(cutoffs[1].map(|c| c.1), Some(rabitq_postings));
         std::fs::remove_dir_all(&mixed_dir).ok();
         std::fs::remove_dir_all(&f32_dir).ok();
     }
@@ -31709,10 +34117,12 @@ mod aggregation_identity_tests {
             wal_origin: None,
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         (dir, ns, manifest)
     }

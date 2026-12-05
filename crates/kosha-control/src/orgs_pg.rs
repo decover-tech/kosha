@@ -336,6 +336,47 @@ impl OrgTx for PgTx<'_> {
         ))
     }
 
+    fn ip_allowlist(&mut self, scope: &str, id: &str) -> Result<Vec<String>, OrgError> {
+        let row: Option<(Vec<String>,)> = self
+            .rt
+            .block_on(
+                sqlx::query_as(
+                    "SELECT cidrs FROM kosha.ip_allowlists WHERE scope = $1 AND id = $2",
+                )
+                .bind(scope)
+                .bind(id)
+                .fetch_optional(&mut *self.tx),
+            )
+            .map_err(store_error)?;
+        Ok(row.map(|(cidrs,)| cidrs).unwrap_or_default())
+    }
+
+    fn put_ip_allowlist(
+        &mut self,
+        scope: &str,
+        id: &str,
+        cidrs: &[String],
+    ) -> Result<(), OrgError> {
+        let query = if cidrs.is_empty() {
+            sqlx::query("DELETE FROM kosha.ip_allowlists WHERE scope = $1 AND id = $2")
+                .bind(scope)
+                .bind(id)
+        } else {
+            sqlx::query(
+                "INSERT INTO kosha.ip_allowlists (scope, id, cidrs, updated_at) \
+                 VALUES ($1, $2, $3, now()) \
+                 ON CONFLICT (scope, id) DO UPDATE SET cidrs = EXCLUDED.cidrs, updated_at = now()",
+            )
+            .bind(scope)
+            .bind(id)
+            .bind(cidrs)
+        };
+        self.rt
+            .block_on(query.execute(&mut *self.tx))
+            .map(|_| ())
+            .map_err(store_error)
+    }
+
     fn insert_tenant(&mut self, tenant: &TenantLink) -> Result<(), OrgError> {
         self.rt
             .block_on(

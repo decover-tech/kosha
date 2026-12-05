@@ -1,0 +1,22 @@
+# Sandboxed ingest worker (#629): parses untrusted PDF, DOCX, HTML and text
+# uploads from the per-tenant S3 prefix and writes them to Kosha with the
+# tenant's own API key. Runs in its own pod with no catalog credentials.
+# Build from clients/python:
+#
+#   docker build -f Dockerfile.ingest-worker -t decoverai/kosha-ingest-worker .
+#
+# Runtime env: KOSHA_HOST (the Kosha API), KOSHA_UPLOAD_BUCKET (S3 bucket),
+# KOSHA_MCP_INTERNAL_TOKEN (for grant exchange; never Postgres or admin keys),
+# and optionally KOSHA_UPLOAD_PREFIX, KOSHA_UPLOAD_REGION, KOSHA_MCP_ISSUER,
+# KOSHA_MCP_GRANT_EXCHANGE_URL, KOSHA_INGEST_FILE_TIMEOUT_SECS,
+# KOSHA_INGEST_MAX_FILE_BYTES, KOSHA_INGEST_FILE_MAX_MEMORY_MB.
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+
+COPY pyproject.toml README.md /src/
+COPY kosha_client /src/kosha_client
+RUN pip install "/src[ingest-worker]" && rm -rf /src
+
+USER 65532:65532
+ENTRYPOINT ["kosha-ingest-worker"]

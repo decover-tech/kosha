@@ -4,9 +4,10 @@
 # hostname is only known after `aws-actions/amazon-ecr-login`.
 #
 # kosha-secret (database-url, bootstrap-api-key) is intentionally not
-# committed here — the deploy job creates/refreshes it via
-# `kustomize edit add secret` from GitHub Environment secrets just before
-# `kustomize build | kubectl apply`.
+# committed here — the deploy job creates/refreshes it directly via
+# `kubectl apply --server-side` from GitHub Environment secrets (avoiding
+# client-side `kubectl apply`, which embeds secret values in the
+# `kubectl.kubernetes.io/last-applied-configuration` annotation).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -15,6 +16,22 @@ namespace: kosha
 resources:
   - ../base
   - cronjob-compaction.yaml
+  - ingress.yaml
+
+# Billing plans (Stripe test mode). Not hashed: pods re-read the file
+# (KOSHA_BILLING_PLANS_WATCH), so an edit applies without a rollout.
+# A copy of ../saas/billing-plans.json (kustomize can't load files outside
+# the overlay): every tenant is on a plan, `unpaid` by default, exactly as in
+# prod. Move internal tenants to a paid plan with
+# POST /v1/admin/billing/accounts {"tenant", "plan"}.
+# Scoped to this generator: the deploy job's kosha-secret keeps its hash
+# suffix, so a changed secret still rolls the pods.
+configMapGenerator:
+  - name: kosha-stage-plans
+    options:
+      disableNameSuffixHash: true
+    files:
+      - billing-plans.json
 
 patches:
   - path: configmap-patch.yaml
@@ -23,6 +40,12 @@ patches:
   - path: deployment-query-resources-patch.yaml
   - path: deployment-indexer-resources-patch.yaml
   - path: hpa-query-patch.yaml
+  - path: deployment-billing-patch.yaml
+    target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: kosha(-query|-indexer)?
 
 images:
   - name: kosha

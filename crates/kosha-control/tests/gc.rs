@@ -146,23 +146,27 @@ fn fixture(name: &str) -> Fixture {
         wal_origin: None,
         tombstones: Default::default(),
         deletion_vectors: Default::default(),
+        deletion_snapshot: None,
         retired: vec![
             RetiredObject {
                 segment_id: SegmentId(COMPACTED.into()),
                 deletion_generation: None,
                 retired_at_ms: retired_at,
                 retired_in_version: 4,
+                held_by_branch: false,
             },
             RetiredObject {
                 segment_id: SegmentId(LIVE.into()),
                 deletion_generation: Some(superseded),
                 retired_at_ms: retired_at,
                 retired_in_version: 5,
+                held_by_branch: false,
             },
         ],
         schema: Default::default(),
         shards: None,
         branch: None,
+        ..Default::default()
     };
     manifest.deletion_vectors.insert(
         SegmentId(LIVE.into()),

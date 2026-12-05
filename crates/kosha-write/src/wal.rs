@@ -18,14 +18,14 @@
 //! v1 and v2 files remain readable; their records take the LSN in the file
 //! name. A torn final file keeps every complete frame and drops only the
 //! incomplete tail; a corrupt complete frame fails recovery closed.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use kosha_core::{Document, DocumentId, Field, FieldType, KoshaError, NamespaceId, WalRecord};
 
-pub(crate) fn durable_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), KoshaError> {
+pub fn durable_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), KoshaError> {
     use std::io::Write;
     let temporary = path.with_extension("tmp");
     let mut file = std::fs::File::create(&temporary)?;
@@ -38,6 +38,9 @@ pub(crate) fn durable_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), 
 
 const MAGIC: u32 = 0x4B57414C;
 const VERSION: u32 = 3;
+/// v4 WAL frame: identical header to v3, payload is Zstd-compressed binary record
+/// (Phase V.2). Readers transparently decode both v3 and v4 frames.
+const VERSION_ZSTD: u32 = 4;
 /// magic + version + lsn + len + crc.
 const FRAME_HEADER: usize = 4 + 4 + 8 + 8 + 4;
 
@@ -69,6 +72,16 @@ pub trait WalStore: Send + Sync + std::fmt::Debug {
             None => self.write_meta(name, bytes),
         }
     }
+    /// Create `name` unless it exists: `Ok(false)` when it already did.
+    /// Only a [`conditional`](Self::conditional) store must make this
+    /// atomic (two writers creating one name: exactly one gets `true`);
+    /// the writer uses it for stream epochs, which only those stores claim.
+    fn try_create_meta(&self, name: &str, bytes: &[u8]) -> Result<bool, KoshaError> {
+        match self.read_meta(name)? {
+            Some(_) => Ok(false),
+            None => self.write_meta(name, bytes).map(|()| true),
+        }
+    }
     /// First LSNs of every WAL file, ascending.
     fn list(&self) -> Result<Vec<u64>, KoshaError>;
     fn read(&self, first_lsn: u64) -> Result<Vec<u8>, KoshaError>;
@@ -83,6 +96,11 @@ pub trait WalStore: Send + Sync + std::fmt::Debug {
     /// Small metadata blobs (`origin`, `sequence`).
     fn read_meta(&self, name: &str) -> Result<Option<Vec<u8>>, KoshaError>;
     fn write_meta(&self, name: &str, bytes: &[u8]) -> Result<(), KoshaError>;
+    /// Delete meta entries; missing ones are not an error. Only stores that
+    /// hold per-epoch entries (conditional ones) need it.
+    fn delete_meta(&self, _names: &[String]) -> Result<(), KoshaError> {
+        Ok(())
+    }
 }
 
 /// WAL files in one local directory: `wal-{first_lsn:020x}.wal`, written
@@ -173,29 +191,79 @@ impl WalStore for LocalWalStore {
     }
 }
 
+/// WAL payload compression (Phase V.2).
+///
+/// Configured by `KOSHA_WAL_COMPRESSION`: `"zstd"` (default, level 1),
+/// `"zstd:<level>"` (e.g. `"zstd:3"`), or `"none"` / `"off"`. Compression runs
+/// on caller threads outside the commit-leader lock, and falls back to an
+/// uncompressed v3 frame whenever compression does not shrink the record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalCompression {
+    None,
+    Zstd(i32),
+}
+
 /// Group-commit tuning. `max_delay` is how long a commit leader waits for
 /// more records once concurrent appends have been observed (the previous
 /// group held more than one record); a lone writer never waits. A group is
 /// cut early once it holds `max_bytes` of frames.
+///
+/// On a [`conditional`](WalStore::conditional) store (the S3 WAL) up to
+/// `max_inflight_groups` groups, holding up to `max_inflight_bytes` of
+/// frames, are being put at once; a local WAL commits one group at a time.
+/// Groups are acknowledged in log order either way (see [`WalWriter`]).
 #[derive(Debug, Clone)]
 pub struct GroupCommitConfig {
     pub max_delay: Duration,
     pub max_bytes: usize,
+    pub compression: WalCompression,
+    pub max_inflight_groups: usize,
+    pub max_inflight_bytes: usize,
 }
+
+/// Default `max_inflight_groups`. With `D` slots a write that finds them
+/// all busy waits for the next one to free, on average `L / (2D)` for a PUT
+/// latency `L`, then for its own PUT; meanwhile writes gather into the
+/// group it will lead, so fewer slots mean bigger groups and fewer PUTs.
+/// `D = 1` is the old cost, up to two PUTs per acknowledgement; `D = 4`
+/// bounds the average slot wait to an eighth of a PUT (~6 ms at the 46 ms
+/// measured on S3, staging 12-04), and each further slot buys at most a
+/// few ms of that wait for many more, smaller PUTs. Large writes need
+/// bandwidth × PUT time in flight (see [`DEFAULT_MAX_INFLIGHT_BYTES`]):
+/// ~39 MB, i.e. four to six multi-MB groups, which four slots also cover.
+pub const DEFAULT_MAX_INFLIGHT_GROUPS: usize = 4;
+
+/// Default `max_inflight_bytes`: four full groups (4 × 16 MiB). Large
+/// writes need bandwidth × PUT time in flight: 20K chunks/s of 1536-d
+/// vectors (6 KiB of f32 each, which zstd does not shrink, plus text,
+/// ~8.5 KB) is ~170 MB/s, and a multi-MB group PUT took ~230 ms on staging
+/// 12-04 (1000 × 1536-d per request, p50 228 ms), so ~39 MB in flight.
+pub const DEFAULT_MAX_INFLIGHT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Upper bound of `max_inflight_bytes` and `max_bytes` (4 GiB each): a
+/// stopped writer's groups in flight then span at most 8 GiB / 28 B ≈ 307M
+/// LSNs, inside the [`EPOCH_LSN_GAP`] (2^32 ≈ 4.3G) a successor leaves.
+pub const MAX_WINDOW_BYTES: usize = 4 << 30;
 
 impl Default for GroupCommitConfig {
     fn default() -> Self {
         Self {
             max_delay: Duration::from_millis(2),
-            max_bytes: 4 * 1024 * 1024,
+            max_bytes: 16 * 1024 * 1024,
+            compression: WalCompression::Zstd(1),
+            max_inflight_groups: DEFAULT_MAX_INFLIGHT_GROUPS,
+            max_inflight_bytes: DEFAULT_MAX_INFLIGHT_BYTES,
         }
     }
 }
 
 impl GroupCommitConfig {
     /// `KOSHA_WAL_GROUP_COMMIT_MS` (default 2, `0` commits as soon as the
-    /// previous fsync finishes) and `KOSHA_WAL_GROUP_COMMIT_BYTES`
-    /// (default 4 MiB).
+    /// previous fsync finishes), `KOSHA_WAL_GROUP_COMMIT_BYTES`
+    /// (default 16 MiB), `KOSHA_WAL_COMPRESSION` (default `zstd` level 1),
+    /// `KOSHA_WAL_INFLIGHT_GROUPS` (default [`DEFAULT_MAX_INFLIGHT_GROUPS`],
+    /// `1` puts one group at a time) and `KOSHA_WAL_INFLIGHT_BYTES` (default
+    /// [`DEFAULT_MAX_INFLIGHT_BYTES`]).
     pub fn from_env() -> Self {
         let mut config = Self::default();
         if let Some(ms) = std::env::var("KOSHA_WAL_GROUP_COMMIT_MS")
@@ -208,16 +276,53 @@ impl GroupCommitConfig {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
         {
-            config.max_bytes = bytes.max(1);
+            config.max_bytes = bytes.clamp(1, MAX_WINDOW_BYTES);
+        }
+        if let Some(groups) = std::env::var("KOSHA_WAL_INFLIGHT_GROUPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            config.max_inflight_groups = groups.clamp(1, 1024);
+        }
+        if let Some(bytes) = std::env::var("KOSHA_WAL_INFLIGHT_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            config.max_inflight_bytes = bytes.clamp(1, MAX_WINDOW_BYTES);
+        }
+        if let Ok(raw) = std::env::var("KOSHA_WAL_COMPRESSION") {
+            let v = raw.trim().to_ascii_lowercase();
+            match v.as_str() {
+                "none" | "off" | "0" | "false" => config.compression = WalCompression::None,
+                "zstd" | "on" | "1" | "true" => config.compression = WalCompression::Zstd(1),
+                other => {
+                    if let Some(level) = other
+                        .strip_prefix("zstd:")
+                        .and_then(|s| s.parse::<i32>().ok())
+                    {
+                        config.compression = WalCompression::Zstd(level.clamp(1, 19));
+                    }
+                }
+            }
         }
         config
     }
+}
+
+/// A record encoded (and compressed) for the WAL but not yet queued:
+/// [`WalWriter::encode`] does the CPU work outside every lock, then
+/// [`WalWriter::enqueue`] assigns its LSN.
+pub struct EncodedRecord {
+    namespace: NamespaceId,
+    payload: Vec<u8>,
+    compressed: bool,
 }
 
 struct PendingRecord {
     lsn: u64,
     namespace: NamespaceId,
     payload: Vec<u8>,
+    compressed: bool,
 }
 
 struct WriterState {
@@ -227,12 +332,19 @@ struct WriterState {
     persisted_high: u64,
     pending: Vec<PendingRecord>,
     pending_bytes: usize,
-    leader_active: bool,
+    /// A caller is gathering the next group (the group-commit delay).
+    cutting: bool,
+    /// Groups cut and not yet resolved, oldest first. A group is resolved
+    /// (acknowledged or failed) only after every group before it, whatever
+    /// order their puts finish in.
+    window: VecDeque<Slot>,
+    /// Frame bytes of the groups in `window`.
+    window_bytes: usize,
     /// Every assigned LSN at or below this has a final outcome. Groups are
-    /// committed one at a time in LSN order, so this only grows.
+    /// resolved in LSN order, so this only grows.
     resolved_through: u64,
     /// LSNs whose group failed to persist; removed by their waiter.
-    failed: HashMap<u64, (std::io::ErrorKind, String)>,
+    failed: HashMap<u64, KoshaError>,
     last_group_len: usize,
     /// File first LSN -> highest LSN each namespace has in that file.
     files: BTreeMap<u64, HashMap<NamespaceId, u64>>,
@@ -244,10 +356,11 @@ struct WriterState {
     /// does not move when a group fails, so the next group retries the
     /// same key and a writer that lost a race for it learns so.
     next_key: u64,
-    /// Bytes of failed conditional puts to `next_key` whose outcome is
+    /// Bytes of failed conditional puts to `ambiguous_key` whose outcome is
     /// unknown (a timeout may still have landed). A later conflict on that
     /// key is this writer's own write when the stored bytes match one.
     ambiguous: Vec<Arc<Vec<u8>>>,
+    ambiguous_key: u64,
     /// Set when another writer won a key this writer needed: every later
     /// append fails until the process restarts and re-reads the stream.
     fenced: Option<String>,
@@ -255,6 +368,49 @@ struct WriterState {
     /// skip (the durable `discarded` meta entry, see
     /// [`WalWriter::discard_namespace`]).
     discarded: BTreeMap<String, u64>,
+    /// Conditional stores: the stream epoch this writer claimed when it
+    /// opened. A newer writer of the stream claims `epoch + 1`.
+    epoch: Option<u64>,
+    /// The highest-keyed object this writer landed (or the seal it placed
+    /// when it opened), kept out of reclamation so an opener always lists
+    /// it; `None` before the first. See [`Slot::serial_safe`].
+    anchor_key: Option<u64>,
+    /// The key an opener of the stream would seal now: one past the last
+    /// LSN of `anchor_key` (or 1 on a fresh stream).
+    anchor_next: Option<u64>,
+    /// After a group failed while later groups were in flight: the last
+    /// LSN of those later groups, which fail too, and the error.
+    cascade: Option<(u64, KoshaError)>,
+}
+
+/// A group cut from `pending`, being put or waiting for the groups before
+/// it to resolve.
+struct Slot {
+    /// Key it was cut at (on a local store, its first LSN).
+    key: u64,
+    first: u64,
+    last: u64,
+    bytes: usize,
+    /// Cut with no group in flight, at `anchor_next`: the key every opener
+    /// of the stream seals (see [`WalWriter::open`]). An opener that has not
+    /// listed this group's object therefore takes its key first, and this
+    /// writer's put conflicts. Such a group needs no epoch check, unless
+    /// another group was cut before it resolved (`overtaken`): that group's
+    /// object could land first and move the key an opener seals.
+    serial_safe: bool,
+    overtaken: bool,
+    done: Option<SlotDone>,
+}
+
+struct SlotDone {
+    outcome: GroupOutcome,
+    /// The object exists at `outcome.key` with this group's bytes, even if
+    /// the group failed afterwards (its epoch check).
+    landed: bool,
+    /// `(lsn, namespace)` of every record of the group.
+    locations: Vec<(u64, NamespaceId)>,
+    /// The bytes of a put whose outcome is unknown.
+    attempt: Option<Arc<Vec<u8>>>,
 }
 
 /// Meta entry listing deleted namespaces whose records still sit in group
@@ -294,6 +450,302 @@ fn live_discards(
         .collect()
 }
 
+/// An object that holds no records: a v1 file with a record count of 0.
+/// Every reader, old or new, decodes it as an empty, untorn file. Openers
+/// put one at the key they fence (see [`WalWriter::open`]).
+const SEAL: [u8; 12] = [0x4C, 0x41, 0x57, 0x4B, 1, 0, 0, 0, 0, 0, 0, 0];
+
+/// Times an opener lists the stream again because an object landed at the
+/// key it was sealing. Each retry means a predecessor is still landing
+/// groups one at a time, which it stops doing once it meets the seal or
+/// the new epoch.
+const OPEN_SEAL_ATTEMPTS: usize = 16;
+
+/// Gap an opener leaves above everything it listed when the stream had a
+/// writer of an earlier epoch (`2^32` LSNs). That writer may still land
+/// groups it had in flight, at most `max_inflight_bytes` plus one group of
+/// frames of at least `FRAME_HEADER` bytes each: (64 + 16) MiB / 28 B ≈ 3M
+/// LSNs past its newest listed object with the defaults, and ≈ 307M at the
+/// [`MAX_WINDOW_BYTES`] caps, inside `2^32` with a margin of 14. Each restart adds
+/// `2^32` to the LSN, so the `i64` checkpoints in the control store
+/// overflow only after `2^31` restarts.
+const EPOCH_LSN_GAP: u64 = 1 << 32;
+
+/// Meta entries `frontier-{epoch:020}`: a key below which every group of
+/// the stream is resolved, written by the writer of that epoch; readers
+/// take the newest epoch's and no record at or above it. One per epoch, so
+/// a stale writer's late write can never move the frontier a newer writer
+/// published backwards: readers ignore it.
+/// Earlier epochs' frontier entries an opener deletes (see `WalWriter::open`).
+const STALE_FRONTIERS: u64 = 64;
+
+fn frontier_name(epoch: u64) -> String {
+    format!("frontier-{epoch:020}")
+}
+/// Key of the stream gate: a 4-byte object (the WAL magic alone) that
+/// every writer of this version puts when it opens the stream. Readers from
+/// before the frontier existed decode it as a torn group and fail the scan
+/// instead of reading past a group still in flight, so an indexer pod not
+/// yet upgraded stops indexing rather than lose records. A writer from
+/// before it (a rollback) treats it as a torn tail and removes it, which
+/// lets those readers resume; its LSNs then continue above `2^62`, well
+/// inside the `i64` checkpoints. This version never lists it.
+pub(crate) const GATE_KEY: u64 = 1 << 62;
+const GATE: [u8; 4] = MAGIC.to_le_bytes();
+
+/// The group files of a stream, without the gate.
+fn list_groups(store: &dyn WalStore) -> Result<Vec<u64>, KoshaError> {
+    let mut files = store.list()?;
+    files.retain(|file| *file != GATE_KEY);
+    Ok(files)
+}
+
+/// Meta entry: a lower bound of the newest epoch, to start claiming from.
+const EPOCH_META: &str = "epoch";
+/// Attempts to claim one epoch number whose create reported a conflict
+/// but which could not be read back (a create of it was in flight).
+const EPOCH_CLAIM_ATTEMPTS: usize = 64;
+
+fn epoch_name(epoch: u64) -> String {
+    format!("epoch-{epoch:020}")
+}
+
+fn read_u64_meta(store: &dyn WalStore, name: &str) -> Result<Option<u64>, KoshaError> {
+    store
+        .read_meta(name)?
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .ok_or_else(|| invalid(&format!("invalid WAL {name} entry")))
+        })
+        .transpose()
+}
+
+fn write_frontier(store: &dyn WalStore, epoch: u64, frontier: u64) -> Result<(), KoshaError> {
+    store.write_meta(&frontier_name(epoch), frontier.to_string().as_bytes())
+}
+
+/// The frontier of the newest epoch that has written one. A newer epoch
+/// without one is a writer still opening the stream: it acknowledges
+/// nothing before it writes its own, so the previous epoch's still holds.
+fn read_frontier(store: &dyn WalStore) -> Result<Option<u64>, KoshaError> {
+    let mut newest = read_u64_meta(store, EPOCH_META)?.unwrap_or(0);
+    while store.read_meta(&epoch_name(newest + 1))?.is_some() {
+        newest += 1;
+    }
+    for epoch in (1..=newest).rev() {
+        if let Some(frontier) = read_u64_meta(store, &frontier_name(epoch))? {
+            return Ok(Some(frontier));
+        }
+    }
+    Ok(None)
+}
+
+/// Claim the next epoch of the stream: the lowest `meta/epoch-{n}` that does
+/// not exist yet, created with create-if-absent. Epochs stay contiguous (a
+/// number is skipped only once it is read back), so a writer's successor is
+/// always at `epoch + 1`.
+fn claim_epoch(store: &dyn WalStore) -> Result<u64, KoshaError> {
+    let mut epoch = read_u64_meta(store, EPOCH_META)?.unwrap_or(0) + 1;
+    let mut unresolved = 0;
+    loop {
+        if store.try_create_meta(&epoch_name(epoch), b"")? {
+            break;
+        }
+        if store.read_meta(&epoch_name(epoch))?.is_some() {
+            epoch += 1;
+            unresolved = 0;
+            continue;
+        }
+        // A create of this number was in flight (S3 answers 409) and its
+        // outcome is not visible yet.
+        unresolved += 1;
+        if unresolved == EPOCH_CLAIM_ATTEMPTS {
+            return Err(std::io::Error::other(format!(
+                "WAL epoch {epoch} reports a conflicting create but cannot be read back"
+            ))
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A hint only: a stale (lower) value just makes the next opener probe
+    // a few taken numbers first.
+    store.write_meta(EPOCH_META, epoch.to_string().as_bytes())?;
+    Ok(epoch)
+}
+
+/// List a stream for reading: its files and the frontier to stop at, if
+/// any. The frontier is read before the listing: every group below it was
+/// resolved then, so the listing holds every one of them that landed.
+///
+/// The frontier counts only while the gate is listed. A writer of this
+/// version puts the gate before its first frontier and never removes it;
+/// a writer from before (a rollback) removes it and puts one group at a
+/// time, so its stream is read whole, past any frontier left behind. A
+/// gated stream whose frontier this read did not find is read up to
+/// nothing.
+fn list_for_read(store: &dyn WalStore) -> Result<(Vec<u64>, Option<u64>), KoshaError> {
+    let frontier = read_frontier(store)?;
+    let mut files = store.list()?;
+    let gated = files.contains(&GATE_KEY);
+    files.retain(|file| *file != GATE_KEY);
+    if !gated {
+        return Ok((files, None));
+    }
+    // Gated but no frontier found: a writer still opening the stream, or
+    // openers that removed the entries this read walked to. Either way
+    // nothing is known to be resolved, so read nothing now; the next poll
+    // finds the newest frontier.
+    Ok((files, Some(frontier.unwrap_or(0))))
+}
+
+/// Writes this writer's `meta/frontier-{epoch}` on its own thread, so no
+/// write waits for it. One
+/// put at a time with the newest value, at most every
+/// [`FRONTIER_MIN_INTERVAL`]: a reader polls a stream about once a second
+/// (the indexer's default `KOSHA_INDEXER_WAL_POLL_MS`), so a frontier at most
+/// that much older delays nothing it would have read sooner, and the cost
+/// stays at most 10 small puts a second per stripe however fast groups
+/// resolve. Readers only lag while it is behind; nothing is lost.
+struct FrontierPublisher {
+    shared: Arc<(Mutex<FrontierState>, Condvar)>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+struct FrontierState {
+    epoch: u64,
+    desired: u64,
+    published: u64,
+    stop: bool,
+    failing: bool,
+}
+
+/// See [`FrontierPublisher`].
+const FRONTIER_MIN_INTERVAL: Duration = Duration::from_millis(100);
+
+impl FrontierPublisher {
+    fn start(store: Arc<dyn WalStore>, epoch: u64, published: u64) -> Self {
+        let shared = Arc::new((
+            Mutex::new(FrontierState {
+                epoch,
+                desired: published,
+                published,
+                stop: false,
+                failing: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("kosha-wal-frontier".into())
+            .spawn(move || Self::run(&store, &worker))
+            .expect("cannot start the WAL frontier thread");
+        Self {
+            shared,
+            thread: Mutex::new(Some(thread)),
+        }
+    }
+
+    fn run(store: &Arc<dyn WalStore>, shared: &(Mutex<FrontierState>, Condvar)) {
+        let (lock, wake) = shared;
+        loop {
+            let target = {
+                let mut state = lock.lock().unwrap();
+                while state.desired <= state.published && !state.stop {
+                    state = wake.wait(state).unwrap();
+                }
+                if state.desired <= state.published {
+                    return;
+                }
+                (state.epoch, state.desired)
+            };
+            let (epoch, target) = target;
+            let result = write_frontier(store.as_ref(), epoch, target);
+            let mut state = lock.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    if state.failing {
+                        eprintln!("WAL frontier: writes recovered at {target}");
+                    }
+                    state.failing = false;
+                    state.published = state.published.max(target);
+                    wake.notify_all();
+                }
+                Err(error) => {
+                    // Readers stop at the last frontier written until a
+                    // write succeeds. Logged once per run of failures.
+                    if !state.failing {
+                        eprintln!(
+                            "WARN: WAL frontier: cannot write {target}, readers stay at {}: {error}",
+                            state.published
+                        );
+                    }
+                    state.failing = true;
+                    if state.stop {
+                        return;
+                    }
+                }
+            }
+            let pause = if state.failing {
+                Duration::from_secs(1)
+            } else {
+                FRONTIER_MIN_INTERVAL
+            };
+            // Only a stop ends the pause early: a newer frontier waits for
+            // it, which is what bounds the rate.
+            let until = Instant::now() + pause;
+            while !state.stop {
+                let now = Instant::now();
+                if now >= until {
+                    break;
+                }
+                state = wake.wait_timeout(state, until - now).unwrap().0;
+            }
+        }
+    }
+
+    fn advance(&self, frontier: u64) {
+        let (lock, wake) = &*self.shared;
+        let mut state = lock.lock().unwrap();
+        if frontier > state.desired {
+            state.desired = frontier;
+            wake.notify_all();
+        }
+    }
+
+    /// Block until the newest frontier is written (or a write failed).
+    fn sync(&self) -> Result<(), KoshaError> {
+        let (lock, wake) = &*self.shared;
+        let mut state = lock.lock().unwrap();
+        wake.notify_all();
+        while state.published < state.desired && !state.failing {
+            state = wake.wait(state).unwrap();
+        }
+        if state.published < state.desired {
+            return Err(std::io::Error::other("WAL frontier write failed").into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FrontierPublisher {
+    /// Writes the last frontier (one attempt) before returning, so readers
+    /// get every acknowledged group after a clean shutdown.
+    fn drop(&mut self) {
+        {
+            let (lock, wake) = &*self.shared;
+            lock.lock().unwrap().stop = true;
+            wake.notify_all();
+        }
+        if let Some(thread) = self.thread.lock().unwrap().take() {
+            if thread.join().is_err() {
+                eprintln!("WARN: WAL frontier thread panicked; readers stay at the last frontier");
+            }
+        }
+    }
+}
+
 /// Failed puts remembered for `next_key`. Once this many are remembered
 /// the writer sends no further put to that key until a read of it answers
 /// (see `WalWriter::persist_conditional`), so an attempt that landed is
@@ -316,6 +768,29 @@ const MAX_AMBIGUOUS_PUTS: usize = 8;
 /// for the same key: one wins, and the loser fails that group, is fenced
 /// (every later append fails) and must restart, which re-reads the stream.
 /// Neither acknowledges a record the other cannot recover.
+///
+/// On a conditional store several groups are put at once (up to
+/// [`GroupCommitConfig::max_inflight_groups`]), so a later group's object
+/// can land before an earlier one's. Three rules keep that invisible:
+/// - **Log order.** A group is acknowledged only once it and every group
+///   cut before it have landed. When one fails, every group cut while it
+///   was in flight fails too, landed or not (their records were never
+///   acknowledged, so a replay of them is the same at-least-once outcome as
+///   a put whose reply was lost), and the next group takes a key past them.
+/// - **Readers stop at the frontier.** The `frontier-{epoch}` meta entry is
+///   a key below which every group is resolved; readers ([`WalReader`])
+///   take the newest epoch's and no record at or above it, so they never
+///   index past a group whose put is still in flight, and a replaced
+///   writer's late write cannot move it backwards. The writer advances it
+///   in the background ([`FrontierPublisher`]).
+/// - **Epochs fence an old writer's later groups.** Every writer claims
+///   epoch `n` (`meta/epoch-{n}`, create-if-absent) before it lists the
+///   stream. A group put while another was in flight is acknowledged only
+///   after a read of `meta/epoch-{n+1}`, started after it landed, finds
+///   nothing: a successor claims its epoch before listing, so it either
+///   lists that group or the old writer sees the epoch and stops. A group
+///   put alone is fenced by its key instead, as before (see
+///   [`Slot::serial_safe`]).
 pub struct WalWriter {
     store: Arc<dyn WalStore>,
     origin: String,
@@ -324,6 +799,10 @@ pub struct WalWriter {
     wake: Condvar,
     /// Serializes reclamation (`clear_through`, `clear`).
     reclaim: Mutex<()>,
+    /// Receives one report per group commit (#785).
+    observer: crate::write_stats::ObserverSlot,
+    /// Conditional stores: writes `meta/frontier` off the write path.
+    frontier: Option<FrontierPublisher>,
 }
 
 /// Records recovered when a [`WalWriter`] opens, with their LSNs, in order.
@@ -347,10 +826,15 @@ impl WalReader {
         &self.origin
     }
 
-    /// Read this namespace's records in `(after, through]`, in LSN order.
+    /// Read this namespace's records in `(after, through]`, in LSN order,
+    /// stopping below the stream's frontier (see [`WalWriter`]).
     /// Only use a manifest checkpoint as `after` if its origin matches
-    /// [`Self::origin`]. A missing file during replay is an error: reclamation
-    /// may have won the race, so refresh the manifest before retrying.
+    /// [`Self::origin`]. An object deleted after the listing at or below the
+    /// reclamation mark is treated as reclaimed and skipped (see
+    /// [`read_listed`]): the writer deletes an object only once every
+    /// namespace in it is checkpointed past its records there, so it held
+    /// none of this namespace's records past a current `after`. One missing
+    /// above the mark is an error.
     ///
     /// This is not a publication fence. The caller must still coordinate
     /// with competing indexers and namespace deletion before committing.
@@ -363,7 +847,9 @@ impl WalReader {
         if through <= after {
             return Ok(Vec::new());
         }
-        let files = self.store.list()?;
+        let (files, frontier) = list_for_read(self.store.as_ref())?;
+        // Nothing at or past the frontier: a group below it may still land.
+        let through = frontier.map_or(through, |f| through.min(f.saturating_sub(1)));
         let discarded = read_discarded(self.store.as_ref())?;
         let after = after.max(discarded.get(&namespace.0).copied().unwrap_or(0));
         if through <= after {
@@ -378,7 +864,10 @@ impl WalReader {
             if key > through {
                 break;
             }
-            let file = decode_frames(&self.store.read(key)?, key)?;
+            let Some(bytes) = read_listed(self.store.as_ref(), key)? else {
+                continue;
+            };
+            let file = decode_frames(&bytes, key)?;
             if file.torn {
                 return Err(torn());
             }
@@ -393,6 +882,111 @@ impl WalReader {
         }
         Ok(records)
     }
+
+    /// Scan the durable WAL stream, below its frontier (see [`WalWriter`]),
+    /// for namespaces that have records past their
+    /// committed `checkpoints` (and past any namespace discard entry). Returns
+    /// each pending namespace paired with its highest LSN in the stream, sorted
+    /// by namespace id.
+    ///
+    /// Only include namespaces in `checkpoints` whose committed manifest
+    /// `wal_origin` matches [`Self::origin`].
+    pub fn discover_pending(
+        &self,
+        checkpoints: &HashMap<NamespaceId, u64>,
+    ) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
+        let (files, frontier) = list_for_read(self.store.as_ref())?;
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let discarded = read_discarded(self.store.as_ref())?;
+        let mut highest: BTreeMap<String, u64> = BTreeMap::new();
+        for (i, &key) in files.iter().enumerate() {
+            if frontier.is_some_and(|f| key >= f) {
+                break;
+            }
+            let Some(bytes) = read_listed(self.store.as_ref(), key)? else {
+                continue;
+            };
+            let file = decode_frames(&bytes, key)?;
+            if file.torn {
+                return Err(torn());
+            }
+            if let (Some((last, _)), Some(next_key)) = (file.records.last(), files.get(i + 1)) {
+                if last >= next_key {
+                    return Err(invalid("overlapping WAL groups"));
+                }
+            }
+            for (lsn, record) in file.records {
+                if frontier.is_some_and(|f| lsn >= f) {
+                    continue;
+                }
+                let entry = highest.entry(record.namespace.0).or_insert(0);
+                *entry = (*entry).max(lsn);
+            }
+        }
+        let pending = highest
+            .into_iter()
+            .filter_map(|(name, max_lsn)| {
+                let ns = NamespaceId(name);
+                let floor = checkpoints
+                    .get(&ns)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(discarded.get(&ns.0).copied().unwrap_or(0));
+                (max_lsn > floor).then_some((ns, max_lsn))
+            })
+            .collect();
+        Ok(pending)
+    }
+
+    /// Read all records for `namespace` strictly after `after` up to the
+    /// frontier (see [`WalWriter`]), which is also the
+    /// current head of the WAL stream, returning `(max_lsn, records)`.
+    pub fn read_namespace_tail(
+        &self,
+        namespace: &NamespaceId,
+        after: u64,
+    ) -> Result<(u64, RecoveredRecords), KoshaError> {
+        let (files, frontier) = list_for_read(self.store.as_ref())?;
+        if files.is_empty() {
+            return Ok((after, Vec::new()));
+        }
+        let discarded = read_discarded(self.store.as_ref())?;
+        let effective_after = after.max(discarded.get(&namespace.0).copied().unwrap_or(0));
+        let start = files
+            .partition_point(|key| *key <= effective_after)
+            .saturating_sub(1);
+        let mut records = Vec::new();
+        let mut max_lsn = effective_after;
+        for (i, &key) in files.iter().enumerate().skip(start) {
+            if frontier.is_some_and(|f| key >= f) {
+                break;
+            }
+            let Some(bytes) = read_listed(self.store.as_ref(), key)? else {
+                continue;
+            };
+            let file = decode_frames(&bytes, key)?;
+            if file.torn {
+                return Err(torn());
+            }
+            if let (Some((last, _)), Some(next_key)) = (file.records.last(), files.get(i + 1)) {
+                if last >= next_key {
+                    return Err(invalid("overlapping WAL groups"));
+                }
+            }
+            for (lsn, record) in file.records {
+                if frontier.is_some_and(|f| lsn >= f) {
+                    break;
+                }
+                if lsn > effective_after && &record.namespace == namespace {
+                    max_lsn = max_lsn.max(lsn);
+                    records.push((lsn, record));
+                }
+            }
+        }
+        Ok((max_lsn, records))
+    }
 }
 
 fn read_origin(store: &dyn WalStore) -> Result<Option<String>, KoshaError> {
@@ -404,6 +998,105 @@ fn read_origin(store: &dyn WalStore) -> Result<Option<String>, KoshaError> {
             Ok(origin)
         })
         .transpose()
+}
+
+/// The stream's `sequence` meta entry, 0 when absent: the writer's highest
+/// assigned LSN as of its last reclamation. It is one value for the whole
+/// stream and is NOT a consumed mark: objects nobody has indexed yet sit
+/// below it too. Its only guarantee is that every deletion of a group object
+/// (`clear_through`, `discard_namespace`, `clear`, and the discarded-only
+/// objects `open` removes) durably raises it to at least the object's key
+/// first.
+fn read_sequence(store: &dyn WalStore) -> Result<u64, KoshaError> {
+    Ok(store
+        .read_meta("sequence")?
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0))
+}
+
+fn is_not_found(error: &KoshaError) -> bool {
+    match error {
+        KoshaError::NotFound(_) => true,
+        KoshaError::Io(io) => io.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
+/// Read group object `key` that a `list()` of `store` returned. Every
+/// reader of a stream that is not its writer must use this, not
+/// [`WalStore::read`]: the writer reclaims objects concurrently.
+///
+/// Returns `Ok(None)` when the object is gone and its key is at or below the
+/// `sequence` reclamation mark (read after the miss, so it reflects the
+/// delete that caused it): it is treated as reclaimed. That is safe because
+/// only the stream's writer deletes group objects, and reclamation
+/// (`clear_through`) deletes only objects whose every namespace is
+/// checkpointed past its records there (or `discard_namespace`, a deleted
+/// namespace's): such an object holds nothing a reader still has to apply.
+/// The mark does not prove the object was consumed; an object deleted
+/// out-of-band below it is indistinguishable and is skipped too.
+///
+/// An object missing above the mark cannot have been deleted by the writer
+/// and stays an error. That guard is narrow: it covers only objects written
+/// since the writer's last reclamation.
+pub fn read_listed(store: &dyn WalStore, key: u64) -> Result<Option<Vec<u8>>, KoshaError> {
+    let error = match store.read(key) {
+        Ok(bytes) => return Ok(Some(bytes)),
+        Err(error) if is_not_found(&error) => error,
+        Err(error) => return Err(error),
+    };
+    let high = read_sequence(store)?;
+    if key > high {
+        return Err(KoshaError::NotFound(format!(
+            "{error}: vanished above the WAL reclamation mark {high}, so the writer did not \
+             delete it; its records may be lost"
+        )));
+    }
+    println!(
+        "WAL object {key} deleted after listing, at or below reclamation mark {high}; \
+         treated as reclaimed"
+    );
+    Ok(None)
+}
+
+/// Fence a durable WAL stream during shard takeover / handoff (sharding v2
+/// P2-4) without starting a background writer on it.
+///
+/// On a conditional object store this claims the next writer epoch
+/// (`meta/epoch-{n+1}`), places an empty `SEAL` object at `high_lsn + 1`
+/// (re-listing if an in-flight group lands first), ensures the frontier gate
+/// exists, and publishes `meta/frontier-{epoch}` past the seal. Any old
+/// [`WalWriter`] on this stream then fails both concurrent epoch checks and
+/// lone-group conditional puts, while [`WalReader`] can immediately read every
+/// committed record up through the returned `high_lsn`.
+pub fn fence_stream(store: &dyn WalStore) -> Result<u64, KoshaError> {
+    if !store.conditional() {
+        return Ok(recover_from(store)?.high_lsn);
+    }
+    if store.read_meta("origin")?.is_none() {
+        return Ok(0);
+    }
+    let epoch = claim_epoch(store)?;
+    let mut attempts = 0;
+    let (high_lsn, seal) = loop {
+        let recovered = recover_from(store)?;
+        let seal = recovered.high_lsn + 1;
+        match store.append_batch(seal, &SEAL) {
+            Ok(()) => break (recovered.high_lsn, seal),
+            Err(error) if is_conflict(&error) && attempts < OPEN_SEAL_ATTEMPTS => {
+                attempts += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    match store.append_batch(GATE_KEY, &GATE) {
+        Ok(()) => {}
+        Err(error) if is_conflict(&error) => {}
+        Err(error) => return Err(error),
+    }
+    write_frontier(store, epoch, seal + 1)?;
+    Ok(high_lsn)
 }
 
 impl WalWriter {
@@ -427,8 +1120,11 @@ impl WalWriter {
     /// panicking, for stores that can be briefly unavailable.
     pub fn open(
         store: Arc<dyn WalStore>,
-        config: GroupCommitConfig,
+        mut config: GroupCommitConfig,
     ) -> Result<(Self, RecoveredRecords), KoshaError> {
+        // Keep the `EPOCH_LSN_GAP` argument true whatever the caller set.
+        config.max_bytes = config.max_bytes.clamp(1, MAX_WINDOW_BYTES);
+        config.max_inflight_bytes = config.max_inflight_bytes.clamp(1, MAX_WINDOW_BYTES);
         if store.read_meta("origin")?.is_none() {
             store.create_meta("origin", uuid::Uuid::new_v4().to_string().as_bytes())?;
         }
@@ -436,18 +1132,41 @@ impl WalWriter {
         // created it first.
         let origin = read_origin(store.as_ref())?
             .ok_or_else(|| invalid("WAL origin missing after creation"))?;
-        let mut recovered = recover_from(store.as_ref())?;
-        if let Some((file, complete_len)) = recovered.torn_tail {
-            // A discarded tail must not become a corrupt middle record after
-            // subsequent writes.
-            store.truncate_torn_tail(file, complete_len)?;
-        }
-        let persisted = store
-            .read_meta("sequence")?
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        let mut high = persisted.max(recovered.high_lsn);
+        let conditional = store.conditional();
+        // Claimed before the stream is listed: see `WalWriter`.
+        let epoch = if conditional {
+            Some(claim_epoch(store.as_ref())?)
+        } else {
+            None
+        };
+        let mut attempts = 0;
+        let (mut recovered, seal) = loop {
+            let recovered = recover_from(store.as_ref())?;
+            if let Some((file, complete_len)) = recovered.torn_tail {
+                // A discarded tail must not become a corrupt middle record after
+                // subsequent writes.
+                store.truncate_torn_tail(file, complete_len)?;
+            }
+            let fresh = recovered.files.is_empty() && epoch.is_none_or(|e| e == 1);
+            if !conditional || fresh {
+                break (recovered, None);
+            }
+            // Take the key a writer that has put the newest listed object
+            // puts its next lone group at (see `Slot::serial_safe`), so it
+            // conflicts instead of landing unseen. An empty v1 file: every
+            // reader, old or new, decodes it as no records.
+            let seal = recovered.high_lsn + 1;
+            match store.append_batch(seal, &SEAL) {
+                Ok(()) => break (recovered, Some(seal)),
+                // Something landed there after the listing: list again.
+                Err(error) if is_conflict(&error) && attempts < OPEN_SEAL_ATTEMPTS => {
+                    attempts += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let persisted = read_sequence(store.as_ref())?;
+        let mut high = persisted.max(recovered.high_lsn).max(seal.unwrap_or(0));
         let mut persisted = persisted;
         // Files that held nothing but records of deleted namespaces (a
         // crash between recording the discard and deleting them).
@@ -472,6 +1191,13 @@ impl WalWriter {
             write_discarded(store.as_ref(), &discarded)?;
         }
         high = high.max(persisted);
+        // A writer of an earlier epoch may still put groups it cut before
+        // it stopped, under keys and LSNs up to its own head, which can be
+        // past anything listed here. Start far above them so they can never
+        // overlap this writer's groups (see `EPOCH_LSN_GAP`).
+        if epoch.is_some_and(|e| e > 1) {
+            high = high.saturating_add(EPOCH_LSN_GAP);
+        }
         let mut files: BTreeMap<u64, HashMap<NamespaceId, u64>> = BTreeMap::new();
         for (file, lsn, namespace) in &recovered.locations {
             let max = files
@@ -481,29 +1207,79 @@ impl WalWriter {
                 .or_insert(*lsn);
             *max = (*max).max(*lsn);
         }
+        // Files without records (seals) are reclaimed like the others.
+        for file in recovered.files.iter().chain(seal.iter()) {
+            if !recovered.discarded_files.contains(file) {
+                files.entry(*file).or_default();
+            }
+        }
+        let next_key = high + 1;
+        let frontier = if conditional {
+            // Readers may take everything listed above: every group of an
+            // earlier writer is resolved or will never be acknowledged.
+            // The gate first: readers trust a frontier only while it is there.
+            match store.append_batch(GATE_KEY, &GATE) {
+                Ok(()) => {}
+                Err(error) if is_conflict(&error) => {}
+                Err(error) => return Err(error),
+            }
+            let epoch = epoch.expect("a conditional store claims an epoch");
+            write_frontier(store.as_ref(), epoch, next_key)?;
+            // Readers take the newest epoch's frontier, so earlier ones are
+            // dead weight now. Up to `STALE_FRONTIERS` back: more are left
+            // only if that many openers in a row died between their
+            // frontier and this delete. A failure only leaves them for the
+            // next opener.
+            let stale: Vec<String> = (epoch.saturating_sub(STALE_FRONTIERS).max(1)..epoch)
+                .map(frontier_name)
+                .collect();
+            if let Err(error) = store.delete_meta(&stale) {
+                eprintln!("WARN: WAL: cannot delete earlier epochs' frontiers: {error}");
+            }
+            Some(FrontierPublisher::start(
+                Arc::clone(&store),
+                epoch,
+                next_key,
+            ))
+        } else {
+            None
+        };
+        let anchor_next = match seal {
+            Some(seal) => Some(seal + 1),
+            None => Some(next_key),
+        };
         let writer = Self {
             store,
             origin,
             config,
             state: Mutex::new(WriterState {
-                next_lsn: high + 1,
+                next_lsn: next_key,
                 persisted_high: persisted,
                 pending: Vec::new(),
                 pending_bytes: 0,
-                leader_active: false,
+                cutting: false,
+                window: VecDeque::new(),
+                window_bytes: 0,
                 resolved_through: high,
                 failed: HashMap::new(),
                 last_group_len: 0,
                 files,
                 checkpoints: HashMap::new(),
                 files_written: 0,
-                next_key: high + 1,
+                next_key,
                 ambiguous: Vec::new(),
+                ambiguous_key: next_key,
                 fenced: None,
                 discarded,
+                epoch,
+                anchor_key: seal,
+                anchor_next,
+                cascade: None,
             }),
             wake: Condvar::new(),
             reclaim: Mutex::new(()),
+            observer: crate::write_stats::ObserverSlot::default(),
+            frontier,
         };
         Ok((writer, recovered.records))
     }
@@ -562,17 +1338,23 @@ impl WalWriter {
             let eligible: Vec<u64> = state
                 .files
                 .range(..=checkpoint)
+                // Not the anchor while a group is in flight: an opener must
+                // list it (see `Slot::serial_safe`). A seal (no records)
+                // goes with the files before it.
+                .filter(|(file, _)| state.anchor_key != Some(**file) || state.window.is_empty())
                 .filter(|(_, namespaces)| {
-                    namespaces.contains_key(namespace)
-                        && namespaces
-                            .iter()
-                            .all(|(ns, max)| state.checkpoints.get(ns).is_some_and(|cp| cp >= max))
+                    namespaces.is_empty()
+                        || namespaces.contains_key(namespace)
+                            && namespaces.iter().all(|(ns, max)| {
+                                state.checkpoints.get(ns).is_some_and(|cp| cp >= max)
+                            })
                 })
                 .map(|(file, _)| *file)
                 .collect();
             if eligible.is_empty() {
                 return Ok(());
             }
+            forget_anchor_in(&mut state, &eligible);
             (eligible, state.next_lsn - 1)
         };
         // Deleted files no longer witness their LSNs: persist the high
@@ -645,7 +1427,11 @@ impl WalWriter {
                     continue;
                 };
                 through = through.max(*max);
-                if namespaces.len() == 1 {
+                // The anchor stays while a group is in flight (see
+                // `clear_through`); its records are then skipped like
+                // those of a shared file.
+                let anchored = state.anchor_key == Some(*file) && !state.window.is_empty();
+                if namespaces.len() == 1 && !anchored {
                     eligible.push(*file);
                 } else {
                     shared += 1;
@@ -656,6 +1442,7 @@ impl WalWriter {
                 let known = state.checkpoints.entry(namespace.clone()).or_insert(0);
                 *known = (*known).max(through);
             }
+            forget_anchor_in(&mut state, &eligible);
             (eligible, shared, state.next_lsn - 1, shared_through)
         };
         if shared > 0 {
@@ -708,20 +1495,57 @@ impl WalWriter {
     }
 
     pub fn append_record(&self, record: &WalRecord) -> Result<u64, KoshaError> {
-        let payload = encode_record(record);
+        let lsn = self.enqueue(self.encode(record));
+        self.wait_durable(lsn)
+    }
+
+    /// Encode (and compress) `record` for [`Self::enqueue`]. Takes no lock.
+    pub fn encode(&self, record: &WalRecord) -> EncodedRecord {
+        let (payload, compressed) = encode_record_with_compression(record, self.config.compression);
+        EncodedRecord {
+            namespace: record.namespace.clone(),
+            payload,
+            compressed,
+        }
+    }
+
+    /// Queue `record` for the next group commit and return its LSN without
+    /// waiting (#785). LSNs are assigned in call order, and groups are
+    /// committed in LSN order. The record is not durable, and must not be
+    /// acknowledged, until [`Self::wait_durable`] returns `Ok` for its LSN.
+    /// Every enqueued LSN must be waited for exactly once: a failure is
+    /// kept until its waiter collects it.
+    ///
+    /// Splitting the two lets a caller assign the order of a write under
+    /// its own lock, release that lock and only then wait for the PUT, so
+    /// concurrent writers to one namespace share a group commit.
+    pub fn enqueue(&self, record: EncodedRecord) -> u64 {
         let state = self.state.lock().unwrap();
-        let (state, lsn) = self.enqueue(state, record.namespace.clone(), payload);
-        self.await_commit(state, lsn)
+        let (state, lsn) =
+            self.enqueue_locked(state, record.namespace, record.payload, record.compressed);
+        drop(state);
+        lsn
+    }
+
+    /// Block until the record at `lsn` (from [`Self::enqueue`]) is durable,
+    /// leading a group commit if no other caller is. `Err` when its group
+    /// failed: the record is not in the WAL.
+    pub fn wait_durable(&self, lsn: u64) -> Result<u64, KoshaError> {
+        self.await_commit(self.state.lock().unwrap(), lsn)
     }
 
     /// Append several records into one commit (they land in the same file
     /// unless the group is cut by `max_bytes`). Returns their LSNs in order.
     pub fn append_records(&self, records: &[WalRecord]) -> Result<Vec<u64>, KoshaError> {
-        let payloads: Vec<_> = records.iter().map(encode_record).collect();
+        let payloads: Vec<_> = records
+            .iter()
+            .map(|r| encode_record_with_compression(r, self.config.compression))
+            .collect();
         let mut state = self.state.lock().unwrap();
         let mut lsns = Vec::with_capacity(records.len());
-        for (record, payload) in records.iter().zip(payloads) {
-            let (next, lsn) = self.enqueue(state, record.namespace.clone(), payload);
+        for (record, (payload, compressed)) in records.iter().zip(payloads) {
+            let (next, lsn) =
+                self.enqueue_locked(state, record.namespace.clone(), payload, compressed);
             state = next;
             lsns.push(lsn);
         }
@@ -739,11 +1563,12 @@ impl WalWriter {
         }
     }
 
-    fn enqueue<'a>(
+    fn enqueue_locked<'a>(
         &'a self,
         mut state: MutexGuard<'a, WriterState>,
         namespace: NamespaceId,
         payload: Vec<u8>,
+        compressed: bool,
     ) -> (MutexGuard<'a, WriterState>, u64) {
         let lsn = state.next_lsn;
         state.next_lsn += 1;
@@ -752,11 +1577,21 @@ impl WalWriter {
             lsn,
             namespace,
             payload,
+            compressed,
         });
-        if state.leader_active && state.pending_bytes >= self.config.max_bytes {
+        if state.cutting && state.pending_bytes >= self.config.max_bytes {
             self.wake.notify_all();
         }
         (state, lsn)
+    }
+
+    /// Groups that may be in flight at once: one on a local store.
+    fn window_limit(&self) -> usize {
+        if self.store.conditional() {
+            self.config.max_inflight_groups.max(1)
+        } else {
+            1
+        }
     }
 
     fn await_commit<'a>(
@@ -767,12 +1602,18 @@ impl WalWriter {
         loop {
             if lsn <= state.resolved_through {
                 return match state.failed.remove(&lsn) {
-                    Some((kind, message)) => Err(std::io::Error::new(kind, message).into()),
+                    Some(error) => Err(error),
                     None => Ok(lsn),
                 };
             }
-            if !state.leader_active {
-                state.leader_active = true;
+            // Lead the next group while this record still waits to be cut
+            // and a slot is free (the bytes bound admits one group past it,
+            // so a group of any size can always go once the window drains).
+            let waiting = state.pending.first().is_some_and(|r| r.lsn <= lsn);
+            let room = state.window.len() < self.window_limit()
+                && (state.window.is_empty() || state.window_bytes < self.config.max_inflight_bytes);
+            if waiting && room && !state.cutting {
+                state.cutting = true;
                 state = self.commit_group(state);
                 continue;
             }
@@ -780,13 +1621,18 @@ impl WalWriter {
         }
     }
 
-    /// Leader: gather a group, persist it with one durable write, resolve
-    /// every record in it and wake the followers.
+    /// Leader: gather a group, put it with one durable write (while other
+    /// leaders put theirs), then resolve every group whose turn has come.
     fn commit_group<'a>(
         &'a self,
         mut state: MutexGuard<'a, WriterState>,
     ) -> MutexGuard<'a, WriterState> {
-        if state.last_group_len > 1 && !self.config.max_delay.is_zero() {
+        // Gather while writes are evidently concurrent: the last group held
+        // several, or another group is in flight (so this one would wait
+        // for it to resolve anyway). A lone writer never waits.
+        if (state.last_group_len > 1 || !state.window.is_empty())
+            && !self.config.max_delay.is_zero()
+        {
             let deadline = Instant::now() + self.config.max_delay;
             while state.pending_bytes < self.config.max_bytes {
                 let now = Instant::now();
@@ -808,24 +1654,59 @@ impl WalWriter {
         let batch: Vec<PendingRecord> = state.pending.drain(..cut).collect();
         state.pending_bytes -= taken_bytes;
         let conditional = self.store.conditional();
-        let key = if conditional {
-            state.next_key
-        } else {
-            batch[0].lsn
-        };
+        let (first, last) = (batch[0].lsn, batch[batch.len() - 1].lsn);
+        let key = if conditional { state.next_key } else { first };
+        let serial_safe = conditional
+            && state.window.is_empty()
+            && state.anchor_next == Some(key)
+            && state.fenced.is_none();
+        if conditional {
+            // The next group goes right after this one, before this one's
+            // outcome is known (see `resolve_ready` when it fails).
+            state.next_key = last + 1;
+        }
+        for slot in state.window.iter_mut() {
+            slot.overtaken = true;
+        }
+        state.window.push_back(Slot {
+            key,
+            first,
+            last,
+            bytes: taken_bytes,
+            serial_safe,
+            overtaken: false,
+            done: None,
+        });
+        state.window_bytes += taken_bytes;
+        state.last_group_len = batch.len();
+        state.cutting = false;
         let fenced = state.fenced.clone();
-        let ambiguous = state.ambiguous.clone();
+        let ambiguous = if state.ambiguous_key == key {
+            state.ambiguous.clone()
+        } else {
+            Vec::new()
+        };
+        let epoch = state.epoch;
+        // Another waiter may lead the next group while this one is put.
+        self.wake.notify_all();
         drop(state);
 
         let mut bytes = Vec::with_capacity(taken_bytes);
-        for record in &batch {
-            encode_frame(&mut bytes, record.lsn, &record.payload);
+        let mut locations = Vec::with_capacity(batch.len());
+        for record in batch {
+            let version = if record.compressed {
+                VERSION_ZSTD
+            } else {
+                VERSION
+            };
+            encode_frame_version(&mut bytes, record.lsn, &record.payload, version);
+            locations.push((record.lsn, record.namespace));
         }
-        let last = batch[batch.len() - 1].lsn;
         // Crash-point seam (#257): nothing of this group is durable yet, and
         // no caller has been acknowledged.
         fail::fail_point!("wal.append.before_fsync");
-        let outcome = match fenced {
+        let persisting = Instant::now();
+        let mut outcome = match fenced {
             Some(reason) => GroupOutcome {
                 key,
                 adopted: None,
@@ -842,70 +1723,202 @@ impl WalWriter {
             },
         };
 
-        if outcome.result.is_ok() {
+        if let Some(observer) = self.observer.get() {
+            observer.wal_group(&crate::write_stats::WalGroup {
+                records: locations.len(),
+                bytes: bytes.len(),
+                persist: persisting.elapsed(),
+                ok: outcome.result.is_ok(),
+            });
+        }
+        let landed = outcome.result.is_ok();
+        if landed {
             // Crash-point seam (#257): the group is durable, but no caller
             // has been acknowledged yet.
             fail::fail_point!("wal.append.after_fsync");
         }
         let mut state = self.state.lock().unwrap();
-        if let Some((file, high, locations)) = outcome.adopted {
-            let entry = state.files.entry(file).or_default();
-            for (lsn, namespace) in locations {
-                let max = entry.entry(namespace).or_insert(lsn);
-                *max = (*max).max(lsn);
-            }
-            state.next_key = state.next_key.max(high + 1);
-            state.ambiguous.clear();
-            state.files_written += 1;
-        }
-        let failure = match outcome.result {
-            Ok(()) => {
-                let file = state.files.entry(outcome.key).or_default();
-                for record in &batch {
-                    let max = file.entry(record.namespace.clone()).or_insert(record.lsn);
-                    *max = (*max).max(record.lsn);
+        if let (true, Some(epoch)) = (landed, epoch) {
+            let slot = state
+                .window
+                .iter()
+                .find(|slot| slot.first == first)
+                .expect("an unresolved group stays in the window");
+            // Decided under the lock: a lone group not overtaken by now is
+            // resolved before any other group can be cut.
+            if !slot.serial_safe || slot.overtaken {
+                drop(state);
+                if let Err(failure) = self.check_epoch(epoch) {
+                    outcome.result = Err(failure);
                 }
-                state.files_written += 1;
-                if conditional {
-                    state.next_key = state.next_key.max(last + 1);
-                    state.ambiguous.clear();
-                }
-                None
-            }
-            Err(GroupFailure::Fenced(reason)) => Some(fenced_error(&reason)),
-            Err(GroupFailure::Lost(error)) => {
-                let reason = format!(
-                    "another writer owns WAL key {} of origin {} ({error})",
-                    outcome.key, self.origin
-                );
-                state.fenced.get_or_insert(reason.clone());
-                Some(fenced_error(&reason))
-            }
-            Err(GroupFailure::Unsent(error)) => Some(error),
-            Err(GroupFailure::Failed(error)) => {
-                if conditional && outcome.key == state.next_key {
-                    if state.ambiguous.len() == MAX_AMBIGUOUS_PUTS {
-                        state.ambiguous.remove(0);
-                    }
-                    state.ambiguous.push(Arc::new(bytes));
-                }
-                Some(error)
-            }
-        };
-        if let Some(e) = failure {
-            let (kind, message) = match &e {
-                KoshaError::Io(io) => (io.kind(), io.to_string()),
-                other => (std::io::ErrorKind::Other, other.to_string()),
-            };
-            for record in &batch {
-                state.failed.insert(record.lsn, (kind, message.clone()));
+                state = self.state.lock().unwrap();
             }
         }
-        state.resolved_through = state.resolved_through.max(last);
-        state.last_group_len = batch.len();
-        state.leader_active = false;
+        let attempt =
+            matches!(outcome.result, Err(GroupFailure::Failed(_))).then(|| Arc::new(bytes));
+        let slot = state
+            .window
+            .iter_mut()
+            .find(|slot| slot.first == first)
+            .expect("an unresolved group stays in the window");
+        slot.done = Some(SlotDone {
+            outcome,
+            landed,
+            locations,
+            attempt,
+        });
+        self.resolve_ready(&mut state);
         self.wake.notify_all();
         state
+    }
+
+    /// After a group landed while it was not alone: succeed only if no
+    /// writer of a later epoch has opened the stream. Started after the
+    /// landing, so a successor that claimed its epoch before this read
+    /// listed the stream after it, and lists this group's object.
+    fn check_epoch(&self, epoch: u64) -> Result<(), GroupFailure> {
+        match self.store.read_meta(&epoch_name(epoch + 1)) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(GroupFailure::Lost(
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("a newer writer (epoch {}) opened the stream", epoch + 1),
+                )
+                .into(),
+            )),
+            Err(error) => Err(GroupFailure::Unverified(error)),
+        }
+    }
+
+    /// Resolve, in order, every group at the front of the window whose put
+    /// has finished.
+    fn resolve_ready(&self, state: &mut WriterState) {
+        while state.window.front().is_some_and(|slot| slot.done.is_some()) {
+            let slot = state.window.pop_front().unwrap();
+            let done = slot.done.unwrap();
+            state.window_bytes -= slot.bytes;
+            let outcome = done.outcome;
+            if let Some((file, high, locations)) = outcome.adopted {
+                let entry = state.files.entry(file).or_default();
+                for (lsn, namespace) in locations {
+                    let max = entry.entry(namespace).or_insert(lsn);
+                    *max = (*max).max(lsn);
+                }
+                if self.store.conditional() {
+                    note_landed(state, file, high);
+                }
+                state.next_key = state.next_key.max(high + 1);
+                state.files_written += 1;
+            }
+            if done.landed {
+                let file = state.files.entry(outcome.key).or_default();
+                for (lsn, namespace) in &done.locations {
+                    let max = file.entry(namespace.clone()).or_insert(*lsn);
+                    *max = (*max).max(*lsn);
+                }
+                if self.store.conditional() {
+                    note_landed(state, outcome.key, slot.last);
+                }
+                state.files_written += 1;
+            }
+            let own_maybe_applied = own_put_maybe_applied(done.landed, &outcome.result);
+            let cascaded = state
+                .cascade
+                .as_ref()
+                .filter(|(through, _)| slot.first <= *through)
+                .map(|(_, root)| behind(root, own_maybe_applied));
+            let failure = match (cascaded.is_some(), outcome.result) {
+                (true, _) => cascaded,
+                (false, Ok(())) => {
+                    state.ambiguous.clear();
+                    None
+                }
+                (false, Err(GroupFailure::Fenced(reason))) => Some(fenced_error(&reason)),
+                (false, Err(GroupFailure::Lost(error))) => {
+                    let reason = format!(
+                        "another writer owns WAL key {} of origin {} ({error})",
+                        outcome.key, self.origin
+                    );
+                    state.fenced.get_or_insert(reason.clone());
+                    Some(fenced_error(&reason))
+                }
+                (false, Err(GroupFailure::Unsent(error))) => {
+                    self.retry_key(state, outcome.key, None);
+                    Some(error)
+                }
+                (false, Err(GroupFailure::Failed(error))) => {
+                    self.retry_key(state, outcome.key, done.attempt);
+                    Some(error)
+                }
+                // Landed: its key is taken, and the next group goes past it.
+                // Its records are in the store, whatever the epoch read's
+                // failure says about that read.
+                (false, Err(GroupFailure::Unverified(error))) => Some(match error {
+                    KoshaError::StorageUnavailable { message, .. } => {
+                        KoshaError::storage_unavailable(message, true)
+                    }
+                    other => other,
+                }),
+            };
+            if let Some(e) = failure {
+                // Groups cut while this one was in flight fail with it, so
+                // no group is acknowledged unless every group cut before it
+                // landed. Their keys may hold landed objects: never reuse
+                // them. They fail the way the first one did (a transient
+                // store failure stays retryable, a permanent one does not),
+                // so the first failure stays the root.
+                if let Some(newest) = state.window.back().map(|s| s.last) {
+                    let root = match state.cascade.take() {
+                        Some((through, root)) if slot.first <= through => root,
+                        _ => e.replica(),
+                    };
+                    state.cascade = Some((newest, root));
+                    state.ambiguous.clear();
+                }
+                for (lsn, _) in &done.locations {
+                    state.failed.insert(*lsn, e.replica());
+                }
+            }
+            state.resolved_through = state.resolved_through.max(slot.last);
+        }
+        if let Some(frontier) = &self.frontier {
+            if state.fenced.is_none() {
+                let lowest = state
+                    .window
+                    .front()
+                    .map_or(state.next_key, |slot| slot.key.min(state.next_key));
+                frontier.advance(lowest);
+            }
+        }
+    }
+
+    /// A lone group failed without landing: the next group retries its key,
+    /// as with one group in flight, unless groups after it were already
+    /// cut at keys past it.
+    fn retry_key(&self, state: &mut WriterState, key: u64, attempt: Option<Arc<Vec<u8>>>) {
+        if !self.store.conditional() || !state.window.is_empty() {
+            return;
+        }
+        state.next_key = key;
+        if state.ambiguous_key != key {
+            state.ambiguous.clear();
+            state.ambiguous_key = key;
+        }
+        if let Some(bytes) = attempt {
+            if state.ambiguous.len() == MAX_AMBIGUOUS_PUTS {
+                state.ambiguous.remove(0);
+            }
+            state.ambiguous.push(bytes);
+        }
+    }
+
+    /// Block until `meta/frontier` covers every group resolved so far, for
+    /// tests and tools that read the stream right after writing it.
+    pub fn sync_frontier(&self) -> Result<(), KoshaError> {
+        match &self.frontier {
+            Some(frontier) => frontier.sync(),
+            None => Ok(()),
+        }
     }
 
     /// Create the group at `key`. On a conflict the stored object decides:
@@ -941,19 +1954,21 @@ impl WalWriter {
             match self.read_conflicting(key) {
                 Ok(found) => found,
                 Err(error) => {
-                    let kind = match &error {
-                        KoshaError::Io(io) => io.kind(),
-                        _ => std::io::ErrorKind::Other,
-                    };
-                    let error = std::io::Error::new(
-                        kind,
-                        format!(
-                            "WAL key {key} has {} earlier puts with an unknown outcome and \
-                             cannot be read back yet; not sending another ({error})",
-                            ambiguous.len()
-                        ),
+                    let message = format!(
+                        "WAL key {key} has {} earlier puts with an unknown outcome and \
+                         cannot be read back yet; not sending another ({error})",
+                        ambiguous.len()
                     );
-                    return outcome(key, None, Err(GroupFailure::Unsent(error.into())));
+                    let error = match &error {
+                        // Nothing was sent: whatever the read's outcome, this
+                        // group's records cannot have landed.
+                        KoshaError::StorageUnavailable { .. } => {
+                            KoshaError::storage_unavailable(message, false)
+                        }
+                        KoshaError::Io(io) => std::io::Error::new(io.kind(), message).into(),
+                        _ => std::io::Error::other(message).into(),
+                    };
+                    return outcome(key, None, Err(GroupFailure::Unsent(error)));
                 }
             }
         } else {
@@ -1017,8 +2032,7 @@ impl WalWriter {
     fn read_conflicting(&self, key: u64) -> Result<Option<Vec<u8>>, KoshaError> {
         match self.store.read(key) {
             Ok(stored) => Ok(Some(stored)),
-            Err(KoshaError::NotFound(_)) => Ok(None),
-            Err(KoshaError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if is_not_found(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -1029,12 +2043,15 @@ impl WalWriter {
         let _reclaim = self.reclaim.lock().unwrap();
         let high = self.state.lock().unwrap().next_lsn - 1;
         self.persist_high(high)?;
-        let files = self.store.list()?;
+        let files = list_groups(self.store.as_ref())?;
         self.store.delete(&files)?;
         let mut state = self.state.lock().unwrap();
         for file in &files {
             state.files.remove(file);
         }
+        // The anchor is gone: the next group is checked against the epoch.
+        state.anchor_key = None;
+        state.anchor_next = None;
         state.checkpoints.clear();
         drop(state);
         self.prune_discarded()
@@ -1056,6 +2073,235 @@ impl WalWriter {
     #[cfg(test)]
     fn pending_len(&self) -> usize {
         self.state.lock().unwrap().pending.len()
+    }
+}
+
+/// Deterministic namespace-to-stripe mapping (FNV-1a 64-bit, Phase V.2).
+///
+/// Every namespace always maps to the same stripe for a given `stripes` count,
+/// keeping per-namespace LSNs strictly monotonic while letting distinct
+/// namespaces commit to object storage concurrently across `stripes` lanes.
+pub fn stripe_for_namespace(namespace: &NamespaceId, stripes: usize) -> usize {
+    if stripes <= 1 {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in namespace.0.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash as usize) % stripes
+}
+
+/// Partitioned WAL writer backed by `N >= 1` independent [`WalWriter`] stripes
+/// (Phase V.2).
+///
+/// When `N == 1`, behavior and on-disk/S3 layout are identical to a single
+/// [`WalWriter`]. When `N > 1`, each namespace hashes deterministically to one
+/// stripe so up to `N` group-commit S3 PUTs execute concurrently across
+/// namespaces while preserving strict per-namespace LSN ordering and fencing.
+pub struct StripedWalWriter {
+    stripes: Vec<WalWriter>,
+}
+
+impl StripedWalWriter {
+    /// Report every stripe's group commits to `observer` (#785).
+    pub(crate) fn set_observer(&self, observer: Arc<dyn crate::write_stats::WriteObserver>) {
+        for stripe in &self.stripes {
+            stripe.observer.set(Arc::clone(&observer));
+        }
+    }
+
+    pub fn single(writer: WalWriter) -> Self {
+        Self {
+            stripes: vec![writer],
+        }
+    }
+
+    /// Open `stores.len()` independent WAL stripes (`stores` must be non-empty).
+    pub fn open(
+        stores: Vec<Arc<dyn WalStore>>,
+        config: GroupCommitConfig,
+    ) -> Result<(Self, RecoveredRecords), KoshaError> {
+        assert!(
+            !stores.is_empty(),
+            "StripedWalWriter requires at least one store"
+        );
+        let mut stripes = Vec::with_capacity(stores.len());
+        let mut recovered = Vec::new();
+        for store in stores {
+            let (writer, records) = WalWriter::open(store, config.clone())?;
+            stripes.push(writer);
+            recovered.extend(records);
+        }
+        Ok((Self { stripes }, recovered))
+    }
+
+    pub fn stripe_count(&self) -> usize {
+        self.stripes.len()
+    }
+
+    pub fn primary_origin(&self) -> &str {
+        self.stripes[0].origin()
+    }
+
+    pub fn stripe_for(&self, namespace: &NamespaceId) -> &WalWriter {
+        &self.stripes[stripe_for_namespace(namespace, self.stripes.len())]
+    }
+
+    pub fn origin_for(&self, namespace: &NamespaceId) -> &str {
+        self.stripe_for(namespace).origin()
+    }
+
+    pub fn append(
+        &self,
+        namespace: &NamespaceId,
+        documents: &[Document],
+    ) -> Result<u64, KoshaError> {
+        self.stripe_for(namespace).append(namespace, documents)
+    }
+
+    pub fn append_delete(
+        &self,
+        namespace: &NamespaceId,
+        ids: Vec<DocumentId>,
+    ) -> Result<u64, KoshaError> {
+        self.stripe_for(namespace).append_delete(namespace, ids)
+    }
+
+    pub fn clear_through(
+        &self,
+        namespace: &NamespaceId,
+        checkpoint: u64,
+    ) -> Result<(), KoshaError> {
+        self.stripe_for(namespace)
+            .clear_through(namespace, checkpoint)
+    }
+
+    pub fn discard_namespace(&self, namespace: &NamespaceId) -> Result<usize, KoshaError> {
+        self.stripe_for(namespace).discard_namespace(namespace)
+    }
+
+    pub fn note_checkpoint(&self, namespace: &NamespaceId, checkpoint: u64) {
+        self.stripe_for(namespace)
+            .note_checkpoint(namespace, checkpoint);
+    }
+
+    pub fn advance_past(&self, namespace: &NamespaceId, lsn: u64) {
+        self.stripe_for(namespace).advance_past(lsn);
+    }
+
+    pub fn clear(&self) -> Result<(), KoshaError> {
+        for stripe in &self.stripes {
+            stripe.clear()?;
+        }
+        Ok(())
+    }
+
+    /// [`WalWriter::sync_frontier`] on every stripe.
+    pub fn sync_frontier(&self) -> Result<(), KoshaError> {
+        for stripe in &self.stripes {
+            stripe.sync_frontier()?;
+        }
+        Ok(())
+    }
+}
+
+/// Read-only counterpart to [`StripedWalWriter`] for `Role::Indexer` pods
+/// (Phase V.2).
+///
+/// Discovers pending namespaces across all stripes in parallel and reads any
+/// namespace's tail exclusively from its 1/N stripe.
+pub struct StripedWalReader {
+    stripes: Vec<Option<WalReader>>,
+}
+
+impl StripedWalReader {
+    pub fn open(stores: &[Arc<dyn WalStore>]) -> Result<Self, KoshaError> {
+        let mut stripes = Vec::with_capacity(stores.len());
+        for store in stores {
+            stripes.push(WalReader::open(Arc::clone(store))?);
+        }
+        Ok(Self { stripes })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stripes.iter().all(Option::is_none)
+    }
+
+    pub fn stripe_count(&self) -> usize {
+        self.stripes.len()
+    }
+
+    pub fn origin_for(&self, namespace: &NamespaceId) -> Option<&str> {
+        let idx = stripe_for_namespace(namespace, self.stripes.len());
+        self.stripes.get(idx)?.as_ref().map(WalReader::origin)
+    }
+
+    /// Discover pending namespaces across all initialized stripes in parallel.
+    /// `checkpoints` maps `(namespace, wal_origin) -> committed wal_checkpoint`.
+    pub fn discover_pending(
+        &self,
+        checkpoints: &HashMap<(NamespaceId, String), u64>,
+    ) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
+        let active: Vec<&WalReader> = self.stripes.iter().flatten().collect();
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        let per_stripe: Vec<Result<Vec<(NamespaceId, u64)>, KoshaError>> = if active.len() == 1 {
+            let r = active[0];
+            let origin = r.origin();
+            let cp: HashMap<NamespaceId, u64> = checkpoints
+                .iter()
+                .filter(|((_, o), _)| o == origin)
+                .map(|((ns, _), &v)| (ns.clone(), v))
+                .collect();
+            vec![r.discover_pending(&cp)]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = active
+                    .into_iter()
+                    .map(|r| {
+                        scope.spawn(move || {
+                            let origin = r.origin();
+                            let cp: HashMap<NamespaceId, u64> = checkpoints
+                                .iter()
+                                .filter(|((_, o), _)| o == origin)
+                                .map(|((ns, _), &v)| (ns.clone(), v))
+                                .collect();
+                            r.discover_pending(&cp)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("WAL discovery thread panicked"))
+                    .collect()
+            })
+        };
+        let mut merged: BTreeMap<String, u64> = BTreeMap::new();
+        for res in per_stripe {
+            for (ns, lsn) in res? {
+                let entry = merged.entry(ns.0).or_insert(lsn);
+                *entry = (*entry).max(lsn);
+            }
+        }
+        Ok(merged
+            .into_iter()
+            .map(|(ns, lsn)| (NamespaceId(ns), lsn))
+            .collect())
+    }
+
+    pub fn read_namespace_tail(
+        &self,
+        namespace: &NamespaceId,
+        after: u64,
+    ) -> Result<(u64, RecoveredRecords), KoshaError> {
+        let idx = stripe_for_namespace(namespace, self.stripes.len());
+        match self.stripes.get(idx).and_then(Option::as_ref) {
+            Some(reader) => reader.read_namespace_tail(namespace, after),
+            None => Ok((after, Vec::new())),
+        }
     }
 }
 
@@ -1081,6 +2327,59 @@ enum GroupFailure {
     /// Nothing was sent, so there is no attempt to remember; the key is
     /// retried.
     Unsent(KoshaError),
+    /// The object landed but the epoch check could not be read, so the
+    /// group is not acknowledged. The key is taken, so it is not retried.
+    Unverified(KoshaError),
+}
+
+/// The anchor is about to be deleted: until the next object lands, a lone
+/// group is checked against the epoch instead (no group is in flight, so
+/// none relies on it now).
+fn forget_anchor_in(state: &mut WriterState, deleting: &[u64]) {
+    if state
+        .anchor_key
+        .is_some_and(|anchor| deleting.contains(&anchor))
+    {
+        state.anchor_key = None;
+        state.anchor_next = None;
+    }
+}
+
+/// Record that this writer's object at `key` (last LSN `last`) exists.
+fn note_landed(state: &mut WriterState, key: u64, last: u64) {
+    if state.anchor_key.is_none_or(|anchor| key > anchor) {
+        state.anchor_key = Some(key);
+        state.anchor_next = Some(last + 1);
+    }
+}
+
+/// The error of a group that fails because a group put before it did. It
+/// takes that failure's class (a transient store failure stays retryable,
+/// a permanent one does not) and its own outcome: whether its own put may
+/// have taken effect (`maybe_applied`: it landed, or its put's outcome is
+/// unknown) or certainly did not (never sent, or refused).
+fn behind(root: &KoshaError, maybe_applied: bool) -> KoshaError {
+    let message = format!("a WAL group put before this one failed: {root}");
+    match root {
+        KoshaError::StorageUnavailable { .. } => {
+            KoshaError::storage_unavailable(message, maybe_applied)
+        }
+        KoshaError::Io(io) => std::io::Error::new(io.kind(), message).into(),
+        _ => std::io::Error::other(message).into(),
+    }
+}
+
+/// Whether a group's own put may have taken effect: it landed, or it failed
+/// in a way the store says may still have applied.
+fn own_put_maybe_applied(landed: bool, result: &Result<(), GroupFailure>) -> bool {
+    landed
+        || matches!(
+            result,
+            Err(GroupFailure::Failed(KoshaError::StorageUnavailable {
+                maybe_applied: true,
+                ..
+            }))
+        )
 }
 
 fn is_conflict(error: &KoshaError) -> bool {
@@ -1113,7 +2412,7 @@ struct Recovered {
 }
 
 fn recover_from(store: &dyn WalStore) -> Result<Recovered, KoshaError> {
-    let files = store.list()?;
+    let files = list_groups(store)?;
     let discarded = read_discarded(store)?;
     let mut recovered = Recovered {
         files: files.clone(),
@@ -1126,7 +2425,11 @@ fn recover_from(store: &dyn WalStore) -> Result<Recovered, KoshaError> {
     };
     let mut previous = 0u64;
     for (n, file) in files.iter().enumerate() {
-        let data = store.read(*file)?;
+        // A previous writer of the stream (a pod being replaced) may still
+        // be reclaiming: an object it deleted is already checkpointed.
+        let Some(data) = read_listed(store, *file)? else {
+            continue;
+        };
         let decoded = decode_frames(&data, *file)?;
         if decoded.torn {
             if n + 1 != files.len() {
@@ -1161,14 +2464,38 @@ fn recover_from(store: &dyn WalStore) -> Result<Recovered, KoshaError> {
 }
 
 fn encode_frame(out: &mut Vec<u8>, lsn: u64, payload: &[u8]) {
+    encode_frame_version(out, lsn, payload, VERSION);
+}
+
+fn encode_frame_version(out: &mut Vec<u8>, lsn: u64, payload: &[u8], version: u32) {
     let lsn_bytes = lsn.to_le_bytes();
     let crc = crc32c::crc32c_append(crc32c::crc32c(&lsn_bytes), payload);
     out.extend_from_slice(&MAGIC.to_le_bytes());
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&lsn_bytes);
     out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
     out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(payload);
+}
+
+fn encode_record_with_compression(
+    record: &WalRecord,
+    compression: WalCompression,
+) -> (Vec<u8>, bool) {
+    let raw = encode_record(record);
+    match compression {
+        WalCompression::None => (raw, false),
+        WalCompression::Zstd(level) => {
+            // Skip compression for tiny records where zstd framing cannot win.
+            if raw.len() < 128 {
+                return (raw, false);
+            }
+            match zstd::bulk::compress(&raw, level) {
+                Ok(compressed) if compressed.len() < raw.len() => (compressed, true),
+                _ => (raw, false),
+            }
+        }
+    }
 }
 
 const VALUE_STRING: u8 = 0;
@@ -1177,13 +2504,15 @@ const VALUE_F32: u8 = 1;
 fn field_type_code(field_type: FieldType) -> u8 {
     match field_type {
         FieldType::Text => 0,
-        FieldType::Keyword => 1,
+        // Normalized to `Keyword` at ingest; recorded as one regardless.
+        FieldType::Keyword | FieldType::Uuid => 1,
         FieldType::Integer => 2,
         FieldType::Float => 3,
         FieldType::Date => 4,
         FieldType::Boolean => 5,
         FieldType::Vector => 6,
         FieldType::GeoPoint => 7,
+        FieldType::SparseVector => 8,
     }
 }
 
@@ -1197,6 +2526,7 @@ fn field_type_from_code(code: u8) -> Result<FieldType, KoshaError> {
         5 => FieldType::Boolean,
         6 => FieldType::Vector,
         7 => FieldType::GeoPoint,
+        8 => FieldType::SparseVector,
         _ => return Err(invalid("unknown WAL field type")),
     })
 }
@@ -1339,7 +2669,7 @@ fn decode_frames(data: &[u8], file_lsn: u64) -> Result<DecodedFile, KoshaError> 
     if u32::from_le_bytes(data[..4].try_into().unwrap()) != MAGIC {
         return Err(invalid("invalid WAL magic"));
     }
-    if version != VERSION {
+    if version != VERSION && version != VERSION_ZSTD {
         // v1/v2: a whole file is one unit and takes the file's LSN.
         return match decode_file(data) {
             Ok(records) => Ok(DecodedFile {
@@ -1369,7 +2699,8 @@ fn decode_frames(data: &[u8], file_lsn: u64) -> Result<DecodedFile, KoshaError> 
         if u32_value(&mut header)? != MAGIC {
             return Err(invalid("invalid WAL magic"));
         }
-        if u32_value(&mut header)? != VERSION {
+        let frame_version = u32_value(&mut header)?;
+        if frame_version != VERSION && frame_version != VERSION_ZSTD {
             return Err(invalid("mixed WAL frame versions"));
         }
         let lsn_bytes: [u8; 8] = header[..8].try_into().unwrap();
@@ -1394,7 +2725,15 @@ fn decode_frames(data: &[u8], file_lsn: u64) -> Result<DecodedFile, KoshaError> 
         previous = Some(lsn);
         // The payload is complete and checksummed: a short read inside it
         // is corruption, not a torn tail.
-        let record = decode_record(payload).map_err(|e| match e {
+        let decompressed;
+        let raw_payload = if frame_version == VERSION_ZSTD {
+            decompressed = zstd::stream::decode_all(payload)
+                .map_err(|_| invalid("corrupt zstd WAL record payload"))?;
+            decompressed.as_slice()
+        } else {
+            payload
+        };
+        let record = decode_record(raw_payload).map_err(|e| match e {
             KoshaError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
                 invalid("truncated WAL record payload")
             }
@@ -1738,6 +3077,21 @@ mod tests {
     }
 
     #[test]
+    fn sparse_vectors_replay_with_their_type() {
+        let mut record = record("ns", "s");
+        let value = r#"{"indices":[3,7],"values":[1.0,2.0]}"#;
+        record.documents[0].fields = vec![Field {
+            name: "sv".into(),
+            field_type: FieldType::SparseVector,
+            value: value.into(),
+        }];
+        let decoded = decode_record(&encode_record(&record)).unwrap();
+        let field = &decoded.documents[0].fields[0];
+        assert_eq!(field.field_type, FieldType::SparseVector);
+        assert_eq!(field.value, value);
+    }
+
+    #[test]
     fn geo_points_replay_with_their_type() {
         // #212 GeoPoint fields go through the v3 binary record as strings.
         let mut record = record("ns", "g");
@@ -1762,6 +3116,7 @@ mod tests {
             GroupCommitConfig {
                 max_delay: Duration::from_millis(5),
                 max_bytes: 4 * 1024 * 1024,
+                ..GroupCommitConfig::default()
             },
         ));
         let barrier = Arc::new(Barrier::new(THREADS));
@@ -2206,5 +3561,94 @@ mod tests {
                 > high
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn v4_zstd_frames_roundtrip_and_mix_with_v3_frames() {
+        let dir = temp_dir("v4-zstd");
+        let ns = NamespaceId("t/zstd".into());
+        let big_doc = Document {
+            id: DocumentId("big-1".into()),
+            fields: vec![
+                Field::text("body", "contract indemnity deposition ".repeat(64)),
+                Field::integer("version", 7),
+                Field::vector("emb", vec![0.125; 64]),
+            ],
+        };
+        let wal_zstd = WalWriter::with_config(
+            dir.clone(),
+            GroupCommitConfig {
+                compression: WalCompression::Zstd(1),
+                ..GroupCommitConfig::default()
+            },
+        );
+        let lsn1 = wal_zstd
+            .append(&ns, std::slice::from_ref(&big_doc))
+            .unwrap();
+        drop(wal_zstd);
+
+        // Reopen with compression disabled and append an uncompressed v3 frame.
+        let wal_plain = WalWriter::with_config(
+            dir.clone(),
+            GroupCommitConfig {
+                compression: WalCompression::None,
+                ..GroupCommitConfig::default()
+            },
+        );
+        let lsn2 = wal_plain.append(&ns, &[doc("plain-2")]).unwrap();
+        assert!(lsn2 > lsn1);
+        drop(wal_plain);
+
+        // Recovery must decode both v4 (zstd) and v3 (plain) files seamlessly.
+        let recovered = WalWriter::recover_sequenced(&dir).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0].0, lsn1);
+        assert_eq!(recovered[0].1.documents[0].id.0, "big-1");
+        assert_eq!(recovered[1].0, lsn2);
+        assert_eq!(recovered[1].1.documents[0].id.0, "plain-2");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn striped_wal_writer_and_reader_discover_and_recover_across_stripes() {
+        use crate::object_wal::{MemoryObjectBackend, ObjectWalStore, WalObjectBackend};
+
+        let backend: Arc<dyn WalObjectBackend> = Arc::new(MemoryObjectBackend::new());
+        let stores: Vec<Arc<dyn WalStore>> = (0..4)
+            .map(|i| {
+                Arc::new(ObjectWalStore::new(Arc::clone(&backend), &format!("w-s{i}")).unwrap())
+                    as Arc<dyn WalStore>
+            })
+            .collect();
+        let (writer, initial) =
+            StripedWalWriter::open(stores.clone(), GroupCommitConfig::default()).unwrap();
+        assert!(initial.is_empty());
+
+        let namespaces: Vec<NamespaceId> = (0..8)
+            .map(|i| NamespaceId(format!("tenant/ns-{i}")))
+            .collect();
+        for (i, ns) in namespaces.iter().enumerate() {
+            let lsn = writer.append(ns, &[doc(&format!("d-{i}"))]).unwrap();
+            assert_eq!(
+                lsn,
+                writer.append(ns, &[doc(&format!("d-{i}-b"))]).unwrap() - 1
+            );
+        }
+
+        writer.sync_frontier().unwrap();
+        let reader = StripedWalReader::open(&stores).unwrap();
+        let pending = reader.discover_pending(&HashMap::new()).unwrap();
+        assert_eq!(pending.len(), namespaces.len());
+        for (i, ns) in namespaces.iter().enumerate() {
+            let (_, records) = reader.read_namespace_tail(ns, 0).unwrap();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].1.documents[0].id.0, format!("d-{i}"));
+            assert_eq!(records[1].1.documents[0].id.0, format!("d-{i}-b"));
+        }
+
+        // Reopen recovers all records across all 4 stripes.
+        let (_reopened, recovered) =
+            StripedWalWriter::open(stores, GroupCommitConfig::default()).unwrap();
+        assert_eq!(recovered.len(), namespaces.len() * 2);
     }
 }

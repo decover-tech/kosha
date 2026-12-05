@@ -4,6 +4,7 @@
 //! traffic; this binary talks to it with profiles, REST-shaped verbs, and a
 //! raw `curl` escape hatch.
 
+mod agent;
 mod client;
 mod config;
 mod keys;
@@ -62,6 +63,8 @@ struct Cli {
 enum Commands {
     /// Check that the server is reachable
     Health,
+    /// Show the tenant, key (masked), scopes and plan this API key authenticates as
+    Whoami,
     /// Show global or per-namespace stats
     Stats {
         #[arg(short = 'n', long)]
@@ -118,6 +121,94 @@ enum Commands {
         /// Filter clause JSON
         #[arg(long)]
         filter: String,
+    },
+    /// Read a document (whole or by line, page, or byte range)
+    Read {
+        #[arg(short = 'n', long)]
+        namespace: String,
+        /// Document id (mutually exclusive with --path)
+        #[arg(long, conflicts_with = "path")]
+        id: Option<String>,
+        /// Document path (mutually exclusive with --id)
+        #[arg(long, conflicts_with = "id")]
+        path: Option<String>,
+        /// Keyword field storing document paths
+        #[arg(long, default_value = "path")]
+        path_field: String,
+        /// Stored text field to read
+        #[arg(long, default_value = "body")]
+        field: String,
+        /// 1-based inclusive start line
+        #[arg(long)]
+        start_line: Option<usize>,
+        /// 1-based inclusive end line
+        #[arg(long)]
+        end_line: Option<usize>,
+        /// 1-based page number (for form-feed separated documents)
+        #[arg(long)]
+        page: Option<usize>,
+        /// 0-based inclusive start byte offset
+        #[arg(long)]
+        byte_start: Option<usize>,
+        /// 0-based exclusive end byte offset
+        #[arg(long)]
+        byte_end: Option<usize>,
+        /// Maximum bytes to return before truncating
+        #[arg(long)]
+        max_bytes: Option<usize>,
+    },
+    /// Match documents by gitignore-style path glob
+    Glob {
+        #[arg(short = 'n', long)]
+        namespace: String,
+        /// Gitignore-style pattern, e.g. /contracts/**/*.pdf
+        pattern: String,
+        /// Keyword field storing document paths
+        #[arg(long, default_value = "path")]
+        path_field: String,
+        /// Case-insensitive glob matching
+        #[arg(short = 'i', long)]
+        case_insensitive: bool,
+        /// Max hits to return
+        #[arg(long = "max", default_value_t = 50)]
+        max_results: usize,
+        /// Cursor from a previous page (comma-separated path,id)
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// List immediate subdirectories (with doc counts) and files under a path prefix
+    Ls {
+        #[arg(short = 'n', long)]
+        namespace: String,
+        /// Directory prefix to list (default: /)
+        #[arg(default_value = "/")]
+        prefix: String,
+        /// Keyword field storing document paths
+        #[arg(long, default_value = "path")]
+        path_field: String,
+        /// Optional additional filter clause JSON
+        #[arg(long)]
+        filter: Option<String>,
+        /// Maximum entries to return
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Count exact documents matching an optional query and/or filter
+    Count {
+        #[arg(short = 'n', long)]
+        namespace: String,
+        /// Optional BM25 query text
+        query: Option<String>,
+        /// Optional filter clause JSON
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// Manage copy-on-write namespace branches
+    Branch {
+        #[arg(short = 'n', long)]
+        namespace: String,
+        #[command(subcommand)]
+        command: BranchCommands,
     },
     /// Rebuild footer filter blooms for a namespace (enables segment pruning)
     RebuildFilterBlooms {
@@ -419,6 +510,19 @@ fn api_key_lines(value: &Value) -> Vec<String> {
 }
 
 #[derive(Debug, Subcommand)]
+enum BranchCommands {
+    /// Create a copy-on-write branch of the namespace
+    Create {
+        /// New branch name
+        name: String,
+    },
+    /// List branches of the namespace
+    List,
+    /// Delete this branch namespace
+    Delete,
+}
+
+#[derive(Debug, Subcommand)]
 enum ProfileCommands {
     /// List configured profiles
     List,
@@ -478,6 +582,10 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
         Commands::Health => {
             let value = client.health()?;
             print_value(&value, cli.json, human_health)?;
+        }
+        Commands::Whoami => {
+            let value = client.whoami()?;
+            print_value(&value, cli.json, human_whoami)?;
         }
         Commands::Stats { namespace } => {
             let value = match namespace {
@@ -560,6 +668,128 @@ fn run() -> Result<ExitCode, Box<dyn std::error::Error>> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        Commands::Read {
+            namespace,
+            id,
+            path,
+            path_field,
+            field,
+            start_line,
+            end_line,
+            page,
+            byte_start,
+            byte_end,
+            max_bytes,
+        } => {
+            let body = agent::build_read_body(
+                id.as_deref(),
+                path.as_deref(),
+                &path_field,
+                &field,
+                start_line,
+                end_line,
+                page,
+                byte_start,
+                byte_end,
+                max_bytes,
+            )?;
+            let value = client.read_document(&namespace, body)?;
+            print_value(&value, cli.json, |v| {
+                agent::human_read(v);
+                Ok(())
+            })?;
+        }
+        Commands::Glob {
+            namespace,
+            pattern,
+            path_field,
+            case_insensitive,
+            max_results,
+            after,
+        } => {
+            let cursor: Option<Vec<String>> = after.map(|s| {
+                s.splitn(2, ',')
+                    .map(|p| p.trim().to_string())
+                    .collect::<Vec<_>>()
+            });
+            let body = agent::build_glob_body(
+                &pattern,
+                &path_field,
+                case_insensitive,
+                max_results,
+                cursor.as_deref(),
+            );
+            let value = client.search_body(&namespace, body)?;
+            print_value(&value, cli.json, |v| {
+                agent::human_glob(v, &path_field);
+                Ok(())
+            })?;
+        }
+        Commands::Ls {
+            namespace,
+            prefix,
+            path_field,
+            filter,
+            limit,
+        } => {
+            let extra = match filter {
+                Some(raw) => Some(read_json_arg(&raw).map_err(|e| format!("--filter: {e}"))?),
+                None => None,
+            };
+            let value = agent::run_ls(
+                &client,
+                &namespace,
+                &prefix,
+                &path_field,
+                extra,
+                limit,
+                10_000,
+            )?;
+            print_value(&value, cli.json, |v| {
+                agent::human_ls(v);
+                Ok(())
+            })?;
+        }
+        Commands::Count {
+            namespace,
+            query,
+            filter,
+        } => {
+            let extra = match filter {
+                Some(raw) => Some(read_json_arg(&raw).map_err(|e| format!("--filter: {e}"))?),
+                None => None,
+            };
+            let body = agent::build_count_body(query.as_deref().unwrap_or(""), extra);
+            let value = client.search_body(&namespace, body)?;
+            print_value(&value, cli.json, |v| {
+                let total = v.get("total_hits").and_then(Value::as_u64).unwrap_or(0);
+                println!("{total}");
+                Ok(())
+            })?;
+        }
+        Commands::Branch { namespace, command } => match command {
+            BranchCommands::Create { name } => {
+                let value = client.create_branch(&namespace, &name)?;
+                print_value(&value, cli.json, |v| {
+                    println!("{}", serde_json::to_string_pretty(v)?);
+                    Ok(())
+                })?;
+            }
+            BranchCommands::List => {
+                let value = client.list_branches(&namespace)?;
+                print_value(&value, cli.json, |v| {
+                    println!("{}", serde_json::to_string_pretty(v)?);
+                    Ok(())
+                })?;
+            }
+            BranchCommands::Delete => {
+                let value = client.delete_branch(&namespace)?;
+                print_value(&value, cli.json, |v| {
+                    println!("{}", serde_json::to_string_pretty(v)?);
+                    Ok(())
+                })?;
+            }
+        },
         Commands::Compact {
             namespace,
             mode,
@@ -1200,6 +1430,40 @@ fn human_health(value: &Value) -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|s| s.as_str())
         .unwrap_or("unknown");
     println!("status: {status}");
+    Ok(())
+}
+
+fn human_whoami(value: &Value) -> Result<(), Box<dyn std::error::Error>> {
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("-").to_string();
+    let list = |v: Option<&Value>| {
+        v.and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".into())
+    };
+    let key = value.get("key");
+    println!("tenant: {}", text(value.get("tenant")));
+    println!("key: {}", text(key.and_then(|k| k.get("masked"))));
+    if let Some(d) = key
+        .and_then(|k| k.get("description"))
+        .and_then(Value::as_str)
+    {
+        println!("description: {d}");
+    }
+    println!("scopes: {}", list(key.and_then(|k| k.get("scopes"))));
+    if let Some(ns) = key
+        .and_then(|k| k.get("namespaces"))
+        .filter(|v| !v.is_null())
+    {
+        println!("namespaces: {}", list(Some(ns)));
+    }
+    println!("plan: {}", text(value.get("plan")));
+    println!("state: {}", text(value.get("state")));
     Ok(())
 }
 

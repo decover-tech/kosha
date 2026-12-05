@@ -118,8 +118,12 @@ pub(crate) struct QueryReads {
     pub postings: bool,
     pub vectors: bool,
     /// Exact posting shard files, when known; `None` means every shard
-    /// (wildcard / fuzzy) or unknown.
+    /// (wildcard / fuzzy) or unknown. Named in the 256-shard space.
     pub posting_files: Option<Vec<String>>,
+    /// Per entry of `segments`, that segment's own names for
+    /// `posting_files` when it has sized (fewer) shards; `None` (or a
+    /// missing entry) means `posting_files` as is.
+    pub segment_posting_files: Vec<Option<Vec<String>>>,
     /// Segment directories whose doc store served the returned page.
     pub page_segments: Vec<String>,
 }
@@ -131,13 +135,14 @@ impl QueryReads {
                 * (2 + self.vectors as usize + self.posting_files.as_ref().map_or(0, Vec::len))
                 + self.page_segments.len(),
         );
-        for dir in &self.segments {
+        for (i, dir) in self.segments.iter().enumerate() {
             hints.push(ReadHint::Class {
                 dir,
                 class: FileClass::Scoring.index() as u8,
             });
             if self.postings {
-                match &self.posting_files {
+                let own = self.segment_posting_files.get(i).and_then(Option::as_ref);
+                match own.or(self.posting_files.as_ref()) {
                     Some(files) => {
                         hints.extend(files.iter().map(|file| ReadHint::File { dir, file }))
                     }
@@ -234,11 +239,6 @@ impl AppState {
                 .ok()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
         };
-        let segments: Vec<String> = manifest
-            .segments
-            .iter()
-            .filter_map(|e| rel(&manifest.segment_dir(&self.data_dir, ns, &e.segment_id)))
-            .collect();
         let postings = query.wildcard.is_some()
             || query.match_phrase.is_some()
             || !query.query_text.trim().is_empty();
@@ -247,6 +247,22 @@ impl AppState {
         } else {
             None
         };
+        // A sized segment's own shard names, from its cached footer.
+        let own_files = |e: &kosha_core::ManifestEntry| {
+            let shards = manifest
+                .segment_footer(&e.segment_id)?
+                .posting_blob_shards?;
+            let files = posting_files.as_deref()?;
+            Some(kosha_segment::segment_posting_blob_files(files, shards as usize).into_owned())
+        };
+        let (segments, segment_posting_files): (Vec<String>, Vec<Option<Vec<String>>>) = manifest
+            .segments
+            .iter()
+            .filter_map(|e| {
+                rel(&manifest.segment_dir(&self.data_dir, ns, &e.segment_id))
+                    .map(|dir| (dir, own_files(e)))
+            })
+            .unzip();
         let page_segments = phases
             .page_segments
             .iter()
@@ -259,6 +275,7 @@ impl AppState {
             .collect();
         QueryReads {
             segments,
+            segment_posting_files,
             postings,
             vectors: query.knn.is_some(),
             posting_files,
@@ -332,6 +349,7 @@ mod tests {
             postings: true,
             vectors: false,
             posting_files: Some(vec!["postings-01.bin".into()]),
+            segment_posting_files: Vec::new(),
             page_segments: vec!["ns/b".into()],
         };
         let hints = reads.hints();

@@ -1,0 +1,90 @@
+# Production ingest (the single writer).
+#
+# Stays one replica with Recreate (see base/deployment.yaml and
+# docs/high-availability.md): while it restarts, searches keep working on the
+# query tier and writes get 503 + Retry-After until it is back.
+#
+# KOSHA_WAL_MODE=s3: every acknowledged write is in S3 before the 200, so
+# losing the NVMe node loses no acknowledged writes; the replacement replays
+# the stream named by KOSHA_WAL_WRITER_ID. Set from the first deploy, so no
+# local -> s3 migration is needed. Do not change either value on a running
+# cell without the drained procedure in k8s/README.md ("Switching the WAL
+# mode").
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kosha
+  namespace: kosha
+spec:
+  # A cold ingest restore takes ~30 min at ~22K segment refs (see startupProbe
+  # below); keep the rollout deadline past the probe budget so a release
+  # deploy doesn't report failure while ingest is still restoring.
+  progressDeadlineSeconds: 7800
+  template:
+    spec:
+      # Above KOSHA_HTTP_SHUTDOWN_GRACE_SECS so the drain and writer-lease
+      # release finish before SIGKILL.
+      terminationGracePeriodSeconds: 75
+      containers:
+        - name: kosha
+          env:
+            - name: KOSHA_WAL_MODE
+              value: s3
+            - name: KOSHA_WAL_WRITER_ID
+              value: prod-ingest
+            - name: KOSHA_HTTP_SHUTDOWN_GRACE_SECS
+              value: "60"
+            # Flush every 50,000 docs or 30 s (defaults 1,000 / 1 s); the
+            # KOSHA_FLUSH_BYTES cap (64 MiB default) still cuts segments of
+            # large-vector documents at a few thousand docs. During a bulk
+            # backfill (#785), 5,000 / 5 s cut tiny segments for small-row
+            # namespaces: one reached ~1,800 segments, growing ~40/min, faster
+            # than compaction could merge, and writes slowed as each loaded
+            # more segments. 50,000 / 30 s cut new segments from ~61/min to
+            # ~27/min and let compaction catch up. Writes are durable in the
+            # S3 WAL either way; this only delays visibility by up to 30 s.
+            - name: KOSHA_FLUSH_THRESHOLD
+              value: "50000"
+            - name: KOSHA_FLUSH_MAX_AGE_MS
+              value: "30000"
+            # Bound the local (NVMe) segment cache. Unset means unbounded: ingest
+            # kept every segment it wrote until the 1.7 TB instance store filled
+            # and every write failed with ENOSPC. Segments are durable in S3, and
+            # since 0.6.0 (#855) only S3-durable segment files are evicted, in
+            # the background, never at startup. Leaves ~0.5 TB for in-flight
+            # flushes and hydration.
+            # Raised to 1.5 TB (~340 GB headroom on the 1.84 TB store) as a
+            # stopgap: over budget, recording each hydrated file runs an
+            # eviction pass on the caller's thread, which stalled a namespace's
+            # publish for ~130 s per rebase. Revert to 1.2 TB once that fix ships.
+            - name: KOSHA_CACHE_MAX_BYTES
+              value: "1500000000000"
+            # Bulk backfill: one large namespace seals a 50k-row segment
+            # every ~30 s, and each segment's upload takes 40-90 s, so the
+            # default 30 s publication-lag bound (#831) refuses almost every
+            # write with 429. Allow 15 min of lag on ingest and upload more
+            # files in parallel so publication can keep up.
+            - name: KOSHA_MAX_PUBLICATION_LAG_MS
+              value: "900000"
+            - name: KOSHA_UPLOAD_CONCURRENCY
+              value: "64"
+          # Sized for an i4i.2xlarge (8 vCPU, 64 GiB) ingest node. Ingest
+          # keeps an in-memory id index per namespace (~200-280 B per
+          # document); a ~62M-document namespace did not fit in 28Gi (#785).
+          # The node also runs the SaaS cell's ingest pod, so this leaves it
+          # room.
+          # Ingest restores every namespace's manifest before it listens, and
+          # that restore does per-segment S3 work. At ~22K segment refs it took
+          # ~32 min on prod (2026-12-03); base's 600s budget killed it in a loop.
+          # Allow 2 hours until the restore is parallel and lazy.
+          startupProbe:
+            failureThreshold: 720
+          resources:
+            requests:
+              cpu: "2"
+              memory: "32Gi"
+              ephemeral-storage: "5Gi"
+            limits:
+              cpu: "6"
+              memory: "48Gi"
+              ephemeral-storage: "50Gi"

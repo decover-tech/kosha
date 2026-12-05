@@ -5,9 +5,10 @@
 # docker/metadata-action pushes).
 #
 # kosha-secret (database-url, bootstrap-api-key) is intentionally not
-# committed here — the deploy job creates/refreshes it via
-# `kustomize edit add secret` from GitHub Environment secrets just before
-# `kustomize build | kubectl apply`.
+# committed here — the deploy job creates/refreshes it directly via
+# `kubectl apply --server-side` from GitHub Environment secrets (avoiding
+# client-side `kubectl apply`, which embeds secret values in the
+# `kubectl.kubernetes.io/last-applied-configuration` annotation).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -20,6 +21,29 @@ patches:
   - path: configmap-patch.yaml
   - path: serviceaccount-patch.yaml
   - path: hpa-query-patch.yaml
+  # Zero-downtime query restarts: surge rollout, warm-before-ready,
+  # preStop drain, per-pod EBS cache. See the file header.
+  - path: deployment-query-patch.yaml
+  # Single writer with the WAL in S3.
+  - path: deployment-ingest-patch.yaml
+  - path: deployment-indexer-patch.yaml
+  # Indexer floor until the HPA scales on compaction backlog (#785).
+  - path: hpa-indexer-patch.yaml
+  # Admin credential for /v1/admin/* (create API keys, compaction), same
+  # wiring scripts/kosha_cluster.py applies. Optional: pods start without it.
+  - target:
+      kind: Deployment
+      name: kosha(-query|-indexer)?
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KOSHA_ADMIN_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: kosha-secret
+              key: admin-bootstrap-key
+              optional: true
 
 images:
   - name: kosha
@@ -27,4 +51,4 @@ images:
     # Pinned, never `latest`: with imagePullPolicy IfNotPresent a floating
     # tag leaves nodes on whatever version they cached first, so one
     # Deployment can run two releases at once. Bump this with each release.
-    newTag: "0.2.0"
+    newTag: "0.7.0"

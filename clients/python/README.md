@@ -63,6 +63,11 @@ docs.count(F.eq("status", "open"))   # {"count": ..., "exact": ...}
 docs.delete(["2"])
 ```
 
+Natural-language questions: `docs.search("what does the user prefer?", operator="or")`, or
+create the namespace with `NATURAL_LANGUAGE_SCHEMA` to make that the default (SDK.md).
+`kosha.whoami()` checks the host and key; `kosha.list_embedding_models()` lists the models a
+schema may name; `kosha.list_namespaces(details=True)` adds document counts.
+
 `AsyncKosha` is the same API with `await` (`async with AsyncKosha() as kosha:`).
 Also: `semantic_search`, `hybrid_search`, `aggregate`, `iterate`, `search_many`,
 `bulk_upsert`, `create_branch` / `list_branches` / `delete_branch`, and
@@ -268,6 +273,14 @@ method per tool, plain JSON-able arguments, and results sized for a model's cont
 `kosha-mcp` serves the same tools over the [Model Context Protocol](https://modelcontextprotocol.io)
 (issue #584).
 
+`AsyncAgentTools` is the same tools over `AsyncKoshaClient`: every method is a coroutine with the
+same arguments and result (`await tools.search("indemnity")`), and `async with
+AsyncAgentTools(...) as tools` closes the client it built. Both classes share one implementation,
+so their results never drift apart. `kosha-mcp` runs on `AsyncAgentTools`: a tool call never holds
+a worker thread while it waits on Kosha, so concurrent calls are not capped by a thread pool (only
+the blocking S3/SQS calls of `upload_files` and `ingest_status` use one). In hosted mode, token
+verification, the JWKS fetch and the grant exchange are async too.
+
 ```bash
 uvx --from 'kosha-client[mcp]' kosha-mcp --help   # or: pip install 'kosha-client[mcp]'
 export KOSHA_HOST=https://kosha.example.com KOSHA_API_KEY=sk-... KOSHA_NAMESPACE=docs
@@ -327,6 +340,7 @@ returns `permission_denied`. `GET /healthz` answers
 | `semantic_search` | `POST /search` with `knn` | `query` (server-side embedder) or `vector`; `hybrid` fuses BM25 and kNN with RRF. |
 | `filter` | `POST /search` with only `filter` | Unscored; with `sort`, a full page returns `next_search_after` for the next one (`_id` breaks ties). |
 | `glob` | `POST /search` with a `glob` filter on `path`, sorted by `path` | `/contracts/**/*.pdf`; `case_insensitive`; hits are `id` and `path` unless `include_fields` names more; pages with `next_search_after`. |
+| `ls` | `POST /search` with a `prefix` filter on `path`, sorted by `path` | Lists immediate subdirectories (with document counts) and direct files under `prefix` (default `/`); composes with an optional `filter`. |
 | `read` | `POST /read` | By `id` or `path`: whole, `start_line`/`end_line`, `page` or `byte_start`/`byte_end`. `field` defaults to `body` (`AgentTools(text_field=...)`), where `kosha-ingest` stores text. Over `max_bytes` (64 KiB) it is `truncated`: read on from `byte_end`. |
 | `count` | `POST /search`, `max_results: 0`, `exact_total_hits` | Returns `{"count", "relation"}`. |
 | `aggregate` | `POST /search` with `aggs` | No hits returned. |
@@ -340,6 +354,8 @@ returns `permission_denied`. `GET /healthz` answers
 | `create_index` | `POST /v1/namespaces` | Only with `--allow-writes`; optional `schema`. |
 | `delete_index` | `DELETE /v1/namespaces/{index}` | Only with `--allow-writes`; annotated `destructiveHint`. |
 | `create_api_key` | `POST /v1/api-keys` | Only with `--allow-writes`; needs an `admin` key. The secret is in this result only. |
+| `upload_files` | Presigned S3 PUT + job enqueue | Enabled with `--upload-bucket` (`KOSHA_UPLOAD_BUCKET`); needs `kosha:write`. Returns 15-minute size-capped PUT URLs and `curl` lines. |
+| `ingest_status` | Job status in upload bucket | Enabled with `--upload-bucket`; needs `kosha:read`. Reports per-file progress and errors. |
 
 Every hit is `{"id", "score", "path"?, "fields", "truncated_fields"?, "highlight"?}`. `id` is the
 stable document id. `path` is lifted out of the `path` field (`AgentTools(path_field=...)`) so an
@@ -383,6 +399,18 @@ kosha-ingest ./shared-drive --namespace docs --prefix /drive      # one document
 kosha-ingest ./shared-drive --namespace docs-pages --per-page     # one document per page
 ```
 
+From Python, pass the native client:
+
+```python
+from kosha_client import Kosha
+from kosha_client.ingest import ingest
+
+report = ingest(Kosha(), "docs", "./shared-drive", prefix="/drive")
+```
+
+`KoshaClient` is still accepted; anything else is a `KoshaConfigError`. For RAG chunks rather
+than whole files, see `kosha_client.rag` (`index_chunks`).
+
 The command prints `{"indexed", "unchanged", "unsupported", "scanned", "failed"}` and exits 1
 when a file failed to extract. Each document has these fields:
 
@@ -409,6 +437,15 @@ replaces its old document. A file with an unchanged `content_sha256` is skipped;
 re-indexes it anyway. With `--per-page`, pages beyond a shortened file's new length are deleted.
 
 ## Changelog
+
+### Unreleased
+
+- `search(operator="and" | "or")` and `NATURAL_LANGUAGE_SCHEMA` for natural-language questions
+  (#681, #682); `highlight_tags=(pre, post)` (#686).
+- `Kosha.whoami()` (#693), `list_embedding_models()` (#692), `list_namespaces(details=True)`
+  with document counts (#695).
+- `kosha_client.ingest.ingest()` takes `Kosha` (#683); `kosha_client.rag` chunking helpers (#696).
+- A 4xx the caller handles (`create(exist_ok=True)`'s 409) is logged at DEBUG, not WARNING (#685).
 
 ### 0.5.0
 

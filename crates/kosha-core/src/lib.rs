@@ -8,6 +8,7 @@ pub mod fuzzy;
 pub mod gc;
 pub mod rank;
 pub mod schema_evolution;
+pub mod stopwords;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -22,16 +23,46 @@ pub use histogram::{
 };
 pub mod docset;
 pub mod nested;
+pub mod painless;
 pub mod sharding;
+pub mod split;
 pub mod tenancy;
 pub use analysis::{
-    AnalysisConfig, AnalyzerSpec, EmbeddingSpec, FieldSchema, NamespaceSchema, SegmentAnalysis,
-    TokenFilterSpec, TokenizerKind,
+    AnalysisConfig, AnalyzerSpec, EmbeddingSpec, FieldSchema, NamespaceSchema, Pinning,
+    SegmentAnalysis, TokenFilterSpec, TokenizerKind, MAX_PINNED_REPLICAS,
 };
 pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
 pub use fuzzy::{Fuzziness, FuzzyQuery};
 pub use rank::{CompiledRankBy, RankBySpec};
+
+/// Live writer-lease holder metadata for a namespace or shard (sharding v2 P2-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriterLeaseInfo {
+    pub holder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_address: Option<String>,
+    pub token: u64,
+}
+
+/// One live ingest pod registered in `kosha.ingest_members` (sharding v2 P2-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestMember {
+    pub member_id: String,
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_writer_id: Option<String>,
+}
+
+/// One namespace entry in an atomic multi-row manifest CAS batch
+/// ([`ControlStore::compare_and_swap_manifests_batch`], sharding v2 P3-3).
+#[derive(Debug, Clone)]
+pub struct ManifestCasOp {
+    pub namespace: NamespaceId,
+    pub expected_version: u64,
+    pub new_manifest: Manifest,
+    pub token: Option<u64>,
+}
 
 /// Pluggable namespace registry and manifest store.
 ///
@@ -46,6 +77,16 @@ pub trait ControlStore: Send + Sync {
 
     fn create_namespace(&mut self, id: NamespaceId) -> Result<(), KoshaError>;
     fn ensure_namespace(&mut self, id: NamespaceId);
+
+    /// [`ControlStore::ensure_namespace`] that says whether it worked, and
+    /// whether this call created the namespace (`Ok(true)`), for a caller
+    /// that remembers the namespace as registered afterwards. The default
+    /// cannot fail; stores that talk to a database override it.
+    fn try_ensure_namespace(&mut self, id: NamespaceId) -> Result<bool, KoshaError> {
+        let existed = self.has_namespace(&id);
+        self.ensure_namespace(id);
+        Ok(!existed)
+    }
     fn has_namespace(&self, id: &NamespaceId) -> bool;
     fn manifest(&self, id: &NamespaceId) -> Option<&Manifest>;
     fn manifest_mut(&mut self, id: &NamespaceId) -> Option<&mut Manifest>;
@@ -143,6 +184,50 @@ pub trait ControlStore: Send + Sync {
         Ok(Some(0))
     }
 
+    /// Take the writer lease on `id` and record the holder's reachable HTTP
+    /// base address (`http://host:port` or `https://host:port`) for write
+    /// forwarding and strong-read tail routing (sharding v2 P2-1).
+    fn acquire_writer_lease_with_address(
+        &mut self,
+        id: &NamespaceId,
+        holder: &str,
+        holder_address: Option<&str>,
+        ttl: std::time::Duration,
+    ) -> Result<Option<u64>, KoshaError> {
+        let _ = holder_address;
+        self.acquire_writer_lease(id, holder, ttl)
+    }
+
+    /// Live writer-lease holder info (including `holder_address`) for `id`,
+    /// or `Ok(None)` when no unexpired lease exists (sharding v2 P2-1).
+    fn writer_lease_info(&self, id: &NamespaceId) -> Result<Option<WriterLeaseInfo>, KoshaError> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Record or refresh an ingest pod's membership heartbeat (`kosha.ingest_members`,
+    /// sharding v2 P2-1).
+    fn heartbeat_ingest_member(
+        &mut self,
+        member: &IngestMember,
+        ttl: std::time::Duration,
+    ) -> Result<(), KoshaError> {
+        let _ = (member, ttl);
+        Ok(())
+    }
+
+    /// All ingest pods with unexpired heartbeats, ordered by `member_id`
+    /// (sharding v2 P2-1).
+    fn list_live_ingest_members(&self) -> Result<Vec<IngestMember>, KoshaError> {
+        Ok(Vec::new())
+    }
+
+    /// Remove an ingest pod from `kosha.ingest_members` on graceful shutdown.
+    fn remove_ingest_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+        let _ = member_id;
+        Ok(())
+    }
+
     /// Extend `holder`'s lease on `id` to `ttl` from now. `Ok(false)` when
     /// the lease is no longer `holder`'s under `token` (taken over).
     fn renew_writer_lease(
@@ -182,6 +267,25 @@ pub trait ControlStore: Send + Sync {
     ) -> Result<(), KoshaError> {
         let _ = token;
         self.compare_and_swap_manifest(id, expected_version, new_manifest)
+    }
+
+    /// Atomically commit multiple manifest compare-and-swap operations in one
+    /// all-or-nothing transaction (sharding v2 P3-3, used by online split,
+    /// shard growth, and sharded branching). If any row fails its version or
+    /// fencing check, no row is modified.
+    fn compare_and_swap_manifests_batch(
+        &mut self,
+        ops: Vec<ManifestCasOp>,
+    ) -> Result<(), KoshaError> {
+        for op in ops {
+            self.compare_and_swap_manifest_fenced(
+                &op.namespace,
+                op.expected_version,
+                op.new_manifest,
+                op.token,
+            )?;
+        }
+        Ok(())
     }
 
     /// Remove a namespace and its manifest (`DELETE /v1/namespaces/{ns}`).
@@ -454,8 +558,63 @@ pub fn initial_manifest_version(retired: Option<u64>) -> u64 {
 pub struct NamespaceId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SegmentId(pub String);
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// A document id. On the wire it may also be a non-negative integer
+/// (#825), stored as its decimal string, so `1` and `"1"` are the same
+/// document.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct DocumentId(pub String);
+
+impl<'de> Deserialize<'de> for DocumentId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = DocumentId;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a string or non-negative integer document id")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<DocumentId, E> {
+                Ok(DocumentId(v.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<DocumentId, E> {
+                Ok(DocumentId(v))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<DocumentId, E> {
+                Ok(DocumentId(v.to_string()))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<DocumentId, E> {
+                u64::try_from(v)
+                    .map(|v| DocumentId(v.to_string()))
+                    .map_err(|_| E::custom("a numeric document id must be non-negative"))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Canonical form of a UUID field value (#825): lowercase, hyphenated.
+/// Accepts any case, with or without hyphens or surrounding braces.
+pub fn canonical_uuid(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|v| v.strip_suffix('}'))
+        .unwrap_or(trimmed);
+    let hex: String = inner.chars().filter(|c| *c != '-').collect();
+    let hyphens_ok = !inner.contains('-')
+        || inner.len() == 36 && [8, 13, 18, 23].iter().all(|&i| inner.as_bytes()[i] == b'-');
+    if hex.len() != 32 || !hyphens_ok || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex = hex.to_ascii_lowercase();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
 
 // ─── Document model ────────────────────────────────────────────────────────
 
@@ -473,6 +632,13 @@ pub enum FieldType {
     /// copied into the filter columns as the canonical `"lat,lon"` text,
     /// where `geo_distance` filters and geo decays read it.
     GeoPoint,
+    /// A sparse vector (G07, #806): `{"indices": [u32..], "values":
+    /// [f32..]}`, searched exactly by dot product with `sparse_knn`.
+    SparseVector,
+    /// A UUID (#825). Accepted on writes only: canonicalized to lowercase
+    /// hyphenated form and stored as a `Keyword`. Filters compare it as a
+    /// keyword, so `term`/`terms` must use that canonical form.
+    Uuid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -694,6 +860,11 @@ pub enum FilterClause {
     MatchAll {
         match_all: Option<serde_json::Value>,
     },
+    /// The document's id is one of `values`: OpenSearch's `ids` query, and
+    /// `term` / `terms` on `_id`.
+    Ids {
+        ids: IdsFilter,
+    },
     /// The document has a value for the field.
     Exists {
         exists: ExistsFilter,
@@ -708,10 +879,350 @@ pub enum FilterClause {
     Glob {
         glob: GlobFilter,
     },
+    /// The field's value (or one of its list elements) matches a regular
+    /// expression (#813). See [`RegexFilter`].
+    Regex {
+        regex: RegexFilter,
+    },
     /// A `GeoPoint` field within `distance` of a point (issue #212).
     GeoDistance {
         geo_distance: GeoDistanceFilter,
     },
+    /// A `Text` field holds all (or any) of a list of indexed tokens. See
+    /// [`ContainsTokensFilter`].
+    ContainsTokens {
+        contains_tokens: ContainsTokensFilter,
+    },
+    /// A `Text` field holds a list of indexed tokens at consecutive
+    /// positions (an exact phrase). See [`ContainsTokenSequenceFilter`].
+    ContainsTokenSequence {
+        contains_token_sequence: ContainsTokenSequenceFilter,
+    },
+    /// A `Text` field holds tokens at positions that satisfy a span query
+    /// (#716). See [`SpansFilter`].
+    Spans {
+        spans: SpansFilter,
+    },
+    /// One element of an array of objects passes a clause (#717). See
+    /// [`NestedFilter`].
+    Nested {
+        nested: NestedFilter,
+    },
+}
+
+/// Whether a [`ContainsTokensFilter`] needs every token or any one of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenMatchMode {
+    #[default]
+    All,
+    Any,
+}
+
+/// Body of a `contains_tokens` clause: the document's `field` holds every
+/// token (`"mode": "all"`, the default) or at least one (`"any"`).
+///
+/// ```json
+/// {"contains_tokens": {"field": "body", "tokens": ["breach", "contract"], "mode": "all"}}
+/// ```
+///
+/// Tokens are matched as indexed terms, without running them through the
+/// field's analyzer: send them already analyzed (lower-cased, split) the
+/// way the field was. With `last_as_prefix`, the last token matches every
+/// indexed term that starts with it.
+///
+/// Unlike the query text, this is a filter: it does not score, and it
+/// combines with every other clause inside `bool` (including `must_not`)
+/// and inside a kNN filter. It reads the field's own postings, so a
+/// segment written before per-field indexes (#249) answers from the
+/// combined index of all `Text` fields. The field `_all` (or `*`) names
+/// the combined index on purpose.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainsTokensFilter {
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<String>,
+    /// Instead of `tokens`: text each segment runs through `field`'s own
+    /// analyzer (#715), so the caller need not know how it was analyzed.
+    /// Text that analyzes to no tokens (only stopwords) matches nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub mode: TokenMatchMode,
+    /// With `"mode": "any"`: at least this many of the tokens (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_should_match: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_as_prefix: bool,
+}
+
+/// Body of a `contains_token_sequence` clause: the document's `field`
+/// holds `tokens` at consecutive positions within one value.
+///
+/// ```json
+/// {"contains_token_sequence": {"field": "body", "tokens": ["new", "york"]}}
+/// ```
+///
+/// Tokens are matched as indexed terms, as in [`ContainsTokensFilter`].
+/// A sequence never matches across two values of a field (or, on the
+/// combined index, across two fields): consecutive values are
+/// [`fields::DEFAULT_POSITION_GAP`] positions apart. The exception is a
+/// segment written before per-field indexes (#249), whose values all
+/// start at position 0, exactly as for `match_phrase` there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainsTokenSequenceFilter {
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<String>,
+    /// Instead of `tokens`: a phrase analyzed with `field`'s analyzer in
+    /// each segment (#715). Positions a stop filter removed stay gaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// How far the tokens may move from their places in the phrase, in
+    /// positions summed over the tokens (`match_phrase` `slop`): `0` is
+    /// an exact phrase, and two swapped tokens cost 2.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub slop: u32,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+/// Body of a `spans` clause (#716): the document's `field` holds tokens
+/// at positions that satisfy `query`, OpenSearch's `span_*` and
+/// `intervals` queries as a filter.
+///
+/// ```json
+/// {"spans": {"field": "body", "query": {"near": {
+///     "clauses": [{"term": "breach"}, {"prefix": {"value": "contract"}}],
+///     "slop": 3, "in_order": true}}}}
+/// ```
+///
+/// A span is a run of positions. `term`, `prefix` and `wildcard` match
+/// indexed terms without analysis, one position each; `match` is text
+/// run through the field's analyzer and matched as a `near` of its
+/// tokens. `near` matches one span of each clause with at most `slop`
+/// positions between them in total (no limit when absent), in clause
+/// order and without overlap when `in_order`, as Lucene's span near
+/// does; `or` matches any clause; `not` an `include` span that no
+/// `exclude` span overlaps (with `pre` / `post` positions around it);
+/// `first` a span ending at or before position `end`. Spans never join
+/// two values of a field. The clause does not score.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpansFilter {
+    pub field: String,
+    pub query: SpanQuery,
+}
+
+/// Body of a `nested` clause: some one element of the objects at `path`
+/// passes `query` on its own, as OpenSearch's `nested` query requires
+/// (#717). `query` names the element's leaves by their full dotted path.
+///
+/// ```json
+/// {"nested": {"path": "numbers", "query": {"bool": {"must": [
+///     {"term": {"numbers.prefix": "415"}},
+///     {"range": {"numbers.start": {"lte": 2000}}},
+///     {"range": {"numbers.end": {"gte": 2000}}}]}}}}
+/// ```
+///
+/// `path` is a nested container field (see [`crate::nested`]) or a path
+/// inside one. `query` is evaluated against each element's leaves, so
+/// text, `ids` and `spans` clauses (which read postings) are refused.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NestedFilter {
+    pub path: String,
+    pub query: Box<FilterClause>,
+}
+
+/// Most terms a `prefix` / `wildcard` span expands to in one segment when
+/// it sets no `max_expansions` (OpenSearch's clause limit). Past it the
+/// clause is refused.
+pub const DEFAULT_SPAN_EXPANSIONS: usize = 1024;
+
+/// Most clauses, at every depth, in one `spans` query.
+pub const MAX_SPAN_CLAUSES: usize = 1024;
+
+/// One node of a [`SpansFilter`] query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanQuery {
+    Term(String),
+    Match(SpanMatch),
+    Prefix(SpanMultiTerm),
+    Wildcard(SpanMultiTerm),
+    Near(SpanNear),
+    Or(Vec<SpanQuery>),
+    Not(SpanNot),
+    First(SpanFirst),
+}
+
+/// `match`: analyzed text, its tokens within `slop` positions of each
+/// other (no limit when absent), in order when `ordered`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanMatch {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slop: Option<u32>,
+}
+
+/// `prefix` / `wildcard` (`*` any run, `?` one character, `\` escapes):
+/// every indexed term the value matches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanMultiTerm {
+    pub value: String,
+    /// Lower-case `value` first when the field's analyzer lower-cases,
+    /// as OpenSearch's intervals `prefix` and `wildcard` do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub normalize: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expansions: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanNear {
+    pub clauses: Vec<SpanQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slop: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_order: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanNot {
+    pub include: Box<SpanQuery>,
+    pub exclude: Box<SpanQuery>,
+    /// Positions before `include` that `exclude` may not reach; negative
+    /// lets it overlap `include`'s start by that many.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub pre: i32,
+    /// As `pre`, after `include`'s end.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub post: i32,
+}
+
+fn is_zero_i32(v: &i32) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpanFirst {
+    pub query: Box<SpanQuery>,
+    pub end: u32,
+}
+
+impl SpanQuery {
+    /// Reject an empty term or group, and a query over
+    /// [`MAX_SPAN_CLAUSES`] clauses.
+    pub fn check(&self) -> Result<(), String> {
+        self.check_counted(&mut 0)
+    }
+
+    fn check_counted(&self, seen: &mut usize) -> Result<(), String> {
+        *seen += 1;
+        if *seen > MAX_SPAN_CLAUSES {
+            return Err(format!(
+                "a `spans` query has more than {MAX_SPAN_CLAUSES} clauses"
+            ));
+        }
+        match self {
+            Self::Term(t) if t.is_empty() => Err("`spans` term must be non-empty".into()),
+            Self::Term(_) | Self::Match(_) => Ok(()),
+            Self::Prefix(m) | Self::Wildcard(m) => {
+                if m.value.is_empty() {
+                    Err("`spans` prefix / wildcard value must be non-empty".into())
+                } else if m.max_expansions == Some(0) {
+                    Err("`spans` max_expansions must be >= 1".into())
+                } else {
+                    Ok(())
+                }
+            }
+            Self::Near(SpanNear { clauses, .. }) | Self::Or(clauses) => {
+                if clauses.is_empty() {
+                    return Err("`spans` near / or needs at least one clause".into());
+                }
+                clauses.iter().try_for_each(|c| c.check_counted(seen))
+            }
+            Self::Not(n) => {
+                n.include.check_counted(seen)?;
+                n.exclude.check_counted(seen)
+            }
+            Self::First(f) => f.query.check_counted(seen),
+        }
+    }
+
+    /// Push the inverted-index keys of every `term` (see
+    /// [`FilterClause::token_filter_terms`]); `false` when a clause's
+    /// terms are only known per segment.
+    fn collect_terms(&self, field: &str, out: &mut Vec<String>) -> bool {
+        match self {
+            Self::Term(t) => {
+                out.push(token_filter_key(field, t));
+                if !is_all_field(field) {
+                    out.push(t.clone());
+                }
+                true
+            }
+            Self::Match(_) | Self::Prefix(_) | Self::Wildcard(_) => false,
+            Self::Near(SpanNear { clauses, .. }) | Self::Or(clauses) => {
+                clauses.iter().all(|c| c.collect_terms(field, out))
+            }
+            Self::Not(n) => {
+                n.include.collect_terms(field, out) && n.exclude.collect_terms(field, out)
+            }
+            Self::First(f) => f.query.collect_terms(field, out),
+        }
+    }
+}
+
+/// The inverted-index key of `token` in `field`: its per-field key, or the
+/// plain term for the combined index (`_all` / `*`).
+pub fn token_filter_key(field: &str, token: &str) -> String {
+    if is_all_field(field) {
+        token.to_string()
+    } else {
+        fields::field_term_key(field, token)
+    }
+}
+
+/// Whether a token clause's `field` names the combined index.
+pub fn is_all_field(field: &str) -> bool {
+    field == fields::ALL_FIELD || field == "*"
+}
+
+fn check_token_clause(
+    kind: &str,
+    field: &str,
+    tokens: &[String],
+    text: Option<&str>,
+) -> Result<(), String> {
+    if field.is_empty() || field.contains('\0') {
+        return Err(format!("`{kind}` needs a non-empty `field`"));
+    }
+    if text.is_some() {
+        if !tokens.is_empty() {
+            return Err(format!("`{kind}` takes one of `tokens`, `text`"));
+        }
+        return Ok(());
+    }
+    if tokens.is_empty() {
+        return Err(format!("`{kind}` needs at least one token (or `text`)"));
+    }
+    if tokens.iter().any(|t| t.is_empty()) {
+        return Err(format!("`{kind}` tokens must be non-empty strings"));
+    }
+    Ok(())
 }
 
 /// Body of a `geo_distance` clause, in Elasticsearch's shape:
@@ -795,14 +1306,137 @@ impl FilterClause {
             Self::Exists { exists } => f(&exists.field),
             Self::GeoDistance { geo_distance } => f(&geo_distance.field),
             Self::Prefix { prefix } => f(&prefix.field),
-            Self::Glob { glob } => f(&glob.field),
-            Self::MatchAll { .. } => {}
+            Self::Glob { glob }
+            | Self::Regex {
+                regex: RegexFilter(glob),
+            } => f(&glob.field),
+            // Token clauses read postings, never filter columns.
+            Self::MatchAll { .. }
+            | Self::Ids { .. }
+            | Self::ContainsTokens { .. }
+            | Self::ContainsTokenSequence { .. }
+            | Self::Spans { .. } => {}
             Self::Bool { bool } => {
                 for clause in bool.must.iter().chain(&bool.must_not).chain(&bool.should) {
                     clause.for_each_field(f);
                 }
             }
+            // The container column, under whichever prefix of the path
+            // names it, and the element leaves the query reads.
+            Self::Nested { nested } => {
+                for (container, _) in crate::nested::container_splits(&nested.path) {
+                    f(container);
+                }
+                nested.query.for_each_field(f);
+            }
         }
+    }
+
+    /// Call `f` with every field a token clause (recursively) reads from
+    /// the postings. `_all` / `*` included.
+    pub fn for_each_token_field(&self, f: &mut impl FnMut(&str)) {
+        match self {
+            Self::ContainsTokens { contains_tokens } => f(&contains_tokens.field),
+            Self::ContainsTokenSequence {
+                contains_token_sequence,
+            } => f(&contains_token_sequence.field),
+            Self::Spans { spans } => f(&spans.field),
+            Self::Bool { bool } => {
+                for clause in bool.must.iter().chain(&bool.must_not).chain(&bool.should) {
+                    clause.for_each_token_field(f);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reject a clause naming a store-only field (#727): it has no column
+    /// or postings, so it would silently match nothing.
+    pub fn check_indexed(&self, analysis: &AnalysisConfig) -> Result<(), KoshaError> {
+        if analysis.unindexed.is_empty() {
+            return Ok(());
+        }
+        let mut bad = None;
+        let mut check = |field: &str| {
+            if bad.is_none() && !analysis.is_indexed(field) {
+                bad = Some(field.to_string());
+            }
+        };
+        self.for_each_field(&mut check);
+        self.for_each_token_field(&mut check);
+        match bad {
+            Some(field) => Err(unindexed_field_error(&field)),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether this clause (recursively) holds a `contains_tokens` or
+    /// `contains_token_sequence` clause, which only a segment's postings
+    /// can answer.
+    pub fn has_token_clause(&self) -> bool {
+        match self {
+            // `ids` reads the segment's document ids, which only the
+            // segment reader has, so it takes the same path.
+            Self::ContainsTokens { .. }
+            | Self::ContainsTokenSequence { .. }
+            | Self::Spans { .. }
+            | Self::Ids { .. } => true,
+            Self::Bool { bool } => bool
+                .must
+                .iter()
+                .chain(&bool.must_not)
+                .chain(&bool.should)
+                .any(Self::has_token_clause),
+            _ => false,
+        }
+    }
+
+    /// The inverted-index keys this clause's token clauses read, for
+    /// hydrating posting blobs: each token's per-field key and its plain
+    /// term (a segment without per-field indexes answers from the combined
+    /// index). `None` when some clause expands a prefix, whose terms are
+    /// only known from each segment's dictionary.
+    pub fn token_filter_terms(&self) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        self.collect_token_terms(&mut out).then_some(out)
+    }
+
+    fn collect_token_terms(&self, out: &mut Vec<String>) -> bool {
+        let (field, tokens) = match self {
+            // Analyzed `text` has its terms only once each segment's
+            // analyzer has run.
+            Self::ContainsTokens { contains_tokens: c } => {
+                if c.last_as_prefix || c.text.is_some() {
+                    return false;
+                }
+                (&c.field, &c.tokens)
+            }
+            Self::ContainsTokenSequence {
+                contains_token_sequence: c,
+            } => {
+                if c.text.is_some() {
+                    return false;
+                }
+                (&c.field, &c.tokens)
+            }
+            Self::Spans { spans } => return spans.query.collect_terms(&spans.field, out),
+            Self::Bool { bool } => {
+                return bool
+                    .must
+                    .iter()
+                    .chain(&bool.must_not)
+                    .chain(&bool.should)
+                    .all(|c| c.collect_token_terms(out));
+            }
+            _ => return true,
+        };
+        for token in tokens {
+            out.push(token_filter_key(field, token));
+            if !is_all_field(field) {
+                out.push(token.clone());
+            }
+        }
+        true
     }
 }
 
@@ -1008,6 +1642,39 @@ impl GlobFilter {
         })
     }
 
+    /// A `regex` filter's matcher (see [`RegexFilter`]).
+    pub fn regex(
+        field: impl Into<String>,
+        pattern: impl Into<String>,
+        case_insensitive: bool,
+    ) -> Result<Self, String> {
+        let field = field.into();
+        let pattern = pattern.into();
+        if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+            return Err(format!(
+                "regex `{field}`: pattern longer than {MAX_REGEX_PATTERN_BYTES} bytes"
+            ));
+        }
+        let matcher = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(case_insensitive)
+            .size_limit(REGEX_SIZE_LIMIT)
+            .dfa_size_limit(REGEX_SIZE_LIMIT)
+            .build()
+            .map_err(|e| format!("regex `{field}`: invalid pattern {pattern:?}: {e}"))?;
+        let literal_prefix = if case_insensitive {
+            String::new()
+        } else {
+            regex_literal_prefix(&pattern)
+        };
+        Ok(Self {
+            field,
+            pattern,
+            case_insensitive,
+            matcher,
+            literal_prefix,
+        })
+    }
+
     /// Whether one value (not a list's JSON text) matches the whole glob.
     pub fn is_match(&self, value: &str) -> bool {
         self.matcher.is_match(value)
@@ -1018,6 +1685,77 @@ impl GlobFilter {
     pub fn literal_prefix(&self) -> &str {
         &self.literal_prefix
     }
+}
+
+/// A `regex` filter (#813):
+///
+/// ```json
+/// {"regex": {"path": "^src/.*\\.rs$"}}
+/// {"regex": {"title": {"value": "kosha|turbopuffer", "case_insensitive": true}}}
+/// ```
+///
+/// Rust `regex` syntax, unanchored (use `^`/`$`), so it runs in linear time:
+/// look-around and backreferences are rejected. A pattern longer than
+/// [`MAX_REGEX_PATTERN_BYTES`], or one that compiles past the size limit,
+/// is a parse error (a 400). It is evaluated like [`GlobFilter`]: each
+/// distinct dictionary value once, seeking to the literal prefix of a
+/// `^`-anchored pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegexFilter(pub GlobFilter);
+
+impl std::ops::Deref for RegexFilter {
+    type Target = GlobFilter;
+    fn deref(&self) -> &GlobFilter {
+        &self.0
+    }
+}
+
+impl Serialize for RegexFilter {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RegexFilter {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let (field, pattern, case_insensitive) =
+            parse_field_pattern(&value, "regex", "^src/.*\\.rs$")
+                .map_err(serde::de::Error::custom)?;
+        GlobFilter::regex(field, pattern, case_insensitive)
+            .map(RegexFilter)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// The longest `regex` pattern accepted.
+pub const MAX_REGEX_PATTERN_BYTES: usize = 1024;
+/// The compiled-program size limit of a `regex` filter.
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+/// The text every match of a `^`-anchored, case-sensitive regex starts
+/// with; empty when there is none to use.
+fn regex_literal_prefix(pattern: &str) -> String {
+    let Some(rest) = pattern.strip_prefix('^') else {
+        return String::new();
+    };
+    if pattern.contains('|') {
+        return String::new();
+    }
+    let mut prefix = String::new();
+    for c in rest.chars() {
+        match c {
+            // The character before a quantifier may be absent (`c+*`,
+            // `c{0}`), so it is not part of the prefix.
+            '?' | '*' | '{' | '+' => {
+                prefix.pop();
+                break;
+            }
+            '.' | '^' | '$' | '(' | ')' | '[' | ']' | '}' | '|' | '\\' => break,
+            c => prefix.push(c),
+        }
+    }
+    prefix
 }
 
 /// The longest `glob` pattern accepted.
@@ -1235,7 +1973,7 @@ impl<'de> Deserialize<'de> for FilterValue {
 }
 
 /// Clause keys `FilterClause` accepts, as reported in parse errors.
-const FILTER_CLAUSE_KEYS: [&str; 9] = [
+const FILTER_CLAUSE_KEYS: [&str; 14] = [
     "term",
     "terms",
     "range",
@@ -1245,6 +1983,11 @@ const FILTER_CLAUSE_KEYS: [&str; 9] = [
     "geo_distance",
     "prefix",
     "glob",
+    "regex",
+    "contains_tokens",
+    "contains_token_sequence",
+    "spans",
+    "nested",
 ];
 
 /// Deserialized by dispatching on the clause's single key rather than with
@@ -1323,6 +2066,7 @@ impl<'de> Deserialize<'de> for FilterClause {
             "match_all" => Ok(FilterClause::MatchAll {
                 match_all: Some(inner),
             }),
+            "ids" => Ok(FilterClause::Ids { ids: body(inner)? }),
             "exists" => {
                 // serde's derived struct visitor also takes a sequence, so
                 // `{"exists": ["tag"]}` would parse; only the object form
@@ -1345,6 +2089,62 @@ impl<'de> Deserialize<'de> for FilterClause {
                 prefix: body(inner)?,
             }),
             "glob" => Ok(FilterClause::Glob { glob: body(inner)? }),
+            "regex" => Ok(FilterClause::Regex {
+                regex: body(inner)?,
+            }),
+            "contains_tokens" => {
+                let body: ContainsTokensFilter = body(inner)?;
+                check_token_clause(
+                    "contains_tokens",
+                    &body.field,
+                    &body.tokens,
+                    body.text.as_deref(),
+                )
+                .map_err(D::Error::custom)?;
+                if body.minimum_should_match == Some(0) {
+                    return Err(D::Error::custom(
+                        "`contains_tokens` minimum_should_match must be >= 1",
+                    ));
+                }
+                Ok(FilterClause::ContainsTokens {
+                    contains_tokens: body,
+                })
+            }
+            "contains_token_sequence" => {
+                let body: ContainsTokenSequenceFilter = body(inner)?;
+                check_token_clause(
+                    "contains_token_sequence",
+                    &body.field,
+                    &body.tokens,
+                    body.text.as_deref(),
+                )
+                .map_err(D::Error::custom)?;
+                Ok(FilterClause::ContainsTokenSequence {
+                    contains_token_sequence: body,
+                })
+            }
+            "spans" => {
+                let body: SpansFilter = body(inner)?;
+                if body.field.is_empty() || body.field.contains('\0') {
+                    return Err(D::Error::custom("`spans` needs a non-empty `field`"));
+                }
+                body.query.check().map_err(D::Error::custom)?;
+                Ok(FilterClause::Spans { spans: body })
+            }
+            "nested" => {
+                let body: NestedFilter = body(inner)?;
+                if body.path.is_empty() || body.path.contains('\0') {
+                    return Err(D::Error::custom("`nested` needs a non-empty `path`"));
+                }
+                if body.query.has_token_clause() {
+                    return Err(D::Error::custom(
+                        "a `nested` query is matched against each element's values, so it \
+                         cannot hold `contains_tokens`, `contains_token_sequence`, `spans` or \
+                         `ids`",
+                    ));
+                }
+                Ok(FilterClause::Nested { nested: body })
+            }
             other => {
                 let hint = match other {
                     "filter" | "must" | "must_not" | "should" | "minimum_should_match" => {
@@ -1352,10 +2152,16 @@ impl<'de> Deserialize<'de> for FilterClause {
                          {\"bool\": {\"must\": [...]}}"
                     }
                     "match" | "match_phrase" | "wildcard" | "regexp" => {
-                        " — full-text and wildcard matching is not part of the \
-                         filter language; use the query text instead (for a \
-                         keyword prefix or path pattern, use the `prefix` or \
-                         `glob` filter clause)"
+                        " — scored full-text matching is not part of the \
+                         filter language; use the query text instead. To \
+                         filter on indexed tokens use `contains_tokens` or \
+                         `contains_token_sequence`; for a keyword prefix or \
+                         path pattern, use `prefix` or `glob`"
+                    }
+                    "span_near" | "span_term" | "span_or" | "intervals" => {
+                        " — positional queries are the `spans` clause, e.g. \
+                         {\"spans\": {\"field\": \"body\", \"query\": \
+                         {\"near\": {\"clauses\": [...], \"slop\": 2}}}}"
                     }
                     _ => "",
                 };
@@ -1438,9 +2244,32 @@ fn default_minimum_should_match() -> usize {
     1
 }
 
+/// [`FilterClause::Ids`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdsFilter {
+    pub values: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SortOrder {
     pub order: String,
+    /// Where documents without the field go: `"_first"` or `"_last"`, in
+    /// either order. Unset: before every value, so first ascending and last
+    /// descending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+}
+
+impl SortOrder {
+    /// `Some(true)` for `missing: "_first"`, `Some(false)` for `"_last"`.
+    pub fn missing_first(&self) -> Option<bool> {
+        match self.missing.as_deref() {
+            Some("_first") => Some(true),
+            Some("_last") => Some(false),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1834,7 +2663,33 @@ pub enum Aggregation {
         #[serde(skip_serializing_if = "Option::is_none")]
         aggs: Option<std::collections::HashMap<String, Aggregation>>,
     },
+    /// The elements of the object arrays at `path` of the matched
+    /// documents (#717): `doc_count` is how many there are, and `aggs`
+    /// run over them, each element counting as one document.
+    Nested {
+        nested: AggNested,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        aggs: Option<std::collections::HashMap<String, Aggregation>>,
+    },
+    /// Inside a `nested` aggregation: how many root documents the
+    /// elements (of the enclosing bucket) belong to (#717).
+    ReverseNested {
+        reverse_nested: AggReverseNested,
+    },
 }
+
+/// Body of a `nested` aggregation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggNested {
+    pub path: String,
+}
+
+/// Body of a `reverse_nested` aggregation: always back to the root
+/// document (an OpenSearch `path` to an intermediate level is refused).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggReverseNested {}
 
 /// The single-value metric aggregations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1947,8 +2802,10 @@ fn reject_unsupported_percentiles_options(body: &serde_json::Value) -> Result<()
 }
 
 /// Aggregation type keys `Aggregation` accepts, as reported in parse errors.
-const AGGREGATION_KEYS: [&str; 11] = [
+const AGGREGATION_KEYS: [&str; 13] = [
     "terms",
+    "nested",
+    "reverse_nested",
     "cardinality",
     "composite",
     "histogram",
@@ -1987,6 +2844,8 @@ impl Aggregation {
             Aggregation::Composite { .. } => "composite",
             Aggregation::Histogram { .. } => "histogram",
             Aggregation::DateHistogram { .. } => "date_histogram",
+            Aggregation::Nested { .. } => "nested",
+            Aggregation::ReverseNested { .. } => "reverse_nested",
             other => other.metric().map(|(kind, _)| kind.name()).unwrap_or(""),
         }
     }
@@ -1997,7 +2856,8 @@ impl Aggregation {
             Aggregation::Terms { aggs, .. }
             | Aggregation::Composite { aggs, .. }
             | Aggregation::Histogram { aggs, .. }
-            | Aggregation::DateHistogram { aggs, .. } => aggs.as_ref(),
+            | Aggregation::DateHistogram { aggs, .. }
+            | Aggregation::Nested { aggs, .. } => aggs.as_ref(),
             _ => None,
         }
     }
@@ -2006,7 +2866,33 @@ impl Aggregation {
     /// metric aggregations may be nested, and only under a bucket
     /// aggregation.
     pub fn validate(&self, name: &str) -> Result<(), String> {
+        self.validate_in(name, false)
+    }
+
+    /// Whether `sub` may sit directly under this aggregation: anything
+    /// under `nested`; a metric, `cardinality` or (inside a `nested`)
+    /// `reverse_nested` under a bucket aggregation.
+    fn allows_sub(&self, sub: &Aggregation, in_nested: bool) -> bool {
+        matches!(self, Aggregation::Nested { .. })
+            || sub.metric().is_some()
+            || matches!(sub, Aggregation::Cardinality { .. })
+            || (in_nested && matches!(sub, Aggregation::ReverseNested { .. }))
+    }
+
+    fn validate_in(&self, name: &str, in_nested: bool) -> Result<(), String> {
         let in_agg = |e: String| format!("in aggregation `{name}`: {e}");
+        if matches!(self, Aggregation::ReverseNested { .. }) && !in_nested {
+            return Err(format!(
+                "`reverse_nested` aggregation `{name}` can only be used inside a `nested` \
+                 aggregation"
+            ));
+        }
+        if let Aggregation::Nested { nested, .. } = self {
+            if nested.path.is_empty() || nested.path.contains('\0') {
+                return Err(in_agg("`nested` needs a non-empty `path`".into()));
+            }
+        }
+        let in_nested = in_nested || matches!(self, Aggregation::Nested { .. });
         match self {
             Aggregation::Histogram { histogram, .. } => histogram.validate().map_err(in_agg)?,
             Aggregation::DateHistogram { date_histogram, .. } => {
@@ -2017,10 +2903,10 @@ impl Aggregation {
         }
         if let Some(subs) = self.sub_aggregations() {
             for (sub_name, sub) in subs {
-                if sub.metric().is_none() {
+                if !self.allows_sub(sub, in_nested) {
                     return Err(nested_bucket_error(name, sub_name, sub.type_name()));
                 }
-                sub.validate(sub_name)?;
+                sub.validate_in(sub_name, in_nested)?;
             }
         }
         Ok(())
@@ -2028,7 +2914,13 @@ impl Aggregation {
 }
 
 /// Aggregation types that produce buckets and so may carry `aggs`.
-const BUCKET_AGGREGATION_KEYS: [&str; 4] = ["terms", "composite", "histogram", "date_histogram"];
+const BUCKET_AGGREGATION_KEYS: [&str; 5] = [
+    "terms",
+    "composite",
+    "histogram",
+    "date_histogram",
+    "nested",
+];
 
 /// Elasticsearch histogram options Kosha does not implement yet. They get
 /// a specific message instead of serde's generic unknown-field one, so a
@@ -2068,8 +2960,9 @@ fn reject_unsupported_histogram_options(
 fn nested_bucket_error(parent: &str, name: &str, kind: &str) -> String {
     format!(
         "sub-aggregation `{name}` of `{parent}` is a `{kind}` aggregation; only metric \
-         aggregations (min, max, sum, avg, value_count, percentiles) can be nested under a \
-         bucket aggregation"
+         aggregations (min, max, sum, avg, value_count, percentiles, cardinality), and \
+         `reverse_nested` inside a `nested` aggregation, can be nested under a bucket \
+         aggregation; any aggregation can be nested under `nested`"
     )
 }
 
@@ -2148,7 +3041,13 @@ impl<'de> Deserialize<'de> for Aggregation {
                 let map: std::collections::HashMap<String, Aggregation> =
                     serde_json::from_value(v).map_err(D::Error::custom)?;
                 for (name, sub) in &map {
-                    if sub.metric().is_none() {
+                    let allowed = key == "nested"
+                        || sub.metric().is_some()
+                        || matches!(
+                            sub,
+                            Aggregation::Cardinality { .. } | Aggregation::ReverseNested { .. }
+                        );
+                    if !allowed {
                         return Err(D::Error::custom(nested_bucket_error(
                             &key,
                             name,
@@ -2168,6 +3067,31 @@ impl<'de> Deserialize<'de> for Aggregation {
             "cardinality" => Ok(Aggregation::Cardinality {
                 cardinality: body(&key, inner)?,
             }),
+            "nested" => {
+                let nested: AggNested = body(&key, inner)?;
+                if nested.path.is_empty() || nested.path.contains('\0') {
+                    return Err(D::Error::custom(
+                        "`nested` aggregation needs a non-empty `path`",
+                    ));
+                }
+                Ok(Aggregation::Nested { nested, aggs: subs })
+            }
+            "reverse_nested" => {
+                if inner.get("path").is_some() {
+                    return Err(D::Error::custom(
+                        "in `reverse_nested` aggregation: `path` is not supported; it always \
+                         joins back to the root document",
+                    ));
+                }
+                let inner = if inner.is_null() {
+                    serde_json::json!({})
+                } else {
+                    inner
+                };
+                Ok(Aggregation::ReverseNested {
+                    reverse_nested: body(&key, inner)?,
+                })
+            }
             "composite" => Ok(Aggregation::Composite {
                 composite: body(&key, inner)?,
                 aggs: subs,
@@ -2473,6 +3397,31 @@ pub fn dir_error(dir: &std::path::Path, e: std::io::Error) -> std::io::Error {
     std::io::Error::new(e.kind(), format!("cannot create {}: {e}", dir.display()))
 }
 
+/// The process's observer of files and directories removed from the local
+/// segment cache (kosha-cache's evictions), set once by the one cache of
+/// directory contents that must hear of them: kosha-segment's span listing
+/// cache, which cannot see an unlink landing in the same filesystem
+/// timestamp tick as a listing it holds. Lives here because neither crate
+/// depends on the other.
+static LOCAL_REMOVAL_OBSERVER: std::sync::OnceLock<fn(&std::path::Path)> =
+    std::sync::OnceLock::new();
+
+/// Register `observer` for [`note_local_removal`]. `false` when another
+/// one is registered already (there is one by design).
+pub fn observe_local_removals(observer: fn(&std::path::Path)) -> bool {
+    LOCAL_REMOVAL_OBSERVER.set(observer).is_ok()
+}
+
+/// `path` (a file or a directory under the local cache root) was just
+/// removed. Call after the removal, whether or not it fully succeeded,
+/// and while holding no lock other threads wait on: the observer takes
+/// its own lock.
+pub fn note_local_removal(path: &std::path::Path) {
+    if let Some(observer) = LOCAL_REMOVAL_OBSERVER.get() {
+        observer(path);
+    }
+}
+
 impl StorageBackend for LocalStorage {
     fn read(&self, path: &str) -> Result<Vec<u8>, KoshaError> {
         Ok(std::fs::read(self.root.join(path))?)
@@ -2667,6 +3616,15 @@ pub struct Footer {
     /// optional), so a rollback still reads these segments.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub posting_blobs_raw: bool,
+    /// Number of `postings-*.bin` shards when the writer sized it to the
+    /// segment (`KOSHA_POSTING_SHARD_LAYOUT=sized`); `None` means the fixed
+    /// 256. A copy of the `inverted.idx` header's count, which stays the
+    /// authority: hydration never names files from this one, it only tells
+    /// a presence miss that the header is worth reading (and the cache
+    /// policy's read hints, #389, which file a query touched). Older readers
+    /// ignore it, and reject the sized TOC itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posting_blob_shards: Option<u32>,
     /// The columnar filter index directory (#244): one entry per filter
     /// column, naming the `filters-NNN.col` file that holds it, plus its
     /// per-segment stats. `Some` means the segment's filter values live in
@@ -3360,6 +4318,13 @@ fn base64_byte(text: &[u8], index: usize) -> Option<u8> {
 /// Returns `true` when the segment must be opened (possible match, or not
 /// enough bloom metadata to decide). Returns `false` only when blooms prove
 /// no document in the segment can match.
+fn unindexed_field_error(field: &str) -> KoshaError {
+    KoshaError::InvalidQuery(format!(
+        "field {field:?} is store-only (schema indexed: false): it can be returned \
+         but not searched, filtered, sorted or aggregated on"
+    ))
+}
+
 /// The stored name behind an OpenSearch sub-field reference.
 ///
 /// OpenSearch mappings give a text field an exact-match twin, addressed as
@@ -3403,6 +4368,113 @@ pub fn segment_may_match(
     filter: &FilterClause,
     blooms: Option<&HashMap<String, BloomFilter>>,
 ) -> bool {
+    segment_filter_may_match(filter, blooms, None)
+}
+
+/// [`segment_may_match`] on a footer: its blooms prune `term`/`terms`, and
+/// its columnar filter stats (`Footer::filter_columns`) prune `range`
+/// (#702), so a time-bounded log query skips segments outside the window
+/// without hydrating them.
+pub fn footer_may_match(filter: &FilterClause, footer: &Footer) -> bool {
+    let columns = footer.filter_columns.as_deref();
+    // Hydrate a segment whose evaluation rejects the filter, so pruning
+    // never turns that HTTP 400 into zero hits.
+    if columns.is_some_and(|columns| has_numeric_pattern(filter, columns)) {
+        return true;
+    }
+    segment_filter_may_match(filter, footer.filter_blooms.as_ref(), columns)
+}
+
+/// [`footer_may_match`] on column stats alone, for delete-by-query (#702).
+/// Blooms are not consulted: a segment written before blooms held list
+/// elements, or a row-format one whose `filters.bin` would reject a
+/// numeric `prefix`/`glob`, must still be opened so a delete neither
+/// misses documents nor commits past a 400. Row-format segments (no
+/// `filter_columns`) are never pruned.
+pub fn footer_stats_may_match(filter: &FilterClause, footer: &Footer) -> bool {
+    let Some(columns) = footer.filter_columns.as_deref() else {
+        return true;
+    };
+    has_numeric_pattern(filter, columns) || segment_filter_may_match(filter, None, Some(columns))
+}
+
+/// Whether `filter` holds a `prefix`/`glob` on a field with a numeric but
+/// no string column, which `kosha_segment::filter_eval::check_filter_columns`
+/// rejects.
+fn has_numeric_pattern(filter: &FilterClause, columns: &[FilterColumnMeta]) -> bool {
+    let field = match filter {
+        FilterClause::Prefix { prefix } => &prefix.field,
+        FilterClause::Glob { glob }
+        | FilterClause::Regex {
+            regex: RegexFilter(glob),
+        } => &glob.field,
+        FilterClause::Bool { bool: b } => {
+            return b
+                .must
+                .iter()
+                .chain(&b.must_not)
+                .chain(&b.should)
+                .any(|child| has_numeric_pattern(child, columns));
+        }
+        _ => return false,
+    };
+    find_column(columns, field, FilterColumnKind::String).is_none()
+        && [FilterColumnKind::Integer, FilterColumnKind::Float]
+            .into_iter()
+            .any(|kind| find_column(columns, field, kind).is_some())
+}
+
+/// The `kind` column of `field`, by exact name and then by
+/// [`base_field_name`], as `kosha_segment::filter_eval::resolve_column`.
+fn find_column<'a>(
+    columns: &'a [FilterColumnMeta],
+    field: &str,
+    kind: FilterColumnKind,
+) -> Option<&'a FilterColumnMeta> {
+    let named = |name: &str| columns.iter().find(|c| c.kind == kind && c.name == name);
+    named(field).or_else(|| {
+        let base = base_field_name(field);
+        (base.len() != field.len()).then(|| named(base)).flatten()
+    })
+}
+
+fn segment_filter_may_match(
+    filter: &FilterClause,
+    blooms: Option<&HashMap<String, BloomFilter>>,
+    columns: Option<&[FilterColumnMeta]>,
+) -> bool {
+    if let FilterClause::Range { range } = filter {
+        // Fields are OR'd by the evaluator, like `term`'s.
+        return match columns {
+            Some(columns) => {
+                range.is_empty()
+                    || range
+                        .iter()
+                        .any(|(field, bound)| range_may_match(columns, field, bound))
+            }
+            None => true, // no column stats (filters.bin segment) — cannot prune
+        };
+    }
+    if let FilterClause::Bool { bool: b } = filter {
+        for child in &b.must {
+            if !segment_filter_may_match(child, blooms, columns) {
+                return false;
+            }
+        }
+        // FilterApplier always intersects should when non-empty.
+        if !b.should.is_empty() && b.minimum_should_match > 0 {
+            let matching = b
+                .should
+                .iter()
+                .filter(|c| segment_filter_may_match(c, blooms, columns))
+                .count();
+            if matching < b.minimum_should_match {
+                return false;
+            }
+        }
+        // must_not cannot prove a segment has no matches.
+        return true;
+    }
     let Some(blooms) = blooms else {
         return true; // legacy footer — cannot prune
     };
@@ -3427,38 +4499,128 @@ pub fn segment_may_match(
                         None => values.iter().any(|v| unbloomed_field_may_match(v)),
                     })
         }
-        FilterClause::Bool { bool: b } => {
-            for child in &b.must {
-                if !segment_may_match(child, Some(blooms)) {
-                    return false;
-                }
-            }
-            // FilterApplier always intersects should when non-empty.
-            if !b.should.is_empty() && b.minimum_should_match > 0 {
-                let matching = b
-                    .should
-                    .iter()
-                    .filter(|c| segment_may_match(c, Some(blooms)))
-                    .count();
-                if matching < b.minimum_should_match {
-                    return false;
-                }
-            }
-            // must_not cannot prove a segment has no matches via bloom.
-            true
-        }
-        // A field with no bloom may still be a numeric column, so the
-        // absence of a bloom cannot prove the field is absent. A bloom
-        // answers "is this exact value present?", which says nothing about
-        // values that merely start with a prefix, so `prefix` and `glob`
-        // never prune.
-        FilterClause::Range { .. }
-        | FilterClause::MatchAll { .. }
+        // Handled above.
+        FilterClause::Range { .. } | FilterClause::Bool { .. } => true,
+        // A bloom answers "is this exact value present?", which says
+        // nothing about values that merely start with a prefix, so `prefix`
+        // and `glob` never prune.
+        FilterClause::MatchAll { .. }
+        | FilterClause::Ids { .. }
         | FilterClause::Exists { .. }
         | FilterClause::GeoDistance { .. }
         | FilterClause::Prefix { .. }
-        | FilterClause::Glob { .. } => true,
+        | FilterClause::Glob { .. }
+        | FilterClause::Regex { .. }
+        | FilterClause::ContainsTokens { .. }
+        | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Spans { .. }
+        | FilterClause::Nested { .. } => true,
     }
+}
+
+/// Whether a segment with columnar filter `columns` could hold a value of
+/// `field` inside `bound`, judged from the per-segment column stats the way
+/// `kosha_segment::filter_eval` evaluates a range: the field's integer
+/// column if it has one, else its float column, else its string column,
+/// each looked up by exact name and then by [`base_field_name`]. A bound
+/// that does not parse as the column's type is ignored, as there. Unknown
+/// stats, or a field with no column, never prune.
+fn range_may_match(columns: &[FilterColumnMeta], field: &str, bound: &RangeBound) -> bool {
+    let find = |kind| find_column(columns, field, kind);
+    if let Some(column) = find(FilterColumnKind::Integer) {
+        integer_range_may_match(&column.stats, bound)
+    } else if let Some(column) = find(FilterColumnKind::Float) {
+        float_range_may_match(&column.stats, bound)
+    } else if let Some(column) = find(FilterColumnKind::String) {
+        string_range_may_match(&column.stats, bound)
+    } else {
+        true
+    }
+}
+
+fn integer_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool {
+    let (Some(FilterStatValue::Integer(min)), Some(FilterStatValue::Integer(max))) =
+        (&stats.min, &stats.max)
+    else {
+        return true;
+    };
+    let parse = |s: &Option<String>| s.as_ref().and_then(|s| s.trim().parse::<i64>().ok());
+    let mut lo = i64::MIN;
+    let mut hi = i64::MAX;
+    if let Some(b) = parse(&bound.gte) {
+        lo = lo.max(b);
+    }
+    if let Some(b) = parse(&bound.gt) {
+        match b.checked_add(1) {
+            Some(b) => lo = lo.max(b),
+            None => return false,
+        }
+    }
+    if let Some(b) = parse(&bound.lte) {
+        hi = hi.min(b);
+    }
+    if let Some(b) = parse(&bound.lt) {
+        match b.checked_sub(1) {
+            Some(b) => hi = hi.min(b),
+            None => return false,
+        }
+    }
+    lo <= hi && *max >= lo && *min <= hi
+}
+
+fn float_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool {
+    // `min`/`max` ignore NaN and infinities, and an infinity can pass a
+    // bound.
+    if stats.non_finite {
+        return true;
+    }
+    let as_f64 = |v: &Option<FilterStatValue>| match v {
+        Some(FilterStatValue::Float(f)) => Some(*f),
+        Some(FilterStatValue::Integer(i)) => Some(*i as f64),
+        _ => None,
+    };
+    let (Some(min), Some(max)) = (as_f64(&stats.min), as_f64(&stats.max)) else {
+        return true;
+    };
+    // The footer is JSON, and serde_json's default float parsing can land
+    // an ULP off the written value; widen the bounds so a reloaded footer
+    // never prunes a segment holding its own min or max.
+    let (min, max) = (min.next_down().next_down(), max.next_up().next_up());
+    let parse = |s: &Option<String>| s.as_ref().and_then(|s| s.trim().parse::<f64>().ok());
+    !(parse(&bound.gte).is_some_and(|b| max < b)
+        || parse(&bound.gt).is_some_and(|b| max <= b)
+        || parse(&bound.lte).is_some_and(|b| min > b)
+        || parse(&bound.lt).is_some_and(|b| min >= b))
+}
+
+fn string_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool {
+    let (Some(FilterStatValue::String(min)), Some(FilterStatValue::String(max))) =
+        (&stats.min, &stats.max)
+    else {
+        return true;
+    };
+    // A list value is in range when one of its elements is (#206), and
+    // those elements are not bounded by the column's min/max. Only skip
+    // when the bounds prove no value is a list: every value's first byte
+    // lies between those of min and max, so when both fall on the same
+    // side of `[` and above ASCII whitespace (and below the lead bytes of
+    // Unicode whitespace) no value can start, even after trimming, with `[`.
+    let first = |s: &str| s.as_bytes().first().copied();
+    let list_free = match (first(min), first(max)) {
+        (Some(lo), Some(hi)) => {
+            ((b'!'..b'[').contains(&lo) && (b'!'..b'[').contains(&hi))
+                || ((b'\\'..0x80).contains(&lo) && (b'\\'..0x80).contains(&hi))
+        }
+        _ => false,
+    };
+    if !list_free {
+        return true;
+    }
+    let (min, max) = (min.as_str(), max.as_str());
+    !(bound.gte.as_deref().is_some_and(|b| max < b)
+        || bound.gt.as_deref().is_some_and(|b| max <= b)
+        || bound.lte.as_deref().is_some_and(|b| min > b)
+        || bound.lt.as_deref().is_some_and(|b| min >= b))
 }
 
 // ─── Manifest ──────────────────────────────────────────────────────────────
@@ -3468,7 +4630,14 @@ pub struct ManifestEntry {
     pub segment_id: SegmentId,
     pub doc_count: u32,
 }
+/// Highest `Manifest::min_reader_version` this binary understands (sharding v2
+/// P1-6). Any manifest whose `min_reader_version` exceeds this constant is
+/// refused on deserialization so an older binary never silently ignores new
+/// persisted manifest fields.
+pub const MANIFEST_READER_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "RawManifest")]
 pub struct Manifest {
     pub version: u64,
     pub segments: Vec<ManifestEntry>,
@@ -3509,6 +4678,12 @@ pub struct Manifest {
     /// ingest disks may have overlapping sequence numbers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_origin: Option<String>,
+    /// Per-origin WAL checkpoints (sharding v2 P2-4): maps each WAL stream
+    /// origin UUID that has ever written this namespace to the highest LSN of
+    /// that stream reflected in this manifest. Prevents stale WAL replay when
+    /// a shard moves `A -> B -> A` across pods.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub wal_checkpoints: std::collections::BTreeMap<String, u64>,
     /// Durable deletions, shared by ingest and query replicas.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tombstones: HashMap<SegmentId, std::collections::HashSet<u32>>,
@@ -3516,6 +4691,10 @@ pub struct Manifest {
     /// readable for legacy manifests and is populated in memory by readers.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub deletion_vectors: HashMap<SegmentId, deletes::DeletionVector>,
+    /// All of `deletion_vectors` in one object, written with the manifest
+    /// so a reader loads a namespace's deletes with one read (#858).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion_snapshot: Option<deletes::DeletionSnapshot>,
     /// Namespace schema (`POST /v1/namespaces/{ns}/schema`). Read by the
     /// segment writers (flush and compaction) for each field's analyzer
     /// and persisted embedding model id.
@@ -3544,6 +4723,95 @@ pub struct Manifest {
     /// namespace (and every manifest written before branching existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<branch::BranchInfo>,
+    /// Minimum binary reader version required to interpret this manifest
+    /// safely (sharding v2 P1-6). Omitted when `None`; any value greater than
+    /// [`MANIFEST_READER_VERSION`] is refused on deserialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_reader_version: Option<u32>,
+    /// In-memory per-shard manifest versions populated by
+    /// [`sharding::merge_shard_manifests`] for sharded kNN centroid planning
+    /// (sharding v2 P1-4). Never persisted.
+    #[serde(default, skip_serializing)]
+    pub shard_manifest_versions: HashMap<u32, u64>,
+    /// In-memory shared RoaringBitmap view of `tombstones` (sharding v2 P3-1).
+    /// Allows [`sharding::merge_shard_manifests_for`] to share bitmaps by `Arc`
+    /// and intersect shared-segment route masks in bitmap space without
+    /// cloning large `HashSet<u32>`s. Never persisted.
+    #[serde(skip)]
+    pub tombstone_bitmaps: HashMap<SegmentId, Arc<roaring::RoaringBitmap>>,
+}
+
+#[derive(Deserialize)]
+struct RawManifest {
+    version: u64,
+    segments: Vec<ManifestEntry>,
+    #[serde(default)]
+    segment_footers: HashMap<SegmentId, Arc<Footer>>,
+    #[serde(default)]
+    footer_crc32: HashMap<SegmentId, u32>,
+    #[serde(default)]
+    wal_checkpoint: u64,
+    #[serde(default)]
+    wal_origin: Option<String>,
+    #[serde(default)]
+    wal_checkpoints: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    tombstones: HashMap<SegmentId, std::collections::HashSet<u32>>,
+    #[serde(default)]
+    deletion_vectors: HashMap<SegmentId, deletes::DeletionVector>,
+    #[serde(default)]
+    deletion_snapshot: Option<deletes::DeletionSnapshot>,
+    #[serde(default)]
+    schema: Option<NamespaceSchema>,
+    #[serde(default)]
+    retired: Vec<gc::RetiredObject>,
+    #[serde(default)]
+    shards: Option<u32>,
+    #[serde(default)]
+    branch: Option<branch::BranchInfo>,
+    #[serde(default)]
+    min_reader_version: Option<u32>,
+    #[serde(default)]
+    shard_manifest_versions: HashMap<u32, u64>,
+}
+
+impl TryFrom<RawManifest> for Manifest {
+    type Error = String;
+
+    fn try_from(raw: RawManifest) -> Result<Self, Self::Error> {
+        if let Some(required) = raw.min_reader_version {
+            if required > MANIFEST_READER_VERSION {
+                return Err(format!(
+                    "manifest requires reader version {required}, but this binary supports up to {MANIFEST_READER_VERSION}"
+                ));
+            }
+        }
+        Ok(Self {
+            version: raw.version,
+            segments: raw.segments,
+            segment_footers: raw.segment_footers,
+            footer_crc32: raw.footer_crc32,
+            wal_checkpoint: raw.wal_checkpoint,
+            wal_origin: raw.wal_origin,
+            wal_checkpoints: raw.wal_checkpoints,
+            tombstones: raw.tombstones,
+            deletion_vectors: raw.deletion_vectors,
+            deletion_snapshot: raw.deletion_snapshot,
+            schema: raw.schema,
+            retired: raw.retired,
+            shards: raw.shards,
+            branch: raw.branch,
+            min_reader_version: raw.min_reader_version,
+            shard_manifest_versions: raw.shard_manifest_versions,
+            tombstone_bitmaps: Default::default(),
+        })
+    }
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self::empty(0)
+    }
 }
 
 impl Manifest {
@@ -3627,13 +4895,109 @@ impl Manifest {
             footer_crc32: Default::default(),
             wal_checkpoint: 0,
             wal_origin: None,
+            wal_checkpoints: Default::default(),
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             schema: None,
             retired: Default::default(),
             shards: None,
             branch: None,
+            min_reader_version: None,
+            shard_manifest_versions: Default::default(),
+            tombstone_bitmaps: Default::default(),
         }
+    }
+
+    /// Verify that this binary supports reading `self.min_reader_version`.
+    pub fn check_reader_version(&self) -> Result<(), KoshaError> {
+        if let Some(required) = self.min_reader_version {
+            if required > MANIFEST_READER_VERSION {
+                return Err(KoshaError::ControlPlane(format!(
+                    "manifest requires reader version {required}, but this binary supports up to {MANIFEST_READER_VERSION}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Highest checkpointed LSN recorded in this manifest for `origin`,
+    /// consulting both the per-origin map (`wal_checkpoints`) and the legacy
+    /// `(wal_origin, wal_checkpoint)` pair.
+    pub fn wal_checkpoint_for(&self, origin: &str) -> u64 {
+        let map_cp = self.wal_checkpoints.get(origin).copied().unwrap_or(0);
+        if self.wal_origin.as_deref() == Some(origin) {
+            map_cp.max(self.wal_checkpoint)
+        } else {
+            map_cp
+        }
+    }
+
+    /// Record that this manifest reflects `origin` through at least `lsn`.
+    /// Updates `wal_checkpoints[origin]` monotonically (never regressing a
+    /// prior checkpoint for `origin`, and never clobbering other origins) as
+    /// well as the legacy `(wal_origin, wal_checkpoint)` fields.
+    pub fn record_wal_checkpoint(&mut self, origin: impl Into<String>, lsn: u64) {
+        let origin = origin.into();
+        let next = self.wal_checkpoint_for(&origin).max(lsn);
+        // Preserve any previously recorded legacy origin before overwriting it.
+        if let Some(prev_origin) = self.wal_origin.as_ref() {
+            if prev_origin != &origin && self.wal_checkpoint > 0 {
+                let entry = self.wal_checkpoints.entry(prev_origin.clone()).or_insert(0);
+                *entry = (*entry).max(self.wal_checkpoint);
+            }
+        }
+        self.wal_checkpoints.insert(origin.clone(), next);
+        self.wal_origin = Some(origin);
+        self.wal_checkpoint = next;
+    }
+
+    /// Merge all per-origin checkpoints from `other` into `self`, taking the
+    /// maximum LSN per origin.
+    pub fn merge_wal_checkpoints(&mut self, other: &Manifest) {
+        if let Some(prev) = self.wal_origin.as_ref() {
+            if self.wal_checkpoint > 0 {
+                let entry = self.wal_checkpoints.entry(prev.clone()).or_insert(0);
+                *entry = (*entry).max(self.wal_checkpoint);
+            }
+        }
+        for (origin, &lsn) in &other.wal_checkpoints {
+            let entry = self.wal_checkpoints.entry(origin.clone()).or_insert(0);
+            *entry = (*entry).max(lsn);
+        }
+        if let Some(origin) = other.wal_origin.as_ref() {
+            if other.wal_checkpoint > 0 {
+                let entry = self.wal_checkpoints.entry(origin.clone()).or_insert(0);
+                *entry = (*entry).max(other.wal_checkpoint);
+            }
+        }
+        if let Some(origin) = self.wal_origin.as_ref() {
+            self.wal_checkpoint = self.wal_checkpoint_for(origin);
+        }
+    }
+
+    /// Populate `tombstone_bitmaps` from `tombstones` so downstream readers
+    /// and `merge_shard_manifests_for` can share bitmaps by `Arc`.
+    pub fn rebuild_tombstone_bitmaps(&mut self) {
+        self.tombstone_bitmaps.clear();
+        for (segment, ids) in &self.tombstones {
+            if !ids.is_empty() {
+                let bm: roaring::RoaringBitmap = ids.iter().copied().collect();
+                self.tombstone_bitmaps.insert(segment.clone(), Arc::new(bm));
+            }
+        }
+    }
+
+    /// Return the tombstone bitmap for `segment`, preferring the cached
+    /// `Arc<RoaringBitmap>` when present and falling back to `tombstones`.
+    pub fn tombstone_bitmap(&self, segment: &SegmentId) -> Option<Arc<roaring::RoaringBitmap>> {
+        if let Some(bm) = self.tombstone_bitmaps.get(segment) {
+            return Some(Arc::clone(bm));
+        }
+        self.tombstones
+            .get(segment)
+            .filter(|ids| !ids.is_empty())
+            .map(|ids| Arc::new(ids.iter().copied().collect()))
     }
 
     /// Semantic equality, independent of hash-map serialization order.
@@ -3724,6 +5088,83 @@ impl Manifest {
     }
 }
 
+// ─── Sparse kNN query ─────────────────────────────────────────────────────
+
+/// A sparse vector: parallel `indices` (dimension ids) and `values`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SparseVector {
+    pub indices: Vec<u32>,
+    pub values: Vec<f32>,
+}
+
+impl SparseVector {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.indices.len() != self.values.len() {
+            return Err(format!(
+                "sparse vector has {} indices and {} values",
+                self.indices.len(),
+                self.values.len()
+            ));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.indices.len());
+        if let Some(dup) = self.indices.iter().find(|i| !seen.insert(**i)) {
+            return Err(format!("sparse vector repeats index {dup}"));
+        }
+        if self.values.iter().any(|v| !v.is_finite()) {
+            return Err("sparse vector values must be finite".into());
+        }
+        Ok(())
+    }
+
+    /// Dot product with `other`.
+    pub fn dot(&self, other: &SparseVector) -> f64 {
+        let lookup: std::collections::HashMap<u32, f32> = other
+            .indices
+            .iter()
+            .copied()
+            .zip(other.values.iter().copied())
+            .collect();
+        self.indices
+            .iter()
+            .zip(&self.values)
+            .filter_map(|(i, v)| lookup.get(i).map(|w| f64::from(*v) * f64::from(*w)))
+            .sum()
+    }
+}
+
+/// `sparse_knn` (G07, #806): the `k` documents whose `field` sparse vector
+/// has the highest dot product with `vector`, scored exactly. Only
+/// documents sharing a dimension with the query are candidates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SparseKnnQuery {
+    pub field: String,
+    #[serde(flatten)]
+    pub vector: SparseVector,
+    #[serde(default = "default_sparse_k")]
+    pub k: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<FilterClause>,
+}
+
+fn default_sparse_k() -> usize {
+    10
+}
+
+impl SparseKnnQuery {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.field.is_empty() {
+            return Err("sparse_knn.field is required".into());
+        }
+        if self.vector.indices.is_empty() {
+            return Err("sparse_knn needs at least one index".into());
+        }
+        if self.k == 0 || self.k > 10_000 {
+            return Err("sparse_knn.k must be in 1..=10000".into());
+        }
+        self.vector.validate()
+    }
+}
+
 // ─── kNN query ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3731,7 +5172,7 @@ pub struct KnnQuery {
     pub field: String,
     /// The query vector for single-vector kNN. Empty (and omitted) for a
     /// late-interaction query that sends `vectors` instead.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vector")]
     pub vector: Vec<f32>,
     #[serde(default = "default_knn_k")]
     pub k: usize,
@@ -3761,6 +5202,11 @@ pub struct KnnQuery {
     /// contributes no kNN hits and is counted in `knn_degraded_segments`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_model: Option<String>,
+    /// Score every document the filters let through exactly instead of
+    /// probing the ANN index: the ground truth `_debug/recall` (#805)
+    /// compares against. Costs a full scan of the vector column.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
 }
 
 /// `knn.scoring`.
@@ -3773,14 +5219,23 @@ pub enum KnnScoring {
     /// of token vectors, and the score is the sum over query tokens of the
     /// best cosine similarity against any of the document's tokens.
     LateInteraction,
+    /// Squared Euclidean distance on the raw vectors (#815): candidates
+    /// come from the cosine index and are rescored exactly from
+    /// `doc_vectors.bin`, `_score = 1 / (1 + d²)`.
+    EuclideanSquared,
 }
 
 impl KnnQuery {
+    /// Whether this query is ranked by Euclidean distance (#815).
+    pub fn is_euclidean(&self) -> bool {
+        self.scoring == Some(KnnScoring::EuclideanSquared)
+    }
+
     /// Whether this query is scored with late interaction (MaxSim).
     pub fn is_late_interaction(&self) -> bool {
         match self.scoring {
             Some(KnnScoring::LateInteraction) => true,
-            Some(KnnScoring::Cosine) => false,
+            Some(KnnScoring::Cosine | KnnScoring::EuclideanSquared) => false,
             None => self.vectors.is_some(),
         }
     }
@@ -3813,11 +5268,18 @@ impl KnnQuery {
         if self.vectors.is_some() && !self.vector.is_empty() {
             return Err("knn takes either vector or vectors, not both".into());
         }
-        if self.scoring == Some(KnnScoring::Cosine) && self.vectors.is_some() {
+        if matches!(
+            self.scoring,
+            Some(KnnScoring::Cosine | KnnScoring::EuclideanSquared)
+        ) && self.vectors.is_some()
+        {
             return Err(
                 "knn.vectors is a bag of token vectors and needs scoring \"late_interaction\""
                     .into(),
             );
+        }
+        if self.exact && self.is_late_interaction() {
+            return Err("knn.exact is not supported with late_interaction scoring".into());
         }
         if !self.is_late_interaction() {
             // `vector` used to be a required field; it may be omitted now
@@ -3843,6 +5305,66 @@ impl KnnQuery {
         Ok(())
     }
 }
+/// Decodes a base64 vector (#822): standard-alphabet base64 of
+/// little-endian `f32`s. Rejects a length that is not a multiple of 4
+/// bytes and NaN or infinite components.
+pub fn decode_base64_vector(encoded: &str) -> Result<Vec<f32>, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|e| format!("invalid base64 vector: {e}"))?;
+    if bytes.len() % 4 != 0 {
+        return Err(format!(
+            "base64 vector is {} bytes; expected a multiple of 4 (little-endian f32)",
+            bytes.len()
+        ));
+    }
+    let vector: Vec<f32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    if vector.iter().any(|x| !x.is_finite()) {
+        return Err("base64 vector has a NaN or infinite component".into());
+    }
+    Ok(vector)
+}
+
+/// Encodes a vector as base64 little-endian `f32`s (#822).
+pub fn encode_base64_vector(vector: &[f32]) -> String {
+    use base64::Engine as _;
+    let bytes: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Rewrites a base64 `vector` field value to the JSON array form stored
+/// everywhere else; an array value is left untouched.
+pub fn normalize_vector_value(value: &mut String) -> Result<(), String> {
+    if value.trim_start().starts_with('[') {
+        return Ok(());
+    }
+    let vector = decode_base64_vector(value)?;
+    *value = serde_json::to_string(&vector).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn deserialize_vector<'de, D>(deserializer: D) -> Result<Vec<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Floats(Vec<f32>),
+        Base64(String),
+    }
+    match Wire::deserialize(deserializer)? {
+        Wire::Floats(v) => Ok(v),
+        Wire::Base64(s) => decode_base64_vector(&s).map_err(serde::de::Error::custom),
+    }
+}
+
 fn default_knn_k() -> usize {
     10
 }
@@ -3896,6 +5418,8 @@ pub struct SearchQuery {
     pub match_phrase: Option<MatchPhraseQuery>,
     #[serde(default)]
     pub knn: Option<KnnQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_knn: Option<SparseKnnQuery>,
     /// `None` (default) defers to the engine-wide `KOSHA_EXACT_TOTAL_HITS`
     /// setting (itself `false` unless set) — `total_hits` is capped at
     /// `total_hits_cap` and reported with `relation: "gte"` once exceeded,
@@ -4009,6 +5533,138 @@ pub struct SearchQuery {
 pub enum RankBy {
     Modifiers(RankBySpec),
     Fusion(RrfRankBy),
+    Composite(CompositeRankBy),
+}
+
+/// Composite lexical ranking (#728): a document's score is the `sum` or
+/// `max` of its clauses' scores — per-field BM25 clauses, each with its own
+/// field and query, and constant-score filters. The candidates are the
+/// documents any clause matches; the request's `filter` still applies.
+/// turbopuffer's `rank_by: ["Sum", [["title", "BM25", "q"], ...]]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompositeRankBy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum: Option<Vec<RankClause>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<Vec<RankClause>>,
+}
+
+/// How a [`CompositeRankBy`] combines its clauses' scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RankCombine {
+    Sum,
+    Max,
+}
+
+/// One clause of a [`CompositeRankBy`]: exactly one of `bm25` / `filter`,
+/// times `weight` (default 1). A filter clause scores `weight` for every
+/// document it matches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RankClause {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bm25: Option<Bm25RankClause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<FilterClause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<f64>,
+}
+
+/// BM25 of `query` (analyzed with the field's analyzer, terms OR-ed) over
+/// one field's own postings and statistics. `_all` reads the combined
+/// index.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bm25RankClause {
+    pub field: String,
+    pub query: String,
+}
+
+/// At most this many clauses in one composite `rank_by`.
+pub const MAX_RANK_CLAUSES: usize = 64;
+
+impl RankClause {
+    pub fn weight(&self) -> f64 {
+        self.weight.unwrap_or(1.0)
+    }
+}
+
+impl CompositeRankBy {
+    /// How the clauses combine, and the clauses. Call after
+    /// [`Self::validate`]: an invalid spec reads as an empty `sum`.
+    pub fn parts(&self) -> (RankCombine, &[RankClause]) {
+        match (&self.sum, &self.max) {
+            (Some(sum), None) => (RankCombine::Sum, sum),
+            (None, Some(max)) => (RankCombine::Max, max),
+            _ => (RankCombine::Sum, &[]),
+        }
+    }
+
+    /// The BM25 clauses, in order.
+    pub fn bm25_clauses(&self) -> impl Iterator<Item = (&Bm25RankClause, f64)> {
+        self.parts()
+            .1
+            .iter()
+            .filter_map(|c| c.bm25.as_ref().map(|b| (b, c.weight())))
+    }
+
+    /// The filter clauses, in order.
+    pub fn filter_clauses(&self) -> impl Iterator<Item = (&FilterClause, f64)> {
+        self.parts()
+            .1
+            .iter()
+            .filter_map(|c| c.filter.as_ref().map(|f| (f, c.weight())))
+    }
+
+    /// Whether every clause is BM25 (the clauses can then be pruned with
+    /// block-max bounds instead of scoring every candidate).
+    pub fn all_bm25(&self) -> bool {
+        self.parts().1.iter().all(|c| c.bm25.is_some())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let clauses = match (&self.sum, &self.max) {
+            (Some(c), None) | (None, Some(c)) => c,
+            _ => return Err("rank_by needs exactly one of sum, max".into()),
+        };
+        if clauses.is_empty() || clauses.len() > MAX_RANK_CLAUSES {
+            return Err(format!(
+                "rank_by sum/max takes 1..={MAX_RANK_CLAUSES} clauses, got {}",
+                clauses.len()
+            ));
+        }
+        for (i, clause) in clauses.iter().enumerate() {
+            if clause.bm25.is_some() == clause.filter.is_some() {
+                return Err(format!(
+                    "rank_by clause {i}: needs exactly one of bm25, filter"
+                ));
+            }
+            // A filter clause may weigh 0: it only adds candidates (#715).
+            let weight = clause.weight();
+            let floor_ok = if clause.filter.is_some() {
+                weight >= 0.0
+            } else {
+                weight > 0.0
+            };
+            if !weight.is_finite() || !floor_ok {
+                return Err(format!(
+                    "rank_by clause {i}: weight must be > 0 (>= 0 for a filter)"
+                ));
+            }
+            if let Some(ref bm25) = clause.bm25 {
+                let field = bm25.field.trim();
+                if field.is_empty() || field.contains('^') || (field.contains('*') && field != "*")
+                {
+                    return Err(format!(
+                        "rank_by clause {i}: bm25.field must name one field, got {:?}",
+                        bm25.field
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4194,14 +5850,22 @@ impl SearchQuery {
     pub fn score_modifiers(&self) -> Option<&RankBySpec> {
         match self.rank_by.as_ref()? {
             RankBy::Modifiers(spec) => Some(spec),
-            RankBy::Fusion(_) => None,
+            _ => None,
+        }
+    }
+
+    /// The composite lexical ranking (#728), when `rank_by` is one.
+    pub fn composite_rank(&self) -> Option<&CompositeRankBy> {
+        match self.rank_by.as_ref()? {
+            RankBy::Composite(spec) => Some(spec),
+            _ => None,
         }
     }
 
     pub fn multi_rrf(&self) -> Option<&MultiRrfSpec> {
         match self.rank_by.as_ref()? {
             RankBy::Fusion(spec) => Some(&spec.rrf),
-            RankBy::Modifiers(_) => None,
+            _ => None,
         }
     }
 
@@ -4316,6 +5980,28 @@ impl SearchQuery {
         self.bm25_params
             .validate()
             .map_err(KoshaError::InvalidQuery)?;
+        if let Some(sparse) = &self.sparse_knn {
+            sparse.validate().map_err(KoshaError::InvalidQuery)?;
+            if self.knn.is_some() || !self.query_text.trim().is_empty() {
+                return Err(KoshaError::InvalidQuery(
+                    "sparse_knn cannot be combined with knn or query_text".into(),
+                ));
+            }
+            let unsupported = [
+                ("search_after", self.search_after.is_some()),
+                ("sort", !self.sort.is_empty()),
+                ("aggs", !self.aggs.is_empty()),
+                ("highlight", self.highlight.is_some()),
+                ("collapse", self.collapse.is_some()),
+                ("limit_per", self.limit_per.is_some()),
+                ("rank_by", self.score_modifiers().is_some()),
+            ];
+            if let Some((name, _)) = unsupported.iter().find(|(_, set)| *set) {
+                return Err(KoshaError::InvalidQuery(format!(
+                    "sparse_knn does not support {name}; page with from/max_results"
+                )));
+            }
+        }
         if let Some(rrf) = self.multi_rrf() {
             self.validate_multi_rrf(rrf)?;
         }
@@ -4351,6 +6037,26 @@ impl SearchQuery {
                         "match_phrase field {name:?}: boosts and field patterns are not supported"
                     )));
                 }
+            }
+        }
+        if let Some(composite) = self.composite_rank() {
+            composite.validate().map_err(KoshaError::InvalidQuery)?;
+            if self.has_lexical_query_besides_rank()
+                || !self.fields.is_empty()
+                || self.knn.is_some()
+            {
+                return Err(KoshaError::InvalidQuery(
+                    "rank_by sum/max is the lexical query: it cannot be combined with \
+                     query_text, fields, wildcard, match_phrase, fuzzy or knn"
+                        .into(),
+                ));
+            }
+            if !sort_is_by_score(&self.sort) {
+                return Err(KoshaError::InvalidQuery(
+                    "rank_by sum/max ranks by its score; it cannot be combined with a \
+                     sort other than [_score desc] / [_score desc, _id asc]"
+                        .into(),
+                ));
             }
         }
         if let Some(ref limit) = self.limit_per {
@@ -4595,7 +6301,7 @@ impl SearchQuery {
             }
         }
         if let Some(ref mut excludes) = first.source_excludes {
-            excludes.retain(|f| f != &rerank.field);
+            excludes.retain(|f| !field_pattern_matches(f, &rerank.field));
         }
         Some(first)
     }
@@ -4603,6 +6309,14 @@ impl SearchQuery {
     /// True when the request has a lexical retriever: query text, a
     /// wildcard or a phrase. A filter alone is not one.
     pub fn has_lexical_query(&self) -> bool {
+        !self.query_text.trim().is_empty()
+            || self.wildcard.is_some()
+            || self.match_phrase.is_some()
+            || self.fuzzy.is_some()
+            || self.composite_rank().is_some()
+    }
+
+    fn has_lexical_query_besides_rank(&self) -> bool {
         !self.query_text.trim().is_empty()
             || self.wildcard.is_some()
             || self.match_phrase.is_some()
@@ -4649,17 +6363,19 @@ impl SearchQuery {
     }
 
     /// True when the vector leg is the only thing that can produce a hit:
-    /// no query text, wildcard, phrase or top-level filter.
+    /// `knn` with no lexical query (query text, wildcard, phrase, fuzzy).
+    ///
+    /// A top-level filter does not change that. It is a restriction, not a
+    /// retriever ([`Self::has_lexical_query`]): it scopes the vector list
+    /// exactly as `knn.filter` does, so `knn` plus a top-level filter and no
+    /// lexical query returns the same neighbours, scores, `total_hits` and
+    /// aggregations as the same filter in `knn.filter`.
     pub fn is_pure_knn(&self) -> bool {
-        self.knn.is_some()
-            && self.query_text.trim().is_empty()
-            && self.wildcard.is_none()
-            && self.match_phrase.is_none()
-            && self.fuzzy.is_none()
-            && self.filter.is_none()
+        self.knn.is_some() && !self.has_lexical_query()
     }
 
-    /// Whether a segment with these filter blooms could contribute a hit.
+    /// Whether a segment with this footer could contribute a hit, judged
+    /// from its filter blooms and column stats ([`footer_may_match`]).
     ///
     /// The top-level filter always applies. `knn.filter` only rules a
     /// segment out when the vector leg is the sole source of hits; next to
@@ -4669,15 +6385,29 @@ impl SearchQuery {
     /// Segment pruning is decided twice per request, once when choosing
     /// what to fetch from S3 and once when scoring. Both ask this, so they
     /// cannot disagree about which segments are in play.
-    pub fn segment_may_match_filters(&self, blooms: Option<&HashMap<String, BloomFilter>>) -> bool {
+    pub fn segment_may_match_filters(&self, footer: &Footer) -> bool {
+        self.filters_may_match(|filter| footer_may_match(filter, footer))
+    }
+
+    /// Whether [`Self::segment_may_match_filters`] rules this footer's
+    /// segment out only through its column stats on a `range` (#702): its
+    /// filter blooms alone would have kept it.
+    pub fn segment_pruned_by_range(&self, footer: &Footer) -> bool {
+        !self.segment_may_match_filters(footer)
+            && self.filters_may_match(|filter| {
+                segment_may_match(filter, footer.filter_blooms.as_ref())
+            })
+    }
+
+    fn filters_may_match(&self, may_match: impl Fn(&FilterClause) -> bool) -> bool {
         if let Some(ref filter) = self.filter {
-            if !segment_may_match(filter, blooms) {
+            if !may_match(filter) {
                 return false;
             }
         }
         if self.is_pure_knn() {
             if let Some(filter) = self.knn.as_ref().and_then(|knn| knn.filter.as_ref()) {
-                if !segment_may_match(filter, blooms) {
+                if !may_match(filter) {
                     return false;
                 }
             }
@@ -4700,7 +6430,11 @@ impl SearchQuery {
             || self.collapse.is_some()
             || self.limit_per.is_some()
             || self.score_modifiers().is_some()
+            || self
+                .composite_rank()
+                .is_some_and(|c| c.filter_clauses().next().is_some())
             || self.knn.as_ref().is_some_and(|k| k.filter.is_some())
+            || self.sparse_knn.is_some()
             || !self.aggs.is_empty()
             || self.sort.iter().any(|spec| {
                 spec.fields
@@ -4730,6 +6464,18 @@ impl SearchQuery {
         }
         if let Some(filter) = self.knn.as_ref().and_then(|k| k.filter.as_ref()) {
             filter.for_each_field(&mut add);
+        }
+        // `sparse_knn` finds its candidates in the field's dimension terms.
+        if let Some(sparse) = &self.sparse_knn {
+            add(&sparse.field);
+            if let Some(filter) = &sparse.filter {
+                filter.for_each_field(&mut add);
+            }
+        }
+        if let Some(composite) = self.composite_rank() {
+            for (filter, _) in composite.filter_clauses() {
+                filter.for_each_field(&mut add);
+            }
         }
         if let Some(collapse) = &self.collapse {
             add(&collapse.field);
@@ -4769,6 +6515,13 @@ impl SearchQuery {
                 }
                 Aggregation::Histogram { histogram, .. } => add(&histogram.field),
                 Aggregation::DateHistogram { date_histogram, .. } => add(&date_histogram.field),
+                // The containers the elements are read from; the
+                // sub-aggregations read the elements, not columns.
+                Aggregation::Nested { nested, .. } => {
+                    for (container, _) in nested::container_splits(&nested.path) {
+                        add(container);
+                    }
+                }
                 _ => {
                     if let Some((_, field)) = agg.metric() {
                         add(field);
@@ -4779,16 +6532,111 @@ impl SearchQuery {
         out
     }
 
+    /// Reject a query that filters, sorts, aggregates or searches on a
+    /// store-only field (#727): `indexed: false` fields have no postings,
+    /// column or vector index, so it would quietly return nothing. An
+    /// `Err` is a client error (HTTP 400).
+    pub fn check_indexed(&self, analysis: &AnalysisConfig) -> Result<(), KoshaError> {
+        if analysis.unindexed.is_empty() {
+            return Ok(());
+        }
+        let mut names: Vec<String> = self.filter_column_fields().into_iter().collect();
+        let mut add = |field: &str| names.push(field.to_string());
+        for filter in self
+            .filter
+            .iter()
+            .chain(self.knn.as_ref().and_then(|k| k.filter.as_ref()))
+        {
+            filter.for_each_token_field(&mut add);
+        }
+        if let Ok(boosts) = fields::parse_field_boosts(&self.fields) {
+            boosts.iter().for_each(|b| add(&b.field));
+        }
+        if let Some(ref phrase) = self.match_phrase {
+            phrase.fields.iter().for_each(|f| add(f));
+            add(&phrase.field);
+        }
+        if let Some(ref wildcard) = self.wildcard {
+            add(&wildcard.field);
+        }
+        if let Some(ref fuzzy) = self.fuzzy {
+            add(&fuzzy.field);
+        }
+        if let Some(ref knn) = self.knn {
+            add(&knn.field);
+        }
+        if let Some(composite) = self.composite_rank() {
+            for (bm25, _) in composite.bm25_clauses() {
+                add(&bm25.field);
+            }
+            for (filter, _) in composite.filter_clauses() {
+                filter.for_each_token_field(&mut add);
+            }
+        }
+        if let Some(field) = names
+            .iter()
+            .find(|name| !name.is_empty() && !analysis.is_indexed(name))
+        {
+            return Err(unindexed_field_error(field));
+        }
+        if let Some(subqueries) = self.rrf_subqueries() {
+            for subquery in subqueries {
+                subquery.check_indexed(analysis)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether `field` should be returned with a hit, per
     /// `source_includes` / `source_excludes`.
+    /// A pattern may use `*` for any run of characters, as OpenSearch
+    /// `_source` filters do.
     pub fn returns_field(&self, field: &str) -> bool {
         self.source_includes
             .as_ref()
-            .is_none_or(|wanted| wanted.iter().any(|f| f == field))
+            .is_none_or(|wanted| wanted.iter().any(|p| field_pattern_matches(p, field)))
             && !self
                 .source_excludes
                 .as_ref()
-                .is_some_and(|unwanted| unwanted.iter().any(|f| f == field))
+                .is_some_and(|unwanted| unwanted.iter().any(|p| field_pattern_matches(p, field)))
+    }
+}
+
+/// Whether `field` matches a `_source` pattern, where `*` matches any run
+/// of characters.
+pub fn field_pattern_matches(pattern: &str, field: &str) -> bool {
+    let Some((first, rest)) = pattern.split_once('*') else {
+        return pattern == field;
+    };
+    let Some(mut tail) = field.strip_prefix(first) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = rest.split('*').collect();
+    let last = parts.pop().unwrap_or("");
+    for part in parts {
+        match tail.find(part) {
+            Some(at) => tail = &tail[at + part.len()..],
+            None => return false,
+        }
+    }
+    tail.len() >= last.len() && tail.ends_with(last)
+}
+
+#[cfg(test)]
+mod field_pattern_tests {
+    use super::field_pattern_matches as m;
+
+    #[test]
+    fn source_patterns_match_wildcards() {
+        assert!(m("title", "title"));
+        assert!(!m("title", "title.keyword"));
+        assert!(m("meta.*", "meta.author"));
+        assert!(!m("meta.*", "metadata"));
+        assert!(m("*_at", "created_at"));
+        assert!(m("a*b*c", "aXbYc"));
+        assert!(!m("a*b*c", "aXcYb"));
+        assert!(!m("ab*ba", "aba"));
+        assert!(m("*", "anything"));
     }
 }
 
@@ -4925,11 +6773,121 @@ pub struct SearchResult {
 pub struct IndexRequest {
     pub namespace: NamespaceId,
     pub documents: Vec<Document>,
+    /// Write each document only if this holds against the latest committed
+    /// version of it (#729); failing documents are skipped and reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<WriteCondition>,
+    /// Skip the unindexed-backlog 429 (#819) for bulk loaders that accept
+    /// eventual consistency; body-size and storage limits still apply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_backpressure: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexResponse {
     pub indexed_count: usize,
     pub namespace: NamespaceId,
+    /// Per document, in request order, when the request had a `condition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub results: Option<Vec<WriteItemResult>>,
+}
+
+/// One document's outcome under a conditional write (#729).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteItemResult {
+    pub id: String,
+    /// `applied` or `skipped` (the condition did not hold).
+    pub status: String,
+}
+
+/// A conditional write (#729): `{"field": "version", "op": "lt", "ref":
+/// "new"}` writes a document when its latest committed version's `field`
+/// is `op` the incoming document's (`lt`: strictly older), and
+/// `{"not_exists": true}` only when no live document has its id. A
+/// document with no live version is always written under a comparison;
+/// one whose stored or incoming value is missing is skipped. Values
+/// compare as numbers when both parse as numbers, else as strings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteCondition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<ConditionOp>,
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_exists: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConditionOp {
+    Lt,
+    Lte,
+    Eq,
+}
+
+impl WriteCondition {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.not_exists {
+            if self.field.is_some() || self.op.is_some() || self.reference.is_some() {
+                return Err("condition: not_exists takes no field, op or ref".into());
+            }
+            return Ok(());
+        }
+        if self.field.as_deref().is_none_or(|f| f.trim().is_empty()) || self.op.is_none() {
+            return Err(
+                "condition needs {\"field\", \"op\": lt|lte|eq, \"ref\": \"new\"} or \
+                 {\"not_exists\": true}"
+                    .into(),
+            );
+        }
+        match self.reference.as_deref() {
+            None | Some("new") => Ok(()),
+            Some(other) => Err(format!("condition: ref must be \"new\", got {other:?}")),
+        }
+    }
+
+    /// Whether `new` may be written over `existing`, the latest committed
+    /// fields of its id (`None`: no live document).
+    pub fn holds(&self, existing: Option<&[Field]>, new: &[Field]) -> bool {
+        let Some(existing) = existing else {
+            return true;
+        };
+        if self.not_exists {
+            return false;
+        }
+        let (Some(field), Some(op)) = (self.field.as_deref(), self.op) else {
+            return false;
+        };
+        let value = |fields: &[Field]| {
+            fields
+                .iter()
+                .rev()
+                .find(|f| f.name == field)
+                .map(|f| f.value.clone())
+        };
+        let (Some(old), Some(new)) = (value(existing), value(new)) else {
+            return false;
+        };
+        // Integers exactly (nanosecond versions do not fit an f64's 53
+        // bits), then other numbers, then text.
+        let (a, b) = (old.trim(), new.trim());
+        let order = match (a.parse::<i128>(), b.parse::<i128>()) {
+            (Ok(a), Ok(b)) => Some(a.cmp(&b)),
+            _ => match (a.parse::<f64>(), b.parse::<f64>()) {
+                (Ok(a), Ok(b)) => a.partial_cmp(&b),
+                _ => Some(old.cmp(&new)),
+            },
+        };
+        use std::cmp::Ordering::{Equal, Less};
+        matches!(
+            (op, order),
+            (ConditionOp::Lt, Some(Less))
+                | (ConditionOp::Lte, Some(Less | Equal))
+                | (ConditionOp::Eq, Some(Equal))
+        )
+    }
 }
 
 // ─── Errors ────────────────────────────────────────────────────────────────
@@ -4984,6 +6942,25 @@ pub enum KoshaError {
         /// The lease's current token (0: unknown).
         current: u64,
     },
+    /// The object store failed transiently: a 5xx or throttling answer
+    /// (`503 SlowDown`, `500 InternalError`), a timeout, or a connection
+    /// that failed or dropped mid-body — after the SDK's own retries.
+    /// Classified where the S3 SDK error is still typed
+    /// (`s3_storage::s3_error`), never from message text. The identical
+    /// request may succeed later: maps to HTTP 503 `unavailable` with
+    /// `details.reason: "object_store"`, `retryable: true` and
+    /// `Retry-After`. A permanent store answer (403, 400, a missing key)
+    /// stays [`KoshaError::NotFound`] or [`KoshaError::Io`].
+    StorageUnavailable {
+        message: String,
+        /// Whether the failed request may have taken effect in the store:
+        /// a put that timed out, lost its connection mid-request or got a
+        /// 5xx other than 503 after sending its body. `false` when the
+        /// store refused it before acting (429, `503 SlowDown`, throttling
+        /// codes) or it was never sent. Write routes report it as
+        /// `details.outcome` (`not_applied` / `unknown`).
+        maybe_applied: bool,
+    },
 }
 
 impl std::fmt::Display for KoshaError {
@@ -5006,10 +6983,50 @@ impl std::fmt::Display for KoshaError {
             Self::Fenced { namespace, token, current } => write!(f,
                 "writer fenced for {}: presented fencing token {token}, current token {current}; \
                  another writer owns this namespace", namespace.0),
+            Self::StorageUnavailable { message, .. } => {
+                write!(f, "object store unavailable: {message}")
+            }
         }
     }
 }
 impl std::error::Error for KoshaError {}
+
+impl KoshaError {
+    /// A transient object-store failure ([`KoshaError::StorageUnavailable`]).
+    pub fn storage_unavailable(message: impl Into<String>, maybe_applied: bool) -> Self {
+        Self::StorageUnavailable {
+            message: message.into(),
+            maybe_applied,
+        }
+    }
+
+    /// This error from a write whose records were already durable in the
+    /// WAL when it happened: a transient object-store failure says the
+    /// write may have taken effect (`maybe_applied`), whatever the failed
+    /// request itself did. Any other error is unchanged.
+    pub fn after_durable(self) -> Self {
+        match self {
+            Self::StorageUnavailable { message, .. } => Self::storage_unavailable(message, true),
+            other => other,
+        }
+    }
+
+    /// An equal error for one more waiter on a shared failure
+    /// (`KoshaError` is not `Clone`): an I/O error keeps its kind, a
+    /// transient object-store failure stays
+    /// [`KoshaError::StorageUnavailable`] with its outcome, anything else
+    /// becomes an I/O error carrying its text.
+    pub fn replica(&self) -> Self {
+        match self {
+            Self::StorageUnavailable {
+                message,
+                maybe_applied,
+            } => Self::storage_unavailable(message.clone(), *maybe_applied),
+            Self::Io(io) => std::io::Error::new(io.kind(), io.to_string()).into(),
+            other => std::io::Error::other(other.to_string()).into(),
+        }
+    }
+}
 impl From<std::io::Error> for KoshaError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
@@ -5414,6 +7431,26 @@ mod filter_clause_parsing {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conditions_compare_large_integer_versions_exactly() {
+        let lt = WriteCondition {
+            field: Some("v".into()),
+            op: Some(ConditionOp::Lt),
+            reference: None,
+            not_exists: false,
+        };
+        let eq = WriteCondition {
+            op: Some(ConditionOp::Eq),
+            ..lt.clone()
+        };
+        let old = [Field::integer("v", 1_700_000_000_000_000_000)];
+        let newer = [Field::integer("v", 1_700_000_000_000_000_001)];
+        assert!(lt.holds(Some(&old), &newer));
+        assert!(!lt.holds(Some(&newer), &old));
+        assert!(!eq.holds(Some(&old), &newer));
+        assert!(eq.holds(Some(&old), &old));
+    }
+
     use super::*;
 
     fn highlight(json: serde_json::Value) -> Result<HighlightConfig, String> {
@@ -5620,6 +7657,7 @@ mod tests {
             text_filter_ignore_above: Some(256),
             doc_vectors: false,
             posting_blobs_raw: false,
+            posting_blob_shards: None,
             filter_columns: None,
             analysis: None,
             field_index: None,
@@ -5644,12 +7682,15 @@ mod tests {
             footer_crc32: Default::default(),
             wal_checkpoint: 0,
             wal_origin: None,
+            wal_checkpoints: Default::default(),
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
+            deletion_snapshot: None,
             branch: None,
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         }
     }
 
@@ -5669,6 +7710,34 @@ mod tests {
         assert!(
             back.same_contents(&m),
             "footers must not affect CAS idempotency checks"
+        );
+    }
+
+    #[test]
+    fn manifest_with_newer_min_reader_is_refused() {
+        let m = manifest_with(&["s1"]);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(!json.contains("min_reader_version"), "omitted when None");
+
+        let supported = serde_json::json!({
+            "version": 1,
+            "segments": [],
+            "min_reader_version": MANIFEST_READER_VERSION,
+        });
+        let parsed: Manifest = serde_json::from_value(supported).unwrap();
+        assert_eq!(parsed.min_reader_version, Some(MANIFEST_READER_VERSION));
+        parsed.check_reader_version().unwrap();
+
+        let newer = serde_json::json!({
+            "version": 1,
+            "segments": [],
+            "min_reader_version": MANIFEST_READER_VERSION + 1,
+        });
+        let err = serde_json::from_value::<Manifest>(newer).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("reader version"),
+            "expected reader version error, got: {msg}"
         );
     }
 
@@ -5808,6 +7877,238 @@ mod tests {
             segment_may_contain_terms(&missing, TermBloomMode::And, None),
             "legacy footer never pruned"
         );
+    }
+
+    fn range_footer(columns: Vec<(&str, FilterColumnKind, FilterColumnStats)>) -> Footer {
+        let mut footer: Footer = serde_json::from_value(serde_json::json!({
+            "segment_id": "s", "doc_count": 1, "total_field_length": 0,
+            "avg_field_length": 0.0, "bm25_params": {"k1": 1.2, "b": 0.75},
+            "created_at": ""}))
+        .unwrap();
+        footer.filter_blooms = Some(HashMap::new());
+        footer.filter_columns = Some(
+            columns
+                .into_iter()
+                .enumerate()
+                .map(|(id, (name, kind, stats))| FilterColumnMeta {
+                    name: name.into(),
+                    kind,
+                    id: id as u32,
+                    bytes: 0,
+                    stats,
+                })
+                .collect(),
+        );
+        footer
+    }
+
+    fn bounds(min: FilterStatValue, max: FilterStatValue) -> FilterColumnStats {
+        FilterColumnStats {
+            values: 2,
+            docs: 2,
+            distinct: 2,
+            min: Some(min),
+            max: Some(max),
+            non_finite: false,
+        }
+    }
+
+    fn range(json: serde_json::Value) -> FilterClause {
+        serde_json::from_value(serde_json::json!({ "range": json })).unwrap()
+    }
+
+    /// Delete-by-query prunes on column stats only, never on blooms.
+    #[test]
+    fn footer_stats_may_match_ignores_blooms() {
+        let term: FilterClause =
+            serde_json::from_value(serde_json::json!({"term": {"status": "missing"}})).unwrap();
+        let bloomy = bloomy_footer("s1", 10);
+        assert!(!footer_may_match(&term, &bloomy));
+        assert!(footer_stats_may_match(&term, &bloomy));
+        assert!(footer_stats_may_match(
+            &range(serde_json::json!({"n": {"gte": "100"}})),
+            &bloomy
+        ));
+
+        let footer = range_footer(vec![(
+            "n",
+            FilterColumnKind::Integer,
+            bounds(FilterStatValue::Integer(1), FilterStatValue::Integer(9)),
+        )]);
+        assert!(!footer_stats_may_match(
+            &range(serde_json::json!({"n": {"gte": "100"}})),
+            &footer
+        ));
+        assert!(footer_stats_may_match(
+            &range(serde_json::json!({"n": {"gte": "5"}})),
+            &footer
+        ));
+        let prefix: FilterClause =
+            serde_json::from_value(serde_json::json!({"prefix": {"n": "1"}})).unwrap();
+        assert!(footer_stats_may_match(&prefix, &footer));
+    }
+
+    /// #702: `range` prunes a segment on its column stats, for every
+    /// column kind, and never when the stats cannot prove it.
+    #[test]
+    fn footer_may_match_prunes_range_on_column_stats() {
+        use FilterStatValue::{Float, Integer, String as Str};
+        let footer = range_footer(vec![
+            (
+                "@timestamp",
+                FilterColumnKind::String,
+                bounds(
+                    Str("2026-11-30T00:00:00Z".into()),
+                    Str("2026-11-30T23:59:59Z".into()),
+                ),
+            ),
+            (
+                "status",
+                FilterColumnKind::Integer,
+                bounds(Integer(200), Integer(404)),
+            ),
+            (
+                "size",
+                FilterColumnKind::Float,
+                bounds(Float(0.5), Float(10.0)),
+            ),
+            (
+                "level",
+                FilterColumnKind::String,
+                bounds(Str("debug".into()), Str("warn".into())),
+            ),
+        ]);
+        let may = |json| footer_may_match(&range(json), &footer);
+        // Dates (ISO strings).
+        assert!(may(
+            serde_json::json!({"@timestamp": {"gte": "2026-11-30T12:00:00Z"}})
+        ));
+        assert!(!may(
+            serde_json::json!({"@timestamp": {"gte": "2026-12-01T00:00:00Z"}})
+        ));
+        assert!(!may(
+            serde_json::json!({"@timestamp": {"gt": "2026-11-30T23:59:59Z"}})
+        ));
+        assert!(may(
+            serde_json::json!({"@timestamp": {"lte": "2026-11-30T00:00:00Z"}})
+        ));
+        assert!(!may(
+            serde_json::json!({"@timestamp": {"lt": "2026-11-30T00:00:00Z"}})
+        ));
+        assert!(!may(
+            serde_json::json!({"@timestamp.keyword": {"lt": "2026-11-01"}})
+        ));
+        // Integers, with `gt`/`lt` folded into inclusive bounds.
+        assert!(may(serde_json::json!({"status": {"gte": "404"}})));
+        assert!(!may(serde_json::json!({"status": {"gt": "404"}})));
+        assert!(!may(
+            serde_json::json!({"status": {"gte": "500", "lt": "600"}})
+        ));
+        assert!(!may(
+            serde_json::json!({"status": {"gte": "300", "lt": "300"}})
+        ));
+        assert!(
+            may(serde_json::json!({"status": {"gte": "not a number"}})),
+            "ignored bound"
+        );
+        // Floats.
+        assert!(may(serde_json::json!({"size": {"lte": "0.5"}})));
+        assert!(!may(serde_json::json!({"size": {"lt": "0.4999"}})));
+        assert!(!may(serde_json::json!({"size": {"gt": "10.001"}})));
+        // Lowercase keywords.
+        assert!(!may(serde_json::json!({"level": {"gt": "x"}})));
+        assert!(may(
+            serde_json::json!({"level": {"gte": "info", "lte": "info"}})
+        ));
+        // Fields are OR'd; an absent field, or no stats, never prunes.
+        assert!(may(
+            serde_json::json!({"status": {"gt": "999"}, "size": {"lte": "1"}})
+        ));
+        assert!(may(serde_json::json!({"missing": {"gt": "1"}})));
+        let clause = range(serde_json::json!({"status": {"gt": "999"}}));
+        assert!(
+            segment_may_match(&clause, Some(&HashMap::new())),
+            "blooms alone"
+        );
+        // Inside bool: `must` prunes, `must_not` does not.
+        let must: FilterClause = serde_json::from_value(serde_json::json!({"bool": {
+            "must": [{"range": {"status": {"gte": "500"}}}]}}))
+        .unwrap();
+        assert!(!footer_may_match(&must, &footer));
+        let must_not: FilterClause = serde_json::from_value(serde_json::json!({"bool": {
+            "must_not": [{"range": {"status": {"gte": "0"}}}]}}))
+        .unwrap();
+        assert!(footer_may_match(&must_not, &footer));
+    }
+
+    /// Stats that cannot bound every value a range compares never prune:
+    /// a string column that may hold a list (its elements are compared,
+    /// not its text), a float column with non-finite values, or a bound
+    /// longer than the stats keep.
+    #[test]
+    fn footer_may_match_keeps_range_when_stats_cannot_prove_it() {
+        use FilterStatValue::{Float, String as Str};
+        for (min, max) in [
+            ("2026-01-01", "[\"zzz\"]"),
+            ("[\"a\"]", "x"),
+            (" [\"zzz\"]", "2026"),
+            ("", "2026"),
+            ("2026", "\u{a0}[\"zzz\"]"),
+        ] {
+            let footer = range_footer(vec![(
+                "tags",
+                FilterColumnKind::String,
+                bounds(Str(min.into()), Str(max.into())),
+            )]);
+            let clause = range(serde_json::json!({"tags": {"gte": "zz"}}));
+            assert!(footer_may_match(&clause, &footer), "{min:?}..{max:?}");
+        }
+        let mut stats = bounds(Float(0.0), Float(1.0));
+        stats.non_finite = true;
+        let footer = range_footer(vec![("x", FilterColumnKind::Float, stats)]);
+        assert!(footer_may_match(
+            &range(serde_json::json!({"x": {"gt": "5"}})),
+            &footer
+        ));
+        // A float bound one ULP inside the stats, as a JSON round trip of
+        // the footer can produce, still keeps the segment holding it.
+        let footer = range_footer(vec![(
+            "x",
+            FilterColumnKind::Float,
+            bounds(Float(0.1), Float(0.3_f64.next_down())),
+        )]);
+        assert!(footer_may_match(
+            &range(serde_json::json!({"x": {"gte": "0.3"}})),
+            &footer
+        ));
+        assert!(footer_may_match(
+            &range(serde_json::json!({"x": {"lte": 0.1_f64.next_down().to_string()}})),
+            &footer
+        ));
+        // A numeric `prefix`/`glob` is a 400 at evaluation, so a range in
+        // the same filter must not prune the segment that reports it.
+        let footer = range_footer(vec![(
+            "status",
+            FilterColumnKind::Integer,
+            bounds(FilterStatValue::Integer(200), FilterStatValue::Integer(299)),
+        )]);
+        for pattern in [
+            serde_json::json!({"prefix": {"status": "5"}}),
+            serde_json::json!({"glob": {"status": "5*"}}),
+        ] {
+            let clause: FilterClause = serde_json::from_value(serde_json::json!({
+                "bool": {"must": [{"range": {"status": {"gte": "500"}}}, pattern]}
+            }))
+            .unwrap();
+            assert!(footer_may_match(&clause, &footer), "{clause:?}");
+        }
+        let mut stats = bounds(Str("a".into()), Str("b".into()));
+        stats.max = None;
+        let footer = range_footer(vec![("k", FilterColumnKind::String, stats)]);
+        assert!(footer_may_match(
+            &range(serde_json::json!({"k": {"gt": "c"}})),
+            &footer
+        ));
     }
 
     #[test]
@@ -6407,11 +8708,12 @@ mod aggregation_parsing {
                 },
                 aggs: Some(HashMap::from([(
                     "inner".into(),
-                    Aggregation::Cardinality {
-                        cardinality: AggCardinality {
+                    Aggregation::Terms {
+                        terms: AggTerms {
                             field: "b".into(),
-                            precision_threshold: 10,
+                            size: 10,
                         },
+                        aggs: None,
                     },
                 )])),
             },
@@ -6608,6 +8910,12 @@ mod rerank_spec {
         // source filter drops it.
         assert_eq!(first.source_includes.unwrap(), vec!["title", "body"]);
         assert_eq!(first.source_excludes.unwrap(), vec!["emb"]);
+        let wildcard = query(
+            r#"{"query_text": "breach", "source_excludes": ["bo*", "emb"],
+                "rerank": {"provider": "cohere", "field": "body"}}"#,
+        );
+        let first = wildcard.first_stage_query().unwrap();
+        assert_eq!(first.source_excludes.unwrap(), vec!["emb"]);
         assert!(query(r#"{"query_text": "x"}"#)
             .first_stage_query()
             .is_none());
@@ -6704,6 +9012,7 @@ mod knn_query_text {
             r#"{"field": "e", "query_text": "  "}"#,
             r#"{"field": "e", "query_text": "x", "scoring": "late_interaction"}"#,
             r#"{"field": "e"}"#,
+            r#"{"field": "e", "vectors": [[1.0]], "scoring": "late_interaction", "exact": true}"#,
         ] {
             assert!(knn(bad).validate().is_err(), "{bad}");
         }
@@ -6745,5 +9054,108 @@ mod multi_rrf_validation {
         .validate()
         .unwrap_err();
         assert!(err.to_string().contains("queries[0]"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod euclidean_knn_tests {
+    use super::*;
+
+    #[test]
+    fn euclidean_scoring_parses_and_validates() {
+        let q: KnnQuery = serde_json::from_value(serde_json::json!({
+            "field": "v", "vector": [1.0, 0.0], "k": 3, "scoring": "euclidean_squared"
+        }))
+        .unwrap();
+        assert!(q.is_euclidean() && !q.is_late_interaction());
+        assert!(q.validate().is_ok());
+        let bag: KnnQuery = serde_json::from_value(serde_json::json!({
+            "field": "v", "vectors": [[1.0]], "scoring": "euclidean_squared"
+        }))
+        .unwrap();
+        assert!(bag.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod base64_vector_tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_little_endian_f32() {
+        let v = vec![1.0f32, -0.5, 3.25];
+        let encoded = encode_base64_vector(&v);
+        assert_eq!(encoded, "AACAPwAAAL8AAFBA");
+        assert_eq!(decode_base64_vector(&encoded).unwrap(), v);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(decode_base64_vector("not base64!")
+            .unwrap_err()
+            .contains("invalid base64"));
+        assert!(decode_base64_vector("AAA=")
+            .unwrap_err()
+            .contains("multiple of 4"));
+        let nan = encode_base64_vector(&[f32::NAN]);
+        assert!(decode_base64_vector(&nan).unwrap_err().contains("NaN"));
+        let inf = encode_base64_vector(&[f32::INFINITY]);
+        assert!(decode_base64_vector(&inf).is_err());
+    }
+
+    #[test]
+    fn normalizes_field_values() {
+        let mut value = encode_base64_vector(&[0.5, 2.0]);
+        normalize_vector_value(&mut value).unwrap();
+        assert_eq!(value, "[0.5,2.0]");
+        let mut array = "[1, 2]".to_string();
+        normalize_vector_value(&mut array).unwrap();
+        assert_eq!(array, "[1, 2]");
+    }
+
+    #[test]
+    fn knn_query_accepts_either_form() {
+        let b64 = encode_base64_vector(&[1.0, 0.0]);
+        let q: KnnQuery =
+            serde_json::from_str(&format!(r#"{{"field":"v","vector":"{b64}"}}"#)).unwrap();
+        assert_eq!(q.vector, [1.0, 0.0]);
+        let q: KnnQuery = serde_json::from_str(r#"{"field":"v","vector":[1.0,0.0]}"#).unwrap();
+        assert_eq!(q.vector, [1.0, 0.0]);
+        assert!(serde_json::from_str::<KnnQuery>(r#"{"field":"v","vector":"AAA="}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod id_and_uuid_tests {
+    use super::*;
+
+    #[test]
+    fn document_ids_accept_non_negative_integers() {
+        let id = |json: &str| serde_json::from_str::<DocumentId>(json);
+        assert_eq!(id(r#""doc-1""#).unwrap().0, "doc-1");
+        assert_eq!(id("1").unwrap(), id(r#""1""#).unwrap());
+        assert_eq!(id("18446744073709551615").unwrap().0, u64::MAX.to_string());
+        assert!(id("-1").is_err());
+        assert!(id("1.5").is_err());
+        assert_eq!(serde_json::to_string(&id("7").unwrap()).unwrap(), r#""7""#);
+    }
+
+    #[test]
+    fn uuids_canonicalize() {
+        let want = Some("123e4567-e89b-12d3-a456-426614174000".to_string());
+        assert_eq!(canonical_uuid("123E4567-E89B-12D3-A456-426614174000"), want);
+        assert_eq!(canonical_uuid("123e4567e89b12d3a456426614174000"), want);
+        assert_eq!(
+            canonical_uuid("{123e4567-e89b-12d3-a456-426614174000}"),
+            want
+        );
+        for bad in [
+            "",
+            "123e4567",
+            "123e4567-e89b-12d3-a456-42661417400g",
+            "123e-4567e89b-12d3-a456-426614174000",
+        ] {
+            assert_eq!(canonical_uuid(bad), None, "{bad}");
+        }
     }
 }

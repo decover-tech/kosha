@@ -1,0 +1,18 @@
+apiVersion: networking.gke.io/v1
+kind: ServiceAttachment
+metadata:
+  name: kosha-psc
+  namespace: kosha
+spec:
+  connectionPreference: ACCEPT_MANUAL
+  # The PSC NAT subnet; its CIDR goes in KOSHA_PRIVATE_NETWORK_CIDRS.
+  natSubnets:
+    - REPLACE_WITH_PSC_NAT_SUBNET
+  proxyProtocol: false
+  resourceRef:
+    kind: Service
+    name: kosha-private-gcp
+  # Consumer projects are accepted per customer, e.g.
+  # consumerAllowList:
+  #   - project: customer-project
+  #     connectionLimit: 4

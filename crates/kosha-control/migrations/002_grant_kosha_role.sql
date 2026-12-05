@@ -62,3 +62,10 @@ ALTER TABLE IF EXISTS kosha.billing_jobs OWNER TO kosha;
 ALTER TABLE IF EXISTS kosha.billing_leases OWNER TO kosha;
 -- 012_admin_idempotency.sql (#622). IF EXISTS for the same reason.
 ALTER TABLE IF EXISTS kosha.admin_idempotency OWNER TO kosha;
+-- 013_saml_and_verified_domains.sql (#546). IF EXISTS for the same reason.
+ALTER TABLE IF EXISTS kosha.org_domains OWNER TO kosha;
+ALTER TABLE IF EXISTS kosha.saml_replays OWNER TO kosha;
+-- 014_ip_allowlists.sql (#812)
+ALTER TABLE IF EXISTS kosha.ip_allowlists OWNER TO kosha;
+-- 015_ingest_placement.sql (sharding v2 P2-1)
+ALTER TABLE IF EXISTS kosha.ingest_members OWNER TO kosha;

@@ -50,16 +50,15 @@
   category: query
   construct: match_all alone, or no query
   kinds: [match_all]
-  outcome: partial
+  outcome: supported
   es_body: {query: {match_all: {}}}
-  note: Inside a bool next to other clauses it adds nothing, as in Elasticsearch.
-  divergence: >-
-    On its own (and likewise a body with no `query`) it matches no
-    documents, so aggregations over it are empty too: the translator drops
-    it, and a Kosha search with neither query text nor a filter matches
-    nothing. Write it as a filter, `{"bool": {"filter": [{"match_all": {}}]}}`,
-    to match every document.
-  expect: {hits: 0, oracle: false}
+  note: >-
+    Matches every document, on its own or as a body with no `query`, sent as
+    a `match_all` filter. Inside a bool next to other clauses it adds
+    nothing, as in Elasticsearch.
+  expect:
+    translated: {filter.match_all: {}}
+    hits: 400
 
 - id: query.match_all.as_filter
   category: query
@@ -107,11 +106,13 @@
 
 - id: query.match.unsupported_options
   category: query
-  construct: match with fuzziness, minimum_should_match, analyzer, ...
+  construct: match with minimum_should_match, analyzer, ...
   kinds: [match]
   outcome: rejected
-  es_body: {query: {match: {body: {query: w0001, fuzziness: AUTO}}}}
-  note: Only `query`, `operator` and `boost` are understood. Any other option is refused rather than ignored.
+  es_body: {query: {match: {body: {query: w0001, analyzer: standard}}}}
+  note: >-
+    Only `query`, `operator`, `boost` and the fuzzy options (see `fuzzy`) are
+    understood. Any other option is refused rather than ignored.
 
 - id: query.multi_match
   category: query
@@ -161,9 +162,86 @@
   category: query
   construct: two different phrases in one query
   kinds: [match_phrase]
-  outcome: rejected
+  outcome: partial
   es_body: {query: {bool: {must: [{match_phrase: {title: w0000 w0001}}, {match_phrase: {body: w0002 w0003}}]}}}
-  note: A Kosha query holds one phrase.
+  note: Each phrase is a `contains_token_sequence` filter (with `slop`) analyzed by the field's analyzer.
+  divergence: >-
+    A phrase inside a boolean tree scores as the BM25 of its terms, not of
+    the phrase's frequency.
+  expect:
+    translated: {filter.bool.must.1.contains_token_sequence.field: body}
+
+- id: query.span_near
+  category: query
+  construct: span_near over span_term / span_multi (prefix, wildcard), nested
+  kinds: [span_near, span_term, span_multi]
+  outcome: supported
+  es_body: {query: {span_near: {clauses: [{span_term: {title: w0000}}, {span_near: {clauses: [{span_multi: {match: {prefix: {title: {value: w000}}}}}, {span_multi: {match: {wildcard: {title: {value: "w00?1"}}}}}], slop: 2, in_order: false}}], slop: 4, in_order: true}}}
+  note: >-
+    A `spans` filter evaluated on positions, Lucene's ordered / unordered
+    span near. Prefix and wildcard expand to at most 1024 terms per segment.
+  expect:
+    translated: {filter.spans.field: title, filter.spans.query.near.slop: 4, filter.spans.query.near.clauses.1.near.clauses.0.prefix.value: w000}
+    min_hits: 1
+    oracle: false
+
+- id: query.span_or
+  category: query
+  construct: span_or, span_not, span_first
+  kinds: [span_or, span_not, span_first]
+  outcome: supported
+  es_body: {query: {bool: {must: [{span_or: {clauses: [{span_term: {title: w0001}}, {span_term: {title: w0002}}]}}, {span_first: {match: {span_term: {title: w0000}}, end: 3}}], must_not: [{span_not: {include: {span_term: {title: w0003}}, exclude: {span_term: {title: w0004}}, dist: 1}}]}}}
+  note: The span queries in a bool, with BM25 of their terms as the score.
+  expect:
+    translated: {filter.bool.must.1.spans.query.first.end: 3, filter.bool.must_not.0.spans.query.not.pre: 1}
+    min_hits: 1
+    oracle: false
+
+- id: query.intervals
+  category: query
+  construct: intervals (all_of, any_of, match, prefix, wildcard)
+  kinds: [intervals]
+  outcome: supported
+  es_body: {query: {intervals: {title: {all_of: {ordered: true, max_gaps: 5, intervals: [{match: {query: w0000, max_gaps: 0}}, {any_of: {intervals: [{wildcard: {pattern: "W000?"}}, {prefix: {prefix: w001}}]}}]}}}}}
+  note: >-
+    `max_gaps` is the slop of a span near; no `filter`, `analyzer`,
+    `use_field` or `fuzzy` rules.
+  expect:
+    translated: {filter.spans.query.near.slop: 5, filter.spans.query.near.clauses.1.or.0.wildcard.value: "W000?"}
+    min_hits: 1
+    oracle: false
+
+- id: filter.nested
+  category: filter
+  construct: nested (path, inner bool/term/range/exists, score_mode)
+  kinds: [nested]
+  outcome: supported
+  es_body: {query: {nested: {path: contacts, score_mode: max, query: {bool: {must: [{term: {contacts.role: reviewer}}, {term: {contacts.owner: owner01}}]}}}}}
+  note: >-
+    One element of the array has to pass the whole inner query. The inner
+    query is a filter (term, terms, range, exists, prefix, bool); text
+    queries inside `nested`, `inner_hits` and per-element scores
+    (`score_mode`) are not supported. Each seeded doc n has contacts
+    [{lead, owner n%20}, {reviewer, owner (n+1)%20}]: 20 of 400 have a
+    reviewer owner01.
+  expect:
+    translated: {filter.nested.path: contacts}
+    hits: 20
+    oracle: false
+
+- id: query.object_flattened
+  category: query
+  construct: the same bool over an object array without nested
+  kinds: [bool, term]
+  outcome: supported
+  es_body: {query: {bool: {filter: [{term: {contacts.role: reviewer}}, {term: {contacts.owner: owner01}}]}}}
+  note: >-
+    Without `nested`, object arrays are flattened as in OpenSearch: the two
+    terms may match different elements, so the docs with owner01 as the
+    lead match too (40 hits, against 20 for filter.nested).
+  expect:
+    hits: 40
+    oracle: false
 
 - id: query.wildcard
   category: query
@@ -214,11 +292,20 @@
   construct: function_score
   kinds: [function_score]
   outcome: partial
-  es_body: {query: {function_score: {query: {multi_match: {query: w0006, fields: ["*"]}}, functions: [{field_value_factor: {field: priority}}], boost_mode: multiply}}}
-  note: The inner query is translated as usual.
+  es_body: {query: {function_score: {query: {multi_match: {query: w0006, fields: ["*"]}}, functions: [{field_value_factor: {field: priority, modifier: log1p}, weight: 2}, {gauss: {filed: {origin: "2022-01-01", scale: 30d}}}], score_mode: sum, boost_mode: multiply}}}
+  note: >-
+    `field_value_factor` and `gauss` / `exp` / `linear` decays, with
+    `weight`, `score_mode` and `boost_mode`, become the native `rank_by`
+    modifiers.
   divergence: >-
-    `functions`, `boost_mode` and `score_mode` are ignored: hits are the
-    inner query's, ranked by plain BM25.
+    The functions rescore the best hits by text score (the `rank_by`
+    window, at least 100), not every hit. Per-function `filter`,
+    `random_score`, `script_score`, `max_boost`, `score_mode: first` and
+    `boost_mode` avg / max / min are refused.
+  expect:
+    translated: {rank_by.functions.0.field_value.field: priority, rank_by.functions.1.decay.function: gauss}
+    oracle: false
+    min_hits: 1
 
 - id: query.bool
   category: query
@@ -232,14 +319,14 @@
   category: query
   construct: bool should next to must (score-only clauses)
   kinds: [bool]
-  outcome: partial
+  outcome: supported
   es_body: {query: {bool: {must: [{multi_match: {query: w0008, fields: ["*"]}}], should: [{term: {status: open}}]}}}
-  note: Optional clauses never change which documents match, in Elasticsearch or in Kosha.
-  divergence: >-
-    The optional clauses are dropped, so they do not raise the score of the
-    documents that also match them.
+  note: >-
+    Optional clauses never change which documents match; a score-ranked
+    search adds each one's boost to the documents it matches (a composite
+    `rank_by` sum).
   expect:
-    translated_absent: [filter]
+    translated: {rank_by.sum.1.filter.term.status: open, query_text: ""}
 
 - id: query.bool.should_text
   category: query
@@ -255,25 +342,35 @@
   category: query
   construct: bool must_not over text
   kinds: [bool]
-  outcome: rejected
+  outcome: supported
   es_body: {query: {bool: {must: [{match: {title: w0000}}], must_not: [{match: {body: w0001}}]}}}
-  note: Only a filter can be negated; Kosha has no "text must not match".
+  note: >-
+    The whole bool becomes a filter tree whose text leaves are
+    `contains_tokens` clauses, analyzed per field by the server, scored by a
+    composite `rank_by` sum of each scoring leaf's BM25.
+  expect:
+    translated: {filter.bool.must_not.0.contains_tokens.field: body}
 
 - id: query.bool.text_or_filter
   category: query
   construct: bool should mixing text and filters
   kinds: [bool]
-  outcome: rejected
+  outcome: supported
   es_body: {query: {bool: {should: [{match: {title: w0000}}, {term: {status: open}}], minimum_should_match: 1}}}
-  note: Text OR a filter has no Kosha equivalent.
+  note: A filter tree OR-ing a `contains_tokens` clause with the term; the term scores its boost.
+  expect:
+    translated: {filter.bool.should.1.term.status: open}
+    min_hits: 1
 
 - id: query.bool.msm_over_text
   category: query
   construct: bool minimum_should_match > 1 over text
   kinds: [bool]
-  outcome: rejected
+  outcome: supported
   es_body: {query: {bool: {should: [{match: {title: w0000}}, {match: {title: w0001}}, {match: {title: w0002}}], minimum_should_match: 2}}}
-  note: "Use `operator: and` when every term is required."
+  note: A filter tree `should` with `minimum_should_match`, scored by the sum of the matching clauses' BM25.
+  expect:
+    translated: {filter.bool.minimum_should_match: 2}
 
 - id: query.term_level
   category: query
@@ -289,12 +386,14 @@
   expect:
     translated: {filter.term.status: closed, query_text: ""}
 
-- id: query.nested
+- id: query.has_child
   category: query
-  construct: nested, has_child, has_parent
+  construct: has_child, has_parent, nested with a text query inside
   outcome: rejected
   es_body: {query: {nested: {path: comments, query: {match: {comments.text: w0000}}}}}
-  note: Kosha has no nested documents; an object field's leaves are indexed under dotted paths instead.
+  note: >-
+    Kosha has no parent/child joins. A `nested` query holds filters only
+    (filter.nested); text inside an object array is not indexed per element.
 
 - id: query.query_string
   category: query
@@ -305,17 +404,35 @@
 
 - id: query.fuzzy
   category: query
-  construct: fuzzy, regexp, match_phrase_prefix, match_bool_prefix
+  construct: fuzzy, and match with fuzziness
+  kinds: [fuzzy]
+  outcome: supported
+  es_body: {query: {fuzzy: {title: {value: w0000, fuzziness: 1, prefix_length: 1}}}}
+  note: >-
+    Kosha's native `fuzzy` query: `fuzziness` (an edit count or `AUTO`),
+    `prefix_length`, `max_expansions` and `transpositions`. A `match` with
+    `fuzziness` keeps its `operator` (OR by default).
+  expect:
+    translated: {fuzzy.field: title, fuzzy.fuzziness: 1}
+    min_hits: 1
+
+- id: query.regexp
+  category: query
+  construct: regexp, match_phrase_prefix, match_bool_prefix
   outcome: rejected
-  es_body: {query: {fuzzy: {title: w0000}}}
-  note: No fuzzy or regular-expression matching.
+  es_body: {query: {regexp: {title: "w00.*"}}}
+  note: No regular-expression or prefix-phrase matching.
 
 - id: query.ids
   category: query
-  construct: ids, and term / terms / prefix on _id
-  outcome: rejected
-  es_body: {query: {ids: {values: [d000001]}}}
-  note: Use `client.get` / `client.mget` to fetch by id.
+  construct: ids, and term / terms on _id
+  kinds: [ids]
+  outcome: supported
+  es_body: {query: {bool: {must: [{ids: {values: [d000001, d000002, d000003]}}], must_not: [{term: {_id: d000002}}]}}}
+  note: An `ids` filter on the document id, usable anywhere in a bool next to other clauses.
+  expect:
+    translated: {filter.bool.must_not.0.ids.values: [d000002]}
+    hits: 2
 
 - id: query.constant_score
   category: query
@@ -324,12 +441,28 @@
   es_body: {query: {constant_score: {filter: {term: {status: open}}}}}
   note: Put the clause in a bool `filter` instead.
 
+- id: query.script_score.cosine
+  category: query
+  construct: script_score with cosineSimilarity
+  kinds: [script_score]
+  outcome: partial
+  es_body: {size: 3, query: {script_score: {query: {bool: {filter: [{term: {status: open}}]}}, script: {source: "cosineSimilarity(params.qv, 'emb') + 1.0", params: {qv: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]}}}}}
+  note: A kNN search on the field, filtered by the inner query.
+  divergence: >-
+    Scores are Kosha's vector similarity, not the script's value, and the
+    nearest `size + from` (at least 10) are returned rather than every hit.
+    Any other script is refused.
+  expect:
+    translated: {knn.field: emb, knn.filter.bool.must.0.term.status: open}
+    hits_where: {status: open}
+    min_hits: 1
+
 - id: query.script_score
   category: query
-  construct: script_score, script, more_like_this, span_*, intervals
+  construct: script_score with another script, script, more_like_this, span_*, intervals
   outcome: rejected
   es_body: {query: {script_score: {query: {match_all: {}}, script: {source: "1"}}}}
-  note: No scripting, similarity or positional span queries.
+  note: No scripting or similarity queries.
 
 - id: query.geo_distance
   category: query
@@ -339,6 +472,17 @@
   note: Not translated by the client, although the native /v1 filter has geo_distance; send a native body for geo search.
 
 # ─── Filters (bool filter context) ──────────────────────────────────────────
+
+- id: filter.ids
+  category: filter
+  construct: ids, and term / terms on _id
+  kinds: [ids]
+  outcome: supported
+  es_body: {query: {bool: {filter: [{ids: {values: [d000001, d000002, d000404]}}]}}}
+  note: An `ids` filter; ids no document has match nothing.
+  expect:
+    translated: {filter.bool.must.0.ids.values: [d000001, d000002, d000404]}
+    hits: 2
 
 - id: filter.term
   category: filter
@@ -360,11 +504,14 @@
 
 - id: filter.term.id
   category: filter
-  construct: term / terms / prefix on _id
+  construct: term / terms on _id
   kinds: [term, bool]
-  outcome: rejected
+  outcome: supported
   es_body: {query: {bool: {filter: [{term: {_id: d000001}}]}}}
-  note: Document ids are not filterable; use `client.get` / `client.mget`.
+  note: An `ids` filter on the document id. `prefix` on `_id` is refused.
+  expect:
+    translated: {filter.bool.must.0.ids.values: [d000001]}
+    hits: 1
 
 - id: filter.terms
   category: filter
@@ -404,12 +551,30 @@
   kinds: [range, bool]
   outcome: partial
   es_body: {query: {bool: {filter: [{range: {filed: {gte: "2020-01-01", format: yyyy-MM-dd, time_zone: "+05:00"}}}]}}}
-  note: The bounds are applied.
+  note: >-
+    The bounds are applied. `time_zone` shifts zone-less dates (and date-math
+    rounding) to UTC, sent as RFC 3339 instants.
   divergence: >-
-    `format`, `time_zone` and `relation` are dropped: bounds are compared as
-    given, with no date math or time-zone shift. Any other option is refused.
+    `format` and `relation` are dropped: bounds must be ISO-8601. Any other
+    option is refused.
   expect:
-    translated: {filter.bool.must.0.range.filed: {gte: "2020-01-01"}}
+    translated: {filter.bool.must.0.range.filed: {gte: "2019-12-31T19:00:00.000Z"}}
+    oracle: false
+    min_hits: 1
+
+- id: filter.range.date_math
+  category: filter
+  construct: range with date math (now-1d/d, 2024-01-01||+1M)
+  kinds: [range, bool]
+  outcome: supported
+  es_body: {query: {bool: {filter: [{range: {filed: {gte: "now-30y/y", lt: "2018-01-01||+100y"}}}]}}}
+  note: >-
+    Resolved by the client when the request is translated: `+`/`-` units and
+    `/` rounding (up for `gt` and `lte`, as in OpenSearch).
+  expect:
+    translated: {filter.bool.must.0.range.filed.lt: "2118-01-01"}
+    oracle: false
+    hits: 400
 
 - id: filter.exists
   category: filter
@@ -465,7 +630,7 @@
 
 - id: filter.unsupported
   category: filter
-  construct: nested, regexp, wildcard, script, geo_* as filters
+  construct: regexp, wildcard, script, geo_* as filters
   outcome: rejected
   es_body: {query: {bool: {filter: [{regexp: {status: "op.*"}}]}}}
   note: Refused, never dropped; dropping a filter would return documents the caller excluded.
@@ -488,9 +653,39 @@
   kinds: [terms, max, avg]
   outcome: supported
   es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {by_status: {terms: {field: status}, aggs: {top_amount: {max: {field: amount}}, mean_priority: {avg: {field: priority}}}}}}
-  note: min, max, sum, avg and value_count can be nested under terms, composite, histogram and date_histogram.
+  note: min, max, sum, avg, value_count, percentiles and cardinality can be nested under terms, composite, histogram and date_histogram.
   expect:
     response_nonempty: [aggregations.by_status.buckets]
+
+- id: aggregation.terms.cardinality_sub
+  category: aggregation
+  construct: cardinality under a bucket aggregation
+  kinds: [terms, cardinality]
+  outcome: supported
+  es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {by_status: {terms: {field: status}, aggs: {owners: {cardinality: {field: owner}}}}}}
+  note: Distinct values per bucket, counted exactly like the top-level `cardinality`.
+  expect:
+    response_nonempty: [aggregations.by_status.buckets.0.owners.value]
+
+- id: aggregation.top_hits
+  category: aggregation
+  construct: top_hits at the top level
+  kinds: [top_hits]
+  outcome: supported
+  es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {latest: {top_hits: {size: 2, sort: [{amount: desc}], _source: [status, amount]}}}}
+  note: Run by the client as a second search with the aggregation's size, from, sort and _source.
+  expect:
+    response_nonempty: [aggregations.latest.hits.hits]
+
+- id: aggregation.terms.top_hits
+  category: aggregation
+  construct: top_hits under terms
+  kinds: [terms, top_hits]
+  outcome: supported
+  es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {by_status: {terms: {field: status}, aggs: {top: {top_hits: {size: 1, sort: [{amount: desc}], _source: [amount]}}}}}}
+  note: Run by the client as one search per bucket; terms size x (from + size) is capped at 10,000 documents and refused above that. Under composite or histogram it is refused.
+  expect:
+    response_nonempty: [aggregations.by_status.buckets.0.top.hits.hits]
 
 - id: aggregation.bucket_sub
   category: aggregation
@@ -570,9 +765,26 @@
   expect:
     response_nonempty: [aggregations.spread.values]
 
+- id: aggregation.nested
+  category: aggregation
+  construct: nested, reverse_nested; terms / metrics / cardinality inside
+  kinds: [nested, reverse_nested]
+  outcome: supported
+  es_body: {size: 0, aggs: {contacts: {nested: {path: contacts}, aggs: {roles: {terms: {field: contacts.role}, aggs: {docs: {reverse_nested: {}}, owners: {cardinality: {field: contacts.owner}}}}, people: {cardinality: {field: contacts.owner}}}}}}
+  note: >-
+    Sub-aggregations run over the elements, each counting as one document;
+    `reverse_nested` counts the root documents of a bucket's elements.
+    `reverse_nested` with a `path` or sub-aggregations, `nested` under a
+    bucket, and `top_hits` inside `nested` are refused.
+  expect:
+    translated: {aggs.contacts.nested.path: contacts}
+    response_nonempty: [aggregations.contacts.doc_count, aggregations.contacts.roles.buckets.0.docs.doc_count]
+    response_len: {aggregations.contacts.roles.buckets: 2}
+    oracle: false
+
 - id: aggregation.unsupported
   category: aggregation
-  construct: stats, top_hits, filter(s), range, significant_terms, nested, ...
+  construct: stats, filter(s), range, significant_terms, ...
   outcome: rejected
   es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {s: {stats: {field: amount}}}}
   note: Any other aggregation type is refused by name.
@@ -587,7 +799,7 @@
   es_body: {query: {bool: {filter: [{range: {priority: {gte: 1}}}]}}, sort: [{priority: {order: desc}}, {owner: asc}]}
   note: Numeric fields sort numerically, others as strings; ties break by `_id`.
   expect:
-    translated: {sort: [{priority: {order: desc}}, {owner: {order: asc}}]}
+    translated: {sort: [{priority: {order: desc, missing: _last}}, {owner: {order: asc, missing: _last}}]}
 
 - id: sort.score_and_id
   category: sort
@@ -614,12 +826,16 @@
   kinds: [sort]
   outcome: partial
   es_body: {query: {bool: {filter: [{range: {priority: {gte: 1}}}]}}, sort: [{tags: {order: asc, missing: _last, mode: min}}]}
-  note: Field and order are applied.
+  note: >-
+    Field, order and `missing` (`_first` or `_last`, by default `_last` as in
+    OpenSearch) are applied. `unmapped_type` needs nothing: hits without the
+    field sort as missing.
   divergence: >-
-    The other options are dropped: a document without the field sorts first,
-    and a multi-valued field sorts by its first value.
+    A custom `missing` value is refused; `mode` and `nested` are dropped, so
+    a multi-valued field always sorts by its smallest value ascending and its
+    largest descending (OpenSearch's default `mode`).
   expect:
-    translated: {sort: [{tags: {order: asc}}]}
+    translated: {sort: [{tags: {order: asc, missing: _last}}]}
 
 # ─── Paging and totals ──────────────────────────────────────────────────────
 
@@ -707,17 +923,34 @@
     min_hits: 1
     oracle: false
 
+- id: body_key.min_score
+  category: body_key
+  construct: min_score
+  kinds: [min_score]
+  outcome: partial
+  es_body: {query: {match: {title: w0000}}, min_score: 0.0001}
+  note: Hits scoring below `min_score` are dropped from the returned page.
+  divergence: >-
+    Applied by the client to each page: `hits.total` still counts them and a
+    page can come back short.
+  expect:
+    min_hits: 1
+
 - id: body_key.highlight
   category: body_key
   construct: highlight
   kinds: [highlight]
   outcome: partial
   es_body: {query: {match: {title: w0000}}, highlight: {pre_tags: ["<b>"], post_tags: ["</b>"], fields: {title: {number_of_fragments: 2}}}}
-  note: Every listed field is highlighted with its own or the top-level tags.
+  note: >-
+    Every listed field is highlighted with its own or the top-level tags.
+    `number_of_fragments` (0 for whole values), `fragment_size` and
+    `no_match_size` are applied by the client to the marked-up values.
   divergence: >-
-    Other highlighter options (`number_of_fragments`, `fragment_size`,
-    `type`, ...) are dropped; they change only the markup, never which
-    documents match.
+    Fragments are cut around the first match of each value, on word
+    boundaries, not by OpenSearch's sentence fragmenter. Other highlighter
+    options (`type`, `order`, ...) are dropped; they change only the markup,
+    never which documents match.
   expect:
     translated: {highlight.fields.title: {}, highlight.pre_tags: ["<b>"]}
     min_hits: 1
@@ -757,17 +990,6 @@
   expect:
     translated: {rerank.provider: cohere, rerank.field: body}
 
-- id: body_key.min_score
-  category: body_key
-  construct: min_score
-  outcome: partial
-  es_body: {query: {multi_match: {query: w0000, fields: ["*"]}}, min_score: 50}
-  note: Not sent to Kosha.
-  divergence: Ignored without an error; hits below the threshold are returned.
-  expect:
-    translated_absent: [min_score]
-    min_hits: 1
-
 - id: body_key.ignored
   category: body_key
   construct: suggest, rescore, script_fields, terminate_after, timeout, explain, profile, ...
@@ -788,12 +1010,21 @@
   kinds: [indices.create]
   api: indices.create
   outcome: partial
-  note: Creates the namespace (`POST /v1/namespaces`); plain mapping types become the namespace schema.
+  note: >-
+    Creates the namespace (`POST /v1/namespaces`); plain mapping types become
+    the namespace schema. A `keyword` multi-field (`fields: {keyword: {type:
+    keyword}}`) is declared as `name.keyword`, and `field.keyword` in term,
+    terms, sort and aggregations reads the parent's exact values. Custom
+    analyzers in `settings.analysis` (standard, whitespace, keyword and
+    `path_hierarchy` tokenizers; lowercase, stop and English stemming filters)
+    and `english` become the field's analyzer chain; a term filter on a
+    `path_hierarchy` field matches the path and everything below it.
   divergence: >-
-    `settings` are ignored (no shards, replicas or refresh interval), and
-    object, nested and multi-field mappings are left out of the schema. A
-    text field's `analyzer` is passed through, and the server refuses a name
-    it does not have (language analyzers, custom analyzers) with a 400.
+    Other `settings` are ignored (no shards, replicas or refresh interval),
+    non-keyword multi-field mappings are left out of the schema, and an
+    `object` or `nested` mapping becomes a keyword field holding the JSON of
+    its values, which `get_mapping` reports as `keyword`. An analyzer, tokenizer or token filter Kosha has no
+    equivalent for is refused with a 400.
 
 - id: api.indices.exists
   category: index_api
@@ -809,7 +1040,11 @@
   kinds: [indices.get_mapping, indices.get]
   api: indices.get_mapping
   outcome: supported
-  note: The schema's fields with ES types; a namespace without a schema has empty properties. Fields are never guessed.
+  note: >-
+    The schema's fields with ES types, keyword multi-fields under their
+    parent's `fields` and non-default analyzers by name (a custom analyzer by
+    its tokenizer, e.g. `path_hierarchy`); a namespace without a schema has
+    empty properties. Fields are never guessed.
 
 - id: api.indices.get_settings
   category: index_api
@@ -822,8 +1057,8 @@
 
 - id: api.indices.put_mapping
   category: index_api
-  construct: indices.put_mapping, indices.put_settings
-  kinds: [indices.put_mapping, indices.put_settings]
+  construct: indices.put_mapping
+  kinds: [indices.put_mapping]
   api: indices.put_mapping
   outcome: partial
   note: "Not applied; warns (`KoshaCompatibilityWarning`) and returns `acknowledged: false`, or raises under `KOSHA_COMPAT_STRICT=1`."
@@ -839,12 +1074,20 @@
 
 - id: api.indices.flush
   category: index_api
-  construct: indices.flush, indices.close
-  kinds: [indices.flush, indices.close]
+  construct: indices.flush
+  kinds: [indices.flush]
   api: indices.flush
+  outcome: supported
+  note: "`flush` persists buffered writes (one `/flush`)."
+
+- id: api.indices.open_close
+  category: index_api
+  construct: indices.open, indices.close, indices.put_settings
+  kinds: [indices.open, indices.close, indices.put_settings]
+  api: indices.close
   outcome: partial
-  note: "`flush` persists buffered writes (one `/flush`); `close` is not applied: it warns and returns `acknowledged: false`."
-  divergence: Kosha has no closed indices; use `indices.refresh` to make writes searchable.
+  note: "Acknowledged no-ops, as apps call them around kNN re-initialisation. `put_settings` with `analysis` warns and returns `acknowledged: false`."
+  divergence: A closed namespace stays searchable; Kosha has no shard, replica, refresh or kNN settings to change. Set analyzers at create.
 
 - id: api.indices.delete
   category: index_api
@@ -868,8 +1111,14 @@
   kinds: [bulk]
   api: bulk
   outcome: partial
-  note: index, create and update (partial `doc` merge) actions.
-  divergence: "`delete` actions are not applied: each comes back as an item error with status 501."
+  note: >-
+    index, create and update actions; an update with `script`, `upsert`,
+    `doc_as_upsert` or `scripted_upsert` runs on the server (#719), and an
+    unsupported script is an item error with status 400 that writes nothing.
+  divergence: >-
+    `delete` actions are not applied: each comes back as an item error with
+    status 501. Scripted updates are applied after the other actions of the
+    request.
 
 - id: api.get
   category: index_api
@@ -885,12 +1134,8 @@
   construct: count
   kinds: [count]
   api: count
-  outcome: partial
-  note: Counts the documents matching the query, exactly.
-  divergence: >-
-    Without a query (or with `match_all`) it counts 0, for the reason in the
-    `match_all` row; pass `{"query": {"bool": {"filter": [{"match_all": {}}]}}}`
-    to count every document.
+  outcome: supported
+  note: Counts the documents matching the query, exactly; every document without one.
 
 - id: api.msearch
   category: index_api
@@ -910,12 +1155,20 @@
 
 - id: api.update
   category: index_api
-  construct: update (doc)
+  construct: update (doc, script, upsert, scripted_upsert)
   kinds: [update]
   api: update
   outcome: partial
-  note: Merges the partial `doc` into the stored document.
-  divergence: "`script`, `upsert` and `doc_as_upsert` are not interpreted."
+  note: >-
+    Merges a partial `doc`, or runs the script on the server, atomically per
+    request (#719): array add/remove/de-duplicate, `if`/`else`,
+    `ctx.op = 'noop'` (nothing is written), string methods, merging objects
+    from `params`, `upsert`, `scripted_upsert` and `doc_as_upsert`.
+  divergence: >-
+    Scripts are a sandboxed Painless subset: a construct outside it (other
+    classes and methods, `try`, `instanceof`, stored scripts) is refused with
+    a 400 naming it, and nothing is written. `ctx.op = 'delete'` is refused.
+    `_version` is not tracked.
 
 - id: api.delete_by_query
   category: index_api
@@ -931,19 +1184,26 @@
   kinds: [update_by_query, tasks.get]
   api: update_by_query
   outcome: partial
-  note: Runs synchronously, or as a task polled with `tasks.get`.
+  note: >-
+    The script runs on the server per document, in batches of 1,000 written
+    all-or-nothing; runs synchronously, or as a task polled with `tasks.get`.
   divergence: >-
-    Only simple assignments (`ctx._source.f = 'v'` or another field) and
-    `params.<map>[_did]` lookups are understood; other Painless is refused.
-    Tasks live in the client process.
+    The same Painless subset as `update`. `wait_for_completion=false` runs
+    the update before answering; the task result is kept in memory on the
+    writer and lost on restart.
 
 - id: api.scroll
   category: index_api
-  construct: scroll, clear_scroll
-  kinds: [scroll, clear_scroll]
+  construct: scroll, clear_scroll, create_pit, delete_pit, delete_all_pits
+  kinds: [scroll, clear_scroll, create_pit, delete_pit, delete_all_pits]
   api: scroll
-  outcome: rejected
-  note: "`scroll` raises NotImplementedError; walk results with `search_after` (or from / size). `clear_scroll` is a no-op."
+  outcome: partial
+  note: >-
+    Scroll and point-in-time ids carry their cursor, so they work on any
+    server until their keep-alive (at most 1d) runs out.
+  divergence: >-
+    Not a snapshot: later pages see writes made since the cursor opened.
+    `clear_scroll` and `delete_pit` cannot revoke an id before it expires.
 
 - id: api.ping
   category: index_api

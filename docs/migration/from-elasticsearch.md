@@ -70,7 +70,7 @@ the index mapping, and sends each value with its mapped type:
 
 | Elasticsearch type | Kosha field type |
 | --- | --- |
-| `text`, `match_only_text` | Text (`standard`, `whitespace` and `keyword` analyzers are kept; others, such as language analyzers, fall back to Kosha's default analysis) |
+| `text`, `match_only_text` | Text (`standard`, `whitespace`, `keyword` and `english` analyzers, and custom analyzers built from the standard, whitespace, keyword and `path_hierarchy` tokenizers with lowercase, stop and English stemming filters, are kept; others fall back to Kosha's default analysis). A `keyword` multi-field (`fields.keyword`) is kept as `name.keyword` |
 | `keyword`, `constant_keyword` | Keyword |
 | `long`, `integer`, `short`, `byte` | Integer |
 | `double`, `float`, `half_float`, `scaled_float` | Float |

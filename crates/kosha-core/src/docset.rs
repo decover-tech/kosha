@@ -219,6 +219,8 @@ pub fn evaluate_filter(clause: &FilterClause, store: &FilterStore, doc_count: u3
         }
         FilterClause::Bool { bool: b } => evaluate_bool(b, store, doc_count),
         FilterClause::MatchAll { .. } => DocSet::full(doc_count),
+        // Refused by `check_filter`: only a segment reader knows its ids.
+        FilterClause::Ids { .. } => DocSet::empty(doc_count),
         FilterClause::Exists { exists } => {
             let mut set = DocSet::empty(doc_count);
             let field = exists.field.as_str();
@@ -266,7 +268,10 @@ pub fn evaluate_filter(clause: &FilterClause, store: &FilterStore, doc_count: u3
             mark_prefixed(&mut set, store, prefix);
             set
         }
-        FilterClause::Glob { glob } => {
+        FilterClause::Glob { glob }
+        | FilterClause::Regex {
+            regex: crate::RegexFilter(glob),
+        } => {
             // A linear scan of the column, like `prefix`; the columnar
             // evaluator seeks to the glob's literal prefix instead.
             let mut set = DocSet::empty(doc_count);
@@ -279,6 +284,31 @@ pub fn evaluate_filter(clause: &FilterClause, store: &FilterStore, doc_count: u3
             }
             set
         }
+        FilterClause::Nested { nested } => {
+            let mut set = DocSet::empty(doc_count);
+            for (container, rest) in crate::nested::container_splits(&nested.path) {
+                if let Some(entries) = store.string_fields.get(container) {
+                    for (doc_seq, value) in entries {
+                        if !set.contains(*doc_seq)
+                            && crate::nested::container_matches(
+                                value,
+                                rest,
+                                &nested.path,
+                                &nested.query,
+                            )
+                        {
+                            set.insert(*doc_seq);
+                        }
+                    }
+                }
+            }
+            set
+        }
+        // Answered from a segment's postings (`SegmentReader::evaluate_filter`),
+        // never from a filter store; [`check_filter`] rejects them here.
+        FilterClause::ContainsTokens { .. }
+        | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Spans { .. } => DocSet::empty(doc_count),
     }
 }
 
@@ -303,7 +333,10 @@ pub fn check_filter(clause: &FilterClause, store: &FilterStore) -> Result<(), St
             }
             Ok(())
         }
-        FilterClause::Glob { glob } => {
+        FilterClause::Glob { glob }
+        | FilterClause::Regex {
+            regex: crate::RegexFilter(glob),
+        } => {
             let field = glob.field.as_str();
             if lookup_field(&store.string_fields, field).is_none()
                 && (lookup_field(&store.integer_fields, field).is_some()
@@ -325,8 +358,36 @@ pub fn check_filter(clause: &FilterClause, store: &FilterStore) -> Result<(), St
         | FilterClause::MatchAll { .. }
         | FilterClause::Exists { .. }
         | FilterClause::GeoDistance { .. } => Ok(()),
+        FilterClause::Nested { nested } if nested.query.has_token_clause() => {
+            Err(TOKEN_CLAUSE_NEEDS_POSTINGS.to_string())
+        }
+        // A `prefix` or `glob` on a numeric nested leaf is a client error,
+        // not a non-match a `must_not` would negate.
+        FilterClause::Nested { nested } => {
+            let containers: Vec<(&str, &str)> = crate::nested::container_splits(&nested.path)
+                .flat_map(|(container, rest)| {
+                    store
+                        .string_fields
+                        .get(container)
+                        .into_iter()
+                        .flatten()
+                        .map(move |(_, value)| (rest, value.as_str()))
+                })
+                .collect();
+            crate::nested::check_nested(nested, &containers)
+        }
+        FilterClause::ContainsTokens { .. }
+        | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Spans { .. }
+        | FilterClause::Ids { .. } => Err(TOKEN_CLAUSE_NEEDS_POSTINGS.to_string()),
     }
 }
+
+/// What [`check_filter`] reports for a token clause evaluated without a
+/// segment's postings (a bare filter store).
+pub const TOKEN_CLAUSE_NEEDS_POSTINGS: &str =
+    "`contains_tokens` / `contains_token_sequence` / `spans` can only be evaluated against \
+     indexed segments";
 
 /// The error [`check_filter`] reports for a `prefix` on a numeric field,
 /// shared with the columnar evaluator so both formats say the same thing.
@@ -815,6 +876,69 @@ mod tests {
     }
 
     #[test]
+    fn nested_matches_one_element_of_a_container() {
+        let mut store = FilterStore::default();
+        store.string_fields.insert(
+            "authors".into(),
+            vec![
+                (
+                    0,
+                    r#"[{"name":"Ada","org":"acme"},{"name":"Bob","org":"beta"}]"#.into(),
+                ),
+                (
+                    1,
+                    r#"{"name":"Ada","org":"beta","tags":[{"k":"x","v":1}]}"#.into(),
+                ),
+            ],
+        );
+        store.string_fields.insert(
+            "x".into(),
+            vec![(0, r#"[{"name":"Cy","org":"acme"}]"#.into())],
+        );
+        let eval = |json: &str| -> Vec<u32> {
+            let clause: FilterClause = serde_json::from_str(json).unwrap();
+            check_filter(&clause, &store).unwrap();
+            evaluate_filter(&clause, &store, 2).iter().collect()
+        };
+        let both = |name: &str, org: &str| {
+            format!(
+                r#"{{"nested": {{"path": "authors", "query": {{"bool": {{"must": [
+                    {{"term": {{"authors.name": "{name}"}}}},
+                    {{"term": {{"authors.org": "{org}"}}}}]}}}}}}}}"#
+            )
+        };
+        assert_eq!(eval(&both("Ada", "beta")), vec![1]);
+        assert_eq!(eval(&both("Bob", "beta")), vec![0]);
+        assert!(eval(&both("Bob", "acme")).is_empty());
+        let dbg: FilterClause = serde_json::from_str(r#"{"nested": {"path": "x", "query": {"bool": {"must": [{"range": {"x.score": {"gte": "4", "lte": "6"}}}, {"term": {"x.name": "Bob"}}]}}}}"#).unwrap();
+        assert!(evaluate_filter(&dbg, &store, 2).is_empty());
+        let dbg: FilterClause = serde_json::from_str(r#"{"nested": {"path": "x", "query": {"range": {"x.score": {"gte": "4", "lte": "6"}}}}}"#).unwrap();
+        assert!(evaluate_filter(&dbg, &store, 2).is_empty(), "range alone");
+        // A path inside the container, and a nested inside a nested.
+        assert_eq!(
+            eval(
+                r#"{"nested": {"path": "authors.tags", "query": {"bool": {"must": [
+                {"term": {"authors.tags.k": "x"}}, {"range": {"authors.tags.v": {"gte": "1"}}}]}}}}"#
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            eval(
+                r#"{"nested": {"path": "authors", "query": {"nested": {"path": "authors.tags",
+                "query": {"term": {"authors.tags.k": "x"}}}}}}"#
+            ),
+            vec![1]
+        );
+        for bad in [
+            r#"{"nested": {"path": "", "query": {"match_all": {}}}}"#,
+            r#"{"nested": {"path": "a", "query": {"contains_tokens": {"field": "a.b", "tokens": ["x"]}}}}"#,
+            r#"{"nested": {"path": "a"}}"#,
+        ] {
+            assert!(serde_json::from_str::<FilterClause>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn exists_matches_documents_with_a_value_in_any_column_type() {
         let mut store = store();
         store
@@ -1010,7 +1134,10 @@ mod glob_tests {
 
     fn glob(json: &str) -> GlobFilter {
         match serde_json::from_str::<FilterClause>(json).unwrap() {
-            FilterClause::Glob { glob } => glob,
+            FilterClause::Glob { glob }
+            | FilterClause::Regex {
+                regex: crate::RegexFilter(glob),
+            } => glob,
             other => panic!("expected Glob, got {other:?}"),
         }
     }
@@ -1157,6 +1284,130 @@ mod glob_tests {
             .contains("nested"));
         let wide = "[a-z]".repeat(crate::MAX_GLOB_PATTERN_BYTES / 5);
         assert!(GlobFilter::new("p", wide, false).is_ok());
+    }
+
+    fn regex(json: &str) -> Result<crate::RegexFilter, String> {
+        match serde_json::from_str::<FilterClause>(&format!(r#"{{"regex": {json}}}"#)) {
+            Ok(FilterClause::Regex { regex }) => Ok(regex),
+            Ok(other) => panic!("expected Regex, got {other:?}"),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    #[test]
+    fn regex_syntax_and_matching() {
+        let r = regex(r#"{"path": "^src/.*\\.rs$"}"#).unwrap();
+        assert!(r.is_match("src/a/b.rs"));
+        assert!(!r.is_match("lib/src/a.rs"), "anchored");
+        assert!(!r.is_match("src/a.rsx"));
+        let unanchored = regex(r#"{"path": "rs"}"#).unwrap();
+        assert!(unanchored.is_match("a/rs/b"), "unanchored matches anywhere");
+        let class = regex(r#"{"code": "^[A-Z]{2}-\\d+$"}"#).unwrap();
+        assert!(class.is_match("KS-42") && !class.is_match("ks-42") && !class.is_match("KS-"));
+        let alt = regex(r#"{"t": "^(cat|dog)s?$"}"#).unwrap();
+        assert!(alt.is_match("dogs") && alt.is_match("cat") && !alt.is_match("cow"));
+        let ci = regex(r#"{"t": {"value": "^kosha", "case_insensitive": true}}"#).unwrap();
+        assert!(ci.is_match("KOSHA db") && ci.is_match("Kosha"));
+        let uni = regex(r#"{"t": "^caf.$"}"#).unwrap();
+        assert!(uni.is_match("café"), "`.` is one character, not one byte");
+        let r = regex(r#"{"path": "^src/.*"}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&FilterClause::Regex { regex: r }).unwrap(),
+            r#"{"regex":{"path":"^src/.*"}}"#
+        );
+    }
+
+    #[test]
+    fn regex_literal_prefix_narrows_the_dictionary() {
+        for (pattern, prefix) in [
+            ("^src/.*", "src/"),
+            ("^abc?d", "ab"),
+            ("^ab*", "a"),
+            ("^ab{2}", "a"),
+            ("^ab+", "a"),
+            ("^abc+*d$", "ab"),
+            ("^a\\.b", "a"),
+            ("src/", ""),
+            ("^a|^b", ""),
+            ("^(?i)ab", ""),
+        ] {
+            let r = crate::GlobFilter::regex("p", pattern, false).unwrap();
+            assert_eq!(r.literal_prefix(), prefix, "{pattern}");
+            // Every match starts with the prefix.
+            for v in ["src/x", "abd", "abbd", "abcd", "ad", "a", "a.b", "b"] {
+                if r.is_match(v) {
+                    assert!(v.starts_with(prefix), "{pattern} matched {v}");
+                }
+            }
+        }
+        let ci = crate::GlobFilter::regex("p", "^src/", true).unwrap();
+        assert_eq!(ci.literal_prefix(), "");
+    }
+
+    #[test]
+    fn regex_rejects_bad_patterns_naming_the_field() {
+        for bad in [
+            r#"{"path": "("}"#,
+            r#"{"path": "a(?=b)"}"#,
+            r#"{"path": "(a)\\1"}"#,
+            r#"{"path": "(?<!a)b"}"#,
+        ] {
+            let e = regex(bad).unwrap_err();
+            assert!(e.contains("regex `path`"), "{bad}: {e}");
+        }
+        let long = format!(
+            r#"{{"path": "{}"}}"#,
+            "a".repeat(crate::MAX_REGEX_PATTERN_BYTES + 1)
+        );
+        assert!(regex(&long).unwrap_err().contains("longer than"));
+        let huge = format!(r#"{{"path": "{}"}}"#, "\\w{1000}".repeat(10));
+        assert!(regex(&huge).is_err(), "compiled size limit");
+        assert!(regex(r#"{"a": "x", "b": "y"}"#).is_err());
+    }
+
+    #[test]
+    fn regex_evaluation_equals_a_brute_force_scan() {
+        let mut state = 0x9e37_79b9_u32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let alphabet = ['a', 'b', 'c', '/', '.', 'é'];
+        let values: Vec<String> = (0..400)
+            .map(|_| {
+                let len = next() % 8;
+                (0..len)
+                    .map(|_| alphabet[(next() % alphabet.len() as u32) as usize])
+                    .collect()
+            })
+            .collect();
+        let mut store = FilterStore::default();
+        store.string_fields.insert(
+            "p".into(),
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i as u32, v.clone()))
+                .collect(),
+        );
+        for pattern in ["^a", "b$", "^a.*c$", "a|é", "^[ab]+/", "^ab?c", "\\.", "^$"] {
+            let clause = FilterClause::Regex {
+                regex: crate::RegexFilter(crate::GlobFilter::regex("p", pattern, false).unwrap()),
+            };
+            let re = regex::Regex::new(pattern).unwrap();
+            let expected: Vec<u32> = values
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| re.is_match(v))
+                .map(|(i, _)| i as u32)
+                .collect();
+            let got: Vec<u32> = evaluate_filter(&clause, &store, values.len() as u32)
+                .iter()
+                .collect();
+            assert_eq!(got, expected, "{pattern}");
+        }
     }
 
     #[test]

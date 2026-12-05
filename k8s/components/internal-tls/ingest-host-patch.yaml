@@ -11,5 +11,12 @@ spec:
       containers:
         - name: kosha
           env:
+            # Repeated here, ahead of KOSHA_INGEST_HOST: a strategic-merge
+            # patch moves the entries it names to the front of the list, and
+            # Kubernetes only expands $(VAR) from variables defined earlier.
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: KOSHA_INGEST_HOST
-              value: https://kosha-ingest-service.kosha.svc.cluster.local:8080
+              value: https://kosha-ingest-service.$(POD_NAMESPACE).svc.cluster.local:8080

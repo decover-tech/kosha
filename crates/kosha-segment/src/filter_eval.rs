@@ -97,7 +97,10 @@ pub fn check_filter_columns(
             }
             Ok(())
         }
-        FilterClause::Glob { glob } => {
+        FilterClause::Glob { glob }
+        | FilterClause::Regex {
+            regex: kosha_core::RegexFilter(glob),
+        } => {
             if string_column(source, &glob.field)?.is_some() {
                 return Ok(());
             }
@@ -116,6 +119,24 @@ pub fn check_filter_columns(
             .chain(&b.must_not)
             .chain(&b.should)
             .try_for_each(|child| check_filter_columns(child, source)),
+        FilterClause::Nested { nested } => {
+            if !kosha_core::nested::has_pattern_clause(&nested.query) {
+                return Ok(());
+            }
+            let mut columns = Vec::new();
+            for (container, rest) in kosha_core::nested::container_splits(&nested.path) {
+                if let Some(column) = source.column(container, FilterColumnKind::String)? {
+                    columns.push((rest, column));
+                }
+            }
+            let mut containers = Vec::new();
+            for (rest, column) in &columns {
+                if let FilterColumn::String(c) = &**column {
+                    containers.extend((0..c.term_count() as u32).map(|ord| (*rest, c.term(ord))));
+                }
+            }
+            kosha_core::nested::check_nested(nested, &containers).map_err(KoshaError::InvalidQuery)
+        }
         _ => Ok(()),
     }
 }
@@ -177,7 +198,10 @@ pub fn evaluate_filter_columns(
             }
             set
         }
-        FilterClause::Glob { glob } => {
+        FilterClause::Glob { glob }
+        | FilterClause::Regex {
+            regex: kosha_core::RegexFilter(glob),
+        } => {
             // Every match starts with the glob's literal prefix, so only
             // the dictionary range holding it is tested (all of it when
             // there is no prefix). List terms sort by their JSON text, so
@@ -202,6 +226,39 @@ pub fn evaluate_filter_columns(
             set
         }
         FilterClause::MatchAll { .. } => DocSet::full(doc_count),
+        FilterClause::Nested { nested } => {
+            // Each distinct container value is parsed and tested once; its
+            // documents come from the term's bitmap.
+            let mut set = DocSet::empty(doc_count);
+            for (container, rest) in kosha_core::nested::container_splits(&nested.path) {
+                let Some(column) = source.column(container, FilterColumnKind::String)? else {
+                    continue;
+                };
+                if let FilterColumn::String(c) = &*column {
+                    for ord in 0..c.term_count() as u32 {
+                        if kosha_core::nested::container_matches(
+                            c.term(ord),
+                            rest,
+                            &nested.path,
+                            &nested.query,
+                        ) {
+                            c.for_each_doc(ord, |doc| set.insert(doc));
+                        }
+                    }
+                }
+            }
+            set
+        }
+        // `SegmentReader::evaluate_filter` answers these from postings and
+        // never hands them to the column evaluator.
+        FilterClause::ContainsTokens { .. }
+        | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Spans { .. }
+        | FilterClause::Ids { .. } => {
+            return Err(KoshaError::InvalidQuery(
+                kosha_core::docset::TOKEN_CLAUSE_NEEDS_POSTINGS.to_string(),
+            ))
+        }
         FilterClause::Exists { exists } => {
             let mut set = DocSet::empty(doc_count);
             let field = exists.field.as_str();
@@ -759,6 +816,11 @@ mod tests {
             json!({"glob": {"id": "*-0009{1,8}"}}),
             json!({"glob": {"matterId": "m[!2]"}}),
             json!({"glob": {"matterId": {"value": "M*", "case_insensitive": true}}}),
+            json!({"regex": {"id": "^id-000[1-3]"}}),
+            json!({"regex": {"id": "9$"}}),
+            json!({"regex": {"id": "^id-(0004|0007)"}}),
+            json!({"regex": {"matterId": {"value": "^M[13]$", "case_insensitive": true}}}),
+            json!({"regex": {"matterId": "^m.?$"}}),
             json!({"glob": {"matterId": "M*"}}),
             json!({"glob": {"tags": "ur*"}}),
             json!({"glob": {"tags": "\\[*"}}),

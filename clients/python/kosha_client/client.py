@@ -5,12 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import re
-import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from typing import Any, Iterable, Iterator, Sequence
 
 from . import native
@@ -39,18 +37,24 @@ logger = logging.getLogger(__name__)
 # kind is added here without one. Anything not listed is refused.
 
 # Clauses ``_to_filter`` translates, in filter or query context.
-FILTER_KINDS = frozenset({"match_all", "term", "terms", "range", "exists", "prefix", "bool"})
+FILTER_KINDS = frozenset({
+    "match_all", "term", "terms", "range", "exists", "prefix", "bool", "ids", "nested",
+})
 # Full-text leaves ``_text_leaf`` translates.
 TEXT_QUERY_KINDS = frozenset({"match", "multi_match", "match_phrase", "wildcard"})
+# Positional queries ``_span_filter`` translates to a ``spans`` filter (#716).
+SPAN_QUERY_KINDS = frozenset({
+    "span_term", "span_near", "span_or", "span_multi", "span_not", "span_first", "intervals",
+})
 # Every query clause the translator places (filters run in query context too).
-QUERY_KINDS = TEXT_QUERY_KINDS | FILTER_KINDS | frozenset({"knn", "function_score"})
+QUERY_KINDS = TEXT_QUERY_KINDS | FILTER_KINDS | SPAN_QUERY_KINDS | frozenset({"knn", "function_score", "fuzzy", "script_score"})
 # Top-level search body keys ``_translate_search`` reads. Any other key is
 # not sent to Kosha.
 SEARCH_BODY_KEYS = frozenset(
     {
         "query", "size", "from", "knn", "post_filter", "search_after", "aggs",
         "aggregations", "sort", "track_total_hits", "rerank", "request_cache",
-        "collapse", "_source", "highlight",
+        "collapse", "_source", "highlight", "min_score",
     }
 )
 
@@ -156,8 +160,6 @@ class KoshaClient:
         # Duck-typed transport so opensearchpy.helpers.bulk() can chunk
         # actions before delegating to self.bulk().
         self.transport = CompatTransport()
-        self._tasks: dict[str, dict] = {}
-        self._tasks_lock = threading.Lock()
 
         logger.info(
             "KoshaClient targeting %s namespace=%s api_key=%s",
@@ -172,6 +174,7 @@ class KoshaClient:
     _V1_ACTIONS = {
         "index": "documents",
         "replace": "replace",
+        "update": "update",
         "search": "search",
         "exists": "exists",
         "flush": "flush",
@@ -265,8 +268,14 @@ class KoshaClient:
         ``rerank`` (or a ``"rerank"`` key in the body) asks the server to
         rerank the top hits with an external model; see ``rerank_spec``.
         """
+        if "scroll" in params or "pit" in (body or {}):
+            # Scroll and point-in-time cursors live on the server (#722).
+            path = "_search"
+            if "pit" not in (body or {}):
+                path = urllib.parse.quote(self._resolve_ns(index), safe="") + "/_search"
+            return self._opensearch("POST", path, body or {}, params)
         ns = self._resolve_ns(index)
-        body = body or {}
+        body = self._with_mapping(ns, body or {})
         # Extra HTTP headers, as in opensearch-py; `X-Request-Id` is echoed
         # on the server's log lines for this request.
         headers = params.pop("headers", None)
@@ -287,6 +296,12 @@ class KoshaClient:
                 result = {"results": [], "total_hits": 0}
             else:
                 raise
+        if context["top_hits"]:
+            response = self._build_search_response(result, 0, context)
+            matching = {k: body[k] for k in ("query", "post_filter", "min_score") if k in body}
+            self._run_top_hits(kosha_body, context["top_hits"], response, headers, matching)
+            response["took"] = int((time.monotonic() - start) * 1000)
+            return response
         took_ms = int((time.monotonic() - start) * 1000)
         return self._build_search_response(result, took_ms, context)
 
@@ -369,6 +384,103 @@ class KoshaClient:
             return []
         return list(value) if isinstance(value, (list, tuple)) else [value]
 
+    _DATE_UNITS = {"y": "years", "M": "months", "w": "weeks", "d": "days", "h": "hours", "H": "hours", "m": "minutes", "s": "seconds"}
+    _DATE_MATH = re.compile(r"([+-])(\d+)([yMwdhHms])|/([yMwdhHms])")
+
+    @classmethod
+    def _date_bound(cls, value: Any, bound: str, zone: str | None) -> str:
+        """A range bound as Kosha compares it. Date math (``now-1d/d``,
+        ``2024-01-01||+1M``) is resolved here, rounding up for ``gt`` /
+        ``lte`` as OpenSearch does, and ``time_zone`` shifts zone-less dates
+        and rounding to UTC. Anything else passes through unchanged."""
+        if not isinstance(value, str) or isinstance(value, bool):
+            return cls._scalar(value)
+        is_math = value.startswith("now") or "||" in value
+        if not is_math and (zone or "UTC") in ("UTC", "Z", "+00:00", "-00:00", "+0000", "Etc/UTC"):
+            return value
+        import datetime as dt
+        tz = cls._time_zone(zone)
+        if value.startswith("now"):
+            anchor, math = dt.datetime.now(dt.timezone.utc).astimezone(tz), value[3:]
+        else:
+            text, _, math = value.partition("||")
+            try:
+                anchor = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                if is_math:
+                    raise cls._unsupported(f"date {text!r}")
+                return value  # not a date: a plain string bound
+            if anchor.tzinfo is None:
+                anchor = anchor.replace(tzinfo=tz)
+            if not is_math and len(text) <= 10 and bound in ("gt", "lte"):
+                # A bare day rounds up like `||/d`.
+                math = "/d"
+            anchor = anchor.astimezone(tz)
+        pos = 0
+        while pos < len(math):
+            m = cls._DATE_MATH.match(math, pos)
+            if not m:
+                raise cls._unsupported(f"date math {value!r}")
+            pos = m.end()
+            if m.group(4):
+                anchor = cls._round_date(anchor, m.group(4), up=bound in ("gt", "lte"))
+            else:
+                n = int(m.group(2)) * (1 if m.group(1) == "+" else -1)
+                anchor = cls._add_date(anchor, m.group(3), n)
+        out = anchor.astimezone(dt.timezone.utc)
+        if bound in ("gte", "lt") and out.time() == dt.time():
+            # A lower day boundary as a bare date: a stored day value
+            # (`2024-02-01`) then compares equal to it, not before it.
+            return out.strftime("%Y-%m-%d")
+        return out.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ" % (out.microsecond // 1000)
+
+    @classmethod
+    def _time_zone(cls, zone: str | None):
+        import datetime as dt
+        if not zone or zone in ("Z", "UTC"):
+            return dt.timezone.utc
+        m = re.fullmatch(r"([+-])(\d{2}):?(\d{2})", zone)
+        if m:
+            delta = dt.timedelta(hours=int(m.group(2)), minutes=int(m.group(3)))
+            return dt.timezone(delta if m.group(1) == "+" else -delta)
+        try:
+            from zoneinfo import ZoneInfo
+            return ZoneInfo(zone)
+        except Exception:
+            raise cls._unsupported(f"time_zone {zone!r}")
+
+    @classmethod
+    def _add_date(cls, when, unit: str, n: int):
+        import calendar
+        import datetime as dt
+        if unit in ("y", "M"):
+            months = when.month - 1 + n * (12 if unit == "y" else 1)
+            year, month = when.year + months // 12, months % 12 + 1
+            day = min(when.day, calendar.monthrange(year, month)[1])
+            return when.replace(year=year, month=month, day=day)
+        return when + dt.timedelta(**{cls._DATE_UNITS[unit]: n})
+
+    @classmethod
+    def _round_date(cls, when, unit: str, up: bool):
+        import datetime as dt
+        if unit == "y":
+            start = when.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+        elif unit == "M":
+            start = when.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        elif unit == "w":
+            start = (when - dt.timedelta(days=when.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+        elif unit == "d":
+            start = when.replace(hour=0, minute=0, second=0, microsecond=0)
+        elif unit in ("h", "H"):
+            start = when.replace(minute=0, second=0, microsecond=0)
+        elif unit == "m":
+            start = when.replace(second=0, microsecond=0)
+        else:
+            start = when.replace(microsecond=0)
+        if not up:
+            return start
+        return cls._add_date(start, unit, 1) - dt.timedelta(milliseconds=1)
+
     @classmethod
     def _translate_highlight(cls, highlight: dict) -> dict:
         """ES ``highlight`` → Kosha's: every field, with its tags.
@@ -407,6 +519,85 @@ class KoshaClient:
         spec["fields"] = fields
         return spec
 
+    _FRAGMENT_KEYS = ("number_of_fragments", "fragment_size", "no_match_size")
+
+    @classmethod
+    def _highlight_options(cls, highlight: dict, spec: dict) -> dict:
+        """Per field, the fragment options Kosha does not apply itself
+        (``number_of_fragments``, ``fragment_size``, ``no_match_size``) and
+        the tags its fragments carry. Kosha returns every value whole, marked
+        up; ``_shape_highlight`` cuts those down to what OpenSearch returns.
+        Fields without such an option are left as Kosha returns them."""
+        raw = highlight.get("fields")
+        entries = list(raw.items()) if isinstance(raw, dict) else [
+            item for entry in raw for item in entry.items()
+        ]
+        out = {}
+        for name, options in entries:
+            merged = {
+                k: (options or {}).get(k, highlight.get(k))
+                for k in cls._FRAGMENT_KEYS
+            }
+            merged = {k: v for k, v in merged.items() if v is not None}
+            if not merged:
+                continue
+            for k, v in merged.items():
+                if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                    raise cls._unsupported(f"highlight {k} {v!r}")
+            field = spec["fields"].get(name, {})
+            merged["pre"] = (field.get("pre_tags") or spec.get("pre_tags") or ["<b>"])[0]
+            merged["post"] = (field.get("post_tags") or spec.get("post_tags") or ["</b>"])[0]
+            out[name] = merged
+        return out
+
+    @classmethod
+    def _shape_highlight(cls, highlight: dict, options: dict) -> dict:
+        out = {}
+        for name, fragments in highlight.items():
+            opts = options.get(name)
+            if opts:
+                fragments = cls._shape_fragments(list(fragments), opts)
+            if fragments:
+                out[name] = fragments
+        return out
+
+    @staticmethod
+    def _shape_fragments(values: list, opts: dict) -> list:
+        pre, post = opts["pre"], opts["post"]
+        count = opts.get("number_of_fragments", 5)
+        size = opts.get("fragment_size", 100)
+        matched = [v for v in values if pre in v]
+        if not matched:
+            keep = opts.get("no_match_size", 0)
+            return [values[0][:keep]] if keep and values else []
+        if count == 0:
+            return matched
+        out = []
+        for text in matched[:count]:
+            first = text.index(pre)
+            close = text.find(post, first)
+            close = len(text) if close < 0 else close + len(post)
+            # `fragment_size` counts characters of text, not of tags.
+            pad = max(0, size - (close - first - len(pre) - len(post))) // 2
+            start = max(0, first - pad)
+            if start:
+                space = text.rfind(" ", 0, start)
+                start = 0 if space < 0 else space + 1
+            end = close + pad
+            # Never cut inside a tag or between a tag and its close.
+            for tag in (pre, post):
+                at = text.rfind(tag, 0, end)
+                if at >= 0 and at < end < at + len(tag):
+                    end = at + len(tag)
+            if text.count(pre, start, end) > text.count(post, start, end):
+                nxt = text.find(post, end)
+                end = len(text) if nxt < 0 else nxt + len(post)
+            if end < len(text):
+                space = text.find(" ", end)
+                end = len(text) if space < 0 else space
+            out.append(text[start:end].strip())
+        return out
+
     @staticmethod
     def _scalar(value: Any) -> str:
         """A filter value as Kosha compares it: always a string.
@@ -439,19 +630,40 @@ class KoshaClient:
         if not isinstance(clause, dict) or len(clause) != 1:
             raise cls._unsupported(f"filter clause {clause!r}")
         kind, spec = next(iter(clause.items()))
+        if kind in SPAN_QUERY_KINDS:
+            field, query, _ = cls._span_filter(clause)
+            return {"spans": {"field": field, "query": query}}
         if kind not in FILTER_KINDS:
             raise cls._unsupported(f"'{kind}' as a filter")
 
         if kind == "match_all":
             return {"match_all": {}}
 
+        if kind == "ids":
+            return {"ids": {"values": [cls._scalar(v) for v in cls._as_list((spec or {}).get("values"))]}}
+
+        if kind in ("term", "terms") and "_id" in (spec or {}):
+            if set(spec) - {"_id", "boost"}:
+                raise cls._unsupported(f"a {kind} filter on _id and other fields")
+            value = spec["_id"]
+            if kind == "term":
+                value = [value.get("value") if isinstance(value, dict) else value]
+            return {"ids": {"values": [cls._scalar(v) for v in cls._as_list(value)]}}
+
+        if kind == "term" and len(spec or {}) == 1:
+            ((field, value),) = spec.items()
+            if isinstance(value, dict) and value.get("_kosha_tokens"):
+                # A term on a path_hierarchy field (see
+                # ``IndexOps._rewrite_fields``): the path's own prefix tokens.
+                return {
+                    "contains_tokens": {"field": field, "text": str(value["value"]), "mode": "all"}
+                }
+
         if kind == "term":
             out = {}
             for field, value in (spec or {}).items():
                 if field == "boost":
                     continue
-                if field == "_id":
-                    raise cls._unsupported("a term filter on _id")
                 if isinstance(value, dict):
                     value = value.get("value")
                 out[field] = cls._scalar(value)
@@ -464,8 +676,6 @@ class KoshaClient:
             for field, values in (spec or {}).items():
                 if field == "boost":
                     continue
-                if field == "_id":
-                    raise cls._unsupported("a terms filter on _id")
                 out[field] = [cls._scalar(v) for v in cls._as_list(values)]
             if not out:
                 raise cls._unsupported(f"empty terms clause {clause!r}")
@@ -479,8 +689,9 @@ class KoshaClient:
                 unknown = set(bounds) - set(cls._BOUND_KEYS) - cls._IGNORED_RANGE_KEYS
                 if unknown:
                     raise cls._unsupported(f"range option(s) {sorted(unknown)}")
+                zone = bounds.get("time_zone")
                 out[field] = {
-                    k: cls._scalar(v)
+                    k: cls._date_bound(v, k, zone)
                     for k, v in bounds.items()
                     if k in cls._BOUND_KEYS and v is not None
                 }
@@ -497,6 +708,21 @@ class KoshaClient:
 
         if kind == "prefix":
             return cls._prefix_filter(clause, spec)
+
+        if kind == "nested":
+            # One element of the objects at `path` has to pass the inner
+            # query on its own (#717). It runs as a filter: `score_mode`
+            # has no score to combine.
+            spec = spec if isinstance(spec, dict) else {}
+            unknown = set(spec) - {"path", "query", "score_mode", "ignore_unmapped", "boost", "_name"}
+            if unknown:
+                raise cls._unsupported(f"nested option(s) {sorted(unknown)}")
+            path = spec.get("path")
+            if not isinstance(path, str) or not path or "query" not in spec:
+                raise cls._unsupported(f"nested clause {clause!r}")
+            if spec.get("score_mode", "avg") not in ("avg", "max", "min", "sum", "none"):
+                raise cls._unsupported(f"nested score_mode {spec['score_mode']!r}")
+            return {"nested": {"path": path, "query": cls._to_filter(spec["query"])}}
 
         if kind == "bool":
             spec = spec or {}
@@ -568,9 +794,12 @@ class KoshaClient:
         if raw is None:
             return 0 if has_required else 1
         try:
-            return int(raw)
+            need = int(raw)
         except (TypeError, ValueError):
             raise cls._unsupported(f"minimum_should_match={raw!r}") from None
+        # Without must/filter, a bool still needs one should clause to match
+        # (Lucene's rule); 0 does not turn them optional.
+        return need if has_required else max(need, 1)
 
     @classmethod
     def _is_filter(cls, clause: Any) -> bool:
@@ -579,6 +808,174 @@ class KoshaClient:
             return True
         except KoshaRequestError:
             return False
+
+    @classmethod
+    def _span_filter(cls, clause: dict) -> tuple[str, dict, list]:
+        """``(field, spans query, terms)`` for an OpenSearch ``span_*`` or
+        ``intervals`` query (#716); ``terms`` are its literal terms, which
+        score it with BM25."""
+        terms: list = []
+        fields: set = set()
+
+        def one(spec: Any, what: str) -> tuple:
+            if not isinstance(spec, dict) or len(spec) != 1:
+                raise cls._unsupported(f"{what} {spec!r}")
+            ((k, v),) = spec.items()
+            return k, v
+
+        def on(field: str) -> None:
+            fields.add(field)
+            if len(fields) > 1:
+                raise cls._unsupported(f"span clauses over several fields {sorted(fields)}")
+
+        def span(node: Any) -> dict:
+            kind, spec = one(node, "span clause")
+            spec = spec if isinstance(spec, dict) else {}
+            if kind == "span_term":
+                field, value = one(node[kind], "span_term")
+                on(field)
+                if isinstance(value, dict):
+                    if set(value) - {"value", "term", "boost"}:
+                        raise cls._unsupported(f"span_term option(s) {sorted(value)}")
+                    value = value.get("value", value.get("term"))
+                terms.append(str(value))
+                return {"term": str(value)}
+            if kind in ("span_near", "span_or"):
+                allowed = {"clauses", "boost"} | ({"slop", "in_order"} if kind == "span_near" else set())
+                if set(spec) - allowed:
+                    raise cls._unsupported(f"{kind} option(s) {sorted(set(spec) - allowed)}")
+                clauses = [span(c) for c in cls._as_list(spec.get("clauses"))]
+                if not clauses:
+                    raise cls._unsupported(f"{kind} without clauses")
+                if kind == "span_or":
+                    return {"or": clauses}
+                return {"near": {
+                    "clauses": clauses,
+                    "slop": int(spec.get("slop", 0)),
+                    "in_order": bool(spec.get("in_order", True)),
+                }}
+            if kind == "span_multi":
+                inner_kind, inner = one(spec.get("match"), "span_multi match")
+                if inner_kind not in ("prefix", "wildcard"):
+                    raise cls._unsupported(f"span_multi over {inner_kind}")
+                field, value = one(inner, inner_kind)
+                on(field)
+                if isinstance(value, dict):
+                    if value.get("case_insensitive"):
+                        raise cls._unsupported(f"span_multi {inner_kind} case_insensitive")
+                    value = value.get("value", value.get(inner_kind, value.get("wildcard")))
+                return {inner_kind: {"value": str(value)}}
+            if kind == "span_not":
+                if set(spec) - {"include", "exclude", "pre", "post", "dist", "boost"}:
+                    raise cls._unsupported(f"span_not option(s) {sorted(spec)}")
+                dist = int(spec.get("dist", 0))
+                out = {"include": span(spec.get("include")), "exclude": span(spec.get("exclude"))}
+                pre, post = int(spec.get("pre", dist)), int(spec.get("post", dist))
+                if pre:
+                    out["pre"] = pre
+                if post:
+                    out["post"] = post
+                return {"not": out}
+            if kind == "span_first":
+                if set(spec) - {"match", "end", "boost"}:
+                    raise cls._unsupported(f"span_first option(s) {sorted(spec)}")
+                return {"first": {"query": span(spec.get("match")), "end": int(spec.get("end", 0))}}
+            raise cls._unsupported(f"span clause {kind!r}")
+
+        def gaps(spec: dict) -> dict:
+            out: dict = {}
+            max_gaps = int(spec.get("max_gaps", -1))
+            if max_gaps >= 0:
+                out["slop"] = max_gaps
+            if spec.get("ordered"):
+                out["ordered" if "query" in spec else "in_order"] = True
+            return out
+
+        def rule(node: Any) -> dict:
+            kind, spec = one(node, "intervals rule")
+            spec = spec if isinstance(spec, dict) else {}
+            if "filter" in spec or "analyzer" in spec or "use_field" in spec:
+                raise cls._unsupported(f"intervals {kind} filter / analyzer / use_field")
+            if kind == "match":
+                if set(spec) - {"query", "max_gaps", "ordered"}:
+                    raise cls._unsupported(f"intervals match option(s) {sorted(spec)}")
+                text = str(spec.get("query", ""))
+                terms.append(text)
+                return {"match": {"text": text, **gaps(spec)}}
+            if kind in ("prefix", "wildcard"):
+                key = "prefix" if kind == "prefix" else "pattern"
+                if set(spec) - {key}:
+                    raise cls._unsupported(f"intervals {kind} option(s) {sorted(spec)}")
+                # Normalized by the field's analyzer, unlike span_multi.
+                return {kind: {"value": str(spec.get(key, "")), "normalize": True}}
+            if kind in ("all_of", "any_of"):
+                allowed = {"intervals"} | ({"max_gaps", "ordered"} if kind == "all_of" else set())
+                if set(spec) - allowed:
+                    raise cls._unsupported(f"intervals {kind} option(s) {sorted(set(spec) - allowed)}")
+                clauses = [rule(c) for c in cls._as_list(spec.get("intervals"))]
+                if not clauses:
+                    raise cls._unsupported(f"intervals {kind} without intervals")
+                if kind == "any_of":
+                    return {"or": clauses}
+                return {"near": {"clauses": clauses, **gaps(spec)}}
+            raise cls._unsupported(f"intervals rule {kind!r}")
+
+        kind, spec = one(clause, "query clause")
+        if kind == "intervals":
+            field, body = one(spec, "intervals")
+            on(field)
+            query = rule(body)
+        else:
+            query = span(clause)
+        (field,) = fields
+        return field, query, terms
+
+    @classmethod
+    def _has_span(cls, node: Any) -> bool:
+        if isinstance(node, list):
+            return any(cls._has_span(n) for n in node)
+        if isinstance(node, dict):
+            return any(k in SPAN_QUERY_KINDS or cls._has_span(v) for k, v in node.items())
+        return False
+
+    _FUZZY_OPTIONS = {
+        "fuzziness": "fuzziness",
+        "prefix_length": "prefix_length",
+        "max_expansions": "max_expansions",
+        "transpositions": "transpositions",
+        "fuzzy_transpositions": "transpositions",
+    }
+
+    @classmethod
+    def _fuzzy_leaf(cls, clause: dict) -> tuple[dict, str] | None:
+        """``(FuzzyQuery, operator)`` for a ``fuzzy`` query or a ``match``
+        with ``fuzziness``; ``None`` for anything else."""
+        if not isinstance(clause, dict) or len(clause) != 1:
+            return None
+        kind, spec = next(iter(clause.items()))
+        if kind not in ("fuzzy", "match") or not isinstance(spec, dict) or len(spec) != 1:
+            return None
+        field, value = next(iter(spec.items()))
+        if kind == "match" and not (isinstance(value, dict) and "fuzziness" in value):
+            return None
+        if not isinstance(value, dict):
+            value = {"value": value}
+        text_key = "query" if kind == "match" else "value"
+        allowed = set(cls._FUZZY_OPTIONS) | {text_key, "boost", "rewrite"}
+        if kind == "match":
+            allowed |= {"operator"}
+        extra = set(value) - allowed
+        if extra:
+            raise cls._unsupported(f"{kind} option(s) {sorted(extra)}")
+        out: dict = {"field": "" if cls._is_all_fields(field) else field, "value": str(value.get(text_key, ""))}
+        for key, native in cls._FUZZY_OPTIONS.items():
+            if key in value:
+                option = value[key]
+                if key == "fuzziness" and isinstance(option, str) and option.isdigit():
+                    option = int(option)
+                out[native] = option
+        operator = str(value.get("operator", "or")).lower() if kind == "match" else "and"
+        return out, operator
 
     @classmethod
     def _text_leaf(cls, clause: dict) -> tuple[str, Any] | None:
@@ -704,11 +1101,173 @@ class KoshaClient:
             "phrase": None,
             "wildcard": None,
             "knn": None,
+            "fuzzy": None,         # ({FuzzyQuery}, operator)
             "must": [],
             "must_not": [],
+            "scored_should": False,  # optional should clauses were dropped
+            "match_none": False,     # a required clause with no terms
         }
         cls._absorb(query or {}, plan, required=True)
         return plan
+
+    @classmethod
+    def _plan_or_tree(cls, query: dict, scored: bool) -> tuple[dict, dict | None]:
+        """``(plan, tree)``: the one-text-query plan when the query fits it,
+        else (or when it drops scoring clauses a score-ranked search needs)
+        an empty plan plus the whole query as one filter tree (#715)."""
+        try:
+            plan = cls._plan_query(query)
+        except KoshaRequestError as err:
+            try:
+                tree = cls._tree_filter(query)
+            except KoshaRequestError:
+                raise err from None
+            return cls._plan_query({}), tree
+        # A span query is a filter in the plan; scoring it needs the tree.
+        if (plan["scored_should"] or cls._has_span(query)) and scored:
+            try:
+                return cls._plan_query({}), cls._tree_filter(query)
+            except KoshaRequestError:
+                pass
+        return plan, None
+
+    @classmethod
+    def _tree_filter(cls, clause: Any) -> dict:
+        """Any boolean query as a Kosha filter tree. Text leaves become
+        token clauses the server analyzes with each field's analyzer:
+        ``match`` → ``contains_tokens`` (all / any), ``match_phrase`` →
+        ``contains_token_sequence`` (with ``slop``)."""
+        if not clause:
+            return {"match_all": {}}
+        if not isinstance(clause, dict) or len(clause) != 1:
+            raise cls._unsupported(f"query clause {clause!r}")
+        kind, spec = next(iter(clause.items()))
+        if kind == "match_all":
+            return {"match_all": {}}
+        if kind == "function_score":
+            if cls._function_score(spec or {}) is not None:
+                raise cls._unsupported("function_score functions over a boolean text query")
+            return cls._tree_filter((spec or {}).get("query") or {})
+        leaf = cls._text_leaf(clause)
+        if leaf is not None:
+            return cls._leaf_filter(*leaf)
+        if kind != "bool":
+            return cls._to_filter(clause)
+        spec = spec or {}
+        unknown = set(spec) - {
+            "must", "filter", "must_not", "should", "minimum_should_match", "boost",
+        }
+        if unknown:
+            raise cls._unsupported(f"bool option(s) {sorted(unknown)}")
+        required = cls._as_list(spec.get("must")) + cls._as_list(spec.get("filter"))
+        must = [m for m in map(cls._tree_filter, required) if m != {"match_all": {}}]
+        must_not = [cls._tree_filter(c) for c in cls._as_list(spec.get("must_not"))]
+        should_raw = cls._as_list(spec.get("should"))
+        need = cls._should_need(spec, has_required=bool(required))
+        out: dict = {}
+        if must:
+            out["must"] = must
+        if must_not:
+            out["must_not"] = must_not
+        if should_raw and need > 0:
+            out["should"] = [cls._tree_filter(c) for c in should_raw]
+            out["minimum_should_match"] = need
+        if not out:
+            return {"match_all": {}}
+        if list(out) == ["must"] and len(must) == 1:
+            return must[0]
+        return {"bool": out}
+
+    @classmethod
+    def _leaf_filter(cls, what: str, payload: Any) -> dict:
+        """A text / phrase leaf of :meth:`_text_leaf` as a token filter."""
+        if what == "text":
+            text, operator, fields = payload
+            mode = "all" if operator == "and" else "any"
+            names = [f.split("^", 1)[0] for f in fields] or ["_all"]
+            clauses = [
+                {"contains_tokens": {"field": name, "text": text, "mode": mode}}
+                for name in dict.fromkeys(names)
+            ]
+        elif what == "phrase":
+            names = payload.get("fields") or [payload["field"]]
+            clauses = []
+            for name in names:
+                body = {"field": name, "text": payload["phrase"]}
+                if payload.get("slop"):
+                    body["slop"] = int(payload["slop"])
+                clauses.append({"contains_token_sequence": body})
+        else:
+            raise cls._unsupported(f"a {what} clause inside a boolean text query")
+        if len(clauses) == 1:
+            return clauses[0]
+        return {"bool": {"should": clauses, "minimum_should_match": 1}}
+
+    @staticmethod
+    def _clause_boost(clause: dict) -> float:
+        """The ``boost`` of a leaf clause (``{kind: {boost}}`` or
+        ``{kind: {field: {boost}}}``), 1 when it has none."""
+        _, spec = next(iter(clause.items()))
+        if isinstance(spec, dict):
+            if "boost" in spec and not isinstance(spec["boost"], dict):
+                return float(spec["boost"])
+            for value in spec.values():
+                if isinstance(value, dict) and "boost" in value:
+                    return float(value["boost"])
+        return 1.0
+
+    @classmethod
+    def _rank_clauses(cls, clause: Any, weight: float, out: list) -> None:
+        """Append the composite ``rank_by`` clauses that score ``clause``:
+        BM25 per field of every scoring text leaf (``must`` / ``should``,
+        never ``filter`` / ``must_not``) times its boost, and the boost of
+        each non-text ``should`` clause a document matches. Term-level
+        ``must`` clauses add the same score to every hit and are left out."""
+        if not isinstance(clause, dict) or len(clause) != 1 or weight <= 0:
+            return
+        kind, spec = next(iter(clause.items()))
+        if kind == "function_score":
+            cls._rank_clauses((spec or {}).get("query") or {}, weight, out)
+            return
+        if kind in SPAN_QUERY_KINDS:
+            field, _, terms = cls._span_filter(clause)
+            text = " ".join(t for t in terms if t.strip())
+            w = weight * cls._clause_boost(clause)
+            if text and w > 0:
+                out.append({"bm25": {"field": field, "query": text}, "weight": w})
+            return
+        leaf = cls._text_leaf(clause)
+        if leaf is not None:
+            what, payload = leaf
+            if what == "text":
+                text, _, fields = payload
+                if not text.strip():
+                    return
+                for spec_ in fields or ("_all",):
+                    name, _, boost = spec_.partition("^")
+                    w = weight * float(boost or 1)
+                    if w > 0:
+                        out.append({"bm25": {"field": name or "_all", "query": text}, "weight": w})
+            elif what == "phrase":
+                w = weight * cls._clause_boost(clause)
+                for name in payload.get("fields") or [payload["field"]]:
+                    if w > 0 and payload["phrase"].strip():
+                        out.append({"bm25": {"field": name, "query": payload["phrase"]}, "weight": w})
+            return
+        if kind != "bool":
+            return
+        spec = spec or {}
+        w = weight * float(spec.get("boost", 1))
+        for child in cls._as_list(spec.get("must")):
+            cls._rank_clauses(child, w, out)
+        for child in cls._as_list(spec.get("should")):
+            child_kind = next(iter(child), None) if isinstance(child, dict) else None
+            if cls._text_leaf(child) is None and child_kind not in ("bool", "function_score"):
+                boost = w * cls._clause_boost(child)
+                if boost > 0:
+                    out.append({"filter": cls._to_filter(child), "weight": boost})
+            else:
+                cls._rank_clauses(child, w, out)
 
     @classmethod
     def _set_once(cls, plan: dict, key: str, value: dict) -> None:
@@ -726,11 +1285,26 @@ class KoshaClient:
         kind, spec = next(iter(clause.items()))
 
         if kind == "function_score":
+            rank_by = cls._function_score(spec or {})
+            if rank_by is not None:
+                if plan.get("function_score") not in (None, rank_by):
+                    raise cls._unsupported("more than one function_score in a query")
+                plan["function_score"] = rank_by
             cls._absorb((spec or {}).get("query") or {}, plan, required)
+            return
+
+        if kind == "script_score":
+            cls._set_once(plan, "knn", cls._script_score_knn(spec or {}))
+            plan["script_score"] = True
             return
 
         if kind == "knn":
             cls._set_once(plan, "knn", cls._knn(spec))
+            return
+
+        fuzzy = cls._fuzzy_leaf(clause)
+        if fuzzy is not None:
+            cls._set_once(plan, "fuzzy", fuzzy)
             return
 
         leaf = cls._text_leaf(clause)
@@ -739,6 +1313,10 @@ class KoshaClient:
             if what == "text":
                 if payload[0].strip():
                     plan["required_text"].append(payload)
+                elif required:
+                    # No terms: matches nothing (OpenSearch's default
+                    # `zero_terms_query: none`), not everything.
+                    plan["match_none"] = True
             else:
                 cls._set_once(plan, what, payload)
             return
@@ -778,8 +1356,9 @@ class KoshaClient:
         need = cls._should_need(spec, has_required=bool(required))
         if need == 0:
             # Optional clauses only adjust the score of documents that
-            # already match. Kosha cannot apply the boost; the set of
-            # matching documents is unchanged.
+            # already match; the set of matching documents is unchanged.
+            # A score-ranked search re-plans as a tree to apply them.
+            plan["scored_should"] = True
             return
         if need > 1:
             raise cls._unsupported("minimum_should_match > 1 over text clauses")
@@ -830,6 +1409,90 @@ class KoshaClient:
                 if len(fields) > 1:
                     chosen["fields"] = fields
             cls._set_once(plan, what, chosen)
+
+    _DECAYS = ("gauss", "exp", "linear")
+    _FIELD_VALUE_KEYS = {"field", "factor", "modifier", "missing"}
+
+    @classmethod
+    def _function_score(cls, spec: dict) -> dict | None:
+        """``function_score`` → Kosha's ``rank_by`` modifiers (#212):
+        ``field_value_factor`` and ``gauss`` / ``exp`` / ``linear`` decays,
+        each with a ``weight``, combined by ``score_mode`` and applied by
+        ``boost_mode``. ``None`` when there are no functions."""
+        unknown = set(spec) - {
+            "query", "functions", "score_mode", "boost_mode", "boost",
+            "field_value_factor", "weight", *cls._DECAYS,
+        }
+        if unknown:
+            raise cls._unsupported(f"function_score option(s) {sorted(unknown)}")
+        functions = list(spec.get("functions") or [])
+        inline = {k: v for k, v in spec.items() if k in ("field_value_factor", "weight", *cls._DECAYS)}
+        if inline:
+            functions.append(inline)
+        out = []
+        for fn in functions:
+            fn = dict(fn or {})
+            fn.pop("filter", None) if fn.get("filter") in ({}, {"match_all": {}}) else None
+            weight = fn.pop("weight", None)
+            if len(fn) != 1:
+                raise cls._unsupported(f"function_score function {fn!r}")
+            kind, body = next(iter(fn.items()))
+            if kind == "field_value_factor":
+                if set(body or {}) - cls._FIELD_VALUE_KEYS:
+                    raise cls._unsupported(f"field_value_factor option(s) {sorted(set(body) - cls._FIELD_VALUE_KEYS)}")
+                native = {"field_value": dict(body)}
+            elif kind in cls._DECAYS:
+                body = dict(body or {})
+                body.pop("multi_value_mode", None)
+                if len(body) != 1:
+                    raise cls._unsupported(f"{kind} decay {body!r}")
+                field, params = next(iter(body.items()))
+                if set(params) - {"origin", "scale", "offset", "decay"}:
+                    raise cls._unsupported(f"{kind} decay option(s) {sorted(params)}")
+                native = {"decay": {"field": field, "function": kind, **params}}
+                native["decay"].setdefault("origin", "now")
+            else:
+                raise cls._unsupported(f"function_score function {kind!r}")
+            if weight is not None:
+                native["weight"] = float(weight)
+            out.append(native)
+        if not out:
+            return None
+        rank_by: dict = {"functions": out}
+        score_mode = spec.get("score_mode")
+        if score_mode is not None:
+            if score_mode not in ("sum", "multiply", "avg", "max", "min"):
+                raise cls._unsupported(f"function_score score_mode {score_mode!r}")
+            rank_by["score_mode"] = score_mode
+        boost_mode = spec.get("boost_mode")
+        if boost_mode is not None:
+            if boost_mode not in ("multiply", "sum", "replace"):
+                raise cls._unsupported(f"function_score boost_mode {boost_mode!r}")
+            rank_by["boost_mode"] = boost_mode
+        return rank_by
+
+    _COSINE_SCRIPT = re.compile(
+        r"""\s*cosineSimilarity\(\s*params\.(\w+)\s*,\s*(?:doc\[)?['"]([\w.]+)['"]\]?\s*\)\s*(?:\+\s*[\d.]+\s*)?"""
+    )
+
+    @classmethod
+    def _script_score_knn(cls, spec: dict) -> dict:
+        """``script_score`` whose script is ``cosineSimilarity(params.v,
+        'field') [+ c]`` → a kNN search filtered by the inner query. Any
+        other script is refused."""
+        if set(spec) - {"query", "script", "boost", "min_score"} or "min_score" in spec:
+            raise cls._unsupported(f"script_score option(s) {sorted(set(spec) - {'query', 'script', 'boost'})}")
+        script = spec.get("script") or {}
+        source = script.get("source") if isinstance(script, dict) else script
+        m = cls._COSINE_SCRIPT.fullmatch(source or "")
+        vector = ((script.get("params") or {}) if isinstance(script, dict) else {}).get(m.group(1)) if m else None
+        if not m or not isinstance(vector, list):
+            raise cls._unsupported(f"script_score script {source!r}")
+        options = {"vector": vector, "k": 10}
+        inner = spec.get("query") or {}
+        if inner and "match_all" not in inner:
+            options["filter"] = inner
+        return cls._knn({m.group(2): options})
 
     @classmethod
     def _knn(cls, spec: dict) -> dict:
@@ -921,7 +1584,9 @@ class KoshaClient:
         from_ = int(body.get("from", params.get("from_", 0)) or 0)
 
         query = body.get("query") or {}
-        plan = cls._plan_query(query)
+        sort = cls._extract_sort(body)
+        score_ranked = not sort or sort == [{"_score": {"order": "desc"}}]
+        plan, tree = cls._plan_or_tree(query, scored=score_ranked and not body.get("knn"))
         if body.get("knn"):
             # Legacy top-level form: {"knn": {field: {...}}}.
             cls._set_once(plan, "knn", cls._knn(body["knn"]))
@@ -943,6 +1608,8 @@ class KoshaClient:
         if fields and text:
             kosha["fields"] = list(fields)
 
+        if tree is not None and tree != {"match_all": {}}:
+            plan["must"].append(tree)
         must, must_not = plan["must"], plan["must_not"]
         if must_not or len(must) > 1:
             node: dict = {}
@@ -960,11 +1627,42 @@ class KoshaClient:
             kosha["wildcard"] = plan["wildcard"]
         if plan["knn"]:
             kosha["knn"] = plan["knn"]
+        if plan.get("fuzzy"):
+            kosha["fuzzy"], kosha["operator"] = plan["fuzzy"]
+        if plan.get("script_score"):
+            # Every hit of the inner query is scored by similarity in
+            # OpenSearch; Kosha returns the nearest ones, so ask for at
+            # least the requested page.
+            depth = int(body.get("size") or 10) + int(body.get("from") or 0)
+            kosha["knn"]["k"] = max(kosha["knn"]["k"], depth)
+            kosha["knn"]["num_candidates"] = max(kosha["knn"]["num_candidates"], depth)
+        if plan.get("match_none"):
+            kosha["filter"] = {"bool": {"must_not": [{"match_all": {}}]}}
+        if not any(kosha.get(k) for k in ("query_text", "filter", "match_phrase", "wildcard", "knn", "fuzzy")):
+            # `match_all` or no query: every document, as in OpenSearch. A
+            # Kosha search with neither text nor a filter matches nothing.
+            kosha["filter"] = {"match_all": {}}
 
-        aggs = cls._extract_aggs(body)
+        if tree is not None and score_ranked and not plan["knn"]:
+            # Score as OpenSearch's bool does: the sum of its scoring
+            # clauses. The weight-0 match_all keeps every document the
+            # filter tree admits a candidate, scored or not.
+            rank: list = []
+            cls._rank_clauses(query, 1.0, rank)
+            if rank:
+                rank.append({"filter": {"match_all": {}}, "weight": 0})
+                if len(rank) > 64:
+                    raise cls._unsupported("a boolean text query with more than 63 scoring clauses")
+                kosha["rank_by"] = {"sum": rank}
+
+        if plan.get("function_score"):
+            if "rank_by" in kosha:
+                raise cls._unsupported("function_score inside a scored boolean query")
+            kosha["rank_by"] = plan["function_score"]
+
+        aggs, top_hits = cls._split_top_hits(cls._extract_aggs(body))
         if aggs:
             kosha["aggs"] = aggs
-        sort = cls._extract_sort(body)
         if sort:
             kosha["sort"] = sort
         if search_after:
@@ -1009,13 +1707,18 @@ class KoshaClient:
                 kosha["source_excludes"] = excludes
 
         highlight = body.get("highlight")
+        highlight_options = {}
         if highlight:
             kosha["highlight"] = cls._translate_highlight(highlight)
+            highlight_options = cls._highlight_options(highlight, kosha["highlight"])
 
         context = {
             "size": size,
             "sort": sort or [],
             "collapse_field": (collapse or {}).get("field"),
+            "min_score": body.get("min_score"),
+            "highlight_options": highlight_options,
+            "top_hits": top_hits,
         }
         return kosha, context
 
@@ -1024,7 +1727,132 @@ class KoshaClient:
     # rather than ignored: the caller would read buckets that are not there.
     _BUCKET_AGG_TYPES = ("terms", "composite", "histogram", "date_histogram")
     _METRIC_AGG_TYPES = ("min", "max", "sum", "avg", "value_count", "percentiles")
-    _AGG_TYPES = ("cardinality", *_BUCKET_AGG_TYPES, *_METRIC_AGG_TYPES)
+    _AGG_TYPES = (
+        "cardinality", "top_hits", "nested", "reverse_nested", *_BUCKET_AGG_TYPES, *_METRIC_AGG_TYPES
+    )
+    _SUB_AGG_TYPES = (*_METRIC_AGG_TYPES, "cardinality", "top_hits", "reverse_nested")
+
+    # `top_hits` is run by the client: one search per aggregation, or per
+    # bucket under `terms`. The documents it may fetch are capped, so a
+    # `terms` over many buckets cannot turn into an unbounded fan-out.
+    TOP_HITS_FETCH_BUDGET = 10_000
+    _TOP_HITS_KEYS = frozenset({"size", "from", "sort", "_source"})
+
+    @classmethod
+    def _split_top_hits(cls, aggs: dict | None) -> tuple[dict | None, list[dict]]:
+        """Take the ``top_hits`` aggregations out of the native ``aggs``.
+
+        Returns the remaining aggregations and one entry per ``top_hits``:
+        its name, the ``terms`` aggregation it is under (``None`` at the
+        top level) with that aggregation's field, and its spec.
+        """
+        if not aggs:
+            return aggs, []
+        out: dict = {}
+        found: list[dict] = []
+        for name, spec in aggs.items():
+            if "top_hits" in spec:
+                found.append(
+                    {"name": name, "parent": None, "field": None, "spec": cls._top_hits_spec(name, spec)}
+                )
+                continue
+            subs = spec.get("aggs")
+            tops = {n: s for n, s in (subs or {}).items() if "top_hits" in s}
+            if tops:
+                if "terms" not in spec:
+                    raise cls._unsupported(f"top_hits under {next(iter(spec))!r} (in {name!r})")
+                buckets = spec["terms"].get("size", 10)
+                for sub_name, sub in tops.items():
+                    th = cls._top_hits_spec(sub_name, sub)
+                    docs = buckets * (th.get("from", 0) + th.get("size", 3))
+                    if docs > cls.TOP_HITS_FETCH_BUDGET:
+                        raise cls._unsupported(
+                            f"top_hits {sub_name!r} under {name!r}: {docs} documents "
+                            f"(terms size x top_hits from+size) exceeds the fetch budget of "
+                            f"{cls.TOP_HITS_FETCH_BUDGET}"
+                        )
+                    found.append(
+                        {"name": sub_name, "parent": name, "field": spec["terms"]["field"], "spec": th}
+                    )
+                spec = dict(spec)
+                rest = {n: s for n, s in subs.items() if n not in tops}
+                if rest:
+                    spec["aggs"] = rest
+                else:
+                    del spec["aggs"]
+            out[name] = spec
+        return out or None, found
+
+    @classmethod
+    def _top_hits_spec(cls, name: str, spec: dict) -> dict:
+        th = spec["top_hits"] or {}
+        if not isinstance(th, dict) or set(th) - cls._TOP_HITS_KEYS:
+            extra = sorted(set(th) - cls._TOP_HITS_KEYS) if isinstance(th, dict) else th
+            raise cls._unsupported(f"top_hits options {extra} (in {name!r})")
+        if spec.get("aggs"):
+            raise cls._unsupported(f"sub-aggregations under 'top_hits' (in {name!r})")
+        return th
+
+    def _run_top_hits(
+        self,
+        base: dict,
+        top_hits: list[dict],
+        response: dict,
+        headers: Any = None,
+        search: dict | None = None,
+    ) -> None:
+        """Fill in each ``top_hits`` result of a search ``response``."""
+        if "knn" in base:
+            # The buckets hold the search's k neighbours; a search per
+            # bucket would find other neighbours inside it.
+            raise self._unsupported("top_hits with a knn query")
+        aggs = response.setdefault("aggregations", {})
+        for th in top_hits:
+            if th["parent"] is None:
+                aggs[th["name"]] = self._top_hits(base, th["spec"], None, headers, search)
+                continue
+            for bucket in (aggs.get(th["parent"]) or {}).get("buckets", []):
+                term = {"term": {th["field"]: bucket["key"]}}
+                bucket[th["name"]] = self._top_hits(base, th["spec"], term, headers, search)
+
+    _TOP_HITS_DROPPED = frozenset(
+        {"aggs", "max_results", "from", "sort", "source_includes", "source_excludes",
+         "search_after", "collapse", "highlight", "rerank", "exact_total_hits", "total_hits_cap"}
+    )
+
+    def _top_hits(
+        self, base: dict, spec: dict, term: dict | None, headers: Any, search: dict | None = None
+    ) -> dict:
+        """One ``top_hits`` result: the search's query (narrowed to a bucket
+        by ``term``) with the aggregation's size, sort and ``_source``."""
+        page = {"size": spec.get("size", 3), **{k: v for k, v in spec.items() if k != "size"}}
+        if search is not None:
+            # The search's query, post_filter and min_score, planned with the
+            # aggregation's sort, not the search's: a field-sorted search
+            # drops the scoring a score-ranked page needs.
+            page.update(search)
+        shape, context = self._translate_search(page)
+        if search is not None:
+            sub = {k: v for k, v in base.items() if k in ("namespace", "consistency", "no_cache")}
+            sub.update({k: v for k, v in shape.items() if k != "aggs"})
+        else:
+            sub = {k: v for k, v in base.items() if k not in self._TOP_HITS_DROPPED}
+            sub.update(
+                {k: shape[k] for k in ("max_results", "from", "sort", "source_includes", "source_excludes") if k in shape}
+            )
+        sub["exact_total_hits"] = True
+        if term is not None:
+            sub["filter"] = {"bool": {"must": [sub["filter"], term]}} if "filter" in sub else term
+        elif "filter" not in sub and "query_text" not in sub and "knn" not in sub:
+            sub["filter"] = {"match_all": {}}
+        try:
+            extra = {"headers": headers} if headers else {}
+            result = self._request("POST", "search", body=sub, **extra)
+        except KoshaRequestError as e:
+            if e.status_code != 404:
+                raise
+            result = {"results": [], "total_hits": 0}
+        return {"hits": self._build_search_response(result, 0, context)["hits"]}
 
     @classmethod
     def _extract_aggs(cls, body: dict | None) -> dict | None:
@@ -1037,7 +1865,10 @@ class KoshaClient:
         return cls._translate_aggs(aggs, parent=None)
 
     @classmethod
-    def _translate_aggs(cls, aggs: dict, parent: str | None) -> dict:
+    def _translate_aggs(cls, aggs: dict, parent: str | None, in_nested: bool = False) -> dict:
+        """``in_nested``: under a ``nested`` aggregation (#717), where any
+        aggregation but ``top_hits`` may sit directly, and ``reverse_nested``
+        also under a bucket."""
         out = {}
         for name, spec in aggs.items():
             if not isinstance(spec, dict):
@@ -1047,16 +1878,38 @@ class KoshaClient:
             if len(kinds) != 1 or kinds[0] not in cls._AGG_TYPES:
                 raise cls._unsupported(f"aggregation type(s) {kinds} (in {name!r})")
             kind = kinds[0]
-            if parent is not None and kind not in cls._METRIC_AGG_TYPES:
+            if kind == "nested":
+                body = spec["nested"]
+                if not isinstance(body, dict) or set(body) != {"path"} or not body["path"]:
+                    raise cls._unsupported(f"nested aggregation {body!r} (in {name!r})")
+                if parent is not None:
+                    raise cls._unsupported(f"a nested aggregation under {parent!r} ({name!r})")
+                translated = {"nested": {"path": body["path"]}}
+                if subs:
+                    if any("top_hits" in (s or {}) for s in subs.values()):
+                        raise cls._unsupported(f"top_hits under a nested aggregation ({name!r})")
+                    translated["aggs"] = cls._translate_aggs(subs, parent=None, in_nested=True)
+                out[name] = translated
+                continue
+            if kind == "reverse_nested":
+                body = spec["reverse_nested"] or {}
+                if not in_nested or body or subs:
+                    raise cls._unsupported(
+                        f"reverse_nested {name!r}: only inside a nested aggregation, "
+                        "without a path or sub-aggregations"
+                    )
+                out[name] = {"reverse_nested": {}}
+                continue
+            if parent is not None and kind not in cls._SUB_AGG_TYPES:
                 raise cls._unsupported(
-                    f"sub-aggregations other than {', '.join(cls._METRIC_AGG_TYPES)} "
+                    f"sub-aggregations other than {', '.join(cls._SUB_AGG_TYPES)} "
                     f"(in {parent!r}: {name!r} is {kind!r})"
                 )
             translated = {kind: spec[kind]}
             if subs:
                 if kind not in cls._BUCKET_AGG_TYPES:
                     raise cls._unsupported(f"sub-aggregations under {kind!r} (in {name!r})")
-                translated["aggs"] = cls._translate_aggs(subs, parent=name)
+                translated["aggs"] = cls._translate_aggs(subs, parent=name, in_nested=in_nested)
             out[name] = translated
         return out
 
@@ -1067,9 +1920,10 @@ class KoshaClient:
         Accepts ``"field"``, ``{"field": "asc"}`` and
         ``{"field": {"order": "asc", ...}}`` entries. ``_doc`` (index
         order, used to walk a result set) becomes ``_id`` ascending, which
-        is equally stable. Other per-field options (``missing``, ``mode``,
-        ``unmapped_type``) are not applied: a document without the field
-        sorts first.
+        is equally stable. ``missing`` is ``_last`` unless the request says
+        ``_first``, as in OpenSearch; a custom missing value is refused.
+        ``unmapped_type`` needs nothing: a field no document has sorts every
+        hit as missing. ``mode`` is not applied.
         """
         if not body:
             return None
@@ -1094,6 +1948,12 @@ class KoshaClient:
                     spec[field] = {"order": str(val.get("order", "asc"))}
                 else:
                     spec[field] = {"order": "asc"}
+                if field in ("_id", "_score"):
+                    continue
+                missing = val.get("missing", "_last") if isinstance(val, dict) else "_last"
+                if missing not in ("_first", "_last"):
+                    raise KoshaClient._unsupported(f"sort missing value {missing!r}")
+                spec[field]["missing"] = missing
             if spec:
                 out.append(spec)
         return out or None
@@ -1105,6 +1965,8 @@ class KoshaClient:
         context = context or {}
         sort = context.get("sort") or []
         collapse_field = context.get("collapse_field")
+        min_score = context.get("min_score")
+        highlight_options = context.get("highlight_options") or {}
 
         hits = []
         for k_hit in result.get("results", []):
@@ -1135,7 +1997,9 @@ class KoshaClient:
                 hit["_rank_details"] = k_hit["rank_details"]
             if k_hit.get("highlight"):
                 # Per-field fragments, already ES-shaped.
-                hit["highlight"] = dict(k_hit["highlight"])
+                hit["highlight"] = self._shape_highlight(
+                    dict(k_hit["highlight"]), highlight_options
+                )
             if sort:
                 # The values this hit sorted by, in sort-key order: what a
                 # caller passes back as ``search_after`` for the next page.
@@ -1155,6 +2019,10 @@ class KoshaClient:
                     if base not in source and base.endswith(suffix):
                         base = base[: -len(suffix)]
                 hit["fields"] = {collapse_field: [source.get(base)]}
+            if min_score is not None and (score is None or score < min_score):
+                # Applied to the returned page: ``hits.total`` still counts
+                # the hits below ``min_score``.
+                continue
             hits.append(hit)
 
         response = {
@@ -1387,6 +2255,9 @@ class KoshaClient:
 
     # ── Bulk ───────────────────────────────────────────────────────────────
 
+    # Update-action keys that ask for a script or an upsert (#724).
+    _SCRIPTED_UPDATE_KEYS = ("script", "upsert", "doc_as_upsert", "scripted_upsert")
+
     def bulk(
         self, body: Sequence | str, index: str | None = None, **params: Any
     ) -> dict:
@@ -1408,7 +2279,27 @@ class KoshaClient:
         # (namespace, op, doc) triples in original order — response items must
         # stay aligned with the request actions for opensearchpy parsing.
         actions: list[tuple[str, str, dict]] = []
-        errors: list[dict] = []
+        # Per action, in request order: its response item, or its index in
+        # `actions` once written.
+        items: list = []
+        # Pending non-scripted actions buffered since the last scripted update.
+        pending_docs: dict[str, list[dict]] = {}
+        pending_updates: dict[str, list[dict]] = {}
+        touched: list[str] = []
+
+        def flush_pending() -> None:
+            for doc_ns, docs in pending_docs.items():
+                self._request(
+                    "POST", "index", body={"namespace": doc_ns, "documents": docs}
+                )
+                touched.append(doc_ns)
+            pending_docs.clear()
+            for doc_ns, docs in pending_updates.items():
+                self._request(
+                    "POST", "replace", body={"namespace": doc_ns, "documents": docs}
+                )
+                touched.append(doc_ns)
+            pending_updates.clear()
 
         # Parse the bulk body.
         lines = body if isinstance(body, list) else body.strip().split("\n")
@@ -1436,7 +2327,7 @@ class KoshaClient:
                     break
 
             if op_type == "delete":
-                errors.append(
+                items.append(
                     {
                         "delete": {
                             "_id": doc_id,
@@ -1461,6 +2352,20 @@ class KoshaClient:
                 source = {}
             i += 2
 
+            target_ns = doc_index or default_ns
+            if op_type == "update" and isinstance(source, dict):
+                if any(k in source for k in self._SCRIPTED_UPDATE_KEYS):
+                    # Flush earlier buffered writes so scripted updates run in
+                    # request order relative to index/replace actions.
+                    flush_pending()
+                    # Run on the server (#719), never stored as a partial
+                    # document with `script` / `upsert` fields (#724).
+                    items.append(
+                        self._bulk_scripted_item(target_ns, doc_id or "", source)
+                    )
+                    touched.append(target_ns)
+                    continue
+
             # helpers.bulk update actions send {"doc": {...}} — unwrap + keep
             # Vector fields (contentEmbedding) that index() already supported.
             fields = self._source_to_fields(source if isinstance(source, dict) else {})
@@ -1468,44 +2373,75 @@ class KoshaClient:
                 "id": doc_id or "",
                 "fields": fields,
             }
-            actions.append((doc_index or default_ns, op_type or "index", doc))
-
-        # Route each document to the namespace named by its action's _index.
-        # `index` upserts full docs; `update` merges partial docs.
-        docs_by_ns: dict[str, list[dict]] = {}
-        updates_by_ns: dict[str, list[dict]] = {}
-        for doc_ns, op_type, doc in actions:
+            items.append(len(actions))
+            actions.append((target_ns, op_type or "index", doc))
             if op_type == "update":
-                updates_by_ns.setdefault(doc_ns, []).append(doc)
+                pending_updates.setdefault(target_ns, []).append(doc)
             else:
-                docs_by_ns.setdefault(doc_ns, []).append(doc)
-        for doc_ns, docs in docs_by_ns.items():
-            self._request(
-                "POST", "index", body={"namespace": doc_ns, "documents": docs}
-            )
-        for doc_ns, docs in updates_by_ns.items():
-            self._request(
-                "POST", "replace", body={"namespace": doc_ns, "documents": docs}
-            )
+                pending_docs.setdefault(target_ns, []).append(doc)
+
+        flush_pending()
         if self._wants_refresh(params):
-            for doc_ns in dict.fromkeys([*docs_by_ns, *updates_by_ns]):
+            for doc_ns in dict.fromkeys(touched):
                 self._flush(doc_ns)
 
+        def item(entry: Any) -> dict:
+            if not isinstance(entry, int):
+                return entry
+            doc_ns, op_type, d = actions[entry]
+            return {
+                ("update" if op_type == "update" else "index"): {
+                    "_index": doc_ns,
+                    "_id": d["id"],
+                    "status": 200 if op_type == "update" else 201,
+                }
+            }
+
+        out = [item(e) for e in items]
         return {
-            "errors": bool(errors),
-            "items": (
-                [
-                    {
-                        ("update" if op_type == "update" else "index"): {
-                            "_index": doc_ns,
-                            "_id": d["id"],
-                            "status": 200 if op_type == "update" else 201,
-                        }
-                    }
-                    for doc_ns, op_type, d in actions
-                ]
-                + errors
-            ),
+            "errors": any("error" in v for e in out for v in e.values()),
+            "items": out,
+        }
+
+    def _bulk_scripted_item(self, ns: str, doc_id: str, source: dict) -> dict:
+        """One bulk ``update`` with a script or upsert, run on the server."""
+        try:
+            result = self._server_update(ns, [doc_id], source)
+        except KoshaRequestError as e:
+            return {
+                "update": {
+                    "_index": ns,
+                    "_id": doc_id,
+                    "status": e.status_code or 500,
+                    "error": {
+                        "type": "illegal_argument_exception"
+                        if e.status_code == 400
+                        else "kosha_exception",
+                        "reason": str(e),
+                    },
+                }
+            }
+        (entry,) = result.get("results") or [{"status": "updated"}]
+        status = entry.get("status")
+        if status == "not_found":
+            return {
+                "update": {
+                    "_index": ns,
+                    "_id": doc_id,
+                    "status": 404,
+                    "error": {
+                        "type": "document_missing_exception",
+                        "reason": f"[{doc_id}]: document missing",
+                    },
+                }
+            }
+        return {
+            "update": {
+                "_index": ns,
+                "_id": doc_id,
+                "status": 201 if status == "created" else 200,
+                "result": status,
+            }
         }
 
     # ── Count ──────────────────────────────────────────────────────────────
@@ -1803,8 +2739,29 @@ class KoshaClient:
         body: dict | None = None,
         **params: Any,
     ) -> dict:
-        """Update a document by durable replace (merges partial ``doc`` patches)."""
+        """Update a document: a partial ``doc`` merges by durable replace; a
+        ``script``, ``upsert``, ``scripted_upsert`` or ``doc_as_upsert`` runs
+        on the server (#719)."""
         ns = self._resolve_ns(index)
+        if any(k in (body or {}) for k in self._SCRIPTED_UPDATE_KEYS):
+            result = self._server_update(ns, [id or ""], body or {})
+            (entry,) = result.get("results") or [{"status": "updated"}]
+            status = entry.get("status")
+            if status == "not_found":
+                message = f"[{id}]: document missing"
+                raise KoshaRequestError(
+                    404,
+                    message,
+                    {"error": {"type": "document_missing_exception", "reason": message}},
+                )
+            if self._wants_refresh(params):
+                self._flush(ns)
+            return {
+                "_index": ns,
+                "_id": id or "",
+                "_version": 1 if status == "created" else 2,
+                "result": status,
+            }
         fields = self._source_to_fields(body or {})
         payload = {"namespace": ns, "documents": [{"id": id or "", "fields": fields}]}
         self._request("POST", "replace", body=payload)
@@ -1815,197 +2772,150 @@ class KoshaClient:
             "result": "updated",
         }
 
+    _UPDATE_BODY_KEYS = frozenset(
+        {"doc", "script", "upsert", "scripted_upsert", "doc_as_upsert", "detect_noop"}
+    )
+
+    def _script_spec(self, script: Any) -> dict:
+        """An update ``script`` as the server's ``UpdateScript``."""
+        if isinstance(script, str):
+            script = {"source": script}
+        if not isinstance(script, dict) or not isinstance(script.get("source"), str):
+            raise self._unsupported("a script without an inline source (stored scripts)")
+        extra = sorted(set(script) - {"source", "params", "lang", "options"})
+        if extra:
+            raise self._unsupported(f"script with {', '.join(extra)}")
+        spec = {"source": script["source"]}
+        for key in ("params", "lang"):
+            if script.get(key) is not None:
+                spec[key] = script[key]
+        return spec
+
+    @staticmethod
+    def _plain_source(source: Any) -> Any:
+        if not isinstance(source, dict):
+            return source
+        return {k: v for k, v in source.items() if not k.startswith("__type__")}
+
+    def _server_update(self, ns: str, ids: list[str], body: dict) -> dict:
+        """``POST /v1/namespaces/{ns}/update`` (#719) for ``ids``."""
+        extra = sorted(set(body) - self._UPDATE_BODY_KEYS)
+        if extra:
+            raise self._unsupported(f"update with {', '.join(extra)}")
+        payload: dict = {"namespace": ns, "ids": ids}
+        if "script" in body:
+            payload["script"] = self._script_spec(body["script"])
+        for key in ("doc", "upsert"):
+            if body.get(key) is not None:
+                payload[key] = self._plain_source(body[key])
+        for flag in ("scripted_upsert", "doc_as_upsert"):
+            if body.get(flag):
+                payload[flag] = True
+        return self._request("POST", "update", body=payload)
+
     # ── Delete by query ────────────────────────────────────────────────────
 
     def delete_by_query(
         self, index: str | None = None, body: dict | None = None, **params: Any
     ) -> dict:
-        """Delete documents matching a filter query."""
-        ns = self._resolve_ns(index)
-        query = body.get("query", {}) if body else {}
-        if not query:
-            raise self._unsupported("delete_by_query without a query")
-        # The whole query has to translate as a filter. A clause that cannot
-        # be expressed raises: leaving it out would delete documents the
-        # caller meant to keep.
-        filter_clause = self._to_filter(query)
-        kosha_body = {"namespace": ns, "filter": filter_clause}
-        result = self._request("POST", "delete", body=kosha_body)
-        deleted = result.get("deleted", 0)
-        return {
-            "deleted": deleted,
-            "total": deleted,
-            "failures": [],
-        }
+        """``POST /opensearch/{index}/_delete_by_query`` on the server (#722)."""
+        ns = urllib.parse.quote(self._resolve_ns(index), safe="")
+        return self._opensearch("POST", ns + "/_delete_by_query", body or {}, params)
 
     # ── Update by query ────────────────────────────────────────────────────
 
     def update_by_query(
         self, index: str | None = None, body: dict | None = None, **params: Any
     ) -> dict:
-        """Update documents matching a query.
+        """``POST /opensearch/{index}/_update_by_query`` on the server (#722).
 
-        Supports simple field-copy/literal scripts and parameter-map scripts
-        used by metadata backfills. ``wait_for_completion=False`` returns an
-        OpenSearch-compatible task id that can be polled through
+        The script runs in Kosha's sandboxed Painless subset (#719).
+        ``wait_for_completion=False`` returns a task id for
         ``client.tasks.get(task_id=...)``.
         """
-        ns = self._resolve_ns(index)
-        request_body = body or {}
-        if params.get("wait_for_completion", True) is False:
-            task_id = f"kosha:{uuid.uuid4().hex}"
-            with self._tasks_lock:
-                self._tasks[task_id] = {"completed": False, "task": {"id": task_id}}
-
-            def run() -> None:
-                try:
-                    response = self._execute_update_by_query(ns, request_body)
-                    status = {"completed": True, "response": response}
-                except Exception as exc:  # surfaced through the tasks API
-                    status = {
-                        "completed": True,
-                        "error": {
-                            "type": type(exc).__name__,
-                            "reason": str(exc),
-                        },
-                    }
-                with self._tasks_lock:
-                    self._tasks[task_id] = status
-
-            threading.Thread(
-                target=run,
-                name=f"kosha-update-by-query-{task_id[-8:]}",
-                daemon=True,
-            ).start()
-            return {"task": task_id}
-
-        return self._execute_update_by_query(ns, request_body)
-
-    @staticmethod
-    def _compile_update_script(
-        script: dict,
-    ) -> tuple[str | None, list[tuple[str, str]]]:
-        """Compile the supported Painless subset into assignments."""
-        source = script.get("source", "").strip()
-        lookup_match = re.search(
-            r"(?:String|def)\s+_did\s*=\s*ctx\._source\.(\w+)", source
-        )
-        lookup_field = lookup_match.group(1) if lookup_match else None
-        map_assignments = re.findall(
-            r"ctx\._source\.(\w+)\s*=\s*params\.(\w+)\s*\[\s*_did\s*\]",
-            source,
-        )
-        if map_assignments:
-            if not lookup_field:
-                raise NotImplementedError(
-                    "Kosha parameter-map scripts must define "
-                    "'_did = ctx._source.<field>'"
-                )
-            return lookup_field, map_assignments
-
-        simple = re.fullmatch(r"\s*ctx\._source\.(\w+)\s*=\s*(.+?)\s*;?\s*", source)
-        if simple:
-            expression = simple.group(2).strip().strip("'").strip('"')
-            if expression.startswith("ctx._source."):
-                expression = expression.removeprefix("ctx._source.")
-            return None, [(simple.group(1), expression)]
-
-        raise NotImplementedError(
-            f"Kosha does not support script: {source!r}. "
-            "Supported forms are simple assignments and params.<map>[_did] lookups."
-        )
-
-    def _execute_update_by_query(self, ns: str, body: dict) -> dict:
-        query = body.get("query", {})
-        script = body.get("script", {})
-        lookup_field, assignments = self._compile_update_script(script)
-        script_params = script.get("params", {})
-
-        # Snapshot every match before replacing any document. This keeps
-        # pagination stable and preserves all fields on immutable segments.
-        page_size = 100
-        from_ = 0
-        hits: list[dict] = []
-        while True:
-            search_body = {
-                "query": query,
-                "size": page_size,
-                "from": from_,
-                "_source": True,
-            }
-            result = self.search(index=ns, body=search_body)
-            page = result.get("hits", {}).get("hits", [])
-            if not page:
-                break
-            hits.extend(page)
-            from_ += page_size
-
-        updated = 0
-        noops = 0
-        documents: list[dict] = []
-        for hit in hits:
-            source_fields = dict(hit.get("_source", {}))
-            changed = False
-            for target_field, expression in assignments:
-                if lookup_field is not None:
-                    lookup_value = source_fields.get(lookup_field)
-                    values = script_params.get(expression, {})
-                    if lookup_value not in values:
-                        continue
-                    new_value = values[lookup_value]
-                elif expression in source_fields:
-                    new_value = source_fields[expression]
-                else:
-                    new_value = expression
-
-                if source_fields.get(target_field) != new_value:
-                    source_fields[target_field] = new_value
-                    changed = True
-
-            if changed:
-                updated += 1
-            else:
-                noops += 1
-            documents.append(
-                {
-                    "id": hit["_id"],
-                    "fields": self._source_to_fields(source_fields),
-                }
-            )
-
-        if updated:
-            # The replace route rewrites affected immutable segments, so old
-            # versions cannot reappear after a server restart. Include no-op
-            # snapshots because the query is replaced as one consistent set.
-            self._request(
-                "POST",
-                "replace",
-                {"namespace": ns, "documents": documents},
-            )
-
-        return {
-            "updated": updated,
-            "noop": noops,
-            "total": len(hits),
-            "version_conflicts": 0,
-            "failures": [],
-        }
+        ns = urllib.parse.quote(self._resolve_ns(index), safe="")
+        return self._opensearch("POST", ns + "/_update_by_query", body or {}, params)
 
     # ── Scan / Scroll ──────────────────────────────────────────────────────
 
-    def scroll(self, scroll_id: str = None, scroll: str = "5m", **params):
-        """Compatibility stub — Kosha uses pagination, not scroll cursors."""
-        raise NotImplementedError(
-            "Kosha does not support scroll cursors. "
-            "Use paginated search (from/size) instead."
-        )
+    def _opensearch(self, method: str, path: str, body: Any = None, params: dict | None = None) -> Any:
+        """``method /opensearch/{path}`` on the server's OpenSearch-shaped
+        routes (#722), with ``params`` as the query string."""
+        query = {
+            k: str(v).lower() if isinstance(v, bool) else v
+            for k, v in (params or {}).items()
+            if v is not None
+        }
+        headers = query.pop("headers", None)
+        if query:
+            path += "?" + urllib.parse.urlencode(query)
+        return self._transport.request(method, "opensearch/" + path, body, headers)
 
-    def clear_scroll(self, scroll_id: str, **params):
-        """No-op — Kosha has no scroll state to clear."""
+    def scroll(self, body: dict | None = None, scroll_id: str | None = None, **params: Any) -> dict:
+        """The next page of a scroll opened by ``search(..., scroll=...)``.
+
+        The id carries the cursor, so it works on any server within its
+        ``scroll`` keep-alive; pages see writes made since the scroll opened.
+        """
+        body = dict(body or {})
+        if scroll_id is not None:
+            body["scroll_id"] = scroll_id
+        if "scroll" in params:
+            body["scroll"] = params.pop("scroll")
+        return self._opensearch("POST", "_search/scroll", body, params)
+
+    def clear_scroll(self, body: dict | None = None, scroll_id: Any = None, **params: Any) -> dict:
+        """Acknowledges ``scroll_id``. The server holds no scroll state, so
+        an id stays usable until its keep-alive runs out."""
+        body = dict(body or {})
+        if scroll_id is not None:
+            body["scroll_id"] = scroll_id
+        return self._opensearch("DELETE", "_search/scroll", body, params)
+
+    def create_pit(self, index: str | None = None, **params: Any) -> dict:
+        """Open a point in time; search it with a ``pit`` body and no index.
+        Unlike OpenSearch, it is not a snapshot: searches see later writes."""
+        ns = urllib.parse.quote(self._resolve_ns(index), safe="")
+        return self._opensearch("POST", ns + "/_search/point_in_time", None, params)
+
+    def delete_pit(self, body: dict | None = None, **params: Any) -> dict:
+        return self._opensearch("DELETE", "_search/point_in_time", body or {}, params)
+
+    def delete_all_pits(self, **params: Any) -> dict:
+        return self._opensearch("DELETE", "_search/point_in_time/_all", None, params)
 
     # ── kNN no-op (Phase 2) ────────────────────────────────────────────────
 
     # ── Index exists / create ──────────────────────────────────────────────
+
+    def _with_mapping(self, ns: str, body: dict, fresh: bool = False) -> dict:
+        """``body`` with the namespace mapping's multi-fields (``x.keyword``)
+        renamed to their parent and term filters on ``path_hierarchy``
+        fields turned into token matches. The schema is read once per
+        namespace and client; ``fresh`` reads it again and raises when it
+        cannot, as a delete or update must not run without the rules."""
+        cache = self.__dict__.setdefault("_mapping_cache", {})
+        if fresh:
+            try:
+                schema = IndexOps(self)._namespace_schema(ns)
+            except KoshaRequestError as e:
+                # A key that may write but not read the schema: without the
+                # rules a clause matches its exact value only, which narrows
+                # a positive query but would widen a negated one.
+                if e.status_code != 403 or IndexOps._has_negation(body):
+                    raise
+                return body
+            cache[ns] = IndexOps._mapping_rules(schema)
+        if ns not in cache:
+            try:
+                schema = IndexOps(self)._namespace_schema(ns)
+            except KoshaRequestError:
+                schema = {}
+            cache[ns] = IndexOps._mapping_rules(schema)
+        rules = cache[ns]
+        if not rules["aliases"] and not rules["paths"]:
+            return body
+        return IndexOps._rewrite_fields(body, rules)
 
     @property
     def indices(self) -> "IndexOps":
@@ -2054,6 +2964,21 @@ class KoshaClient:
         if headers is not None:
             return self._transport.request("POST", "v1/namespaces", body, headers=headers)
         return self._transport.request("POST", "v1/namespaces", body)
+
+    def set_shards(
+        self,
+        namespace: str,
+        shards: int,
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict:
+        """Set the shard count (1..=256) on an empty namespace before its first write."""
+        native.validate_namespace_name(namespace)
+        count = native.validate_shard_count(shards)
+        path = native.ns_path(namespace, "shards")
+        if headers is not None:
+            return self._transport.request("POST", path, {"shards": count}, headers=headers)
+        return self._transport.request("POST", path, {"shards": count})
 
     def list_namespaces(self, *, headers: dict[str, str] | None = None) -> dict:
         if headers is not None:
@@ -2153,17 +3078,15 @@ AGG_KINDS = frozenset(KoshaClient._AGG_TYPES)
 
 
 class TasksOps:
-    """Minimal task polling API for asynchronous compatibility operations."""
+    """Task polling for ``update_by_query(wait_for_completion=False)``."""
 
     def __init__(self, client: KoshaClient) -> None:
         self._client = client
 
     def get(self, task_id: str, **params: Any) -> dict:
-        with self._client._tasks_lock:
-            task = self._client._tasks.get(task_id)
-            if task is None:
-                raise KoshaRequestError(404, f"task {task_id!r} not found")
-            return dict(task)
+        """``GET /opensearch/_tasks/{task_id}`` on the server (#722)."""
+        path = "_tasks/" + urllib.parse.quote(task_id, safe="")
+        return self._client._opensearch("GET", path, None, params)
 
 
 class IndexOps:
@@ -2208,16 +3131,95 @@ class IndexOps:
             ignore = (ignore,)
         return {int(code) for code in ignore}
 
+    _BUILTIN_ANALYZERS = {
+        "standard": ["standard"],
+        "whitespace": ["whitespace"],
+        "keyword": ["keyword"],
+        "english": ["standard", "stop", "stem"],
+    }
+    _TOKENIZERS = ("standard", "whitespace", "keyword", "path_hierarchy")
+    _STEMMER_LANGUAGES = ("english", "porter", "light_english", "minimal_english")
+
     @classmethod
-    def _schema_from_mappings(cls, mappings: Any) -> dict | None:
+    def _analyzer_chain(cls, name: str, analysis: Any) -> dict:
+        """A mapping's ``analyzer`` name as a ``FieldSchema`` ``analyzer``
+        chain (and ``stopwords``), resolving ``settings.analysis`` custom
+        analyzers. A name that is neither is passed through for the server
+        to validate; a custom analyzer using anything Kosha has no
+        equivalent for raises."""
+        analysis = analysis if isinstance(analysis, dict) else {}
+        custom = (analysis.get("analyzer") or {}).get(name)
+        if custom is None:
+            return {"analyzer": list(cls._BUILTIN_ANALYZERS.get(name, [name]))}
+        if not isinstance(custom, dict):
+            raise KoshaClient._unsupported(f"analyzer {name!r}")
+        kind = custom.get("type", "custom")
+        if kind != "custom":
+            unknown = set(custom) - {"type", "stopwords"}
+            if kind not in cls._BUILTIN_ANALYZERS or unknown:
+                raise KoshaClient._unsupported(f"analyzer {name!r} of type {kind!r}")
+            chain = list(cls._BUILTIN_ANALYZERS[kind])
+            words = custom.get("stopwords")
+            if isinstance(words, list):
+                if "stop" not in chain:
+                    chain.append("stop")
+                return {"analyzer": chain, "stopwords": [str(w) for w in words]}
+            return {"analyzer": chain}
+        unknown = set(custom) - {"type", "tokenizer", "filter"}
+        if unknown:
+            raise KoshaClient._unsupported(f"analyzer {name!r} option(s) {sorted(unknown)}")
+        tokenizer = custom.get("tokenizer", "standard")
+        spec = (analysis.get("tokenizer") or {}).get(tokenizer)
+        if isinstance(spec, dict):
+            options = set(spec) - {"type"}
+            if spec.get("type") == "path_hierarchy" and spec.get("delimiter", "/") == "/":
+                options -= {"delimiter"}
+            if options:
+                raise KoshaClient._unsupported(
+                    f"tokenizer {tokenizer!r} option(s) {sorted(options)}"
+                )
+            tokenizer = spec.get("type")
+        if tokenizer not in cls._TOKENIZERS:
+            raise KoshaClient._unsupported(f"tokenizer {tokenizer!r}")
+        chain, out = [tokenizer], {}
+        filters = custom.get("filter", [])
+        for f in [filters] if isinstance(filters, str) else filters:
+            spec = (analysis.get("filter") or {}).get(f)
+            kind = spec.get("type") if isinstance(spec, dict) else f
+            if kind == "lowercase":
+                chain.append("lowercase")
+            elif kind == "stop":
+                chain.append("stop")
+                words = spec.get("stopwords") if isinstance(spec, dict) else None
+                if isinstance(words, list):
+                    out["stopwords"] = [str(w) for w in words]
+            elif kind == "porter_stem" or (
+                kind in ("stemmer", "snowball")
+                and str((spec or {}).get("language", (spec or {}).get("name", "english"))).lower()
+                in cls._STEMMER_LANGUAGES
+            ):
+                chain.append("stem")
+            else:
+                raise KoshaClient._unsupported(f"token filter {f!r}")
+        return {"analyzer": chain, **out}
+
+    @classmethod
+    def _schema_from_mappings(cls, mappings: Any, settings: Any = None) -> dict | None:
         """``NamespaceSchema`` for the plain fields of an ES ``mappings``.
 
         Each top-level property with a type Kosha has (see
         ``_FIELD_TYPES_FROM_ES``) becomes a ``FieldSchema``: ``index: false``
-        maps to ``indexed: false``, a text field's ``analyzer`` is passed
-        through. Object/nested properties, multi-fields and unknown types
-        are skipped. ``None`` when nothing translates.
+        maps to ``indexed: false``, a text field's ``analyzer`` becomes its
+        chain (see ``_analyzer_chain``). A ``keyword`` multi-field
+        (``fields: {keyword: {type: keyword}}``) is declared as
+        ``name.keyword``: searches read it from its parent's exact values.
+        An ``object`` or ``nested`` property becomes a keyword field holding
+        the JSON of its values (``get_mapping`` then reports ``keyword``).
+        Other multi-fields and unknown types are skipped. ``None`` when
+        nothing translates.
         """
+        settings = settings if isinstance(settings, dict) else {}
+        analysis = settings.get("analysis") or (settings.get("index") or {}).get("analysis")
         if not isinstance(mappings, dict):
             return None
         properties = mappings.get("properties")
@@ -2226,6 +3228,13 @@ class IndexOps:
         fields: dict[str, dict] = {}
         for name, spec in properties.items():
             if not isinstance(spec, dict):
+                continue
+            es_type = spec.get("type", "object" if "properties" in spec else "")
+            if es_type in ("nested", "object"):
+                # Object values are stored as their JSON text in a keyword
+                # field, which `nested` queries and aggregations walk
+                # element by element (#717).
+                fields[name] = {"type": "FIELD_TYPE_KEYWORD", "indexed": True, "stored": True}
                 continue
             field_type = cls._FIELD_TYPES_FROM_ES.get(str(spec.get("type", "")))
             if field_type is None:
@@ -2243,9 +3252,90 @@ class IndexOps:
             }
             analyzer = spec.get("analyzer")
             if field_type == "FIELD_TYPE_TEXT" and isinstance(analyzer, str):
-                field["analyzer"] = [analyzer]
+                field.update(cls._analyzer_chain(analyzer, analysis))
             fields[name] = field
+            subs = spec.get("fields")
+            for sub, sub_spec in (subs if isinstance(subs, dict) else {}).items():
+                if isinstance(sub_spec, dict) and sub_spec.get("type") == "keyword":
+                    fields[f"{name}.{sub}"] = {
+                        "type": "FIELD_TYPE_KEYWORD",
+                        "indexed": True,
+                        "stored": True,
+                    }
+                else:
+                    logger.info(
+                        "IndexOps.create: multi-field %r of %r has no Kosha "
+                        "equivalent; left out of the schema",
+                        sub,
+                        name,
+                    )
         return {"fields": fields} if fields else None
+
+    @classmethod
+    def _mapping_rules(cls, schema: Any) -> dict:
+        """What searches must rewrite for a stored schema: ``aliases`` maps
+        each keyword multi-field (``x.keyword``, declared next to ``x``) to
+        its parent, ``paths`` holds the ``path_hierarchy`` fields."""
+        fields = schema.get("fields") if isinstance(schema, dict) else None
+        fields = fields if isinstance(fields, dict) else {}
+        aliases: dict[str, str] = {}
+        paths: set[str] = set()
+        for name, field in fields.items():
+            if not isinstance(field, dict):
+                continue
+            base, dot, _ = name.rpartition(".")
+            if dot and base in fields and cls._es_field_type(field) == "keyword":
+                aliases[name] = base
+            if (field.get("analyzer") or [None])[0] == "path_hierarchy":
+                paths.add(name)
+        return {"aliases": aliases, "paths": paths}
+
+    _FIELD_NAME_KEYS = ("field", "fields", "default_field", "sort")
+    _FIELD_KEYED_KINDS = (
+        "term", "terms", "range", "prefix", "wildcard", "fuzzy", "regexp", "match", "match_phrase",
+    )
+
+    @classmethod
+    def _rewrite_fields(cls, node: Any, rules: dict, key: str | None = None) -> Any:
+        aliases, paths = rules["aliases"], rules["paths"]
+        if isinstance(node, list):
+            return [cls._rewrite_fields(n, rules, key) for n in node]
+        if isinstance(node, str):
+            return aliases.get(node, node) if key in cls._FIELD_NAME_KEYS else node
+        if not isinstance(node, dict):
+            return node
+        # Under `aggs` / `knn` the single key is an aggregation or field
+        # name, not a query clause.
+        if len(node) == 1 and key not in ("aggs", "aggregations", "knn"):
+            ((kind, spec),) = node.items()
+            if kind in ("term", "terms") and isinstance(spec, dict):
+                hit = [f for f in spec if f in paths]
+                if hit:
+                    # A path_hierarchy field indexes every prefix of the
+                    # path: a path matches as all of its own prefixes.
+                    extra = sorted(set(spec) - {hit[0], "boost", "_name"})
+                    if extra:
+                        raise KoshaClient._unsupported(f"{kind} on several fields {[hit[0], *extra]}")
+                    field, value = hit[0], spec[hit[0]]
+                    if isinstance(value, dict):
+                        value = value.get("value")
+                    values = value if kind == "terms" else [value]
+                    if not isinstance(values, list):
+                        raise KoshaClient._unsupported(f"terms on {field!r} without a list")
+                    if not values:
+                        return {"bool": {"must_not": [{"match_all": {}}]}}
+                    should = [
+                        {"term": {field: {"value": v, "_kosha_tokens": True}}} for v in values
+                    ]
+                    return should[0] if kind == "term" else {"bool": {"should": should}}
+            # A query leaf's keys are field names and its values literals;
+            # the `terms` / `range` aggregations name theirs in `field`.
+            agg = kind in ("terms", "range") and isinstance(spec, dict) and isinstance(
+                spec.get("field"), str
+            )
+            if kind in cls._FIELD_KEYED_KINDS and isinstance(spec, dict) and not agg:
+                return {kind: {aliases.get(f, f): v for f, v in spec.items()}}
+        return {aliases.get(k, k): cls._rewrite_fields(v, rules, k) for k, v in node.items()}
 
     def create(self, index: str, body: dict | None = None, **params: Any) -> dict:
         """Create the namespace (``POST /v1/namespaces``).
@@ -2259,7 +3349,10 @@ class IndexOps:
         """
         ns = self._client._resolve_ns(index)
         request: dict[str, Any] = {"namespace": ns}
-        schema = self._schema_from_mappings((body or {}).get("mappings"))
+        schema = self._schema_from_mappings(
+            (body or {}).get("mappings"), (body or {}).get("settings")
+        )
+        self._client.__dict__.get("_mapping_cache", {}).pop(ns, None)
         if schema is not None:
             request["schema"] = schema
         if (body or {}).get("settings"):
@@ -2316,8 +3409,15 @@ class IndexOps:
         return {"acknowledged": False}
 
     def put_settings(self, index: str, body: dict, **params: Any) -> dict:
-        native.compat_unsupported("indices.put_settings is not applied: Kosha has no index settings")
-        return {"acknowledged": False}
+        """Accepted as a no-op: Kosha has no shards, replicas, refresh
+        interval or kNN settings to change. Analysis changes are not."""
+        body = body or {}
+        if "analysis" in body or "analysis" in (body.get("index") or {}):
+            native.compat_unsupported(
+                "indices.put_settings analysis is not applied: set analyzers at create"
+            )
+            return {"acknowledged": False}
+        return {"acknowledged": True}
 
     def refresh(self, index: str | None = None, **params: Any) -> dict:
         """Make every write to ``index`` searchable now (one ``/flush``)."""
@@ -2380,6 +3480,17 @@ class IndexOps:
             return "text"
         return None
 
+    @staticmethod
+    def _has_negation(node: Any) -> bool:
+        """Whether a query body holds a ``must_not`` anywhere."""
+        if isinstance(node, dict):
+            return any(
+                k == "must_not" or IndexOps._has_negation(v) for k, v in node.items()
+            )
+        if isinstance(node, list):
+            return any(IndexOps._has_negation(v) for v in node)
+        return False
+
     def _namespace_schema(self, namespace: str) -> dict:
         """The namespace's stored ``NamespaceSchema`` (``{}`` if none).
 
@@ -2410,8 +3521,17 @@ class IndexOps:
         if not isinstance(fields, dict):
             return properties
         for name, field in fields.items():
-            es_type = self._es_field_type(field if isinstance(field, dict) else {})
-            properties[name] = {"type": es_type} if es_type else {}
+            field = field if isinstance(field, dict) else {}
+            es_type = self._es_field_type(field)
+            entry: dict[str, Any] = {"type": es_type} if es_type else {}
+            chain = field.get("analyzer") or []
+            named = [k for k, v in self._BUILTIN_ANALYZERS.items() if v == chain]
+            if es_type == "text" and chain and chain != ["standard"]:
+                entry["analyzer"] = named[0] if named else chain[0]
+            properties[name] = entry
+        for alias, base in self._mapping_rules({"fields": fields})["aliases"].items():
+            sub = properties.pop(alias)
+            properties[base].setdefault("fields", {})[alias[len(base) + 1 :]] = sub
         return properties
 
     def get(self, index: str, **params: Any) -> dict:
@@ -2457,9 +3577,15 @@ class IndexOps:
         return {"_shards": {"total": 1, "successful": 1, "failed": 0}}
 
     def close(self, index: str, **params: Any) -> dict:
-        native.compat_unsupported(f"indices.close({index!r}) is not applied: Kosha has no closed indices")
+        """A no-op: a Kosha namespace has nothing to close, and it stays
+        searchable. Answered as OpenSearch does, for callers that close and
+        reopen around settings changes."""
         return {
-            "acknowledged": False,
-            "shards_acknowledged": False,
-            "indices": {index: {"closed": False}},
+            "acknowledged": True,
+            "shards_acknowledged": True,
+            "indices": {name: {"closed": True} for name in self._index_names(index)},
         }
+
+    def open(self, index: str, **params: Any) -> dict:
+        """A no-op, the counterpart of ``close``."""
+        return {"acknowledged": True, "shards_acknowledged": True}

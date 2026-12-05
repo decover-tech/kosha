@@ -176,6 +176,7 @@ pub fn build_search_query(
                 key.field.clone(),
                 SortOrder {
                     order: key.order().to_string(),
+                    missing: None,
                 },
             )]),
         })
@@ -237,6 +238,7 @@ pub fn build_search_query(
                 filter,
                 vectors: None,
                 scoring: None,
+                exact: false,
             })
         }
         // clap's `requires` makes these unreachable from the command line.
@@ -271,6 +273,7 @@ pub fn build_search_query(
     };
 
     Ok(SearchQuery {
+        sparse_knn: None,
         query_text,
         max_results,
         from,

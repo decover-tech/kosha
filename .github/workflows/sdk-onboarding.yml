@@ -11,11 +11,16 @@ name: sdk-onboarding
 #   registry serves it, once the registry has the version.
 # - Daily and on demand: all three published SDKs, at the versions in
 #   clients/SDK.md's compatibility matrix.
+#
+# Each run also executes the Python snippets docs/quickstart.md marks
+# `<!-- tested -->` (clients/examples/quickstart/doc_snippets.py), so the
+# nightly published run fails when the docs use an API PyPI does not serve.
 
 on:
   pull_request:
     paths:
       - "clients/**"
+      - "docs/quickstart.md"
       - "deploy/selfhost/**"
       - "scripts/smoke/selfhost_restart.*"
       - ".github/workflows/sdk-onboarding.yml"
@@ -51,6 +56,12 @@ jobs:
         with:
           go-version-file: clients/go/go.mod
           cache: false
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: clients/rust -> target
 
       - name: Which SDKs, from where
         env:
@@ -58,8 +69,9 @@ jobs:
           TAG: ${{ github.event.workflow_run.head_branch }}
         run: |
           case "$EVENT" in
-            pull_request) echo "MODE=checkout" >> "$GITHUB_ENV"; echo "SDKS=python typescript go" >> "$GITHUB_ENV" ;;
+            pull_request) echo "MODE=checkout" >> "$GITHUB_ENV"; echo "SDKS=python typescript go rust" >> "$GITHUB_ENV" ;;
             workflow_run) sdk="${TAG#clients/}"; echo "MODE=published" >> "$GITHUB_ENV"; echo "SDKS=${sdk%%/*}" >> "$GITHUB_ENV" ;;
+            # Add `rust` to the daily published matrix after the first clients/rust/vX.Y.Z crates.io publish.
             *) echo "MODE=published" >> "$GITHUB_ENV"; echo "SDKS=python typescript go" >> "$GITHUB_ENV" ;;
           esac
 
@@ -77,6 +89,7 @@ jobs:
             python) url="https://pypi.org/pypi/kosha-client/$v/json" ;;
             typescript) url="https://registry.npmjs.org/@decover/kosha/$v" ;;
             go) url="https://proxy.golang.org/github.com/decover-tech/kosha/clients/go/@v/v$v.info" ;;
+            rust) url="https://crates.io/api/v1/crates/kosha-client/$v" ;;
           esac
           for _ in $(seq 1 30); do curl -fsS -o /dev/null "$url" && exit 0; sleep 10; done
           echo "::error::$url never resolved"; exit 1

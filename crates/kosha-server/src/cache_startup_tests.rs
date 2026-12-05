@@ -1,0 +1,290 @@
+//! Startup and steady state of a bounded disk cache on a writing node
+//! (#854).
+//!
+//! An ingest node turned on `KOSHA_CACHE_MAX_BYTES` over a cache already
+//! larger than the bound. Building the cache then evicted synchronously,
+//! before the node knew which local segments were durable in S3, and an
+//! ingest node's own segments were never registered with the cache at all,
+//! so nothing bounded its disk. These tests build the server state over an
+//! over-budget data dir and run a writer against the fake bucket of
+//! `doc_store_fallback_tests`.
+
+use super::doc_store_fallback_tests::{temp_dir, FakeS3};
+use super::*;
+use kosha_core::{Document, DocumentId, Field};
+use std::fs;
+
+/// Wait up to `limit` for `done`, polling.
+fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    done()
+}
+
+fn segment_file(dir: &Path, ns: &str, segment: usize) -> PathBuf {
+    dir.join(ns)
+        .join(format!("seg-{segment:02}"))
+        .join("doc_store.bin")
+}
+
+/// An ingest node starting over a data dir of twelve 1,000-byte segment
+/// files with a 5,000-byte bound finishes startup without evicting
+/// anything, then a background evictor brings the cache under the bound,
+/// least recently used first, without touching the segments that are not
+/// durable in S3.
+#[test]
+fn startup_over_an_over_budget_cache_returns_then_evicts_durable_files_in_the_background() {
+    const NS: &str = "cache-startup";
+    const SEGMENTS: usize = 12;
+    const NOT_DURABLE: [usize; 3] = [0, 10, 11];
+    let dir = temp_dir("cache-startup");
+    for i in 0..SEGMENTS {
+        let file = segment_file(&dir, NS, i);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, vec![7u8; 1000]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i as u64))
+            .unwrap();
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let build_dir = dir.clone();
+    std::thread::spawn(move || {
+        let state = AppState::with_options(
+            build_dir,
+            StateOptions {
+                role: Some(role::Role::Ingest),
+                cache_max_bytes: Some(5_000),
+                ..Default::default()
+            },
+        );
+        let _ = tx.send(state);
+    });
+    let state = Arc::new(
+        rx.recv_timeout(Duration::from_secs(60))
+            .expect("startup over an over-budget cache did not finish"),
+    );
+    assert_eq!(state.cache.total_size(), 12_000, "every file indexed");
+    assert_eq!(state.cache.over_budget_bytes(), 7_000);
+    for i in 0..SEGMENTS {
+        assert!(
+            segment_file(&dir, NS, i).exists(),
+            "startup evicted seg-{i:02}"
+        );
+    }
+
+    // What the boot reconciliation found durable in S3: everything but
+    // the oldest segment and the two newest (an unpublished flush).
+    {
+        let mut synced = state.synced_segments.lock().unwrap();
+        for i in (0..SEGMENTS).filter(|i| !NOT_DURABLE.contains(i)) {
+            synced.insert((
+                NamespaceId(NS.into()),
+                kosha_core::SegmentId(format!("seg-{i:02}")),
+            ));
+        }
+    }
+    state.spawn_cache_evictor();
+    assert!(
+        wait_for(Duration::from_secs(30), || state.cache.total_size()
+            <= 5_000),
+        "background eviction left {} bytes",
+        state.cache.total_size()
+    );
+    for i in NOT_DURABLE {
+        assert!(
+            segment_file(&dir, NS, i).exists(),
+            "seg-{i:02} is not durable in S3 and must never be evicted"
+        );
+    }
+    // Least recently used durable files went first: seg-01..seg-07 (seven
+    // files) bring 12,000 bytes down to 5,000; seg-08 and seg-09 stay.
+    for i in 1..=7 {
+        assert!(
+            !segment_file(&dir, NS, i).exists(),
+            "seg-{i:02} should have been evicted"
+        );
+    }
+    for i in 8..=9 {
+        assert!(segment_file(&dir, NS, i).exists(), "seg-{i:02} evicted");
+    }
+}
+
+/// A writer's own segments count toward the bound once they are durable
+/// in S3, and are evicted like fetched files; a segment it has flushed but
+/// not uploaded is never touched; evicted data still answers searches.
+#[test]
+fn a_writers_published_segments_are_bounded_and_its_unpublished_ones_kept() {
+    const NS: &str = "cache-writer";
+    const CAP: u64 = 60_000;
+    let s3 = FakeS3::start(temp_dir("cache-writer-bucket"));
+    let state = Arc::new(s3.attach(AppState::with_options(
+        temp_dir("cache-writer"),
+        StateOptions {
+            role: Some(role::Role::Standalone),
+            cache_max_bytes: Some(CAP),
+            ..Default::default()
+        },
+    )));
+    let ns = NamespaceId(NS.into());
+    state.ensure_writable(&ns).unwrap();
+    // Text that does not compress away: each segment's doc store is tens
+    // of KB, so six of them are well over the cap.
+    let filler = |seed: usize| -> String {
+        (0..400)
+            .map(|j| format!("w{:x}", (seed * 7919 + j * 104_729) % 1_000_003))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let flush = |round: usize| {
+        let docs = (0..10)
+            .map(|i| Document {
+                id: DocumentId(format!("r{round}-d{i}")),
+                fields: vec![Field::text(
+                    "text",
+                    format!("round{round} {}", filler(round * 100 + i)),
+                )],
+            })
+            .collect();
+        state.indexer.index_documents(ns.clone(), docs).unwrap();
+        state.indexer.flush_namespace(&ns).unwrap();
+    };
+    for round in 0..6 {
+        flush(round);
+    }
+    assert_eq!(
+        state.cache.total_size(),
+        0,
+        "a writer's flushed segment is untracked until it is durable"
+    );
+    state.publish_namespace(&ns).unwrap();
+    let published = state.indexer.manifest_cloned(&ns).unwrap();
+    let published_bytes: u64 = published
+        .segments
+        .iter()
+        .map(|e| {
+            let mut files = Vec::new();
+            collect_test_files(
+                &published.segment_dir(&state.data_dir, &ns, &e.segment_id),
+                &mut files,
+            );
+            files.iter().map(|(_, len)| len).sum::<u64>()
+        })
+        .sum();
+    assert!(
+        published_bytes > CAP,
+        "test setup: {published_bytes} published bytes must exceed the {CAP}-byte cap"
+    );
+    assert_eq!(
+        state.cache.total_size(),
+        published_bytes,
+        "published segments are tracked once durable"
+    );
+
+    // One more flush, not published: its files are the only copy.
+    flush(6);
+    let unpublished = state
+        .indexer
+        .manifest_cloned(&ns)
+        .unwrap()
+        .segments
+        .into_iter()
+        .find(|e| {
+            !published
+                .segments
+                .iter()
+                .any(|p| p.segment_id == e.segment_id)
+        })
+        .expect("the unpublished segment");
+    let unpublished_dir = published.segment_dir(&state.data_dir, &ns, &unpublished.segment_id);
+    let mut unpublished_files = Vec::new();
+    collect_test_files(&unpublished_dir, &mut unpublished_files);
+    assert!(!unpublished_files.is_empty());
+
+    state.spawn_cache_evictor();
+    assert!(
+        wait_for(Duration::from_secs(30), || state.cache.total_size() <= CAP),
+        "background eviction left {} bytes over a {CAP}-byte cap",
+        state.cache.total_size()
+    );
+    for (file, len) in &unpublished_files {
+        assert_eq!(
+            fs::metadata(file).map(|m| m.len()).ok(),
+            Some(*len),
+            "{} is not durable in S3 and must never be evicted",
+            file.display()
+        );
+    }
+    assert!(
+        state.cache.eviction_generation() > 0,
+        "something published was evicted"
+    );
+
+    // Every document is still found: evicted files come back from S3.
+    let body = serde_json::json!({
+        "namespace": NS,
+        "query_text": "round0",
+        "max_results": 20,
+        "no_cache": true,
+    });
+    let response = handle_search_post(body.to_string().as_bytes(), &state);
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.contains(" 200 "), "{head}\n{body}");
+    let hits: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(hits["total_hits"], 10, "{head}");
+}
+
+fn collect_test_files(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_test_files(&entry.path(), out);
+        } else {
+            out.push((entry.path(), meta.len()));
+        }
+    }
+}
+
+/// The eviction filter's key parsing: a key is durable when some
+/// `{namespace}/{segment}` prefix of it is synced, whatever the depth of
+/// the namespace; root files and unsynced segments are not.
+#[test]
+fn segment_of_key_is_synced_matches_any_namespace_depth() {
+    let mut synced = SyncedSegments::new();
+    assert!(!segment_of_key_is_synced(&synced, "ns/seg/doc_store.bin"));
+    synced.insert((
+        NamespaceId("ns".into()),
+        kosha_core::SegmentId("seg".into()),
+    ));
+    synced.insert((
+        NamespaceId("tenant/ns".into()),
+        kosha_core::SegmentId("s2".into()),
+    ));
+    assert!(segment_of_key_is_synced(&synced, "ns/seg/doc_store.bin"));
+    assert!(segment_of_key_is_synced(&synced, "/ns/seg/doc_store.bin"));
+    assert!(segment_of_key_is_synced(
+        &synced,
+        "ns/seg/doc_store.bin.spans/0-4096"
+    ));
+    assert!(segment_of_key_is_synced(
+        &synced,
+        "tenant/ns/s2/inverted.idx"
+    ));
+    assert!(!segment_of_key_is_synced(&synced, "ns/other/doc_store.bin"));
+    assert!(!segment_of_key_is_synced(&synced, "ns/seg"));
+    assert!(!segment_of_key_is_synced(&synced, "warm_set.json"));
+    assert!(!segment_of_key_is_synced(&synced, "tenant/s2/inverted.idx"));
+}

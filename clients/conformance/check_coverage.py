@@ -22,13 +22,19 @@ SPEC = os.path.join(HERE, "..", "..", "api", "openapi", "v1", "kosha.openapi.jso
 
 # Public operations the SDK suite does not exercise, and why.
 EXCLUDED = {
+    "KoshaService_UpdateDocuments": "scripted updates (#719) are covered by scripts/conformance/dsl (api.update, api.update_by_query) through the Python client",
     "KoshaService_HealthCheck": "probe; not an SDK operation",
     "KoshaService_GetBilling": "billing (#349) is deployment-specific and off in the test stack",
     "KoshaService_GetUsage": "metering is deployment-specific; reachable through request()",
     "KoshaService_BranchNamespace": "no typed SDK method in 0.x; reachable through request()",
     "KoshaService_DeleteBranch": "no typed SDK method in 0.x; reachable through request()",
     "KoshaService_ListBranches": "no typed SDK method in 0.x; reachable through request()",
+    "KoshaService_MultiSearch": "no typed SDK method in 0.x (#730); reachable through request()",
     "KoshaService_ReadDocument": "no typed SDK method yet (#584); reachable through request()",
+    "KoshaService_HintCacheWarm": "no typed SDK method in 0.x (#770); reachable through request()",
+    "KoshaService_DebugRecall": "debug endpoint, no typed SDK method (#805); reachable through request()",
+    "KoshaService_GetNamespaceMetadata": "no typed SDK method in 0.x (#808); reachable through request()",
+    "KoshaService_PutNamespaceMetadata": "admin pinning config, no typed SDK method in 0.x (#808); reachable through request()",
     "KoshaService_PutShards": "no typed SDK method in 0.x; reachable through request()",
     "KoshaService_ListTenantApiKeys": "key management (#346) needs Postgres, off in the test stack",
     "KoshaService_CreateTenantApiKey": "key management (#346) needs Postgres, off in the test stack",

@@ -9,14 +9,14 @@ use super::{
     handle_create_namespace, handle_delete, handle_delete_namespace, handle_delete_with_ns,
     handle_exists, handle_exists_with_ns, handle_flush, handle_flush_with_ns,
     handle_get_schema_with_ns, handle_import_namespace, handle_index, handle_index_with_ns,
-    handle_list_namespaces, handle_namespace_stats, handle_put_schema_with_ns,
-    handle_put_shards_with_ns, handle_rebuild_filter_blooms, handle_replace,
-    handle_replace_with_ns, handle_search_get, handle_search_post, handle_search_post_with_ns,
-    handle_segment_gc, handle_stats, http, is_create_namespace_route, is_list_namespaces_route,
-    json_ok, legacy_route, namespace_deletion, operator_admin, org_admin, parse_method_and_path,
-    path_decode, routes, service_authorized, tenant_key_admin, tenant_namespace, unindexed,
-    url_decode, usage, usage_reconcile, valid_name_component, with_header, ApiError, AppState,
-    ErrorCode,
+    handle_list_embedding_models, handle_list_namespaces, handle_namespace_stats,
+    handle_put_schema_with_ns, handle_put_shards_with_ns, handle_rebuild_filter_blooms,
+    handle_replace, handle_replace_with_ns, handle_search_get, handle_search_post,
+    handle_search_post_with_ns, handle_segment_gc, handle_stats, handle_whoami, http,
+    is_create_namespace_route, is_list_namespaces_route, json_ok, legacy_route, namespace_deletion,
+    opensearch_routes, operator_admin, org_admin, parse_method_and_path, path_decode, routes,
+    service_authorized, shard_forward, tenant_key_admin, tenant_namespace, unindexed, url_decode,
+    usage, usage_reconcile, valid_name_component, with_header, ApiError, AppState, ErrorCode,
 };
 
 /// Authorize before dispatch, including compatibility and internal routes.
@@ -96,6 +96,18 @@ fn route_checked(
                 "this route is operator-only: it cannot be called with an 'x-kosha-actor' header",
             );
         }
+        // Client IP allowlists (#812), audited like every other admin change.
+        if crate::ip_allowlist::is_route(path) {
+            let run = || {
+                crate::ip_allowlist::route_admin(request_line, headers, body, state)
+                    .unwrap_or_else(|| api_error(ErrorCode::MethodNotAllowed, "use GET or POST"))
+            };
+            return if method == "GET" {
+                run()
+            } else {
+                admin_audit::audited(&state.orgs, &operator, method, path, run)
+            };
+        }
         // Per-operator admin credentials (#346).
         if let Some(response) = operator_admin::handle(method, path, body, &operator) {
             return response;
@@ -133,11 +145,18 @@ fn route_checked(
                 _ if rest.split('/').nth(1) == Some("exports") => {
                     rest.split('/').next().unwrap_or(rest)
                 }
+                // `/v1/namespaces/{ns}/_debug/recall` (#805).
+                _ if rest.ends_with("/_debug/recall") => rest.trim_end_matches("/_debug/recall"),
                 Some((ns, _action)) => ns,
                 None => rest,
             };
             if !addressable_namespace(state, tenant, &path_decode(ns)) {
                 return api_error(ErrorCode::InvalidArgument, "invalid namespace");
+            }
+        }
+        if let Some((_, index)) = opensearch_routes::parse(method, path) {
+            if !index.is_empty() && !addressable_namespace(state, tenant, &index) {
+                return api_error(ErrorCode::InvalidArgument, "invalid index name");
             }
         }
         let bare_path = path.split('?').next().unwrap_or(path);
@@ -222,7 +241,7 @@ fn route_checked(
             if let Some(response) = unrouted_v1(method, path) {
                 return response;
             }
-        } else if bare_path != "/healthz" {
+        } else if bare_path != "/healthz" && opensearch_routes::parse(method, path).is_none() {
             return api_error(ErrorCode::NotFound, "not found");
         }
     }
@@ -309,6 +328,16 @@ pub(super) fn route_inner(
         return handle_list_namespaces(tenant, state);
     }
 
+    if request_line.starts_with("GET /v1/whoami ") || request_line.starts_with("GET /v1/whoami?") {
+        return handle_whoami(headers, tenant, state);
+    }
+
+    if request_line.starts_with("GET /v1/embedding-models ")
+        || request_line.starts_with("GET /v1/embedding-models?")
+    {
+        return handle_list_embedding_models(state);
+    }
+
     if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/documents") {
         return handle_index_with_ns(&ns, tenant, body, state);
     }
@@ -317,8 +346,24 @@ pub(super) fn route_inner(
         return handle_replace_with_ns(&ns, tenant, body, state);
     }
 
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/update") {
+        return crate::scripted_update::handle_update_with_ns(&ns, tenant, body, state);
+    }
+
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/msearch") {
+        return crate::handle_msearch_with_ns(&ns, tenant, body, state);
+    }
+
     if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/search") {
         return handle_search_post_with_ns(&ns, tenant, body, state);
+    }
+
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/_debug/recall") {
+        return crate::handle_debug_recall(&ns, tenant, body, state);
+    }
+
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/hint_cache_warm") {
+        return crate::handle_hint_cache_warm(&ns, tenant, state);
     }
 
     if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/flush") {
@@ -341,6 +386,12 @@ pub(super) fn route_inner(
         return handle_put_schema_with_ns(&ns, tenant, body, state);
     }
 
+    if let Some(ns) = extract_namespace(request_line, "POST /v1/namespaces/", "/metadata") {
+        return crate::handle_put_metadata_with_ns(&ns, tenant, body, state);
+    }
+    if let Some(ns) = extract_namespace(request_line, "GET /v1/namespaces/", "/metadata") {
+        return crate::handle_get_metadata_with_ns(&ns, tenant, state);
+    }
     if let Some(ns) = extract_namespace(request_line, "GET /v1/namespaces/", "/schema") {
         return handle_get_schema_with_ns(&ns, tenant, state);
     }
@@ -452,6 +503,12 @@ pub(super) fn route_inner(
     // once the internal credential checks out. `route` still answers 403
     // to any other credential.
 
+    // Multi-pod shard write/exists/delete/flush forwarding (sharding v2 P2-3).
+    // Authorized under `/internal/*` before reaching `route_inner`.
+    if request_line.starts_with("POST /internal/v1/shard-write") {
+        return shard_forward::handle_internal_shard_write(headers, body, state);
+    }
+
     // A query pod's strong-consistency search reads the ingest pod's
     // unindexed tail (#255). Authorized like the segment route above.
     if let Some(rest) = request_line.strip_prefix("GET /internal/namespaces/") {
@@ -469,6 +526,11 @@ pub(super) fn route_inner(
     // These will be removed after DecoverAI cuts over to the v1 paths.
     if request_line.starts_with("GET /healthz") {
         return json_ok(&serde_json::json!({"status": "ok"}));
+    }
+
+    // OpenSearch-shaped routes (#722).
+    if let Some(response) = opensearch_routes::route(request_line, body, tenant, state) {
+        return response;
     }
 
     if request_line.starts_with("POST /index") {

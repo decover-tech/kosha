@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kosha-ingest-worker
+  namespace: kosha
+  labels:
+    app: kosha-ingest-worker
+    app.kubernetes.io/name: kosha-ingest-worker
+    app.kubernetes.io/part-of: kosha
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: kosha-ingest-worker
+  template:
+    metadata:
+      labels:
+        app: kosha-ingest-worker
+        app.kubernetes.io/name: kosha-ingest-worker
+        app.kubernetes.io/part-of: kosha
+    spec:
+      serviceAccountName: kosha-ingest-worker
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ingest-worker
+          image: decoverai/kosha-ingest-worker:latest
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: kosha-ingest-worker-config
+          env:
+            # Swaps OAuth grant ids for tenant API keys. Never mounts
+            # kosha-secret (no Postgres DATABASE_URL, no admin key).
+            - name: KOSHA_MCP_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kosha-ingest-worker-secret
+                  key: mcp-internal-token
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+              ephemeral-storage: 128Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+              ephemeral-storage: 512Mi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
