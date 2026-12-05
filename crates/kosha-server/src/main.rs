@@ -11801,6 +11801,20 @@ fn write_to_shards(
     combine_shard_writes(results)
 }
 
+/// Make `ns` append-ready from its segments' id files and footers alone
+/// ([`kosha_write::Indexer::prepare_append`]), timed as the write's
+/// hydrate stage. `Ok(false)`: the caller makes the segments local.
+#[cfg(feature = "s3")]
+fn prepare_append(state: &AppState, ns: &NamespaceId) -> Result<bool, WriteFailure> {
+    let preparing = Instant::now();
+    let prepared = state.indexer.prepare_append(ns);
+    state
+        .ingest_stats
+        .metrics()
+        .server_stage(ingest_stats::ServerStage::Hydrate, preparing.elapsed());
+    prepared.map_err(|e| write_failure(state, ns, "indexing error", &e, WriteStage::Lookup))
+}
+
 #[cfg(test)]
 fn index_into(
     state: &AppState,
@@ -11859,9 +11873,15 @@ fn index_into_with(
     // Skipped once the namespace's id index and vector dimensions are in
     // memory (#785): an append then reads no segment, and checking every
     // segment's files on every write cost time that grew with the segment
-    // count.
+    // count. A pod that has not built them yet (the first write after a
+    // restart) builds them from each segment's id files and footer first
+    // (`prepare_append`): making every segment local instead downloaded
+    // the whole namespace, and a namespace larger than the disk cache
+    // never finished, so no write to it completed. Full hydration stays
+    // the fallback for what still needs it (a WAL recovery that has to
+    // tombstone flushed copies, a footer that stayed unreadable).
     #[cfg(feature = "s3")]
-    if !state.indexer.append_ready(&ns) {
+    if !state.indexer.append_ready(&ns) && !prepare_append(state, &ns)? {
         let manifest = {
             let indexer = &state.indexer;
             indexer.manifest_cloned(&ns)
@@ -12534,8 +12554,16 @@ pub(crate) fn flush_and_publish_local(
     namespace: &NamespaceId,
     wait: bool,
 ) -> Result<bool, String> {
+    // A WAL recovery resolves through the id index alone, built from the
+    // segments' id files (`prepare_append`); every segment is made local
+    // only when that cannot be done.
     #[cfg(feature = "s3")]
-    if state.indexer.needs_recovery_hydration(namespace) {
+    if state.indexer.needs_recovery_hydration(namespace)
+        && !state
+            .indexer
+            .prepare_append(namespace)
+            .map_err(|e| server_error("flush error", &e))?
+    {
         if let Some(manifest) = state.indexer.manifest_cloned(namespace) {
             let paths: Vec<_> = manifest
                 .segments
@@ -12578,6 +12606,12 @@ fn handle_flush(body: &[u8], state: &AppState) -> String {
     #[cfg(feature = "s3")]
     for namespace in state.indexer.namespaces() {
         if state.indexer.needs_recovery_hydration(&namespace) {
+            // As in `flush_and_publish`: the id index alone resolves it.
+            match state.indexer.prepare_append(&namespace) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => return server_error("flush error", &e),
+            }
             if let Some(manifest) = state.indexer.manifest_cloned(&namespace) {
                 let paths: Vec<_> = manifest
                     .segments
