@@ -1,5 +1,5 @@
 # tachyon-bench (never merged): kosha's CI jobs (ci.yml: test, clippy,
-# docker build) on one runner label, for the Tachyon provider benchmark.
+# cargo build --release) on one runner label, for the Tachyon provider benchmark.
 # Called by tachyon-bench.yml once per provider.
 #
 # Step names matter: Tachyon's compare (decover-tech/tachyon,
@@ -18,7 +18,7 @@ on:
         required: true
       workloads:
         type: string
-        default: '["test", "clippy", "docker"]'
+        default: '["build", "test", "clippy"]'
 
 permissions:
   contents: read
@@ -50,6 +50,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ inputs.provider }}-${{ matrix.workload }}
+      - if: matrix.workload == 'build'
+        name: "work: cargo build --release"
+        run: cargo build --release --locked
       - if: matrix.workload == 'test'
         name: "work: cargo test"
         run: cargo test --all-features --locked
