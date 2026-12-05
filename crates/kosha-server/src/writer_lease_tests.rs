@@ -15,9 +15,23 @@ struct LeasedStore {
     /// Runs once, inside the next `ensure_namespace`: something happening
     /// while a write is in flight.
     on_ensure: Arc<Mutex<Option<Hook>>>,
+    /// Runs before every fenced CAS with its call number (from 0), the
+    /// controller and the manifest; an error fails that CAS.
+    on_cas: Arc<Mutex<Option<CasHook>>>,
+    /// Every manifest a fenced CAS committed, in order.
+    committed_log: Arc<Mutex<Vec<kosha_core::Manifest>>>,
+    cas_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
+type CasHook = Box<
+    dyn FnMut(
+            usize,
+            &mut kosha_control::Controller,
+            &kosha_core::Manifest,
+        ) -> Result<(), KoshaError>
+        + Send,
+>;
 
 impl LeasedStore {
     fn new(inner: Arc<Mutex<kosha_control::Controller>>) -> Self {
@@ -25,6 +39,9 @@ impl LeasedStore {
             inner,
             takeover_before_next_cas: Default::default(),
             on_ensure: Default::default(),
+            on_cas: Default::default(),
+            committed_log: Default::default(),
+            cas_calls: Default::default(),
         }
     }
 }
@@ -190,6 +207,9 @@ impl ControlStore for LeasedStore {
         manifest: kosha_core::Manifest,
         token: Option<u64>,
     ) -> Result<(), KoshaError> {
+        let call = self
+            .cas_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut inner = self.inner.lock().unwrap();
         if let Some((old, new)) = self.takeover_before_next_cas.lock().unwrap().take() {
             let current = inner.writer_lease_token(id).unwrap();
@@ -198,7 +218,12 @@ impl ControlStore for LeasedStore {
                 .acquire_writer_lease(id, &new, Duration::from_secs(60))
                 .unwrap();
         }
-        inner.compare_and_swap_manifest_fenced(id, expected, manifest, token)
+        if let Some(hook) = self.on_cas.lock().unwrap().as_mut() {
+            hook(call, &mut inner, &manifest)?;
+        }
+        inner.compare_and_swap_manifest_fenced(id, expected, manifest.clone(), token)?;
+        self.committed_log.lock().unwrap().push(manifest);
+        Ok(())
     }
 }
 
@@ -792,6 +817,25 @@ fn wal_state(
     wal_reader_store: Option<Arc<dyn kosha_write::wal::WalStore>>,
     ttl: Duration,
 ) -> (AppState, LeasedStore) {
+    wal_state_with(
+        shared,
+        role,
+        wal_store,
+        wal_reader_store,
+        ttl,
+        StateOptions::default(),
+    )
+}
+
+/// [`wal_state`] with `options` for everything it does not set itself.
+fn wal_state_with(
+    shared: &Arc<Mutex<kosha_control::Controller>>,
+    role: role::Role,
+    wal_store: Option<Arc<dyn kosha_write::wal::WalStore>>,
+    wal_reader_store: Option<Arc<dyn kosha_write::wal::WalStore>>,
+    ttl: Duration,
+    options: StateOptions,
+) -> (AppState, LeasedStore) {
     static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("kosha-wal-idx-{}-{seq}", std::process::id()));
@@ -806,7 +850,7 @@ fn wal_state(
             writer_lease_ttl: Some(ttl),
             writer_lease: Some(true),
             wal_indexing: Some(role::WalIndexingMode::Indexer),
-            ..Default::default()
+            ..options
         },
     );
     (app, store)
@@ -869,6 +913,10 @@ fn wal_indexer_turns_durable_wal_into_segments_and_ingest_reclaims_wal() {
     );
     assert!(manifest.wal_checkpoint > 0);
 
+    // Discovery remembered what it read, so later ticks fetch only new
+    // objects.
+    assert!(indexer.wal_discovery.object_count() > 0);
+
     // A second tick sees nothing new to index.
     let second = wal_indexer::run_wal_indexer_tick(&indexer);
     assert_eq!(second.indexed_namespaces, 0);
@@ -876,6 +924,14 @@ fn wal_indexer_turns_durable_wal_into_segments_and_ingest_reclaims_wal() {
     // Once ingest refreshes manifests from the control store, it reclaims
     // the WAL object covered by the indexer's published checkpoint.
     ingest.run_manifest_refresh_tick();
+    // The next discovery forgets the reclaimed objects with the LIST.
+    let groups_left = backend
+        .keys()
+        .iter()
+        .filter(|k| kosha_write::object_wal::is_group_object(k))
+        .count();
+    wal_indexer::run_wal_indexer_tick(&indexer);
+    assert!(indexer.wal_discovery.object_count() <= groups_left);
     assert!(
         !backend
             .keys()
@@ -1015,7 +1071,7 @@ fn wal_indexer_killed_mid_build_loses_no_acknowledged_writes_and_replacement_fen
     let (_max_lsn, records) = reader.read_namespace_tail(&ns(), 0).unwrap();
     assert!(indexer_a
         .indexer
-        .index_wal_records(&ns(), reader.origin(), &records)
+        .index_wal_records(&ns(), reader.origin(), records)
         .unwrap());
 
     // While A's lease is live, B skips the namespace instead of racing.
@@ -2106,4 +2162,826 @@ fn r2_retake_under_new_token_after_takeover_and_release() {
         committed_before,
         "A published nothing"
     );
+}
+
+/// An `AppState` in its `Arc`, wired the way `main` wires it (the writer's
+/// `DocIdFetcher` installed).
+#[cfg(feature = "s3")]
+fn wired(state: AppState) -> Arc<AppState> {
+    let mut state = Some(state);
+    Arc::new_cyclic(|weak| {
+        let mut state = state.take().unwrap();
+        state.wire_self_ref(weak);
+        state
+    })
+}
+
+/// What a WAL-indexer takeover committed, for comparing two ways of
+/// taking a namespace over.
+#[cfg(feature = "s3")]
+#[derive(Debug, PartialEq)]
+struct Takeover {
+    /// Live ids (searched for "doc"), and those holding the second version.
+    ids: Vec<String>,
+    updated: Vec<String>,
+    /// Committed segments' doc counts and deleted positions, in order.
+    segments: Vec<(u32, usize)>,
+}
+
+/// Indexer A indexes six documents; then ingest replaces two of them and
+/// adds one, and indexer B, which never saw the namespace,
+/// indexes that. `fetch_id_files`: B has the `DocIdFetcher` main installs
+/// (the change); otherwise none, so B makes A's segments local first (the
+/// path before it). Returns what B committed and the files of A's segment
+/// that B fetched.
+#[cfg(feature = "s3")]
+fn take_over_after_another_indexer(name: &str, fetch_id_files: bool) -> (Takeover, Vec<String>) {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(
+            Arc::new(kosha_write::object_wal::MemoryObjectBackend::new()),
+            "ingest-0",
+        )
+        .unwrap(),
+    );
+    let ttl = Duration::from_secs(30);
+    let s3 = FakeS3::start(temp_dir(name));
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let ingest = wired(s3.attach(ingest));
+    let (a, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+    let a = wired(s3.attach(a));
+    let (b, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+    let b = s3.attach(b);
+    let b = if fetch_id_files {
+        wired(b)
+    } else {
+        Arc::new(b)
+    };
+    assert_eq!(b.indexer.fetches_doc_ids(), fetch_id_files);
+    let (reader, _) = wal_state(&shared, role::Role::Query, None, None, ttl);
+    let reader = s3.attach(reader);
+
+    let docs = |ids: &[&str], version: &str| -> serde_json::Value {
+        let documents: Vec<serde_json::Value> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                serde_json::json!({"id": id, "fields": [
+                    {"name": "title", "field_type": "Text", "value": format!("doc {id} {version}")},
+                    {"name": "emb", "field_type": "Vector",
+                     "value": serde_json::to_string(
+                         &[i as f32, 1.0, version.len() as f32, 0.5]).unwrap()}
+                ]})
+            })
+            .collect();
+        serde_json::json!({ "documents": documents })
+    };
+    let post = |body: serde_json::Value| {
+        let response = call(&ingest, "POST /v1/namespaces/docs/documents", body);
+        assert_eq!(status(&response), 200, "{response}");
+    };
+    post(docs(&["a", "b", "c", "d", "e", "f"], "first"));
+    assert_eq!(split_tick(&ingest, &a).indexed_records, 1);
+    assert_eq!(
+        a.wal_index_leases.in_pass(),
+        0,
+        "a finished pass is forgotten"
+    );
+    let a_segment = committed(&shared).segments[0].segment_id.0.clone();
+    ingest.run_manifest_refresh_tick();
+
+    post(docs(&["a", "b", "g"], "second"));
+    s3.gets.lock().unwrap().clear();
+    let report = split_tick(&ingest, &b);
+    assert_eq!(
+        (
+            report.indexed_namespaces,
+            report.errors,
+            report.skipped_leased
+        ),
+        (1, 0, 0)
+    );
+    let mut fetched: Vec<String> = s3
+        .gets
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|key| key.contains(&a_segment))
+        .filter_map(|key| key.rsplit('/').next().map(str::to_owned))
+        .collect();
+    fetched.sort();
+    fetched.dedup();
+
+    reader.run_manifest_refresh_tick();
+    let search = |text: &str| -> Vec<String> {
+        let response = call(
+            &reader,
+            "POST /v1/namespaces/docs/search",
+            serde_json::json!({"query_text": text, "top_k": 100}),
+        );
+        assert_eq!(status(&response), 200, "{response}");
+        let body: serde_json::Value =
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let mut ids: Vec<String> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["doc_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let manifest = committed(&shared);
+    let segments = manifest
+        .segments
+        .iter()
+        .map(|entry| {
+            let dead = manifest
+                .deletion_vectors
+                .get(&entry.segment_id)
+                .map_or(0, |dv| dv.count as usize)
+                .max(
+                    manifest
+                        .tombstones
+                        .get(&entry.segment_id)
+                        .map_or(0, |set| set.len()),
+                );
+            (entry.doc_count, dead)
+        })
+        .collect();
+    (
+        Takeover {
+            ids: search("doc"),
+            updated: search("second"),
+            segments,
+        },
+        fetched,
+    )
+}
+
+/// P5 fix F: an indexer that takes a namespace over after another indexer
+/// published it reads only the id files of the segments it did not build
+/// (`footer.json`, `doc_store.offsets`, `_COMMIT`: the `DocIdFetcher`,
+/// #832), not the segments (doc store, postings, vectors), and commits
+/// exactly what the full download committed: the replaced documents'
+/// first copies are deleted (no duplicate ids).
+#[cfg(feature = "s3")]
+#[test]
+fn wal_indexer_takeover_reads_id_files_only_and_commits_the_same_as_hydrating() {
+    let (hydrated, hydrated_fetched) = take_over_after_another_indexer("takeover-hydrate", false);
+    let (by_ids, ids_fetched) = take_over_after_another_indexer("takeover-ids", true);
+    let expected = Takeover {
+        ids: ["a", "b", "c", "d", "e", "f", "g"]
+            .map(String::from)
+            .to_vec(),
+        updated: ["a", "b", "g"].map(String::from).to_vec(),
+        segments: vec![(6, 2), (3, 0)],
+    };
+    assert_eq!(hydrated, expected);
+    assert_eq!(by_ids, expected);
+    assert!(
+        hydrated_fetched.iter().any(|f| f == "doc_store.bin")
+            && hydrated_fetched
+                .iter()
+                .any(|f| kosha_core::is_vector_index_file(f)),
+        "the path before downloaded the segment: {hydrated_fetched:?}"
+    );
+    let id_files: Vec<&str> = kosha_segment::DOC_ID_FILES
+        .iter()
+        .copied()
+        .chain([segment_commit::COMMIT_FILE])
+        .collect();
+    assert!(
+        !ids_fetched.is_empty() && ids_fetched.iter().all(|f| id_files.contains(&f.as_str())),
+        "takeover fetched more than id files: {ids_fetched:?}"
+    );
+}
+
+/// A WAL-indexer thread that unwinds (a pass panicked) releases the leases
+/// its running passes held: before, the renewer kept such a lease alive for
+/// the life of the process, so no other indexer could take the namespace.
+#[test]
+fn an_unwinding_wal_indexer_releases_its_leases() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Indexer, true);
+    let (b, _) = state(&shared, role::Role::Indexer, true);
+    let first = NamespaceId("acme/first".into());
+    let second = NamespaceId("acme/second".into());
+    for namespace in [&first, &second] {
+        a.writer_leases.token(namespace, &a.controller).unwrap();
+        a.wal_index_leases.hold_for_test(namespace);
+    }
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = wal_indexer::ReleaseOnPanic(&a);
+        panic!("a pass panicked");
+    }));
+    assert!(unwound.is_err());
+    for namespace in [&first, &second] {
+        assert!(
+            b.writer_leases.token(namespace, &b.controller).is_ok(),
+            "{} still held",
+            namespace.0
+        );
+    }
+    // Without a panic the guard releases nothing.
+    let other = NamespaceId("acme/other".into());
+    a.writer_leases.token(&other, &a.controller).unwrap();
+    a.wal_index_leases.hold_for_test(&other);
+    drop(wal_indexer::ReleaseOnPanic(&a));
+    assert!(b.writer_leases.token(&other, &b.controller).is_err());
+}
+
+// --- WAL indexing in bounded, pipelined rounds -----------------------------
+
+/// Round bound for these tests: about three of [`round_wal`]'s records.
+const ROUND_BYTES: u64 = 60;
+
+/// A WAL stream of single-document records `r00`..`r15`, then an update
+/// of `r03`, a delete of `r05` and `r16`, so rounds cross updates and
+/// deletes of documents earlier rounds committed. Returns the store and
+/// each record's (LSN, ids written, ids deleted).
+type RoundLog = Vec<(u64, Vec<String>, Vec<String>)>;
+fn round_wal() -> (Arc<dyn kosha_write::wal::WalStore>, RoundLog) {
+    use kosha_core::{Document, DocumentId, Field};
+    let store: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(
+            Arc::new(kosha_write::object_wal::MemoryObjectBackend::new()),
+            "ingest-0",
+        )
+        .unwrap(),
+    );
+    let (writer, _) = kosha_write::wal::WalWriter::open(
+        Arc::clone(&store),
+        kosha_write::wal::GroupCommitConfig::default(),
+    )
+    .unwrap();
+    let doc = |id: &str, version: &str| Document {
+        id: DocumentId(id.into()),
+        fields: vec![Field::text("title", format!("doc {id} {version}"))],
+    };
+    let mut log = Vec::new();
+    for i in 0..16 {
+        let id = format!("r{i:02}");
+        let lsn = writer.append(&ns(), &[doc(&id, "v1")]).unwrap();
+        log.push((lsn, vec![id], vec![]));
+    }
+    let lsn = writer.append(&ns(), &[doc("r03", "v2")]).unwrap();
+    log.push((lsn, vec!["r03".into()], vec![]));
+    let lsn = writer
+        .append_delete(&ns(), vec![DocumentId("r05".into())])
+        .unwrap();
+    log.push((lsn, vec![], vec!["r05".into()]));
+    let lsn = writer.append(&ns(), &[doc("r16", "v1")]).unwrap();
+    log.push((lsn, vec!["r16".into()], vec![]));
+    writer.sync_frontier().unwrap();
+    (store, log)
+}
+
+/// An indexer on `wal` whose rounds are [`ROUND_BYTES`]: one writer, that
+/// many flush bytes.
+fn round_indexer(
+    shared: &Arc<Mutex<kosha_control::Controller>>,
+    wal: &Arc<dyn kosha_write::wal::WalStore>,
+) -> (AppState, LeasedStore) {
+    let (state, store) = wal_state_with(
+        shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(wal)),
+        Duration::from_secs(30),
+        StateOptions {
+            flush_bytes: Some(ROUND_BYTES),
+            max_concurrent_flush_writers: Some(1),
+            ..Default::default()
+        },
+    );
+    assert_eq!(state.indexer.wal_round_bytes(), Some(ROUND_BYTES));
+    (state, store)
+}
+
+/// The last LSN of each round a tail read from `after` cuts.
+fn round_ends(wal: &Arc<dyn kosha_write::wal::WalStore>, after: u64) -> Vec<u64> {
+    let reader = kosha_write::wal::WalReader::open(Arc::clone(wal))
+        .unwrap()
+        .unwrap();
+    let mut ends = Vec::new();
+    reader
+        .read_namespace_tail_rounds(&ns(), after, Some(ROUND_BYTES), |round| {
+            ends.push(round.last().unwrap().0);
+            Ok(())
+        })
+        .unwrap();
+    ends
+}
+
+/// Live document ids after the records of `log` through `lsn`.
+fn live_through(log: &RoundLog, lsn: u64) -> std::collections::BTreeSet<String> {
+    let mut live = std::collections::BTreeSet::new();
+    for (_, written, deleted) in log.iter().filter(|(l, _, _)| *l <= lsn) {
+        for id in deleted {
+            live.remove(id);
+        }
+        live.extend(written.iter().cloned());
+    }
+    live
+}
+
+/// What a committed manifest holds, comparable across indexers: per
+/// segment (in order) its doc count, deleted positions and file bytes,
+/// with the per-build values (random segment id, build time) removed from
+/// the footer; and the WAL checkpoint.
+#[derive(Debug, PartialEq)]
+struct Committed {
+    checkpoint: u64,
+    segments: Vec<(u32, Deleted, SegmentFiles)>,
+}
+
+/// A segment's files: (path under the segment, bytes), sorted.
+type SegmentFiles = Vec<(String, Vec<u8>)>;
+
+/// A committed segment's deletes: inline positions, and its deletion
+/// vector's count and generation (a hash of the bitmap).
+type Deleted = (Vec<u32>, Option<(u64, String)>);
+
+/// Live documents of a committed manifest: every segment's documents less
+/// its deletes, inline or in its deletion vector.
+fn committed_live(manifest: &kosha_core::Manifest) -> u64 {
+    manifest
+        .segments
+        .iter()
+        .map(|entry| {
+            let inline = manifest
+                .tombstones
+                .get(&entry.segment_id)
+                .map_or(0, |ids| ids.len() as u64);
+            let vector = manifest
+                .deletion_vectors
+                .get(&entry.segment_id)
+                .map_or(0, |v| v.count);
+            u64::from(entry.doc_count) - inline - vector
+        })
+        .sum()
+}
+
+fn committed_content(state: &AppState, manifest: &kosha_core::Manifest) -> Committed {
+    let segments = manifest
+        .segments
+        .iter()
+        .map(|entry| {
+            let id = &entry.segment_id.0;
+            let dir = manifest.segment_dir(&state.data_dir, &ns(), &entry.segment_id);
+            let mut files = Vec::new();
+            let mut stack = vec![dir.clone()];
+            while let Some(path) = stack.pop() {
+                for item in std::fs::read_dir(&path).unwrap() {
+                    let path = item.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    let name = path
+                        .strip_prefix(&dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string();
+                    let mut bytes = std::fs::read(&path).unwrap();
+                    if name.ends_with("footer.json") {
+                        let mut footer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        let footer = footer.as_object_mut().unwrap();
+                        assert_eq!(footer.remove("segment_id").unwrap(), id.as_str());
+                        footer.remove("created_at").unwrap();
+                        bytes = serde_json::to_vec(footer).unwrap();
+                    }
+                    files.push((name, bytes));
+                }
+            }
+            files.sort();
+            let mut inline: Vec<u32> = manifest
+                .tombstones
+                .get(&entry.segment_id)
+                .map(|ids| ids.iter().copied().collect())
+                .unwrap_or_default();
+            inline.sort_unstable();
+            let vector = manifest
+                .deletion_vectors
+                .get(&entry.segment_id)
+                .map(|v| (v.count, v.generation.clone()));
+            (entry.doc_count, (inline, vector), files)
+        })
+        .collect();
+    Committed {
+        checkpoint: manifest.wal_checkpoint,
+        segments,
+    }
+}
+
+/// The reference: the same WAL indexed by one indexer running each round's
+/// read, build and publish one after the other.
+fn serial_reference(wal: &Arc<dyn kosha_write::wal::WalStore>) -> (Committed, usize) {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (state, store) = round_indexer(&shared, wal);
+    let reader = kosha_write::wal::StripedWalReader::open(std::slice::from_ref(wal)).unwrap();
+    let origin = reader.origin_for(&ns()).unwrap().to_owned();
+    state.writer_leases.token(&ns(), &state.controller).unwrap();
+    let applied =
+        wal_indexer::index_namespace(&state, &reader, &origin, &ns(), wal_indexer::Stages::Serial)
+            .unwrap();
+    let commits = store.committed_log.lock().unwrap().len();
+    (
+        committed_content(&state, &committed(&shared)),
+        applied.max(commits),
+    )
+}
+
+/// Pipelined rounds (D): commits go out one at a time in LSN order, each
+/// one ending exactly at a round's last LSN and holding exactly the
+/// documents of the records through it; round k+1 is built while round k
+/// is being committed; and the committed segments are byte for byte the
+/// serial path's.
+#[test]
+fn pipelined_wal_rounds_commit_in_lsn_order_and_build_what_the_serial_path_builds() {
+    let (wal, log) = round_wal();
+    let ends = round_ends(&wal, 0);
+    assert!(ends.len() >= 5, "the tail takes several rounds: {ends:?}");
+
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (state, store) = round_indexer(&shared, &wal);
+    let state = Arc::new(state);
+    // Each commit waits (up to 2 s) for the indexer to have built a later
+    // round than the one it commits: only a pipeline gets past it at once.
+    let overlapped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (weak, seen) = (Arc::downgrade(&state), Arc::clone(&overlapped));
+    let origin = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap()
+        .origin()
+        .to_owned();
+    *store.on_cas.lock().unwrap() = Some(Box::new(move |_, _, manifest| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let local = weak
+                .upgrade()
+                .and_then(|state| state.indexer.manifest_shared(&ns()))
+                .map_or(0, |m| m.wal_checkpoint_for(&origin));
+            if local > manifest.wal_checkpoint {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }));
+
+    let report = wal_indexer::run_wal_indexer_tick(&state);
+    assert_eq!(
+        (
+            report.indexed_namespaces,
+            report.indexed_records,
+            report.errors
+        ),
+        (1, log.len(), 0)
+    );
+
+    let commits = store.committed_log.lock().unwrap().clone();
+    // Several commits (a commit can carry more than one round, if the
+    // next round was built before its snapshot was taken).
+    assert!(commits.len() >= ends.len() / 2, "{} commits", commits.len());
+    for pair in commits.windows(2) {
+        assert!(pair[0].version < pair[1].version);
+        assert!(pair[0].wal_checkpoint < pair[1].wal_checkpoint);
+    }
+    for manifest in &commits {
+        let end = manifest.wal_checkpoint;
+        assert!(
+            ends.contains(&end),
+            "commit at {end} ends at a round: {ends:?}"
+        );
+        assert_eq!(
+            committed_live(manifest) as usize,
+            live_through(&log, end).len(),
+            "commit at {end} holds exactly the records through it"
+        );
+    }
+    assert_eq!(
+        commits.last().unwrap().wal_checkpoint,
+        log.last().unwrap().0
+    );
+    // Every commit but the last overlapped the next round's build.
+    assert_eq!(
+        overlapped.load(std::sync::atomic::Ordering::SeqCst),
+        commits.len() - 1,
+        "round k+1 builds while round k commits"
+    );
+
+    let (reference, _) = serial_reference(&wal);
+    assert_eq!(committed_content(&state, &committed(&shared)), reference);
+}
+
+/// The round tests' indexers over one `FakeS3`, so a second indexer reads
+/// the segments the first committed.
+#[cfg(feature = "s3")]
+fn round_indexer_on(
+    s3: &crate::doc_store_fallback_tests::FakeS3,
+    shared: &Arc<Mutex<kosha_control::Controller>>,
+    wal: &Arc<dyn kosha_write::wal::WalStore>,
+) -> (AppState, LeasedStore) {
+    let (state, store) = round_indexer(shared, wal);
+    (s3.attach(state), store)
+}
+
+/// An indexer that dies after committing two rounds (its next commit
+/// fails, its local state is lost) leaves the committed checkpoint at the
+/// second round's last LSN; the next indexer resumes exactly there and
+/// commits what one uninterrupted indexer commits: no record skipped,
+/// none applied twice.
+#[cfg(feature = "s3")]
+#[test]
+fn an_indexer_dying_between_rounds_is_resumed_exactly_at_the_last_committed_round() {
+    let (wal, log) = round_wal();
+    let ends = round_ends(&wal, 0);
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let s3 = crate::doc_store_fallback_tests::FakeS3::start(
+        crate::doc_store_fallback_tests::temp_dir("rounds-crash-bucket"),
+    );
+
+    let (a, a_store) = round_indexer_on(&s3, &shared, &wal);
+    *a_store.on_cas.lock().unwrap() = Some(Box::new(|call, _, _| {
+        if call >= 2 {
+            return Err(KoshaError::ControlPlane("indexer killed".into()));
+        }
+        Ok(())
+    }));
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 1);
+    let a_commits = a_store.committed_log.lock().unwrap().clone();
+    assert_eq!(a_commits.len(), 2);
+    let died_at = committed(&shared).wal_checkpoint;
+    assert_eq!(died_at, a_commits[1].wal_checkpoint);
+    let resume = ends.iter().position(|end| *end == died_at).unwrap() + 1;
+    assert!(resume < ends.len(), "A died with rounds left: {ends:?}");
+    drop(a);
+
+    let (b, b_store) = round_indexer_on(&s3, &shared, &wal);
+    let report = wal_indexer::run_wal_indexer_tick(&b);
+    assert_eq!((report.indexed_namespaces, report.errors), (1, 0));
+    let resumed: usize = log.iter().filter(|(lsn, _, _)| *lsn > died_at).count();
+    assert_eq!(
+        report.indexed_records, resumed,
+        "B read from A's checkpoint"
+    );
+    // B commits at round ends of the uninterrupted read, in order (one
+    // commit may carry more than one round).
+    let b_ends: Vec<u64> = b_store
+        .committed_log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| m.wal_checkpoint)
+        .collect();
+    assert!(b_ends.windows(2).all(|w| w[0] < w[1]), "{b_ends:?}");
+    assert!(
+        b_ends.iter().all(|end| ends[resume..].contains(end)),
+        "{b_ends:?} {ends:?}"
+    );
+    let manifest = committed(&shared);
+    assert_eq!(manifest.wal_checkpoint, log.last().unwrap().0);
+    let written: usize = log.iter().map(|(_, w, _)| w.len()).sum();
+    assert_eq!(
+        manifest
+            .segments
+            .iter()
+            .map(|e| e.doc_count as usize)
+            .sum::<usize>(),
+        written,
+        "every written document indexed exactly once"
+    );
+    let (reference, _) = serial_reference(&wal);
+    let got = committed_content(&b, &manifest);
+    assert_eq!(got.checkpoint, reference.checkpoint);
+    assert_eq!(
+        got.segments
+            .iter()
+            .map(|s| (s.0, s.1.clone()))
+            .collect::<Vec<_>>(),
+        reference
+            .segments
+            .iter()
+            .map(|s| (s.0, s.1.clone()))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// The lease is taken over while the first round's successor commits:
+/// that commit is fenced, the rounds being built or read are dropped
+/// without being published or applied to the reloaded state, and the next
+/// holder commits everything exactly once.
+#[cfg(feature = "s3")]
+#[test]
+fn a_lease_fenced_mid_pipeline_drops_the_rounds_in_flight_without_publishing() {
+    let (wal, log) = round_wal();
+    let ends = round_ends(&wal, 0);
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let s3 = crate::doc_store_fallback_tests::FakeS3::start(
+        crate::doc_store_fallback_tests::temp_dir("rounds-fence-bucket"),
+    );
+    let origin = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap()
+        .origin()
+        .to_owned();
+
+    let (a, a_store) = round_indexer_on(&s3, &shared, &wal);
+    let holder = a.writer_leases.holder().to_owned();
+    *a_store.on_cas.lock().unwrap() = Some(Box::new(move |call, controller, _| {
+        if call == 1 {
+            let token = controller.writer_lease_token(&ns()).unwrap();
+            controller.release_writer_lease(&ns(), &holder, token);
+            controller
+                .acquire_writer_lease(&ns(), "other-indexer", Duration::from_secs(60))
+                .unwrap();
+        }
+        Ok(())
+    }));
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!((report.fenced, report.errors), (1, 0), "{report:?}");
+    assert_eq!(
+        a_store.cas_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "nothing published after the fence"
+    );
+    assert_eq!(a_store.committed_log.lock().unwrap().len(), 1);
+    let first = committed(&shared).wal_checkpoint;
+    assert!(
+        ends.contains(&first) && first < *ends.last().unwrap(),
+        "{first} {ends:?}"
+    );
+    // A's state of the namespace is the committed one: no round after the
+    // fence was applied to it.
+    let local = a.indexer.manifest_shared(&ns()).unwrap();
+    assert_eq!(local.wal_checkpoint_for(&origin), first);
+
+    {
+        let mut controller = shared.lock().unwrap();
+        let token = controller.writer_lease_token(&ns()).unwrap();
+        controller.release_writer_lease(&ns(), "other-indexer", token);
+    }
+    let (b, _) = round_indexer_on(&s3, &shared, &wal);
+    let report = wal_indexer::run_wal_indexer_tick(&b);
+    assert_eq!((report.indexed_namespaces, report.errors), (1, 0));
+    let manifest = committed(&shared);
+    assert_eq!(manifest.wal_checkpoint, log.last().unwrap().0);
+    let written: usize = log.iter().map(|(_, w, _)| w.len()).sum();
+    assert_eq!(
+        manifest
+            .segments
+            .iter()
+            .map(|e| e.doc_count as usize)
+            .sum::<usize>(),
+        written
+    );
+    assert_eq!(
+        committed_live(&manifest) as usize,
+        live_through(&log, u64::MAX).len()
+    );
+}
+
+/// An indexer pod defaults to one segment writer per CPU it may use; other
+/// roles keep 4.
+#[test]
+fn an_indexer_pod_builds_segments_on_every_cpu_it_may_use() {
+    if std::env::var_os("KOSHA_MAX_CONCURRENT_FLUSH_WRITERS").is_some() {
+        return;
+    }
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let ttl = Duration::from_secs(30);
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let (wal, _) = round_wal();
+    let (indexer, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+    assert_eq!(indexer.indexer.max_concurrent_flush_writers(), cores);
+    let (ingest, _) = wal_state(&shared, role::Role::Ingest, Some(wal), None, ttl);
+    assert_eq!(ingest.indexer.max_concurrent_flush_writers(), 4);
+}
+
+/// The namespace's state is dropped between two rounds (what a fence does
+/// before the committed manifest is reloaded): the round handed over next
+/// no longer follows the checkpoint and is not applied, and the pass fails
+/// instead of leaving a gap.
+#[test]
+fn a_round_whose_predecessor_was_dropped_is_not_applied() {
+    let (wal, _) = round_wal();
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (state, _) = round_indexer(&shared, &wal);
+    state.writer_leases.token(&ns(), &state.controller).unwrap();
+    let reader = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap();
+    let origin = reader.origin().to_owned();
+    let mut rounds = Vec::new();
+    reader
+        .read_namespace_tail_rounds(&ns(), 0, Some(ROUND_BYTES), |round| {
+            rounds.push(round);
+            Ok(())
+        })
+        .unwrap();
+    let first_end = rounds[0].last().unwrap().0;
+    let checkpoint = |state: &AppState| {
+        state
+            .indexer
+            .manifest_shared(&ns())
+            .map_or(0, |m| m.wal_checkpoint_for(&origin))
+    };
+    for stages in [wal_indexer::Stages::Serial, wal_indexer::Stages::Pipelined] {
+        state.indexer.forget_namespace(&ns());
+        let mut handed = rounds.clone().into_iter();
+        let state_ref = &state;
+        let error = wal_indexer::index_rounds(&state, &ns(), &origin, 0, stages, |round| {
+            round(handed.next().unwrap())?;
+            // The first round is built and published before the drop.
+            while state_ref.indexer.published_version(&ns()).is_none()
+                || checkpoint(state_ref) != first_end
+                || state_ref.indexer.published_version(&ns())
+                    != state_ref.indexer.manifest_version(&ns())
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            state_ref.indexer.forget_namespace(&ns());
+            for next in handed {
+                round(next)?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("moved"), "{stages:?}: {error}");
+        assert_eq!(
+            checkpoint(&state),
+            0,
+            "{stages:?}: nothing applied after the drop"
+        );
+        assert!(state
+            .indexer
+            .manifest_shared(&ns())
+            .is_none_or(|m| m.segments.is_empty()));
+    }
+}
+
+/// A read that fails after handing over a round: that round is still built
+/// and committed, and the pass returns the read's error.
+#[test]
+fn a_failed_read_commits_the_rounds_before_it_and_fails_the_pass() {
+    let (wal, _) = round_wal();
+    let reader = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap();
+    let origin = reader.origin().to_owned();
+    let mut rounds = Vec::new();
+    reader
+        .read_namespace_tail_rounds(&ns(), 0, Some(ROUND_BYTES), |round| {
+            rounds.push(round);
+            Ok(())
+        })
+        .unwrap();
+    let first_end = rounds[0].last().unwrap().0;
+    for stages in [wal_indexer::Stages::Serial, wal_indexer::Stages::Pipelined] {
+        let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+        let (state, _) = round_indexer(&shared, &wal);
+        state.writer_leases.token(&ns(), &state.controller).unwrap();
+        let first = rounds[0].clone();
+        let error = wal_indexer::index_rounds(&state, &ns(), &origin, 0, stages, |round| {
+            round(first)?;
+            Err(KoshaError::Io(std::io::Error::other(
+                "WAL object read failed",
+            )))
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("read failed"),
+            "{stages:?}: {error}"
+        );
+        assert_eq!(committed(&shared).wal_checkpoint, first_end, "{stages:?}");
+    }
 }

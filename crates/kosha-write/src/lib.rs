@@ -788,6 +788,11 @@ pub struct Indexer {
     /// the common case) on the cheap single-writer path instead of paying
     /// thread-spawn overhead for work too small to benefit from it.
     min_docs_per_flush_writer: usize,
+    /// Segment builds running at once across every namespace of this
+    /// process, on top of each namespace's `writer_slots`
+    /// ([`Self::with_max_concurrent_segment_builds`]). `None`: no bound
+    /// beyond the per-namespace one.
+    segment_builds: Option<WriterSlots>,
     /// Segments and deletion generations retired from this node's
     /// manifests whose local files are not yet removed (#239).
     ///
@@ -900,6 +905,7 @@ impl Indexer {
             // Matches `flush_threshold`'s default: a threshold flush is one
             // segment; only a >= 2x backlog splits (#241).
             min_docs_per_flush_writer: 1000,
+            segment_builds: None,
             local_retired: Mutex::new(Vec::new()),
             instance: uuid::Uuid::new_v4().simple().to_string(),
             doc_reorder: kosha_segment::DocReorder::from_env(),
@@ -912,50 +918,87 @@ impl Indexer {
             deletes_loads: std::sync::atomic::AtomicU64::new(0),
         };
 
-        // Recover un-flushed documents from WAL on startup.
-        for (seq, record) in &records {
-            let handle = idx.ns_handle(&record.namespace);
+        // Recover un-flushed documents from WAL on startup: each namespace's
+        // records in WAL order, applied as one batch.
+        let mut by_namespace: Vec<(NamespaceId, Vec<(u64, kosha_core::WalRecord)>)> = Vec::new();
+        let mut slot: HashMap<NamespaceId, usize> = HashMap::new();
+        for (seq, record) in records {
+            let i = *slot.entry(record.namespace.clone()).or_insert_with(|| {
+                by_namespace.push((record.namespace.clone(), Vec::new()));
+                by_namespace.len() - 1
+            });
+            by_namespace[i].1.push((seq, record));
+        }
+        for (namespace, records) in by_namespace {
+            let handle = idx.ns_handle(&namespace);
             let mut state = handle.state.lock().unwrap();
-            idx.apply_recovered_record(&mut state, *seq, record);
-            state.wal_sequence = state.wal_sequence.max(*seq);
-            state.recovered.push((*seq, record.clone()));
+            state.recovered.extend(records.iter().cloned());
+            idx.apply_recovered_records(&mut state, records);
             state.known = true;
         }
 
         idx
     }
 
-    fn apply_recovered_record(
+    /// Apply `records` (WAL sequence, record), in WAL order, to `state`:
+    /// each record's deletes drop every buffered copy of their ids, then its
+    /// documents are buffered, the last copy of an id winning at the
+    /// position of its first surviving copy, with the highest sequence of
+    /// its surviving copies. Returns how many records it applied.
+    ///
+    /// One pass over the records and one dedupe of the buffer, the
+    /// documents moved, not copied: applying record by record re-deduped
+    /// the whole buffer per record, quadratic in a round's size. The result
+    /// is the same: a buffered copy survives exactly when no later record
+    /// deletes its id (a record's deletes precede its own documents).
+    fn apply_recovered_records(
         &self,
         state: &mut NamespaceState,
-        seq: u64,
-        record: &kosha_core::WalRecord,
-    ) {
-        let deleted: HashSet<_> = record.deleted_ids.iter().cloned().collect();
-        state.tail_epoch += 1;
-        state
-            .recovered_deletes
-            .extend(deleted.iter().map(|id| (id.clone(), seq)));
-        for doc in &record.documents {
-            state.recovered_deletes.remove(&doc.id);
+        records: impl IntoIterator<Item = (u64, kosha_core::WalRecord)>,
+    ) -> usize {
+        // Id -> ordinal (1-based) of the last record that deletes it.
+        let mut deleted_at: HashMap<DocumentId, usize> = HashMap::new();
+        // (ordinal, sequence, document) of every document written.
+        let mut written: Vec<(usize, u64, Document)> = Vec::new();
+        let mut namespace = None;
+        let (mut count, mut bytes) = (0usize, 0u64);
+        for (seq, record) in records {
+            count += 1;
+            state.tail_epoch += 1;
+            state.wal_sequence = state.wal_sequence.max(seq);
+            for id in record.deleted_ids {
+                state.recovered_deletes.insert(id.clone(), seq);
+                deleted_at.insert(id, count);
+            }
+            for doc in &record.documents {
+                state.recovered_deletes.remove(&doc.id);
+            }
+            bytes += record
+                .documents
+                .iter()
+                .map(approx_document_bytes)
+                .sum::<u64>();
+            written.extend(record.documents.into_iter().map(|doc| (count, seq, doc)));
+            namespace.get_or_insert(record.namespace);
         }
-        let buf = Self::buffer_mut_in(
-            state,
-            record.namespace.clone(),
-            &self.data_dir,
-            &self.bm25_params,
-        );
-        buf.retain(|doc, _| !deleted.contains(&doc.id));
-        buf.approx_bytes += record
-            .documents
-            .iter()
-            .map(approx_document_bytes)
-            .sum::<u64>();
-        buf.push_write(seq, record.documents.iter().cloned());
+        let Some(namespace) = namespace else {
+            return 0;
+        };
+        let buf = Self::buffer_mut_in(state, namespace, &self.data_dir, &self.bm25_params);
+        if !deleted_at.is_empty() {
+            buf.retain(|doc, _| !deleted_at.contains_key(&doc.id));
+        }
+        buf.approx_bytes += bytes;
+        for (ordinal, seq, doc) in written {
+            if deleted_at.get(&doc.id).is_none_or(|&at| at <= ordinal) {
+                buf.push_write(seq, std::iter::once(doc));
+            }
+        }
         (buf.documents, buf.seqs) = dedupe_buffered_last_wins(
             std::mem::take(&mut buf.documents),
             std::mem::take(&mut buf.seqs),
         );
+        count
     }
 
     /// Enable or disable the WAL.
@@ -1044,6 +1087,34 @@ impl Indexer {
     pub fn with_min_docs_per_flush_writer(mut self, n: usize) -> Self {
         self.min_docs_per_flush_writer = n.max(1);
         self
+    }
+
+    /// Run at most `n` segment builds at once across every namespace of
+    /// this process (floored at 1), each still within its namespace's
+    /// `max_concurrent_flush_writers`. Several namespaces flushing at once
+    /// otherwise run up to namespaces x writers builds, each a CPU-bound
+    /// thread.
+    pub fn with_max_concurrent_segment_builds(mut self, n: usize) -> Self {
+        self.segment_builds = Some(WriterSlots::new(n));
+        self
+    }
+
+    /// See `Indexer::max_concurrent_flush_writers`.
+    pub fn max_concurrent_flush_writers(&self) -> usize {
+        self.max_concurrent_flush_writers
+    }
+
+    /// How many approximate bytes ([`approx_document_bytes`]) of WAL
+    /// records one [`Self::index_wal_round`] should take: one flush's worth
+    /// (`flush_bytes`) for each segment writer a flush round can run, so a
+    /// round's chunks come out at about the segment size a buffered flush
+    /// cuts. `None` when the byte trigger is off (`flush_bytes` 0): then a
+    /// round takes the whole tail.
+    pub fn wal_round_bytes(&self) -> Option<u64> {
+        (self.flush_bytes > 0).then(|| {
+            self.flush_bytes
+                .saturating_mul(self.max_concurrent_flush_writers as u64)
+        })
     }
 
     /// The namespace's handle, created if absent, with its deletion data
@@ -2196,6 +2267,12 @@ impl Indexer {
         let _ = self.doc_id_fetcher.set(fetcher);
     }
 
+    /// Whether an id index build fetches the id files of segments that are
+    /// not local ([`Self::set_doc_id_fetcher`]), rather than failing on them.
+    pub fn fetches_doc_ids(&self) -> bool {
+        self.doc_id_fetcher.get().is_some()
+    }
+
     fn observe_stage(
         &self,
         namespace: &NamespaceId,
@@ -2678,26 +2755,44 @@ impl Indexer {
         namespace: &NamespaceId,
         handle: &NamespaceHandle,
     ) -> Result<Option<HashMap<SegmentId, HashSet<u32>>>, KoshaError> {
-        let mut snapshot = {
+        // Copy only the ids and the (shared) id index, not the state: its
+        // buffer holds the whole round's documents.
+        let (ids, index) = {
             let state = handle.state.lock().unwrap();
             if !state.replay_required && state.recovered_deletes.is_empty() {
                 return Ok(None);
             }
-            state.clone()
-        };
-        Self::ensure_id_index_in(&mut snapshot, namespace, &self.data_dir)?;
-        let mut ids: HashSet<DocumentId> = snapshot.recovered_deletes.into_keys().collect();
-        if snapshot.replay_required {
-            if let Some(buffer) = snapshot.buffer {
-                ids.extend(buffer.documents.into_iter().map(|d| d.id));
+            let mut ids: HashSet<DocumentId> = state.recovered_deletes.keys().cloned().collect();
+            if state.replay_required {
+                if let Some(buffer) = state.buffer.as_ref() {
+                    ids.extend(buffer.documents.iter().map(|d| d.id.clone()));
+                }
             }
-        }
+            let index = match state.id_index.as_ref() {
+                Some(index) => Ok(Arc::clone(index)),
+                // Built as `ensure_id_index_in` would, from local segment
+                // files, on copies: the state keeps what it had.
+                None => Err((
+                    state.id_index_base.clone(),
+                    Self::id_index_segments(&state, namespace, &self.data_dir),
+                    state.tombstones.clone(),
+                )),
+            };
+            (ids, index)
+        };
+        let index = match index {
+            Ok(index) => index,
+            Err((base, segments, tombstones)) => {
+                let mut index = base.map(Arc::unwrap_or_clone).unwrap_or_default();
+                let missing = Self::id_index_gap(&mut index, &segments);
+                Self::index_segments(&mut index, &missing, &tombstones)?;
+                Arc::new(index)
+            }
+        };
         let mut changes: HashMap<SegmentId, HashSet<u32>> = HashMap::new();
         for id in ids {
-            if let Some(index) = snapshot.id_index.as_ref() {
-                for (segment, seq) in index.get(&id) {
-                    changes.entry(segment.clone()).or_default().insert(seq);
-                }
+            for (segment, seq) in index.get(&id) {
+                changes.entry(segment.clone()).or_default().insert(seq);
             }
         }
         Ok(Some(changes))
@@ -2850,25 +2945,64 @@ impl Indexer {
         &self,
         namespace: &NamespaceId,
         wal_origin: &str,
-        records: &[(u64, kosha_core::WalRecord)],
+        records: Vec<(u64, kosha_core::WalRecord)>,
     ) -> Result<bool, KoshaError> {
         let handle = self.ns_handle(namespace);
-        let _writes = Self::lock_writes(&handle);
-        Self::refuse_sharded_root(&handle, namespace)?;
+        self.index_wal_records_in(&handle, namespace, wal_origin, None, records)
+            .map(|applied| applied == Some(true))
+    }
+
+    /// One round of a WAL tail read in rounds: [`Self::index_wal_records`]
+    /// for `records`, the namespace's next records past `after`, only if
+    /// its checkpoint for `wal_origin` is still `after` -- the checkpoint
+    /// the round before it left (or the one the read started from).
+    /// Returns the checkpoint this round leaves, or `None`, applying
+    /// nothing, when the checkpoint is not `after`: the namespace was
+    /// replaced under the caller (a fenced writer's state is dropped and
+    /// the committed manifest installed), so these records may no longer
+    /// directly follow it, and applying them could skip the ones between.
+    pub fn index_wal_round(
+        &self,
+        namespace: &NamespaceId,
+        wal_origin: &str,
+        after: u64,
+        records: Vec<(u64, kosha_core::WalRecord)>,
+    ) -> Result<Option<u64>, KoshaError> {
+        let handle = self.ns_handle(namespace);
+        if self
+            .index_wal_records_in(&handle, namespace, wal_origin, Some(after), records)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let state = handle.state.lock().unwrap();
+        Ok(Some(state.manifest.wal_checkpoint_for(wal_origin)))
+    }
+
+    /// `Some(applied)`, or `None` when `after` is given and is not the
+    /// namespace's checkpoint for `wal_origin`.
+    fn index_wal_records_in(
+        &self,
+        handle: &NamespaceHandle,
+        namespace: &NamespaceId,
+        wal_origin: &str,
+        after: Option<u64>,
+        records: Vec<(u64, kosha_core::WalRecord)>,
+    ) -> Result<Option<bool>, KoshaError> {
+        let _writes = Self::lock_writes(handle);
+        Self::refuse_sharded_root(handle, namespace)?;
         let applied = {
             let mut state = handle.state.lock().unwrap();
             let checkpoint = state.manifest.wal_checkpoint_for(wal_origin);
-            let mut count = 0usize;
-            for (seq, record) in records {
-                if *seq <= checkpoint || &record.namespace != namespace {
-                    continue;
-                }
-                self.apply_recovered_record(&mut state, *seq, record);
-                state.wal_sequence = state.wal_sequence.max(*seq);
-                count += 1;
+            if after.is_some_and(|after| after != checkpoint) {
+                return Ok(None);
             }
+            let pending = records
+                .into_iter()
+                .filter(|(seq, record)| *seq > checkpoint && &record.namespace == namespace);
+            let count = self.apply_recovered_records(&mut state, pending);
             if count == 0 {
-                return Ok(false);
+                return Ok(Some(false));
             }
             let has_docs = state
                 .buffer
@@ -2879,9 +3013,9 @@ impl Indexer {
             true
         };
         if applied {
-            self.run_one_flush_pass_with_origin(namespace, &handle, Some(wal_origin))?;
+            self.run_one_flush_pass_with_origin(namespace, handle, Some(wal_origin))?;
         }
-        Ok(applied)
+        Ok(Some(applied))
     }
 
     /// Safe shard takeover WAL handoff (sharding v2 P2-4):
@@ -2911,7 +3045,7 @@ impl Indexer {
         let (max_lsn, records) = reader.read_namespace_tail(namespace, after)?;
         let replayed = records.len();
         if !records.is_empty() {
-            self.index_wal_records(namespace, &old_origin, &records)?;
+            self.index_wal_records(namespace, &old_origin, records)?;
         }
         Ok(Some((old_origin, max_lsn, replayed)))
     }
@@ -3121,6 +3255,7 @@ impl Indexer {
             vec![Self::write_flush_chunk(
                 &ns_dir,
                 handle,
+                self.segment_builds.as_ref(),
                 docs,
                 seg_id,
                 bm25_params,
@@ -3133,10 +3268,12 @@ impl Indexer {
                     .map(|(docs, seg_id, bm25_params)| {
                         let ns_dir = &ns_dir;
                         let analysis = &analysis;
+                        let builds = self.segment_builds.as_ref();
                         scope.spawn(move || {
                             Self::write_flush_chunk(
                                 ns_dir,
                                 handle,
+                                builds,
                                 docs,
                                 seg_id,
                                 bm25_params,
@@ -3253,15 +3390,22 @@ impl Indexer {
     /// error so a sibling chunk's failure can't take down chunks that
     /// already succeeded -- the caller decides how to handle a mix of
     /// `Ok`/`Err` results across chunks.
+    ///
+    /// `builds`: the process-wide bound
+    /// ([`Indexer::with_max_concurrent_segment_builds`]), taken after the
+    /// namespace's slot and never the other way round, so no build holds
+    /// one while waiting for the other in a cycle.
     fn write_flush_chunk(
         ns_dir: &Path,
         handle: &NamespaceHandle,
+        builds: Option<&WriterSlots>,
         docs: Arc<Vec<Document>>,
         seg_id: SegmentId,
         bm25_params: Bm25Params,
         analysis: &kosha_core::AnalysisConfig,
     ) -> FlushChunkOutcome {
         let _permit = handle.writer_slots.acquire();
+        let _build = builds.map(WriterSlots::acquire);
         let seg_dir = ns_dir.join(seg_id.0.as_str());
         let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir).with_analysis(analysis);
         for doc in docs.iter() {
@@ -5652,13 +5796,17 @@ impl Indexer {
         Ok(outcome)
     }
 
-    /// The segments [`Self::rebase_onto`] will read from local disk to
-    /// rebase onto `remote`: the segments `remote` added since this
-    /// writer's published base, when the remote removed a segment that
-    /// carries unpublished local deletes (they are re-applied by document
-    /// id to what replaced it). Empty in the common case. A superset is
-    /// harmless: the caller only hydrates them.
-    pub fn rebase_reads(&self, namespace: &NamespaceId, remote: &Manifest) -> Vec<SegmentId> {
+    /// The directories of the segments [`Self::rebase_onto`] reads to
+    /// rebase onto `remote`, when the remote removed a segment that carries
+    /// unpublished local deletes (they are re-applied by document id to
+    /// what replaced it): every segment the remote removed from this
+    /// writer's published base, then every segment it added. Only their
+    /// document ids are read ([`kosha_segment::segment_doc_ids`]), so the
+    /// caller makes their id files local ([`kosha_segment::DOC_ID_FILES`]),
+    /// not the segments: a writer that built its id index from id files
+    /// (a takeover, #832) never had the removed segments' other files.
+    /// Empty in the common case. A superset is harmless.
+    pub fn rebase_reads(&self, namespace: &NamespaceId, remote: &Manifest) -> Vec<PathBuf> {
         self.ensure_deletes(namespace);
         let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
             return Vec::new();
@@ -5670,20 +5818,29 @@ impl Indexer {
         let base = &state.published_base;
         let remote_ids: HashSet<&SegmentId> =
             remote.segments.iter().map(|e| &e.segment_id).collect();
-        let orphaned = state.manifest.segments.iter().any(|entry| {
-            let id = &entry.segment_id;
-            base.segments.contains(id)
-                && !remote_ids.contains(id)
-                && base.new_deletes(id, &state.tombstones) > 0
-        });
-        if !orphaned {
-            return Vec::new();
-        }
-        remote
+        let removed: Vec<&SegmentId> = state
+            .manifest
             .segments
             .iter()
-            .filter(|entry| !base.segments.contains(&entry.segment_id))
-            .map(|entry| entry.segment_id.clone())
+            .map(|entry| &entry.segment_id)
+            .filter(|id| base.segments.contains(*id) && !remote_ids.contains(*id))
+            .collect();
+        if !removed
+            .iter()
+            .any(|id| base.new_deletes(id, &state.tombstones) > 0)
+        {
+            return Vec::new();
+        }
+        removed
+            .into_iter()
+            .map(|id| state.manifest.segment_dir(&self.data_dir, namespace, id))
+            .chain(
+                remote
+                    .segments
+                    .iter()
+                    .filter(|entry| !base.segments.contains(&entry.segment_id))
+                    .map(|entry| remote.segment_dir(&self.data_dir, namespace, &entry.segment_id)),
+            )
             .collect()
     }
 
@@ -5703,8 +5860,10 @@ impl Indexer {
     /// a later version of the same id that the compaction merged in.
     /// Copies the remote already deleted are skipped.
     ///
-    /// Reads the removed and the added segments from local disk; a segment
-    /// that is not there is an error, and the rebase then aborts.
+    /// Reads only the document ids of the removed and the added segments
+    /// ([`kosha_segment::segment_doc_ids`]: their id files, or the segment
+    /// when those are absent), from local disk; a segment that is not
+    /// there is an error, and the rebase then aborts.
     fn retarget_orphaned_deletes(
         data_dir: &Path,
         namespace: &NamespaceId,
@@ -5714,12 +5873,12 @@ impl Indexer {
         remote_tombstones: &HashMap<SegmentId, HashSet<u32>>,
     ) -> Result<HashMap<SegmentId, HashSet<u32>>, KoshaError> {
         let base = &state.published_base;
-        let open = |manifest: &Manifest, segment: &SegmentId| {
+        let doc_ids = |manifest: &Manifest, segment: &SegmentId| {
             let dir = manifest.segment_dir(data_dir, namespace, segment);
             if !dir.exists() {
                 return Err(KoshaError::SegmentNotFound(segment.clone()));
             }
-            kosha_segment::SegmentReader::open_with_options(dir, false)
+            kosha_segment::segment_doc_ids(&dir)
         };
         let mut deleted: HashSet<String> = HashSet::new();
         let mut live: HashSet<String> = HashSet::new();
@@ -5730,14 +5889,13 @@ impl Indexer {
             }
             let local = state.tombstones.get(segment);
             let published = base.tombstones.get(segment);
-            let reader = open(&state.manifest, segment)?;
-            for meta in reader.iter_doc_meta() {
-                if local.is_some_and(|ids| ids.contains(&meta.doc_seq)) {
-                    if !published.is_some_and(|ids| ids.contains(&meta.doc_seq)) {
-                        deleted.insert(meta.doc_id.to_owned());
+            for (doc_id, doc_seq) in doc_ids(&state.manifest, segment)? {
+                if local.is_some_and(|ids| ids.contains(&doc_seq)) {
+                    if !published.is_some_and(|ids| ids.contains(&doc_seq)) {
+                        deleted.insert(doc_id.into());
                     }
                 } else {
-                    live.insert(meta.doc_id.to_owned());
+                    live.insert(doc_id.into());
                 }
             }
         }
@@ -5758,15 +5916,13 @@ impl Indexer {
                 continue;
             }
             let already = remote_tombstones.get(segment);
-            let reader = open(remote, segment)?;
-            for meta in reader.iter_doc_meta() {
-                if deleted.contains(meta.doc_id)
-                    && !already.is_some_and(|ids| ids.contains(&meta.doc_seq))
+            for (doc_id, doc_seq) in doc_ids(remote, segment)? {
+                if deleted.contains(&*doc_id) && !already.is_some_and(|ids| ids.contains(&doc_seq))
                 {
                     retargeted
                         .entry(segment.clone())
                         .or_default()
-                        .insert(meta.doc_seq);
+                        .insert(doc_seq);
                 }
             }
         }
@@ -6241,6 +6397,221 @@ mod tests {
             }
         }
         out
+    }
+
+    /// The per-record apply `apply_recovered_records` replaced, verbatim:
+    /// the reference its batch must reproduce.
+    fn apply_recovered_record_per_record(
+        idx: &Indexer,
+        state: &mut NamespaceState,
+        seq: u64,
+        record: &kosha_core::WalRecord,
+    ) {
+        let deleted: HashSet<_> = record.deleted_ids.iter().cloned().collect();
+        state.tail_epoch += 1;
+        state
+            .recovered_deletes
+            .extend(deleted.iter().map(|id| (id.clone(), seq)));
+        for doc in &record.documents {
+            state.recovered_deletes.remove(&doc.id);
+        }
+        let buf = Indexer::buffer_mut_in(
+            state,
+            record.namespace.clone(),
+            &idx.data_dir,
+            &idx.bm25_params,
+        );
+        buf.retain(|doc, _| !deleted.contains(&doc.id));
+        buf.approx_bytes += record
+            .documents
+            .iter()
+            .map(approx_document_bytes)
+            .sum::<u64>();
+        buf.push_write(seq, record.documents.iter().cloned());
+        (buf.documents, buf.seqs) = dedupe_buffered_last_wins(
+            std::mem::take(&mut buf.documents),
+            std::mem::take(&mut buf.seqs),
+        );
+        state.wal_sequence = state.wal_sequence.max(seq);
+    }
+
+    /// What the buffer-and-recovery part of a namespace state holds, for
+    /// comparing two applies.
+    type ApplyOutcome = (
+        Option<(Vec<String>, Vec<u64>, u64)>,
+        Vec<(DocumentId, u64)>,
+        u64,
+        u64,
+    );
+
+    fn apply_outcome(state: &NamespaceState) -> ApplyOutcome {
+        let mut deletes: Vec<_> = state
+            .recovered_deletes
+            .iter()
+            .map(|(id, seq)| (id.clone(), *seq))
+            .collect();
+        deletes.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+        (
+            state.buffer.as_ref().map(|b| {
+                (
+                    b.documents.iter().map(|d| format!("{d:?}")).collect(),
+                    b.seqs.clone(),
+                    b.approx_bytes,
+                )
+            }),
+            deletes,
+            state.tail_epoch,
+            state.wal_sequence,
+        )
+    }
+
+    /// (id, version) -> a document whose content says which write it is.
+    fn versioned_doc(id: u8, version: usize) -> Document {
+        Document {
+            id: DocumentId(format!("d{id}")),
+            fields: vec![Field::text("v", format!("{version}"))],
+        }
+    }
+
+    type GenRecord = (u64, Vec<u8>, Vec<u8>);
+
+    /// Run the per-record reference and the batch on the same starting
+    /// state; the outcomes must be identical.
+    fn assert_batch_matches_per_record(
+        initial: Option<Vec<(u8, u64)>>,
+        initial_deletes: Vec<(u8, u64)>,
+        records: Vec<GenRecord>,
+    ) {
+        let dir = std::env::temp_dir().join(format!("kosha-apply-batch-{}", uuid::Uuid::new_v4()));
+        let idx = Indexer::new(dir.clone());
+        let ns = NamespaceId("ns".into());
+        let mut version = 0usize;
+        let mut next = || {
+            version += 1;
+            version
+        };
+        let mut start = idx.ns_handle(&ns).state.lock().unwrap().clone();
+        if let Some(initial) = initial {
+            let buf =
+                Indexer::buffer_mut_in(&mut start, ns.clone(), &idx.data_dir, &idx.bm25_params);
+            for (id, seq) in initial {
+                buf.push_write(seq, [versioned_doc(id, next())]);
+            }
+        }
+        for (id, seq) in initial_deletes {
+            start
+                .recovered_deletes
+                .insert(DocumentId(format!("d{id}")), seq);
+        }
+        let records: Vec<(u64, kosha_core::WalRecord)> = records
+            .into_iter()
+            .map(|(seq, docs, deletes)| {
+                let mut record = kosha_core::WalRecord::new(
+                    ns.clone(),
+                    docs.into_iter()
+                        .map(|id| versioned_doc(id, next()))
+                        .collect(),
+                );
+                record.deleted_ids = deletes
+                    .into_iter()
+                    .map(|id| DocumentId(format!("d{id}")))
+                    .collect();
+                (seq, record)
+            })
+            .collect();
+
+        let mut reference = start.clone();
+        for (seq, record) in &records {
+            apply_recovered_record_per_record(&idx, &mut reference, *seq, record);
+        }
+        let mut batched = start;
+        let count = idx.apply_recovered_records(&mut batched, records.clone());
+        assert_eq!(count, records.len());
+        assert_eq!(apply_outcome(&batched), apply_outcome(&reference));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `prepare_recovery` without a built id index builds one from the
+    /// local segments on copies, finding the same flushed copies as with
+    /// the index built, and leaves the state's index untouched.
+    #[test]
+    fn prepare_recovery_without_id_index_matches_built_index() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-prep-recovery-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("ns".into());
+        let idx = Indexer::new(dir.clone());
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", id)],
+        };
+        idx.index_documents(ns.clone(), vec![doc("a"), doc("b"), doc("c")])
+            .unwrap();
+        idx.flush_namespace(&ns).unwrap();
+        let handle = idx.ns_handle(&ns);
+        {
+            let mut state = handle.state.lock().unwrap();
+            let buf =
+                Indexer::buffer_mut_in(&mut state, ns.clone(), &idx.data_dir, &idx.bm25_params);
+            buf.push_write(7, [doc("a"), doc("z")]);
+            state.recovered_deletes.insert(DocumentId("c".into()), 8);
+            state.replay_required = true;
+            state.id_index = None;
+            state.id_index_base = None;
+        }
+        let cold = idx.prepare_recovery(&ns, &handle).unwrap().unwrap();
+        assert!(handle.state.lock().unwrap().id_index.is_none());
+        idx.ensure_id_index(&ns, &handle).unwrap();
+        let built = idx.prepare_recovery(&ns, &handle).unwrap().unwrap();
+        assert_eq!(cold, built);
+        let segment = idx.manifest(&ns).unwrap().segments[0].segment_id.clone();
+        assert_eq!(built.get(&segment).map(|seqs| seqs.len()), Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_batch_matches_per_record_on_interleaved_deletes() {
+        // Upsert, delete, re-upsert of one id across records; a record that
+        // deletes and writes the same id; a duplicate id inside a record;
+        // a pre-buffered copy deleted later; sequences out of order.
+        assert_batch_matches_per_record(
+            Some(vec![(1, 3), (2, NOT_IN_WAL), (1, 4)]),
+            vec![(5, 2)],
+            vec![
+                (10, vec![3, 1, 3], vec![]),
+                (11, vec![], vec![1, 4]),
+                (9, vec![1, 5], vec![2]),
+                (12, vec![4, 3], vec![3]),
+                (13, vec![], vec![5]),
+                (14, vec![2, 2], vec![2]),
+            ],
+        );
+        // No records: nothing changes, no buffer is created.
+        assert_batch_matches_per_record(None, vec![], vec![]);
+        // A delete-only round still creates (and dedupes) the buffer.
+        assert_batch_matches_per_record(None, vec![], vec![(1, vec![], vec![1])]);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+
+        /// Random rounds of upserts and deletes (a delete-by-query reaches
+        /// the WAL as deleted ids) on a few overlapping ids: the batch
+        /// apply ends in exactly the per-record apply's state.
+        #[test]
+        fn apply_batch_matches_per_record(
+            initial in proptest::option::of(proptest::collection::vec((0u8..6, 0u64..40), 0..8)),
+            initial_deletes in proptest::collection::vec((0u8..6, 0u64..40), 0..3),
+            records in proptest::collection::vec(
+                (
+                    0u64..40,
+                    proptest::collection::vec(0u8..6, 0..5),
+                    proptest::collection::vec(0u8..6, 0..3),
+                ),
+                0..12,
+            ),
+        ) {
+            assert_batch_matches_per_record(initial, initial_deletes, records);
+        }
     }
 
     fn publish(idx: &Indexer, ns: &NamespaceId) -> Manifest {
@@ -9610,6 +9981,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The process-wide segment-build bound holds across namespaces: with
+    /// every build slot taken, no namespace's flush writes a segment; once
+    /// one is free, each flush still splits across its own writers.
+    #[test]
+    fn segment_builds_wait_for_the_process_wide_bound_across_namespaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-segment-build-bound-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let idx = Arc::new(
+            Indexer::new(dir.clone())
+                .with_flush_threshold(10_000)
+                .with_max_concurrent_flush_writers(4)
+                .with_min_docs_per_flush_writer(10)
+                .with_max_concurrent_segment_builds(1),
+        );
+        let names: Vec<NamespaceId> = (0..3).map(|n| NamespaceId(format!("bound-{n}"))).collect();
+        for ns in &names {
+            let docs: Vec<Document> = (0..40)
+                .map(|i| Document {
+                    id: DocumentId(format!("d{i}")),
+                    fields: vec![Field::text("title", format!("doc {i}"))],
+                })
+                .collect();
+            idx.index_documents(ns.clone(), docs).unwrap();
+        }
+        let held = idx.segment_builds.as_ref().unwrap().acquire();
+        let flushes: Vec<_> = names
+            .iter()
+            .map(|ns| {
+                let (idx, ns) = (Arc::clone(&idx), ns.clone());
+                std::thread::spawn(move || idx.flush_namespace(&ns))
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        for ns in &names {
+            assert!(
+                idx.manifest(ns).unwrap().segments.is_empty(),
+                "a segment was built while every build slot was taken"
+            );
+        }
+        drop(held);
+        for flush in flushes {
+            flush.join().unwrap().unwrap();
+        }
+        for ns in &names {
+            assert_eq!(idx.manifest(ns).unwrap().segments.len(), 4);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One flush round's worth of WAL per indexer round: `flush_bytes` per
+    /// writer, none when the byte trigger is off.
+    #[test]
+    fn wal_round_bytes_is_one_flush_per_writer() {
+        let dir = std::env::temp_dir().join("kosha-test-wal-round-bytes");
+        let idx = Indexer::new(dir.clone())
+            .with_flush_bytes(64 << 20)
+            .with_max_concurrent_flush_writers(3);
+        assert_eq!(idx.wal_round_bytes(), Some(3 * (64 << 20)));
+        assert_eq!(idx.with_flush_bytes(0).wal_round_bytes(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Regression/design test for the WAL-safety tradeoff documented on
     /// `run_one_flush_pass`: a chunk that fails inside a multi-writer flush
     /// round must not lose its documents, and must not have its WAL backing
@@ -10139,13 +10575,18 @@ mod tests {
             .unwrap()
             .clone();
 
-        // The compaction output is hydrated before the rebase reads it.
+        // The rebase reads the ids of the removed segments, then of the
+        // compaction output, which is fetched first.
         assert_eq!(
             ingest.rebase_reads(&ns, &remote),
-            remote
-                .segments
+            base.segments
                 .iter()
-                .map(|e| e.segment_id.clone())
+                .map(|e| base.segment_dir(&ingest_dir, &ns, &e.segment_id))
+                .chain(remote.segments.iter().map(|e| remote.segment_dir(
+                    &ingest_dir,
+                    &ns,
+                    &e.segment_id
+                )))
                 .collect::<Vec<_>>()
         );
         for entry in &remote.segments {
@@ -10167,7 +10608,93 @@ mod tests {
             "the new \"a\" survives, the old \"a\" and \"c\" stay deleted, \"d\" is not resurrected"
         );
         commit(&ingest, &ns);
-        assert_eq!(ingest.rebase_reads(&ns, &remote), Vec::<SegmentId>::new());
+        assert_eq!(ingest.rebase_reads(&ns, &remote), Vec::<PathBuf>::new());
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    /// Keep only a segment's id files ([`kosha_segment::DOC_ID_FILES`]) in
+    /// `dir`: what a writer that built its id index from id files (#832, a
+    /// WAL-indexer takeover) has of a segment it never read whole.
+    fn strip_to_id_files(dir: &Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !kosha_segment::DOC_ID_FILES.contains(&name.as_str()) {
+                if path.is_dir() {
+                    std::fs::remove_dir_all(&path).unwrap();
+                } else {
+                    std::fs::remove_file(&path).unwrap();
+                }
+            }
+        }
+    }
+
+    /// The rebase above when this writer holds only the id files of the
+    /// segments the remote compaction removed, and fetched only the id
+    /// files of its output: a writer that took the namespace over from id
+    /// files. Re-targeting needs only document ids and positions, so it
+    /// rebases exactly as with whole segments. Opening the removed
+    /// segments whole (`inverted.idx` …) aborted it with a conflict.
+    #[test]
+    fn rebase_onto_a_remote_compaction_reads_only_id_files() {
+        let ingest_dir = rebase_dir("retarget-ids-ingest");
+        let compactor_dir = rebase_dir("retarget-ids-compactor");
+        let ns = NamespaceId("ns".into());
+        let ingest = Indexer::new(ingest_dir.clone());
+        write_docs(&ingest, &ns, &["a", "b"]);
+        write_docs(&ingest, &ns, &["c", "d"]);
+        delete_id(&ingest, &ns, "d");
+        let base = commit(&ingest, &ns);
+
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let compactor = Indexer::new(compactor_dir.clone());
+        compactor.restore_manifest(ns.clone(), base.clone());
+        assert!(
+            compactor
+                .compact_namespace_with_options(&ns, CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        let remote = commit(&compactor, &ns);
+
+        write_docs(&ingest, &ns, &["a"]);
+        delete_id(&ingest, &ns, "c");
+        let local = ingest.publication_snapshot(&ns).unwrap().1;
+        let upsert = segment_ids(&local)
+            .difference(&segment_ids(&base))
+            .next()
+            .unwrap()
+            .clone();
+
+        for entry in &base.segments {
+            strip_to_id_files(&base.segment_dir(&ingest_dir, &ns, &entry.segment_id));
+        }
+        for entry in &remote.segments {
+            let to = remote.segment_dir(&ingest_dir, &ns, &entry.segment_id);
+            copy_dir(
+                &remote.segment_dir(&compactor_dir, &ns, &entry.segment_id),
+                &to,
+            );
+            strip_to_id_files(&to);
+        }
+        assert_eq!(
+            ingest.rebase_onto(&ns, remote.clone()).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        // The whole output, to search what the rebase produced.
+        for entry in &remote.segments {
+            copy_dir(
+                &remote.segment_dir(&compactor_dir, &ns, &entry.segment_id),
+                &remote.segment_dir(&ingest_dir, &ns, &entry.segment_id),
+            );
+        }
+        let rebased = ingest.publication_snapshot(&ns).unwrap().1;
+        let output = remote.segments[0].segment_id.clone();
+        assert_eq!(
+            live_docs(&ingest_dir, &ns, &rebased),
+            vec![(upsert, "a".into()), (output, "b".into())],
+        );
         let _ = std::fs::remove_dir_all(ingest_dir);
         let _ = std::fs::remove_dir_all(compactor_dir);
     }
@@ -10209,7 +10736,8 @@ mod tests {
                 .merged
         );
         let remote = commit(&compactor, &ns);
-        assert_eq!(ingest.rebase_reads(&ns, &remote).len(), 1);
+        // Both removed segments, then the compaction output.
+        assert_eq!(ingest.rebase_reads(&ns, &remote).len(), 3);
         for entry in &remote.segments {
             copy_dir(
                 &remote.segment_dir(&compactor_dir, &ns, &entry.segment_id),
@@ -11249,7 +11777,7 @@ mod tests {
             .into_iter()
             .filter(|(seq, record)| *seq <= through && &record.namespace == ns)
             .collect();
-        assert!(indexer.index_wal_records(ns, origin, &records).unwrap());
+        assert!(indexer.index_wal_records(ns, origin, records).unwrap());
         let committed = publish(indexer, ns);
         assert_eq!(committed.wal_checkpoint, through);
         // What a hydration from object storage would do.

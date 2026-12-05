@@ -229,6 +229,16 @@ struct AppState {
     /// `wal_indexing == WalIndexingMode::Indexer` (#254, Phase V.2). Never
     /// opened as a `WalWriter`.
     wal_reader_stores: Vec<Arc<dyn kosha_write::wal::WalStore>>,
+    /// What the `indexer` WAL consumer learned about each WAL object on
+    /// earlier passes, so discovery fetches only new objects (see
+    /// [`kosha_write::wal::DiscoveryCache`]).
+    wal_discovery: kosha_write::wal::DiscoveryCache,
+    /// Writer leases the `indexer` WAL consumer's running passes hold
+    /// ([`wal_indexer::IndexerLeases`]).
+    wal_index_leases: wal_indexer::IndexerLeases,
+    /// Aggregated WARN for WAL-indexer failures: a namespace whose tail
+    /// cannot be indexed (e.g. a malformed record) fails again every poll.
+    wal_index_failures: publish_lag::ThrottledWarn,
     /// Poll interval for the `indexer` WAL consumer (`KOSHA_INDEXER_WAL_POLL_MS`).
     indexer_wal_poll: Duration,
     namespace_centroids_enabled: bool,
@@ -2041,6 +2051,11 @@ struct StateOptions {
     cache_max_bytes: Option<u64>,
     /// Boot restore threads instead of `KOSHA_BOOT_RESTORE_CONCURRENCY`.
     boot_restore_concurrency: Option<usize>,
+    /// Flush bytes instead of `KOSHA_FLUSH_BYTES`.
+    flush_bytes: Option<u64>,
+    /// Segment writers per flush round instead of
+    /// `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS`.
+    max_concurrent_flush_writers: Option<usize>,
     /// Object store instead of `KOSHA_S3_BUCKET` and its settings, there
     /// from the boot restore on (tests).
     #[cfg(feature = "s3")]
@@ -2216,10 +2231,12 @@ impl AppState {
         // count, so a bulk load of large vector documents cuts bounded
         // segments and bounds buffer memory while one of small documents
         // can raise `KOSHA_FLUSH_THRESHOLD` freely. `0` disables it.
-        let flush_bytes: u64 = std::env::var("KOSHA_FLUSH_BYTES")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(kosha_write::DEFAULT_FLUSH_BYTES);
+        let flush_bytes: u64 = options.flush_bytes.unwrap_or_else(|| {
+            std::env::var("KOSHA_FLUSH_BYTES")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(kosha_write::DEFAULT_FLUSH_BYTES)
+        });
         // `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS` / `KOSHA_MIN_DOCS_PER_FLUSH_WRITER`:
         // bound on how many `SegmentWriter`s a single flush round can run
         // concurrently for one namespace, and how much buffered backlog a
@@ -2235,12 +2252,30 @@ impl AppState {
         // loaded in 500-doc batches -> 80 segments). Set
         // `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS=1` to fall back to strictly
         // single-writer-per-namespace behavior.
+        //
+        // An indexer pod (`KOSHA_ROLE=indexer`) builds every segment of the
+        // WAL tail it indexes and serves no queries, so its default is one
+        // writer per CPU it may use: `available_parallelism`, which on
+        // Linux honours the container's cgroup CPU quota (the pod's
+        // `limits.cpu`). Its WAL indexer works on up to
+        // `KOSHA_WAL_INDEXER_CONCURRENCY` namespaces at once, each round
+        // with up to this many writers, so the same CPU count also bounds
+        // the builds running at once across all of them
+        // (`with_max_concurrent_segment_builds`): concurrency x writers
+        // threads may exist, never more than that many building.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let max_concurrent_flush_writers: usize =
-            std::env::var("KOSHA_MAX_CONCURRENT_FLUSH_WRITERS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|n| *n > 0)
-                .unwrap_or(4);
+            options.max_concurrent_flush_writers.unwrap_or_else(|| {
+                std::env::var("KOSHA_MAX_CONCURRENT_FLUSH_WRITERS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(if role == role::Role::Indexer {
+                        cores
+                    } else {
+                        4
+                    })
+            });
         let min_docs_per_flush_writer: usize = std::env::var("KOSHA_MIN_DOCS_PER_FLUSH_WRITER")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -2383,6 +2418,11 @@ impl AppState {
             .with_max_concurrent_flush_writers(max_concurrent_flush_writers)
             .with_min_docs_per_flush_writer(min_docs_per_flush_writer)
             .with_buffered_upserts(buffered_upserts);
+        let indexer = if role == role::Role::Indexer {
+            indexer.with_max_concurrent_segment_builds(cores)
+        } else {
+            indexer
+        };
 
         // `KOSHA_SEGMENT_CACHE_CAPACITY` / `KOSHA_SEGMENT_CACHE_MAX_BYTES`:
         // how many parsed segments the searcher keeps resident in memory
@@ -2963,6 +3003,11 @@ impl AppState {
             compaction_on_ingest,
             wal_indexing,
             wal_reader_stores,
+            wal_discovery: kosha_write::wal::DiscoveryCache::default(),
+            wal_index_leases: wal_indexer::IndexerLeases::default(),
+            wal_index_failures: publish_lag::ThrottledWarn::new(
+                "WAL indexer failure(s) (WAL scans or namespaces that could not be indexed)",
+            ),
             indexer_wal_poll,
             namespace_centroids_enabled: kosha_segment::namespace_centroids::enabled(),
             // `None` when `KOSHA_ADMIN_BOOTSTRAP_KEY` switches it off (#346).
@@ -4725,20 +4770,19 @@ impl AppState {
             self.note_committed_objects(ns, &remote);
             // A remote compaction that removed a segment carrying this
             // writer's unpublished deletes: the rebase re-applies them by
-            // id to the compaction output, which it reads from local disk.
-            let reads = self.indexer.rebase_reads(ns, &remote);
-            if !reads.is_empty() {
-                let paths: Vec<PathBuf> = reads
-                    .iter()
-                    .map(|segment| remote.segment_dir(&self.data_dir, ns, segment))
-                    .collect();
+            // id to the compaction output, reading the document ids of the
+            // removed and the added segments. Only their id files are
+            // fetched: a writer that took the namespace over from id files
+            // (#832) never had the removed segments' other files.
+            let paths = self.indexer.rebase_reads(ns, &remote);
+            if !paths.is_empty() {
                 // A segment still missing makes the rebase abort with a
                 // retryable conflict, as before.
-                let outcome = self.ensure_segments_local(&paths, true);
+                let outcome = self.ensure_doc_ids_local(&paths);
                 if !outcome.missing.is_empty() {
                     eprintln!(
-                        "WARN: manifest rebase of namespace {}: could not hydrate {} of {} \
-                         remote segment(s)",
+                        "WARN: manifest rebase of namespace {}: could not fetch the ids of {} of \
+                         {} segment(s)",
                         ns.0,
                         outcome.missing.len(),
                         paths.len()

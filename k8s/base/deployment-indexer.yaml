@@ -125,6 +125,10 @@ spec:
               memory: "512Mi"
               cpu: "250m"
               ephemeral-storage: "1Gi"
+            # limits.cpu also sets how many segments the WAL indexer builds
+            # at once (one per CPU: the indexer role's default for
+            # KOSHA_MAX_CONCURRENT_FLUSH_WRITERS, and its bound across
+            # namespaces), read from the container's cgroup quota.
             limits:
               memory: "4Gi"
               cpu: "2"
