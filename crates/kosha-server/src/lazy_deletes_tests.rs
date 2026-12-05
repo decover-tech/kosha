@@ -111,6 +111,11 @@ fn boot_reads_no_deletes_and_first_searches_share_one_snapshot_read() {
     );
     assert!(!second.indexer.deletes_pending(&ns));
     assert_eq!(second.indexer.deletes_loads(), 1);
+    assert_eq!(
+        second.metrics.deletion_load_counts(),
+        (2, 0, 1),
+        "(from snapshot, read on their own, loads)"
+    );
 
     // The next publish keeps the deletes and re-uploads none of them.
     s3.puts.lock().unwrap().clear();
@@ -168,10 +173,54 @@ fn a_first_write_loads_the_deletes_and_old_manifests_fall_back_to_bitmaps() {
     assert!(second.indexer.deletes_pending(&ns));
     second.ensure_writable(&ns).unwrap();
     assert_eq!(deletion_reads(&s3), (0, 1), "the old manifest's one bitmap");
+    assert_eq!(second.metrics.deletion_load_counts(), (0, 1, 1));
     index(&second, &ns, &["d"]);
     second.publish_namespace(&ns).unwrap();
     assert!(hits(&second, &ns).contains("\"total_hits\":3"));
     let republished = control.manifest_cloned(&ns).unwrap();
     assert_eq!(republished.deletion_vectors.len(), 1, "the delete survives");
     assert!(republished.deletion_snapshot.is_some());
+}
+
+/// A snapshot that cannot be decoded costs only the per-bitmap reads: the
+/// load falls back to each bitmap's own object and keeps every delete.
+#[test]
+fn a_corrupt_snapshot_falls_back_to_each_bitmap() {
+    let s3 = FakeS3::start(temp_dir("lazy-corrupt-bucket"));
+    let dir = temp_dir("lazy-corrupt");
+    let control = SharedManifestStore::new(Arc::new(Mutex::new(kosha_control::Controller::new())));
+    let ns = NamespaceId("t/lazy-corrupt".into());
+    {
+        let first = node(&s3, dir.clone(), &control);
+        first.ensure_writable(&ns).unwrap();
+        index(&first, &ns, &["a", "b", "c"]);
+        index(&first, &ns, &["d", "e"]);
+        for id in ["b", "e"] {
+            let body = format!(
+                r#"{{"namespace":"{}","filter":{{"term":{{"id":"{id}"}}}}}}"#,
+                ns.0
+            );
+            assert!(handle_delete(body.as_bytes(), &first).starts_with("HTTP/1.1 200"));
+        }
+        first.publish_namespace(&ns).unwrap();
+    }
+    let manifest = control.manifest_cloned(&ns).unwrap();
+    let path = manifest
+        .deletion_snapshot
+        .clone()
+        .unwrap()
+        .path(&ns)
+        .unwrap();
+    std::fs::write(s3.root.join(path), b"not a snapshot").unwrap();
+
+    forget_local_deletes(&dir);
+    s3.gets.lock().unwrap().clear();
+    let second = node(&s3, dir, &control);
+    assert!(hits(&second, &ns).contains("\"total_hits\":3"));
+    assert_eq!(
+        deletion_reads(&s3),
+        (1, 2),
+        "the snapshot, then each bitmap"
+    );
+    assert_eq!(second.metrics.deletion_load_counts(), (0, 2, 1));
 }

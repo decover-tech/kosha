@@ -107,12 +107,18 @@ impl AppState {
                 }
             }
         }
-        kosha_core::deletes::hydrate(manifest, |segment, vector| {
+        let (mut from_snapshot, mut from_object) = (0usize, 0usize);
+        let hydrated = kosha_core::deletes::hydrate(manifest, |segment, vector| {
             if let Some(bytes) = bundled.get(&vector.generation) {
+                from_snapshot += 1;
                 return Ok(bytes.clone());
             }
+            from_object += 1;
             read(&vector.path(ns, segment)?)
-        })
+        });
+        self.metrics
+            .record_deletion_vectors(from_snapshot, from_object);
+        hydrated
     }
 
     /// Create `child` as a branch of `parent`. `Err` is a ready-to-send
