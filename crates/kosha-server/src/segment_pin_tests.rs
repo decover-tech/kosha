@@ -168,43 +168,60 @@ fn bytes_per_matter(s3: &FakeS3, manifest: &kosha_core::Manifest) -> Vec<u64> {
 }
 
 /// While a search that prunes to one segment is in flight, the other
-/// segments' files stay evictable: its own fetches push the cache over its
-/// cap, and the cache evicts them to get back under it. With every segment
-/// of the namespace pinned for the request (#414), nothing could be
-/// evicted, and the cache ended the search over its cap by the whole
-/// fetch.
+/// segments' files stay evictable: an eviction pass that runs meanwhile
+/// (the background evictor, which every write over the cap wakes) takes
+/// them. With every segment of the namespace pinned for the request
+/// (#414), nothing could be evicted until the search ended, and under
+/// steady traffic the cache grew past its cap without bound.
 #[test]
 fn a_pruned_search_leaves_other_segments_evictable() {
     let (s3, manifest) = uploaded_matters();
     let added = bytes_per_matter(&s3, &manifest);
-    // Room for matters 1-3 and half of matter 0's fetch: searching matter 0
-    // last has to evict at least the other half from matters 1-3.
-    let cap = added[1] + added[2] + added[3] + added[0] / 2;
+    // Half of what matters 1-3 hold: over the cap before matter 0 is
+    // searched (writes never evict on their own thread).
+    let cap = (added[1] + added[2] + added[3]) / 2;
     let state = node(&s3, &manifest, Some(cap));
     for i in [1, 2, 3] {
         let (matter, word) = MATTERS[i];
         assert_eq!(search(&state, word, Some(matter)), (200, expected(word)));
     }
     let others_before: u64 = (1..4).map(|i| segment_bytes(&state, &manifest, i)).sum();
-    assert!(
-        state.cache.total_size() <= cap,
-        "matters 1-3 fit under the cap"
-    );
+    assert!(state.cache.total_size() > cap, "test setup: over the cap");
 
+    // A slow bucket keeps the matter-0 search in flight while a pass runs.
+    *s3.latency.lock().unwrap() = Duration::from_millis(150);
+    let searched = format!("{NS}/{}", manifest.segments[0].segment_id.0);
     let (matter, word) = MATTERS[0];
-    assert_eq!(search(&state, word, Some(matter)), (200, expected(word)));
-
-    let others_after: u64 = (1..4).map(|i| segment_bytes(&state, &manifest, i)).sum();
+    let (answer, others_during) = std::thread::scope(|scope| {
+        let running = scope.spawn(|| search(&state, word, Some(matter)));
+        let started = Instant::now();
+        while !(state.cache.is_pinned(&searched)
+            || state.cache.is_pinned(&format!("{searched}/footer.json")))
+        {
+            assert!(!running.is_finished(), "the search ended before it pinned");
+            assert!(started.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pass = state.cache.evict_over_budget(u64::MAX);
+        let during: u64 = (1..4).map(|i| segment_bytes(&state, &manifest, i)).sum();
+        assert!(
+            !running.is_finished(),
+            "test setup: the pass must run while the search is in flight ({pass:?})"
+        );
+        (running.join().unwrap(), during)
+    });
+    *s3.latency.lock().unwrap() = Duration::ZERO;
+    assert_eq!(answer, (200, expected(word)));
+    assert!(
+        others_during < others_before,
+        "files of the pruned segments were evicted while the search ran \
+         ({others_before} -> {others_during} bytes)"
+    );
+    state.cache.evict_over_budget(u64::MAX);
     assert!(
         state.cache.total_size() <= cap,
-        "the search's own fetches evicted unpinned files of the segments it pruned: \
-         size {} cap {cap}",
+        "size {} cap {cap}",
         state.cache.total_size()
-    );
-    assert!(
-        others_after < others_before,
-        "files of the pruned segments were evicted while the search ran \
-         ({others_before} -> {others_after} bytes)"
     );
 }
 
