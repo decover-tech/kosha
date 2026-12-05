@@ -6088,7 +6088,7 @@ impl AppState {
     /// [`Self::ensure_doc_ids_local`]). `main` and the shared constructors
     /// call it; tests that build an `AppState` by hand call it once it is
     /// in its `Arc`.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "s3"))]
     fn install_doc_id_fetcher(self: &Arc<Self>) {
         Self::install_doc_id_fetcher_weak(&self.indexer, Arc::downgrade(self));
     }
