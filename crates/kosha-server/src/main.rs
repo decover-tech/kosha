@@ -3126,7 +3126,10 @@ impl AppState {
         let weak = weak.clone();
         self.indexer.set_deletes_loader(Arc::new(
             move |ns: &NamespaceId, manifest: &mut kosha_core::Manifest| match weak.upgrade() {
-                Some(state) => state.hydrate_deletes(ns, manifest),
+                Some(state) => {
+                    state.metrics.record_namespace_load();
+                    state.hydrate_deletes(ns, manifest)
+                }
                 None => Err(KoshaError::Io(std::io::Error::other(
                     "server shutting down",
                 ))),
@@ -4114,16 +4117,16 @@ impl AppState {
             return Ok(());
         };
         let version = manifest.version;
-        if self
-            .indexer
-            .manifest_version(ns)
-            .is_none_or(|local| local < version)
-        {
+        let held = self.indexer.manifest_version(ns);
+        if held.is_none_or(|local| local < version) {
             // A namespace nothing has used since boot stays unloaded: the
             // refresher must not read every namespace's deletes (#858).
             let lazy = self.indexer.deletes_pending(ns);
             if !lazy {
                 self.hydrate_deletes(ns, &mut manifest)?;
+                if held.is_none() {
+                    self.metrics.record_namespace_load();
+                }
             }
             if warm {
                 self.prewarm_followed_manifest(ns, &manifest);
