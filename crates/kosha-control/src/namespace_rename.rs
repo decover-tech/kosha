@@ -375,7 +375,8 @@ mod pg {
     }
 
     impl NamespaceRename for PgStore {
-        /// One transaction: lock `from`'s manifest row, check the version
+        /// One transaction: lock `from`'s lease and manifest rows (in that
+        /// order, as every transaction that takes both does), check the version
         /// and that `to` is free, insert `to`'s rows, delete `from`'s,
         /// record `from` as retired and move the writer lease. Any error
         /// drops the transaction, which rolls it back.
@@ -391,6 +392,21 @@ mod pg {
             let (pool, rt) = self.pool_and_runtime();
             rt.block_on(async {
                 let mut tx = pool.begin().await.map_err(control_plane_error)?;
+                // `from`'s lease row before its manifest row: the order a
+                // fenced CAS and a delete take them in, so none of the three
+                // waits on another in a cycle.
+                let lease: Option<(
+                    String,
+                    i64,
+                    sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
+                )> = sqlx::query_as(
+                    "SELECT holder, token, expires_at FROM kosha.writer_leases \
+                         WHERE namespace_id = $1 FOR UPDATE",
+                )
+                .bind(&from.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(control_plane_error)?;
                 let row: Option<(i64, String)> = sqlx::query_as(
                     "SELECT version, segments_json FROM kosha.manifests \
                      WHERE namespace_id = $1 FOR UPDATE",
@@ -470,18 +486,6 @@ mod pg {
                 .await
                 .map_err(control_plane_error)?;
 
-                let lease: Option<(
-                    String,
-                    i64,
-                    sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
-                )> = sqlx::query_as(
-                    "SELECT holder, token, expires_at FROM kosha.writer_leases \
-                         WHERE namespace_id = $1 FOR UPDATE",
-                )
-                .bind(&from.0)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(control_plane_error)?;
                 let lease_token = match lease {
                     Some((holder, token, expires_at)) => {
                         let (carried,): (i64,) = sqlx::query_as(
@@ -557,6 +561,19 @@ mod pg {
                     vec![None; entries.len()];
                 for idx in order {
                     let (from, to, expected_version) = &entries[idx];
+                    // Lease row before manifest row, as in `rename_namespace`.
+                    let lease: Option<(
+                        String,
+                        i64,
+                        sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
+                    )> = sqlx::query_as(
+                        "SELECT holder, token, expires_at FROM kosha.writer_leases \
+                         WHERE namespace_id = $1 FOR UPDATE",
+                    )
+                    .bind(&from.0)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(control_plane_error)?;
                     let row: Option<(i64, String)> = sqlx::query_as(
                         "SELECT version, segments_json FROM kosha.manifests \
                          WHERE namespace_id = $1 FOR UPDATE",
@@ -639,18 +656,6 @@ mod pg {
                     .await
                     .map_err(control_plane_error)?;
 
-                    let lease: Option<(
-                        String,
-                        i64,
-                        sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
-                    )> = sqlx::query_as(
-                        "SELECT holder, token, expires_at FROM kosha.writer_leases \
-                         WHERE namespace_id = $1 FOR UPDATE",
-                    )
-                    .bind(&from.0)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(control_plane_error)?;
                     let lease_token = match lease {
                         Some((holder, token, expires_at)) => {
                             let (carried,): (i64,) = sqlx::query_as(

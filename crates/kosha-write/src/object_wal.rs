@@ -1900,6 +1900,27 @@ mod tests {
         );
     }
 
+    /// The old writer's host was suspended past the seal hold: its
+    /// monotonic clock stopped, its wall clock did not. Trusting the key
+    /// needs both clocks inside the window, so it checks the epoch.
+    #[test]
+    fn a_suspended_old_writer_checks_the_epoch_on_its_wall_clock() {
+        let backend = MemoryObjectBackend::new();
+        let (old, _) = open(&backend);
+        old.append(&ns(), &[doc("a")]).unwrap();
+        let (new, _) = open(&backend);
+        let b = new.append(&ns(), &[doc("b")]).unwrap();
+        new.rewind_clocks(Duration::from_secs(121));
+        new.clear_through(&ns(), b).unwrap();
+        assert!(
+            !backend.keys().into_iter().any(|k| is_group_object(&k)),
+            "the seal is reclaimed"
+        );
+        old.rewind_wall_clock(Duration::from_secs(121));
+        let z = old.append(&ns(), &[doc("z")]);
+        assert!(z.is_err(), "suspended stale writer acknowledged z at {z:?}");
+    }
+
     /// A writer that keeps writing alone checks the epoch about once per
     /// trust window, not per group, and is never fenced by its own groups.
     #[test]

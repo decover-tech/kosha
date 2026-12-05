@@ -472,15 +472,28 @@ const SEAL: [u8; 12] = [0x4C, 0x41, 0x57, 0x4B, 1, 0, 0, 0, 0, 0, 0, 0];
 /// unseen, below what readers have already passed. That writer checks the
 /// epoch instead once [`LONE_GROUP_TRUST`] has passed since it last knew
 /// no successor existed, which is before the seal existed. Four times the
-/// trust window, so the two clocks may run apart by a factor of four
-/// before a seal goes while that writer still trusts its key.
+/// trust window.
+///
+/// Clock assumption: safe while the old writer's clocks measure at least a
+/// quarter of the real time that passes. A suspended host is caught (its
+/// wall clock advances while its monotonic clock stops; a group is trusted
+/// only when both say the window is open). Not caught: a pause that
+/// restores both clocks afterwards (a hypervisor resuming a guest with
+/// kvmclock compensation hidden), longer than `SEAL_HOLD` and with the old
+/// writer idle across it: its next lone group can then land on a reclaimed
+/// seal and be acknowledged unseen. The clock-free alternative considered
+/// was never reclaiming seals (12 bytes per writer open, but one more
+/// object in every LIST and recovery/indexer GET pass, forever).
 const SEAL_HOLD: Duration = Duration::from_secs(120);
 
 /// How long after [`WriterState::fresh_since`] a lone group may still be
 /// acknowledged on its key alone (see [`Slot::serial_safe`]). Past it the
 /// group is checked against the epoch like an overlapped one: one GET, at
 /// most once per window for a writer that keeps writing (a check that finds
-/// no successor renews the window).
+/// no successor renews the window). Cost: at most one epoch GET per 30 s
+/// per active stripe; a writer that acknowledges less often than every 30 s
+/// pays one S3 GET per acknowledgement. See [`SEAL_HOLD`] for the clock
+/// assumption.
 const LONE_GROUP_TRUST: Duration = Duration::from_secs(30);
 
 /// Times an opener lists the stream again because an object landed at the
@@ -2119,6 +2132,15 @@ impl WalWriter {
     #[cfg(test)]
     fn pending_len(&self) -> usize {
         self.state.lock().unwrap().pending.len()
+    }
+
+    /// Move only the wall clock of [`WriterState::fresh_since`] `by` into
+    /// the past: as if the host was suspended that long (the monotonic
+    /// clock stops while suspended).
+    #[cfg(test)]
+    pub(crate) fn rewind_wall_clock(&self, by: Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.fresh_since = state.fresh_since.map(|(at, wall)| (at, wall - by));
     }
 
     /// Move this writer's clocks `by` into the past: as if it opened, and

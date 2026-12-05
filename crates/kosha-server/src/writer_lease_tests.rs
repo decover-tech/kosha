@@ -1983,6 +1983,24 @@ fn a_delete_on_another_pod_reaches_the_writer_at_its_next_renewal() {
         0,
         "the renewal did not tell the writer of the delete"
     );
+    // Its WAL records went with it: a restart does not replay a2.
+    let dir = a.data_dir.clone();
+    drop(a);
+    let a = AppState::with_options(
+        dir,
+        StateOptions {
+            control_store: Some(Box::new(LeasedStore::new(shared.clone()))),
+            role: Some(role::Role::Ingest),
+            writer_lease_ttl: Some(Duration::from_secs(60)),
+            writer_lease: Some(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        a.indexer.pending_doc_count(&ns()),
+        0,
+        "a restart replayed a write of the deleted incarnation"
+    );
     assert_eq!(status(&write(&a, &["a3"])), 200);
     assert_eq!(status(&flush(&a)), 200);
     assert_eq!(committed_docs_or_none(&shared), Some(1), "only a3");
