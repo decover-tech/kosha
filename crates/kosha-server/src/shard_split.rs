@@ -328,9 +328,9 @@ pub(crate) fn split_nonempty_namespace(
                 .unwrap_or_default()
                 .as_millis() as u64;
             let new_root_ver = final_root.version.max(expected_root_ver) + 1;
-            // Record segments handed off to the shards as `held_by_branch` so
-            // GC re-stamps their grace window when the last shard drops them
-            // (sharding v2 P3-5 / m3).
+            // Record segments handed off to the shards as `held_by_branch` (if
+            // at least one shard keeps them) so GC re-stamps their grace window
+            // when the last shard drops them (sharding v2 P3-5 / m3).
             let mut handed_off_retired = final_root.retired.clone();
             for entry in &final_root.segments {
                 if !final_root.is_inherited_segment(root, &entry.segment_id)
@@ -338,12 +338,18 @@ pub(crate) fn split_nonempty_namespace(
                         r.segment_id == entry.segment_id && r.deletion_generation.is_none()
                     })
                 {
+                    let referenced_by_shard =
+                        segment_masks.get(&entry.segment_id).is_some_and(|masks| {
+                            masks
+                                .values()
+                                .any(|mask| has_live_docs(mask, entry.doc_count))
+                        });
                     handed_off_retired.push(kosha_core::gc::RetiredObject {
                         segment_id: entry.segment_id.clone(),
                         deletion_generation: None,
                         retired_at_ms: now_ms,
                         retired_in_version: new_root_ver,
-                        held_by_branch: true,
+                        held_by_branch: referenced_by_shard,
                     });
                 }
             }
@@ -808,5 +814,308 @@ mod tests {
         assert_eq!(st, 200, "{exists}");
         assert_eq!(exists["existing"].as_array().unwrap().len(), 20);
         assert!(exists["missing"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn random_upsert_delete_split_matches_unsharded() {
+        let mut oracle_raw = AppState::new(test_dir());
+        let oracle = Arc::new_cyclic(|weak| {
+            oracle_raw.wire_self_ref(weak);
+            oracle_raw
+        });
+
+        let mut sharded_raw = AppState::new(test_dir());
+        sharded_raw.split_config.split_enabled = true;
+        let sharded = Arc::new_cyclic(|weak| {
+            sharded_raw.wire_self_ref(weak);
+            sharded_raw
+        });
+
+        // Deterministic xorshift64 PRNG so failures are 100% reproducible.
+        let mut seed: u64 = 0x5eed_cafe_1234_5678;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let vocab = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
+        let cats = ["red", "green", "blue"];
+        let id_universe: Vec<String> = (0..60).map(|i| format!("rdoc-{i:03}")).collect();
+        let root_ns = NamespaceId("acme/oracle".into());
+
+        // Seed initial documents so both namespaces exist from round 0.
+        let seed_docs: Vec<_> = (0..6)
+            .map(|i| {
+                serde_json::json!({
+                    "id": id_universe[i],
+                    "fields": [
+                        {"name": "title", "field_type": "Text", "value": format!("{} {} seed", vocab[i % vocab.len()], vocab[(i + 1) % vocab.len()])},
+                        {"name": "category", "field_type": "Keyword", "value": cats[i % cats.len()]},
+                    ]
+                })
+            })
+            .collect();
+        let seed_payload = serde_json::json!({"documents": seed_docs});
+        assert_eq!(
+            call_v1(
+                &oracle,
+                "POST /v1/namespaces/oracle/documents",
+                seed_payload.clone()
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call_v1(
+                &sharded,
+                "POST /v1/namespaces/oracle/documents",
+                seed_payload
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call_v1(
+                &oracle,
+                "POST /v1/namespaces/oracle/flush",
+                serde_json::json!({})
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call_v1(
+                &sharded,
+                "POST /v1/namespaces/oracle/flush",
+                serde_json::json!({})
+            )
+            .0,
+            200
+        );
+
+        for round in 0..40usize {
+            let action = next_u64() % 10;
+            if action < 6 {
+                // Upsert 1..=6 documents (mix of new and existing ids).
+                let batch_len = 1 + (next_u64() % 6) as usize;
+                let mut docs = Vec::with_capacity(batch_len);
+                let mut used = HashSet::new();
+                for _ in 0..batch_len {
+                    let idx = (next_u64() as usize) % id_universe.len();
+                    if !used.insert(idx) {
+                        continue;
+                    }
+                    let w1 = vocab[(next_u64() as usize) % vocab.len()];
+                    let w2 = vocab[(next_u64() as usize) % vocab.len()];
+                    let cat = cats[(next_u64() as usize) % cats.len()];
+                    docs.push(serde_json::json!({
+                        "id": id_universe[idx],
+                        "fields": [
+                            {"name": "title", "field_type": "Text", "value": format!("{w1} {w2} round{round}")},
+                            {"name": "category", "field_type": "Keyword", "value": cat},
+                        ]
+                    }));
+                }
+                let payload = serde_json::json!({"documents": docs});
+                let (st_o, bo) = call_v1(
+                    &oracle,
+                    "POST /v1/namespaces/oracle/documents",
+                    payload.clone(),
+                );
+                let (st_s, bs) = call_v1(&sharded, "POST /v1/namespaces/oracle/documents", payload);
+                assert_eq!(st_o, 200, "round {round} oracle write: {bo}");
+                assert_eq!(st_s, 200, "round {round} sharded write: {bs}");
+            } else if action < 8 {
+                // Delete by token or category filter.
+                let tok = vocab[(next_u64() as usize) % vocab.len()];
+                let payload = serde_json::json!({
+                    "filter": {"contains_tokens": {"field": "title", "text": tok}}
+                });
+                let (st_o, bo) = call_v1(
+                    &oracle,
+                    "POST /v1/namespaces/oracle/delete",
+                    payload.clone(),
+                );
+                let (st_s, bs) = call_v1(&sharded, "POST /v1/namespaces/oracle/delete", payload);
+                assert_eq!(st_o, 200, "round {round} oracle delete: {bo}");
+                assert_eq!(st_s, 200, "round {round} sharded delete: {bs}");
+                assert_eq!(
+                    bo["deleted"], bs["deleted"],
+                    "round {round} delete count mismatch: oracle={bo} sharded={bs}"
+                );
+            } else {
+                // Flush both.
+                let (st_o, _) = call_v1(
+                    &oracle,
+                    "POST /v1/namespaces/oracle/flush",
+                    serde_json::json!({}),
+                );
+                let (st_s, _) = call_v1(
+                    &sharded,
+                    "POST /v1/namespaces/oracle/flush",
+                    serde_json::json!({}),
+                );
+                assert_eq!(st_o, 200);
+                assert_eq!(st_s, 200);
+            }
+
+            // Trigger online split 1 -> 4 mid-stream (with unflushed docs +
+            // flushed segments + tombstones in flight!).
+            if round == 15 {
+                let (st, body) = call_v1(
+                    &sharded,
+                    "POST /v1/namespaces/oracle/shards",
+                    serde_json::json!({"shards": 4}),
+                );
+                assert_eq!(st, 200, "online split failed: {body}");
+                assert_eq!(body["changed"], true);
+                // Flush oracle to keep visibility aligned for eventual checks.
+                let (st_o, _) = call_v1(
+                    &oracle,
+                    "POST /v1/namespaces/oracle/flush",
+                    serde_json::json!({}),
+                );
+                assert_eq!(st_o, 200);
+            }
+
+            // Periodically compact shards after split so shared segments are
+            // rewritten into shard-owned segments while writes keep arriving.
+            if round == 25 || round == 35 {
+                for shard_ns in shard_namespaces(&root_ns, 4) {
+                    if sharded.indexer.manifest_version(&shard_ns).is_some() {
+                        let _ = sharded.indexer.compact_namespace_with_options(
+                            &shard_ns,
+                            kosha_write::compaction::CompactOptions::tiered(Default::default()),
+                        );
+                        let _ = sharded.publish_namespace(&shard_ns);
+                    }
+                }
+            }
+
+            // Assert /exists parity on EVERY round (strong/memtable + flushed).
+            let exists_req = serde_json::json!({"ids": id_universe});
+            let (st_o, eo) = call_v1(
+                &oracle,
+                "POST /v1/namespaces/oracle/exists",
+                exists_req.clone(),
+            );
+            let (st_s, es) = call_v1(&sharded, "POST /v1/namespaces/oracle/exists", exists_req);
+            assert_eq!(st_o, 200);
+            assert_eq!(st_s, 200);
+            assert_eq!(
+                eo["existing"], es["existing"],
+                "round {round} /exists mismatch"
+            );
+
+            // Assert strong-consistency BM25 + filtered search parity every 5 rounds
+            // and immediately after split & compactions.
+            if round % 5 == 0 || round == 15 || round == 39 {
+                let q = vocab[round % vocab.len()];
+                let cat = cats[round % cats.len()];
+                let bm25_req = serde_json::json!({
+                    "query_text": q,
+                    "top_k": 60,
+                    "consistency": "strong"
+                });
+                let (st_o, so) = call_v1(
+                    &oracle,
+                    "POST /v1/namespaces/oracle/search",
+                    bm25_req.clone(),
+                );
+                let (st_s, ss) = call_v1(&sharded, "POST /v1/namespaces/oracle/search", bm25_req);
+                assert_eq!(st_o, 200, "round {round} oracle search: {so}");
+                assert_eq!(st_s, 200, "round {round} sharded search: {ss}");
+                let ho = search_ids_and_scores(&so);
+                let hs = search_ids_and_scores(&ss);
+                let mut ids_o: Vec<&str> = ho.iter().map(|(id, _)| id.as_str()).collect();
+                let mut ids_s: Vec<&str> = hs.iter().map(|(id, _)| id.as_str()).collect();
+                ids_o.sort_unstable();
+                ids_s.sort_unstable();
+                assert_eq!(
+                    ids_o, ids_s,
+                    "round {round} query={q} hit set mismatch: oracle={ho:?} sharded={hs:?}"
+                );
+
+                let filt_req = serde_json::json!({
+                    "query_text": q,
+                    "filter": {"term": {"field": "category", "value": cat}},
+                    "top_k": 60,
+                    "consistency": "strong"
+                });
+                let (st_o, fo) = call_v1(
+                    &oracle,
+                    "POST /v1/namespaces/oracle/search",
+                    filt_req.clone(),
+                );
+                let (st_s, fs) = call_v1(&sharded, "POST /v1/namespaces/oracle/search", filt_req);
+                assert_eq!(st_o, 200);
+                assert_eq!(st_s, 200);
+                let mut fids_o: Vec<_> = search_ids_and_scores(&fo)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                let mut fids_s: Vec<_> = search_ids_and_scores(&fs)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                fids_o.sort();
+                fids_s.sort();
+                assert_eq!(fids_o, fids_s, "round {round} filtered search mismatch");
+            }
+        }
+
+        // Full flush + full compaction on both oracle and sharded: with all
+        // tombstones expunged, BM25 scores and ranking must match identically!
+        assert_eq!(
+            call_v1(
+                &oracle,
+                "POST /v1/namespaces/oracle/flush",
+                serde_json::json!({})
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            call_v1(
+                &sharded,
+                "POST /v1/namespaces/oracle/flush",
+                serde_json::json!({})
+            )
+            .0,
+            200
+        );
+        let full_opts = kosha_write::compaction::CompactOptions::full();
+        let _ = oracle
+            .indexer
+            .compact_namespace_with_options(&root_ns, full_opts.clone());
+        let _ = oracle.publish_namespace(&root_ns);
+        for shard_ns in shard_namespaces(&root_ns, 4) {
+            if sharded.indexer.manifest_version(&shard_ns).is_some() {
+                let _ = sharded
+                    .indexer
+                    .compact_namespace_with_options(&shard_ns, full_opts.clone());
+                let _ = sharded.publish_namespace(&shard_ns);
+            }
+        }
+        sharded.shard_views.lock().unwrap().remove(&root_ns);
+        for q in vocab {
+            let req = serde_json::json!({"query_text": q, "top_k": 60, "consistency": "eventual"});
+            let (st_o, so) = call_v1(&oracle, "POST /v1/namespaces/oracle/search", req.clone());
+            let (st_s, ss) = call_v1(&sharded, "POST /v1/namespaces/oracle/search", req);
+            assert_eq!(st_o, 200);
+            assert_eq!(st_s, 200);
+            let ho = search_ids_and_scores(&so);
+            let hs = search_ids_and_scores(&ss);
+            assert_eq!(ho.len(), hs.len(), "final query={q} hit count mismatch");
+            for ((id_o, sc_o), (id_s, sc_s)) in ho.iter().zip(&hs) {
+                assert_eq!(id_o, id_s, "final query={q} ranking mismatch");
+                assert!(
+                    (sc_o - sc_s).abs() < 1e-4,
+                    "final query={q} score mismatch for {id_o}: {sc_o} vs {sc_s}"
+                );
+            }
+        }
     }
 }
