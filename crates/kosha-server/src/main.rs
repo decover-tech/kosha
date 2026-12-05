@@ -4565,7 +4565,7 @@ impl AppState {
         for (ns, stored) in versions {
             // An install that failed is not retried every tick: each attempt
             // re-reads the manifest and every deletion vector it names. A
-            // newer stored version is tried at once.
+            // newer stored version is tried at once, once per backoff window.
             if !self.covers_stored_version(&ns, stored)
                 && !self
                     .manifest_follow

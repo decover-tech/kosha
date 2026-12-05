@@ -220,11 +220,15 @@ impl IngestStats {
     }
 
     /// How long flushing and publishing `namespace` takes on this pod, as
-    /// measured: its last flush pass plus its slowest publication. For a
-    /// namespace with neither yet, the longest such figure of any
-    /// namespace; `None` while nothing has been measured.
+    /// last measured: its last flush pass plus its last publication. The
+    /// last ones, not the slowest: they reflect the namespace's present
+    /// size and the store's present latency, and one slow publication (an
+    /// S3 brownout) is replaced by the next instead of standing for the
+    /// life of the process. For a namespace with neither yet, the longest
+    /// such figure of any namespace; `None` while nothing has been
+    /// measured.
     pub(crate) fn flush_and_publish_estimate(&self, namespace: &NamespaceId) -> Option<Duration> {
-        let took = |ns: &NamespaceIngest| ns.last_flush_ms + ns.max_publish_ms;
+        let took = |ns: &NamespaceIngest| ns.last_flush_ms + ns.last_publish_ms;
         let map = self.lock();
         let ms = match map.get(namespace).map(took) {
             Some(ms) if ms > 0.0 => ms,
@@ -341,11 +345,12 @@ mod tests {
         stats.published(&a, ms(0), ms(10), ms(10), 1);
         stats.flush_pass(&b, &pass(ms(5)));
         stats.published(&b, ms(0), ms(10), ms(5), 1);
-        // Its last flush plus its slowest publication.
-        assert_eq!(stats.flush_and_publish_estimate(&a), Some(ms(640)));
+        // Its last flush plus its last publication: the slow 600 ms one is
+        // superseded by the 20 ms one after it.
+        assert_eq!(stats.flush_and_publish_estimate(&a), Some(ms(60)));
         assert_eq!(stats.flush_and_publish_estimate(&b), Some(ms(20)));
         let c = NamespaceId("c".into());
-        assert_eq!(stats.flush_and_publish_estimate(&c), Some(ms(640)));
+        assert_eq!(stats.flush_and_publish_estimate(&c), Some(ms(60)));
     }
 
     #[test]

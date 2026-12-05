@@ -86,8 +86,12 @@ struct InstallFailure {
     version: u64,
     /// Consecutive failed installs.
     failures: u32,
-    /// When `version` may be tried again.
+    /// When the next attempt is due, whatever the stored version.
     due: Instant,
+    /// Whether this backoff window's one early attempt, at a stored
+    /// version newer than `version`, has been spent: it has once an attempt
+    /// failed before `due`, until an attempt at or after `due`.
+    early_spent: bool,
 }
 
 pub struct ManifestFollow {
@@ -120,16 +124,20 @@ impl ManifestFollow {
     }
 
     /// Whether the refresher may try to install stored version `stored` of
-    /// `ns` at `now`: not while it backs off a failed install of that
-    /// version (or a newer one). A newer stored version is tried at once,
-    /// since what failed (a deletion vector it could not read) may not be
-    /// in it.
+    /// `ns` at `now`: once the backoff of a failed install is over, or
+    /// before then once per backoff window for a stored version newer than
+    /// the one that failed, since what failed (a deletion vector it could
+    /// not read) may not be in it. Once only: a namespace that commits on
+    /// every tick while each version still names the unreadable vector
+    /// would otherwise retry on every tick.
     pub fn install_due(&self, ns: &NamespaceId, stored: u64, now: Instant) -> bool {
         self.install_failures
             .lock()
             .unwrap()
             .get(ns)
-            .is_none_or(|failed| stored > failed.version || now >= failed.due)
+            .is_none_or(|failed| {
+                now >= failed.due || (stored > failed.version && !failed.early_spent)
+            })
     }
 
     /// The refresher could not install `ns` (a deletion vector it cannot
@@ -138,8 +146,10 @@ impl ManifestFollow {
     /// [`INSTALL_RETRY_MAX`], since every attempt re-reads the namespace's
     /// committed manifest and deletion vectors. Returns the consecutive
     /// failures and the wait. `version` is the stored version that failed:
-    /// a newer one is tried without waiting ([`Self::install_due`]), and
-    /// counts as one more consecutive failure if it fails too.
+    /// a newer one may be tried once before the wait is over
+    /// ([`Self::install_due`]), and counts as one more consecutive failure
+    /// (doubling the wait) if it fails too. So a run of failing versions
+    /// costs at most two attempts per doubling window.
     pub fn record_install_failure(
         &self,
         ns: &NamespaceId,
@@ -154,7 +164,9 @@ impl ManifestFollow {
             version,
             failures: 0,
             due: now,
+            early_spent: false,
         });
+        entry.early_spent = now < entry.due;
         entry.version = entry.version.max(version);
         entry.failures = entry.failures.saturating_add(1);
         let wait = base
@@ -390,17 +402,16 @@ mod tests {
     }
 
     /// The backoff holds the version that failed, not the namespace: a
-    /// newer stored version is tried at once, and if it fails too the
-    /// backoff carries on from there.
+    /// newer stored version is tried at once, but only once per backoff
+    /// window; if it fails too the backoff carries on, doubled.
     #[test]
     fn a_newer_stored_version_is_due_at_once_during_a_backoff() {
         let follow = ManifestFollow::new(Some(Duration::from_millis(500)));
         let ns = NamespaceId("t/a".into());
         let t0 = Instant::now();
-        for _ in 0..6 {
-            follow.record_install_failure(&ns, 7, t0);
-        }
-        let during = t0 + Duration::from_secs(1);
+        let (failures, wait) = follow.record_install_failure(&ns, 7, t0);
+        assert_eq!((failures, wait), (1, Duration::from_secs(1)));
+        let during = t0 + Duration::from_millis(500);
         assert!(!follow.install_due(&ns, 7, during));
         assert!(!follow.install_due(&ns, 6, during), "an older version");
         assert!(
@@ -408,10 +419,47 @@ mod tests {
             "the newer version waited"
         );
         let (failures, wait) = follow.record_install_failure(&ns, 8, during);
-        assert_eq!((failures, wait), (7, Duration::from_secs(30)));
+        assert_eq!((failures, wait), (2, Duration::from_secs(2)));
         assert!(!follow.install_due(&ns, 8, during));
-        assert!(!follow.install_due(&ns, 7, during));
-        assert!(follow.install_due(&ns, 9, during));
+        assert!(
+            !follow.install_due(&ns, 9, during),
+            "a second early attempt in one backoff window"
+        );
+        let due = during + wait;
+        assert!(follow.install_due(&ns, 9, due), "the wait is over");
+        follow.record_install_failure(&ns, 9, due);
+        assert!(
+            follow.install_due(&ns, 10, due),
+            "a new window, a new early attempt"
+        );
+    }
+
+    /// A namespace committing on every refresher tick whose every version
+    /// still fails (each names a deletion vector that cannot be read):
+    /// attempts stay at most two per doubling window, not one per tick.
+    #[test]
+    fn a_run_of_failing_versions_still_backs_off() {
+        let tick = Duration::from_millis(500);
+        let follow = ManifestFollow::new(Some(tick));
+        let ns = NamespaceId("t/a".into());
+        let t0 = Instant::now();
+        let ticks = 240u32; // two minutes
+        let mut attempts = 0;
+        for i in 0..ticks {
+            let now = t0 + tick * i;
+            let stored = u64::from(i) + 1;
+            if follow.install_due(&ns, stored, now) {
+                attempts += 1;
+                follow.record_install_failure(&ns, stored, now);
+            }
+        }
+        // Windows 1, 2, 4, 8, 16 s, then 30 s: 5 + ceil((120 - 31) / 30) = 8
+        // windows in two minutes, at most two attempts in each.
+        assert!(attempts <= 16, "{attempts} attempts in {ticks} ticks");
+        assert!(
+            attempts >= 8,
+            "{attempts}: a newer version still skips the wait"
+        );
     }
 
     #[test]

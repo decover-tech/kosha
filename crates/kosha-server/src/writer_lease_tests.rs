@@ -2579,12 +2579,14 @@ fn split_mode_refresher_installs_a_newer_version_without_waiting_out_a_backoff()
     }
     ingest.run_manifest_refresh_tick();
     assert_eq!(ingest.indexer.published_version(&ns()), adopted);
-    // Hold the backoff on that version far beyond this test's run time.
-    for _ in 0..6 {
-        ingest
-            .manifest_follow
-            .record_install_failure(&ns(), failed, Instant::now());
-    }
+    // Its regular retry, an hour from now, failed too: the backoff on that
+    // version outlasts this test by far, and the window's early attempt
+    // is not spent.
+    ingest.manifest_follow.record_install_failure(
+        &ns(),
+        failed,
+        Instant::now() + Duration::from_secs(3600),
+    );
     ingest.run_manifest_refresh_tick();
     assert_eq!(
         ingest.indexer.published_version(&ns()),
