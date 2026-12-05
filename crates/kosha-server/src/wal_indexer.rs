@@ -331,7 +331,7 @@ fn index_one_namespace(
     }
 
     let record_count = records.len();
-    let flushed = state.indexer.index_wal_records(ns, origin, &records)?;
+    let flushed = state.indexer.index_wal_records(ns, origin, records)?;
     if !flushed {
         return Ok(0);
     }

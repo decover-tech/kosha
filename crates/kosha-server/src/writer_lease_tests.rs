@@ -1027,7 +1027,7 @@ fn wal_indexer_killed_mid_build_loses_no_acknowledged_writes_and_replacement_fen
     let (_max_lsn, records) = reader.read_namespace_tail(&ns(), 0).unwrap();
     assert!(indexer_a
         .indexer
-        .index_wal_records(&ns(), reader.origin(), &records)
+        .index_wal_records(&ns(), reader.origin(), records)
         .unwrap());
 
     // While A's lease is live, B skips the namespace instead of racing.
