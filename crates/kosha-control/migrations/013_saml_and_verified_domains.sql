@@ -1,5 +1,6 @@
 -- SAML 2.0 SSO, assertion replay protection, and DNS TXT domain ownership
--- verification (#546). Additive and idempotent (re-run on every startup).
+-- verification (#546). Additive and idempotent (run again at boot whenever
+-- kosha.schema_migrations lacks its current text).
 
 -- Guarded: even a no-op ALTER TABLE takes an ACCESS EXCLUSIVE lock.
 DO $$

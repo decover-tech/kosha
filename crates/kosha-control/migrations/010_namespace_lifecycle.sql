@@ -2,8 +2,9 @@
 -- migrated namespaces, per-pod acknowledgement of cache purges, exports.
 --
 -- Additive: no existing row changes meaning. Embedded in the server binary
--- and re-run on every startup after 007 (see kosha-control/src/postgres.rs),
--- so every statement is idempotent. `make db-migrate` also runs it as the
+-- and run at boot after 007, again whenever kosha.schema_migrations lacks
+-- its current text (see kosha-control/src/postgres.rs), so every statement
+-- is idempotent. `make db-migrate` also runs it as the
 -- RDS admin before 002 hands ownership of the tables to the `kosha` role.
 -- The ALTERs and CREATE INDEXes on kosha.deletion_records are skipped once
 -- applied, so a server role that does not own that table can still start

@@ -255,11 +255,26 @@ const CREATE_SCHEMA_MIGRATIONS: &str = "CREATE TABLE IF NOT EXISTS kosha.schema_
 
 /// Whether [`SCHEMA_MIGRATIONS_TABLE`] exists (`Some(usable)`), and if so
 /// whether this role can read and write it. `to_regclass` takes no lock
-/// and is NULL while schema `kosha` does not exist either.
+/// and is NULL while schema `kosha` does not exist either. One
+/// `has_table_privilege` per privilege: given a list, it is true when the
+/// role holds *any* of them.
 const SCHEMA_MIGRATIONS_STATE: &str = "SELECT CASE \
      WHEN to_regclass('kosha.schema_migrations') IS NULL THEN NULL \
-     ELSE has_table_privilege(to_regclass('kosha.schema_migrations'), 'SELECT, INSERT, UPDATE') \
+     ELSE has_table_privilege(to_regclass('kosha.schema_migrations'), 'SELECT') \
+      AND has_table_privilege(to_regclass('kosha.schema_migrations'), 'INSERT') \
+      AND has_table_privilege(to_regclass('kosha.schema_migrations'), 'UPDATE') \
      END";
+
+/// The statement an admin runs so this role can keep the record. A GRANT
+/// on this one table: it locks nothing the server uses, unlike
+/// `002_grant_kosha_role.sql`, whose `ALTER TABLE ... OWNER TO` takes an
+/// ACCESS EXCLUSIVE lock on every table it names (manifests included).
+fn schema_migrations_grant(role: &str) -> String {
+    format!(
+        "GRANT SELECT, INSERT, UPDATE ON {SCHEMA_MIGRATIONS_TABLE} TO \"{}\"",
+        role.replace('"', "\"\"")
+    )
+}
 
 const RECORD_MIGRATION: &str = "INSERT INTO kosha.schema_migrations (name, checksum) \
      VALUES ($1, $2) \
@@ -444,12 +459,19 @@ async fn migrate_once(
             .map_err(|e| (e, migration.failed))?;
     }
     match applied.usable {
-        Some(false) => eprintln!(
-            "WARN: the database role this server connects as cannot write \
-             {SCHEMA_MIGRATIONS_TABLE}, so every boot re-runs every schema migration (each \
-             is a catalog-only no-op on a current schema). A database admin can hand it over \
-             with crates/kosha-control/migrations/002_grant_kosha_role.sql."
-        ),
+        Some(false) => {
+            let role: String = sqlx::query_scalar("SELECT current_user::text")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| (e, FAILED))?;
+            eprintln!(
+                "WARN: the database role this server connects as ({role}) cannot read and \
+                 write {SCHEMA_MIGRATIONS_TABLE}, so every boot re-runs every schema migration \
+                 under the migration lock (each is a catalog-only no-op on a current schema). A database admin can let it keep the \
+                 record with: {};",
+                schema_migrations_grant(&role)
+            );
+        }
         usable => {
             // No table yet: schema `kosha` exists now (001 ran).
             if usable.is_none() {

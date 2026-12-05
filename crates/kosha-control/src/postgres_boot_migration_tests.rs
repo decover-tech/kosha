@@ -376,3 +376,79 @@ fn an_old_schema_upgrades_to_the_fresh_schema() {
         });
     }
 }
+
+/// `url` connecting as `user` with password `password` instead.
+fn with_user(url: &str, user: &str, password: &str) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let rest = &url[start..];
+    let host = rest.find('@').map_or(rest, |at| &rest[at + 1..]);
+    format!("{}{user}:{password}@{host}", &url[..start])
+}
+
+/// A role that can read the record but not write it (only `SELECT` on
+/// `kosha.schema_migrations`) boots with a file pending: it applies the
+/// file, leaves the record alone and warns, instead of failing the boot
+/// on the record's `INSERT`. `has_table_privilege` with a list of
+/// privileges is true when the role holds any one of them.
+#[test]
+#[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
+fn a_role_that_can_only_read_the_record_still_boots() {
+    /// Dropped after the database (declared first), whatever happens.
+    struct Role(String);
+    impl Drop for Role {
+        fn drop(&mut self) {
+            admin_exec(&test_url(), &format!("DROP ROLE IF EXISTS {}", self.0));
+        }
+    }
+    let role = Role(format!("kosha_ro_{}", uuid::Uuid::new_v4().simple()));
+    let db = Scratch::new();
+    let role = &role.0;
+    let rt = runtime();
+    rt.block_on(async {
+        let pool = test_pool(&db.url).await;
+        migrate(&pool).await;
+        let edited = "013_saml_and_verified_domains.sql";
+        sqlx::raw_sql(&format!(
+            "CREATE ROLE {role} LOGIN PASSWORD 'pw'; \
+             GRANT CREATE ON DATABASE {} TO {role}; \
+             GRANT USAGE, CREATE ON SCHEMA kosha TO {role}; \
+             GRANT ALL ON ALL TABLES IN SCHEMA kosha TO {role}; \
+             REVOKE INSERT, UPDATE ON kosha.schema_migrations FROM {role}; \
+             UPDATE kosha.schema_migrations SET checksum = 'old' WHERE name = '{edited}';",
+            db.name
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let limited = test_pool(&with_user(&db.url, role, "pw")).await;
+        migrate(&limited).await;
+        let usable: Option<bool> = sqlx::query_scalar(SCHEMA_MIGRATIONS_STATE)
+            .fetch_one(&limited)
+            .await
+            .unwrap();
+        assert_eq!(usable, Some(false));
+        limited.close().await;
+
+        let checksum: String =
+            sqlx::query_scalar("SELECT checksum FROM kosha.schema_migrations WHERE name = $1")
+                .bind(edited)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(checksum, "old", "a role without INSERT wrote the record");
+        pool.close().await;
+    });
+}
+
+#[test]
+fn with_user_replaces_only_the_credentials() {
+    assert_eq!(
+        with_user("postgres://postgres@127.0.0.1:5432/db", "r", "pw"),
+        "postgres://r:pw@127.0.0.1:5432/db"
+    );
+    assert_eq!(
+        with_user("postgres://u:p@h/db?sslmode=disable", "r", "pw"),
+        "postgres://r:pw@h/db?sslmode=disable"
+    );
+}

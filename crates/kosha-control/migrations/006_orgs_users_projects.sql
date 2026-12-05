@@ -7,8 +7,9 @@
 -- this migration) keeps working, and request authentication never reads
 -- these tables.
 --
--- Embedded in the server binary and re-run on every startup after 001/003
--- (see kosha-control/src/postgres.rs), so every statement is idempotent.
+-- Embedded in the server binary and run at boot after 001/003, again
+-- whenever kosha.schema_migrations lacks its current text (see
+-- kosha-control/src/postgres.rs), so every statement is idempotent.
 -- `make db-migrate` also runs it as the RDS admin before 002 hands
 -- ownership of the tables to the `kosha` role.
 

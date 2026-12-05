@@ -3,7 +3,8 @@
 -- Additive: two new tables, no existing table changes, nothing backfilled.
 -- A tenant without a row in billing_accounts behaves exactly as before
 -- (it is on the catalog's default plan, if one is configured). Embedded in
--- the server binary and re-run on every startup after 001, 003 and 005 (see
+-- the server binary and run at boot after 001, 003 and 005, again whenever
+-- kosha.schema_migrations lacks its current text (see
 -- kosha-control/src/postgres.rs), so every statement is idempotent.
 -- `make db-migrate` also runs it as the RDS admin before 002 hands ownership
 -- of the tables to the `kosha` role.

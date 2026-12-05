@@ -12,8 +12,9 @@
 -- organization's OIDC client secret sealed with the server's
 -- KOSHA_CONSOLE_SECRET_KEY (AES-256-GCM).
 --
--- Embedded in the server binary and re-run on every startup after 007
--- (see kosha-control/src/postgres.rs), so every statement is idempotent.
+-- Embedded in the server binary and run at boot after 007, again whenever
+-- kosha.schema_migrations lacks its current text (see
+-- kosha-control/src/postgres.rs), so every statement is idempotent.
 -- `make db-migrate` also runs it as the RDS admin before 002 hands
 -- ownership of the tables to the `kosha` role.
 

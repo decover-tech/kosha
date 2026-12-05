@@ -5299,29 +5299,51 @@ impl AppState {
             let uploaded = uploading.elapsed();
             fail::fail_point!("publish.before_cas");
             let swapping = Instant::now();
-            let committed = self
-                .controller
-                .lock()
-                .unwrap()
-                .compare_and_swap_manifest_fenced(ns, expected_version, manifest.clone(), token);
-            let cas = swapping.elapsed();
+            let (committed, cas) = {
+                let mut controller = self.controller.lock().unwrap();
+                // The store call alone: the CAS transaction, which is what
+                // holds (or waits for) the manifest and lease rows.
+                let calling = Instant::now();
+                let committed = controller.compare_and_swap_manifest_fenced(
+                    ns,
+                    expected_version,
+                    manifest.clone(),
+                    token,
+                );
+                (committed, calling.elapsed())
+            };
+            // With the wait for the controller mutex, as the publish phase
+            // has always been measured.
+            let cas_phase = swapping.elapsed();
             let outcome = ingest_stats::CasOutcome::of(&committed);
             self.ingest_stats.cas_attempt(outcome, cas);
             let slow = self.writer_leases.renew_interval();
             if cas > slow {
+                let consequence = if self.writer_leases.enabled() {
+                    "a writer-lease renewal of this namespace waited for it"
+                } else {
+                    "writer leases are off, so no renewal waited"
+                };
                 eprintln!(
                     "WARN: manifest CAS on namespace {} took {cas:.1?} ({}, expected version \
-                     {expected_version}), longer than the writer-lease renewal interval \
-                     {slow:?}: a lease renewal waited for it, and every other commit of this \
-                     namespace did too (look for a lock in pg_locks / pg_stat_activity)",
+                     {expected_version}; {:.1?} more waiting for the control store), longer \
+                     than the writer-lease renewal interval {slow:?}: {consequence}, and every \
+                     other commit of this namespace did too (look for a lock in pg_locks / \
+                     pg_stat_activity)",
                     ns.0,
                     outcome.as_str(),
+                    cas_phase.saturating_sub(cas),
                 );
             }
             match committed {
                 Ok(()) => {
-                    self.ingest_stats
-                        .published(ns, ahead, uploaded, cas, manifest.segments.len());
+                    self.ingest_stats.published(
+                        ns,
+                        ahead,
+                        uploaded,
+                        cas_phase,
+                        manifest.segments.len(),
+                    );
                     // Crash-point seam (#257): committed remotely, not yet
                     // acknowledged locally (WAL not reclaimed).
                     fail::fail_point!("publish.after_cas_before_ack");

@@ -1,8 +1,9 @@
 -- Scoped, expiring, hashed-at-rest API keys (#346).
 --
 -- Additive: existing rows keep working with full access. Embedded in the
--- server binary and re-run on every startup after 001 (see
--- kosha-control/src/postgres.rs), so every statement is idempotent.
+-- server binary and run at boot after 001, again whenever kosha.schema_migrations
+-- lacks its current text (see kosha-control/src/postgres.rs), so every
+-- statement is idempotent.
 -- `make db-migrate` also runs it as the RDS admin before 002.
 --
 -- New columns on kosha.api_keys:

@@ -2,7 +2,8 @@
 -- POST /v1/admin/users, POST /v1/admin/orgs, POST /v1/admin/orgs/{org}/tenants,
 -- and POST /v1/admin/orgs/{org}/tenants/{tenant}/api-keys.
 --
--- Embedded in the server binary and re-run on every startup (see
+-- Embedded in the server binary and run at boot, again whenever
+-- kosha.schema_migrations lacks its current text (see
 -- kosha-control/src/postgres.rs), so every statement is idempotent.
 
 CREATE TABLE IF NOT EXISTS kosha.admin_idempotency (

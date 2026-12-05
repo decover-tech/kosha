@@ -5,7 +5,8 @@
 --
 -- Additive: new tables only, no existing table changes, nothing
 -- backfilled. A binary without #349's second part ignores them. Embedded in
--- the server binary and re-run on every startup after 007 (see
+-- the server binary and run at boot after 007, again whenever
+-- kosha.schema_migrations lacks its current text (see
 -- kosha-control/src/postgres.rs), so every statement is idempotent.
 -- `make db-migrate` also runs it as the RDS admin before 002 hands ownership
 -- of the tables to the `kosha` role.

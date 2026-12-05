@@ -137,9 +137,10 @@ impl WriteMetrics {
         let cas = Family::<Vec<(&'static str, String)>, AtomicHistogram>::default();
         registry.register(
             "kosha_manifest_cas_seconds",
-            "Time of every manifest compare-and-swap attempt of a publication, by outcome: \
-             committed, conflict, fenced, error (kosha_publish_phase_seconds{phase=\"cas\"} \
-             counts committed ones only)",
+            "Time of every manifest compare-and-swap attempt of a publication, the control-store \
+             call alone, by outcome: committed, conflict, fenced, error \
+             (kosha_publish_phase_seconds{phase=\"cas\"} counts committed ones only, and \
+             includes the wait for the control store)",
             cas.clone(),
         );
         let manifest_cas =
@@ -263,7 +264,9 @@ impl IngestStats {
     }
 
     /// One manifest CAS attempt of a publication ended with `outcome`
-    /// after `elapsed` (including the wait for the control store).
+    /// after `elapsed`: the control-store call alone, without the wait for
+    /// the controller mutex (which `kosha_publish_phase_seconds{phase="cas"}`
+    /// includes).
     pub(crate) fn cas_attempt(&self, outcome: CasOutcome, elapsed: Duration) {
         self.metrics.manifest_cas[outcome as usize].observe_secs(elapsed.as_secs_f64());
     }
