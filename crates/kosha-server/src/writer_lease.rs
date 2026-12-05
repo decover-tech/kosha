@@ -294,6 +294,11 @@ impl WriterLeases {
         self.held.lock().unwrap().contains_key(ns)
     }
 
+    /// Snapshot of all namespaces this process currently holds leases on.
+    pub(crate) fn held_namespaces(&self) -> Vec<NamespaceId> {
+        self.held.lock().unwrap().keys().cloned().collect()
+    }
+
     /// Whether writes to `ns` may go ahead under a lease this process
     /// already holds and that has not expired: always with leases off.
     /// Takes nothing and asks no store.

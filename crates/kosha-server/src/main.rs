@@ -59,6 +59,7 @@ mod opensearch_docs;
 mod opensearch_indices;
 mod opensearch_routes;
 mod opensearch_scroll;
+mod placement;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 #[cfg(all(test, feature = "s3"))]
 mod cache_startup_tests;
@@ -209,6 +210,9 @@ struct AppState {
     /// (#254). Disabled on query and indexer pods and with
     /// `KOSHA_WRITER_LEASE=off`.
     writer_leases: writer_lease::WriterLeases,
+    /// Multi-pod ingest membership heartbeat and rendezvous shard placement
+    /// (sharding v2 P2-2).
+    placement: placement::PlacementConfig,
     /// `KOSHA_COMPACTION_ON_INGEST` (#254): whether a writer pod also runs
     /// the compaction scheduler.
     compaction_on_ingest: bool,
@@ -2680,8 +2684,14 @@ impl AppState {
                 }
             }
         }
+        let internal_tls = internal_tls::global();
+        let placement = match placement::PlacementConfig::from_env(internal_tls.peer_scheme()) {
+            Ok(cfg) => cfg,
+            Err(e) => fatal(&e),
+        };
         let writer_leases =
-            writer_lease::WriterLeases::new(lease_enabled, lease_ttl, lease_backend);
+            writer_lease::WriterLeases::new(lease_enabled, lease_ttl, lease_backend)
+                .with_holder_address(placement.advertise_address());
         if lease_enabled {
             println!(
                 "writer lease: on (holder {}, ttl {} ms)",
@@ -2694,7 +2704,6 @@ impl AppState {
         let compaction_on_ingest =
             role::compaction_on_ingest(std::env::var("KOSHA_COMPACTION_ON_INGEST").ok().as_deref());
         // TLS between pods (#343). Fails closed on a bad configuration.
-        let internal_tls = internal_tls::global();
         println!("internal TLS: {}", internal_tls.describe());
         let write_http_client = ingest_host.as_ref().map(|h| {
             match internal_tls.check_ingest_host(h) {
@@ -2903,6 +2912,7 @@ impl AppState {
             remote_prefix_override: None,
             role,
             writer_leases,
+            placement,
             compaction_on_ingest,
             wal_indexing,
             wal_reader_stores,
@@ -3411,6 +3421,25 @@ impl AppState {
     fn runs_compaction_scheduler(&self) -> bool {
         self.role
             .runs_compaction_scheduler(self.compaction_on_ingest)
+    }
+
+    /// Background heartbeat and rendezvous shard placement loop (sharding v2 P2-2).
+    fn spawn_ingest_placement_loop(self: &Arc<Self>) {
+        if !self.placement.is_rendezvous() || !self.writer_leases.enabled() {
+            return;
+        }
+        let every = self.placement.heartbeat;
+        let weak = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("kosha-ingest-placement".into())
+            .spawn(move || {
+                while let Some(state) = weak.upgrade() {
+                    placement::reconcile_once(&state);
+                    drop(state);
+                    std::thread::sleep(every);
+                }
+            })
+            .expect("failed to spawn ingest placement thread");
     }
 
     /// Renew this writer's leases every TTL/3 (#254). A lease another
@@ -8955,6 +8984,7 @@ fn main() {
             .expect("failed to spawn namespace centroid bootstrap thread");
     }
     state.spawn_writer_lease_renewer();
+    state.spawn_ingest_placement_loop();
     state.spawn_manifest_refresher();
     #[cfg(feature = "s3")]
     state.spawn_background_durability_sweep();
@@ -8994,6 +9024,7 @@ fn main() {
     // next writer pod can take them now instead of after
     // KOSHA_WRITER_LEASE_TTL_MS. Unflushed writes stay in the WAL, which the
     // next owner replays, exactly as after a crash.
+    placement::shutdown_handoff(&state);
     let released = state.writer_leases.release_all(&state.controller);
     state.flush_usage_on_shutdown();
     println!("kosha-server stopped; released {released} writer lease(s)");
