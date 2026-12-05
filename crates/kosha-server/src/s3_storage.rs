@@ -4022,7 +4022,12 @@ mod tests {
                     hit.map(|i| once.swap_remove(i)).is_some()
                 };
                 if fail {
-                    return Err(KoshaError::NotFound(format!("injected failure at {start}")));
+                    // A transient store failure (`503 SlowDown`, a dropped
+                    // connection): the only kind a GET is retried for.
+                    return Err(KoshaError::storage_unavailable(
+                        format!("injected failure at {start}"),
+                        false,
+                    ));
                 }
                 if this.replaced && start > 0 {
                     return Err(KoshaError::CorruptSegment("If-Match failed".into()));
@@ -4133,7 +4138,7 @@ mod tests {
         let request = Arc::new(RequestHydration::new(u64::MAX));
         let result = download(&rt, &broken, &dest, 10, &request);
         assert!(
-            matches!(result, Err(KoshaError::NotFound(_))),
+            matches!(result, Err(KoshaError::StorageUnavailable { .. })),
             "{:?}",
             result.err()
         );
