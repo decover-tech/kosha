@@ -819,13 +819,14 @@ pub struct WalReader {
 }
 
 /// How many WAL objects one read fetches at once: the writer's own
-/// group-commit window, `max_inflight_groups` (`KOSHA_WAL_INFLIGHT_GROUPS`,
-/// see [`GroupCommitConfig`]). A writer puts at most that many groups at
-/// once and a GET of a group takes no longer than its PUT, so a reader with
-/// the same window keeps up with the stream it reads. Memory: at most
-/// `groups` objects are in flight or waiting to be consumed, each at most
-/// one group (`max_bytes`, 16 MiB by default, plus one record): with the
-/// defaults 4 × 16 MiB, the writer's `max_inflight_bytes`.
+/// group-commit window (`KOSHA_WAL_INFLIGHT_GROUPS` groups, within
+/// `KOSHA_WAL_INFLIGHT_BYTES`, see [`GroupCommitConfig`]). A writer puts at
+/// most that many groups at once and a GET of a group takes no longer than
+/// its PUT, so a reader with the same window keeps up with the stream it
+/// reads. Memory: at most `groups` objects are in flight or waiting to be
+/// consumed, each at most one group (`max_bytes`, 16 MiB by default, plus
+/// one record), so `groups` is also capped at `max_inflight_bytes /
+/// max_bytes` (at least 1): with the defaults 4 × 16 MiB = 64 MiB.
 #[derive(Debug, Clone, Copy)]
 struct ReadWindow {
     groups: usize,
@@ -833,8 +834,13 @@ struct ReadWindow {
 
 impl ReadWindow {
     fn from_env() -> Self {
+        Self::from_config(&GroupCommitConfig::from_env())
+    }
+
+    fn from_config(config: &GroupCommitConfig) -> Self {
+        let by_bytes = config.max_inflight_bytes / config.max_bytes.max(1);
         Self {
-            groups: GroupCommitConfig::from_env().max_inflight_groups.max(1),
+            groups: config.max_inflight_groups.min(by_bytes).max(1),
         }
     }
 }
@@ -1036,9 +1042,14 @@ impl WalReader {
             self.window,
             |key, bytes| object_summary(bytes, key, frontier),
             |i, summary| {
+                // An object with no records (an opener's seal) is never
+                // remembered: once reclaimed, its key can be taken again by
+                // a stopped writer's lone group (a create-if-absent put that
+                // the seal used to fence), and a remembered empty summary
+                // would hide that group's records.
                 let whole = summary
                     .last
-                    .is_none_or(|last| frontier.is_none_or(|f| last < f));
+                    .is_some_and(|last| frontier.is_none_or(|f| last < f));
                 if whole {
                     known.insert(missing[i], summary);
                 } else {
@@ -4528,5 +4539,143 @@ mod tests {
             }));
             assert!(result.is_err(), "in_decode={in_decode}");
         }
+    }
+
+    /// One object holding `(lsn, namespace)` records, each its own frame.
+    fn object_of(records: &[(u64, &str)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (lsn, ns) in records {
+            encode_frame(
+                &mut bytes,
+                *lsn,
+                &encode_record(&record(ns, &format!("d{lsn}"))),
+            );
+        }
+        bytes
+    }
+
+    fn names(pending: &[(NamespaceId, u64)]) -> Vec<(&str, u64)> {
+        pending
+            .iter()
+            .map(|(ns, lsn)| (ns.0.as_str(), *lsn))
+            .collect()
+    }
+
+    /// An opener's seal (an empty object) is reclaimed and a stopped
+    /// writer's lone group lands at the same key before the indexer lists
+    /// again: cached discovery finds that group, as uncached discovery does.
+    #[test]
+    fn a_seal_key_taken_again_by_a_zombie_group_is_not_hidden_by_the_cache() {
+        let store: Arc<dyn WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(Probe::default()), "w").unwrap());
+        mixed_stream(store.as_ref());
+        let seal_key = store.list().unwrap().last().unwrap() + 100;
+        store.append_batch(seal_key, &SEAL).unwrap();
+        let reader = reader_with(Arc::clone(&store), 4);
+        let cache = DiscoveryCache::default();
+        let none = HashMap::new();
+        let before = reader.discover_pending_cached(&none, &cache).unwrap();
+        assert!(before.iter().all(|(ns, _)| ns.0 != "t/zombie"));
+        // The seal is reclaimed (mark raised first); the zombie's group
+        // lands at its key.
+        store
+            .write_meta("sequence", seal_key.to_string().as_bytes())
+            .unwrap();
+        store.delete(&[seal_key]).unwrap();
+        store
+            .append_batch(seal_key, &object_of(&[(seal_key, "t/zombie")]))
+            .unwrap();
+        let uncached = reader.discover_pending(&none).unwrap();
+        assert!(uncached.contains(&(NamespaceId("t/zombie".into()), seal_key)));
+        assert_eq!(
+            reader.discover_pending_cached(&none, &cache).unwrap(),
+            uncached
+        );
+    }
+
+    /// An object with records on both sides of the frontier counts only
+    /// those below it, and is not remembered: once the frontier moves past
+    /// it, the records above the old frontier are found.
+    #[test]
+    fn an_object_straddling_the_frontier_is_summarised_again_once_it_moves() {
+        let store: Arc<dyn WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(Probe::default()), "w").unwrap());
+        store
+            .write_meta("origin", uuid::Uuid::new_v4().to_string().as_bytes())
+            .unwrap();
+        store.append_batch(GATE_KEY, &GATE).unwrap();
+        store.write_meta(&epoch_name(1), b"").unwrap();
+        store
+            .append_batch(
+                10,
+                &object_of(&[(10, "t/low"), (11, "t/high"), (12, "t/high")]),
+            )
+            .unwrap();
+        write_frontier(store.as_ref(), 1, 11).unwrap();
+        let reader = reader_with(Arc::clone(&store), 4);
+        let cache = DiscoveryCache::default();
+        let none = HashMap::new();
+        let first = reader.discover_pending_cached(&none, &cache).unwrap();
+        assert_eq!(names(&first), vec![("t/low", 10)]);
+        assert_eq!(
+            cache.object_count(),
+            0,
+            "a frontier-cut summary is not kept"
+        );
+        write_frontier(store.as_ref(), 1, 100).unwrap();
+        let second = reader.discover_pending_cached(&none, &cache).unwrap();
+        assert_eq!(names(&second), vec![("t/high", 12), ("t/low", 10)]);
+        assert_eq!(second, reader.discover_pending(&none).unwrap());
+        assert_eq!(cache.object_count(), 1);
+    }
+
+    /// Objects whose LSN ranges overlap fail every read, as before.
+    #[test]
+    fn overlapping_objects_fail_tail_reads_and_discovery() {
+        let store: Arc<dyn WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(Probe::default()), "w").unwrap());
+        store
+            .write_meta("origin", uuid::Uuid::new_v4().to_string().as_bytes())
+            .unwrap();
+        store
+            .append_batch(10, &object_of(&[(10, "t/a"), (11, "t/b"), (12, "t/a")]))
+            .unwrap();
+        store.append_batch(12, &object_of(&[(13, "t/a")])).unwrap();
+        let overlapping = |error: KoshaError| {
+            assert!(
+                error.to_string().contains("overlapping WAL groups"),
+                "{error}"
+            );
+        };
+        for groups in [1, 4] {
+            let reader = reader_with(Arc::clone(&store), groups);
+            for ns in ["t/a", "t/b"] {
+                let ns = NamespaceId(ns.into());
+                overlapping(reader.read_namespace_tail(&ns, 0).unwrap_err());
+                overlapping(reader.read_namespace(&ns, 0, 20).unwrap_err());
+            }
+            overlapping(reader.discover_pending(&HashMap::new()).unwrap_err());
+        }
+    }
+
+    /// The read window is the writer's group window, capped by its byte
+    /// window: many slots of large groups do not multiply a read's memory.
+    #[test]
+    fn the_read_window_stays_within_the_writers_byte_window() {
+        let window = |groups, bytes, max_bytes| {
+            ReadWindow::from_config(&GroupCommitConfig {
+                max_inflight_groups: groups,
+                max_inflight_bytes: bytes,
+                max_bytes,
+                ..GroupCommitConfig::default()
+            })
+            .groups
+        };
+        let mib = 1 << 20;
+        assert_eq!(window(4, 64 * mib, 16 * mib), 4);
+        assert_eq!(window(64, 64 * mib, 16 * mib), 4);
+        assert_eq!(window(64, 1024 * mib, 16 * mib), 64);
+        assert_eq!(window(4, 1, 16 * mib), 1);
+        assert_eq!(window(1, 64 * mib, 1), 1);
     }
 }

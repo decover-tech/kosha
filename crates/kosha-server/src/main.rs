@@ -233,6 +233,9 @@ struct AppState {
     /// earlier passes, so discovery fetches only new objects (see
     /// [`kosha_write::wal::DiscoveryCache`]).
     wal_discovery: kosha_write::wal::DiscoveryCache,
+    /// Aggregated WARN for WAL-indexer failures: a namespace whose tail
+    /// cannot be indexed (e.g. a malformed record) fails again every poll.
+    wal_index_failures: publish_lag::ThrottledWarn,
     /// Poll interval for the `indexer` WAL consumer (`KOSHA_INDEXER_WAL_POLL_MS`).
     indexer_wal_poll: Duration,
     namespace_centroids_enabled: bool,
@@ -2968,6 +2971,9 @@ impl AppState {
             wal_indexing,
             wal_reader_stores,
             wal_discovery: kosha_write::wal::DiscoveryCache::default(),
+            wal_index_failures: publish_lag::ThrottledWarn::new(
+                "WAL indexer failure(s) (WAL scans or namespaces that could not be indexed)",
+            ),
             indexer_wal_poll,
             namespace_centroids_enabled: kosha_segment::namespace_centroids::enabled(),
             // `None` when `KOSHA_ADMIN_BOOTSTRAP_KEY` switches it off (#346).

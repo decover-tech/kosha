@@ -126,7 +126,11 @@ pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
     let pending = match reader.discover_pending_cached(&checkpoints, &state.wal_discovery) {
         Ok(pending) => pending,
         Err(error) => {
-            eprintln!("WARN: WAL indexer: failed to scan WAL stream: {error}");
+            state
+                .wal_index_failures
+                .record(std::time::Instant::now(), || {
+                    format!("failed to scan WAL stream: {error}")
+                });
             report.errors += 1;
             return report;
         }
@@ -223,7 +227,12 @@ fn process_pending_namespace(
             report.fenced += 1;
         }
         Err(error) => {
-            eprintln!("WARN: WAL indexer: ns={} failed: {error}", ns.0);
+            // Fails again every poll until fixed; its WAL stays unreclaimed.
+            state
+                .wal_index_failures
+                .record(std::time::Instant::now(), || {
+                    format!("ns={} failed: {error}", ns.0)
+                });
             report.errors += 1;
         }
     }
