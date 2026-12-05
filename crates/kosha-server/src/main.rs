@@ -60,6 +60,7 @@ mod opensearch_indices;
 mod opensearch_routes;
 mod opensearch_scroll;
 mod placement;
+mod shard_forward;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 #[cfg(all(test, feature = "s3"))]
 mod cache_startup_tests;
@@ -213,6 +214,8 @@ struct AppState {
     /// Multi-pod ingest membership heartbeat and rendezvous shard placement
     /// (sharding v2 P2-2).
     placement: placement::PlacementConfig,
+    /// Cross-pod shard write/exists/delete/flush forwarding (sharding v2 P2-3).
+    shard_forward: shard_forward::ShardForwarder,
     /// `KOSHA_COMPACTION_ON_INGEST` (#254): whether a writer pod also runs
     /// the compaction scheduler.
     compaction_on_ingest: bool,
@@ -2689,6 +2692,11 @@ impl AppState {
             Ok(cfg) => cfg,
             Err(e) => fatal(&e),
         };
+        let shard_forward = match shard_forward::ShardForwarder::from_env() {
+            Ok(cfg) => cfg,
+            Err(e) => fatal(&e),
+        };
+        let need_tail_http = query_role || shard_forward.enabled || placement.is_rendezvous();
         let writer_leases =
             writer_lease::WriterLeases::new(lease_enabled, lease_ttl, lease_backend)
                 .with_holder_address(placement.advertise_address());
@@ -2913,6 +2921,7 @@ impl AppState {
             role,
             writer_leases,
             placement,
+            shard_forward,
             compaction_on_ingest,
             wal_indexing,
             wal_reader_stores,
@@ -3099,7 +3108,7 @@ impl AppState {
             shard_views: Mutex::new(HashMap::new()),
             default_consistency: unindexed::Consistency::from_env(),
             unindexed_cap: unindexed::UnindexedCap::from_env(),
-            unindexed: unindexed::UnindexedState::new(query_role),
+            unindexed: unindexed::UnindexedState::new(need_tail_http),
             dashboard: dashboard::Dashboard::from_env(),
             console: console::Console::from_env(),
             #[cfg(test)]
@@ -11581,11 +11590,12 @@ fn write_routed(
         if let Some(max) = limits.bytes_per_namespace {
             return state.tenant_limits.with_storage_admission(&tenant, || {
                 check_namespace_storage(state, ns, &tenant, max, &documents, replace)?;
-                write_to_shards(state, ns, documents, write, mode).map_err(|f| f.render(mode))
+                write_to_shards(state, ns, documents, replace, write, mode)
+                    .map_err(|f| f.render(mode))
             });
         }
     }
-    write_to_shards(state, ns, documents, write, mode).map_err(|f| f.render(mode))
+    write_to_shards(state, ns, documents, replace, write, mode).map_err(|f| f.render(mode))
 }
 
 /// Apply documents already routed to a single target namespace (an unsharded
@@ -11605,6 +11615,11 @@ pub(crate) fn write_into_target(
     }
     if let Some(shards) = state.indexer.shard_count(root) {
         pin_sharded_vector_dims(state, root, shards, &documents)?;
+    }
+    if let shard_forward::ForwardOutcome::Forwarded(res) =
+        shard_forward::try_forward_write(state, root, target, &documents, replace, mode)
+    {
+        return res;
     }
     let write = if replace {
         replace_into
@@ -11650,6 +11665,7 @@ fn write_to_shards(
     state: &AppState,
     ns: &NamespaceId,
     documents: Vec<kosha_core::Document>,
+    replace: bool,
     write: fn(
         &AppState,
         &NamespaceId,
@@ -11662,7 +11678,16 @@ fn write_to_shards(
         return write(state, ns, documents, mode);
     };
     let routed = route_to_shards(ns, shards, documents);
-    let results = fan_out_shards(routed, |(shard, docs)| write(state, &shard, docs, mode));
+    let results = fan_out_shards(
+        routed,
+        |(shard, docs)| match shard_forward::try_forward_write(
+            state, ns, &shard, &docs, replace, mode,
+        ) {
+            shard_forward::ForwardOutcome::Forwarded(Ok(n)) => Ok(n),
+            shard_forward::ForwardOutcome::Forwarded(Err(resp)) => Err(WriteFailure::from(resp)),
+            shard_forward::ForwardOutcome::Local => write(state, &shard, docs, mode),
+        },
+    );
     combine_shard_writes(results)
 }
 
@@ -11882,41 +11907,50 @@ fn handle_exists(body: &[u8], state: &AppState) -> String {
         .collect();
     // A sharded namespace (#207): each id can only live in the shard it
     // routes to, so ask each shard about its own ids.
-    let existing = match state.indexer.shard_count(&request.namespace) {
-        None => match existing_ids_in(state, &request.namespace, &ids) {
-            Ok(set) => set,
-            Err(response) => return response,
-        },
-        Some(shards) => {
-            let mut grouped: std::collections::BTreeMap<u32, Vec<kosha_core::DocumentId>> =
-                Default::default();
-            for id in ids {
-                let shard = kosha_core::sharding::shard_for_document(&id.0, shards);
-                grouped.entry(shard).or_default().push(id);
-            }
-            let targets: Vec<(NamespaceId, Vec<kosha_core::DocumentId>)> = grouped
-                .into_iter()
-                .map(|(shard, ids)| {
-                    (
-                        kosha_core::sharding::shard_namespace(&request.namespace, shard),
-                        ids,
-                    )
-                })
-                .filter(|(shard, _)| state.indexer.manifest_version(shard).is_some())
-                .collect();
-            let results = fan_out_shards(targets, |(shard, shard_ids)| {
-                existing_ids_in(state, &shard, &shard_ids)
-            });
-            let mut existing = std::collections::HashSet::new();
-            for result in results {
-                match result {
-                    Ok(set) => existing.extend(set),
-                    Err(response) => return response,
+    let existing =
+        match state.indexer.shard_count(&request.namespace) {
+            None => match existing_ids_in(state, &request.namespace, &ids) {
+                Ok(set) => set,
+                Err(response) => return response,
+            },
+            Some(shards) => {
+                let mut grouped: std::collections::BTreeMap<u32, Vec<kosha_core::DocumentId>> =
+                    Default::default();
+                for id in ids {
+                    let shard = kosha_core::sharding::shard_for_document(&id.0, shards);
+                    grouped.entry(shard).or_default().push(id);
                 }
+                let targets: Vec<(NamespaceId, Vec<kosha_core::DocumentId>)> = grouped
+                    .into_iter()
+                    .map(|(shard, ids)| {
+                        (
+                            kosha_core::sharding::shard_namespace(&request.namespace, shard),
+                            ids,
+                        )
+                    })
+                    .filter(|(shard, _)| {
+                        state.indexer.manifest_version(shard).is_some()
+                            || shard_forward::resolve_peer_address(state, shard).is_some()
+                    })
+                    .collect();
+                let results = fan_out_shards(targets, |(shard, shard_ids)| {
+                    match shard_forward::try_forward_exists(state, &shard, &shard_ids) {
+                        shard_forward::ForwardOutcome::Forwarded(res) => res,
+                        shard_forward::ForwardOutcome::Local => {
+                            existing_ids_in(state, &shard, &shard_ids)
+                        }
+                    }
+                });
+                let mut existing = std::collections::HashSet::new();
+                for result in results {
+                    match result {
+                        Ok(set) => existing.extend(set),
+                        Err(response) => return response,
+                    }
+                }
+                existing
             }
-            existing
-        }
-    };
+        };
     let mut present = Vec::new();
     let mut missing = Vec::new();
     for id in &request.ids {
@@ -12046,10 +12080,28 @@ fn write_conditional_sharded(
         .map(|(s, docs)| (kosha_core::sharding::shard_namespace(root, s), docs))
         .collect();
     let per_shard = fan_out_shards(groups, |(shard_ns, items)| {
-        let lock = conditional_write_mutex(&shard_ns);
-        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let indices: Vec<usize> = items.iter().map(|(i, _)| *i).collect();
         let mut shard_docs: Vec<kosha_core::Document> = items.into_iter().map(|(_, d)| d).collect();
+        if let shard_forward::ForwardOutcome::Forwarded(res) =
+            shard_forward::try_forward_conditional_write(
+                state,
+                root,
+                &shard_ns,
+                &shard_docs,
+                replace,
+                mode,
+                condition,
+            )
+        {
+            let (count, item_results) = res?;
+            let paired: Vec<(usize, kosha_core::WriteItemResult)> =
+                indices.into_iter().zip(item_results).collect();
+            return Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((
+                count, paired,
+            ));
+        }
+        let lock = conditional_write_mutex(&shard_ns);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let item_results = apply_condition_in(state, &shard_ns, true, condition, &mut shard_docs)?;
         let count = if shard_docs.is_empty() {
             0
@@ -12346,15 +12398,32 @@ fn flush_and_publish(
             .filter(|shard| {
                 state.indexer.manifest_version(shard).is_some()
                     || state.indexer.pending_doc_count(shard) > 0
+                    || shard_forward::resolve_peer_address(state, shard).is_some()
             })
             .collect();
-        let results = fan_out_shards(active, |shard| flush_and_publish(state, &shard, wait));
+        let results = fan_out_shards(active, |shard| {
+            match shard_forward::try_forward_flush(state, &shard, wait) {
+                shard_forward::ForwardOutcome::Forwarded(res) => res,
+                shard_forward::ForwardOutcome::Local => {
+                    flush_and_publish_local(state, &shard, wait)
+                }
+            }
+        });
         let mut published = true;
         for res in results {
             published &= res?;
         }
         return Ok(published);
     }
+    flush_and_publish_local(state, namespace, wait)
+}
+
+/// Flush and publish one namespace strictly on this pod (never re-forwards).
+pub(crate) fn flush_and_publish_local(
+    state: &AppState,
+    namespace: &NamespaceId,
+    wait: bool,
+) -> Result<bool, String> {
     #[cfg(feature = "s3")]
     if state.indexer.needs_recovery_hydration(namespace) {
         if let Some(manifest) = state.indexer.manifest_cloned(namespace) {
@@ -12550,14 +12619,22 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
     // cannot drop deletes that did happen.
     let deleted = match state.indexer.shard_count(&ns) {
         None => delete_in(state, &ns, &ns, &filter),
-        // A sharded namespace (#207, sharding v2 P1-1): delete across all
-        // existing shards in parallel and sum counts.
+        // A sharded namespace (#207, sharding v2 P1-1 / P2-3): delete across all
+        // existing or peer-owned shards in parallel and sum counts.
         Some(shards) => {
             let active: Vec<NamespaceId> = kosha_core::sharding::shard_namespaces(&ns, shards)
                 .into_iter()
-                .filter(|shard| state.indexer.manifest_version(shard).is_some())
+                .filter(|shard| {
+                    state.indexer.manifest_version(shard).is_some()
+                        || shard_forward::resolve_peer_address(state, shard).is_some()
+                })
                 .collect();
-            let results = fan_out_shards(active, |shard| delete_in(state, &shard, &ns, &filter));
+            let results = fan_out_shards(active, |shard| {
+                match shard_forward::try_forward_delete(state, &ns, &shard, &filter) {
+                    shard_forward::ForwardOutcome::Forwarded(res) => res,
+                    shard_forward::ForwardOutcome::Local => delete_in(state, &shard, &ns, &filter),
+                }
+            });
             let mut total_count = 0usize;
             let mut total_bytes = 0u64;
             let mut first_err: Option<String> = None;
@@ -17730,6 +17807,86 @@ mod tests {
         }
         fn delete_exports(&mut self, ids: &[String]) -> Result<u64, KoshaError> {
             ControlStore::delete_exports(&mut *self.inner.lock().unwrap(), ids)
+        }
+        fn acquire_writer_lease(
+            &mut self,
+            id: &NamespaceId,
+            holder: &str,
+            ttl: Duration,
+        ) -> Result<Option<u64>, KoshaError> {
+            ControlStore::acquire_writer_lease(&mut *self.inner.lock().unwrap(), id, holder, ttl)
+        }
+        fn acquire_writer_lease_with_address(
+            &mut self,
+            id: &NamespaceId,
+            holder: &str,
+            holder_address: Option<&str>,
+            ttl: Duration,
+        ) -> Result<Option<u64>, KoshaError> {
+            ControlStore::acquire_writer_lease_with_address(
+                &mut *self.inner.lock().unwrap(),
+                id,
+                holder,
+                holder_address,
+                ttl,
+            )
+        }
+        fn renew_writer_lease(
+            &mut self,
+            id: &NamespaceId,
+            holder: &str,
+            token: u64,
+            ttl: Duration,
+        ) -> Result<bool, KoshaError> {
+            ControlStore::renew_writer_lease(
+                &mut *self.inner.lock().unwrap(),
+                id,
+                holder,
+                token,
+                ttl,
+            )
+        }
+        fn release_writer_lease(
+            &mut self,
+            id: &NamespaceId,
+            holder: &str,
+            token: u64,
+        ) -> Result<(), KoshaError> {
+            ControlStore::release_writer_lease(&mut *self.inner.lock().unwrap(), id, holder, token)
+        }
+        fn writer_lease_info(
+            &self,
+            id: &NamespaceId,
+        ) -> Result<Option<kosha_core::WriterLeaseInfo>, KoshaError> {
+            ControlStore::writer_lease_info(&*self.inner.lock().unwrap(), id)
+        }
+        fn heartbeat_ingest_member(
+            &mut self,
+            member: &kosha_core::IngestMember,
+            ttl: Duration,
+        ) -> Result<(), KoshaError> {
+            ControlStore::heartbeat_ingest_member(&mut *self.inner.lock().unwrap(), member, ttl)
+        }
+        fn list_live_ingest_members(&self) -> Result<Vec<kosha_core::IngestMember>, KoshaError> {
+            ControlStore::list_live_ingest_members(&*self.inner.lock().unwrap())
+        }
+        fn remove_ingest_member(&mut self, member_id: &str) -> Result<(), KoshaError> {
+            ControlStore::remove_ingest_member(&mut *self.inner.lock().unwrap(), member_id)
+        }
+        fn compare_and_swap_manifest_fenced(
+            &mut self,
+            id: &NamespaceId,
+            expected: u64,
+            manifest: kosha_core::Manifest,
+            token: Option<u64>,
+        ) -> Result<(), KoshaError> {
+            ControlStore::compare_and_swap_manifest_fenced(
+                &mut *self.inner.lock().unwrap(),
+                id,
+                expected,
+                manifest,
+                token,
+            )
         }
     }
 
