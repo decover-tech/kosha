@@ -1,0 +1,155 @@
+# Multi-pod ingest StatefulSet (sharding v2 P2-5).
+#
+# Opt-in replacement for the single-replica Deployment `k8s/base/deployment.yaml`
+# when scaling sharded ingest horizontally across pods. Each replica gets:
+#   - a stable ordinal hostname via `kosha-ingest-headless`
+#   - its own S3 WAL stream (`KOSHA_WAL_WRITER_ID=$(POD_NAME)`)
+#   - its own advertised pod URL (`KOSHA_INGEST_ADVERTISE_ADDR`)
+#   - required node anti-affinity so two ingest replicas never share an NVMe
+#     hostPath cache directory.
+#
+# Feature flags default `off` in base; enable `KOSHA_INGEST_PLACEMENT=rendezvous`
+# and `KOSHA_WRITE_FORWARDING=on` in an overlay (see
+# `k8s/prod/statefulset-ingest-patch.yaml`) once `replicas >= 2` and
+# `KOSHA_WAL_MODE=s3` is active.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kosha-ingest
+  namespace: kosha
+  labels:
+    app: kosha
+    role: ingest
+spec:
+  serviceName: kosha-ingest-headless
+  podManagementPolicy: Parallel
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kosha
+      role: ingest
+  template:
+    metadata:
+      labels:
+        app: kosha
+        role: ingest
+      annotations:
+        karpenter.sh/do-not-disrupt: "true"
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: kosha
+      terminationGracePeriodSeconds: 75
+      nodeSelector:
+        kosha.dev/instance-store: nvme
+      tolerations:
+        - key: dedicated
+          operator: Equal
+          value: kosha
+          effect: NoSchedule
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: kosha
+                  role: ingest
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: kosha
+          image: kosha
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+              name: http
+            - containerPort: 50051
+              name: grpc
+          envFrom:
+            - configMapRef:
+                name: kosha-config
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: KOSHA_ROLE
+              value: ingest
+            - name: KOSHA_COMPACTION_ON_INGEST
+              value: "false"
+            - name: KOSHA_WAL_WRITER_ID
+              value: "$(POD_NAME)"
+            - name: KOSHA_INGEST_ADVERTISE_ADDR
+              value: "http://$(POD_NAME).kosha-ingest-headless.kosha.svc.cluster.local:8080"
+            - name: KOSHA_INGEST_PLACEMENT
+              value: "off"
+            - name: KOSHA_WRITE_FORWARDING
+              value: "off"
+            - name: KOSHA_HTTP_SHUTDOWN_GRACE_SECS
+              value: "60"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: kosha-secret
+                  key: database-url
+            - name: KOSHA_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kosha-secret
+                  key: bootstrap-api-key
+            - name: KOSHA_INTERNAL_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: kosha-secret
+                  key: internal-api-key
+                  optional: true
+            - name: KOSHA_HTTP_IO_TIMEOUT_SECS
+              value: "1800"
+          readinessProbe:
+            httpGet:
+              path: /v1/healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          startupProbe:
+            httpGet:
+              path: /v1/healthz
+              port: 8080
+            periodSeconds: 10
+            failureThreshold: 60
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /v1/healthz
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu: "250m"
+              ephemeral-storage: "1Gi"
+            limits:
+              memory: "4Gi"
+              cpu: "2"
+              ephemeral-storage: "8Gi"
+          volumeMounts:
+            - name: cache
+              mountPath: /var/cache/kosha
+            - name: internal-tls
+              mountPath: /etc/kosha/tls
+              readOnly: true
+      volumes:
+        - name: cache
+          hostPath:
+            path: /var/lib/kosha-cache
+            type: DirectoryOrCreate
+        - name: internal-tls
+          secret:
+            secretName: kosha-internal-tls
+            optional: true

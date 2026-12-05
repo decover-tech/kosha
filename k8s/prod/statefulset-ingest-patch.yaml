@@ -1,0 +1,48 @@
+# Production overlay patch for multi-pod ingest StatefulSet (sharding v2 P2-5).
+# Pair with `k8s/base/statefulset-ingest.yaml`,
+# `k8s/base/service-ingest-headless.yaml`, and `k8s/base/pdb-ingest.yaml`
+# during the cutover window documented in `docs/high-availability.md`.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kosha-ingest
+  namespace: kosha
+spec:
+  replicas: 2
+  template:
+    spec:
+      terminationGracePeriodSeconds: 75
+      containers:
+        - name: kosha
+          env:
+            - name: KOSHA_WAL_MODE
+              value: s3
+            - name: KOSHA_WAL_WRITER_ID
+              value: "$(POD_NAME)"
+            - name: KOSHA_INGEST_PLACEMENT
+              value: rendezvous
+            - name: KOSHA_WRITE_FORWARDING
+              value: "on"
+            - name: KOSHA_HTTP_SHUTDOWN_GRACE_SECS
+              value: "60"
+            - name: KOSHA_FLUSH_THRESHOLD
+              value: "50000"
+            - name: KOSHA_FLUSH_MAX_AGE_MS
+              value: "30000"
+            - name: KOSHA_CACHE_MAX_BYTES
+              value: "1200000000000"
+            - name: KOSHA_MAX_PUBLICATION_LAG_MS
+              value: "900000"
+            - name: KOSHA_UPLOAD_CONCURRENCY
+              value: "64"
+          startupProbe:
+            failureThreshold: 720
+          resources:
+            requests:
+              cpu: "2"
+              memory: "32Gi"
+              ephemeral-storage: "5Gi"
+            limits:
+              cpu: "6"
+              memory: "48Gi"
+              ephemeral-storage: "50Gi"
