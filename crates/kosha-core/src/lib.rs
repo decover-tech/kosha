@@ -4648,6 +4648,12 @@ pub struct Manifest {
     /// ingest disks may have overlapping sequence numbers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_origin: Option<String>,
+    /// Per-origin WAL checkpoints (sharding v2 P2-4): maps each WAL stream
+    /// origin UUID that has ever written this namespace to the highest LSN of
+    /// that stream reflected in this manifest. Prevents stale WAL replay when
+    /// a shard moves `A -> B -> A` across pods.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub wal_checkpoints: std::collections::BTreeMap<String, u64>,
     /// Durable deletions, shared by ingest and query replicas.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tombstones: HashMap<SegmentId, std::collections::HashSet<u32>>,
@@ -4712,6 +4718,8 @@ struct RawManifest {
     #[serde(default)]
     wal_origin: Option<String>,
     #[serde(default)]
+    wal_checkpoints: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
     tombstones: HashMap<SegmentId, std::collections::HashSet<u32>>,
     #[serde(default)]
     deletion_vectors: HashMap<SegmentId, deletes::DeletionVector>,
@@ -4749,6 +4757,7 @@ impl TryFrom<RawManifest> for Manifest {
             footer_crc32: raw.footer_crc32,
             wal_checkpoint: raw.wal_checkpoint,
             wal_origin: raw.wal_origin,
+            wal_checkpoints: raw.wal_checkpoints,
             tombstones: raw.tombstones,
             deletion_vectors: raw.deletion_vectors,
             deletion_snapshot: raw.deletion_snapshot,
@@ -4849,6 +4858,7 @@ impl Manifest {
             footer_crc32: Default::default(),
             wal_checkpoint: 0,
             wal_origin: None,
+            wal_checkpoints: Default::default(),
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
             deletion_snapshot: None,
@@ -4871,6 +4881,61 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+
+    /// Highest checkpointed LSN recorded in this manifest for `origin`,
+    /// consulting both the per-origin map (`wal_checkpoints`) and the legacy
+    /// `(wal_origin, wal_checkpoint)` pair.
+    pub fn wal_checkpoint_for(&self, origin: &str) -> u64 {
+        let map_cp = self.wal_checkpoints.get(origin).copied().unwrap_or(0);
+        if self.wal_origin.as_deref() == Some(origin) {
+            map_cp.max(self.wal_checkpoint)
+        } else {
+            map_cp
+        }
+    }
+
+    /// Record that this manifest reflects `origin` through at least `lsn`.
+    /// Updates `wal_checkpoints[origin]` monotonically (never regressing a
+    /// prior checkpoint for `origin`, and never clobbering other origins) as
+    /// well as the legacy `(wal_origin, wal_checkpoint)` fields.
+    pub fn record_wal_checkpoint(&mut self, origin: impl Into<String>, lsn: u64) {
+        let origin = origin.into();
+        let next = self.wal_checkpoint_for(&origin).max(lsn);
+        // Preserve any previously recorded legacy origin before overwriting it.
+        if let Some(prev_origin) = self.wal_origin.as_ref() {
+            if prev_origin != &origin && self.wal_checkpoint > 0 {
+                let entry = self.wal_checkpoints.entry(prev_origin.clone()).or_insert(0);
+                *entry = (*entry).max(self.wal_checkpoint);
+            }
+        }
+        self.wal_checkpoints.insert(origin.clone(), next);
+        self.wal_origin = Some(origin);
+        self.wal_checkpoint = next;
+    }
+
+    /// Merge all per-origin checkpoints from `other` into `self`, taking the
+    /// maximum LSN per origin.
+    pub fn merge_wal_checkpoints(&mut self, other: &Manifest) {
+        if let Some(prev) = self.wal_origin.as_ref() {
+            if self.wal_checkpoint > 0 {
+                let entry = self.wal_checkpoints.entry(prev.clone()).or_insert(0);
+                *entry = (*entry).max(self.wal_checkpoint);
+            }
+        }
+        for (origin, &lsn) in &other.wal_checkpoints {
+            let entry = self.wal_checkpoints.entry(origin.clone()).or_insert(0);
+            *entry = (*entry).max(lsn);
+        }
+        if let Some(origin) = other.wal_origin.as_ref() {
+            if other.wal_checkpoint > 0 {
+                let entry = self.wal_checkpoints.entry(origin.clone()).or_insert(0);
+                *entry = (*entry).max(other.wal_checkpoint);
+            }
+        }
+        if let Some(origin) = self.wal_origin.as_ref() {
+            self.wal_checkpoint = self.wal_checkpoint_for(origin);
+        }
     }
 
     /// Semantic equality, independent of hash-map serialization order.
@@ -7555,6 +7620,7 @@ mod tests {
             footer_crc32: Default::default(),
             wal_checkpoint: 0,
             wal_origin: None,
+            wal_checkpoints: Default::default(),
             tombstones: Default::default(),
             deletion_vectors: Default::default(),
             deletion_snapshot: None,

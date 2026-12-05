@@ -1060,6 +1060,45 @@ pub fn read_listed(store: &dyn WalStore, key: u64) -> Result<Option<Vec<u8>>, Ko
     Ok(None)
 }
 
+/// Fence a durable WAL stream during shard takeover / handoff (sharding v2
+/// P2-4) without starting a background writer on it.
+///
+/// On a conditional object store this claims the next writer epoch
+/// (`meta/epoch-{n+1}`), places an empty `SEAL` object at `high_lsn + 1`
+/// (re-listing if an in-flight group lands first), ensures the frontier gate
+/// exists, and publishes `meta/frontier-{epoch}` past the seal. Any old
+/// [`WalWriter`] on this stream then fails both concurrent epoch checks and
+/// lone-group conditional puts, while [`WalReader`] can immediately read every
+/// committed record up through the returned `high_lsn`.
+pub fn fence_stream(store: &dyn WalStore) -> Result<u64, KoshaError> {
+    if !store.conditional() {
+        return Ok(recover_from(store)?.high_lsn);
+    }
+    if store.read_meta("origin")?.is_none() {
+        return Ok(0);
+    }
+    let epoch = claim_epoch(store)?;
+    let mut attempts = 0;
+    let (high_lsn, seal) = loop {
+        let recovered = recover_from(store)?;
+        let seal = recovered.high_lsn + 1;
+        match store.append_batch(seal, &SEAL) {
+            Ok(()) => break (recovered.high_lsn, seal),
+            Err(error) if is_conflict(&error) && attempts < OPEN_SEAL_ATTEMPTS => {
+                attempts += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    match store.append_batch(GATE_KEY, &GATE) {
+        Ok(()) => {}
+        Err(error) if is_conflict(&error) => {}
+        Err(error) => return Err(error),
+    }
+    write_frontier(store, epoch, seal + 1)?;
+    Ok(high_lsn)
+}
+
 impl WalWriter {
     /// Local-disk WAL in `wal_dir`, group commit configured from the
     /// environment.

@@ -1729,6 +1729,9 @@ fn write_failure(
     error: &KoshaError,
     stage: WriteStage,
 ) -> WriteFailure {
+    if matches!(error, KoshaError::Fenced { .. }) {
+        return WriteFailure::Response(state.write_refusal(error));
+    }
     if let KoshaError::SegmentNotFound(segment) = error {
         if state.ingest_host.is_none() {
             if let Err(e) = state.refresh_write_manifest(ns) {
@@ -3142,10 +3145,27 @@ impl AppState {
     fn wire_self_ref(&mut self, weak: &Weak<AppState>) {
         self.self_ref = weak.clone();
         Self::install_doc_id_fetcher_weak(&self.indexer, weak.clone());
-        let weak = weak.clone();
+        let weak_deletes = weak.clone();
         self.indexer.set_deletes_loader(Arc::new(
-            move |ns: &NamespaceId, manifest: &mut kosha_core::Manifest| match weak.upgrade() {
+            move |ns: &NamespaceId, manifest: &mut kosha_core::Manifest| match weak_deletes
+                .upgrade()
+            {
                 Some(state) => state.hydrate_deletes(ns, manifest),
+                None => Err(KoshaError::Io(std::io::Error::other(
+                    "server shutting down",
+                ))),
+            },
+        ));
+        let weak_lease = weak.clone();
+        self.indexer.set_post_durable_lease_check(Arc::new(
+            move |ns: &NamespaceId| match weak_lease.upgrade() {
+                Some(state) => {
+                    if !state.writer_leases.enabled() || state.writer_leases.holds_live(ns) {
+                        Ok(())
+                    } else {
+                        state.owned_writer_token(ns, false).map(|_| ())
+                    }
+                }
                 None => Err(KoshaError::Io(std::io::Error::other(
                     "server shutting down",
                 ))),

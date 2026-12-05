@@ -553,6 +553,11 @@ pub struct LocalNamespace {
 pub type DeletesLoader =
     dyn Fn(&NamespaceId, &mut Manifest) -> Result<(), KoshaError> + Send + Sync;
 
+/// Invoked after a WAL write becomes durable and before it is applied to the
+/// memtable / acknowledged to the client (sharding v2 P2-4). Returning
+/// `Err(KoshaError::Fenced { .. })` refuses acknowledgement after lease loss.
+pub type PostDurableLeaseCheck = dyn Fn(&NamespaceId) -> Result<(), KoshaError> + Send + Sync;
+
 struct NamespaceHandle {
     /// Restored without its deletion data (#858): the first access loads
     /// it, through [`Indexer::set_deletes_loader`].
@@ -788,6 +793,7 @@ pub struct Indexer {
     /// when every segment is local (tests, tools, local storage).
     doc_id_fetcher: OnceLock<Arc<dyn DocIdFetcher>>,
     deletes_loader: Mutex<Option<Arc<DeletesLoader>>>,
+    post_durable_lease_check: Mutex<Option<Arc<PostDurableLeaseCheck>>>,
     deletes_loads: std::sync::atomic::AtomicU64,
 }
 
@@ -878,6 +884,7 @@ impl Indexer {
             observer: write_stats::ObserverSlot::default(),
             doc_id_fetcher: OnceLock::new(),
             deletes_loader: Mutex::new(None),
+            post_durable_lease_check: Mutex::new(None),
             deletes_loads: std::sync::atomic::AtomicU64::new(0),
         };
 
@@ -1131,6 +1138,13 @@ impl Indexer {
         *self.deletes_loader.lock().unwrap() = Some(loader);
     }
 
+    /// Install a lease verification hook executed after `wal.wait_durable`
+    /// returns and before the write is applied to memory or acknowledged
+    /// (sharding v2 P2-4).
+    pub fn set_post_durable_lease_check(&self, check: Arc<PostDurableLeaseCheck>) {
+        *self.post_durable_lease_check.lock().unwrap() = Some(check);
+    }
+
     /// Namespaces restored without their deletion data that no access has
     /// loaded yet.
     pub fn namespaces_with_deletes_unloaded(&self) -> usize {
@@ -1316,8 +1330,9 @@ impl Indexer {
                 .wal
                 .append_delete(namespace, deleted_ids.into_iter().collect())?;
             state.wal_sequence = state.wal_sequence.max(lsn);
-            state.manifest.wal_checkpoint = state.wal_sequence;
-            state.manifest.wal_origin = Some(self.wal.origin_for(namespace).to_owned());
+            let seq = state.wal_sequence;
+            let origin = self.wal.origin_for(namespace).to_owned();
+            state.manifest.record_wal_checkpoint(origin, seq);
         }
         for (segment, matching) in changes {
             if !matching.is_empty() {
@@ -2159,6 +2174,17 @@ impl Indexer {
         let appending = Instant::now();
         let durable = wal.wait_durable(lsn);
         self.observe_stage(&namespace, write_stats::WriteStage::WalAppend, appending);
+        // Sharding v2 P2-4: re-verify writer-lease ownership AFTER WAL
+        // durability and BEFORE applying to the memtable or acknowledging the
+        // write, so a pod that lost its lease during `wait_durable` never acks
+        // a write a successor cannot see.
+        let durable = durable.and_then(|_| {
+            let check = self.post_durable_lease_check.lock().unwrap().clone();
+            if let Some(check) = check {
+                check(&namespace)?;
+            }
+            Ok(())
+        });
         let mut state = loop {
             let state = handle
                 .applied
@@ -2482,8 +2508,7 @@ impl Indexer {
         state.wal_sequence = state.wal_sequence.max(sequence);
         // Other buffered records must remain recoverable after publication.
         if state.buffer.as_ref().is_none_or(|b| b.documents.is_empty()) {
-            state.manifest.wal_checkpoint = sequence;
-            state.manifest.wal_origin = Some(origin);
+            state.manifest.record_wal_checkpoint(origin, sequence);
         }
         state.known = true;
         Ok(count)
@@ -2673,11 +2698,7 @@ impl Indexer {
         Self::refuse_sharded_root(&handle, namespace)?;
         let applied = {
             let mut state = handle.state.lock().unwrap();
-            let checkpoint = if state.manifest.wal_origin.as_deref() == Some(wal_origin) {
-                state.manifest.wal_checkpoint
-            } else {
-                0
-            };
+            let checkpoint = state.manifest.wal_checkpoint_for(wal_origin);
             let mut count = 0usize;
             for (seq, record) in records {
                 if *seq <= checkpoint || &record.namespace != namespace {
@@ -2702,6 +2723,38 @@ impl Indexer {
             self.run_one_flush_pass_with_origin(namespace, &handle, Some(wal_origin))?;
         }
         Ok(applied)
+    }
+
+    /// Safe shard takeover WAL handoff (sharding v2 P2-4):
+    /// 1. Fence `old_store` (claim next epoch + conditional `SEAL` + frontier)
+    ///    so the outgoing pod cannot acknowledge further records in that stream.
+    /// 2. Read `namespace`'s tail strictly past `manifest.wal_checkpoint_for(old_origin)`.
+    /// 3. Replay and flush any uncheckpointed records under `old_origin`,
+    ///    advancing `manifest.wal_checkpoints[old_origin]` before this pod
+    ///    begins writing under its own WAL origin.
+    ///
+    /// Returns `Ok(Some((old_origin, max_lsn, replayed_records)))` if `old_store`
+    /// had an origin, or `Ok(None)` if `old_store` was never initialized.
+    pub fn handoff_replay_namespace(
+        &self,
+        old_store: Arc<dyn crate::wal::WalStore>,
+        namespace: &NamespaceId,
+    ) -> Result<Option<(String, u64, usize)>, KoshaError> {
+        crate::wal::fence_stream(old_store.as_ref())?;
+        let Some(reader) = crate::wal::WalReader::open(old_store)? else {
+            return Ok(None);
+        };
+        let old_origin = reader.origin().to_owned();
+        let after = self
+            .manifest_shared(namespace)
+            .map(|m| m.wal_checkpoint_for(&old_origin))
+            .unwrap_or(0);
+        let (max_lsn, records) = reader.read_namespace_tail(namespace, after)?;
+        let replayed = records.len();
+        if !records.is_empty() {
+            self.index_wal_records(namespace, &old_origin, &records)?;
+        }
+        Ok(Some((old_origin, max_lsn, replayed)))
     }
 
     /// Reclaim durable WAL files covered by a remote manifest commit published
@@ -2884,8 +2937,7 @@ impl Indexer {
             if recovery.is_some() {
                 let mut state = handle.state.lock().unwrap();
                 Self::commit_recovery(&mut state, recovery);
-                state.manifest.wal_checkpoint = checkpoint;
-                state.manifest.wal_origin = Some(origin);
+                state.manifest.record_wal_checkpoint(origin, checkpoint);
             }
             return Ok(());
         }
@@ -3015,8 +3067,7 @@ impl Indexer {
             state.flushing_ids.clear();
             state.flushing_docs.clear();
             state.tail_epoch += 1;
-            state.manifest.wal_checkpoint = state.manifest.wal_checkpoint.max(checkpoint);
-            state.manifest.wal_origin = Some(origin);
+            state.manifest.record_wal_checkpoint(origin, checkpoint);
             for (seg_id, docs, footer) in succeeded {
                 Self::remember_flushed_ids_in(&mut state, &seg_id, &docs);
                 state.known = true;
@@ -3149,8 +3200,10 @@ impl Indexer {
         // WAL reclamation waits for durable manifest publication.
         let _ = (wal_enabled, wal);
         state.tail_epoch += 1;
-        state.manifest.wal_checkpoint = state.wal_sequence;
-        state.manifest.wal_origin = Some(wal.origin().to_owned());
+        let seq = state.wal_sequence;
+        state
+            .manifest
+            .record_wal_checkpoint(wal.origin().to_owned(), seq);
 
         Self::remember_flushed_ids_in(state, &seg_id, &docs);
 
@@ -3801,15 +3854,15 @@ impl Indexer {
         // still lists, so a manifest refresh costs no footer I/O for
         // unchanged segments.
         manifest.carry_segment_footers_from(&state.manifest);
-        let checkpoint_applies = self.covers_own_wal(&namespace, &manifest);
-        self.wal.advance_past(&namespace, manifest.wal_checkpoint);
-        if checkpoint_applies {
+        let own_cp = self.own_wal_checkpoint(&namespace, &manifest);
+        let advance_to = own_cp.unwrap_or(manifest.wal_checkpoint);
+        self.wal.advance_past(&namespace, advance_to);
+        if let Some(cp) = own_cp {
             // Lets a later reclamation of another namespace delete group
             // files this namespace shares with it.
-            self.wal
-                .note_checkpoint(&namespace, manifest.wal_checkpoint);
+            self.wal.note_checkpoint(&namespace, cp);
         }
-        state.wal_sequence = state.wal_sequence.max(manifest.wal_checkpoint);
+        state.wal_sequence = state.wal_sequence.max(advance_to);
         let max_counter = manifest
             .segments
             .iter()
@@ -3826,8 +3879,8 @@ impl Indexer {
         }
         Self::set_id_index_aside(&mut state);
         let recovering = !state.recovered.is_empty();
-        if checkpoint_applies {
-            Self::forget_committed_in(&mut state, manifest.wal_checkpoint);
+        if let Some(cp) = own_cp {
+            Self::forget_committed_in(&mut state, cp);
         }
         if recovering {
             // Their documents and deletes are in the buffer: replayed from
@@ -4849,13 +4902,20 @@ impl Indexer {
         state.replay_required || !state.recovered_deletes.is_empty()
     }
 
-    /// Whether `manifest`'s `wal_checkpoint` counts this writer's own WAL
-    /// stream for `namespace`: stamped with its origin, or with none.
-    fn covers_own_wal(&self, namespace: &NamespaceId, manifest: &Manifest) -> bool {
-        manifest
-            .wal_origin
-            .as_deref()
-            .is_none_or(|origin| origin == self.wal.origin_for(namespace))
+    /// Checkpoint in `manifest` that applies to this writer's own WAL stream
+    /// for `namespace`, consulting `wal_checkpoints` as well as legacy
+    /// `(wal_origin, wal_checkpoint)` (sharding v2 P2-4).
+    fn own_wal_checkpoint(&self, namespace: &NamespaceId, manifest: &Manifest) -> Option<u64> {
+        if manifest.wal_origin.is_none() && manifest.wal_checkpoints.is_empty() {
+            return Some(manifest.wal_checkpoint);
+        }
+        let own = self.wal.origin_for(namespace);
+        if manifest.wal_origin.as_deref() == Some(own) || manifest.wal_checkpoints.contains_key(own)
+        {
+            Some(manifest.wal_checkpoint_for(own))
+        } else {
+            None
+        }
     }
 
     /// Forget every write a committed manifest covers through `checkpoint`
@@ -4928,17 +4988,17 @@ impl Indexer {
             state.manifest.deletion_vectors = manifest.deletion_vectors.clone();
             state.manifest.retired = manifest.retired.clone();
         }
-        let own_checkpoint = self.covers_own_wal(namespace, manifest);
-        if own_checkpoint {
+        let own_cp = self.own_wal_checkpoint(namespace, manifest);
+        if let Some(cp) = own_cp {
             // WAL records replayed at startup that this commit covers are
             // durable in segments now. Without this, a namespace that had
             // no manifest to restore kept them forever: it reported them
             // as pending (so the idle flusher re-flushed it every tick)
             // and refused to be dropped. Found by the #257 crash harness.
-            Self::forget_committed_in(&mut state, manifest.wal_checkpoint);
+            Self::forget_committed_in(&mut state, cp);
         }
         drop(state);
-        if self.wal_enabled && own_checkpoint {
+        if let Some(cp) = own_cp.filter(|_| self.wal_enabled) {
             // The manifest is committed: a reclamation failure (an S3
             // delete timing out) only leaves files a later publish of this
             // or another namespace reclaims, and recovery filters records
@@ -4947,11 +5007,11 @@ impl Indexer {
             // Crash-point seam (#257): the manifest is committed, the WAL
             // records it covers are not reclaimed yet.
             fail::fail_point!("wal.truncate.before");
-            if let Err(error) = self.wal.clear_through(namespace, manifest.wal_checkpoint) {
+            if let Err(error) = self.wal.clear_through(namespace, cp) {
                 eprintln!(
                     "WARN: WAL reclamation through {} for {} failed after a committed \
                      publish (retried on the next publish): {error}",
-                    manifest.wal_checkpoint, namespace.0
+                    cp, namespace.0
                 );
             }
         }
@@ -5237,14 +5297,31 @@ impl Indexer {
 
             let (wal_checkpoint, wal_origin) =
                 if state.manifest.wal_origin.as_deref() == Some(own_origin.as_str()) {
-                    let mut checkpoint = state.manifest.wal_checkpoint;
-                    if remote.wal_origin.as_deref() == Some(own_origin.as_str()) {
-                        checkpoint = checkpoint.max(remote.wal_checkpoint);
-                    }
+                    let checkpoint = state
+                        .manifest
+                        .wal_checkpoint_for(&own_origin)
+                        .max(remote.wal_checkpoint_for(&own_origin));
                     (checkpoint, Some(own_origin.clone()))
                 } else {
                     (remote.wal_checkpoint, remote.wal_origin.clone())
                 };
+            let mut merged_wal_checkpoints = state.manifest.wal_checkpoints.clone();
+            if let Some(o) = state.manifest.wal_origin.as_ref() {
+                if state.manifest.wal_checkpoint > 0 {
+                    let entry = merged_wal_checkpoints.entry(o.clone()).or_insert(0);
+                    *entry = (*entry).max(state.manifest.wal_checkpoint);
+                }
+            }
+            for (o, &lsn) in &remote.wal_checkpoints {
+                let entry = merged_wal_checkpoints.entry(o.clone()).or_insert(0);
+                *entry = (*entry).max(lsn);
+            }
+            if let Some(o) = remote.wal_origin.as_ref() {
+                if remote.wal_checkpoint > 0 {
+                    let entry = merged_wal_checkpoints.entry(o.clone()).or_insert(0);
+                    *entry = (*entry).max(remote.wal_checkpoint);
+                }
+            }
 
             let manifest = Manifest {
                 version: state.manifest.version.max(remote.version) + 1,
@@ -5253,6 +5330,7 @@ impl Indexer {
                 footer_crc32,
                 wal_checkpoint,
                 wal_origin,
+                wal_checkpoints: merged_wal_checkpoints,
                 tombstones: tombstones.clone(),
                 // Rebuilt from `tombstones` by `prepare_publication`.
                 deletion_vectors: Default::default(),
@@ -5284,14 +5362,14 @@ impl Indexer {
         };
 
         let mut manifest = manifest;
+        manifest.merge_wal_checkpoints(&state.manifest);
+        manifest.merge_wal_checkpoints(&remote);
         manifest.carry_segment_footers_from(&state.manifest);
         manifest.carry_segment_footers_from(&remote);
-        if remote.wal_origin.as_deref() == Some(own_origin.as_str()) {
-            self.wal.advance_past(namespace, remote.wal_checkpoint);
-            state.wal_sequence = state.wal_sequence.max(remote.wal_checkpoint);
-        }
-        if self.covers_own_wal(namespace, &remote) {
-            Self::forget_committed_in(&mut state, remote.wal_checkpoint);
+        if let Some(cp) = self.own_wal_checkpoint(namespace, &remote) {
+            self.wal.advance_past(namespace, cp);
+            state.wal_sequence = state.wal_sequence.max(cp);
+            Self::forget_committed_in(&mut state, cp);
         }
         let max_counter = manifest
             .segments
@@ -10878,6 +10956,230 @@ mod tests {
         live.sort();
         assert_eq!(live, ["a", "b"]);
         assert_eq!(idx.unindexed_usage(&ns).0, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_after_holder_crash_replays_wal_tail() {
+        use crate::object_wal::{MemoryObjectBackend, ObjectWalStore};
+
+        let backend = MemoryObjectBackend::new();
+        let store_a: Arc<dyn wal::WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(backend.clone()), "ingest-a").unwrap());
+        let store_b: Arc<dyn wal::WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(backend.clone()), "ingest-b").unwrap());
+        let dir =
+            std::env::temp_dir().join(format!("kosha-handoff-crash-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("acme/docs/_shard-0001".into());
+        let doc = |id: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", id)],
+        };
+
+        // Pod A writes and flushes batch 1, then writes batch 2 to its S3 WAL
+        // without flushing and crashes (never flushes batch 2).
+        let pod_a = Indexer::with_wal_store(dir.clone(), Arc::clone(&store_a))
+            .unwrap()
+            .with_flush_threshold(1000);
+        let origin_a = pod_a.wal_origin_for(&ns).to_owned();
+        pod_a
+            .index_documents(ns.clone(), vec![doc("batch1")])
+            .unwrap();
+        pod_a.flush_namespace(&ns).unwrap();
+        let m1 = pod_a.manifest(&ns).unwrap();
+        pod_a.acknowledge_manifest(&ns, &m1).unwrap();
+        pod_a
+            .index_documents(ns.clone(), vec![doc("batch2-unflushed")])
+            .unwrap();
+        pod_a.sync_wal_frontier().unwrap();
+
+        // Pod B takes over from m1, fences Pod A's WAL stream and replays
+        // Pod A's uncheckpointed tail under origin_a before writing batch 3
+        // under origin_b.
+        let pod_b = Indexer::with_wal_store(dir.clone(), Arc::clone(&store_b))
+            .unwrap()
+            .with_flush_threshold(1000);
+        let origin_b = pod_b.wal_origin_for(&ns).to_owned();
+        pod_b.restore_manifest(ns.clone(), m1);
+        let (replayed_origin, max_lsn, replayed_count) = pod_b
+            .handoff_replay_namespace(Arc::clone(&store_a), &ns)
+            .unwrap()
+            .expect("old WAL stream had an origin");
+        assert_eq!(replayed_origin, origin_a);
+        assert_eq!(replayed_count, 1);
+        assert!(max_lsn > 0);
+
+        // Pod A's old WAL writer is now fenced and cannot commit new writes.
+        let stale_write = pod_a.index_documents(ns.clone(), vec![doc("stale-from-a")]);
+        assert!(
+            stale_write.is_err(),
+            "old WAL stream must be fenced after handoff: {stale_write:?}"
+        );
+
+        // Pod B accepts batch 3 under its own WAL origin and flushes.
+        pod_b
+            .index_documents(ns.clone(), vec![doc("batch3-from-b")])
+            .unwrap();
+        pod_b.flush_namespace(&ns).unwrap();
+        let final_manifest = pod_b.manifest(&ns).unwrap();
+        assert_eq!(final_manifest.wal_checkpoint_for(&origin_a), max_lsn);
+        assert!(final_manifest.wal_checkpoint_for(&origin_b) > 0);
+        assert!(final_manifest.wal_checkpoints.contains_key(&origin_a));
+        assert!(final_manifest.wal_checkpoints.contains_key(&origin_b));
+
+        let mut live: Vec<_> = live_records(&dir, &ns, &final_manifest)
+            .into_iter()
+            .map(|r| r.doc_id.0)
+            .collect();
+        live.sort();
+        assert_eq!(live, ["batch1", "batch2-unflushed", "batch3-from-b"]);
+        drop(pod_a);
+        drop(pod_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ack_after_takeover_is_refused() {
+        use crate::object_wal::{MemoryObjectBackend, ObjectWalStore};
+
+        let backend = MemoryObjectBackend::new();
+        let store: Arc<dyn wal::WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(backend.clone()), "ingest-a").unwrap());
+        let dir = std::env::temp_dir().join(format!("kosha-ack-refused-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("acme/docs/_shard-0002".into());
+        let idx = Indexer::with_wal_store(dir.clone(), store)
+            .unwrap()
+            .with_flush_threshold(1000);
+        // Simulate losing the writer lease while `wal.wait_durable` was in flight.
+        let lease_lost = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let lease_lost_hook = Arc::clone(&lease_lost);
+        idx.set_post_durable_lease_check(Arc::new(move |namespace| {
+            if lease_lost_hook.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(KoshaError::Fenced {
+                    namespace: namespace.clone(),
+                    token: 1,
+                    current: 2,
+                })
+            } else {
+                Ok(())
+            }
+        }));
+
+        let err = idx
+            .index_documents_deferred(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId("lost-ack".into()),
+                    fields: vec![Field::text("text", "must not ack")],
+                }],
+            )
+            .expect_err("write must be refused after post-durable lease takeover");
+        assert!(
+            matches!(err, KoshaError::Fenced { .. }),
+            "expected Fenced error, got {err:?}"
+        );
+        assert_eq!(
+            idx.pending_doc_count(&ns),
+            0,
+            "refused write must not be applied into the local memtable"
+        );
+        drop(idx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shard_returning_to_old_pod_replays_nothing_stale() {
+        use crate::object_wal::{MemoryObjectBackend, ObjectWalStore};
+
+        let backend = MemoryObjectBackend::new();
+        let store_a: Arc<dyn wal::WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(backend.clone()), "ingest-a").unwrap());
+        let store_b: Arc<dyn wal::WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(backend.clone()), "ingest-b").unwrap());
+        let dir = std::env::temp_dir().join(format!("kosha-aba-handoff-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("acme/docs/_shard-0003".into());
+        let doc = |id: &str, text: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", text)],
+        };
+
+        // 1. Shard lives on Pod A: write doc1 & doc2, flush, commit manifest m1
+        //    (deliberately do NOT clear Pod A's WAL objects, simulating retained
+        //    WAL files on S3).
+        let pod_a = Indexer::with_wal_store(dir.clone(), Arc::clone(&store_a))
+            .unwrap()
+            .with_flush_threshold(1000);
+        let origin_a = pod_a.wal_origin_for(&ns).to_owned();
+        pod_a
+            .index_documents(
+                ns.clone(),
+                vec![doc("d1", "delete me"), doc("d2", "keep me")],
+            )
+            .unwrap();
+        pod_a.flush_namespace(&ns).unwrap();
+        pod_a.sync_wal_frontier().unwrap();
+        let m1 = pod_a.manifest(&ns).unwrap();
+        let cp_a = m1.wal_checkpoint_for(&origin_a);
+        assert!(cp_a > 0);
+        drop(pod_a);
+
+        // 2. Shard moves to Pod B: Pod B deletes d1 and writes d3, flushing m2
+        //    (manifest.wal_origin is now origin_b, while wal_checkpoints retains
+        //    origin_a -> cp_a!).
+        let pod_b = Indexer::with_wal_store(dir.clone(), Arc::clone(&store_b))
+            .unwrap()
+            .with_flush_threshold(1000);
+        let origin_b = pod_b.wal_origin_for(&ns).to_owned();
+        pod_b.restore_manifest(ns.clone(), m1);
+        pod_b
+            .handoff_replay_namespace(Arc::clone(&store_a), &ns)
+            .unwrap();
+        let cur_manifest = pod_b.manifest(&ns).unwrap();
+        let delete_filter: kosha_core::FilterClause = serde_json::from_value(
+            serde_json::json!({"contains_tokens": {"field": "text", "text": "delete"}}),
+        )
+        .unwrap();
+        pod_b
+            .delete_by_query(&ns, &cur_manifest, &delete_filter)
+            .unwrap();
+        pod_b
+            .index_documents(ns.clone(), vec![doc("d3", "added on b")])
+            .unwrap();
+        pod_b.flush_namespace(&ns).unwrap();
+        pod_b.sync_wal_frontier().unwrap();
+        let m2 = pod_b.manifest(&ns).unwrap();
+        assert_eq!(m2.wal_origin.as_deref(), Some(origin_b.as_str()));
+        assert_eq!(m2.wal_checkpoint_for(&origin_a), cp_a);
+        drop(pod_b);
+
+        // 3. Shard returns to Pod A (reopening Pod A's retained WAL stream!):
+        //    restoring m2 must respect `wal_checkpoints[origin_a] == cp_a` and
+        //    replay NOTHING stale from Pod A's old WAL — d1 stays deleted!
+        let pod_a_reopened = Indexer::with_wal_store(dir.clone(), Arc::clone(&store_a))
+            .unwrap()
+            .with_flush_threshold(1000);
+        pod_a_reopened.restore_manifest(ns.clone(), m2.clone());
+        assert_eq!(
+            pod_a_reopened.pending_doc_count(&ns),
+            0,
+            "returning shard must forget already-checkpointed records of origin_a"
+        );
+        let (_, _, replayed_from_a) = pod_a_reopened
+            .handoff_replay_namespace(Arc::clone(&store_a), &ns)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            replayed_from_a, 0,
+            "nothing stale should be replayed from Pod A's old WAL"
+        );
+        let m3 = pod_a_reopened.manifest(&ns).unwrap();
+        let mut live: Vec<_> = live_records(&dir, &ns, &m3)
+            .into_iter()
+            .map(|r| r.doc_id.0)
+            .collect();
+        live.sort();
+        assert_eq!(live, ["d2", "d3"], "d1 must remain deleted after A->B->A");
+        drop(pod_a_reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -147,6 +147,7 @@ pub fn merge_shard_manifests(root: &Manifest, shards: &[Option<Arc<Manifest>>]) 
         branch: None,
         min_reader_version: root.min_reader_version,
         shard_manifest_versions: HashMap::new(),
+        ..Default::default()
     };
     for (index, shard) in shards.iter().enumerate() {
         let Some(shard) = shard else { continue };
