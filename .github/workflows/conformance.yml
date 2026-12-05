@@ -18,7 +18,7 @@ on:
 jobs:
   conformance:
     name: BM25 + filters
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

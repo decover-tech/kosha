@@ -36,7 +36,7 @@ env:
 jobs:
   relevance-script-tests:
     name: relevance scripts unit tests
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -47,7 +47,7 @@ jobs:
 
   relevance-compare:
     name: relevance merge-base vs head, comment on PR
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

@@ -135,7 +135,7 @@ jobs:
     name: SDK conformance (python + ts + go + rust, live)
     needs: changes
     if: needs.changes.outputs.live == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     timeout-minutes: 30
     env:
       COMPOSE: >-
