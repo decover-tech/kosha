@@ -7,7 +7,7 @@
 //! the same posting forever, adding an empty posting per pass; on the 10M
 //! MS MARCO build one segment never sealed.
 
-use kosha_vector_spfresh::{ClusterIndex, ClusterIndexConfig};
+use kosha_vector_spfresh::{mean_vector, ClusterIndex, ClusterIndexConfig, PostingSnapshot};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -161,4 +161,190 @@ fn build_terminates_across_a_seed_sweep() {
         let live: usize = index.snapshot().iter().map(|p| p.entries.len()).sum();
         assert_eq!(live, n, "seed {seed}");
     }
+}
+
+/// Prod regression: >99% identical placeholder vectors `[1, 0, …, 0]` mixed with
+/// `1 <= k < min_posting_size` real vectors used to cause `rebalance()` to
+/// thrash for all 16 rounds — merging the `k` real vectors into a placeholder
+/// posting tilted its centroid, Reassign evacuated all placeholders into a
+/// neighbor (snowballing them into oversized clumps), leaving the target still
+/// undersized so the loop chain-reacted across every posting.
+#[test]
+fn build_with_placeholders_and_few_real_vectors_stays_balanced_and_searchable() {
+    let dim = 64;
+    let total = 4_000usize;
+    let mut placeholder = vec![0.0f32; dim];
+    placeholder[0] = 1.0;
+
+    for real_count in [1usize, 3, 12, 15, 16] {
+        let mut r = Rng(0xBAD5_EED0 + real_count as u64);
+        let mut vectors: Vec<(u32, Vec<f32>)> = Vec::with_capacity(total);
+        let mut reals: Vec<(u32, Vec<f32>)> = Vec::with_capacity(real_count);
+        for i in 0..total {
+            if i < real_count {
+                let mut raw: Vec<f32> = (0..dim).map(|_| r.f()).collect();
+                raw[0] = 0.0; // orthogonal to placeholder
+                let v = unit(raw);
+                reals.push((i as u32, v.clone()));
+                vectors.push((i as u32, v));
+            } else {
+                vectors.push((i as u32, placeholder.clone()));
+            }
+        }
+        // Interleave deterministically so real vectors land across bisection leaves.
+        for i in (1..vectors.len()).rev() {
+            let j = r.below(i as u64 + 1) as usize;
+            vectors.swap(i, j);
+        }
+
+        let cfg = ClusterIndexConfig::new(dim);
+        let max_cap = cfg.max_posting_size;
+        let index = within(
+            30,
+            &format!("build with {real_count} real vectors"),
+            move || ClusterIndex::build(&vectors, cfg).unwrap(),
+        );
+
+        let snap = index.snapshot();
+        let live: usize = snap.iter().map(|p| p.entries.len()).sum();
+        assert_eq!(live, total, "real_count={real_count}");
+        assert!(
+            snap.iter().all(|p| !p.entries.is_empty()),
+            "real_count={real_count}: empty posting survived"
+        );
+        // Must not snowball placeholder postings into oversized clumps.
+        let max_size = snap.iter().map(|p| p.entries.len()).max().unwrap_or(0);
+        assert!(
+            max_size <= max_cap,
+            "real_count={real_count}: max posting size {max_size} exceeded cap {max_cap}"
+        );
+        // Every real vector must remain searchable with its own re-centered
+        // centroid (recall would collapse if the unmergeable posting kept a
+        // placeholder-skewed centroid).
+        for (id, q) in &reals {
+            let top = index.search(q, 1).unwrap();
+            assert_eq!(
+                top.first().map(|(found, _)| *found),
+                Some(*id),
+                "real_count={real_count}: real vector {id} not top-1"
+            );
+        }
+    }
+}
+
+/// Same placeholder + `< min_posting_size` real-vector failure on the LIRE
+/// compaction path (`from_postings` + `rebalance`): must converge in a handful
+/// of splits/merges without snowballing placeholder postings or leaving any
+/// oversized posting.
+#[test]
+fn rebalance_after_compaction_with_placeholders_and_few_real_vectors_does_not_thrash() {
+    let dim = 64;
+    let cfg = ClusterIndexConfig::new(dim);
+    let mut placeholder = vec![0.0f32; dim];
+    placeholder[0] = 1.0;
+
+    let mut r = Rng(0xC049_AC71);
+    let real_count = 12usize; // < min_posting_size (16)
+    let mut reals: Vec<(u32, Vec<f32>)> = Vec::with_capacity(real_count);
+    for i in 0..real_count {
+        let mut raw: Vec<f32> = (0..dim).map(|_| r.f()).collect();
+        raw[0] = 0.0;
+        reals.push((i as u32, unit(raw)));
+    }
+    let real_centroid = mean_vector(reals.iter().map(|(_, v)| v.as_slice()), dim);
+
+    let mut snapshots = Vec::new();
+    snapshots.push(PostingSnapshot {
+        centroid: real_centroid,
+        entries: reals.clone(),
+        radius: 0.0,
+    });
+    // 40 placeholder postings of 200 each (oversized, simulating post-absorb).
+    let mut next_id = real_count as u32;
+    for _ in 0..40 {
+        let mut entries = Vec::with_capacity(200);
+        for _ in 0..200 {
+            entries.push((next_id, placeholder.clone()));
+            next_id += 1;
+        }
+        snapshots.push(PostingSnapshot {
+            centroid: placeholder.clone(),
+            entries,
+            radius: 0.0,
+        });
+    }
+
+    let mut index = ClusterIndex::from_postings(snapshots, cfg.clone()).unwrap();
+    let stats = index.rebalance();
+    // 40 postings of 200 need ~40 splits (1 per oversized posting) plus at
+    // most a couple after the single rejected merge — never hundreds.
+    assert!(
+        stats.postings_merged <= 4,
+        "unexpected merge thrashing: {stats:?}"
+    );
+    assert!(
+        stats.postings_split <= 80,
+        "unexpected split thrashing: {stats:?}"
+    );
+    assert_eq!(stats.postings_left_oversized, 0, "{stats:?}");
+    assert_eq!(stats.postings_left_undersized, 1, "{stats:?}");
+
+    for (id, q) in &reals {
+        let top = index.search(q, 1).unwrap();
+        assert_eq!(top.first().map(|(found, _)| *found), Some(*id));
+    }
+}
+
+/// Guarding against unmergeable ping-pong must not stop legitimate chains of
+/// small postings from combining until they reach `min_posting_size`.
+#[test]
+fn rebalance_still_combines_multiple_small_real_postings() {
+    let dim = 16;
+    let cfg = ClusterIndexConfig::new(dim); // min_posting_size = 16
+    let mut r = Rng(0x511A_1100);
+    let base: Vec<f32> = unit((0..dim).map(|_| r.f()).collect());
+    let mut snapshots = Vec::new();
+    let mut next_id = 0u32;
+    // Four undersized postings of 6 nearby vectors each (total 24 >= 16), plus
+    // a normal posting far away so `active > 1` throughout.
+    for _ in 0..4 {
+        let mut entries = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let v = unit(base.iter().map(|x| x + 0.05 * r.f()).collect());
+            entries.push((next_id, v));
+            next_id += 1;
+        }
+        let centroid = mean_vector(entries.iter().map(|(_, v)| v.as_slice()), dim);
+        snapshots.push(PostingSnapshot {
+            centroid,
+            entries,
+            radius: 0.0,
+        });
+    }
+    let far_base: Vec<f32> = base.iter().map(|x| -x).collect();
+    let mut far_entries = Vec::with_capacity(40);
+    for _ in 0..40 {
+        let v = unit(far_base.iter().map(|x| x + 0.05 * r.f()).collect());
+        far_entries.push((next_id, v));
+        next_id += 1;
+    }
+    let far_centroid = mean_vector(far_entries.iter().map(|(_, v)| v.as_slice()), dim);
+    snapshots.push(PostingSnapshot {
+        centroid: far_centroid,
+        entries: far_entries,
+        radius: 0.0,
+    });
+
+    let mut index = ClusterIndex::from_postings(snapshots, cfg.clone()).unwrap();
+    let stats = index.rebalance();
+    assert_eq!(stats.postings_left_undersized, 0, "{stats:?}");
+    assert_eq!(stats.postings_left_oversized, 0, "{stats:?}");
+    assert!(
+        index
+            .posting_sizes()
+            .into_iter()
+            .all(|s| s >= cfg.min_posting_size && s <= cfg.max_posting_size),
+        "sizes: {:?}",
+        index.posting_sizes()
+    );
 }
