@@ -19,9 +19,7 @@ use std::time::Duration;
 
 use kosha_core::{KoshaError, NamespaceId};
 
-fn control_plane_error(e: sqlx::Error) -> KoshaError {
-    KoshaError::ControlPlane(e.to_string())
-}
+use crate::postgres::control_plane_error;
 
 /// Take the lease when there is no row, the row expired, or `holder`
 /// already holds it. A takeover by a different holder sets the token to

@@ -453,6 +453,10 @@ fn org_error(e: &OrgError) -> http::Response {
             eprintln!("ERROR: console: control plane: {m}");
             return error(500, "control plane error");
         }
+        OrgError::Unavailable(m) => {
+            eprintln!("WARN: console: control plane unavailable: {m}");
+            return error(503, "control plane unavailable; try again");
+        }
     };
     error(status, &e.to_string())
 }
@@ -918,7 +922,7 @@ impl Ctx<'_> {
                     }),
                 ))
             }
-            Err(LoginError::Store(m)) => return Err(org_error(&OrgError::Store(m))),
+            Err(LoginError::Store(e)) => return Err(org_error(&e)),
         };
         self.open_session(&user, "password")
     }
@@ -1815,7 +1819,7 @@ impl Ctx<'_> {
 /// detail is logged, not put in a URL.
 fn public_message(e: &OrgError) -> String {
     match e {
-        OrgError::Store(m) => {
+        OrgError::Store(m) | OrgError::Unavailable(m) => {
             eprintln!("ERROR: console: control plane: {m}");
             "sign-in failed; try again".into()
         }

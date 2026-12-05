@@ -301,14 +301,14 @@ fn execute(action: Action, actor: &str) -> String {
                 store.upsert_db_key(issued.record.clone());
                 json_ok(&issued_json(&issued))
             }
-            Err(e) => api_error(ErrorCode::Internal, &format!("failed to create key: {e}")),
+            Err(e) => crate::server_error("failed to create key", &e),
         },
         Action::List { tenant_id } => match pg.list_api_keys(tenant_id.as_deref()) {
             Ok(keys) => {
                 let keys: Vec<_> = keys.iter().map(|k| record_json(k, now)).collect();
                 json_ok(&serde_json::json!({ "api_keys": keys }))
             }
-            Err(e) => api_error(ErrorCode::Internal, &format!("failed to list keys: {e}")),
+            Err(e) => crate::server_error("failed to list keys", &e),
         },
         Action::Revoke { key_hash } => match pg.revoke_api_key_as(&key_hash, None, actor) {
             Ok(true) => {
@@ -316,7 +316,7 @@ fn execute(action: Action, actor: &str) -> String {
                 json_ok(&serde_json::json!({ "revoked": true, "key_id": key_hash }))
             }
             Ok(false) => api_error(ErrorCode::NotFound, "no active API key with that id"),
-            Err(e) => api_error(ErrorCode::Internal, &format!("failed to revoke key: {e}")),
+            Err(e) => crate::server_error("failed to revoke key", &e),
         },
         Action::Rotate {
             key_hash,
@@ -339,7 +339,7 @@ fn execute(action: Action, actor: &str) -> String {
                 json_ok(&value)
             }
             Ok(None) => api_error(ErrorCode::NotFound, "no active API key with that id"),
-            Err(e) => api_error(ErrorCode::Internal, &format!("failed to rotate key: {e}")),
+            Err(e) => crate::server_error("failed to rotate key", &e),
         },
         Action::ScrubPlaintext => match pg.scrub_plaintext_api_keys() {
             Ok(scrubbed) => {

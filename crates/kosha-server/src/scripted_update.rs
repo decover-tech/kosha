@@ -384,12 +384,7 @@ fn apply_update_target(
             .usage
             .as_ref()
             .map_or(0, |_| crate::usage::documents_vector_dimensions(&documents));
-        // A script replayed after it took effect applies twice; merging
-        // the same `doc` again changes nothing.
-        let mode = crate::WriteMode {
-            skip_backpressure: false,
-            replay_safe: script.is_none(),
-        };
+        let mode = update_mode(script.is_some());
         let n = crate::write_into_target(state, root, target, documents, false, mode)?;
         state.metrics.record_indexed(n as u64);
         if let Some(meter) = state.usage.as_ref() {
@@ -496,20 +491,14 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                         &params,
                     )
                 });
-                let mut combined = Vec::with_capacity(request.ids.len());
-                let mut err = None;
-                for res in per_shard {
-                    match res {
-                        Ok(items) => combined.extend(items),
-                        Err(e) => {
-                            err.get_or_insert(e);
-                        }
-                    }
-                }
-                match err {
-                    Some(e) => Err(e),
-                    None => Ok(combined),
-                }
+                let mode = update_mode(script_source.is_some());
+                let applied = |items: &Vec<(usize, UpdateItem)>| {
+                    items
+                        .iter()
+                        .any(|(_, item)| matches!(item.status, "updated" | "created"))
+                };
+                crate::combine_shard_responses(per_shard, applied, mode)
+                    .map(|per_shard| per_shard.into_iter().flatten().collect())
             }
         };
 
@@ -529,6 +518,15 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
         not_found: count("not_found"),
         results,
     })
+}
+
+/// The [`crate::WriteMode`] of an update: a script replayed after it took
+/// effect applies twice; merging the same `doc` again changes nothing.
+fn update_mode(scripted: bool) -> crate::WriteMode {
+    crate::WriteMode {
+        skip_backpressure: false,
+        replay_safe: !scripted,
+    }
 }
 
 /// `POST /v1/namespaces/{ns}/update`.

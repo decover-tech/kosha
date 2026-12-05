@@ -60,6 +60,9 @@ pub(super) enum Fault {
     /// A PUT that stores the object and then answers with an S3 error:
     /// a put that landed although its answer says otherwise.
     StoredThen(&'static str, &'static str),
+    /// A GET answered with `200`, a 1 MiB `content-length` and 16 bytes
+    /// of body, then nothing for a minute: a body that stalled.
+    StallBody,
 }
 
 /// `(method, key substring, fault, answers left)`.
@@ -363,6 +366,18 @@ fn serve_one(
         // Dropped unread: the client sees the connection close or reset.
         // An error ends a kept-alive connection too.
         Some(Fault::Reset) => return Err(std::io::ErrorKind::ConnectionReset.into()),
+        Some(Fault::StallBody) => {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\
+                 content-type: application/octet-stream\r\nconnection: {connection}\r\n\r\n",
+                1 << 20
+            )?;
+            stream.write_all(&[0u8; 16])?;
+            stream.flush()?;
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            return Err(std::io::ErrorKind::ConnectionReset.into());
+        }
         Some(fault @ (Fault::Status(status, code) | Fault::StoredThen(status, code))) => {
             if method == "PUT" || method == "POST" {
                 let body = read_body(stream, reader, &headers)?;
