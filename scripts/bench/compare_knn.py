@@ -48,8 +48,12 @@ LATENCIES = [
     ("open all segments", ("open_ms",), 0.40, 0.3),
 ]
 POSTINGS_LIMIT = 0.10
+RECALL_DROP_LIMIT = 0.005
+SHARDED_P90_RATIO_LIMIT = 1.30
 POSTINGS_PATH = ("warm_knn_scan", "postings_per_query")
 DIGEST_PATH = ("warm_knn_phases", "topk_digest")
+RECALL_PATH = ("knn_recall",)
+BM25_PARITY_PATH = ("bm25_top10_identical",)
 
 
 def load(path: Path) -> Optional[dict]:
@@ -192,15 +196,101 @@ def render(
     return "\n".join(lines)
 
 
+def compare_sharding_parity(base: List[dict], head: List[dict]) -> List[dict]:
+    """Optional sharding parity checks (P0-3): kNN recall drop <= 0.005, BM25 top-10 parity, p90 <= 1.3x."""
+    rows = []
+    b_rec, h_rec = first(base, RECALL_PATH), first(head, RECALL_PATH)
+    if h_rec is not None:
+        ref = 1.0 if b_rec is None else float(b_rec)
+        drop = ref - float(h_rec)
+        rows.append(
+            {
+                "name": "kNN recall",
+                "base": ref,
+                "head": float(h_rec),
+                "frac": -drop,
+                "limit": RECALL_DROP_LIMIT,
+                "failed": drop > RECALL_DROP_LIMIT,
+                "fmt": lambda v: "–" if v is None else f"{v:.4f}",
+                "tails": [],
+            }
+        )
+    bm25_ok = first(head, BM25_PARITY_PATH)
+    if bm25_ok is not None:
+        rows.append(
+            {
+                "name": "BM25 top-10 parity",
+                "base": 1.0,
+                "head": 1.0 if bm25_ok else 0.0,
+                "frac": 0.0 if bm25_ok else -1.0,
+                "limit": 0.0,
+                "failed": not bool(bm25_ok),
+                "fmt": lambda v: "pass" if v and v >= 0.5 else "FAIL",
+                "tails": [],
+            }
+        )
+    b_p90, h_p90 = best(base, ("warm_ms", "knn"), "p90"), best(head, ("warm_ms", "knn"), "p90")
+    if b_p90 is not None and h_p90 is not None and b_p90 > 0:
+        frac = pct(b_p90, h_p90)
+        rows.append(
+            {
+                "name": "warm kNN p90 (sharded gate)",
+                "base": b_p90,
+                "head": h_p90,
+                "frac": frac,
+                "limit": SHARDED_P90_RATIO_LIMIT - 1.0,
+                "failed": frac is not None and (h_p90 / b_p90) > SHARDED_P90_RATIO_LIMIT,
+                "fmt": ms,
+                "tails": [],
+            }
+        )
+    return rows
+
+
+def self_test() -> int:
+    b = [{"warm_ms": {"knn": {"p50": 1.0, "p90": 2.0, "p99": 3.0}}, "knn_recall": 0.990}]
+    h_ok = [
+        {
+            "warm_ms": {"knn": {"p50": 1.1, "p90": 2.5, "p99": 3.5}},
+            "knn_recall": 0.986,
+            "bm25_top10_identical": True,
+        }
+    ]
+    h_bad = [
+        {
+            "warm_ms": {"knn": {"p50": 1.1, "p90": 3.0, "p99": 4.0}},
+            "knn_recall": 0.980,
+            "bm25_top10_identical": False,
+        }
+    ]
+    ok_rows = compare_sharding_parity(b, h_ok)
+    assert all(not r["failed"] for r in ok_rows), ok_rows
+    bad_rows = compare_sharding_parity(b, h_bad)
+    assert all(r["failed"] for r in bad_rows), bad_rows
+    print("compare_knn self-test ok")
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--base", type=Path, action="append", default=[])
-    ap.add_argument("--head", type=Path, action="append", default=[], required=True)
+    ap.add_argument("--head", type=Path, action="append", default=[])
     ap.add_argument("--base-sha", default="base")
     ap.add_argument("--head-sha", default="head")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--accept", action="store_true", help="report, but exit 0")
+    ap.add_argument(
+        "--sharding-gate",
+        action="store_true",
+        help="also enforce sharding v2 parity gate (kNN recall drop <=0.005, BM25 top-10, p90 <=1.3x)",
+    )
+    ap.add_argument("--self-test", action="store_true", help="verify parity gate math and exit")
     args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if not args.head:
+        print("error: --head is required", file=sys.stderr)
+        return 2
 
     head = [r for r in map(load, args.head) if r is not None]
     if not head:
@@ -211,6 +301,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("warning: corpus differs between base and head; not gating", file=sys.stderr)
         base = []
     rows = compare(base, head) if base else compare([], head)
+    if args.sharding_gate:
+        rows += compare_sharding_parity(base, head)
     text = render(
         rows, base, head, base_sha=args.base_sha, head_sha=args.head_sha, accepted=args.accept
     )
