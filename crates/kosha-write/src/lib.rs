@@ -530,6 +530,11 @@ struct NamespaceHandle {
     /// Taken before `state`, never while holding it; it takes no other
     /// namespace lock.
     id_index_build: Mutex<()>,
+    /// One [`Indexer::prepare_append`] at a time per namespace: the first
+    /// writes after a restart share one id index build and one vector
+    /// dimension scan instead of each starting their own. Taken before any
+    /// other namespace lock, and never by anything else.
+    append_prep: Mutex<()>,
 }
 
 /// Makes the files [`kosha_segment::segment_doc_ids`] reads
@@ -912,6 +917,7 @@ impl Indexer {
                     flush_done: Condvar::new(),
                     vector_dims: Mutex::new(None),
                     id_index_build: Mutex::new(()),
+                    append_prep: Mutex::new(()),
                 })
             })
             .clone()
@@ -1619,7 +1625,7 @@ impl Indexer {
         // before every write (a compaction output in full each time).
         let mut guard = handle.vector_dims.lock().unwrap();
         if guard.is_none() {
-            *guard = Some(self.known_vector_dims(namespace, handle));
+            *guard = Some(self.known_vector_dims(namespace, handle).0);
         }
         if vectors.is_empty() {
             return Ok(());
@@ -1661,14 +1667,17 @@ impl Indexer {
     /// Vector field dimensions already in the namespace: from the footers
     /// of its segments (those written since #204 list their columns, and
     /// every segment lists its late-interaction fields) and from documents
-    /// still in the write buffer.
+    /// still in the write buffer. Also returns how many segments' footers
+    /// could not be read (neither cached in the manifest nor readable from
+    /// a local `footer.json`): their dimensions are missing from the map.
     fn known_vector_dims(
         &self,
         namespace: &NamespaceId,
         handle: &NamespaceHandle,
-    ) -> HashMap<VectorDimKey, usize> {
+    ) -> (HashMap<VectorDimKey, usize>, usize) {
         let state = handle.state.lock().unwrap().clone();
         let mut dims = HashMap::new();
+        let mut unread = 0usize;
         for entry in &state.manifest.segments {
             // The manifest's cached footer when it has one; else the local
             // footer.json, wherever the segment lives (a branch's inherited
@@ -1686,7 +1695,10 @@ impl Indexer {
                             local = footer;
                             &local
                         }
-                        Err(_) => continue,
+                        Err(_) => {
+                            unread += 1;
+                            continue;
+                        }
                     }
                 }
             };
@@ -1714,7 +1726,102 @@ impl Indexer {
                 _ => {}
             }
         }
-        dims
+        (dims, unread)
+    }
+
+    /// Make an append to `namespace` acceptable without its segments being
+    /// local ([`Self::append_ready`]), as far as that is possible, and say
+    /// whether it now is.
+    ///
+    /// A pod that restarted holds neither the namespace's id index nor its
+    /// vector dimensions until a write builds them, and the write path
+    /// learns both only after the caller decided whether to make every
+    /// segment local first: so without this the first write after every
+    /// restart downloaded the whole namespace (#785's gate). Here the id
+    /// index is built (or caught up) through the installed
+    /// [`DocIdFetcher`], which fetches only each segment's id files
+    /// ([`kosha_segment::DOC_ID_FILES`]), and the vector dimensions are
+    /// learned from the segments' footers (the manifest's cached copy, or
+    /// `footer.json`, fetched the same way when it is not local).
+    ///
+    /// A WAL recovery still waiting to delete the flushed copies of the ids
+    /// it replayed needs nothing else (it resolves them through the id
+    /// index), so it is resolved here too, with the flush the next write
+    /// would have run.
+    ///
+    /// Returns `false`, leaving the caller to make the segments local, when
+    /// no fetcher is installed, the namespace is unknown, or a segment's
+    /// footer stayed unreadable. Concurrent callers for one namespace share
+    /// one preparation: the others wait for it, then find the namespace
+    /// ready.
+    pub fn prepare_append(&self, namespace: &NamespaceId) -> Result<bool, KoshaError> {
+        if self.append_ready(namespace) {
+            return Ok(true);
+        }
+        let Some(fetcher) = self.doc_id_fetcher.get() else {
+            return Ok(false);
+        };
+        let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
+            return Ok(false);
+        };
+        let _prep = handle.append_prep.lock().unwrap();
+        if self.append_ready(namespace) {
+            return Ok(true);
+        }
+        if !handle.state.lock().unwrap().known {
+            return Ok(false);
+        }
+        let started = Instant::now();
+        self.ensure_id_index(namespace, &handle)?;
+        if handle.vector_dims.lock().unwrap().is_none() {
+            // The id index build fetched the footers of the segments it
+            // read; a segment it already covered may still lack one.
+            let footerless: Vec<PathBuf> = {
+                let state = handle.state.lock().unwrap();
+                state
+                    .manifest
+                    .segments
+                    .iter()
+                    .filter(|entry| state.manifest.segment_footer(&entry.segment_id).is_none())
+                    .map(|entry| {
+                        state
+                            .manifest
+                            .segment_dir(&self.data_dir, namespace, &entry.segment_id)
+                    })
+                    .filter(|dir| !dir.join("footer.json").is_file())
+                    .collect()
+            };
+            if !footerless.is_empty() {
+                fetcher.fetch_doc_ids(namespace, &footerless)?;
+            }
+            let mut guard = handle.vector_dims.lock().unwrap();
+            if guard.is_none() {
+                let (dims, unread) = self.known_vector_dims(namespace, &handle);
+                if unread > 0 {
+                    eprintln!(
+                        "WARN: namespace {}: {unread} segment footer(s) unreadable; the write \
+                         falls back to making its segments local",
+                        namespace.0
+                    );
+                    return Ok(false);
+                }
+                *guard = Some(dims);
+            }
+        }
+        if self.needs_recovery_hydration(namespace) {
+            // A WAL replay still has to delete the flushed copies of the
+            // ids it brought back. That reads only the id index, built
+            // above: resolve it with the flush the next write would run.
+            self.flush_namespace(namespace)?;
+        }
+        let ready = self.append_ready(namespace);
+        eprintln!(
+            "namespace {}: prepared for appends from id files and footers in {} ms (ready: \
+             {ready})",
+            namespace.0,
+            started.elapsed().as_millis()
+        );
+        Ok(ready)
     }
 
     /// Index documents into a namespace (OpenSearch `index` semantics).
@@ -2534,9 +2641,12 @@ impl Indexer {
             _recovery_compact = Some(handle.compact.lock().unwrap());
             _mutation = handle.mutation.lock().unwrap();
         }
-        if _recovery_compact.is_some() && handle.state.lock().unwrap().buffered_upserts_pending {
-            // Phase 1 resolves the buffered upserts against the id index
-            // under the state lock: bring it up to date before, without it.
+        if _recovery_compact.is_some() {
+            // Phase 1 resolves the buffered upserts, and the recovery the
+            // ids a WAL replay brought back, against the id index under the
+            // state lock: bring it up to date before, without it (through
+            // the installed fetcher, so a recovery reads the id files of
+            // segments that are not local rather than failing on them).
             self.ensure_id_index(namespace, handle)?;
         }
         let recovery = self.prepare_recovery(namespace, handle)?;
@@ -9611,6 +9721,209 @@ mod tests {
         assert_eq!(ids, ["a", "b", "c", "d", "e"]);
         let _ = std::fs::remove_dir_all(ingest_dir);
         let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    /// The first writes after a restart (#785's gate): a writer that
+    /// restored a namespace whose segments are not local becomes append
+    /// ready from the segments' id files and footers alone, fetched once
+    /// for all of the concurrent first writes. The vector dimensions are
+    /// learned from the fetched footers (a mismatched vector is still
+    /// rejected), and an upsert of an id that lives in a segment that is
+    /// not local deletes that copy.
+    #[test]
+    fn a_restarted_writer_prepares_appends_from_id_files_once() {
+        let origin_dir = rebase_dir("prep-origin");
+        let restarted_dir = rebase_dir("prep-restarted");
+        let ns = NamespaceId("ns".into());
+        let origin = Indexer::new(origin_dir.clone());
+        let vdoc = |id: &str, v: f32| Document {
+            id: doc_id(id),
+            fields: vec![
+                Field::keyword("id", id),
+                Field::vector("emb", vec![v, 1.0, 0.5]),
+            ],
+        };
+        for batch in [["a", "b"], ["c", "d"]] {
+            origin
+                .index_documents(ns.clone(), batch.iter().map(|id| vdoc(id, 1.0)).collect())
+                .unwrap();
+            origin.flush_namespace(&ns).unwrap();
+        }
+        // What the control store holds: no cached footers.
+        let base: Manifest =
+            serde_json::from_str(&serde_json::to_string(&commit(&origin, &ns)).unwrap()).unwrap();
+        assert!(base.segment_footers.is_empty());
+        let segment_of_a = origin
+            .existing_ids(&ns, &[doc_id("a")])
+            .map(|_| {
+                base.segments
+                    .iter()
+                    .find(|entry| {
+                        kosha_segment::segment_doc_ids(&base.segment_dir(
+                            &origin_dir,
+                            &ns,
+                            &entry.segment_id,
+                        ))
+                        .unwrap()
+                        .iter()
+                        .any(|(id, _)| &**id == "a")
+                    })
+                    .unwrap()
+                    .segment_id
+                    .clone()
+            })
+            .unwrap();
+
+        // The restarted writer: nothing of the namespace is local.
+        let restarted = Arc::new(Indexer::new(restarted_dir.clone()));
+        restarted.restore_manifest(ns.clone(), base.clone());
+        let fetcher = Arc::new(CopyIdFiles {
+            from: origin_dir.clone(),
+            to: restarted_dir.clone(),
+            calls: Mutex::default(),
+            // Hold the first fetch open so every first write overlaps it.
+            on_fetch: Mutex::new(Some(Box::new(|| {
+                std::thread::sleep(Duration::from_millis(200))
+            }))),
+        });
+        restarted.set_doc_id_fetcher(fetcher.clone());
+        assert!(!restarted.append_ready(&ns));
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let ready: Vec<bool> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let (restarted, ns, barrier) =
+                        (Arc::clone(&restarted), ns.clone(), Arc::clone(&barrier));
+                    scope.spawn(move || {
+                        barrier.wait();
+                        restarted.prepare_append(&ns).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(ready, [true; 4]);
+        assert!(restarted.append_ready(&ns));
+        let calls = fetcher.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "one preparation for every first write: {calls:?}"
+        );
+        assert_eq!(calls[0].len(), base.segments.len());
+        for entry in &base.segments {
+            let dir = base.segment_dir(&restarted_dir, &ns, &entry.segment_id);
+            let mut files: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            files.sort();
+            assert_eq!(files, ["doc_store.offsets", "footer.json"]);
+        }
+
+        // The dimensions came from the footers: a 2-d "emb" is refused.
+        let wrong = restarted.index_documents(
+            ns.clone(),
+            vec![Document {
+                id: doc_id("x"),
+                fields: vec![Field::vector("emb", vec![1.0, 2.0])],
+            }],
+        );
+        assert!(
+            matches!(wrong, Err(KoshaError::InvalidQuery(_))),
+            "{wrong:?}"
+        );
+
+        // Upsert "a" (its copy is in a segment that is not local) plus a
+        // new id, then flush: one live "a", in the new segment.
+        restarted
+            .index_documents(ns.clone(), vec![vdoc("a", 2.0), vdoc("e", 2.0)])
+            .unwrap();
+        restarted.flush_namespace(&ns).unwrap();
+        let snapshot = restarted.publication_snapshot(&ns).unwrap().1;
+        let live = live_ids_from_id_files(&restarted_dir, &ns, &snapshot);
+        let ids: Vec<&str> = live.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c", "d", "e"]);
+        let a_copy = &live.iter().find(|(_, id)| id == "a").unwrap().0;
+        assert_ne!(a_copy, &segment_of_a, "the old copy of \"a\" was deleted");
+        assert!(snapshot.tombstones.contains_key(&segment_of_a));
+        assert_eq!(fetcher.calls.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(origin_dir);
+        let _ = std::fs::remove_dir_all(restarted_dir);
+    }
+
+    /// A restart with WAL records past the published checkpoint: the
+    /// replayed upsert must delete the flushed copy of its id before the
+    /// namespace takes appends. That needs only the id index, so
+    /// [`Indexer::prepare_append`] resolves it from the id files of
+    /// segments that are not local instead of leaving the caller to make
+    /// them all local.
+    #[test]
+    fn prepare_append_resolves_a_wal_recovery_from_id_files() {
+        let origin_dir = rebase_dir("prep-wal-origin");
+        let restarted_dir = rebase_dir("prep-wal-restarted");
+        let ns = NamespaceId("ns".into());
+        let origin = Indexer::new(origin_dir.clone());
+        write_docs(&origin, &ns, &["a", "b"]);
+        write_docs(&origin, &ns, &["c", "d"]);
+        let base: Manifest =
+            serde_json::from_str(&serde_json::to_string(&commit(&origin, &ns)).unwrap()).unwrap();
+        // Acknowledged after the checkpoint, never flushed: an upsert of
+        // "a" and a new id.
+        origin
+            .wal
+            .append(
+                &ns,
+                &[
+                    Document {
+                        id: doc_id("a"),
+                        fields: vec![Field::keyword("id", "a2")],
+                    },
+                    Document {
+                        id: doc_id("z"),
+                        fields: vec![Field::keyword("id", "z")],
+                    },
+                ],
+            )
+            .unwrap();
+
+        // The restarted writer keeps its WAL, not the segments.
+        copy_dir(&origin_dir.join("_wal"), &restarted_dir.join("_wal"));
+        let restarted = Indexer::new(restarted_dir.clone());
+        restarted.restore_manifest(ns.clone(), base.clone());
+        assert!(restarted.needs_recovery_hydration(&ns));
+        let fetcher = Arc::new(CopyIdFiles {
+            from: origin_dir.clone(),
+            to: restarted_dir.clone(),
+            calls: Mutex::default(),
+            on_fetch: Mutex::default(),
+        });
+        restarted.set_doc_id_fetcher(fetcher.clone());
+
+        assert!(restarted.prepare_append(&ns).unwrap());
+        assert!(!restarted.needs_recovery_hydration(&ns));
+        assert!(restarted.append_ready(&ns));
+        for entry in &base.segments {
+            let dir = base.segment_dir(&restarted_dir, &ns, &entry.segment_id);
+            let mut files: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            files.sort();
+            assert_eq!(files, ["doc_store.offsets", "footer.json"]);
+        }
+        let snapshot = restarted.publication_snapshot(&ns).unwrap().1;
+        let live = live_ids_from_id_files(&restarted_dir, &ns, &snapshot);
+        let ids: Vec<&str> = live.iter().map(|(_, id)| id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c", "d", "z"]);
+        let a_copy = &live.iter().find(|(_, id)| id == "a").unwrap().0;
+        assert!(
+            !base.segments.iter().any(|e| &e.segment_id == a_copy),
+            "the replayed \"a\" replaced the flushed one"
+        );
+        let _ = std::fs::remove_dir_all(origin_dir);
+        let _ = std::fs::remove_dir_all(restarted_dir);
     }
 
     /// A compaction that publishes while a write is catching its id index

@@ -306,3 +306,170 @@ fn a_segment_without_an_id_file_is_fetched_whole() {
     );
     let _ = fs::remove_dir_all(writer_dir);
 }
+
+fn search_ids(state: &AppState, ns: &str, text: &str) -> Vec<String> {
+    let body = serde_json::json!({
+        "namespace": ns,
+        "query_text": text,
+        "max_results": 200,
+        "no_cache": true,
+    });
+    let response = handle_search_post(body.to_string().as_bytes(), state);
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{response}");
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    let mut ids: Vec<String> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["doc_id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn tagged_docs(prefix: &str, range: std::ops::Range<u32>, extra: &str) -> Vec<Document> {
+    range
+        .map(|i| Document {
+            id: DocumentId(format!("{prefix}-{i}")),
+            fields: vec![
+                Field::text("text", format!("{prefix} tok{i} body {extra}")),
+                Field::vector("emb", vec![i as f32, 1.0, 0.5, 0.25]),
+            ],
+        })
+        .collect()
+}
+
+/// The first writes after an ingest restart. The pod restored a namespace
+/// whose segments live in the bucket only (its disk cache did not keep
+/// them), and the write path used to make every one of them local, vectors
+/// included, before the write could build the id index it needed: on a
+/// namespace larger than the disk cache no write completed. Now the first
+/// writes, run concurrently, share one preparation that fetches only each
+/// segment's id files and footer; an upsert of an id that lives in a
+/// segment that is not local still deletes that copy, and searches see
+/// exactly one copy of every id.
+#[test]
+fn first_writes_after_a_restart_fetch_only_id_files_once() {
+    const SEGMENTS: u32 = 3;
+    const PER_SEGMENT: u32 = 20;
+    let ns_name = format!("{NS}-restart");
+    let ns = NamespaceId(ns_name.clone());
+
+    // The segments the pod wrote and published before it restarted.
+    let writer_dir = temp_dir("id-restart-writer");
+    let writer = kosha_write::Indexer::new(writer_dir.clone());
+    for s in 0..SEGMENTS {
+        writer
+            .index_documents(
+                ns.clone(),
+                tagged_docs("old", s * PER_SEGMENT..(s + 1) * PER_SEGMENT, "original"),
+            )
+            .unwrap();
+        writer.flush_namespace(&ns).unwrap();
+    }
+    // As the control store holds it: no cached footers.
+    let base: kosha_core::Manifest =
+        serde_json::from_str(&serde_json::to_string(&commit(&writer, &ns)).unwrap()).unwrap();
+    assert_eq!(base.segments.len(), SEGMENTS as usize);
+    assert!(base.segment_footers.is_empty());
+    let bucket = temp_dir("id-restart-bucket");
+    copy_dir(&writer_dir.join(&ns.0), &bucket.join(&ns.0));
+    let s3 = FakeS3::start(bucket.clone());
+
+    // The restarted pod: the manifest restored, nothing of it local.
+    let ingest = Arc::new(cold_node(&s3, &ns_name, base.clone()));
+    ingest.install_doc_id_fetcher();
+    ingest
+        .controller
+        .lock()
+        .unwrap()
+        .compare_and_swap_manifest(&ns, 0, base.clone())
+        .unwrap();
+    {
+        let mut synced = ingest.synced_segments.lock().unwrap();
+        for entry in &base.segments {
+            synced.insert(synced_key(&base, &ns, &entry.segment_id));
+        }
+    }
+    assert!(!ingest.indexer.append_ready(&ns));
+    // Every request takes a while, so the concurrent first writes overlap.
+    *s3.latency.lock().unwrap() = Duration::from_millis(50);
+
+    // Concurrent first writes: one upserts "old-7" (its only copy is in a
+    // segment that is not local) and adds a new id; the others add ids.
+    let barrier = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..3u32)
+            .map(|w| {
+                let (ingest, ns, barrier) = (Arc::clone(&ingest), ns.clone(), &barrier);
+                scope.spawn(move || {
+                    let mut batch = tagged_docs(&format!("new{w}"), 0..1, "fresh");
+                    if w == 0 {
+                        batch.extend(tagged_docs("old", 7..8, "replaced"));
+                    }
+                    let expected = batch.len();
+                    barrier.wait();
+                    assert_eq!(index_into(&ingest, &ns, batch).unwrap(), expected);
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+    assert!(ingest.indexer.append_ready(&ns));
+    *s3.latency.lock().unwrap() = Duration::ZERO;
+
+    // Only id files and footers were fetched, each once: one preparation.
+    let gets = s3.gets.lock().unwrap().clone();
+    let mut names: Vec<&str> = gets.iter().map(|k| k.rsplit('/').next().unwrap()).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(
+        names,
+        ["_COMMIT", "doc_store.offsets", "footer.json"],
+        "{gets:?}"
+    );
+    // (`_COMMIT` is absent from this bucket, so its GET is retried.)
+    for file in kosha_segment::DOC_ID_FILES {
+        assert_eq!(
+            gets_of(&s3, file).len(),
+            SEGMENTS as usize,
+            "{file} fetched more than once per segment: {gets:?}"
+        );
+    }
+    // No segment directory holds more than its id files and footer (and
+    // the deletion vector the upsert's publication wrote, not fetched).
+    for entry in &base.segments {
+        let dir = base.segment_dir(&ingest.data_dir, &ns, &entry.segment_id);
+        for file in fs::read_dir(&dir).unwrap().flatten() {
+            let name = file.file_name().to_string_lossy().into_owned();
+            assert!(
+                ["doc_store.offsets", "footer.json", "_COMMIT"].contains(&name.as_str())
+                    || name.starts_with("deletes-"),
+                "{} was made local: {name}",
+                entry.segment_id.0
+            );
+        }
+    }
+    // The upsert deleted the old copy by position.
+    let snapshot = ingest.indexer.publication_snapshot(&ns).unwrap().1;
+    let tombstoned: usize = snapshot.tombstones.values().map(HashSet::len).sum();
+    assert_eq!(tombstoned, 1, "{:?}", snapshot.tombstones);
+
+    // Searches (which hydrate what they score) see one copy of each id:
+    // the replacement of "old-7", not the original.
+    assert_eq!(search_ids(&ingest, &ns_name, "tok7"), ["old-7"]);
+    assert_eq!(search_ids(&ingest, &ns_name, "replaced"), ["old-7"]);
+    let original = search_ids(&ingest, &ns_name, "original");
+    assert_eq!(original.len(), (SEGMENTS * PER_SEGMENT - 1) as usize);
+    assert!(!original.contains(&"old-7".to_string()));
+    let mut expected: Vec<String> = (0..SEGMENTS * PER_SEGMENT)
+        .map(|i| format!("old-{i}"))
+        .chain((0..3).map(|w| format!("new{w}-0")))
+        .collect();
+    expected.sort();
+    assert_eq!(search_ids(&ingest, &ns_name, "body"), expected);
+    let _ = fs::remove_dir_all(writer_dir);
+}
