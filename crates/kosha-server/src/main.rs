@@ -233,8 +233,8 @@ struct AppState {
     /// earlier passes, so discovery fetches only new objects (see
     /// [`kosha_write::wal::DiscoveryCache`]).
     wal_discovery: kosha_write::wal::DiscoveryCache,
-    /// Writer leases the `indexer` WAL consumer holds or keeps between
-    /// passes ([`wal_indexer::IndexerLeases`]).
+    /// Writer leases the `indexer` WAL consumer's running passes hold
+    /// ([`wal_indexer::IndexerLeases`]).
     wal_index_leases: wal_indexer::IndexerLeases,
     /// Aggregated WARN for WAL-indexer failures: a namespace whose tail
     /// cannot be indexed (e.g. a malformed record) fails again every poll.
@@ -4740,20 +4740,19 @@ impl AppState {
             self.note_committed_objects(ns, &remote);
             // A remote compaction that removed a segment carrying this
             // writer's unpublished deletes: the rebase re-applies them by
-            // id to the compaction output, which it reads from local disk.
-            let reads = self.indexer.rebase_reads(ns, &remote);
-            if !reads.is_empty() {
-                let paths: Vec<PathBuf> = reads
-                    .iter()
-                    .map(|segment| remote.segment_dir(&self.data_dir, ns, segment))
-                    .collect();
+            // id to the compaction output, reading the document ids of the
+            // removed and the added segments. Only their id files are
+            // fetched: a writer that took the namespace over from id files
+            // (#832) never had the removed segments' other files.
+            let paths = self.indexer.rebase_reads(ns, &remote);
+            if !paths.is_empty() {
                 // A segment still missing makes the rebase abort with a
                 // retryable conflict, as before.
-                let outcome = self.ensure_segments_local(&paths, true);
+                let outcome = self.ensure_doc_ids_local(&paths);
                 if !outcome.missing.is_empty() {
                     eprintln!(
-                        "WARN: manifest rebase of namespace {}: could not hydrate {} of {} \
-                         remote segment(s)",
+                        "WARN: manifest rebase of namespace {}: could not fetch the ids of {} of \
+                         {} segment(s)",
                         ns.0,
                         outcome.missing.len(),
                         paths.len()

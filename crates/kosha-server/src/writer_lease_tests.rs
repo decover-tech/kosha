@@ -2132,255 +2132,6 @@ fn wired(state: AppState) -> Arc<AppState> {
     })
 }
 
-/// Split mode on one WAL stream and one S3 bucket, as deployed: an ingest
-/// pod and two indexer pods, wired as `main` wires them.
-#[cfg(feature = "s3")]
-struct SplitIndexers {
-    shared: Arc<Mutex<kosha_control::Controller>>,
-    s3: crate::doc_store_fallback_tests::FakeS3,
-    ingest: Arc<AppState>,
-    a: Arc<AppState>,
-    a_store: LeasedStore,
-    b: Arc<AppState>,
-}
-
-#[cfg(feature = "s3")]
-impl SplitIndexers {
-    fn new(name: &str, ttl: Duration) -> Self {
-        use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
-        let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
-        let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
-            kosha_write::object_wal::ObjectWalStore::new(
-                Arc::new(kosha_write::object_wal::MemoryObjectBackend::new()),
-                "ingest-0",
-            )
-            .unwrap(),
-        );
-        let s3 = FakeS3::start(temp_dir(name));
-        let pod = |role, writes: bool| {
-            let (wal_store, reader) = if writes {
-                (Some(Arc::clone(&wal)), None)
-            } else {
-                (None, Some(Arc::clone(&wal)))
-            };
-            let (state, store) = wal_state(&shared, role, wal_store, reader, ttl);
-            (s3.attach(state), store)
-        };
-        let ingest = wired(pod(role::Role::Ingest, true).0);
-        let (a, a_store) = pod(role::Role::Indexer, false);
-        let b = wired(pod(role::Role::Indexer, false).0);
-        Self {
-            shared: Arc::clone(&shared),
-            s3,
-            ingest,
-            a: wired(a),
-            a_store,
-            b,
-        }
-    }
-}
-
-#[cfg(feature = "s3")]
-fn write_to(state: &AppState, namespace: &str, ids: &[&str]) -> String {
-    let documents: Vec<serde_json::Value> = ids
-        .iter()
-        .map(|id| {
-            serde_json::json!({"id": id, "fields": [
-                {"name": "title", "field_type": "Text", "value": format!("doc {id}")}
-            ]})
-        })
-        .collect();
-    call(
-        state,
-        &format!("POST /v1/namespaces/{namespace}/documents"),
-        serde_json::json!({ "documents": documents }),
-    )
-}
-
-/// Lease affinity (P5 fix F): an indexer keeps a namespace's writer lease
-/// after a pass that indexed records, so the namespace's next pass runs on
-/// the same pod while ingest keeps writing (before, every pass released
-/// it and the namespace moved to whichever indexer polled first, which
-/// rebuilt its id index there). The first tick that finds the namespace
-/// idle releases it, and another indexer then takes it at once.
-#[cfg(feature = "s3")]
-#[test]
-fn wal_indexer_keeps_the_lease_while_the_namespace_has_pending_work() {
-    let SplitIndexers {
-        shared,
-        ingest,
-        a,
-        b,
-        s3: _s3,
-        ..
-    } = SplitIndexers::new("affinity-pending", Duration::from_secs(30));
-
-    assert_eq!(status(&write(&ingest, &["a1"])), 200);
-    assert_eq!(split_tick(&ingest, &a).indexed_records, 1);
-    assert_eq!(a.wal_index_leases.kept(), vec![ns()]);
-    assert!(a.writer_leases.holds_live(&ns()));
-
-    // Ingest keeps writing: the namespace stays with A, B skips it.
-    for round in 0..3 {
-        let id = format!("a{}", round + 2);
-        assert_eq!(status(&write(&ingest, &[id.as_str()])), 200);
-        let skipped = split_tick(&ingest, &b);
-        assert_eq!(
-            (skipped.skipped_leased, skipped.indexed_records),
-            (1, 0),
-            "round {round}: B took a namespace A kept"
-        );
-        let indexed = split_tick(&ingest, &a);
-        assert_eq!((indexed.indexed_records, indexed.errors), (1, 0));
-    }
-    assert_eq!(committed_docs(&shared), 4);
-    assert_eq!(
-        shared.lock().unwrap().writer_lease_token(&ns()),
-        Some(1),
-        "one lease for every pass: the namespace never moved"
-    );
-
-    // Nothing pending: A's next tick releases it.
-    let idle = split_tick(&ingest, &a);
-    assert_eq!(idle, wal_indexer::WalIndexTickReport::default());
-    assert!(a.wal_index_leases.kept().is_empty());
-    assert!(!a.writer_leases.holds_live(&ns()));
-
-    // B takes the next write at once (no TTL wait) and keeps it in turn.
-    assert_eq!(status(&write(&ingest, &["b1"])), 200);
-    let taken = split_tick(&ingest, &b);
-    assert_eq!(
-        (taken.indexed_records, taken.skipped_leased, taken.errors),
-        (1, 0, 0)
-    );
-    assert_eq!(committed_docs(&shared), 5);
-    assert_eq!(b.wal_index_leases.kept(), vec![ns()]);
-}
-
-/// Fairness: a pod keeps at most `KOSHA_WAL_INDEXER_CONCURRENCY` (default
-/// 4) namespaces between passes, as many as it indexes at once. The rest
-/// are released after their pass, so another indexer takes them on its
-/// next tick instead of waiting behind this pod.
-#[cfg(feature = "s3")]
-#[test]
-fn wal_indexer_keeps_at_most_its_concurrency_in_namespaces() {
-    let SplitIndexers {
-        shared,
-        ingest,
-        a,
-        b,
-        s3: _s3,
-        ..
-    } = SplitIndexers::new("affinity-cap", Duration::from_secs(30));
-    let names = ["n0", "n1", "n2", "n3", "n4", "n5"];
-    for name in names {
-        assert_eq!(status(&write_to(&ingest, name, &["x"])), 200);
-    }
-    let first = split_tick(&ingest, &a);
-    assert_eq!((first.indexed_namespaces, first.errors), (6, 0));
-    let kept = a.wal_index_leases.kept();
-    assert_eq!(kept.len(), 4, "kept {kept:?}");
-
-    // All six get more writes: B indexes the two A did not keep.
-    for name in names {
-        assert_eq!(status(&write_to(&ingest, name, &["y"])), 200);
-    }
-    let other = split_tick(&ingest, &b);
-    assert_eq!(
-        (other.indexed_namespaces, other.skipped_leased, other.errors),
-        (2, 4, 0)
-    );
-    for name in names {
-        let namespace = NamespaceId(format!("acme/{name}"));
-        assert_eq!(
-            b.wal_index_leases.kept().contains(&namespace),
-            !kept.contains(&namespace),
-            "{name}"
-        );
-    }
-    let second = split_tick(&ingest, &a);
-    assert_eq!((second.indexed_namespaces, second.errors), (4, 0));
-    for name in names {
-        let namespace = NamespaceId(format!("acme/{name}"));
-        let manifest = shared
-            .lock()
-            .unwrap()
-            .manifest(&namespace)
-            .cloned()
-            .unwrap();
-        assert_eq!(live_docs(&manifest), 2, "{name}");
-    }
-}
-
-/// A kept lease taken over by another holder before this pod's next
-/// publication (a renewal it missed while paused) fences that pass exactly
-/// as a lease taken for one pass was fenced before: nothing is published
-/// under the stale token, the namespace is no longer kept, and once the
-/// other holder lets go an indexer commits every acknowledged write.
-#[cfg(feature = "s3")]
-#[test]
-fn a_kept_lease_taken_over_before_the_next_publication_fences_that_pass() {
-    let SplitIndexers {
-        shared,
-        ingest,
-        a,
-        a_store,
-        b,
-        s3: _s3,
-    } = SplitIndexers::new("affinity-fenced", Duration::from_secs(30));
-
-    assert_eq!(status(&write(&ingest, &["a1"])), 200);
-    assert_eq!(split_tick(&ingest, &a).indexed_records, 1);
-    assert_eq!(a.wal_index_leases.kept(), vec![ns()]);
-    let version = committed(&shared).version;
-
-    assert_eq!(status(&write(&ingest, &["a2"])), 200);
-    *a_store.takeover_before_next_cas.lock().unwrap() =
-        Some((a.writer_leases.holder().to_string(), "intruder".to_string()));
-    let fenced = split_tick(&ingest, &a);
-    assert_eq!((fenced.fenced, fenced.indexed_records), (1, 0));
-    assert_eq!(committed(&shared).version, version, "nothing published");
-    assert!(a.wal_index_leases.kept().is_empty());
-
-    let token = shared.lock().unwrap().writer_lease_token(&ns()).unwrap();
-    shared
-        .lock()
-        .unwrap()
-        .release_writer_lease(&ns(), "intruder", token);
-    let recovered = split_tick(&ingest, &b);
-    assert_eq!((recovered.indexed_namespaces, recovered.errors), (1, 0));
-    assert_eq!(committed_docs(&shared), 2);
-}
-
-/// A pod that dies holding kept leases (no release, no renewal) holds the
-/// namespaces only until the TTL: another indexer takes them then and
-/// commits what was acknowledged, as with a pod killed mid-pass.
-#[cfg(feature = "s3")]
-#[test]
-fn kept_leases_of_a_dead_indexer_lapse_after_the_ttl() {
-    let ttl = Duration::from_millis(400);
-    let SplitIndexers {
-        shared,
-        ingest,
-        a,
-        b,
-        s3: _s3,
-        ..
-    } = SplitIndexers::new("affinity-ttl", ttl);
-
-    assert_eq!(status(&write(&ingest, &["a1"])), 200);
-    assert_eq!(split_tick(&ingest, &a).indexed_records, 1);
-    assert_eq!(a.wal_index_leases.kept(), vec![ns()]);
-    // A dies here.
-    assert_eq!(status(&write(&ingest, &["a2"])), 200);
-    assert_eq!(split_tick(&ingest, &b).skipped_leased, 1);
-    std::thread::sleep(ttl + Duration::from_millis(100));
-    let taken = split_tick(&ingest, &b);
-    assert_eq!((taken.indexed_records, taken.errors), (1, 0));
-    assert_eq!(committed_docs(&shared), 2);
-    assert_eq!(shared.lock().unwrap().writer_lease_token(&ns()), Some(2));
-}
-
 /// What a WAL-indexer takeover committed, for comparing two ways of
 /// taking a namespace over.
 #[cfg(feature = "s3")]
@@ -2466,9 +2217,11 @@ fn take_over_after_another_indexer(name: &str, fetch_id_files: bool) -> (Takeove
     };
     post(docs(&["a", "b", "c", "d", "e", "f"], "first"));
     assert_eq!(split_tick(&ingest, &a).indexed_records, 1);
-    // Idle: A lets the namespace go.
-    split_tick(&ingest, &a);
-    assert!(a.wal_index_leases.kept().is_empty());
+    assert_eq!(
+        a.wal_index_leases.in_pass(),
+        0,
+        "a finished pass is forgotten"
+    );
     let a_segment = committed(&shared).segments[0].segment_id.0.clone();
     ingest.run_manifest_refresh_tick();
 
@@ -2579,27 +2332,26 @@ fn wal_indexer_takeover_reads_id_files_only_and_commits_the_same_as_hydrating() 
     );
 }
 
-/// A WAL-indexer thread that unwinds (a pass panicked) releases every lease
-/// it held, kept ones included: the renewer would otherwise keep them alive
-/// for the life of the process with nothing indexing those namespaces.
+/// A WAL-indexer thread that unwinds (a pass panicked) releases the leases
+/// its running passes held: before, the renewer kept such a lease alive for
+/// the life of the process, so no other indexer could take the namespace.
 #[test]
 fn an_unwinding_wal_indexer_releases_its_leases() {
     let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
     let (a, _) = state(&shared, role::Role::Indexer, true);
     let (b, _) = state(&shared, role::Role::Indexer, true);
-    let kept = NamespaceId("acme/kept".into());
-    let in_pass = NamespaceId("acme/in-pass".into());
-    for namespace in [&kept, &in_pass] {
+    let first = NamespaceId("acme/first".into());
+    let second = NamespaceId("acme/second".into());
+    for namespace in [&first, &second] {
         a.writer_leases.token(namespace, &a.controller).unwrap();
+        a.wal_index_leases.hold_for_test(namespace);
     }
-    wal_indexer::IndexerLeases::hold_for_test(&a.wal_index_leases, &kept, true);
-    wal_indexer::IndexerLeases::hold_for_test(&a.wal_index_leases, &in_pass, false);
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _guard = wal_indexer::ReleaseOnPanic(&a);
         panic!("a pass panicked");
     }));
     assert!(unwound.is_err());
-    for namespace in [&kept, &in_pass] {
+    for namespace in [&first, &second] {
         assert!(
             b.writer_leases.token(namespace, &b.controller).is_ok(),
             "{} still held",
@@ -2609,7 +2361,7 @@ fn an_unwinding_wal_indexer_releases_its_leases() {
     // Without a panic the guard releases nothing.
     let other = NamespaceId("acme/other".into());
     a.writer_leases.token(&other, &a.controller).unwrap();
-    wal_indexer::IndexerLeases::hold_for_test(&a.wal_index_leases, &other, true);
+    a.wal_index_leases.hold_for_test(&other);
     drop(wal_indexer::ReleaseOnPanic(&a));
     assert!(b.writer_leases.token(&other, &b.controller).is_err());
 }
