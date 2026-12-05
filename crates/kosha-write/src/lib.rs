@@ -2196,6 +2196,12 @@ impl Indexer {
         let _ = self.doc_id_fetcher.set(fetcher);
     }
 
+    /// Whether an id index build fetches the id files of segments that are
+    /// not local ([`Self::set_doc_id_fetcher`]), rather than failing on them.
+    pub fn fetches_doc_ids(&self) -> bool {
+        self.doc_id_fetcher.get().is_some()
+    }
+
     fn observe_stage(
         &self,
         namespace: &NamespaceId,

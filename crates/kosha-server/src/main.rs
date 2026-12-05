@@ -229,6 +229,16 @@ struct AppState {
     /// `wal_indexing == WalIndexingMode::Indexer` (#254, Phase V.2). Never
     /// opened as a `WalWriter`.
     wal_reader_stores: Vec<Arc<dyn kosha_write::wal::WalStore>>,
+    /// What the `indexer` WAL consumer learned about each WAL object on
+    /// earlier passes, so discovery fetches only new objects (see
+    /// [`kosha_write::wal::DiscoveryCache`]).
+    wal_discovery: kosha_write::wal::DiscoveryCache,
+    /// Writer leases the `indexer` WAL consumer holds or keeps between
+    /// passes ([`wal_indexer::IndexerLeases`]).
+    wal_index_leases: wal_indexer::IndexerLeases,
+    /// Aggregated WARN for WAL-indexer failures: a namespace whose tail
+    /// cannot be indexed (e.g. a malformed record) fails again every poll.
+    wal_index_failures: publish_lag::ThrottledWarn,
     /// Poll interval for the `indexer` WAL consumer (`KOSHA_INDEXER_WAL_POLL_MS`).
     indexer_wal_poll: Duration,
     namespace_centroids_enabled: bool,
@@ -2963,6 +2973,11 @@ impl AppState {
             compaction_on_ingest,
             wal_indexing,
             wal_reader_stores,
+            wal_discovery: kosha_write::wal::DiscoveryCache::default(),
+            wal_index_leases: wal_indexer::IndexerLeases::default(),
+            wal_index_failures: publish_lag::ThrottledWarn::new(
+                "WAL indexer failure(s) (WAL scans or namespaces that could not be indexed)",
+            ),
             indexer_wal_poll,
             namespace_centroids_enabled: kosha_segment::namespace_centroids::enabled(),
             // `None` when `KOSHA_ADMIN_BOOTSTRAP_KEY` switches it off (#346).
