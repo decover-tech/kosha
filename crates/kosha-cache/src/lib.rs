@@ -3717,7 +3717,14 @@ mod tests {
                 let counted = cache.total_size();
                 let mut files = Vec::new();
                 collect_files(&dir, &mut files);
-                let on_disk: u64 = files.iter().map(|(_, len)| len).sum();
+                // A file renamed into the tombstone during the walk can be
+                // seen in both directories; file names are unique here.
+                let on_disk: u64 = files
+                    .iter()
+                    .map(|(path, len)| (path.file_name().unwrap().to_owned(), *len))
+                    .collect::<HashMap<_, _>>()
+                    .values()
+                    .sum();
                 assert!(
                     counted >= on_disk,
                     "counted {counted} bytes with {on_disk} still on disk"
