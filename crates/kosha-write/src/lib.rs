@@ -788,6 +788,11 @@ pub struct Indexer {
     /// the common case) on the cheap single-writer path instead of paying
     /// thread-spawn overhead for work too small to benefit from it.
     min_docs_per_flush_writer: usize,
+    /// Segment builds running at once across every namespace of this
+    /// process, on top of each namespace's `writer_slots`
+    /// ([`Self::with_max_concurrent_segment_builds`]). `None`: no bound
+    /// beyond the per-namespace one.
+    segment_builds: Option<WriterSlots>,
     /// Segments and deletion generations retired from this node's
     /// manifests whose local files are not yet removed (#239).
     ///
@@ -900,6 +905,7 @@ impl Indexer {
             // Matches `flush_threshold`'s default: a threshold flush is one
             // segment; only a >= 2x backlog splits (#241).
             min_docs_per_flush_writer: 1000,
+            segment_builds: None,
             local_retired: Mutex::new(Vec::new()),
             instance: uuid::Uuid::new_v4().simple().to_string(),
             doc_reorder: kosha_segment::DocReorder::from_env(),
@@ -1081,6 +1087,34 @@ impl Indexer {
     pub fn with_min_docs_per_flush_writer(mut self, n: usize) -> Self {
         self.min_docs_per_flush_writer = n.max(1);
         self
+    }
+
+    /// Run at most `n` segment builds at once across every namespace of
+    /// this process (floored at 1), each still within its namespace's
+    /// `max_concurrent_flush_writers`. Several namespaces flushing at once
+    /// otherwise run up to namespaces x writers builds, each a CPU-bound
+    /// thread.
+    pub fn with_max_concurrent_segment_builds(mut self, n: usize) -> Self {
+        self.segment_builds = Some(WriterSlots::new(n));
+        self
+    }
+
+    /// See `Indexer::max_concurrent_flush_writers`.
+    pub fn max_concurrent_flush_writers(&self) -> usize {
+        self.max_concurrent_flush_writers
+    }
+
+    /// How many approximate bytes ([`approx_document_bytes`]) of WAL
+    /// records one [`Self::index_wal_round`] should take: one flush's worth
+    /// (`flush_bytes`) for each segment writer a flush round can run, so a
+    /// round's chunks come out at about the segment size a buffered flush
+    /// cuts. `None` when the byte trigger is off (`flush_bytes` 0): then a
+    /// round takes the whole tail.
+    pub fn wal_round_bytes(&self) -> Option<u64> {
+        (self.flush_bytes > 0).then(|| {
+            self.flush_bytes
+                .saturating_mul(self.max_concurrent_flush_writers as u64)
+        })
     }
 
     /// The namespace's handle, created if absent, with its deletion data
@@ -2914,17 +2948,61 @@ impl Indexer {
         records: Vec<(u64, kosha_core::WalRecord)>,
     ) -> Result<bool, KoshaError> {
         let handle = self.ns_handle(namespace);
-        let _writes = Self::lock_writes(&handle);
-        Self::refuse_sharded_root(&handle, namespace)?;
+        self.index_wal_records_in(&handle, namespace, wal_origin, None, records)
+            .map(|applied| applied == Some(true))
+    }
+
+    /// One round of a WAL tail read in rounds: [`Self::index_wal_records`]
+    /// for `records`, the namespace's next records past `after`, only if
+    /// its checkpoint for `wal_origin` is still `after` -- the checkpoint
+    /// the round before it left (or the one the read started from).
+    /// Returns the checkpoint this round leaves, or `None`, applying
+    /// nothing, when the checkpoint is not `after`: the namespace was
+    /// replaced under the caller (a fenced writer's state is dropped and
+    /// the committed manifest installed), so these records may no longer
+    /// directly follow it, and applying them could skip the ones between.
+    pub fn index_wal_round(
+        &self,
+        namespace: &NamespaceId,
+        wal_origin: &str,
+        after: u64,
+        records: Vec<(u64, kosha_core::WalRecord)>,
+    ) -> Result<Option<u64>, KoshaError> {
+        let handle = self.ns_handle(namespace);
+        if self
+            .index_wal_records_in(&handle, namespace, wal_origin, Some(after), records)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let state = handle.state.lock().unwrap();
+        Ok(Some(state.manifest.wal_checkpoint_for(wal_origin)))
+    }
+
+    /// `Some(applied)`, or `None` when `after` is given and is not the
+    /// namespace's checkpoint for `wal_origin`.
+    fn index_wal_records_in(
+        &self,
+        handle: &NamespaceHandle,
+        namespace: &NamespaceId,
+        wal_origin: &str,
+        after: Option<u64>,
+        records: Vec<(u64, kosha_core::WalRecord)>,
+    ) -> Result<Option<bool>, KoshaError> {
+        let _writes = Self::lock_writes(handle);
+        Self::refuse_sharded_root(handle, namespace)?;
         let applied = {
             let mut state = handle.state.lock().unwrap();
             let checkpoint = state.manifest.wal_checkpoint_for(wal_origin);
+            if after.is_some_and(|after| after != checkpoint) {
+                return Ok(None);
+            }
             let pending = records
                 .into_iter()
                 .filter(|(seq, record)| *seq > checkpoint && &record.namespace == namespace);
             let count = self.apply_recovered_records(&mut state, pending);
             if count == 0 {
-                return Ok(false);
+                return Ok(Some(false));
             }
             let has_docs = state
                 .buffer
@@ -2935,9 +3013,9 @@ impl Indexer {
             true
         };
         if applied {
-            self.run_one_flush_pass_with_origin(namespace, &handle, Some(wal_origin))?;
+            self.run_one_flush_pass_with_origin(namespace, handle, Some(wal_origin))?;
         }
-        Ok(applied)
+        Ok(Some(applied))
     }
 
     /// Safe shard takeover WAL handoff (sharding v2 P2-4):
@@ -3177,6 +3255,7 @@ impl Indexer {
             vec![Self::write_flush_chunk(
                 &ns_dir,
                 handle,
+                self.segment_builds.as_ref(),
                 docs,
                 seg_id,
                 bm25_params,
@@ -3189,10 +3268,12 @@ impl Indexer {
                     .map(|(docs, seg_id, bm25_params)| {
                         let ns_dir = &ns_dir;
                         let analysis = &analysis;
+                        let builds = self.segment_builds.as_ref();
                         scope.spawn(move || {
                             Self::write_flush_chunk(
                                 ns_dir,
                                 handle,
+                                builds,
                                 docs,
                                 seg_id,
                                 bm25_params,
@@ -3309,15 +3390,22 @@ impl Indexer {
     /// error so a sibling chunk's failure can't take down chunks that
     /// already succeeded -- the caller decides how to handle a mix of
     /// `Ok`/`Err` results across chunks.
+    ///
+    /// `builds`: the process-wide bound
+    /// ([`Indexer::with_max_concurrent_segment_builds`]), taken after the
+    /// namespace's slot and never the other way round, so no build holds
+    /// one while waiting for the other in a cycle.
     fn write_flush_chunk(
         ns_dir: &Path,
         handle: &NamespaceHandle,
+        builds: Option<&WriterSlots>,
         docs: Arc<Vec<Document>>,
         seg_id: SegmentId,
         bm25_params: Bm25Params,
         analysis: &kosha_core::AnalysisConfig,
     ) -> FlushChunkOutcome {
         let _permit = handle.writer_slots.acquire();
+        let _build = builds.map(WriterSlots::acquire);
         let seg_dir = ns_dir.join(seg_id.0.as_str());
         let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir).with_analysis(analysis);
         for doc in docs.iter() {
@@ -9890,6 +9978,71 @@ mod tests {
             "segment IDs must stay collision-free across concurrent writers"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The process-wide segment-build bound holds across namespaces: with
+    /// every build slot taken, no namespace's flush writes a segment; once
+    /// one is free, each flush still splits across its own writers.
+    #[test]
+    fn segment_builds_wait_for_the_process_wide_bound_across_namespaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-segment-build-bound-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let idx = Arc::new(
+            Indexer::new(dir.clone())
+                .with_flush_threshold(10_000)
+                .with_max_concurrent_flush_writers(4)
+                .with_min_docs_per_flush_writer(10)
+                .with_max_concurrent_segment_builds(1),
+        );
+        let names: Vec<NamespaceId> = (0..3).map(|n| NamespaceId(format!("bound-{n}"))).collect();
+        for ns in &names {
+            let docs: Vec<Document> = (0..40)
+                .map(|i| Document {
+                    id: DocumentId(format!("d{i}")),
+                    fields: vec![Field::text("title", format!("doc {i}"))],
+                })
+                .collect();
+            idx.index_documents(ns.clone(), docs).unwrap();
+        }
+        let held = idx.segment_builds.as_ref().unwrap().acquire();
+        let flushes: Vec<_> = names
+            .iter()
+            .map(|ns| {
+                let (idx, ns) = (Arc::clone(&idx), ns.clone());
+                std::thread::spawn(move || idx.flush_namespace(&ns))
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        for ns in &names {
+            assert!(
+                idx.manifest(ns).unwrap().segments.is_empty(),
+                "a segment was built while every build slot was taken"
+            );
+        }
+        drop(held);
+        for flush in flushes {
+            flush.join().unwrap().unwrap();
+        }
+        for ns in &names {
+            assert_eq!(idx.manifest(ns).unwrap().segments.len(), 4);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One flush round's worth of WAL per indexer round: `flush_bytes` per
+    /// writer, none when the byte trigger is off.
+    #[test]
+    fn wal_round_bytes_is_one_flush_per_writer() {
+        let dir = std::env::temp_dir().join("kosha-test-wal-round-bytes");
+        let idx = Indexer::new(dir.clone())
+            .with_flush_bytes(64 << 20)
+            .with_max_concurrent_flush_writers(3);
+        assert_eq!(idx.wal_round_bytes(), Some(3 * (64 << 20)));
+        assert_eq!(idx.with_flush_bytes(0).wal_round_bytes(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

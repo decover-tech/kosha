@@ -2051,6 +2051,11 @@ struct StateOptions {
     cache_max_bytes: Option<u64>,
     /// Boot restore threads instead of `KOSHA_BOOT_RESTORE_CONCURRENCY`.
     boot_restore_concurrency: Option<usize>,
+    /// Flush bytes instead of `KOSHA_FLUSH_BYTES`.
+    flush_bytes: Option<u64>,
+    /// Segment writers per flush round instead of
+    /// `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS`.
+    max_concurrent_flush_writers: Option<usize>,
     /// Object store instead of `KOSHA_S3_BUCKET` and its settings, there
     /// from the boot restore on (tests).
     #[cfg(feature = "s3")]
@@ -2226,10 +2231,12 @@ impl AppState {
         // count, so a bulk load of large vector documents cuts bounded
         // segments and bounds buffer memory while one of small documents
         // can raise `KOSHA_FLUSH_THRESHOLD` freely. `0` disables it.
-        let flush_bytes: u64 = std::env::var("KOSHA_FLUSH_BYTES")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(kosha_write::DEFAULT_FLUSH_BYTES);
+        let flush_bytes: u64 = options.flush_bytes.unwrap_or_else(|| {
+            std::env::var("KOSHA_FLUSH_BYTES")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(kosha_write::DEFAULT_FLUSH_BYTES)
+        });
         // `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS` / `KOSHA_MIN_DOCS_PER_FLUSH_WRITER`:
         // bound on how many `SegmentWriter`s a single flush round can run
         // concurrently for one namespace, and how much buffered backlog a
@@ -2245,12 +2252,30 @@ impl AppState {
         // loaded in 500-doc batches -> 80 segments). Set
         // `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS=1` to fall back to strictly
         // single-writer-per-namespace behavior.
+        //
+        // An indexer pod (`KOSHA_ROLE=indexer`) builds every segment of the
+        // WAL tail it indexes and serves no queries, so its default is one
+        // writer per CPU it may use: `available_parallelism`, which on
+        // Linux honours the container's cgroup CPU quota (the pod's
+        // `limits.cpu`). Its WAL indexer works on up to
+        // `KOSHA_WAL_INDEXER_CONCURRENCY` namespaces at once, each round
+        // with up to this many writers, so the same CPU count also bounds
+        // the builds running at once across all of them
+        // (`with_max_concurrent_segment_builds`): concurrency x writers
+        // threads may exist, never more than that many building.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let max_concurrent_flush_writers: usize =
-            std::env::var("KOSHA_MAX_CONCURRENT_FLUSH_WRITERS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|n| *n > 0)
-                .unwrap_or(4);
+            options.max_concurrent_flush_writers.unwrap_or_else(|| {
+                std::env::var("KOSHA_MAX_CONCURRENT_FLUSH_WRITERS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(if role == role::Role::Indexer {
+                        cores
+                    } else {
+                        4
+                    })
+            });
         let min_docs_per_flush_writer: usize = std::env::var("KOSHA_MIN_DOCS_PER_FLUSH_WRITER")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -2393,6 +2418,11 @@ impl AppState {
             .with_max_concurrent_flush_writers(max_concurrent_flush_writers)
             .with_min_docs_per_flush_writer(min_docs_per_flush_writer)
             .with_buffered_upserts(buffered_upserts);
+        let indexer = if role == role::Role::Indexer {
+            indexer.with_max_concurrent_segment_builds(cores)
+        } else {
+            indexer
+        };
 
         // `KOSHA_SEGMENT_CACHE_CAPACITY` / `KOSHA_SEGMENT_CACHE_MAX_BYTES`:
         // how many parsed segments the searcher keeps resident in memory

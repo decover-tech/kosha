@@ -17,9 +17,15 @@
 //!    acquire its per-namespace writer lease (`kosha.writer_leases`); another
 //!    indexer holding the lease causes this pod to skip it and work on others.
 //! 4. Re-read the latest committed manifest after taking the lease, replay the
-//!    WAL tail `(wal_checkpoint, head]`, build segment(s) with
-//!    [`Indexer::index_wal_records`](kosha_write::Indexer::index_wal_records),
-//!    and publish via fenced manifest CAS (`compare_and_swap_manifest_fenced`).
+//!    WAL tail `(wal_checkpoint, head]` in bounded rounds (one flush's worth
+//!    of bytes per segment writer, [`Indexer::wal_round_bytes`]), build each
+//!    round's segment(s) with
+//!    [`Indexer::index_wal_round`](kosha_write::Indexer::index_wal_round),
+//!    and publish via fenced manifest CAS (`compare_and_swap_manifest_fenced`),
+//!    reading the next round and publishing the previous one while a round
+//!    builds ([`index_rounds`]).
+//!
+//! [`Indexer::wal_round_bytes`]: kosha_write::Indexer::wal_round_bytes
 //! 5. Release the lease once published. If this pod is killed mid-build, the
 //!    WAL records remain durable in object storage; once the lease lapses (or
 //!    is released on SIGTERM), another indexer takes over with `token + 1` and
@@ -27,12 +33,12 @@
 //!    namespace over reads only its segments' id files, not the segments.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use kosha_core::{KoshaError, NamespaceId};
-use kosha_write::wal::StripedWalReader;
+use kosha_write::wal::{RecoveredRecords, StripedWalReader};
 
 use crate::{role, AppState};
 
@@ -302,6 +308,17 @@ fn index_one_namespace(
     origin: &str,
     ns: &NamespaceId,
 ) -> Result<usize, KoshaError> {
+    index_namespace(state, reader, origin, ns, Stages::Pipelined)
+}
+
+/// [`index_one_namespace`] with its rounds run as `stages`.
+pub(crate) fn index_namespace(
+    state: &AppState,
+    reader: &StripedWalReader,
+    origin: &str,
+    ns: &NamespaceId,
+    stages: Stages,
+) -> Result<usize, KoshaError> {
     // Re-read the committed manifest after taking the lease in case another
     // indexer published right before we acquired it.
     state.indexer_follow_namespace(ns)?;
@@ -309,36 +326,181 @@ fn index_one_namespace(
     // manifest CAS succeeds for a brand-new namespace written to the WAL.
     state.ensure_namespace_registered(ns);
 
+    // The checkpoint `Indexer::index_wal_round` checks the first round
+    // against, so the same reading of the manifest.
     let after = state
         .indexer
-        .manifest_cloned(ns)
-        .filter(|m| m.wal_origin.as_deref() == Some(origin))
-        .map_or(0, |m| m.wal_checkpoint);
+        .manifest_shared(ns)
+        .map_or(0, |m| m.wal_checkpoint_for(origin));
+    let round_bytes = state.indexer.wal_round_bytes();
+    index_rounds(state, ns, origin, after, stages, |round| {
+        reader.read_namespace_tail_rounds(ns, after, round_bytes, round)
+    })
+}
 
-    let (_max_lsn, records) = reader.read_namespace_tail(ns, after)?;
-    if records.is_empty() {
-        return Ok(0);
+/// How [`index_rounds`] runs its stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stages {
+    /// Read round k+1, build round k and publish round k-1 at once.
+    Pipelined,
+    /// Read, build and publish one round, then the next (tests: the
+    /// reference the pipelined result must equal).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Serial,
+}
+
+/// Index the WAL tail of `ns` past `after` in bounded rounds (see
+/// [`StripedWalReader::read_namespace_tail_rounds`]): `read` hands each
+/// round, in LSN order, to the closure it is given. Each round is applied
+/// and built ([`kosha_write::Indexer::index_wal_round`]) on top of the one
+/// before it and then published.
+///
+/// Pipelined, three threads overlap: the reader fills round k+1 while this
+/// thread builds round k and a publisher uploads and commits round k-1.
+/// Each hand-off is a rendezvous, so a stage waits for the next one to be
+/// free: at most three rounds are in flight -- one being read, one being
+/// built, one being published (that one only as segment files on disk).
+/// Publication is the existing `publish_namespace`: it commits a snapshot
+/// of the local manifest, whose segments and WAL checkpoint every round
+/// changes together under the namespace state lock, so every commit is a
+/// prefix of the rounds ending at a round's last LSN, and commits go out
+/// one at a time (the publication lock) in manifest-version, hence LSN,
+/// order. A publication that starts after round k is built commits it
+/// along with k-1 (round k's own turn then finds nothing to publish);
+/// nothing is ever published ahead of a round that is not built.
+///
+/// Stopping: a failed publication (a fenced lease drops this pod's state
+/// of `ns` in `fence_namespace`) stops the publisher; the builder then
+/// builds nothing more, and the reader's next hand-off fails, ending the
+/// read. A round already being built when the namespace was dropped lands
+/// in the dropped state, and one started after finds the checkpoint
+/// changed and applies nothing (`index_wal_round` returns `None`), so no
+/// round is applied out of order. Records not committed stay in the
+/// durable WAL for the next pass. A failed read ends the input: the rounds
+/// read before it are still built and published, and its error returned.
+/// Returns the records applied.
+pub(crate) fn index_rounds(
+    state: &AppState,
+    ns: &NamespaceId,
+    origin: &str,
+    after: u64,
+    stages: Stages,
+    read: impl FnOnce(&mut dyn FnMut(RecoveredRecords) -> Result<(), KoshaError>) -> Result<(), KoshaError>
+        + Send,
+) -> Result<usize, KoshaError> {
+    let mut builder = RoundBuilder {
+        state,
+        ns,
+        origin,
+        checkpoint: after,
+        applied: 0,
+        hydrated: false,
+    };
+    if stages == Stages::Serial {
+        read(&mut |records| {
+            builder.build(records)?;
+            state.publish_namespace(ns)
+        })?;
+        return Ok(builder.applied);
     }
 
-    // Applying the records needs the ids of the documents already in
-    // segments, to delete the copies they replace or delete: the id index.
-    // With a `DocIdFetcher` installed the flush catches the id index up
-    // itself, fetching only each new segment's id files (#832; on a pod
-    // that just took the namespace over, every segment's). Without one,
-    // make the segments local first, as before.
-    if !state.indexer.fetches_doc_ids() {
-        state.hydrate_existing_segments_for_wal_index(ns);
-    }
+    let stopped = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (round_tx, round_rx) = mpsc::sync_channel::<RecoveredRecords>(0);
+        let (publish_tx, publish_rx) = mpsc::sync_channel::<()>(0);
+        let reader = scope.spawn(move || {
+            read(&mut |records| {
+                round_tx.send(records).map_err(|_| {
+                    KoshaError::Io(std::io::Error::other("WAL index pipeline stopped"))
+                })
+            })
+        });
+        let stopped = &stopped;
+        let publisher = scope.spawn(move || {
+            for () in publish_rx {
+                // A publication that started after this round was built
+                // committed it already (each commits the latest local
+                // manifest); another would only re-commit that version.
+                let local = state.indexer.manifest_version(ns);
+                if local.is_some() && state.indexer.published_version(ns) >= local {
+                    continue;
+                }
+                if let Err(error) = state.publish_namespace(ns) {
+                    stopped.store(true, Ordering::Release);
+                    return Err(error);
+                }
+            }
+            Ok(())
+        });
+        let built = (|| -> Result<(), KoshaError> {
+            for records in round_rx {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                builder.build(records)?;
+                if publish_tx.send(()).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        // Both hand-offs closed (`round_rx` went with the loop): the
+        // reader's next send fails, and the publisher ends after the
+        // publication of the last round built.
+        drop(publish_tx);
+        let published = publisher.join().expect("WAL index publisher panicked");
+        let read = reader.join().expect("WAL index reader panicked");
+        published?;
+        built?;
+        // Stopped by the builder or the publisher: their error went first.
+        read?;
+        Ok(builder.applied)
+    })
+}
 
-    let record_count = records.len();
-    let flushed = state.indexer.index_wal_records(ns, origin, records)?;
-    if !flushed {
-        return Ok(0);
-    }
+/// The build stage of [`index_rounds`]: each round applied on top of the
+/// checkpoint the round before it left.
+struct RoundBuilder<'a> {
+    state: &'a AppState,
+    ns: &'a NamespaceId,
+    origin: &'a str,
+    checkpoint: u64,
+    applied: usize,
+    hydrated: bool,
+}
 
-    // Publish under the writer lease's fencing token.
-    state.publish_namespace(ns)?;
-    Ok(record_count)
+impl RoundBuilder<'_> {
+    fn build(&mut self, records: RecoveredRecords) -> Result<(), KoshaError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        // Applying the records needs the ids of the documents already in
+        // segments, to delete the copies they replace or delete: the id
+        // index. With a `DocIdFetcher` installed the flush catches the id
+        // index up itself, fetching only each new segment's id files (#832;
+        // on a pod that just took the namespace over, every segment's).
+        // Without one, make the segments local first, as before, once per
+        // pass: later rounds' segments are built here.
+        if !self.hydrated && !self.state.indexer.fetches_doc_ids() {
+            self.state.hydrate_existing_segments_for_wal_index(self.ns);
+        }
+        self.hydrated = true;
+        let count = records.len();
+        let Some(checkpoint) =
+            self.state
+                .indexer
+                .index_wal_round(self.ns, self.origin, self.checkpoint, records)?
+        else {
+            return Err(KoshaError::Io(std::io::Error::other(format!(
+                "WAL checkpoint of {} moved from {} under an indexing pass; \
+                 its records stay in the WAL for the next pass",
+                self.ns.0, self.checkpoint
+            ))));
+        };
+        self.checkpoint = checkpoint;
+        self.applied += count;
+        Ok(())
+    }
 }
 
 #[allow(dead_code)]
