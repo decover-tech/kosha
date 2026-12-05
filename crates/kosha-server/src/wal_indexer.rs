@@ -9,7 +9,9 @@
 //!    across all configured WAL stripes.
 //! 2. Follow committed manifests from the control store and discover
 //!    namespaces whose WAL records extend past their committed `wal_checkpoint`
-//!    (in parallel across stripes).
+//!    (in parallel across stripes). Only objects not seen on an earlier pass
+//!    are fetched, and only their frame headers and namespaces are read
+//!    ([`DiscoveryCache`](kosha_write::wal::DiscoveryCache)).
 //! 3. Process pending namespaces concurrently across a bounded worker pool
 //!    (`KOSHA_WAL_INDEXER_CONCURRENCY`, default 4). For each pending namespace,
 //!    acquire its per-namespace writer lease (`kosha.writer_leases`); another
@@ -121,7 +123,7 @@ pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
         }
     }
 
-    let pending = match reader.discover_pending(&checkpoints) {
+    let pending = match reader.discover_pending_cached(&checkpoints, &state.wal_discovery) {
         Ok(pending) => pending,
         Err(error) => {
             eprintln!("WARN: WAL indexer: failed to scan WAL stream: {error}");
