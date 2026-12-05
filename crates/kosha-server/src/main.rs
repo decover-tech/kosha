@@ -4554,8 +4554,15 @@ impl AppState {
         #[cfg(feature = "s3")]
         {
             // Imported segments are read from S3; there is nothing local to
-            // upload for them.
-            self.note_manifest_synced(ns, &manifest);
+            // upload for them. An operator's import vouches for every one,
+            // including a segment restored after a check found it missing.
+            self.note_synced(
+                manifest
+                    .segments
+                    .iter()
+                    .map(|entry| synced_key(&manifest, ns, &entry.segment_id))
+                    .collect(),
+            );
         }
         self.maintain_namespace_centroids(ns, &manifest);
         self.indexer.restore_manifest(ns.clone(), manifest);
