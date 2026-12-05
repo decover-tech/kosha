@@ -257,7 +257,7 @@ fn index_one_namespace(
     state.hydrate_existing_segments_for_wal_index(ns);
 
     let record_count = records.len();
-    let flushed = state.indexer.index_wal_records(ns, origin, &records)?;
+    let flushed = state.indexer.index_wal_records(ns, origin, records)?;
     if !flushed {
         return Ok(0);
     }
