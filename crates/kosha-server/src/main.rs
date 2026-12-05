@@ -233,6 +233,9 @@ struct AppState {
     /// earlier passes, so discovery fetches only new objects (see
     /// [`kosha_write::wal::DiscoveryCache`]).
     wal_discovery: kosha_write::wal::DiscoveryCache,
+    /// Writer leases the `indexer` WAL consumer holds or keeps between
+    /// passes ([`wal_indexer::IndexerLeases`]).
+    wal_index_leases: wal_indexer::IndexerLeases,
     /// Aggregated WARN for WAL-indexer failures: a namespace whose tail
     /// cannot be indexed (e.g. a malformed record) fails again every poll.
     wal_index_failures: publish_lag::ThrottledWarn,
@@ -2971,6 +2974,7 @@ impl AppState {
             wal_indexing,
             wal_reader_stores,
             wal_discovery: kosha_write::wal::DiscoveryCache::default(),
+            wal_index_leases: wal_indexer::IndexerLeases::default(),
             wal_index_failures: publish_lag::ThrottledWarn::new(
                 "WAL indexer failure(s) (WAL scans or namespaces that could not be indexed)",
             ),
