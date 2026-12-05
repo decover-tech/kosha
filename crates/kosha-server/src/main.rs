@@ -4328,6 +4328,8 @@ impl AppState {
                 let rel = manifest.segment_rel_dir(&ns, &entry.segment_id);
                 let durability = s3.segment_durability(&rel);
                 if durability.is_durable() {
+                    // A boot check that failed left it unsynced.
+                    self.note_synced(vec![key]);
                     continue;
                 }
                 let path = manifest.segment_dir(&self.data_dir, &ns, &entry.segment_id);
