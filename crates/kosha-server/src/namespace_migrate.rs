@@ -52,8 +52,11 @@
 //! Segment ids are opaque directory names and keep their names. The
 //! manifest names namespaces in three places (branch parent, branch segment
 //! homes, deletion-vector homes); the rename rewrites those that name
-//! `from`. A namespace whose segments are referenced from another
-//! namespace's manifest (a branch child) or a sharded root is refused.
+//! `from` (or `{from}/_shard-XXXX` for a sharded root). A sharded root
+//! moves atomically with all of its shard namespaces and any pre-split
+//! segments stored under `{from}/`; a namespace whose segments are
+//! referenced from an external namespace's manifest (a branch child) is
+//! refused.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
@@ -709,10 +712,14 @@ pub(crate) fn wal_scan(
     let origin = store
         .read_meta("origin")?
         .and_then(|bytes| String::from_utf8(bytes).ok());
-    let checkpoint_applies = manifest
-        .wal_origin
-        .as_deref()
-        .is_none_or(|o| origin.as_deref() == Some(o));
+    let covered_lsn = match origin.as_deref() {
+        Some(o) if manifest.wal_checkpoints.contains_key(o) => Some(manifest.wal_checkpoints[o]),
+        Some(o) if manifest.wal_origin.as_deref() == Some(o) => Some(manifest.wal_checkpoint),
+        _ if manifest.wal_origin.is_none() && manifest.wal_checkpoints.is_empty() => {
+            Some(manifest.wal_checkpoint)
+        }
+        _ => None,
+    };
     let discarded_through = read_discarded(store)?.get(&ns.0).copied().unwrap_or(0);
     let mut scan = WalScan::default();
     for file in store.list()? {
@@ -726,7 +733,8 @@ pub(crate) fn wal_scan(
                 continue;
             }
             scan.high = scan.high.max(*lsn);
-            if *lsn > discarded_through && (!checkpoint_applies || *lsn > manifest.wal_checkpoint) {
+            let covered = covered_lsn.is_some_and(|cp| *lsn <= cp);
+            if *lsn > discarded_through && !covered {
                 scan.tail += 1;
             }
         }
@@ -812,6 +820,9 @@ fn owned_segment_dirs(manifest: &Manifest, ns: &NamespaceId) -> BTreeSet<String>
             dirs.insert(segment.0.clone());
         }
     }
+    if manifest.deletion_snapshot.is_some() {
+        dirs.insert(kosha_core::deletes::SNAPSHOT_DIR.to_string());
+    }
     dirs
 }
 
@@ -819,14 +830,83 @@ fn documents(manifest: &Manifest) -> u64 {
     manifest.segments.iter().map(|s| s.doc_count as u64).sum()
 }
 
-/// Other namespaces whose manifests read objects under `ns`'s prefix.
-fn storage_dependents(
+fn is_shard_of(ns: &NamespaceId, root: &NamespaceId) -> bool {
+    kosha_core::sharding::shard_index_of(ns).is_some()
+        && ns.0.rsplit_once('/').is_some_and(|(p, _)| p == root.0)
+}
+
+fn map_family_prefix(
+    prefix: &NamespaceId,
+    from_root: &NamespaceId,
+    to_root: &NamespaceId,
+) -> NamespaceId {
+    if prefix == from_root {
+        to_root.clone()
+    } else if let Some(idx) = kosha_core::sharding::shard_index_of(prefix) {
+        if prefix
+            .0
+            .rsplit_once('/')
+            .is_some_and(|(p, _)| p == from_root.0)
+        {
+            return kosha_core::sharding::shard_namespace(to_root, idx);
+        }
+        prefix.clone()
+    } else {
+        prefix.clone()
+    }
+}
+
+/// Segment directories owned under each prefix of a sharded namespace family
+/// (`root` plus every existing `{root}/_shard-XXXX`), including pre-split
+/// shared segments stored under `root/` and post-grow shared segments stored
+/// under a sibling shard prefix.
+fn sharded_family_owned_dirs(
+    root: &NamespaceId,
+    root_manifest: &Manifest,
+    shard_manifests: &[(NamespaceId, Manifest)],
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut dirs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let in_family = |id: &NamespaceId| id == root || is_shard_of(id, root);
+
+    let root_dirs = owned_segment_dirs(root_manifest, root);
+    if !root_dirs.is_empty() {
+        dirs.entry(root.0.clone()).or_default().extend(root_dirs);
+    }
+    for (shard_ns, manifest) in shard_manifests {
+        let own = owned_segment_dirs(manifest, shard_ns);
+        if !own.is_empty() {
+            dirs.entry(shard_ns.0.clone()).or_default().extend(own);
+        }
+        for entry in &manifest.segments {
+            let home = manifest.segment_home(shard_ns, &entry.segment_id);
+            if in_family(home) {
+                dirs.entry(home.0.clone())
+                    .or_default()
+                    .insert(entry.segment_id.0.clone());
+            }
+        }
+        for (segment, vector) in &manifest.deletion_vectors {
+            if let Some(home) = vector.namespace.as_ref() {
+                if in_family(home) {
+                    dirs.entry(home.0.clone())
+                        .or_default()
+                        .insert(segment.0.clone());
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// Other namespaces outside `family` whose manifests read objects under any
+/// prefix in `family`.
+fn storage_dependents_for_family(
     ctrl: &dyn ControlStore,
-    ns: &NamespaceId,
+    family: &BTreeSet<String>,
 ) -> Result<Vec<NamespaceId>, String> {
     let mut dependents = Vec::new();
     for other in ctrl.list_namespaces() {
-        if &other == ns {
+        if family.contains(&other.0) {
             continue;
         }
         let Some(manifest) = ctrl
@@ -843,11 +923,20 @@ fn storage_dependents(
             .deletion_vectors
             .values()
             .filter_map(|v| v.namespace.as_ref());
-        if homes.chain(vectors).any(|home| home == ns) {
+        if homes.chain(vectors).any(|home| family.contains(&home.0)) {
             dependents.push(other);
         }
     }
     Ok(dependents)
+}
+
+/// Other namespaces whose manifests read objects under `ns`'s prefix.
+fn storage_dependents(
+    ctrl: &dyn ControlStore,
+    ns: &NamespaceId,
+) -> Result<Vec<NamespaceId>, String> {
+    let family = BTreeSet::from([ns.0.clone()]);
+    storage_dependents_for_family(ctrl, &family)
 }
 
 /// One object to move.
@@ -863,12 +952,29 @@ fn plan_objects(
     to: &NamespaceId,
     owned: &BTreeSet<String>,
 ) -> Result<(Vec<Planned>, usize), String> {
+    plan_objects_inner(objects, from, to, owned, false)
+}
+
+fn plan_objects_inner(
+    objects: &dyn SegmentObjects,
+    from: &NamespaceId,
+    to: &NamespaceId,
+    owned: &BTreeSet<String>,
+    skip_shards: bool,
+) -> Result<(Vec<Planned>, usize), String> {
     let source = objects.list(&from.0)?;
     let target: HashMap<String, u64> = objects.list(&to.0)?.into_iter().collect();
     let mut planned = Vec::new();
     let mut left_behind = 0;
     for (rel, size) in source {
         let segment = rel.split('/').next().unwrap_or_default();
+        if skip_shards
+            && kosha_core::sharding::shard_index_of(&NamespaceId(format!("{}/{segment}", from.0)))
+                .is_some()
+        {
+            // Managed by `{from}/_shard-XXXX`'s own object plan.
+            continue;
+        }
         if rel.contains('/') && owned.contains(segment) {
             let in_place = target.get(&rel) == Some(&size);
             planned.push(Planned {
@@ -1062,6 +1168,9 @@ fn finish_after_rename<C: ControlStore + ?Sized>(
     args: &Args,
     out: &mut dyn Write,
 ) -> Result<Report, String> {
+    if let Some(shards) = manifest.shards.filter(|&n| n > 1) {
+        return finish_after_rename_sharded(ctrl, objects, from, to, manifest, shards, args, out);
+    }
     let owned = owned_segment_dirs(manifest, to);
     let (candidates, mut left_behind) = plan_objects(objects, from, to, &owned)?;
     let target: BTreeSet<String> = objects
@@ -1103,6 +1212,99 @@ fn finish_after_rename<C: ControlStore + ?Sized>(
     let deleted = delete_source(objects, from, &planned, args, out);
     note_migrated_record(ctrl, record.as_ref(), &deleted, args, out);
     report.deleted = deleted?;
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_after_rename_sharded<C: ControlStore + ?Sized>(
+    ctrl: &mut C,
+    objects: &dyn SegmentObjects,
+    from: &NamespaceId,
+    to: &NamespaceId,
+    root_manifest: &Manifest,
+    shards: u32,
+    args: &Args,
+    out: &mut dyn Write,
+) -> Result<Report, String> {
+    let mut shard_manifests = Vec::new();
+    for to_shard in kosha_core::sharding::shard_namespaces(to, shards) {
+        if let Some(m) = ctrl
+            .try_manifest_cloned(&to_shard)
+            .map_err(|e| format!("reading {}'s manifest: {e}", to_shard.0))?
+        {
+            shard_manifests.push((to_shard, m));
+        }
+    }
+    let family_dirs = sharded_family_owned_dirs(to, root_manifest, &shard_manifests);
+    let mut planned_by_prefix: Vec<(NamespaceId, Vec<Planned>)> = Vec::new();
+    let mut total_objects = 0usize;
+    let mut total_bytes = 0u64;
+    let mut total_left_behind = 0usize;
+    let mut total_missing = 0usize;
+    let mut prefixes: BTreeSet<String> = family_dirs.keys().cloned().collect();
+    prefixes.insert(to.0.clone());
+    for to_prefix_str in prefixes {
+        let owned = family_dirs.get(&to_prefix_str).cloned().unwrap_or_default();
+        let to_prefix = NamespaceId(to_prefix_str);
+        let from_prefix = map_family_prefix(&to_prefix, to, from);
+        let skip_shards = from_prefix == *from;
+        let (candidates, left_behind) =
+            plan_objects_inner(objects, &from_prefix, &to_prefix, &owned, skip_shards)?;
+        let target: BTreeSet<String> = objects
+            .list(&to_prefix.0)?
+            .into_iter()
+            .map(|(rel, _)| rel)
+            .collect();
+        let (planned, missing): (Vec<Planned>, Vec<Planned>) = candidates
+            .into_iter()
+            .partition(|p| target.contains(&p.rel));
+        total_objects += planned.len();
+        total_bytes += planned.iter().map(|p| p.size).sum::<u64>();
+        total_left_behind += left_behind + missing.len();
+        total_missing += missing.len();
+        if !planned.is_empty() {
+            planned_by_prefix.push((from_prefix, planned));
+        }
+    }
+    let total_docs: u64 = documents(root_manifest)
+        + shard_manifests
+            .iter()
+            .map(|(_, m)| documents(m))
+            .sum::<u64>();
+    let mut report = Report {
+        objects: total_objects,
+        bytes: total_bytes,
+        left_behind: total_left_behind,
+        documents: total_docs,
+        resumed: true,
+        ..Default::default()
+    };
+    let _ = writeln!(
+        out,
+        "control plane already re-keyed sharded root {} ({shards} shards, version {}, \
+         {} documents); {} source objects ({} bytes) under {}/ are also at the destination",
+        to.0, root_manifest.version, report.documents, report.objects, report.bytes, from.0
+    );
+    if total_missing > 0 {
+        let _ = writeln!(
+            out,
+            "{total_missing} source objects under {}/ have no destination object and are left alone",
+            from.0
+        );
+    }
+    if args.dry_run {
+        return Ok(report);
+    }
+    let record = migrated_record(ctrl, from, to, root_manifest.version, out);
+    let mut deleted_total = 0usize;
+    let delete_res: Result<usize, String> = (|| {
+        for (from_prefix, planned) in &planned_by_prefix {
+            deleted_total += delete_source(objects, from_prefix, planned, args, out)?;
+        }
+        Ok(deleted_total)
+    })();
+    note_migrated_record(ctrl, record.as_ref(), &delete_res, args, out);
+    report.deleted = delete_res?;
     Ok(report)
 }
 
@@ -1253,10 +1455,19 @@ where
             }
         }
     }
-    let result = fresh_leased(ctrl, objects, wal, from, to, args, out, &holder, &leases);
+    let result = fresh_leased(
+        ctrl,
+        objects,
+        wal,
+        from,
+        to,
+        args,
+        out,
+        &holder,
+        &mut leases,
+    );
     match &result {
-        Ok((_, Some(token))) => release(ctrl, &holder, &[(to.clone(), *token)]),
-        Ok((_, None)) => {}
+        Ok((_, to_release)) => release(ctrl, &holder, to_release),
         Err(_) => release(ctrl, &holder, &leases),
     }
     result.map(|(report, _)| report)
@@ -1270,7 +1481,7 @@ fn release<C: ControlStore + ?Sized>(ctrl: &mut C, holder: &str, leases: &[(Name
     }
 }
 
-/// [`fresh`] with the leases held. Returns the lease token now on `to`.
+/// [`fresh`] with the leases held. Returns the leases to release on success.
 #[allow(clippy::too_many_arguments)]
 fn fresh_leased<C>(
     ctrl: &mut C,
@@ -1281,8 +1492,8 @@ fn fresh_leased<C>(
     args: &Args,
     out: &mut dyn Write,
     holder: &str,
-    leases: &[(NamespaceId, u64)],
-) -> Result<(Report, Option<u64>), String>
+    leases: &mut Vec<(NamespaceId, u64)>,
+) -> Result<(Report, Vec<(NamespaceId, u64)>), String>
 where
     C: ControlStore + NamespaceRename,
 {
@@ -1291,13 +1502,10 @@ where
         .try_manifest_cloned(from)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("namespace {} does not exist", from.0))?;
-    if manifest.shards.is_some_and(|n| n > 1) {
-        return Err(format!(
-            "{} is a sharded namespace ({} shards); migrate-namespace does not move \
-             sharded namespaces",
-            from.0,
-            manifest.shards.unwrap_or(0)
-        ));
+    if let Some(shards) = manifest.shards.filter(|&n| n > 1) {
+        return fresh_sharded_leased(
+            ctrl, objects, wal, from, to, manifest, shards, args, out, holder, leases,
+        );
     }
     let dependents = storage_dependents(ctrl, from)?;
     if !dependents.is_empty() {
@@ -1394,7 +1602,7 @@ where
         }
     );
     if args.dry_run {
-        return Ok((report, None));
+        return Ok((report, Vec::new()));
     }
     if planned.is_empty() && !manifest.segments.is_empty() {
         return Err(format!(
@@ -1407,7 +1615,7 @@ where
     }
 
     report.copied = copy_missing(objects, from, to, &planned, out, || {
-        for (id, token) in leases {
+        for (id, token) in leases.iter() {
             match ctrl.renew_writer_lease(id, holder, *token, LEASE_TTL) {
                 Ok(true) => {}
                 Ok(false) => return Err(format!("lost the writer lease on {}", id.0)),
@@ -1467,7 +1675,312 @@ where
     let deleted = delete_source(objects, from, &planned, args, out);
     note_migrated_record(ctrl, record.as_ref(), &deleted, args, out);
     report.deleted = deleted?;
-    Ok((report, outcome.lease_token))
+    let to_release = outcome
+        .lease_token
+        .map(|t| vec![(to.clone(), t)])
+        .unwrap_or_default();
+    Ok((report, to_release))
+}
+
+/// Migrate a sharded root namespace (`shards > 1`) together with all of its
+/// shard namespaces and any pre-split shared segments stored under `from/`
+/// (sharding v2 P4-3).
+#[allow(clippy::too_many_arguments)]
+fn fresh_sharded_leased<C>(
+    ctrl: &mut C,
+    objects: &dyn SegmentObjects,
+    wal: Option<&[Arc<dyn WalStore>]>,
+    from: &NamespaceId,
+    to: &NamespaceId,
+    root_manifest: Manifest,
+    shards: u32,
+    args: &Args,
+    out: &mut dyn Write,
+    holder: &str,
+    leases: &mut Vec<(NamespaceId, u64)>,
+) -> Result<(Report, Vec<(NamespaceId, u64)>), String>
+where
+    C: ControlStore + NamespaceRename,
+{
+    let from_shards = kosha_core::sharding::shard_namespaces(from, shards);
+    let to_shards = kosha_core::sharding::shard_namespaces(to, shards);
+
+    // Ensure no destination shard already exists before acquiring leases.
+    for to_shard in &to_shards {
+        if ctrl
+            .try_manifest_cloned(to_shard)
+            .map_err(|e| format!("reading {}'s manifest: {e}", to_shard.0))?
+            .is_some()
+        {
+            return Err(format!(
+                "destination shard {} already exists in the control plane; refusing to overwrite {}",
+                to_shard.0, to.0
+            ));
+        }
+    }
+
+    // Lease every shard on both sides so no ingest pod publishes to any shard
+    // while its segments are copied and renamed.
+    if !args.dry_run {
+        for id in from_shards.iter().chain(&to_shards) {
+            match ctrl.acquire_writer_lease(id, holder, LEASE_TTL) {
+                Ok(Some(token)) => leases.push((id.clone(), token)),
+                Ok(None) => {
+                    return Err(format!(
+                        "a live writer holds the writer lease on {}; stop the ingest writer \
+                         (scale it to 0) and rerun",
+                        id.0
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!("taking the writer lease on {}: {e}", id.0));
+                }
+            }
+        }
+    }
+
+    // Re-read root + every existing shard manifest under the held leases.
+    let root_manifest = ctrl
+        .try_manifest_cloned(from)
+        .map_err(|e| e.to_string())?
+        .unwrap_or(root_manifest);
+    let mut existing_shards: Vec<(NamespaceId, NamespaceId, Manifest)> = Vec::new();
+    for (fs, ts) in from_shards.iter().zip(&to_shards) {
+        if let Some(m) = ctrl
+            .try_manifest_cloned(fs)
+            .map_err(|e| format!("reading {}'s manifest: {e}", fs.0))?
+        {
+            existing_shards.push((fs.clone(), ts.clone(), m));
+        }
+    }
+
+    // External branch dependents are refused; internal shards of `from` are
+    // part of the same family and move together.
+    let mut family: BTreeSet<String> = BTreeSet::new();
+    family.insert(from.0.clone());
+    family.extend(from_shards.iter().map(|s| s.0.clone()));
+    let dependents = storage_dependents_for_family(ctrl, &family)?;
+    if !dependents.is_empty() {
+        let names: Vec<&str> = dependents.iter().map(|d| d.0.as_str()).collect();
+        return Err(format!(
+            "{} share segments stored under {}/ (branches); delete or migrate them first",
+            names.join(", "),
+            from.0
+        ));
+    }
+
+    // Check WAL tails for root and every existing shard.
+    let mut wal_highs: Vec<(NamespaceId, Vec<u64>)> = Vec::new();
+    match wal {
+        Some(streams) => {
+            let members: Vec<(NamespaceId, &Manifest)> =
+                std::iter::once((from.clone(), &root_manifest))
+                    .chain(existing_shards.iter().map(|(fs, _, m)| (fs.clone(), m)))
+                    .collect();
+            for (ns_id, manifest) in members {
+                let mut tail = 0usize;
+                let mut highs = Vec::with_capacity(streams.len());
+                for store in streams {
+                    let scan = wal_scan(store.as_ref(), &ns_id, manifest)
+                        .map_err(|e| format!("reading the WAL for {}: {e}", ns_id.0))?;
+                    tail += scan.tail;
+                    highs.push(scan.high);
+                }
+                if tail > 0 {
+                    return Err(format!(
+                        "the WAL holds {tail} record(s) for {} past its manifest checkpoint {}; \
+                         start the writer so its idle flush publishes them, stop it, and rerun",
+                        ns_id.0, manifest.wal_checkpoint
+                    ));
+                }
+                wal_highs.push((ns_id, highs));
+            }
+            let _ = writeln!(
+                out,
+                "WAL: {} stream(s) checked across {} + {} shard(s), no unflushed records",
+                streams.len(),
+                from.0,
+                existing_shards.len()
+            );
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "WAL: check skipped (--skip-wal-check) for sharded root {} ({shards} shards)",
+                from.0
+            );
+        }
+    }
+
+    // Plan object copies for every prefix in the family (root + shards).
+    let shard_pairs: Vec<(NamespaceId, Manifest)> = existing_shards
+        .iter()
+        .map(|(fs, _, m)| (fs.clone(), m.clone()))
+        .collect();
+    let family_dirs = sharded_family_owned_dirs(from, &root_manifest, &shard_pairs);
+    let mut prefixes: BTreeSet<String> = family_dirs.keys().cloned().collect();
+    prefixes.insert(from.0.clone());
+
+    let mut planned_by_prefix: Vec<(NamespaceId, NamespaceId, Vec<Planned>)> = Vec::new();
+    let mut total_objects = 0usize;
+    let mut total_bytes = 0u64;
+    let mut total_in_place = 0usize;
+    let mut total_left_behind = 0usize;
+    let mut total_dirs = 0usize;
+    for from_prefix_str in prefixes {
+        let owned = family_dirs
+            .get(&from_prefix_str)
+            .cloned()
+            .unwrap_or_default();
+        total_dirs += owned.len();
+        let from_prefix = NamespaceId(from_prefix_str);
+        let to_prefix = map_family_prefix(&from_prefix, from, to);
+        let skip_shards = from_prefix == *from;
+        let (planned, left_behind) =
+            plan_objects_inner(objects, &from_prefix, &to_prefix, &owned, skip_shards)?;
+        total_objects += planned.len();
+        total_bytes += planned.iter().map(|p| p.size).sum::<u64>();
+        total_in_place += planned.iter().filter(|p| p.in_place).count();
+        total_left_behind += left_behind;
+        if !planned.is_empty() {
+            planned_by_prefix.push((from_prefix, to_prefix, planned));
+        }
+    }
+    let total_docs: u64 = documents(&root_manifest)
+        + existing_shards
+            .iter()
+            .map(|(_, _, m)| documents(m))
+            .sum::<u64>();
+    let total_segments: usize = root_manifest.segments.len()
+        + existing_shards
+            .iter()
+            .map(|(_, _, m)| m.segments.len())
+            .sum::<usize>();
+    let mut report = Report {
+        objects: total_objects,
+        bytes: total_bytes,
+        left_behind: total_left_behind,
+        documents: total_docs,
+        ..Default::default()
+    };
+    let _ = writeln!(
+        out,
+        "plan: copy {} objects ({} bytes, {} already in place) of {} segment dirs \
+         across sharded root {}/ ({shards} shards) to {}/",
+        report.objects, report.bytes, total_in_place, total_dirs, from.0, to.0
+    );
+    let _ = writeln!(
+        out,
+        "plan: atomically re-key {} + {} shard(s) ({total_segments} segments, {} documents) to {}",
+        from.0,
+        existing_shards.len(),
+        report.documents,
+        to.0
+    );
+    if args.dry_run {
+        return Ok((report, Vec::new()));
+    }
+    if total_objects == 0 && total_segments > 0 {
+        return Err(format!(
+            "{} lists {total_segments} segments across its shards but none of their objects were \
+             found under {}/ in {}",
+            from.0,
+            from.0,
+            objects.describe()
+        ));
+    }
+
+    for (from_prefix, to_prefix, planned) in &planned_by_prefix {
+        report.copied += copy_missing(objects, from_prefix, to_prefix, planned, out, || {
+            for (id, token) in leases.iter() {
+                match ctrl.renew_writer_lease(id, holder, *token, LEASE_TTL) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(format!("lost the writer lease on {}", id.0)),
+                    Err(e) => return Err(format!("renewing the writer lease on {}: {e}", id.0)),
+                }
+            }
+            Ok(())
+        })?;
+        verify_copies(objects, to_prefix, planned)?;
+    }
+    let _ = writeln!(
+        out,
+        "copied {} objects; verified {} objects / {} bytes across {}/",
+        report.copied, report.objects, report.bytes, to.0
+    );
+
+    if let Some(streams) = wal {
+        let mut marked = 0usize;
+        for (ns_id, highs) in &wal_highs {
+            for (store, high) in streams.iter().zip(highs) {
+                if discard_wal_records(store.as_ref(), ns_id, *high)
+                    .map_err(|e| format!("marking {}'s WAL records discarded: {e}", ns_id.0))?
+                {
+                    marked += 1;
+                }
+            }
+        }
+        let _ = writeln!(
+            out,
+            "WAL: marked {}'s family records discarded ({marked} stream update(s))",
+            from.0
+        );
+    }
+
+    // Atomically rename root + all existing shards in one control-plane tx.
+    let mut rename_entries: Vec<(NamespaceId, NamespaceId, u64)> =
+        Vec::with_capacity(1 + existing_shards.len());
+    rename_entries.push((from.clone(), to.clone(), root_manifest.version));
+    for (fs, ts, m) in &existing_shards {
+        rename_entries.push((fs.clone(), ts.clone(), m.version));
+    }
+    let outcomes = ctrl
+        .rename_sharded_root(from, to, &rename_entries)
+        .map_err(|e| format!("control-plane sharded rename failed (nothing re-keyed): {e}"))?;
+    let _ = writeln!(
+        out,
+        "control plane re-keyed sharded root: {} -> {} ({} rows moved atomically)",
+        from.0,
+        to.0,
+        outcomes.len()
+    );
+
+    let mut verified_docs = verify_renamed(ctrl, from, to, &root_manifest)?;
+    for (fs, ts, m) in &existing_shards {
+        verified_docs += verify_renamed(ctrl, fs, ts, m)?;
+    }
+    report.documents = verified_docs;
+
+    let record = migrated_record(ctrl, from, to, root_manifest.version, out);
+    let mut deleted_total = 0usize;
+    let delete_res: Result<usize, String> = (|| {
+        for (from_prefix, _, planned) in &planned_by_prefix {
+            deleted_total += delete_source(objects, from_prefix, planned, args, out)?;
+        }
+        Ok(deleted_total)
+    })();
+    note_migrated_record(ctrl, record.as_ref(), &delete_res, args, out);
+    report.deleted = delete_res?;
+
+    // Release every carried destination lease plus any unmoved empty-shard lease.
+    let mut to_release: Vec<(NamespaceId, u64)> = Vec::new();
+    let mut renamed_from: BTreeSet<String> = BTreeSet::new();
+    let mut renamed_to: BTreeSet<String> = BTreeSet::new();
+    for (f, t, _) in &rename_entries {
+        renamed_from.insert(f.0.clone());
+        renamed_to.insert(t.0.clone());
+    }
+    for (to_id, outcome) in outcomes {
+        if let Some(token) = outcome.lease_token {
+            to_release.push((to_id, token));
+        }
+    }
+    for (id, token) in leases.iter() {
+        if !renamed_from.contains(&id.0) && !renamed_to.contains(&id.0) {
+            to_release.push((id.clone(), *token));
+        }
+    }
+    Ok((report, to_release))
 }
 
 // ─── Batch and verify ────────────────────────────────────────────────────────
@@ -1765,6 +2278,9 @@ fn verify_pair(
         }
         Ok(Some(target)) => target,
     };
+    if let Some(shards) = target.shards.filter(|&n| n > 1) {
+        return verify_sharded_pair(ctrl, objects, from, to, &target, shards, row);
+    }
     row.documents = documents(&target);
     let own: BTreeSet<String> = target
         .segments
@@ -1812,6 +2328,119 @@ fn verify_pair(
         }
         Ok(_) => {}
         Err(e) => row.problem = Some(e),
+    }
+    row
+}
+
+fn verify_sharded_pair(
+    ctrl: &dyn ControlStore,
+    objects: &dyn SegmentObjects,
+    from: &NamespaceId,
+    to: &NamespaceId,
+    target_root: &Manifest,
+    shards: u32,
+    mut row: VerifyRow,
+) -> VerifyRow {
+    for from_shard in kosha_core::sharding::shard_namespaces(from, shards) {
+        match ctrl.try_manifest_cloned(&from_shard) {
+            Err(e) => {
+                row.problem = Some(format!("reading {}'s manifest: {e}", from_shard.0));
+                return row;
+            }
+            Ok(Some(_)) => {
+                row.problem = Some(format!(
+                    "{} is still in the control plane (not migrated)",
+                    from_shard.0
+                ));
+                return row;
+            }
+            Ok(None) => {}
+        }
+    }
+    let mut shard_manifests = Vec::new();
+    for to_shard in kosha_core::sharding::shard_namespaces(to, shards) {
+        match ctrl.try_manifest_cloned(&to_shard) {
+            Err(e) => {
+                row.problem = Some(format!("reading {}'s manifest: {e}", to_shard.0));
+                return row;
+            }
+            Ok(Some(m)) => shard_manifests.push((to_shard, m)),
+            Ok(None) => {}
+        }
+    }
+    row.documents = documents(target_root)
+        + shard_manifests
+            .iter()
+            .map(|(_, m)| documents(m))
+            .sum::<u64>();
+    let family_dirs = sharded_family_owned_dirs(to, target_root, &shard_manifests);
+    let mut total_segments = 0usize;
+    let mut leftover_source = 0usize;
+    for (to_prefix_str, own) in &family_dirs {
+        let to_prefix = NamespaceId(to_prefix_str.clone());
+        // Count live segment dirs referenced at this destination home prefix.
+        let live_segs: BTreeSet<String> = shard_manifests
+            .iter()
+            .flat_map(|(shard_ns, m)| {
+                m.segments.iter().filter_map(|s| {
+                    (m.segment_home(shard_ns, &s.segment_id) == &to_prefix)
+                        .then(|| s.segment_id.0.clone())
+                })
+            })
+            .collect();
+        total_segments += live_segs.len();
+        let target_objs = match objects.list(&to_prefix.0) {
+            Ok(list) => list,
+            Err(e) => {
+                row.problem = Some(e);
+                return row;
+            }
+        };
+        let mut at_target: HashMap<String, usize> = HashMap::new();
+        for (rel, _) in target_objs {
+            if let Some((seg, _)) = rel.split_once('/') {
+                if live_segs.contains(seg) {
+                    *at_target.entry(seg.to_owned()).or_insert(0) += 1;
+                }
+            }
+        }
+        let missing: Vec<&String> = live_segs
+            .iter()
+            .filter(|s| !at_target.contains_key(*s))
+            .collect();
+        if let Some(first) = missing.first() {
+            row.problem = Some(format!(
+                "{} of {} segments have no objects under {}/ (first: {first})",
+                missing.len(),
+                live_segs.len(),
+                to_prefix.0
+            ));
+            return row;
+        }
+        let from_prefix = map_family_prefix(&to_prefix, to, from);
+        match objects.list(&from_prefix.0) {
+            Ok(list) => {
+                for (rel, _) in list {
+                    if let Some((seg, _)) = rel.split_once('/') {
+                        if own.contains(seg) {
+                            leftover_source += 1;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                row.problem = Some(e);
+                return row;
+            }
+        }
+    }
+    row.segments = total_segments;
+    if leftover_source > 0 {
+        row.note = Some(format!(
+            "{leftover_source} source objects still under {}/ (--keep-source; rerun the move \
+             without it to delete them)",
+            from.0
+        ));
     }
     row
 }
@@ -3007,5 +3636,272 @@ mod tests {
                 .is_some_and(|p| p.contains("1 of 1 segments have no objects under acme/beta/")),
             "{rows:?}"
         );
+    }
+
+    /// Sharding v2 P4-3: migrating a bare sharded root moves the root, all
+    /// `_shard-XXXX` rows, shard-owned segments, and pre-split shared segments
+    /// stored under `{from}/` atomically to `<tenant>/<name>` while preserving
+    /// every document searchable through `/v1`.
+    #[test]
+    fn migrate_sharded_namespace_round_trip() {
+        use crate::{handle_flush, handle_index, route, AppState, StateOptions};
+
+        let dir = crate::tests::test_dir();
+        let bare = ns("sharded_corpus");
+        let to = ns("acme/sharded_corpus");
+        let options = |control: Controller| StateOptions {
+            control_store: Some(Box::new(control)),
+            role: Some(crate::role::Role::Standalone),
+            writer_lease: Some(false),
+            ..Default::default()
+        };
+        let v1 =
+            |state: &AppState, line: &str, body: serde_json::Value| -> (u16, serde_json::Value) {
+                let bytes = if body.is_null() {
+                    Vec::new()
+                } else {
+                    serde_json::to_vec(&body).unwrap()
+                };
+                let response = route(
+                    &format!("{line} HTTP/1.1\r\n"),
+                    &HashMap::new(),
+                    &bytes,
+                    "acme",
+                    state,
+                );
+                let code = response
+                    .get(9..12)
+                    .and_then(|c| c.parse().ok())
+                    .unwrap_or(0);
+                let body = response
+                    .split_once("\r\n\r\n")
+                    .and_then(|(_, b)| serde_json::from_str(b).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                (code, body)
+            };
+
+        let state = AppState::with_options(dir.clone(), options(Controller::new()));
+        // 1. Write 12 pre-split documents under the bare root and flush.
+        let pre_docs: Vec<Document> = (0..12)
+            .map(|i| Document {
+                id: DocumentId(format!("pre-{i:02}")),
+                fields: vec![Field::text("title", format!("migratetoken pre {i}"))],
+            })
+            .collect();
+        let idx_pre = handle_index(
+            &serde_json::to_vec(&kosha_core::IndexRequest {
+                disable_backpressure: false,
+                condition: None,
+                namespace: bare.clone(),
+                documents: pre_docs,
+            })
+            .unwrap(),
+            &state,
+        );
+        assert!(idx_pre.starts_with("HTTP/1.1 200"), "{idx_pre}");
+        let fl_pre = handle_flush(
+            &serde_json::to_vec(&serde_json::json!({"namespace": bare.0})).unwrap(),
+            &state,
+        );
+        assert!(fl_pre.starts_with("HTTP/1.1 200"), "{fl_pre}");
+
+        // 2. Online-split into 4 shards so shards hold pre-split shared segments
+        //    homed at `sharded_corpus` plus route-mask deletion bitmaps under
+        //    `sharded_corpus/_shard-XXXX`.
+        let split_ok = crate::shard_split::split_nonempty_namespace(&state, &bare, 4).unwrap();
+        assert!(split_ok);
+
+        // 3. Write 8 post-split documents across the 4 shards and flush so
+        //    shards also own native segments under `sharded_corpus/_shard-XXXX`.
+        let post_docs: Vec<Document> = (0..8)
+            .map(|i| Document {
+                id: DocumentId(format!("post-{i:02}")),
+                fields: vec![Field::text("title", format!("migratetoken post {i}"))],
+            })
+            .collect();
+        let idx_post = handle_index(
+            &serde_json::to_vec(&kosha_core::IndexRequest {
+                disable_backpressure: false,
+                condition: None,
+                namespace: bare.clone(),
+                documents: post_docs,
+            })
+            .unwrap(),
+            &state,
+        );
+        assert!(idx_post.starts_with("HTTP/1.1 200"), "{idx_post}");
+        let fl_post = handle_flush(
+            &serde_json::to_vec(&serde_json::json!({"namespace": bare.0})).unwrap(),
+            &state,
+        );
+        assert!(fl_post.starts_with("HTTP/1.1 200"), "{fl_post}");
+
+        // Snapshot Postgres-equivalent state across a restart.
+        let mut control = Controller::new();
+        {
+            let ctrl = state.controller.lock().unwrap();
+            let root_m = ctrl.manifest_cloned(&bare).unwrap();
+            assert_eq!(root_m.shards, Some(4));
+            control.save_manifest(&bare, &root_m).unwrap();
+            for shard_ns in kosha_core::sharding::shard_namespaces(&bare, 4) {
+                if let Some(m) = ctrl.try_manifest_cloned(&shard_ns).unwrap() {
+                    control.save_manifest(&shard_ns, &m).unwrap();
+                }
+            }
+        }
+        drop(state);
+
+        // Unrelated neighbour object sharing the `sharded_corpus/` prefix.
+        let neighbour = dir.join("sharded_corpus/docs/neighbour-000001/doc_store.bin");
+        std::fs::create_dir_all(neighbour.parent().unwrap()).unwrap();
+        std::fs::write(&neighbour, b"not ours").unwrap();
+
+        let objects = LocalObjects::new(dir.clone());
+        let wal: Vec<Arc<dyn WalStore>> = vec![Arc::new(kosha_write::wal::LocalWalStore::new(
+            dir.join("_wal"),
+        ))];
+        let migrate_args = Args {
+            from: Some(bare.clone()),
+            to: Some(to.clone()),
+            ..Default::default()
+        };
+
+        // Live writer lease on one shard must refuse the migration.
+        let shard2 = kosha_core::sharding::shard_namespace(&bare, 2);
+        let tok = control
+            .acquire_writer_lease(&shard2, "ingest-2", Duration::from_secs(60))
+            .unwrap();
+        let err = migrate(
+            &mut control,
+            &objects,
+            Some(&wal),
+            &migrate_args,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("live writer"), "{err}");
+        control.release_writer_lease(&shard2, "ingest-2", tok);
+
+        // Dry run touches nothing and does not count `_shard-XXXX` as left_behind.
+        let planned = migrate(
+            &mut control,
+            &objects,
+            Some(&wal),
+            &Args {
+                dry_run: true,
+                ..migrate_args.clone()
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(planned.objects > 0 && planned.bytes > 0);
+        assert_eq!(
+            (planned.copied, planned.deleted, planned.left_behind),
+            (0, 0, 1)
+        );
+        assert!(control.has_namespace(&bare) && !control.has_namespace(&to));
+
+        // First run with `--keep-source` copies & renames atomically.
+        let first = migrate(
+            &mut control,
+            &objects,
+            Some(&wal),
+            &Args {
+                keep_source: true,
+                ..migrate_args.clone()
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(first.copied, planned.objects);
+        assert_eq!(first.deleted, 0);
+        assert!(!control.has_namespace(&bare));
+        assert!(control.has_namespace(&to));
+        for idx in 0..4 {
+            assert!(!control.has_namespace(&kosha_core::sharding::shard_namespace(&bare, idx)));
+            let to_shard = kosha_core::sharding::shard_namespace(&to, idx);
+            let m = control.manifest(&to_shard).expect("migrated shard exists");
+            // Every pre-split segment home must have been rekeyed to `acme/sharded_corpus`.
+            if let Some(branch) = &m.branch {
+                assert_eq!(branch.parent, to);
+                for home in branch.segment_homes.values() {
+                    assert!(
+                        home == &to || is_shard_of(home, &to),
+                        "un-rekeyed home: {}",
+                        home.0
+                    );
+                }
+            }
+        }
+
+        // `--verify` passes with a `--keep-source` note.
+        let (rows, bare_left) = verify(
+            &control,
+            &objects,
+            &[(bare.clone(), to.clone())],
+            &mut Vec::new(),
+        );
+        assert!(bare_left.is_empty(), "{bare_left:?}");
+        assert!(rows[0].problem.is_none(), "{rows:?}");
+        assert!(
+            rows[0]
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("--keep-source")),
+            "{rows:?}"
+        );
+
+        // Resumed rerun without `--keep-source` deletes source objects across root & shards.
+        let resumed = migrate(
+            &mut control,
+            &objects,
+            Some(&wal),
+            &migrate_args,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(resumed.resumed);
+        assert_eq!(resumed.copied, 0);
+        assert_eq!(resumed.deleted, planned.objects);
+        assert_eq!(
+            objects.list(&bare.0).unwrap(),
+            vec![("docs/neighbour-000001/doc_store.bin".to_string(), 8)]
+        );
+
+        // Final `--verify` passes cleanly with no note and no unreachable bare namespaces.
+        let (rows, bare_left) = verify(
+            &control,
+            &objects,
+            &[(bare.clone(), to.clone())],
+            &mut Vec::new(),
+        );
+        assert!(bare_left.is_empty());
+        assert!(rows[0].problem.is_none(), "{rows:?}");
+        assert!(rows[0].note.is_none(), "{rows:?}");
+
+        // Reopen AppState and verify all 20 documents (12 pre-split + 8 post-split)
+        // are returned identically through `/v1/namespaces/sharded_corpus/search`.
+        let reopened = AppState::with_options(dir.clone(), options(control));
+        let (code, found) = v1(
+            &reopened,
+            "POST /v1/namespaces/sharded_corpus/search",
+            serde_json::json!({"query_text": "migratetoken", "max_results": 50, "no_cache": true}),
+        );
+        assert_eq!(code, 200, "{found}");
+        let mut hit_ids: Vec<String> = found["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["doc_id"].as_str().unwrap().to_string())
+            .collect();
+        hit_ids.sort();
+        let mut expected_ids: Vec<String> = (0..12)
+            .map(|i| format!("pre-{i:02}"))
+            .chain((0..8).map(|i| format!("post-{i:02}")))
+            .collect();
+        expected_ids.sort();
+        assert_eq!(hit_ids, expected_ids);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
