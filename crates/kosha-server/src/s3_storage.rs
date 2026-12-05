@@ -961,6 +961,8 @@ pub struct S3Storage {
     rt: tokio::runtime::Runtime,
     client: aws_sdk_s3::Client,
     custom_endpoint: bool,
+    /// `S3Config::endpoint`, for [`Self::journal_identity`].
+    endpoint: Option<String>,
     sse: SseConfig,
     tenant_kms_key_lookup: Option<Box<TenantKmsKeyLookup>>,
 }
@@ -1021,6 +1023,7 @@ impl S3Storage {
             rt,
             client,
             custom_endpoint: config.endpoint.is_some(),
+            endpoint: config.endpoint.clone(),
             gcs: config.gcs,
             sse: config.sse,
             tenant_kms_key_lookup: None,
@@ -1082,10 +1085,14 @@ impl S3Storage {
     }
 
     /// Names the store a writer's confirmed-upload journal (#857) is
-    /// about: its records say nothing about any other store.
+    /// about: its records say nothing about any other store, including one
+    /// with the same bucket and prefix behind another endpoint.
     pub fn journal_identity(&self) -> String {
         let scheme = if self.gcs { "gs" } else { "s3" };
-        format!("{scheme}://{}/{}", self.bucket, self.prefix)
+        match &self.endpoint {
+            Some(endpoint) => format!("{scheme}://{}/{}@{endpoint}", self.bucket, self.prefix),
+            None => format!("{scheme}://{}/{}", self.bucket, self.prefix),
+        }
     }
 
     pub fn prefix(&self) -> &str {
@@ -4516,10 +4523,25 @@ pub(crate) mod capture {
             rt: tokio::runtime::Runtime::new().unwrap(),
             client,
             custom_endpoint: false,
+            endpoint: None,
             sse,
             tenant_kms_key_lookup: None,
         };
         (storage, capture)
+    }
+
+    /// #857: a journal written against one endpoint is not trusted by a
+    /// store with the same bucket and prefix behind another.
+    #[test]
+    fn journal_identity_names_the_endpoint() {
+        let dir = std::env::temp_dir().join(format!("kosha-journal-id-{}", std::process::id()));
+        let (mut storage, _) = storage(dir, "p", super::SseConfig::default());
+        assert_eq!(storage.journal_identity(), "s3://bucket/p");
+        storage.endpoint = Some("http://minio:9000".into());
+        assert_eq!(
+            storage.journal_identity(),
+            "s3://bucket/p@http://minio:9000"
+        );
     }
 }
 
@@ -5350,6 +5372,7 @@ mod error_path_tests {
             rt: tokio::runtime::Runtime::new().unwrap(),
             client: aws_sdk_s3::Client::from_conf(config),
             custom_endpoint: false,
+            endpoint: None,
             sse: SseConfig::default(),
             tenant_kms_key_lookup: None,
         };
