@@ -11409,6 +11409,123 @@ pub(crate) fn read_only_rejection(state: &AppState, ns: &NamespaceId) -> Option<
 /// shard. A failure on one shard can leave sibling shards written, which a
 /// client retry of the whole (idempotent, id-keyed) batch repairs. Returns
 /// how many documents were written.
+fn root_schema_dims_mutex(root: &NamespaceId) -> Arc<Mutex<()>> {
+    static ROOT_DIMS: std::sync::OnceLock<Mutex<HashMap<NamespaceId, std::sync::Weak<Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    let table = ROOT_DIMS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.get(root).and_then(std::sync::Weak::upgrade) {
+        return existing;
+    }
+    if guard.len() > 1024 {
+        guard.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    guard.insert(root.clone(), Arc::downgrade(&lock));
+    lock
+}
+
+/// Lock flat vector field dimensions in the sharded root schema before writes
+/// fan out to shards (sharding v2 P1-5), so concurrent first writes to
+/// distinct shards cannot establish conflicting dimensions for the same field.
+fn pin_sharded_vector_dims(
+    state: &AppState,
+    root: &NamespaceId,
+    shards: u32,
+    documents: &[kosha_core::Document],
+) -> Result<(), String> {
+    let incoming = kosha_write::extract_flat_vector_dims(documents)
+        .map_err(|e| api_error(ErrorCode::InvalidArgument, &e.to_string()))?;
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    // Fast lock-free check when every vector field is already locked on root.
+    if let Some(manifest) = state.indexer.manifest_shared(root) {
+        if let Some(schema) = &manifest.schema {
+            let mut all_known = true;
+            for (field, &dim) in &incoming {
+                match schema.vector_dim_for(field) {
+                    Some(expected) if expected != dim => {
+                        return Err(api_error(
+                            ErrorCode::InvalidArgument,
+                            &format!(
+                                "vector field '{field}' has {dim} dimensions, but '{field}' \
+                                 vectors in namespace '{}' have {expected}",
+                                root.0
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => all_known = false,
+                }
+            }
+            if all_known {
+                return Ok(());
+            }
+        }
+    }
+    // Slow path (first write introducing a new vector field): serialize on
+    // the root schema lock, reconcile against the committed root manifest,
+    // publish the locked dims to root, and propagate to shards.
+    let mu = root_schema_dims_mutex(root);
+    let _guard = mu.lock().unwrap_or_else(|p| p.into_inner());
+    for attempt in 0..3 {
+        let _ = state.refresh_write_manifest(root);
+        let mut schema = state
+            .indexer
+            .manifest_shared(root)
+            .and_then(|m| m.schema.clone())
+            .unwrap_or_default();
+        let mut changed = false;
+        for (field, &dim) in &incoming {
+            match schema.vector_dim_for(field) {
+                Some(expected) if expected != dim => {
+                    return Err(api_error(
+                        ErrorCode::InvalidArgument,
+                        &format!(
+                            "vector field '{field}' has {dim} dimensions, but '{field}' \
+                             vectors in namespace '{}' have {expected}",
+                            root.0
+                        ),
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    schema.vector_dims.insert(field.clone(), dim);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        let updated = state
+            .indexer
+            .set_schema(root, schema.clone())
+            .map_err(|e| api_error(ErrorCode::InvalidArgument, &e.to_string()))?;
+        if updated {
+            match state.publish_namespace(root) {
+                Ok(()) => {}
+                Err(KoshaError::ManifestConflict { .. }) if attempt < 2 => continue,
+                Err(e) => {
+                    return Err(publication_error(
+                        "root schema vector dims publish failed",
+                        &e,
+                    ))
+                }
+            }
+        }
+        let _ = propagate_schema_to_shards(state, root, shards, &schema);
+        return Ok(());
+    }
+    Err(api_error(
+        ErrorCode::Unavailable,
+        "concurrent schema vector dims update; retry",
+    ))
+}
+
 fn write_routed(
     state: &AppState,
     ns: &NamespaceId,
@@ -11418,6 +11535,9 @@ fn write_routed(
 ) -> Result<usize, String> {
     if let Some(response) = read_only_rejection(state, ns) {
         return Err(response);
+    }
+    if let Some(shards) = state.indexer.shard_count(ns) {
+        pin_sharded_vector_dims(state, ns, shards, &documents)?;
     }
     let write = if replace {
         replace_into
@@ -11449,6 +11569,9 @@ pub(crate) fn write_into_target(
 ) -> Result<usize, String> {
     if let Some(response) = read_only_rejection(state, root) {
         return Err(response);
+    }
+    if let Some(shards) = state.indexer.shard_count(root) {
+        pin_sharded_vector_dims(state, root, shards, &documents)?;
     }
     let write = if replace {
         replace_into
@@ -14189,6 +14312,16 @@ fn handle_put_schema_with_ns(
             .indexer
             .manifest_shared(&ns)
             .and_then(|m| m.schema.as_ref().and_then(|s| s.pinning));
+    }
+    // Locked vector dims (P1-5) are preserved unless explicitly specified.
+    if let Some(existing_dims) = state
+        .indexer
+        .manifest_shared(&ns)
+        .and_then(|m| m.schema.as_ref().map(|s| s.vector_dims.clone()))
+    {
+        for (field, dims) in existing_dims {
+            schema.vector_dims.entry(field).or_insert(dims);
+        }
     }
     upgrade_indexed_flags(&mut schema, state.indexer.manifest_shared(&ns).as_deref());
     if let Err(e) = schema.validate_embeddings() {
@@ -31795,6 +31928,71 @@ mod tests {
             serde_json::json!({"query_text": "", "filter": {"match_all": {}}, "max_results": 100, "sort": [{"_id": {"order": "asc"}}]}),
         );
         assert_eq!(plain_all["results"], sharded_all["results"]);
+    }
+
+    #[test]
+    fn concurrent_first_writes_to_two_shards_cannot_disagree_on_dims() {
+        let state = Arc::new(test_state());
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/dim_race/shards",
+            serde_json::json!({"shards": 4}),
+        );
+        let id_a = "vec-a".to_string();
+        let shard_a = kosha_core::sharding::shard_for_document(&id_a, 4);
+        let id_b = (0..1000)
+            .map(|i| format!("vec-b-{i}"))
+            .find(|id| kosha_core::sharding::shard_for_document(id, 4) != shard_a)
+            .unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let s1 = Arc::clone(&state);
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            let body = serde_json::json!({
+                "documents": [{
+                    "id": id_a,
+                    "fields": [{"name": "emb", "field_type": "Vector", "value": "[1.0, 0.0, 0.0, 0.0]"}],
+                }]
+            })
+            .to_string();
+            handle_index_with_ns("dim_race", "acme", body.as_bytes(), &s1)
+        });
+        let s2 = Arc::clone(&state);
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            let body = serde_json::json!({
+                "documents": [{
+                    "id": id_b,
+                    "fields": [{"name": "emb", "field_type": "Vector", "value": "[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]"}],
+                }]
+            })
+            .to_string();
+            handle_index_with_ns("dim_race", "acme", body.as_bytes(), &s2)
+        });
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        let ok1 = r1.starts_with("HTTP/1.1 200");
+        let ok2 = r2.starts_with("HTTP/1.1 200");
+        assert!(
+            ok1 ^ ok2,
+            "expected exactly one winner and one 400 rejection: r1={r1} r2={r2}"
+        );
+        let loser = if ok1 { &r2 } else { &r1 };
+        assert!(loser.starts_with("HTTP/1.1 400"), "expected 400: {loser}");
+
+        let root_manifest = state
+            .indexer
+            .manifest_shared(&NamespaceId("acme/dim_race".into()))
+            .unwrap();
+        let locked = root_manifest
+            .schema
+            .as_ref()
+            .and_then(|s| s.vector_dims.get("emb").copied());
+        let expected_dim = if ok1 { 4 } else { 8 };
+        assert_eq!(locked, Some(expected_dim));
     }
 
     #[test]

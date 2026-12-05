@@ -501,6 +501,41 @@ fn vector_value_dim(value: &str) -> Option<VectorValueDim> {
     })
 }
 
+/// Extract flat vector field dimensions from a batch of documents, verifying
+/// that all documents in the batch agree on each field's dimension (P1-5).
+pub fn extract_flat_vector_dims(
+    documents: &[Document],
+) -> Result<std::collections::BTreeMap<String, u32>, KoshaError> {
+    let mut dims = std::collections::BTreeMap::new();
+    for doc in documents {
+        for f in &doc.fields {
+            if f.field_type != kosha_core::FieldType::Vector {
+                continue;
+            }
+            if let Some(VectorValueDim::Flat(dim)) = vector_value_dim(&f.value) {
+                let dim_u32 = u32::try_from(dim).map_err(|_| {
+                    KoshaError::InvalidQuery(format!(
+                        "document '{}': vector field '{}' dimension {dim} overflows u32",
+                        doc.id.0, f.name
+                    ))
+                })?;
+                if let Some(&expected) = dims.get(&f.name) {
+                    if expected != dim_u32 {
+                        return Err(KoshaError::InvalidQuery(format!(
+                            "document '{}': vector field '{}' has {dim_u32} dimensions, but \
+                             earlier document in batch has {expected}",
+                            doc.id.0, f.name
+                        )));
+                    }
+                } else {
+                    dims.insert(f.name.clone(), dim_u32);
+                }
+            }
+        }
+    }
+    Ok(dims)
+}
+
 /// What this node holds for a namespace, as [`Indexer::while_quiesced`]
 /// reads it.
 #[derive(Debug, Clone)]
@@ -1887,7 +1922,8 @@ impl Indexer {
         Ok(())
     }
 
-    /// Vector field dimensions already in the namespace: from the footers
+    /// Vector field dimensions already in the namespace: from the schema
+    /// (`vector_dims` / `embedding.dims`), from the footers
     /// of its segments (those written since #204 list their columns, and
     /// every segment lists its late-interaction fields) and from documents
     /// still in the write buffer.
@@ -1898,6 +1934,15 @@ impl Indexer {
     ) -> HashMap<VectorDimKey, usize> {
         let state = handle.state.lock().unwrap().clone();
         let mut dims = HashMap::new();
+        if let Some(schema) = &state.manifest.schema {
+            for (field, &dim) in &schema.vector_dims {
+                dims.entry((field.clone(), false)).or_insert(dim as usize);
+            }
+            for (field, spec) in schema.embedded_fields() {
+                dims.entry((field.clone(), false))
+                    .or_insert(spec.dims as usize);
+            }
+        }
         for entry in &state.manifest.segments {
             // The manifest's cached footer when it has one; else the local
             // footer.json, wherever the segment lives (a branch's inherited
@@ -3905,6 +3950,8 @@ impl Indexer {
         state.manifest.schema = Some(schema);
         state.manifest.version += 1;
         state.known = true;
+        drop(state);
+        *handle.vector_dims.lock().unwrap() = None;
         Ok(true)
     }
 

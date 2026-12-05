@@ -314,6 +314,37 @@ pub fn check(
             effect: "applies to searches immediately",
         });
     }
+    // Locked vector dimensions (sharding v2 P1-5): cannot change while the
+    // namespace holds vectors for that field.
+    for (field, &dims) in &new.vector_dims {
+        if dims == 0 {
+            return Err(refuse(
+                field,
+                "vector_dims_change",
+                "declaring 0 vector dims".into(),
+            ));
+        }
+        if data.has_documents {
+            if let Some(Some(existing)) = data.vector_fields.get(field) {
+                if *existing != dims {
+                    return Err(refuse(
+                        field,
+                        "vector_dims_change",
+                        format!("changing vector dims from {existing} to {dims}"),
+                    ));
+                }
+            }
+            if let Some(prev) = old.vector_dim_for(field) {
+                if prev != dims && data.vector_fields.contains_key(field) {
+                    return Err(refuse(
+                        field,
+                        "vector_dims_change",
+                        format!("changing vector dims from {prev} to {dims}"),
+                    ));
+                }
+            }
+        }
+    }
     Ok(changes)
 }
 

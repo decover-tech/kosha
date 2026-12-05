@@ -343,6 +343,11 @@ pub struct NamespaceSchema {
     /// reads keep working, e.g. to freeze a namespace during a migration.
     #[serde(default, skip_serializing_if = "is_false")]
     pub read_only: bool,
+    /// Locked vector field dimensions (sharding v2 P1-5): maps field name to
+    /// its established flat vector dimension so concurrent first writes across
+    /// distinct shards cannot disagree on dimensions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vector_dims: BTreeMap<String, u32>,
 }
 
 /// Most pinned replicas one namespace may reserve.
@@ -439,6 +444,14 @@ impl NamespaceSchema {
     /// The embedding model declared for `field`, if any.
     pub fn embedding_for(&self, field: &str) -> Option<&EmbeddingSpec> {
         self.fields.get(field)?.embedding.as_ref()
+    }
+
+    /// Locked vector dimension for `field`, from `vector_dims` or `embedding.dims`.
+    pub fn vector_dim_for(&self, field: &str) -> Option<u32> {
+        self.vector_dims
+            .get(field)
+            .copied()
+            .or_else(|| self.embedding_for(field).map(|spec| spec.dims))
     }
 
     /// Check every field's `embedding` (#209).
