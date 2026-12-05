@@ -270,3 +270,35 @@ fn write_adopted_before_it_is_applied_is_not_buffered() {
     split.ingest.flush_namespace(&split.ns).unwrap();
     assert_eq!(split.live(), ["a"]);
 }
+
+/// An adoption that goes back: after the indexer's commit covers the
+/// in-flight write, an admin import installs a version that commits none
+/// of this writer's stream (here an empty one). The write is no longer in
+/// the namespace's manifest, so it must be buffered and published, not
+/// skipped against the checkpoint of the version the import replaced.
+#[test]
+fn import_of_a_lower_checkpoint_stops_skipping_writes_it_does_not_hold() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let scenario = fail::FailScenario::setup();
+    let split = Split::with_buffered_upserts("split-import", true);
+    let adopt = split.adopt();
+    let (ingest, ns) = (Arc::clone(&split.ingest), split.ns.clone());
+    let fired = at_seam("wal.append.after_fsync", move || {
+        adopt();
+        let version = ingest.manifest_cloned(&ns).unwrap().version;
+        ingest.restore_manifest(ns.clone(), Manifest::empty(version + 10));
+    });
+    split
+        .ingest
+        .index_documents(split.ns.clone(), vec![doc("a")])
+        .unwrap();
+    assert!(fired.load(Ordering::SeqCst));
+    scenario.teardown();
+    assert_eq!(
+        split.ingest.unindexed_usage(&split.ns).0,
+        1,
+        "the write was skipped though the installed manifest does not hold it"
+    );
+    split.ingest.flush_namespace(&split.ns).unwrap();
+    assert_eq!(split.live(), ["a"]);
+}

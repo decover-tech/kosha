@@ -216,8 +216,9 @@ struct NamespaceState {
     /// copy of the id.
     recovered_deletes: HashMap<DocumentId, u64>,
     replay_required: bool,
-    /// The highest checkpoint of this writer's own WAL stream that a
-    /// manifest it adopted (a rebase, a restore) has committed: in split
+    /// The checkpoint of this writer's own WAL stream that the manifest it
+    /// last adopted (a rebase, a restore) committed, lowered as well as
+    /// raised by each adoption (an admin import can go back): in split
     /// mode (#254), an indexer's commit of this writer's records. A write
     /// at or below it is in that manifest, so it is never buffered, put
     /// back by a failed flush, or published again from a flush round that
@@ -4188,8 +4189,11 @@ impl Indexer {
         }
         Self::set_id_index_aside(&mut state);
         let recovering = !state.recovered.is_empty();
+        // What this manifest commits, not the highest ever adopted: an
+        // admin import (or any restore) of a version with a lower own-stream
+        // checkpoint, or none, no longer holds the writes above it.
+        state.committed_through = own_cp.unwrap_or(0);
         if let Some(cp) = own_cp {
-            state.committed_through = state.committed_through.max(cp);
             Self::forget_committed_in(&mut state, cp);
         }
         // Local segments the restored manifest does not list are gone.
@@ -5786,10 +5790,12 @@ impl Indexer {
         manifest.merge_wal_checkpoints(&remote);
         manifest.carry_segment_footers_from(&state.manifest);
         manifest.carry_segment_footers_from(&remote);
-        if let Some(cp) = self.own_wal_checkpoint(namespace, &remote) {
+        let own_cp = self.own_wal_checkpoint(namespace, &remote);
+        // Set, not raised: see `install_manifest`.
+        state.committed_through = own_cp.unwrap_or(0);
+        if let Some(cp) = own_cp {
             self.wal.advance_past(namespace, cp);
             state.wal_sequence = state.wal_sequence.max(cp);
-            state.committed_through = state.committed_through.max(cp);
             Self::forget_committed_in(&mut state, cp);
         }
         let max_counter = manifest
