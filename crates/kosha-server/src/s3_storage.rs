@@ -1009,6 +1009,14 @@ impl S3Storage {
                     aws_sdk_s3::config::ResponseChecksumValidation::WhenRequired,
                 );
         }
+        // Counts every request this client sends, retries included, for
+        // `kosha_s3_*` (`s3_metrics`). Every S3 call goes through this one
+        // client (the WAL and namespace migration share it).
+        s3_builder = s3_builder.interceptor(crate::s3_metrics::RequestCounter::new(
+            &crate::s3_metrics::GLOBAL,
+            &config.bucket,
+            &config.prefix,
+        ));
         let client = aws_sdk_s3::Client::from_conf(s3_builder.build());
 
         let local = LocalStorage::new(local_root);
@@ -1045,6 +1053,27 @@ impl S3Storage {
             .config()
             .to_builder()
             .retry_config(retry)
+            .build();
+        self.client = aws_sdk_s3::Client::from_conf(config);
+        self
+    }
+
+    /// This store also counting its requests into `counts` (tests: the
+    /// process-wide counters are shared by every test).
+    #[cfg(test)]
+    pub(crate) fn with_request_counts(
+        mut self,
+        counts: &'static crate::s3_metrics::S3RequestCounts,
+    ) -> Self {
+        let config = self
+            .client
+            .config()
+            .to_builder()
+            .interceptor(crate::s3_metrics::RequestCounter::new(
+                counts,
+                &self.bucket,
+                &self.prefix,
+            ))
             .build();
         self.client = aws_sdk_s3::Client::from_conf(config);
         self
