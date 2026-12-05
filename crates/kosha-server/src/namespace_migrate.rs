@@ -2382,10 +2382,10 @@ fn verify_sharded_pair(
         let live_segs: BTreeSet<String> = shard_manifests
             .iter()
             .flat_map(|(shard_ns, m)| {
-                m.segments.iter().filter_map(|s| {
-                    (m.segment_home(shard_ns, &s.segment_id) == &to_prefix)
-                        .then(|| s.segment_id.0.clone())
-                })
+                m.segments
+                    .iter()
+                    .filter(|s| m.segment_home(shard_ns, &s.segment_id) == &to_prefix)
+                    .map(|s| s.segment_id.0.clone())
             })
             .collect();
         total_segments += live_segs.len();

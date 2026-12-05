@@ -706,7 +706,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        state.controller = Mutex::new(Box::new(SharedManifestStore::new(Arc::clone(shared))));
+        state.controller = Mutex::new(Box::new(SharedManifestStore::with_leases(Arc::clone(
+            shared,
+        ))));
         state.internal_service_key = Some(key.to_string());
         if role != role::Role::Query {
             state.writer_leases = writer_lease::WriterLeases::new(
@@ -885,6 +887,8 @@ mod tests {
         );
         assert_eq!(st, 200, "{body}");
         assert_eq!(body["deleted"], 1, "{body}");
+        let _ = std::fs::remove_dir_all(&pod_a.data_dir);
+        let _ = std::fs::remove_dir_all(&pod_b.data_dir);
     }
 
     #[test]
@@ -925,7 +929,7 @@ mod tests {
                 // Release B1's lease and let B2 claim it right before answering 409.
                 {
                     let mut ctrl = shared_srv.lock().unwrap();
-                    let _ = ctrl.release_writer_lease(&shard1_srv, "stale-pod-b1", 1);
+                    ctrl.release_writer_lease(&shard1_srv, "stale-pod-b1", 1);
                 }
                 let _ = pod_b2_for_flip
                     .writer_leases
@@ -985,6 +989,8 @@ mod tests {
                 .len()
                 == 1
         );
+        let _ = std::fs::remove_dir_all(&pod_a.data_dir);
+        let _ = std::fs::remove_dir_all(&pod_b2.data_dir);
     }
 
     #[test]
@@ -1073,7 +1079,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        query_raw.controller = Mutex::new(Box::new(SharedManifestStore::new(Arc::clone(&shared))));
+        query_raw.controller = Mutex::new(Box::new(SharedManifestStore::with_leases(Arc::clone(
+            &shared,
+        ))));
         query_raw.internal_service_key = Some(key.to_string());
         query_raw.ingest_host = Some(addr_a);
         let query = Arc::new_cyclic(|weak| {
@@ -1107,5 +1115,8 @@ mod tests {
             body["diagnostics"]["consistency_fallback"].is_null(),
             "strong read should not fall back: {body}"
         );
+        let _ = std::fs::remove_dir_all(&pod_a.data_dir);
+        let _ = std::fs::remove_dir_all(&pod_b.data_dir);
+        let _ = std::fs::remove_dir_all(&query.data_dir);
     }
 }

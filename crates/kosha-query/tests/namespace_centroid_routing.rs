@@ -479,7 +479,7 @@ fn knn_centroids_with_tombstones_recall_within_0_005() {
             .map(|(i, doc)| {
                 let sign = if i / 20 < 10 { 1.0 } else { -1.0 };
                 let offset = (i % 20) as f32 * 0.001 + (i / 20 % 10) as f32 * 0.02;
-                let sim = (sign as f64 + target as f64 * offset as f64)
+                let sim = (sign + target as f64 * offset as f64)
                     / (1.0 + (offset as f64) * (offset as f64)).sqrt();
                 (&doc.id, sim)
             })

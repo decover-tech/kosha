@@ -207,9 +207,7 @@ pub(crate) fn split_nonempty_namespace(
     if let Some(response) = read_only_rejection(state, root) {
         return Err(response);
     }
-    if let Err(e) = state.ensure_writable(root) {
-        return Err(e);
-    }
+    state.ensure_writable(root)?;
 
     // Serialize split with branch creation/deletion so lineage references stay
     // consistent across the multi-row commit.
@@ -523,9 +521,7 @@ pub(crate) fn grow_sharded_namespace(
     if let Some(response) = read_only_rejection(state, root) {
         return Err(response);
     }
-    if let Err(e) = state.ensure_writable(root) {
-        return Err(e);
-    }
+    state.ensure_writable(root)?;
 
     let _branch_guard = state.branch_lock.lock().unwrap_or_else(|p| p.into_inner());
 
@@ -741,7 +737,7 @@ pub(crate) fn grow_sharded_namespace(
                         let seg_dir =
                             old_manifest.segment_dir(&state.data_dir, old_ns, &entry.segment_id);
                         #[cfg(feature = "s3")]
-                        hydrate_doc_ids(state, &[seg_dir.clone()])?;
+                        hydrate_doc_ids(state, std::slice::from_ref(&seg_dir))?;
                         kosha_write::route_masks_for_segment_dir(
                             &seg_dir,
                             entry.doc_count,
@@ -982,7 +978,7 @@ mod tests {
     }
 
     fn make_doc(i: usize) -> serde_json::Value {
-        let cat = if i % 2 == 0 { "even" } else { "odd" };
+        let cat = if i.is_multiple_of(2) { "even" } else { "odd" };
         let v = [
             ((i % 7) as f32 + 0.1) / 10.0,
             ((i % 5) as f32 + 0.2) / 10.0,
@@ -1220,6 +1216,9 @@ mod tests {
             search_ids_and_scores(&old_hit).is_empty(),
             "superseded copy of doc-0005 in shared segment must be tombstoned: {old_hit}"
         );
+        let dir = state.data_dir.clone();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1272,6 +1271,9 @@ mod tests {
         assert_eq!(st, 200, "{exists}");
         assert_eq!(exists["existing"].as_array().unwrap().len(), 20);
         assert!(exists["missing"].as_array().unwrap().is_empty());
+        let dir = state.data_dir.clone();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1575,6 +1577,12 @@ mod tests {
                 );
             }
         }
+        let oracle_dir = oracle.data_dir.clone();
+        let sharded_dir = sharded.data_dir.clone();
+        drop(oracle);
+        drop(sharded);
+        let _ = std::fs::remove_dir_all(&oracle_dir);
+        let _ = std::fs::remove_dir_all(&sharded_dir);
     }
 
     #[test]
@@ -1821,5 +1829,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["doc-0042"]
         );
+        let dir = state.data_dir.clone();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

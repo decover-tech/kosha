@@ -17656,6 +17656,12 @@ mod tests {
         /// the store (write path, 12-03).
         ensures: Arc<std::sync::atomic::AtomicU64>,
         swaps: Arc<std::sync::atomic::AtomicU64>,
+        /// When `false` (default for legacy unfenced multi-node tests), lease
+        /// methods use the unfenced `ControlStore` defaults and fenced CAS
+        /// routes through `compare_and_swap_manifest` so injected failures and
+        /// swap counters apply. Set via [`Self::with_leases`] for multi-pod
+        /// leaseholder tests (`shard_forward`).
+        enforce_leases: bool,
     }
     struct InjectedBranchCommitFailure {
         namespace: NamespaceId,
@@ -17892,6 +17898,9 @@ mod tests {
             holder: &str,
             ttl: Duration,
         ) -> Result<Option<u64>, KoshaError> {
+            if !self.enforce_leases {
+                return Ok(Some(0));
+            }
             ControlStore::acquire_writer_lease(&mut *self.inner.lock().unwrap(), id, holder, ttl)
         }
         fn acquire_writer_lease_with_address(
@@ -17901,6 +17910,9 @@ mod tests {
             holder_address: Option<&str>,
             ttl: Duration,
         ) -> Result<Option<u64>, KoshaError> {
+            if !self.enforce_leases {
+                return Ok(Some(0));
+            }
             ControlStore::acquire_writer_lease_with_address(
                 &mut *self.inner.lock().unwrap(),
                 id,
@@ -17916,6 +17928,9 @@ mod tests {
             token: u64,
             ttl: Duration,
         ) -> Result<bool, KoshaError> {
+            if !self.enforce_leases {
+                return Ok(true);
+            }
             ControlStore::renew_writer_lease(
                 &mut *self.inner.lock().unwrap(),
                 id,
@@ -17930,12 +17945,18 @@ mod tests {
             holder: &str,
             token: u64,
         ) -> Result<(), KoshaError> {
+            if !self.enforce_leases {
+                return Ok(());
+            }
             ControlStore::release_writer_lease(&mut *self.inner.lock().unwrap(), id, holder, token)
         }
         fn writer_lease_info(
             &self,
             id: &NamespaceId,
         ) -> Result<Option<kosha_core::WriterLeaseInfo>, KoshaError> {
+            if !self.enforce_leases {
+                return Ok(None);
+            }
             ControlStore::writer_lease_info(&*self.inner.lock().unwrap(), id)
         }
         fn heartbeat_ingest_member(
@@ -17958,6 +17979,9 @@ mod tests {
             manifest: kosha_core::Manifest,
             token: Option<u64>,
         ) -> Result<(), KoshaError> {
+            if !self.enforce_leases {
+                return self.compare_and_swap_manifest(id, expected, manifest);
+            }
             ControlStore::compare_and_swap_manifest_fenced(
                 &mut *self.inner.lock().unwrap(),
                 id,
@@ -17983,6 +18007,14 @@ mod tests {
                 commit_on_next_version_read: Default::default(),
                 ensures: Default::default(),
                 swaps: Default::default(),
+                enforce_leases: false,
+            }
+        }
+
+        pub(crate) fn with_leases(inner: Arc<Mutex<kosha_control::Controller>>) -> Self {
+            Self {
+                enforce_leases: true,
+                ..Self::new(inner)
             }
         }
     }
@@ -19205,14 +19237,7 @@ mod tests {
     }
 
     pub(crate) fn shared_store() -> SharedManifestStore {
-        SharedManifestStore {
-            inner: Arc::new(Mutex::new(kosha_control::Controller::new())),
-            branch_commit_failure: Default::default(),
-            lose_next_commit_reply: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            commit_on_next_version_read: Arc::new(Mutex::new(None)),
-            ensures: Default::default(),
-            swaps: Default::default(),
-        }
+        SharedManifestStore::new(Arc::new(Mutex::new(kosha_control::Controller::new())))
     }
 
     /// A control store that can be taken down: version reads, the batched

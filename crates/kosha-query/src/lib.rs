@@ -6260,8 +6260,9 @@ impl Searcher {
             };
 
             if lookup_limit > 0 {
+                type CentroidPlan = (Vec<(String, u32, f32)>, usize);
                 let is_sharded = manifest.shards.is_some_and(|n| n > 1);
-                let planned: Option<(Vec<(String, u32, f32)>, usize)> = if is_sharded {
+                let planned: Option<CentroidPlan> = if is_sharded {
                     self.sharded_centroid_snapshots(namespace, manifest)
                         .and_then(|shard_snaps| {
                             let mut eligible_by_shard: HashMap<(u32, String), String> =
