@@ -69,3 +69,7 @@ ALTER TABLE IF EXISTS kosha.saml_replays OWNER TO kosha;
 ALTER TABLE IF EXISTS kosha.ip_allowlists OWNER TO kosha;
 -- 015_ingest_placement.sql (sharding v2 P2-1)
 ALTER TABLE IF EXISTS kosha.ingest_members OWNER TO kosha;
+-- The server's record of the migrations it applied (SCHEMA_MIGRATIONS_TABLE
+-- in kosha-control/src/postgres.rs). The server creates it itself, so it is
+-- normally its own already; IF EXISTS for an instance it never booted on.
+ALTER TABLE IF EXISTS kosha.schema_migrations OWNER TO kosha;

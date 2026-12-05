@@ -42,5 +42,13 @@ CREATE TABLE IF NOT EXISTS kosha.billing_invoices (
 );
 
 -- The account-standing refresh reads every unpaid invoice.
-CREATE INDEX IF NOT EXISTS idx_billing_invoices_open
-    ON kosha.billing_invoices (tenant_id) WHERE status = 'open';
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_billing_invoices_open')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_billing_invoices_open
+            ON kosha.billing_invoices (tenant_id) WHERE status = 'open';
+    END IF;
+END
+$$;

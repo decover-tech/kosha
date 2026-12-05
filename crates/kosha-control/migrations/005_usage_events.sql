@@ -28,7 +28,23 @@ CREATE TABLE IF NOT EXISTS kosha.usage_events (
 );
 
 -- Every read is a time window, for one tenant or for all of them.
-CREATE INDEX IF NOT EXISTS idx_usage_events_tenant_time
-    ON kosha.usage_events (tenant_id, occurred_at_ms);
-CREATE INDEX IF NOT EXISTS idx_usage_events_time
-    ON kosha.usage_events (occurred_at_ms);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_usage_events_tenant_time')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_usage_events_tenant_time
+            ON kosha.usage_events (tenant_id, occurred_at_ms);
+    END IF;
+END
+$$;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_usage_events_time')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_usage_events_time
+            ON kosha.usage_events (occurred_at_ms);
+    END IF;
+END
+$$;

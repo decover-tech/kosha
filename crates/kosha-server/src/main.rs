@@ -3517,7 +3517,7 @@ impl AppState {
         if !self.writer_leases.enabled() {
             return;
         }
-        let every = (self.writer_leases.ttl() / 3).max(Duration::from_millis(100));
+        let every = self.writer_leases.renew_interval();
         let weak = Arc::downgrade(self);
         std::thread::Builder::new()
             .name("kosha-writer-lease".into())
@@ -5304,15 +5304,24 @@ impl AppState {
                 .lock()
                 .unwrap()
                 .compare_and_swap_manifest_fenced(ns, expected_version, manifest.clone(), token);
+            let cas = swapping.elapsed();
+            let outcome = ingest_stats::CasOutcome::of(&committed);
+            self.ingest_stats.cas_attempt(outcome, cas);
+            let slow = self.writer_leases.renew_interval();
+            if cas > slow {
+                eprintln!(
+                    "WARN: manifest CAS on namespace {} took {cas:.1?} ({}, expected version \
+                     {expected_version}), longer than the writer-lease renewal interval \
+                     {slow:?}: a lease renewal waited for it, and every other commit of this \
+                     namespace did too (look for a lock in pg_locks / pg_stat_activity)",
+                    ns.0,
+                    outcome.as_str(),
+                );
+            }
             match committed {
                 Ok(()) => {
-                    self.ingest_stats.published(
-                        ns,
-                        ahead,
-                        uploaded,
-                        swapping.elapsed(),
-                        manifest.segments.len(),
-                    );
+                    self.ingest_stats
+                        .published(ns, ahead, uploaded, cas, manifest.segments.len());
                     // Crash-point seam (#257): committed remotely, not yet
                     // acknowledged locally (WAL not reclaimed).
                     fail::fail_point!("publish.after_cas_before_ack");

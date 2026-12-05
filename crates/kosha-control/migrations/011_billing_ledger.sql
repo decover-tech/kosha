@@ -20,8 +20,16 @@ CREATE TABLE IF NOT EXISTS kosha.billing_plan_changes (
     to_plan       TEXT NOT NULL,
     source        TEXT NOT NULL         -- admin | checkout
 );
-CREATE INDEX IF NOT EXISTS idx_billing_plan_changes_tenant
-    ON kosha.billing_plan_changes (tenant_id, changed_at_ms);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_billing_plan_changes_tenant')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_billing_plan_changes_tenant
+            ON kosha.billing_plan_changes (tenant_id, changed_at_ms);
+    END IF;
+END
+$$;
 
 -- Stripe event ids already processed: a redelivery is acknowledged and not
 -- applied again.
@@ -53,8 +61,16 @@ CREATE TABLE IF NOT EXISTS kosha.billing_notices (
     kind       TEXT NOT NULL,
     sent_at_ms BIGINT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_billing_notices_sent
-    ON kosha.billing_notices (sent_at_ms);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_billing_notices_sent')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_billing_notices_sent
+            ON kosha.billing_notices (sent_at_ms);
+    END IF;
+END
+$$;
 
 -- The provider's default payment method of each tenant, as last reported
 -- (an id such as pm_..., never card data).

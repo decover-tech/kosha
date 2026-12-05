@@ -15,5 +15,13 @@ CREATE TABLE IF NOT EXISTS kosha.admin_idempotency (
     PRIMARY KEY (scope, idempotency_key)
 );
 
-CREATE INDEX IF NOT EXISTS idx_admin_idempotency_expires_at
-    ON kosha.admin_idempotency (expires_at);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_admin_idempotency_expires_at')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_admin_idempotency_expires_at
+            ON kosha.admin_idempotency (expires_at);
+    END IF;
+END
+$$;

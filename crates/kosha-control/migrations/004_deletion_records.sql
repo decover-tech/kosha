@@ -33,10 +33,26 @@ CREATE TABLE IF NOT EXISTS kosha.deletion_records (
 );
 
 -- The resume sweep reads pending rows, oldest first.
-CREATE INDEX IF NOT EXISTS idx_deletion_records_pending
-    ON kosha.deletion_records (requested_at)
-    WHERE state = 'pending';
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_deletion_records_pending')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_deletion_records_pending
+            ON kosha.deletion_records (requested_at)
+            WHERE state = 'pending';
+    END IF;
+END
+$$;
 
 -- Per-tenant listings (admin).
-CREATE INDEX IF NOT EXISTS idx_deletion_records_tenant
-    ON kosha.deletion_records (tenant_id, requested_at);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_deletion_records_tenant')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_deletion_records_tenant
+            ON kosha.deletion_records (tenant_id, requested_at);
+    END IF;
+END
+$$;

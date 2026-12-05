@@ -119,10 +119,26 @@ CREATE TABLE IF NOT EXISTS kosha.exports (
     expires_at      TIMESTAMPTZ
 );
 
-CREATE INDEX IF NOT EXISTS idx_exports_tenant_namespace
-    ON kosha.exports (tenant_id, namespace, created_at);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_exports_tenant_namespace')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_exports_tenant_namespace
+            ON kosha.exports (tenant_id, namespace, created_at);
+    END IF;
+END
+$$;
 
 -- Segment GC reads the pins of active exports on every run.
-CREATE INDEX IF NOT EXISTS idx_exports_active
-    ON kosha.exports (created_at)
-    WHERE state IN ('pending', 'running');
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_exports_active')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_exports_active
+            ON kosha.exports (created_at)
+            WHERE state IN ('pending', 'running');
+    END IF;
+END
+$$;

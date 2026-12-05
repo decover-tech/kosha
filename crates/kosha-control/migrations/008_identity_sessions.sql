@@ -39,8 +39,16 @@ CREATE TABLE IF NOT EXISTS kosha.auth_tokens (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_auth_tokens_user
-    ON kosha.auth_tokens (user_id);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_auth_tokens_user')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_auth_tokens_user
+            ON kosha.auth_tokens (user_id);
+    END IF;
+END
+$$;
 
 -- Console sessions. Only ever authenticate /v1/console routes, never the
 -- data plane.
@@ -54,8 +62,16 @@ CREATE TABLE IF NOT EXISTS kosha.sessions (
     revoked_at   TIMESTAMPTZ
 );
 
-CREATE INDEX IF NOT EXISTS idx_sessions_user
-    ON kosha.sessions (user_id);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_sessions_user')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_sessions_user
+            ON kosha.sessions (user_id);
+    END IF;
+END
+$$;
 
 -- An external account (Google, GitHub, an organization's OIDC provider)
 -- linked to a user.
@@ -68,8 +84,16 @@ CREATE TABLE IF NOT EXISTS kosha.user_identities (
     PRIMARY KEY (provider, subject)
 );
 
-CREATE INDEX IF NOT EXISTS idx_user_identities_user
-    ON kosha.user_identities (user_id);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_user_identities_user')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_user_identities_user
+            ON kosha.user_identities (user_id);
+    END IF;
+END
+$$;
 
 -- One organization's OIDC single sign-on.
 CREATE TABLE IF NOT EXISTS kosha.org_sso (
@@ -95,11 +119,31 @@ CREATE TABLE IF NOT EXISTS kosha.login_flows (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- For a database that ran an earlier draft of this file.
-ALTER TABLE kosha.login_flows ADD COLUMN IF NOT EXISTS connect_user_id TEXT;
+-- For a database that ran an earlier draft of this file. Guarded: even a
+-- no-op ALTER TABLE takes an ACCESS EXCLUSIVE lock.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute
+        WHERE attrelid = 'kosha.login_flows'::regclass
+          AND attname = 'connect_user_id'
+          AND NOT attisdropped
+    ) THEN
+        ALTER TABLE kosha.login_flows ADD COLUMN IF NOT EXISTS connect_user_id TEXT;
+    END IF;
+END
+$$;
 
-CREATE INDEX IF NOT EXISTS idx_sessions_auth_method
-    ON kosha.sessions (auth_method) WHERE revoked_at IS NULL;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_sessions_auth_method')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_sessions_auth_method
+            ON kosha.sessions (auth_method) WHERE revoked_at IS NULL;
+    END IF;
+END
+$$;
 
 -- Who created a key through the console, so removing a member can revoke
 -- the keys they made. No foreign key: the key row may be deleted with its
@@ -112,5 +156,13 @@ CREATE TABLE IF NOT EXISTS kosha.api_key_creators (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_api_key_creators_org_user
-    ON kosha.api_key_creators (org_id, user_id);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_api_key_creators_org_user')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_api_key_creators_org_user
+            ON kosha.api_key_creators (org_id, user_id);
+    END IF;
+END
+$$;
