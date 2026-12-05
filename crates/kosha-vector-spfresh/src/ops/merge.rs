@@ -2,15 +2,26 @@
 //! nearest active neighbor, then Reassign to fix any NPA violations the
 //! deleted centroid left behind.
 
+use std::collections::HashSet;
+
 use crate::centroid_probe::nearest_active_posting;
 use crate::ops::reassign::run_reassign;
 use crate::point::mean_vector;
 use crate::posting::PostingId;
 use crate::ClusterIndex;
 
-pub(crate) fn merge_posting(index: &mut ClusterIndex, posting_id: PostingId) {
+pub(crate) struct MergeOutcome {
+    pub(crate) target_id: PostingId,
+    pub(crate) target_live_before: usize,
+    pub(crate) grown: HashSet<PostingId>,
+}
+
+pub(crate) fn merge_posting(
+    index: &mut ClusterIndex,
+    posting_id: PostingId,
+) -> Option<MergeOutcome> {
     if index.active_posting_count() <= 1 {
-        return;
+        return None;
     }
 
     let mut this = index.postings[posting_id]
@@ -24,7 +35,9 @@ pub(crate) fn merge_posting(index: &mut ClusterIndex, posting_id: PostingId) {
     // neighbor search without needing an explicit exclude list.
     let target_id = nearest_active_posting(&index.postings, &this_centroid)
         .expect("active_posting_count() > 1 was checked above");
-    let old_target_centroid = index.postings[target_id].as_ref().unwrap().centroid.clone();
+    let target = index.postings[target_id].as_ref().unwrap();
+    let old_target_centroid = target.centroid.clone();
+    let target_live_before = target.live_count();
 
     for e in this_entries {
         index.owner_map.insert(e.id, target_id);
@@ -49,10 +62,15 @@ pub(crate) fn merge_posting(index: &mut ClusterIndex, posting_id: PostingId) {
 
     // A merge is always a fresh top-level trigger (like an insert
     // overflowing a posting), not itself a cascade step — depth 0.
-    run_reassign(
+    let grown = run_reassign(
         index,
         &[this_centroid, old_target_centroid],
         &[target_id],
         0,
     );
+    Some(MergeOutcome {
+        target_id,
+        target_live_before,
+        grown,
+    })
 }

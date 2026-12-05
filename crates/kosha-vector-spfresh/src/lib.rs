@@ -216,6 +216,11 @@ pub struct RebalanceStats {
     /// no progress: `balanced_bisect` could not separate them, or Reassign
     /// moved the halves back together (near-identical members).
     pub postings_left_oversized: usize,
+    /// Postings left under `min_posting_size` (with more than one active
+    /// posting) because merging them into their nearest neighbor made no
+    /// progress: Reassign evacuated the target's other members right back
+    /// out (e.g. a small set of real vectors next to identical placeholders).
+    pub postings_left_undersized: usize,
 }
 
 /// A read-only snapshot of one posting's live content — centroid plus
@@ -418,6 +423,12 @@ impl ClusterIndex {
         // the split "succeeds", the posting is as large as before, and an
         // empty sibling is left behind. Retrying it never ends.
         let mut unsplittable: HashSet<PostingId> = HashSet::new();
+        // A posting whose merge into its nearest neighbor made no progress
+        // (Reassign evacuated the target's other members back out, leaving
+        // the target still undersized and no larger than before): retrying
+        // it chain-reacts across identical-centroid neighbors and snowballs
+        // them into oversized clumps.
+        let mut unmergeable: HashSet<PostingId> = HashSet::new();
         // Backstop for a cycle the per-posting check does not see (two
         // postings trading members): no rebalance needs more splits than
         // a few times the postings its vectors can fill.
@@ -461,23 +472,44 @@ impl ClusterIndex {
                             continue;
                         }
                         match ops::split::split_posting_sibling(self, pid, 0) {
-                            Some(sibling) => {
+                            Some(outcome) => {
+                                let sibling = outcome.sibling;
                                 stats.postings_split += 1;
                                 split_any = true;
+                                for &g in &outcome.grown {
+                                    unsplittable.remove(&g);
+                                    unmergeable.remove(&g);
+                                }
                                 // No progress: Reassign emptied one
                                 // half back into the other, which holds
-                                // as many as the posting did. (A half
-                                // that grew from its neighbours while
-                                // its sibling kept members is real
-                                // progress and is split again.)
+                                // as many as the posting did. Reclaim the
+                                // empty half immediately so the merge pass
+                                // below does not churn on it. (A half that
+                                // grew from its neighbours while its
+                                // sibling kept members is real progress
+                                // and is split again.)
                                 let count = |index: &Self, id: PostingId| {
                                     index.postings[id].as_ref().map_or(0, |p| p.live_count())
                                 };
                                 let (left, right) = (count(self, pid), count(self, sibling));
                                 if right == 0 && left >= live {
                                     unsplittable.insert(pid);
+                                    if self.active_posting_count() > 1 {
+                                        self.free_slot(sibling);
+                                        unsplittable.remove(&sibling);
+                                        unmergeable.remove(&sibling);
+                                    }
                                 } else if left == 0 && right >= live {
                                     unsplittable.insert(sibling);
+                                    if self.active_posting_count() > 1 {
+                                        self.free_slot(pid);
+                                        unsplittable.remove(&pid);
+                                        unmergeable.remove(&pid);
+                                    }
+                                } else {
+                                    unsplittable.remove(&sibling);
+                                    unmergeable.remove(&pid);
+                                    unmergeable.remove(&sibling);
                                 }
                             }
                             None => {
@@ -494,20 +526,71 @@ impl ClusterIndex {
             if self.config.enable_merge {
                 let mut active = self.active_posting_count();
                 for pid in self.active_posting_ids().collect::<Vec<_>>() {
+                    if unmergeable.contains(&pid) {
+                        continue;
+                    }
                     // May already have been merged away by this loop.
                     let Some(p) = self.postings[pid].as_ref() else {
                         continue;
                     };
-                    if active > 1 && p.live_count() < self.config.min_posting_size {
-                        ops::merge::merge_posting(self, pid);
-                        // The merge target grew and the freed slot may be
-                        // reused: retry splits from scratch next round.
-                        unsplittable.clear();
-                        stats.postings_merged += 1;
-                        changed = true;
-                        // Reassign can cascade into splits, so recount
-                        // rather than assume one fewer.
+                    let src_live = p.live_count();
+                    if active <= 1 || src_live >= self.config.min_posting_size {
+                        continue;
+                    }
+                    if src_live == 0 {
+                        self.free_slot(pid);
+                        unsplittable.remove(&pid);
+                        unmergeable.remove(&pid);
                         active = self.active_posting_count();
+                        continue;
+                    }
+                    if let Some(outcome) = ops::merge::merge_posting(self, pid) {
+                        let target = outcome.target_id;
+                        unsplittable.remove(&pid);
+                        unmergeable.remove(&pid);
+                        unsplittable.remove(&target);
+                        for &g in &outcome.grown {
+                            unsplittable.remove(&g);
+                            unmergeable.remove(&g);
+                        }
+                        stats.postings_merged += 1;
+                        active = self.active_posting_count();
+
+                        let tgt_live = self.postings[target].as_ref().map_or(0, |p| p.live_count());
+                        if tgt_live == 0 && active > 1 {
+                            self.free_slot(target);
+                            unsplittable.remove(&target);
+                            unmergeable.remove(&target);
+                            active = self.active_posting_count();
+                            changed = true;
+                        } else if tgt_live >= self.config.min_posting_size {
+                            unmergeable.remove(&target);
+                            changed = true;
+                        } else if tgt_live <= src_live.max(outcome.target_live_before) {
+                            // Reassign evacuated the target's other
+                            // members right back out, leaving the target
+                            // still undersized and its centroid skewed
+                            // toward the evacuated members. Re-center it
+                            // on what remains and stop retrying merges.
+                            if let Some(p) = self.postings[target].as_mut() {
+                                p.gc();
+                                if !p.entries.is_empty() {
+                                    p.centroid = mean_vector(
+                                        p.entries.iter().map(|e| e.vector.as_slice()),
+                                        self.config.dim,
+                                    );
+                                }
+                            }
+                            unmergeable.insert(target);
+                            if !outcome.grown.is_empty() {
+                                changed = true;
+                            }
+                        } else {
+                            // Real progress (e.g. two small postings
+                            // combined into a larger one): keep merging.
+                            unmergeable.remove(&target);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -528,10 +611,19 @@ impl ClusterIndex {
             }
         }
         let max = self.config.max_posting_size;
+        let min = self.config.min_posting_size;
+        let active = self.active_posting_count();
         stats.postings_left_oversized = self
             .active_posting_ids()
             .filter(|pid| self.postings[*pid].as_ref().unwrap().live_count() > max)
             .count();
+        stats.postings_left_undersized = if active > 1 {
+            self.active_posting_ids()
+                .filter(|pid| self.postings[*pid].as_ref().unwrap().live_count() < min)
+                .count()
+        } else {
+            0
+        };
 
         stats
     }
