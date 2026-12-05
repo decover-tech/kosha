@@ -1647,6 +1647,35 @@ fn live_docs(manifest: &kosha_core::Manifest) -> u32 {
         .sum()
 }
 
+/// Live document ids of a committed manifest (deletion vectors resolved),
+/// sorted; its segments are made local on `state` first.
+#[cfg(feature = "s3")]
+fn live_ids(state: &AppState, manifest: &kosha_core::Manifest) -> Vec<String> {
+    let dirs: Vec<PathBuf> = manifest
+        .segments
+        .iter()
+        .map(|e| manifest.segment_dir(&state.data_dir, &ns(), &e.segment_id))
+        .collect();
+    assert!(state.ensure_segments_local(&dirs, false).missing.is_empty());
+    let mut ids: Vec<String> = manifest
+        .segments
+        .iter()
+        .zip(&dirs)
+        .flat_map(|(entry, dir)| {
+            let dead = manifest.tombstones.get(&entry.segment_id);
+            kosha_segment::SegmentReader::open(dir.clone())
+                .unwrap()
+                .iter_doc_records()
+                .map(|r| r.unwrap())
+                .filter(|r| !dead.is_some_and(|d| d.contains(&r.doc_seq)))
+                .map(|r| r.doc_id.0)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
 /// A split-mode ingest's delete is applied locally and then published
 /// (`delete_in`). When the manifest refresher installs a newer indexer
 /// version in between, the ingest must keep its unpublished delete, and
@@ -1707,10 +1736,17 @@ fn split_mode_refresher_install_keeps_the_ingests_unpublished_delete() {
     let published = ingest.hydrated_remote_manifest(&ns()).unwrap().unwrap();
     assert!(published.version > newer, "the delete was never published");
     let total: u32 = published.segments.iter().map(|e| e.doc_count).sum();
-    assert_eq!(
-        total - live_docs(&published),
-        before as u32,
+    assert!(
+        total - live_docs(&published) >= before as u32,
         "the committed manifest lost the ingest's delete"
+    );
+    // `b` and `c`, once each. The delete's flush wrote the ingest's
+    // buffered `c` into a segment of its own; the indexer had committed
+    // `c` too, so the rebase onto its version tombstones that copy.
+    assert_eq!(
+        live_ids(&ingest, &published),
+        ["b", "c"],
+        "the delete was lost or `c` is live twice"
     );
 }
 
