@@ -9697,15 +9697,14 @@ fn check_namespace_storage(
     if let Some(shards) = shards {
         members.extend(kosha_core::sharding::shard_namespaces(ns, shards));
     }
-    let mut bytes = 0u64;
-    for member in members {
+    let member_results = fan_out_shards(members, |member| {
         state
             .refresh_write_manifest(&member)
             .map_err(|error| match error {
                 KoshaError::ControlPlane(_) => control_store_unavailable(&error.to_string()),
                 _ => publication_error("namespace storage manifest refresh failed", &error),
             })?;
-        bytes = bytes.saturating_add(state.indexer.pending_storage_bytes(&member));
+        let mut member_bytes = state.indexer.pending_storage_bytes(&member);
         if let Some(manifest) = state.indexer.manifest_shared(&member) {
             let Some(stored) = usage::owned_segment_bytes(state, &member, &manifest, true) else {
                 return Err(api_error(
@@ -9713,8 +9712,13 @@ fn check_namespace_storage(
                     "namespace storage size unavailable",
                 ));
             };
-            bytes = bytes.saturating_add(stored);
+            member_bytes = member_bytes.saturating_add(stored);
         }
+        Ok::<u64, String>(member_bytes)
+    });
+    let mut bytes = 0u64;
+    for res in member_results {
+        bytes = bytes.saturating_add(res?);
     }
     if bytes <= max {
         let incoming = if replace {
@@ -9722,18 +9726,18 @@ fn check_namespace_storage(
                 Some(shards) => route_to_shards(ns, shards, documents.to_vec()),
                 None => vec![(ns.clone(), documents.to_vec())],
             };
-            batches
-                .into_iter()
-                .try_fold(0u64, |total, (member, docs)| {
-                    hydrate_replacement_segments(state, &member)?;
-                    let bytes = state
-                        .indexer
-                        .merged_replacement_bytes(&member, docs)
-                        .map_err(|error| {
-                            server_error("replacement size estimate failed", &error)
-                        })?;
-                    Ok::<_, String>(total.saturating_add(bytes))
-                })?
+            let batch_results = fan_out_shards(batches, |(member, docs)| {
+                hydrate_replacement_segments(state, &member)?;
+                state
+                    .indexer
+                    .merged_replacement_bytes(&member, docs)
+                    .map_err(|error| server_error("replacement size estimate failed", &error))
+            });
+            let mut total = 0u64;
+            for res in batch_results {
+                total = total.saturating_add(res?);
+            }
+            total
         } else {
             documents
                 .iter()
@@ -11417,6 +11421,30 @@ fn write_routed(
     write_to_shards(state, ns, documents, write, mode).map_err(|f| f.render(mode))
 }
 
+/// Run `f` across `items` concurrently via `std::thread::scope`, preserving
+/// input order. Runs inline when `items.len() <= 1`.
+pub(crate) fn fan_out_shards<T, R, F>(items: Vec<T>, f: F) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> R + Sync,
+{
+    if items.len() <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let f = &f;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .into_iter()
+            .map(|item| scope.spawn(move || f(item)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("shard worker thread panicked"))
+            .collect()
+    })
+}
+
 fn write_to_shards(
     state: &AppState,
     ns: &NamespaceId,
@@ -11433,24 +11461,7 @@ fn write_to_shards(
         return write(state, ns, documents, mode);
     };
     let routed = route_to_shards(ns, shards, documents);
-    if routed.len() <= 1 {
-        let mut total = 0;
-        for (shard, docs) in routed {
-            total += write(state, &shard, docs, mode)?;
-        }
-        return Ok(total);
-    }
-    // Phase V.1: fan out writes across shards concurrently.
-    let results: Vec<Result<usize, WriteFailure>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = routed
-            .into_iter()
-            .map(|(shard, docs)| scope.spawn(move || write(state, &shard, docs, mode)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("shard writer thread panicked"))
-            .collect()
-    });
+    let results = fan_out_shards(routed, |(shard, docs)| write(state, &shard, docs, mode));
     combine_shard_writes(results)
 }
 
@@ -11682,13 +11693,22 @@ fn handle_exists(body: &[u8], state: &AppState) -> String {
                 let shard = kosha_core::sharding::shard_for_document(&id.0, shards);
                 grouped.entry(shard).or_default().push(id);
             }
+            let targets: Vec<(NamespaceId, Vec<kosha_core::DocumentId>)> = grouped
+                .into_iter()
+                .map(|(shard, ids)| {
+                    (
+                        kosha_core::sharding::shard_namespace(&request.namespace, shard),
+                        ids,
+                    )
+                })
+                .filter(|(shard, _)| state.indexer.manifest_version(shard).is_some())
+                .collect();
+            let results = fan_out_shards(targets, |(shard, shard_ids)| {
+                existing_ids_in(state, &shard, &shard_ids)
+            });
             let mut existing = std::collections::HashSet::new();
-            for (shard, ids) in grouped {
-                let shard = kosha_core::sharding::shard_namespace(&request.namespace, shard);
-                if state.indexer.manifest_version(&shard).is_none() {
-                    continue;
-                }
-                match existing_ids_in(state, &shard, &ids) {
+            for result in results {
+                match result {
                     Ok(set) => existing.extend(set),
                     Err(response) => return response,
                 }
@@ -12031,16 +12051,20 @@ fn flush_and_publish(
     namespace: &NamespaceId,
     wait: bool,
 ) -> Result<bool, String> {
-    // A sharded namespace (#207) flushes and publishes each shard; the
-    // root itself never buffers documents.
+    // A sharded namespace (#207) flushes and publishes each shard in parallel;
+    // the root itself never buffers documents.
     if let Some(shards) = state.indexer.shard_count(namespace) {
+        let active: Vec<NamespaceId> = kosha_core::sharding::shard_namespaces(namespace, shards)
+            .into_iter()
+            .filter(|shard| {
+                state.indexer.manifest_version(shard).is_some()
+                    || state.indexer.pending_doc_count(shard) > 0
+            })
+            .collect();
+        let results = fan_out_shards(active, |shard| flush_and_publish(state, &shard, wait));
         let mut published = true;
-        for shard in kosha_core::sharding::shard_namespaces(namespace, shards) {
-            if state.indexer.manifest_version(&shard).is_some()
-                || state.indexer.pending_doc_count(&shard) > 0
-            {
-                published &= flush_and_publish(state, &shard, wait)?;
-            }
+        for res in results {
+            published &= res?;
         }
         return Ok(published);
     }
@@ -12239,13 +12263,33 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
     // cannot drop deletes that did happen.
     let deleted = match state.indexer.shard_count(&ns) {
         None => delete_in(state, &ns, &ns, &filter),
-        // A sharded namespace (#207): delete in every shard that exists.
-        Some(shards) => kosha_core::sharding::shard_namespaces(&ns, shards)
-            .into_iter()
-            .filter(|shard| state.indexer.manifest_version(shard).is_some())
-            .try_fold((0, 0), |(count, bytes), shard| {
-                delete_in(state, &shard, &ns, &filter).map(|(c, b)| (count + c, bytes + b))
-            }),
+        // A sharded namespace (#207, sharding v2 P1-1): delete across all
+        // existing shards in parallel and sum counts.
+        Some(shards) => {
+            let active: Vec<NamespaceId> = kosha_core::sharding::shard_namespaces(&ns, shards)
+                .into_iter()
+                .filter(|shard| state.indexer.manifest_version(shard).is_some())
+                .collect();
+            let results = fan_out_shards(active, |shard| delete_in(state, &shard, &ns, &filter));
+            let mut total_count = 0usize;
+            let mut total_bytes = 0u64;
+            let mut first_err: Option<String> = None;
+            for result in results {
+                match result {
+                    Ok((c, b)) => {
+                        total_count += c;
+                        total_bytes += b;
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok((total_count, total_bytes)),
+            }
+        }
     };
     match deleted {
         Ok((count, _bytes)) => json_ok(&serde_json::json!({
@@ -31352,6 +31396,92 @@ mod tests {
             serde_json::json!(["doc-0000", "doc-0298"])
         );
         assert_eq!(exists["missing"], serde_json::json!(["doc-0002", "nope"]));
+    }
+
+    #[test]
+    fn sharded_delete_by_filter_runs_shards_concurrently() {
+        // Prove fan_out_shards executes shard closures concurrently (a barrier
+        // of N threads deadlocks if execution is sequential).
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let out = fan_out_shards((0..4u32).collect(), |i| {
+            barrier.wait();
+            i * 10
+        });
+        assert_eq!(out, vec![0, 10, 20, 30]);
+
+        // End-to-end parallel delete by filter across 4 shards matches unsharded.
+        let state = test_state();
+        load_plain_and_sharded(&state);
+        let plain_del = shard_v1(
+            &state,
+            "POST /v1/namespaces/plain/delete",
+            serde_json::json!({"filter": {"term": {"kind": "memo"}}}),
+        );
+        let sharded_del = shard_v1(
+            &state,
+            "POST /v1/namespaces/sharded/delete",
+            serde_json::json!({"filter": {"term": {"kind": "memo"}}}),
+        );
+        assert_eq!(plain_del["deleted"], sharded_del["deleted"]);
+        assert!(sharded_del["deleted"].as_u64().unwrap() > 0);
+        let remaining = shard_v1(
+            &state,
+            "POST /v1/namespaces/sharded/search",
+            serde_json::json!({"query_text": "", "filter": {"term": {"kind": "memo"}}, "max_results": 10}),
+        );
+        assert_eq!(remaining["total_hits"], 0);
+    }
+
+    #[test]
+    fn sharded_delete_partial_failure_is_retryable() {
+        let mut state = test_state();
+        state.writer_leases = writer_lease::WriterLeases::new(
+            true,
+            Duration::from_secs(30),
+            writer_lease::LeaseBackend::ControlStore,
+        );
+        load_plain_and_sharded(&state);
+
+        // Hand shard 1's lease to a different holder so shard 1 fails with a
+        // retryable 503 while the remaining shards apply their deletes.
+        let shard1 = kosha_core::sharding::shard_namespace(&NamespaceId("acme/sharded".into()), 1);
+        state.writer_leases.release(&shard1, &state.controller);
+        let other = state
+            .controller
+            .lock()
+            .unwrap()
+            .acquire_writer_lease(&shard1, "other-ingest-pod", Duration::from_secs(30))
+            .unwrap()
+            .expect("other holder takes shard 1 lease");
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "namespace": "acme/sharded",
+            "filter": {"term": {"kind": "memo"}},
+        }))
+        .unwrap();
+        let resp = handle_delete(&body, &state);
+        assert!(
+            resp.starts_with("HTTP/1.1 503"),
+            "expected retryable 503 on partial shard failure, got: {resp}"
+        );
+        let err_json = json_body(&resp);
+        assert_eq!(err_json["retryable"], true, "{err_json}");
+
+        // Release the conflicting lease and retry the identical delete request.
+        state
+            .controller
+            .lock()
+            .unwrap()
+            .release_writer_lease(&shard1, "other-ingest-pod", other)
+            .unwrap();
+        let retry = handle_delete(&body, &state);
+        assert!(retry.starts_with("HTTP/1.1 200"), "{retry}");
+        let remaining = shard_v1(
+            &state,
+            "POST /v1/namespaces/sharded/search",
+            serde_json::json!({"query_text": "", "filter": {"term": {"kind": "memo"}}, "max_results": 10}),
+        );
+        assert_eq!(remaining["total_hits"], 0);
     }
 
     #[test]
