@@ -16249,6 +16249,7 @@ fn manifest_from_footers(footers: Vec<kosha_core::Footer>) -> kosha_core::Manife
         schema: None,
         retired: Default::default(),
         shards: None,
+        ..Default::default()
     }
 }
 
@@ -19626,6 +19627,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         state.import_manifest(&ns, manifest(1, "seed")).unwrap();
         assert_eq!(shared.manifest_cloned(&ns).unwrap().version, 1);
@@ -23207,6 +23209,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         // Simulate: an earlier publish call already confirmed seg-2
         // synced (e.g. it was "last" at the time it ran), but seg-1 and
@@ -25884,6 +25887,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let base_query = kosha_core::SearchQuery {
             sparse_knn: None,
@@ -26168,6 +26172,7 @@ mod tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let ns = NamespaceId("ns".into());
         let partial = kosha_query::Searcher::new(local_root.clone())
@@ -26226,6 +26231,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let base_query = kosha_core::SearchQuery {
             sparse_knn: None,

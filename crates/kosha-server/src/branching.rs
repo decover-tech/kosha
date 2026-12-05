@@ -1100,6 +1100,7 @@ mod tests {
             branch: None,
             retired: Default::default(),
             shards: Default::default(),
+            ..Default::default()
         };
         for i in 0..40 {
             manifest.segments.push(kosha_core::ManifestEntry {

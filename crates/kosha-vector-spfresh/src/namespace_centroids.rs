@@ -337,6 +337,117 @@ impl Directory {
         }
         (hits.into_sorted_vec(), scored)
     }
+
+    /// Jointly query several shard directories under one shared `limit` and
+    /// cell lower-bound heap, so shards with fewer than `limit` postings in a
+    /// hot orthant still prune distant orthants globally (sharding v2 P1-4).
+    pub fn lookup_many<'a>(
+        shards: &[(u32, &'a Directory)],
+        field: &str,
+        query: &[f32],
+        alpha: f32,
+        limit: usize,
+        eligible: impl Fn(u32, &str) -> bool,
+    ) -> (Vec<(u32, Hit<'a>)>, usize) {
+        if limit == 0 || shards.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let fkey = field_key(field, query.len());
+        let mut unit = query.to_vec();
+        normalize_in_place(&mut unit);
+        let query_cell = cell_key(&unit);
+        let cell_bound = |key: u8, max_radius: f32| {
+            let opposite = key ^ query_cell;
+            let opposite_norm_sq = unit
+                .iter()
+                .take(ROUTING_AXES)
+                .enumerate()
+                .filter(|(axis, _)| opposite & (1 << axis) != 0)
+                .map(|(_, x)| x * x)
+                .sum::<f32>();
+            (1.0 - (1.0 - opposite_norm_sq).max(0.0).sqrt() - alpha * max_radius - 0.001).max(0.0)
+        };
+        let mut cells: Vec<(f32, u32, &'a Cell)> = Vec::new();
+        for &(shard_idx, dir) in shards {
+            if let Some(fdir) = dir.fields.get(&fkey) {
+                for (&k, c) in &fdir.cells {
+                    let max_radius = c
+                        .radii
+                        .last_key_value()
+                        .map_or(0.0, |(&r, _)| f32::from_bits(r));
+                    cells.push((cell_bound(k, max_radius), shard_idx, c));
+                }
+            }
+        }
+        cells.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        #[derive(Clone, Copy)]
+        struct ShardedHit<'a> {
+            shard: u32,
+            hit: Hit<'a>,
+        }
+        impl Eq for ShardedHit<'_> {}
+        impl PartialEq for ShardedHit<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.cmp(other).is_eq()
+            }
+        }
+        impl PartialOrd for ShardedHit<'_> {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for ShardedHit<'_> {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.hit
+                    .score
+                    .total_cmp(&other.hit.score)
+                    .then_with(|| self.shard.cmp(&other.shard))
+                    .then_with(|| self.hit.segment.cmp(other.hit.segment))
+                    .then_with(|| self.hit.posting.cmp(&other.hit.posting))
+            }
+        }
+        let mut hits = BinaryHeap::<ShardedHit<'a>>::new();
+        let mut scored = 0;
+        for (bound, shard_idx, cell) in cells {
+            if hits.len() == limit && hits.peek().is_some_and(|h| h.hit.score < bound) {
+                break;
+            }
+            for (id, entries) in &cell.segments {
+                if !eligible(shard_idx, id) {
+                    continue;
+                }
+                for entry in entries {
+                    let c = &entry.centroid;
+                    let distance = if c.unit_norm {
+                        1.0 - dot(&unit, &c.vector).clamp(-1.0, 1.0)
+                    } else {
+                        cosine_distance(query, &c.vector)
+                    };
+                    scored += 1;
+                    let cand = ShardedHit {
+                        shard: shard_idx,
+                        hit: Hit {
+                            segment: id,
+                            posting: entry.posting,
+                            score: (distance - alpha * c.radius).max(0.0),
+                        },
+                    };
+                    if hits.len() < limit {
+                        hits.push(cand);
+                    } else if hits.peek().is_some_and(|worst| cand < *worst) {
+                        hits.pop();
+                        hits.push(cand);
+                    }
+                }
+            }
+        }
+        let out = hits
+            .into_sorted_vec()
+            .into_iter()
+            .map(|h| (h.shard, h.hit))
+            .collect();
+        (out, scored)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

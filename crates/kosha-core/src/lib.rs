@@ -4618,6 +4618,17 @@ pub struct Manifest {
     /// namespace (and every manifest written before branching existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<branch::BranchInfo>,
+    /// In-memory per-shard manifest versions populated by
+    /// [`sharding::merge_shard_manifests`] for sharded kNN centroid planning
+    /// (sharding v2 P1-4). Never persisted.
+    #[serde(default, skip_serializing)]
+    pub shard_manifest_versions: HashMap<u32, u64>,
+}
+
+impl Default for Manifest {
+    fn default() -> Self {
+        Self::empty(0)
+    }
 }
 
 impl Manifest {
@@ -4708,6 +4719,7 @@ impl Manifest {
             retired: Default::default(),
             shards: None,
             branch: None,
+            shard_manifest_versions: Default::default(),
         }
     }
 
@@ -7400,6 +7412,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         }
     }
 

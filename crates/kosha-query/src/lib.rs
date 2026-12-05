@@ -3566,6 +3566,16 @@ fn knn_segment_prune_from_env() -> bool {
     )
 }
 
+fn sharded_knn_centroids_from_env() -> bool {
+    matches!(
+        std::env::var("KOSHA_SHARDED_KNN_CENTROIDS")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("on")
+    )
+}
+
 fn knn_exact_threshold_from_env() -> usize {
     std::env::var("KOSHA_KNN_EXACT_THRESHOLD")
         .ok()
@@ -4726,6 +4736,9 @@ pub struct Searcher {
     search_deadline: Option<Duration>,
     knn_segment_nprobe: usize,
     knn_namespace_centroids: bool,
+    /// Load and merge per-shard namespace centroid snapshots on sharded
+    /// namespaces (sharding v2 P1-4). Default from `KOSHA_SHARDED_KNN_CENTROIDS`, off.
+    sharded_knn_centroids: bool,
     namespace_centroids: Mutex<NamespaceCentroidCache>,
     namespace_centroid_source: Option<Box<NamespaceCentroidSource>>,
     /// Leaving segments out of the kNN plan by their score floors; see
@@ -4944,6 +4957,7 @@ impl Searcher {
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0),
             knn_namespace_centroids: kosha_segment::namespace_centroids::enabled(),
+            sharded_knn_centroids: sharded_knn_centroids_from_env(),
             namespace_centroids: Mutex::new(NamespaceCentroidCache::default()),
             namespace_centroid_source: None,
             knn_segment_prune: knn_segment_prune_from_env(),
@@ -5242,6 +5256,13 @@ impl Searcher {
         self
     }
 
+    /// Enable or disable per-shard namespace centroid planning on sharded
+    /// namespaces (sharding v2 P1-4, `KOSHA_SHARDED_KNN_CENTROIDS`, default off).
+    pub fn with_sharded_knn_centroids(mut self, on: bool) -> Self {
+        self.sharded_knn_centroids = on;
+        self
+    }
+
     pub fn with_namespace_centroid_source(
         mut self,
         source: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static,
@@ -5250,21 +5271,24 @@ impl Searcher {
         self
     }
 
-    fn namespace_centroid_snapshot(
+    fn load_centroid_snapshot(
         &self,
         namespace: &NamespaceId,
-        manifest: &Manifest,
+        version: u64,
+        segment_ids: &[&str],
     ) -> Option<Arc<NamespaceCentroidSnapshot>> {
-        let key @ (_, _, _, has_tail) = corpus_key(namespace, manifest);
-        // The published directory never contains transient tail segments.
-        if has_tail {
-            return None;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for id in segment_ids {
+            for &b in id.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
+        let key: CorpusKey = (namespace.0.clone(), version, h, false);
         let matches = |snapshot: &NamespaceCentroidSnapshot| {
-            snapshot.matches(
-                manifest.version,
-                manifest.segments.iter().map(|s| s.segment_id.0.as_str()),
-            )
+            snapshot.matches(version, segment_ids.iter().copied())
         };
         if let Some(hit) = self.namespace_centroids.lock().unwrap().get(&key, matches) {
             return hit;
@@ -5290,6 +5314,61 @@ impl Searcher {
             .unwrap()
             .insert(key, snapshot.clone(), bytes);
         snapshot
+    }
+
+    fn namespace_centroid_snapshot(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+    ) -> Option<Arc<NamespaceCentroidSnapshot>> {
+        let (_, _, _, has_tail) = corpus_key(namespace, manifest);
+        // The published directory never contains transient tail segments.
+        if has_tail {
+            return None;
+        }
+        let seg_ids: Vec<&str> = manifest
+            .segments
+            .iter()
+            .map(|s| s.segment_id.0.as_str())
+            .collect();
+        self.load_centroid_snapshot(namespace, manifest.version, &seg_ids)
+    }
+
+    /// Load each non-empty shard's `namespace-centroids.v1.json` snapshot,
+    /// matched against that shard's manifest version and segment list.
+    fn sharded_centroid_snapshots(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+    ) -> Option<Vec<(u32, Arc<NamespaceCentroidSnapshot>)>> {
+        if !self.sharded_knn_centroids || !manifest.shards.is_some_and(|n| n > 1) {
+            return None;
+        }
+        if manifest
+            .segments
+            .iter()
+            .any(|s| kosha_core::is_tail_segment_id(&s.segment_id.0))
+        {
+            return None;
+        }
+        let mut by_shard: std::collections::BTreeMap<u32, Vec<String>> = Default::default();
+        for entry in &manifest.segments {
+            let (shard_idx, local_seg) =
+                kosha_core::sharding::split_merged_segment_id(&entry.segment_id)?;
+            by_shard.entry(shard_idx).or_default().push(local_seg.0);
+        }
+        if by_shard.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(by_shard.len());
+        for (shard_idx, local_ids) in by_shard {
+            let version = *manifest.shard_manifest_versions.get(&shard_idx)?;
+            let shard_ns = kosha_core::sharding::shard_namespace(namespace, shard_idx);
+            let refs: Vec<&str> = local_ids.iter().map(String::as_str).collect();
+            let snap = self.load_centroid_snapshot(&shard_ns, version, &refs)?;
+            out.push((shard_idx, snap));
+        }
+        Some(out)
     }
 
     /// Whether kNN planning leaves out, unscored, every segment whose
@@ -6131,7 +6210,6 @@ impl Searcher {
             && !restricted
             && !prunable
             && knn.vector.iter().all(|x| x.is_finite())
-            && tombstones.is_none_or(|t| t.values().all(HashSet::is_empty))
             && knn_relative_cutoff_eps().is_none()
             && rabitq.is_none()
             && !probed.is_empty()
@@ -6141,33 +6219,160 @@ impl Searcher {
                     || info.centroids.is_some()
             })
         {
-            if let Some(snapshot) = self.namespace_centroid_snapshot(namespace, manifest) {
-                let eligible: HashMap<_, _> = probed
-                    .iter()
-                    .map(|info| (info.segment_id.0.as_str(), info.centroids.unwrap()))
-                    .collect();
-                let directory = &snapshot.directory;
-                if eligible.iter().all(|(&id, &count)| {
-                    directory.posting_count(id, &knn.field, knn.vector.len()) == count
-                }) {
-                    let (hits, scored) = directory.lookup(
-                        &knn.field, &knn.vector, alpha, requested, |id| eligible.contains_key(id),
-                    );
+            // Sharding v2 (P1-4): tombstone-aware centroid planning. Skip
+            // fully-tombstoned segments and widen the posting budget when
+            // live density drops so recall stays within 0.005 of unsharded.
+            let doc_counts: HashMap<&str, u32> = manifest
+                .segments
+                .iter()
+                .map(|e| (e.segment_id.0.as_str(), e.doc_count))
+                .collect();
+            let mut eligible: HashMap<&str, usize> = HashMap::with_capacity(probed.len());
+            let mut total_docs: u64 = 0;
+            let mut live_docs: u64 = 0;
+            for info in &probed {
+                let seg_id = info.segment_id.0.as_str();
+                let docs = doc_counts.get(seg_id).copied().unwrap_or(0);
+                let deleted = tombstones
+                    .and_then(|t| t.get(info.segment_id))
+                    .map_or(0, HashSet::len)
+                    .min(docs as usize) as u32;
+                let live = docs.saturating_sub(deleted);
+                total_docs += u64::from(docs);
+                live_docs += u64::from(live);
+                if docs == 0 || live > 0 {
+                    eligible.insert(seg_id, info.centroids.unwrap());
+                }
+            }
+            let total_eligible_postings: usize = eligible.values().copied().sum();
+            let lookup_limit = if eligible.is_empty() || total_eligible_postings == 0 {
+                0
+            } else if live_docs < total_docs {
+                let live_fraction = (live_docs as f64 / total_docs.max(1) as f64).clamp(0.01, 1.0);
+                filtered_knn_budget(
+                    effective_knn_budget(requested, total_eligible_postings),
+                    Some(live_fraction),
+                )
+                .max(requested)
+                .min(total_eligible_postings)
+            } else {
+                requested
+            };
+
+            if lookup_limit > 0 {
+                let is_sharded = manifest.shards.is_some_and(|n| n > 1);
+                let planned: Option<(Vec<(String, u32, f32)>, usize)> = if is_sharded {
+                    self.sharded_centroid_snapshots(namespace, manifest)
+                        .and_then(|shard_snaps| {
+                            let mut eligible_by_shard: HashMap<(u32, String), String> =
+                                HashMap::with_capacity(eligible.len());
+                            for (shard_idx, snap) in &shard_snaps {
+                                let directory = &snap.directory;
+                                for (&merged_id, &count) in &eligible {
+                                    if let Some((idx, local)) =
+                                        kosha_core::sharding::split_merged_segment_id(
+                                            &kosha_core::SegmentId(merged_id.to_string()),
+                                        )
+                                    {
+                                        if idx == *shard_idx {
+                                            if directory.posting_count(
+                                                &local.0,
+                                                &knn.field,
+                                                knn.vector.len(),
+                                            ) != count
+                                            {
+                                                return None;
+                                            }
+                                            eligible_by_shard.insert(
+                                                (*shard_idx, local.0),
+                                                merged_id.to_string(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if eligible_by_shard.len() != eligible.len() {
+                                return None;
+                            }
+                            let dir_refs: Vec<(
+                                u32,
+                                &kosha_segment::namespace_centroids::Directory,
+                            )> = shard_snaps
+                                .iter()
+                                .map(|(idx, snap)| (*idx, &snap.directory))
+                                .collect();
+                            let (hits, scored) =
+                                kosha_segment::namespace_centroids::Directory::lookup_many(
+                                    &dir_refs,
+                                    &knn.field,
+                                    &knn.vector,
+                                    alpha,
+                                    lookup_limit,
+                                    |shard_idx, local_id| {
+                                        eligible_by_shard
+                                            .contains_key(&(shard_idx, local_id.to_string()))
+                                    },
+                                );
+                            let combined = hits
+                                .into_iter()
+                                .filter_map(|(shard_idx, hit)| {
+                                    let merged = eligible_by_shard
+                                        .get(&(shard_idx, hit.segment.to_string()))?;
+                                    Some((merged.clone(), hit.posting, hit.score))
+                                })
+                                .collect();
+                            Some((combined, scored))
+                        })
+                } else {
+                    self.namespace_centroid_snapshot(namespace, manifest)
+                        .and_then(|snapshot| {
+                            let directory = &snapshot.directory;
+                            if !eligible.iter().all(|(&id, &count)| {
+                                directory.posting_count(id, &knn.field, knn.vector.len()) == count
+                            }) {
+                                return None;
+                            }
+                            let (hits, scored) = directory.lookup(
+                                &knn.field,
+                                &knn.vector,
+                                alpha,
+                                lookup_limit,
+                                |id| eligible.contains_key(id),
+                            );
+                            let combined = hits
+                                .into_iter()
+                                .map(|h| (h.segment.to_string(), h.posting, h.score))
+                                .collect();
+                            Some((combined, scored))
+                        })
+                };
+
+                if let Some((hits, scored)) = planned {
                     if let Some(last) = hits.last() {
-                        let cutoff = last.score;
-                        let mut selected = HashMap::<&str, Vec<_>>::new();
-                        for hit in hits {
-                            selected.entry(hit.segment).or_default().push((hit.posting, hit.score));
+                        let cutoff = last.2;
+                        let mut selected = HashMap::<String, Vec<(u32, f32)>>::new();
+                        for (seg, posting, score) in hits {
+                            selected.entry(seg).or_default().push((posting, score));
                         }
-                        plan.rankings = probed.iter().map(|info| {
-                            let id = info.segment_id;
-                            let postings = eligible[id.0.as_str()];
-                            let candidates = selected.get(id.0.as_str()).map_or(&[][..], Vec::as_slice);
-                            (id.clone(), kosha_segment::KnnSegmentRanking::from_candidates(
-                                postings, candidates, cutoff, requested,
-                            ))
-                        }).collect();
-                        plan.cutoff = Some((cutoff, requested));
+                        plan.rankings = probed
+                            .iter()
+                            .map(|info| {
+                                let id = info.segment_id;
+                                let postings = info.centroids.unwrap();
+                                let candidates =
+                                    selected.get(&id.0).map_or(&[][..], Vec::as_slice);
+                                (
+                                    id.clone(),
+                                    kosha_segment::KnnSegmentRanking::from_candidates(
+                                        postings,
+                                        candidates,
+                                        cutoff,
+                                        lookup_limit,
+                                    ),
+                                )
+                            })
+                            .collect();
+                        plan.cutoff = Some((cutoff, lookup_limit));
                         plan.exact_centroids = scored;
                         open_stats.knn_centroids.fetch_add(scored, Ordering::Relaxed);
                         return Ok(plan);
@@ -14015,6 +14220,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         for (segment, docs) in [
             (
@@ -14398,6 +14604,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -14504,6 +14711,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -14624,6 +14832,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -14720,6 +14929,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -14971,6 +15181,7 @@ mod tests {
                 schema: None,
                 retired: Default::default(),
                 shards: None,
+                ..Default::default()
             },
             all,
         )
@@ -15576,6 +15787,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
 
         // Reproduce the production regime exactly, independent of how this
@@ -15743,6 +15955,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         (manifest, bytes)
     }
@@ -16529,6 +16742,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let result = searcher.search(
             &NamespaceId("test".into()),
@@ -16589,6 +16803,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -16666,6 +16881,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -16763,6 +16979,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let result = searcher
             .search(
@@ -16852,6 +17069,7 @@ mod tests {
                 schema: None,
                 retired: Default::default(),
                 shards: None,
+                ..Default::default()
             },
         )
     }
@@ -17341,6 +17559,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut query = mk_query("", 10);
@@ -17400,6 +17619,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = mk_query("hello", 10);
@@ -17624,6 +17844,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
 
         // Generous entry-count cap (10) but a byte budget that fits s1 alone,
@@ -17753,6 +17974,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
@@ -17830,6 +18052,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut q = mk_query("", 10);
@@ -17895,6 +18118,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let mut q = mk_query("", 10);
         q.knn = Some(kosha_core::KnnQuery {
@@ -17991,6 +18215,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -18172,6 +18397,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mk_knn_q = |num_candidates: usize| {
@@ -18284,6 +18510,7 @@ mod tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         (dir, ns, manifest, corpus)
     }
@@ -18880,6 +19107,7 @@ mod tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let (mut hits_from_i8, mut total_recall) = (0usize, 0.0f64);
@@ -19002,6 +19230,7 @@ mod tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let (mut hits_from_i8, mut hits_from_rabitq, mut total_recall) = (0usize, 0usize, 0.0f64);
@@ -19126,6 +19355,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         // Rank of the target segment among all 51 by probe score, at an
         // explicit alpha (the process default would make this test depend
@@ -19220,6 +19450,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut q = mk_query("", 5);
@@ -19302,6 +19533,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut q = mk_query("", 5);
@@ -19392,6 +19624,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         (dir, manifest)
     }
@@ -19521,6 +19754,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         // Fresh searcher (no warm in-memory segment cache) so opening the
         // segment for these searches goes through the real `try_read_doc_index`
@@ -19591,6 +19825,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut full = mk_query("hello", 10);
@@ -19681,6 +19916,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         // Fresh searcher so each segment is actually opened (Lazy), not
         // served from a warm cache populated by an earlier call here.
@@ -19834,6 +20070,7 @@ mod tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let calls: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(Vec::new()));
@@ -19922,6 +20159,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = mk_query("hello", 10);
@@ -19978,6 +20216,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = mk_query("hello", 10);
@@ -20042,6 +20281,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -20145,6 +20385,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let r = searcher
@@ -20195,6 +20436,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let r = searcher
@@ -20260,6 +20502,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         }
     }
 
@@ -20318,6 +20561,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         }
     }
 
@@ -20615,6 +20859,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -20752,6 +20997,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let run = |b: f64| {
@@ -20928,6 +21174,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let scores = |q: SearchQuery| -> Vec<(String, f64)> {
@@ -21093,6 +21340,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
 
         // Baseline (uncorrupted): "alpha beta" intersects, "beta" matches.
@@ -21204,6 +21452,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         // Open + warm the segment so the reader is cached, THEN evict
@@ -21263,6 +21512,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -21408,6 +21658,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -21477,6 +21728,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let r = searcher
@@ -21666,6 +21918,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let r = searcher
@@ -21721,6 +21974,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut custodian_sort = HashMap::new();
@@ -21840,6 +22094,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut custodian_sort = HashMap::new();
@@ -21933,6 +22188,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let mut id_sort = std::collections::HashMap::new();
@@ -22077,6 +22333,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let filter = Some(kosha_core::FilterClause::Term {
@@ -22153,6 +22410,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let filter = Some(kosha_core::FilterClause::Term {
@@ -22212,6 +22470,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
 
@@ -22294,6 +22553,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
@@ -22398,6 +22658,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
@@ -22489,6 +22750,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let searcher = Searcher::new(dir.clone());
         let q = SearchQuery {
@@ -22577,6 +22839,7 @@ mod columnar_filter_tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -22769,6 +23032,7 @@ mod columnar_eval_differential_tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -23099,6 +23363,7 @@ mod columnar_eval_differential_tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         for entry in &m.segments {
             let footer = SegmentReader::read_footer(&root.join("ns").join(&entry.segment_id.0));
@@ -23281,6 +23546,7 @@ mod corpus_stats_tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let ns = NamespaceId("ns".into());
         let other = NamespaceId("other".into());
@@ -23379,6 +23645,7 @@ mod corpus_stats_tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         }
     }
 
@@ -25050,6 +25317,7 @@ mod rrf_tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         let mut locations = HashMap::new();
         for (g, docs) in groups.iter().enumerate() {
@@ -25686,6 +25954,7 @@ mod rrf_tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         for (g, docs) in groups.iter().enumerate() {
             let id = SegmentId(format!("seg-{g:03}"));
@@ -25945,6 +26214,7 @@ mod analyzer_tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         }
     }
 
@@ -26385,6 +26655,7 @@ mod field_tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -27241,6 +27512,7 @@ mod limit_per_tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let mut locations = HashMap::new();
         for s in 0..segments {
@@ -27762,6 +28034,7 @@ mod rank_by_tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         let mut locations = HashMap::new();
         for s in 0..segments {
@@ -28461,6 +28734,7 @@ mod fuzzy_tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -29055,6 +29329,7 @@ mod nested_attribute_tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         for (i, docs) in segments.iter().enumerate() {
             let id = SegmentId(format!("seg{i}"));
@@ -29506,6 +29781,7 @@ mod prefix_filter_tests {
             schema: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         (dir, ns, manifest)
     }
@@ -29869,6 +30145,7 @@ mod metric_aggregation_tests {
             schema: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -31723,6 +32000,7 @@ mod vector_column_tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 
@@ -32255,6 +32533,7 @@ mod filtered_knn_tests {
                 retired: Default::default(),
                 shards: None,
                 branch: None,
+                ..Default::default()
             },
             docs,
         }
@@ -32926,6 +33205,7 @@ mod sort_keys_tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         (dir, ns, manifest)
     }
@@ -33274,6 +33554,7 @@ mod knn_rabitq_depth_tests {
                 retired: Default::default(),
                 shards: None,
                 branch: None,
+                ..Default::default()
             },
             docs,
         }
@@ -33837,6 +34118,7 @@ mod aggregation_identity_tests {
             retired: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         };
         (dir, ns, manifest)
     }

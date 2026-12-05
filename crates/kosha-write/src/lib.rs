@@ -415,6 +415,7 @@ impl NamespaceState {
                 schema: None,
                 retired: Default::default(),
                 shards: None,
+                ..Default::default()
             },
             published_version: 0,
             published_base: PublishedBase::default(),
@@ -5224,6 +5225,7 @@ impl Indexer {
                 retired: Default::default(),
                 // Fixed once set (#207): whichever side set it.
                 shards: state.manifest.shards.or(remote.shards),
+                ..Default::default()
             };
             let mut manifest = manifest;
             manifest.retain_listed_segment_homes();

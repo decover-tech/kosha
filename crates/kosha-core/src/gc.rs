@@ -610,6 +610,7 @@ mod tests {
             schema: Default::default(),
             shards: None,
             branch: None,
+            ..Default::default()
         }
     }
 

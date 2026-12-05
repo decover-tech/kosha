@@ -479,6 +479,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         }
     }
 

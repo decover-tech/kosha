@@ -659,6 +659,7 @@ mod tests {
                 retired: Default::default(),
                 shards: None,
                 branch: None,
+                ..Default::default()
             },
             segs: seg_dirs,
         }

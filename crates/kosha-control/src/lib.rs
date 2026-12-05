@@ -385,6 +385,7 @@ impl Controller {
             branch: None,
             retired: Default::default(),
             shards: Default::default(),
+            ..Default::default()
         }))
     }
 
@@ -830,6 +831,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         ctrl.compare_and_swap_manifest(&ns, 0, candidate.clone())
             .unwrap();
@@ -1001,6 +1003,7 @@ mod tests {
                 schema: None,
                 retired: Default::default(),
                 shards: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1025,6 +1028,7 @@ mod tests {
                 schema: None,
                 retired: Default::default(),
                 shards: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1058,6 +1062,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
 
         // CAS with version 0 → should succeed (initial version is 0).
@@ -1083,6 +1088,7 @@ mod tests {
             schema: None,
             retired: Default::default(),
             shards: None,
+            ..Default::default()
         };
         assert!(ctrl.compare_and_swap_manifest(&ns, 0, manifest_v2).is_err());
     }

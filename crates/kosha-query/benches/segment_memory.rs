@@ -143,6 +143,7 @@ fn build_corpus(root: &Path, ns: &NamespaceId, segs: usize, docs: usize, vocab: 
         schema: None,
         retired: Default::default(),
         shards: None,
+        ..Default::default()
     }
 }
 

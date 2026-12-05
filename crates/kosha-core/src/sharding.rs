@@ -133,11 +133,13 @@ pub fn merge_shard_manifests(root: &Manifest, shards: &[Option<Arc<Manifest>>]) 
         shards: root.shards,
         retired: Default::default(),
         branch: None,
+        shard_manifest_versions: HashMap::new(),
     };
     for (index, shard) in shards.iter().enumerate() {
         let Some(shard) = shard else { continue };
         let index = index as u32;
         merged.version += shard.version;
+        merged.shard_manifest_versions.insert(index, shard.version);
         let rekey = |segment: &SegmentId| merged_segment_id(index, segment);
         for entry in &shard.segments {
             merged.segments.push(ManifestEntry {
@@ -239,6 +241,7 @@ mod tests {
             shards: Some(2),
             retired: Default::default(),
             branch: None,
+            ..Default::default()
         };
         let mut shard = root.clone();
         shard.shards = None;

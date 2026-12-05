@@ -135,6 +135,7 @@ fn decode_manifest(version: u64, segments_json: &str) -> Option<Manifest> {
         schema: None,
         retired: Default::default(),
         shards: None,
+        ..Default::default()
     };
     for entry in entries {
         if let Some(footer) = entry.footer {

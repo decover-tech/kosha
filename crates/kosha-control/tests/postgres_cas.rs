@@ -71,6 +71,7 @@ fn candidate(segment: &str, version: u64) -> Manifest {
         tombstones: [(SegmentId(segment.into()), (0..256).collect())]
             .into_iter()
             .collect(),
+        ..Default::default()
     }
 }
 

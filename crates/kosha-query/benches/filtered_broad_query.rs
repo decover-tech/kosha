@@ -120,6 +120,7 @@ fn run(work: &std::path::Path, label: &str, version: u32, segs: usize, docs: usi
         schema: None,
         retired: Default::default(),
         shards: None,
+        ..Default::default()
     };
     let query = bench_query();
 

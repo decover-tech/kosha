@@ -5106,6 +5106,7 @@ mod error_path_tests {
             branch: None,
             retired: Default::default(),
             shards: Default::default(),
+            ..Default::default()
         };
         let refs = References::collect([(&ns, &manifest)]).unwrap();
         let mut deleted = false;

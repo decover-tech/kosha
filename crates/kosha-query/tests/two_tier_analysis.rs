@@ -78,6 +78,7 @@ fn build(root: &Path, ns: &NamespaceId, sizes: &[usize]) -> Manifest {
         schema: None,
         retired: Default::default(),
         shards: None,
+        ..Default::default()
     }
 }
 

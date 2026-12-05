@@ -210,6 +210,7 @@ mod tests {
             branch: None,
             retired: Default::default(),
             shards: Default::default(),
+            ..Default::default()
         }
     }
 
