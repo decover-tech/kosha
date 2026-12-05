@@ -11167,6 +11167,20 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
     let ns = request.namespace;
     let mut documents = request.documents;
     let mode = write_mode(skip_backpressure, request.condition.as_ref());
+    if let (Some(ref condition), Some(shards)) =
+        (&request.condition, state.indexer.shard_count(&ns))
+    {
+        return match write_conditional_sharded(
+            state, &ns, shards, condition, documents, false, mode,
+        ) {
+            Ok((count, results)) => json_ok(&IndexResponse {
+                indexed_count: count,
+                namespace: ns,
+                results: Some(results),
+            }),
+            Err(response) => response,
+        };
+    }
     let conditional_mu = request
         .condition
         .as_ref()
@@ -11790,67 +11804,43 @@ fn conditional_write_mutex(namespace: &NamespaceId) -> Arc<Mutex<()>> {
     lock
 }
 
-/// Drops from `documents` those `condition` fails for against their latest
-/// committed versions (#729) and reports each document's outcome in
-/// request order. Documents later in the batch see the earlier ones that
-/// applied. Call under [`conditional_write_mutex`].
-fn apply_condition(
+/// Evaluate `condition` against one target (unsharded namespace or one shard)
+/// under that target's [`conditional_write_mutex`].
+fn apply_condition_in(
     state: &AppState,
-    namespace: &NamespaceId,
+    target: &NamespaceId,
+    is_shard: bool,
     condition: &kosha_core::WriteCondition,
     documents: &mut Vec<kosha_core::Document>,
 ) -> Result<Vec<kosha_core::WriteItemResult>, String> {
-    condition
-        .validate()
-        .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
-    let ids: Vec<kosha_core::DocumentId> = documents.iter().map(|d| d.id.clone()).collect();
-    let mut grouped: HashMap<NamespaceId, Vec<kosha_core::DocumentId>> = HashMap::new();
-    match state.indexer.shard_count(namespace) {
-        None => {
-            grouped.insert(namespace.clone(), ids);
-        }
-        Some(shards) => {
-            for id in ids {
-                let shard = kosha_core::sharding::shard_for_document(&id.0, shards);
-                let shard = kosha_core::sharding::shard_namespace(namespace, shard);
-                grouped.entry(shard).or_default().push(id);
-            }
-        }
-    }
     let mut latest: HashMap<kosha_core::DocumentId, Vec<kosha_core::Field>> = HashMap::new();
-    for (target, ids) in grouped {
-        if state.indexer.manifest_version(&target).is_none()
-            && state.indexer.shard_count(namespace).is_some()
-        {
-            continue;
-        }
-        // Materializes the segments and rebases on a newer publication.
-        let existing = existing_ids_in(state, &target, &ids)?;
-        if existing.is_empty() {
-            continue;
-        }
-        if condition.not_exists {
-            // `not_exists` only checks presence — skip reading any fields.
-            for id in existing {
-                latest.insert(id, Vec::new());
+    let skip_lookup = is_shard && state.indexer.manifest_version(target).is_none();
+    if !skip_lookup {
+        let ids: Vec<kosha_core::DocumentId> = documents.iter().map(|d| d.id.clone()).collect();
+        let existing = existing_ids_in(state, target, &ids)?;
+        if !existing.is_empty() {
+            if condition.not_exists {
+                for id in existing {
+                    latest.insert(id, Vec::new());
+                }
+            } else {
+                let existing_ids: Vec<kosha_core::DocumentId> = existing.into_iter().collect();
+                let found = state
+                    .indexer
+                    .latest_fields_for(target, &existing_ids, condition.field.as_deref())
+                    .map_err(|e| {
+                        write_error(
+                            state,
+                            target,
+                            "condition lookup",
+                            &e,
+                            WriteMode::PLAIN,
+                            WriteStage::Lookup,
+                        )
+                    })?;
+                latest.extend(found);
             }
-            continue;
         }
-        let existing_ids: Vec<kosha_core::DocumentId> = existing.into_iter().collect();
-        let found = state
-            .indexer
-            .latest_fields_for(&target, &existing_ids, condition.field.as_deref())
-            .map_err(|e| {
-                write_error(
-                    state,
-                    &target,
-                    "condition lookup",
-                    &e,
-                    WriteMode::PLAIN,
-                    WriteStage::Lookup,
-                )
-            })?;
-        latest.extend(found);
     }
     let mut results = Vec::with_capacity(documents.len());
     let mut kept = Vec::with_capacity(documents.len());
@@ -11867,6 +11857,102 @@ fn apply_condition(
     }
     *documents = kept;
     Ok(results)
+}
+
+/// Conditional write across a sharded namespace (sharding v2 P1-3): partition
+/// the batch by shard, acquire each shard's conditional-write mutex
+/// independently in parallel, evaluate and apply per shard, and reassemble
+/// per-document outcomes in the caller's original request order.
+fn write_conditional_sharded(
+    state: &AppState,
+    root: &NamespaceId,
+    shards: u32,
+    condition: &kosha_core::WriteCondition,
+    documents: Vec<kosha_core::Document>,
+    replace: bool,
+    mode: WriteMode,
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), String> {
+    condition
+        .validate()
+        .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
+    if let Some(response) = read_only_rejection(state, root) {
+        return Err(response);
+    }
+    let total_docs = documents.len();
+    let mut grouped: std::collections::BTreeMap<u32, Vec<(usize, kosha_core::Document)>> =
+        Default::default();
+    for (idx, doc) in documents.into_iter().enumerate() {
+        let shard = kosha_core::sharding::shard_for_document(&doc.id.0, shards);
+        grouped.entry(shard).or_default().push((idx, doc));
+    }
+    let groups: Vec<(NamespaceId, Vec<(usize, kosha_core::Document)>)> = grouped
+        .into_iter()
+        .map(|(s, docs)| (kosha_core::sharding::shard_namespace(root, s), docs))
+        .collect();
+    let per_shard = fan_out_shards(groups, |(shard_ns, items)| {
+        let lock = conditional_write_mutex(&shard_ns);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let indices: Vec<usize> = items.iter().map(|(i, _)| *i).collect();
+        let mut shard_docs: Vec<kosha_core::Document> = items.into_iter().map(|(_, d)| d).collect();
+        let item_results = apply_condition_in(state, &shard_ns, true, condition, &mut shard_docs)?;
+        let count = if shard_docs.is_empty() {
+            0
+        } else {
+            check_document_write(state, root, &shard_docs)?;
+            let logical_bytes = usage::documents_logical_bytes(&shard_docs);
+            embed_documents(state, root, &mut shard_docs)?;
+            check_embedded_dims(state, root, &shard_docs)?;
+            let vector_dimensions = state
+                .usage
+                .as_ref()
+                .map_or(0, |_| usage::documents_vector_dimensions(&shard_docs));
+            let n = write_into_target(state, root, &shard_ns, shard_docs, replace, mode)?;
+            state.metrics.record_indexed(n as u64);
+            if let Some(meter) = state.usage.as_ref() {
+                meter.record_write(root, logical_bytes, n as u64, vector_dimensions);
+            }
+            n
+        };
+        let paired: Vec<(usize, kosha_core::WriteItemResult)> =
+            indices.into_iter().zip(item_results).collect();
+        Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((count, paired))
+    });
+    let mut total_written = 0usize;
+    let mut paired = Vec::with_capacity(total_docs);
+    let mut first_err: Option<String> = None;
+    for res in per_shard {
+        match res {
+            Ok((count, items)) => {
+                total_written += count;
+                paired.extend(items);
+            }
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    paired.sort_by_key(|(idx, _)| *idx);
+    let ordered = paired.into_iter().map(|(_, item)| item).collect();
+    Ok((total_written, ordered))
+}
+
+/// Drops from `documents` those `condition` fails for against their latest
+/// committed versions (#729) and reports each document's outcome in
+/// request order. Documents later in the batch see the earlier ones that
+/// applied. Call under [`conditional_write_mutex`].
+fn apply_condition(
+    state: &AppState,
+    namespace: &NamespaceId,
+    condition: &kosha_core::WriteCondition,
+    documents: &mut Vec<kosha_core::Document>,
+) -> Result<Vec<kosha_core::WriteItemResult>, String> {
+    condition
+        .validate()
+        .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
+    apply_condition_in(state, namespace, false, condition, documents)
 }
 
 fn existing_ids_in(
@@ -11945,6 +12031,20 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
     let mode = write_mode(request.disable_backpressure, request.condition.as_ref());
+    if let (Some(ref condition), Some(shards)) =
+        (&request.condition, state.indexer.shard_count(&namespace))
+    {
+        return match write_conditional_sharded(
+            state, &namespace, shards, condition, documents, true, mode,
+        ) {
+            Ok((count, results)) => json_ok(&IndexResponse {
+                indexed_count: count,
+                namespace,
+                results: Some(results),
+            }),
+            Err(response) => response,
+        };
+    }
     let conditional_mu = request
         .condition
         .as_ref()
@@ -31575,6 +31675,120 @@ mod tests {
         );
         assert_eq!(plain_q["total_hits"], sharded_q["total_hits"]);
         assert_eq!(hits(&plain_q), hits(&sharded_q));
+    }
+
+    #[test]
+    fn conditional_writes_on_distinct_shards_run_in_parallel() {
+        let state = test_state();
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/cond_par/shards",
+            serde_json::json!({"shards": 4}),
+        );
+        // Pick two ids routed to distinct shards.
+        let id_a = "cond-a".to_string();
+        let shard_a = kosha_core::sharding::shard_for_document(&id_a, 4);
+        let id_b = (0..1000)
+            .map(|i| format!("cond-b-{i}"))
+            .find(|id| kosha_core::sharding::shard_for_document(id, 4) != shard_a)
+            .unwrap();
+        let root = NamespaceId("acme/cond_par".into());
+        let shard_a_ns = kosha_core::sharding::shard_namespace(&root, shard_a);
+
+        // Hold shard A's conditional-write mutex while executing a conditional
+        // write targeting shard B. Under root-level locking this would deadlock.
+        let lock_a = conditional_write_mutex(&shard_a_ns);
+        let _guard_a = lock_a.lock().unwrap();
+        let resp = shard_v1(
+            &state,
+            "POST /v1/namespaces/cond_par/documents",
+            serde_json::json!({
+                "condition": {"not_exists": true},
+                "documents": [{
+                    "id": id_b,
+                    "fields": [
+                        {"name": "version", "field_type": "Integer", "value": "1"},
+                        {"name": "body", "field_type": "Text", "value": "parallel"},
+                    ],
+                }],
+            }),
+        );
+        assert_eq!(resp["indexed_count"], 1, "{resp}");
+        assert_eq!(resp["results"][0]["status"], "applied", "{resp}");
+        drop(_guard_a);
+
+        // Verify randomized batches of conditional writes (including intra-batch
+        // duplicate ids) match an unsharded oracle in both results order and
+        // final document versions.
+        let oracle = test_state();
+        shard_v1(
+            &oracle,
+            "POST /v1/namespaces/sharded_oracle/shards",
+            serde_json::json!({"shards": 4}),
+        );
+        let mut rng_state: u64 = 0x51a7_d00d_cafe_beef;
+        let mut next_u64 = || {
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng_state
+        };
+        let ids: Vec<String> = (0..16).map(|i| format!("k-{i:02}")).collect();
+        let conditions = [
+            serde_json::json!({"not_exists": true}),
+            serde_json::json!({"field": "ver", "op": "lt"}),
+            serde_json::json!({"field": "ver", "op": "lte"}),
+            serde_json::json!({"field": "ver", "op": "eq"}),
+        ];
+        for step in 0..30 {
+            let cond = &conditions[(next_u64() as usize) % conditions.len()];
+            let batch_len = 2 + ((next_u64() as usize) % 6);
+            let mut docs = Vec::with_capacity(batch_len);
+            for _ in 0..batch_len {
+                let id = &ids[(next_u64() as usize) % ids.len()];
+                let ver = (next_u64() % 10) as i64;
+                docs.push(serde_json::json!({
+                    "id": id,
+                    "fields": [
+                        {"name": "ver", "field_type": "Integer", "value": ver.to_string()},
+                        {"name": "step", "field_type": "Integer", "value": step.to_string()},
+                    ],
+                }));
+            }
+            let payload = serde_json::json!({
+                "condition": cond,
+                "documents": docs,
+            });
+            let plain_r = shard_v1(
+                &oracle,
+                "POST /v1/namespaces/plain_oracle/documents",
+                payload.clone(),
+            );
+            let sharded_r = shard_v1(
+                &oracle,
+                "POST /v1/namespaces/sharded_oracle/documents",
+                payload,
+            );
+            assert_eq!(
+                plain_r["indexed_count"], sharded_r["indexed_count"],
+                "step {step} count mismatch: plain={plain_r} sharded={sharded_r}"
+            );
+            assert_eq!(
+                plain_r["results"], sharded_r["results"],
+                "step {step} results order mismatch: plain={plain_r} sharded={sharded_r}"
+            );
+        }
+        let plain_all = shard_v1(
+            &oracle,
+            "POST /v1/namespaces/plain_oracle/search",
+            serde_json::json!({"query_text": "", "filter": {"match_all": {}}, "max_results": 100, "sort": [{"_id": {"order": "asc"}}]}),
+        );
+        let sharded_all = shard_v1(
+            &oracle,
+            "POST /v1/namespaces/sharded_oracle/search",
+            serde_json::json!({"query_text": "", "filter": {"match_all": {}}, "max_results": 100, "sort": [{"_id": {"order": "asc"}}]}),
+        );
+        assert_eq!(plain_all["results"], sharded_all["results"]);
     }
 
     #[test]
