@@ -335,6 +335,7 @@ struct MemoryInner {
     latency: Mutex<(Duration, u64)>,
     puts: AtomicU64,
     put_attempts: AtomicU64,
+    gets: AtomicU64,
 }
 
 /// A one-shot callback; `Debug` so [`MemoryInner`] can derive it.
@@ -420,6 +421,11 @@ impl MemoryObjectBackend {
         self.inner.puts.load(Ordering::SeqCst)
     }
 
+    /// Gets sent so far, whatever their outcome.
+    pub fn gets(&self) -> u64 {
+        self.inner.gets.load(Ordering::SeqCst)
+    }
+
     /// Every stored key, sorted.
     pub fn keys(&self) -> Vec<String> {
         self.inner.objects.lock().unwrap().keys().cloned().collect()
@@ -494,6 +500,7 @@ impl WalObjectBackend for MemoryObjectBackend {
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KoshaError> {
+        self.inner.gets.fetch_add(1, Ordering::SeqCst);
         if Self::take(&self.inner.fail_gets) {
             return Err(self.injected("get", false));
         }
@@ -1118,8 +1125,10 @@ mod tests {
         // Node lost before `other` flushed: a new process replays only it.
         let (restarted, recovered) = open(&backend);
         assert_eq!(recovered, vec!["kept"]);
-        // Once `other` is checkpointed the object and the discard go.
+        // Once `other` is checkpointed the object and the discard go, and
+        // the restart's seal once it has been held (`SEAL_HOLD`).
         let last = restarted.last_sequence();
+        restarted.rewind_clocks(Duration::from_secs(121));
         restarted.clear_through(&other, last).unwrap();
         assert!(restarted.discarded_namespaces().is_empty());
         assert!(!backend.keys().iter().any(|k| is_group_object(k)));
@@ -1839,5 +1848,79 @@ mod tests {
             "read past the frontier: {ids:?}"
         );
         drop(writer);
+    }
+
+    /// A replacement writer reclaims the seal it placed at the key the old
+    /// writer would put its next lone group at. An old writer that was idle
+    /// meanwhile must not have that group acknowledged: readers already
+    /// checkpointed past its LSN would never index it.
+    #[test]
+    fn reclaimed_seal_still_fences_an_idle_old_writer() {
+        let backend = MemoryObjectBackend::new();
+        let (old, _) = open(&backend);
+        old.append(&ns(), &[doc("a")]).unwrap();
+        let (new, _) = open(&backend);
+        let b = new.append(&ns(), &[doc("b")]).unwrap();
+        new.clear_through(&ns(), b).unwrap();
+        let z = old.append(&ns(), &[doc("z")]);
+        assert!(
+            z.is_err(),
+            "stale writer acknowledged z at {z:?}, below the checkpoint {b}"
+        );
+    }
+
+    /// The seal goes once the replacement has held it for `SEAL_HOLD`. By
+    /// then an old writer idle that long no longer trusts its key alone: it
+    /// checks the epoch, finds the replacement and is not acknowledged.
+    #[test]
+    fn an_old_writer_idle_past_the_seal_hold_checks_the_epoch() {
+        let backend = MemoryObjectBackend::new();
+        let (old, _) = open(&backend);
+        old.append(&ns(), &[doc("a")]).unwrap();
+        let (new, _) = open(&backend);
+        let b = new.append(&ns(), &[doc("b")]).unwrap();
+        let groups = || {
+            backend
+                .keys()
+                .into_iter()
+                .filter(|k| is_group_object(k))
+                .count()
+        };
+        new.clear_through(&ns(), b).unwrap();
+        assert_eq!(groups(), 1, "every group is reclaimed but the held seal");
+        let hold = Duration::from_secs(121);
+        new.rewind_clocks(hold);
+        new.clear_through(&ns(), b).unwrap();
+        assert_eq!(groups(), 0, "the seal is reclaimed after the hold");
+        old.rewind_clocks(hold);
+        let z = old.append(&ns(), &[doc("z")]);
+        assert!(
+            z.is_err(),
+            "stale writer acknowledged z at {z:?} past the seal hold"
+        );
+    }
+
+    /// A writer that keeps writing alone checks the epoch about once per
+    /// trust window, not per group, and is never fenced by its own groups.
+    #[test]
+    fn a_lone_writer_checks_the_epoch_only_past_the_trust_window() {
+        let backend = MemoryObjectBackend::new();
+        let (writer, _) = open(&backend);
+        // A lone group inside the window reads nothing; a check is one get.
+        let epoch_reads = || backend.gets();
+        writer.append(&ns(), &[doc("a")]).unwrap();
+        writer.append(&ns(), &[doc("b")]).unwrap();
+        let before = epoch_reads();
+        writer.append(&ns(), &[doc("c")]).unwrap();
+        assert_eq!(
+            epoch_reads(),
+            before,
+            "a lone group inside the window reads no epoch"
+        );
+        writer.rewind_clocks(Duration::from_secs(31));
+        writer.append(&ns(), &[doc("d")]).unwrap();
+        assert_eq!(epoch_reads(), before + 1, "past the window it checks once");
+        writer.append(&ns(), &[doc("e")]).unwrap();
+        assert_eq!(epoch_reads(), before + 1, "the check renewed the window");
     }
 }

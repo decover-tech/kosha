@@ -237,9 +237,29 @@ fn index_one_namespace(
     // Re-read the committed manifest after taking the lease in case another
     // indexer published right before we acquired it.
     state.indexer_follow_namespace(ns)?;
-    // Ensure the namespace row exists in the control store so the first
-    // manifest CAS succeeds for a brand-new namespace written to the WAL.
-    state.ensure_namespace_registered(ns);
+    // A namespace with WAL records but no rows is either brand new (its
+    // ingest's registration failed; the ingest pod never publishes in this
+    // mode) or deleted. A brand-new one is registered here so the first
+    // manifest CAS succeeds. A deleted one is not re-created from records
+    // written before the delete (or before their writer learned of it):
+    // the delete wins, as on a writer (`discard_deleted_incarnation`), and
+    // the stream's writer discards them when it learns of the delete. One
+    // that exists is not registered again: a delete after this check
+    // revokes the lease this pass publishes under, so its CAS is fenced
+    // (`ControlStore::delete_namespace`) instead of re-creating the rows.
+    let stored = state.controller.lock().unwrap().manifest_version(ns)?;
+    if stored.is_none() {
+        let retired = state.controller.lock().unwrap().retired_version(ns)?;
+        if let Some(retired) = retired {
+            eprintln!(
+                "WARN: WAL indexer: ns={} has WAL records but was deleted (retired at version \
+                 {retired}); not re-creating it from them",
+                ns.0
+            );
+            return Ok(0);
+        }
+        state.ensure_namespace_registered(ns);
+    }
 
     let after = state
         .indexer
