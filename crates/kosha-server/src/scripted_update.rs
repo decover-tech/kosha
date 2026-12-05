@@ -213,141 +213,98 @@ fn merge_doc(target: &mut Map<String, Value>, patch: &Map<String, Value>) {
     }
 }
 
-/// The latest stored fields of each of `ids` that is live.
-fn latest_documents(
+/// The latest stored fields of each of `ids` that is live in a single target
+/// (an unsharded namespace or a specific shard).
+fn latest_documents_in(
     state: &AppState,
-    namespace: &NamespaceId,
+    target: &NamespaceId,
+    is_shard: bool,
     ids: &[DocumentId],
 ) -> Result<HashMap<DocumentId, Vec<Field>>, String> {
-    let mut grouped: HashMap<NamespaceId, Vec<DocumentId>> = HashMap::new();
-    match state.indexer.shard_count(namespace) {
-        None => {
-            grouped.insert(namespace.clone(), ids.to_vec());
-        }
-        Some(shards) => {
-            for id in ids {
-                let shard = kosha_core::sharding::shard_for_document(&id.0, shards);
-                let shard = kosha_core::sharding::shard_namespace(namespace, shard);
-                grouped.entry(shard).or_default().push(id.clone());
-            }
-        }
+    if is_shard && state.indexer.manifest_version(target).is_none() {
+        return Ok(HashMap::new());
     }
-    let mut latest = HashMap::new();
-    for (target, ids) in grouped {
-        if state.indexer.manifest_version(&target).is_none()
-            && state.indexer.shard_count(namespace).is_some()
-        {
-            continue;
-        }
-        let existing = crate::existing_ids_in(state, &target, &ids)?;
-        if existing.is_empty() {
-            continue;
-        }
-        let existing: Vec<DocumentId> = existing.into_iter().collect();
-        let found = state
-            .indexer
-            .latest_fields_for(&target, &existing, None)
-            .map_err(|e| {
-                crate::write_error(
-                    state,
-                    &target,
-                    "update lookup",
-                    &e,
-                    crate::WriteMode::PLAIN,
-                    crate::WriteStage::Lookup,
-                )
-            })?;
-        latest.extend(found);
+    let existing = crate::existing_ids_in(state, target, ids)?;
+    if existing.is_empty() {
+        return Ok(HashMap::new());
     }
-    Ok(latest)
+    let existing: Vec<DocumentId> = existing.into_iter().collect();
+    state
+        .indexer
+        .latest_fields_for(target, &existing, None)
+        .map_err(|e| {
+            crate::write_error(
+                state,
+                target,
+                "update lookup",
+                &e,
+                crate::WriteMode::PLAIN,
+                crate::WriteStage::Lookup,
+            )
+        })
 }
 
-pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
-    let request: UpdateRequest = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
-    };
+#[allow(clippy::too_many_arguments)]
+fn apply_update_target(
+    state: &AppState,
+    root: &NamespaceId,
+    target: &NamespaceId,
+    is_shard: bool,
+    indexed_ids: Vec<(usize, DocumentId)>,
+    script_source: Option<&str>,
+    doc_merge: Option<&Map<String, Value>>,
+    upsert: Option<&Map<String, Value>>,
+    scripted_upsert: bool,
+    doc_as_upsert: bool,
+    params: &Value,
+) -> Result<Vec<(usize, UpdateItem)>, String> {
     let invalid = |msg: String| api_error(ErrorCode::InvalidArgument, &msg);
-    if request.ids.is_empty() {
-        return invalid("update: `ids` is empty".into());
-    }
-    if request.ids.iter().any(String::is_empty) {
-        return invalid("update: a document id is empty".into());
-    }
-    let script = match (&request.script, &request.doc) {
-        (Some(_), Some(_)) => return invalid("update: give `script` or `doc`, not both".into()),
-        (None, None) => return invalid("update: `script` or `doc` is required".into()),
-        (Some(spec), None) => {
-            if spec.lang.as_deref().is_some_and(|l| l != "painless") {
-                return invalid(format!(
-                    "update: script lang {:?} is not supported; only painless",
-                    spec.lang.as_deref().unwrap_or_default()
-                ));
-            }
-            match kosha_core::painless::compile(&spec.source) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    return invalid(format!(
-                        "update: unsupported script ({e}); nothing was written"
-                    ))
-                }
-            }
-        }
-        (None, Some(_)) => None,
+    let script = match script_source {
+        Some(src) => Some(kosha_core::painless::compile(src).map_err(|e| {
+            invalid(format!(
+                "update: unsupported script ({e}); nothing was written"
+            ))
+        })?),
+        None => None,
     };
-    if request.scripted_upsert && script.is_none() {
-        return invalid("update: `scripted_upsert` needs a `script`".into());
-    }
-    if request.doc_as_upsert && request.doc.is_none() {
-        return invalid("update: `doc_as_upsert` needs a `doc`".into());
-    }
-    let params = request
-        .script
-        .as_ref()
-        .and_then(|s| s.params.clone())
-        .unwrap_or_else(|| Value::Object(Map::new()));
-
-    let ns = request.namespace.clone();
-    let lock = crate::conditional_write_mutex(&ns);
+    let script = script.as_ref();
+    let lock = crate::conditional_write_mutex(target);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-    let ids: Vec<DocumentId> = request.ids.iter().map(|i| DocumentId(i.clone())).collect();
-    let latest = match latest_documents(state, &ns, &ids) {
-        Ok(l) => l,
-        Err(response) => return response,
-    };
+    let ids: Vec<DocumentId> = indexed_ids.iter().map(|(_, id)| id.clone()).collect();
+    let latest = latest_documents_in(state, target, is_shard, &ids)?;
 
-    let mut results = Vec::with_capacity(ids.len());
+    let mut results = Vec::with_capacity(indexed_ids.len());
     let mut documents: Vec<Document> = Vec::new();
     // The newest in-request copy of each id, so a repeated id sees the
     // previous update.
     let mut pending: HashMap<DocumentId, SourceDoc> = HashMap::new();
-    for id in &ids {
+    for (orig_idx, id) in &indexed_ids {
         let current = pending
             .get(id)
             .cloned()
             .or_else(|| latest.get(id).map(|f| (fields_to_source(f).0, f.clone())));
         let (status, new_source, types) = match current {
             Some((source, types)) => {
-                let updated = match (&script, &request.doc) {
+                let updated = match (script, doc_merge) {
                     (Some(s), _) => {
-                        match s.execute(&id.0, &Value::Object(source.clone()), &params, "index") {
+                        match s.execute(&id.0, &Value::Object(source.clone()), params, "index") {
                             Ok(out) if out.op == "noop" || out.op == "none" => None,
                             Ok(out) if out.op == "delete" => {
-                                return invalid(format!(
+                                return Err(invalid(format!(
                                     "update {:?}: ctx.op = 'delete' is not supported; \
                                      nothing was written",
                                     id.0
-                                ))
+                                )))
                             }
                             Ok(out) => match out.source {
                                 Value::Object(m) => Some(m),
                                 _ => unreachable!("execute returns an object"),
                             },
                             Err(e) => {
-                                return invalid(format!(
+                                return Err(invalid(format!(
                                     "update {:?}: script failed ({e}); nothing was written",
                                     id.0
-                                ))
+                                )))
                             }
                         }
                     }
@@ -364,10 +321,10 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                 }
             }
             None => {
-                let created = if request.scripted_upsert {
-                    let start = Value::Object(request.upsert.clone().unwrap_or_default());
-                    let s = script.as_ref().expect("checked above");
-                    match s.execute(&id.0, &start, &params, "create") {
+                let created = if scripted_upsert {
+                    let start = Value::Object(upsert.cloned().unwrap_or_default());
+                    let s = script.expect("checked above");
+                    match s.execute(&id.0, &start, params, "create") {
                         Ok(out) if out.op == "noop" || out.op == "none" => None,
                         Ok(out) if out.op == "delete" => None,
                         Ok(out) => match out.source {
@@ -375,21 +332,24 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                             _ => unreachable!("execute returns an object"),
                         },
                         Err(e) => {
-                            return invalid(format!(
+                            return Err(invalid(format!(
                                 "update {:?}: script failed ({e}); nothing was written",
                                 id.0
-                            ))
+                            )))
                         }
                     }
-                } else if let Some(upsert) = &request.upsert {
+                } else if let Some(upsert) = upsert {
                     Some(upsert.clone())
-                } else if request.doc_as_upsert {
-                    request.doc.clone()
+                } else if doc_as_upsert {
+                    doc_merge.cloned()
                 } else {
-                    results.push(UpdateItem {
-                        id: id.0.clone(),
-                        status: "not_found",
-                    });
+                    results.push((
+                        *orig_idx,
+                        UpdateItem {
+                            id: id.0.clone(),
+                            status: "not_found",
+                        },
+                    ));
                     continue;
                 };
                 match created {
@@ -398,10 +358,13 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                 }
             }
         };
-        results.push(UpdateItem {
-            id: id.0.clone(),
-            status,
-        });
+        results.push((
+            *orig_idx,
+            UpdateItem {
+                id: id.0.clone(),
+                status,
+            },
+        ));
         if let Some(source) = new_source {
             documents.retain(|d| d.id != *id);
             let fields = source_to_fields(&source, &types);
@@ -412,28 +375,11 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
             pending.insert(id.clone(), (source, fields));
         }
     }
-    // A later noop on a repeated id does not undo an earlier update.
-    let count = |s: &str| results.iter().filter(|r| r.status == s).count();
-    let response = UpdateResponse {
-        namespace: ns.clone(),
-        updated: count("updated"),
-        created: count("created"),
-        noop: count("noop"),
-        not_found: count("not_found"),
-        results: Vec::new(),
-    };
     if !documents.is_empty() {
-        let mut documents = documents;
-        if let Err(r) = crate::check_document_write(state, &ns, &documents) {
-            return r;
-        }
+        crate::check_document_write(state, root, &documents)?;
         let logical_bytes = crate::usage::documents_logical_bytes(&documents);
-        if let Err(r) = crate::embed_documents(state, &ns, &mut documents) {
-            return r;
-        }
-        if let Err(r) = crate::check_embedded_dims(state, &ns, &documents) {
-            return r;
-        }
+        crate::embed_documents(state, root, &mut documents)?;
+        crate::check_embedded_dims(state, root, &documents)?;
         let vector_dimensions = state
             .usage
             .as_ref()
@@ -444,19 +390,144 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
             skip_backpressure: false,
             replay_safe: script.is_none(),
         };
-        match crate::write_routed(state, &ns, documents, false, mode) {
-            Ok(n) => {
-                state.metrics.record_indexed(n as u64);
-                if let Some(meter) = state.usage.as_ref() {
-                    meter.record_write(&ns, logical_bytes, n as u64, vector_dimensions);
-                }
-            }
-            Err(r) => return r,
+        let n = crate::write_into_target(state, root, target, documents, false, mode)?;
+        state.metrics.record_indexed(n as u64);
+        if let Some(meter) = state.usage.as_ref() {
+            meter.record_write(root, logical_bytes, n as u64, vector_dimensions);
         }
     }
+    Ok(results)
+}
+
+pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
+    let request: UpdateRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
+    };
+    let invalid = |msg: String| api_error(ErrorCode::InvalidArgument, &msg);
+    if request.ids.is_empty() {
+        return invalid("update: `ids` is empty".into());
+    }
+    if request.ids.iter().any(String::is_empty) {
+        return invalid("update: a document id is empty".into());
+    }
+    let script_source = match (&request.script, &request.doc) {
+        (Some(_), Some(_)) => return invalid("update: give `script` or `doc`, not both".into()),
+        (None, None) => return invalid("update: `script` or `doc` is required".into()),
+        (Some(spec), None) => {
+            if spec.lang.as_deref().is_some_and(|l| l != "painless") {
+                return invalid(format!(
+                    "update: script lang {:?} is not supported; only painless",
+                    spec.lang.as_deref().unwrap_or_default()
+                ));
+            }
+            if let Err(e) = kosha_core::painless::compile(&spec.source) {
+                return invalid(format!(
+                    "update: unsupported script ({e}); nothing was written"
+                ));
+            }
+            Some(spec.source.as_str())
+        }
+        (None, Some(_)) => None,
+    };
+    if request.scripted_upsert && script_source.is_none() {
+        return invalid("update: `scripted_upsert` needs a `script`".into());
+    }
+    if request.doc_as_upsert && request.doc.is_none() {
+        return invalid("update: `doc_as_upsert` needs a `doc`".into());
+    }
+    let params = request
+        .script
+        .as_ref()
+        .and_then(|s| s.params.clone())
+        .unwrap_or_else(|| Value::Object(Map::new()));
+
+    let ns = request.namespace.clone();
+    if let Some(response) = crate::read_only_rejection(state, &ns) {
+        return response;
+    }
+    let indexed_ids: Vec<(usize, DocumentId)> = request
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (i, DocumentId(id.clone())))
+        .collect();
+
+    let shard_results: Result<Vec<(usize, UpdateItem)>, String> =
+        match state.indexer.shard_count(&ns) {
+            None => apply_update_target(
+                state,
+                &ns,
+                &ns,
+                false,
+                indexed_ids,
+                script_source,
+                request.doc.as_ref(),
+                request.upsert.as_ref(),
+                request.scripted_upsert,
+                request.doc_as_upsert,
+                &params,
+            ),
+            Some(shards) => {
+                // Sharding v2 (P1-2): group ids by shard, acquire each shard's
+                // conditional mutex independently, and fan out concurrently.
+                let mut grouped: std::collections::BTreeMap<u32, Vec<(usize, DocumentId)>> =
+                    Default::default();
+                for (i, id) in indexed_ids {
+                    let shard = kosha_core::sharding::shard_for_document(&id.0, shards);
+                    grouped.entry(shard).or_default().push((i, id));
+                }
+                let groups: Vec<(NamespaceId, Vec<(usize, DocumentId)>)> = grouped
+                    .into_iter()
+                    .map(|(s, items)| (kosha_core::sharding::shard_namespace(&ns, s), items))
+                    .collect();
+                let per_shard = crate::fan_out_shards(groups, |(shard_ns, items)| {
+                    apply_update_target(
+                        state,
+                        &ns,
+                        &shard_ns,
+                        true,
+                        items,
+                        script_source,
+                        request.doc.as_ref(),
+                        request.upsert.as_ref(),
+                        request.scripted_upsert,
+                        request.doc_as_upsert,
+                        &params,
+                    )
+                });
+                let mut combined = Vec::with_capacity(request.ids.len());
+                let mut err = None;
+                for res in per_shard {
+                    match res {
+                        Ok(items) => combined.extend(items),
+                        Err(e) => {
+                            err.get_or_insert(e);
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(combined),
+                }
+            }
+        };
+
+    let mut pairs = match shard_results {
+        Ok(p) => p,
+        Err(response) => return response,
+    };
+    pairs.sort_by_key(|(i, _)| *i);
+    let results: Vec<UpdateItem> = pairs.into_iter().map(|(_, item)| item).collect();
+    // A later noop on a repeated id does not undo an earlier update.
+    let count = |s: &str| results.iter().filter(|r| r.status == s).count();
     crate::json_ok(&UpdateResponse {
+        namespace: ns,
+        updated: count("updated"),
+        created: count("created"),
+        noop: count("noop"),
+        not_found: count("not_found"),
         results,
-        ..response
     })
 }
 

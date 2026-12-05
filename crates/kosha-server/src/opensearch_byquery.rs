@@ -242,19 +242,52 @@ fn execute_update(
     }
 
     // Each batch is one all-or-nothing server write; an unsupported script
-    // fails the first batch before anything is written.
+    // fails the first batch before anything is written. For a sharded
+    // namespace (sharding v2 P1-2), partition matched ids by shard and run
+    // per-shard update batches in parallel.
+    let ns = kosha_core::NamespaceId(crate::tenant_namespace(tenant, index));
     let (mut updated, mut noops) = (0, 0);
-    for chunk in ids.chunks(PAGE) {
-        let request = json!({"ids": chunk, "script": script}).to_string();
-        let result = native(&crate::scripted_update::handle_update_with_ns(
-            index,
-            tenant,
-            request.as_bytes(),
-            state,
-        ))?;
-        let count = |k: &str| result[k].as_u64().unwrap_or(0);
-        updated += count("updated") + count("created");
-        noops += count("noop");
+    if let Some(shards) = state.indexer.shard_count(&ns) {
+        let mut by_shard: std::collections::BTreeMap<u32, Vec<String>> = Default::default();
+        for id in &ids {
+            let shard = kosha_core::sharding::shard_for_document(id, shards);
+            by_shard.entry(shard).or_default().push(id.clone());
+        }
+        let groups: Vec<Vec<String>> = by_shard.into_values().collect();
+        let outcomes = crate::fan_out_shards(groups, |shard_ids| -> Result<(u64, u64), OsError> {
+            let (mut u, mut n) = (0u64, 0u64);
+            for chunk in shard_ids.chunks(PAGE) {
+                let request = json!({"ids": chunk, "script": script}).to_string();
+                let result = native(&crate::scripted_update::handle_update_with_ns(
+                    index,
+                    tenant,
+                    request.as_bytes(),
+                    state,
+                ))?;
+                let count = |k: &str| result[k].as_u64().unwrap_or(0);
+                u += count("updated") + count("created");
+                n += count("noop");
+            }
+            Ok((u, n))
+        });
+        for outcome in outcomes {
+            let (u, n) = outcome?;
+            updated += u;
+            noops += n;
+        }
+    } else {
+        for chunk in ids.chunks(PAGE) {
+            let request = json!({"ids": chunk, "script": script}).to_string();
+            let result = native(&crate::scripted_update::handle_update_with_ns(
+                index,
+                tenant,
+                request.as_bytes(),
+                state,
+            ))?;
+            let count = |k: &str| result[k].as_u64().unwrap_or(0);
+            updated += count("updated") + count("created");
+            noops += count("noop");
+        }
     }
     Ok(by_query_response(
         started,

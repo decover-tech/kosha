@@ -11421,6 +11421,37 @@ fn write_routed(
     write_to_shards(state, ns, documents, write, mode).map_err(|f| f.render(mode))
 }
 
+/// Apply documents already routed to a single target namespace (an unsharded
+/// namespace or a specific shard of `root`), enforcing `root`'s read-only and
+/// storage quota rules. Used by per-shard conditional writes and scripted
+/// updates (P1-2 / P1-3) so each shard holds only its own mutex.
+pub(crate) fn write_into_target(
+    state: &AppState,
+    root: &NamespaceId,
+    target: &NamespaceId,
+    documents: Vec<kosha_core::Document>,
+    replace: bool,
+    mode: WriteMode,
+) -> Result<usize, String> {
+    if let Some(response) = read_only_rejection(state, root) {
+        return Err(response);
+    }
+    let write = if replace {
+        replace_into
+    } else {
+        index_into_with
+    };
+    if let Some((tenant, limits)) = write_limits(state, root) {
+        if let Some(max) = limits.bytes_per_namespace {
+            return state.tenant_limits.with_storage_admission(&tenant, || {
+                check_namespace_storage(state, root, &tenant, max, &documents, replace)?;
+                write(state, target, documents, mode).map_err(|f| f.render(mode))
+            });
+        }
+    }
+    write(state, target, documents, mode).map_err(|f| f.render(mode))
+}
+
 /// Run `f` across `items` concurrently via `std::thread::scope`, preserving
 /// input order. Runs inline when `items.len() <= 1`.
 pub(crate) fn fan_out_shards<T, R, F>(items: Vec<T>, f: F) -> Vec<R>
@@ -31482,6 +31513,68 @@ mod tests {
             serde_json::json!({"query_text": "", "filter": {"term": {"kind": "memo"}}, "max_results": 10}),
         );
         assert_eq!(remaining["total_hits"], 0);
+    }
+
+    #[test]
+    fn sharded_update_by_query_matches_unsharded() {
+        let state = test_state();
+        load_plain_and_sharded(&state);
+
+        // 1. Direct scripted update on multiple docs across shards (preserving
+        //    original request order in `results`).
+        let update_body = serde_json::json!({
+            "ids": ["doc-0000", "doc-0003", "doc-0007", "missing-id", "doc-0000"],
+            "script": {"source": "ctx._source.rank = (ctx._source.rank ?: 0) + 100"},
+        })
+        .to_string();
+        let plain_upd = json_body(&scripted_update::handle_update_with_ns(
+            "plain",
+            "acme",
+            update_body.as_bytes(),
+            &state,
+        ));
+        let sharded_upd = json_body(&scripted_update::handle_update_with_ns(
+            "sharded",
+            "acme",
+            update_body.as_bytes(),
+            &state,
+        ));
+        assert_eq!(plain_upd["updated"], sharded_upd["updated"]);
+        assert_eq!(plain_upd["not_found"], sharded_upd["not_found"]);
+        assert_eq!(plain_upd["results"], sharded_upd["results"]);
+
+        // 2. OpenSearch _update_by_query across shards matches unsharded.
+        let ubq_body: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "query": {"term": {"kind": "memo"}},
+                "script": {"source": "ctx._source.tag = 'reviewed'"},
+            }))
+            .unwrap();
+        let empty = serde_json::Map::new();
+        let (p_status, p_val) =
+            opensearch_byquery::update_by_query("plain", &ubq_body, &empty, "acme", &state)
+                .expect("plain update_by_query");
+        let (s_status, s_val) =
+            opensearch_byquery::update_by_query("sharded", &ubq_body, &empty, "acme", &state)
+                .expect("sharded update_by_query");
+        assert_eq!(p_status, 200);
+        assert_eq!(s_status, 200);
+        assert_eq!(p_val["total"], s_val["total"]);
+        assert_eq!(p_val["updated"], s_val["updated"]);
+        assert!(s_val["updated"].as_u64().unwrap() > 0);
+
+        let plain_q = shard_v1(
+            &state,
+            "POST /v1/namespaces/plain/search",
+            serde_json::json!({"query_text": "", "filter": {"term": {"tag": "reviewed"}}, "max_results": 400, "sort": [{"_id": {"order": "asc"}}]}),
+        );
+        let sharded_q = shard_v1(
+            &state,
+            "POST /v1/namespaces/sharded/search",
+            serde_json::json!({"query_text": "", "filter": {"term": {"tag": "reviewed"}}, "max_results": 400, "sort": [{"_id": {"order": "asc"}}]}),
+        );
+        assert_eq!(plain_q["total_hits"], sharded_q["total_hits"]);
+        assert_eq!(hits(&plain_q), hits(&sharded_q));
     }
 
     #[test]
