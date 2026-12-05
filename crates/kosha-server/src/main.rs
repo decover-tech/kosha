@@ -10510,7 +10510,9 @@ use kosha_core::tenancy::{MAX_NAMESPACE_NAME_BYTES, MAX_TENANT_ID_BYTES};
 /// ([`valid_new_namespace_name`]), so a longer namespace created before the
 /// limit stays reachable and deletable.
 fn valid_namespace_component(name: &str) -> bool {
-    valid_name_component(name) && !kosha_core::tenancy::is_reserved_name(name)
+    valid_name_component(name)
+        && !kosha_core::tenancy::is_reserved_name(name)
+        && !kosha_core::sharding::is_shard_internal_name(name)
 }
 
 /// A namespace or branch name being created (explicitly, as a branch, or
@@ -18030,6 +18032,10 @@ mod tests {
         assert!(valid_name_component("_ops"));
         assert!(valid_namespace_component("_staging"));
         assert!(!valid_namespace_component("_shard-0001"));
+        assert!(!valid_namespace_component("_shard-01"));
+        assert!(!valid_namespace_component("_shard-foo"));
+        assert!(!valid_namespace_component("_split-0001"));
+        assert!(!valid_namespace_component("_reshard-0001"));
         assert!(valid_new_namespace_name(
             &"a".repeat(MAX_NAMESPACE_NAME_BYTES)
         ));

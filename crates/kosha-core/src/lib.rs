@@ -4538,7 +4538,14 @@ pub struct ManifestEntry {
     pub segment_id: SegmentId,
     pub doc_count: u32,
 }
+/// Highest `Manifest::min_reader_version` this binary understands (sharding v2
+/// P1-6). Any manifest whose `min_reader_version` exceeds this constant is
+/// refused on deserialization so an older binary never silently ignores new
+/// persisted manifest fields.
+pub const MANIFEST_READER_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "RawManifest")]
 pub struct Manifest {
     pub version: u64,
     pub segments: Vec<ManifestEntry>,
@@ -4618,11 +4625,79 @@ pub struct Manifest {
     /// namespace (and every manifest written before branching existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<branch::BranchInfo>,
+    /// Minimum binary reader version required to interpret this manifest
+    /// safely (sharding v2 P1-6). Omitted when `None`; any value greater than
+    /// [`MANIFEST_READER_VERSION`] is refused on deserialization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_reader_version: Option<u32>,
     /// In-memory per-shard manifest versions populated by
     /// [`sharding::merge_shard_manifests`] for sharded kNN centroid planning
     /// (sharding v2 P1-4). Never persisted.
     #[serde(default, skip_serializing)]
     pub shard_manifest_versions: HashMap<u32, u64>,
+}
+
+#[derive(Deserialize)]
+struct RawManifest {
+    version: u64,
+    segments: Vec<ManifestEntry>,
+    #[serde(default)]
+    segment_footers: HashMap<SegmentId, Arc<Footer>>,
+    #[serde(default)]
+    footer_crc32: HashMap<SegmentId, u32>,
+    #[serde(default)]
+    wal_checkpoint: u64,
+    #[serde(default)]
+    wal_origin: Option<String>,
+    #[serde(default)]
+    tombstones: HashMap<SegmentId, std::collections::HashSet<u32>>,
+    #[serde(default)]
+    deletion_vectors: HashMap<SegmentId, deletes::DeletionVector>,
+    #[serde(default)]
+    deletion_snapshot: Option<deletes::DeletionSnapshot>,
+    #[serde(default)]
+    schema: Option<NamespaceSchema>,
+    #[serde(default)]
+    retired: Vec<gc::RetiredObject>,
+    #[serde(default)]
+    shards: Option<u32>,
+    #[serde(default)]
+    branch: Option<branch::BranchInfo>,
+    #[serde(default)]
+    min_reader_version: Option<u32>,
+    #[serde(default)]
+    shard_manifest_versions: HashMap<u32, u64>,
+}
+
+impl TryFrom<RawManifest> for Manifest {
+    type Error = String;
+
+    fn try_from(raw: RawManifest) -> Result<Self, Self::Error> {
+        if let Some(required) = raw.min_reader_version {
+            if required > MANIFEST_READER_VERSION {
+                return Err(format!(
+                    "manifest requires reader version {required}, but this binary supports up to {MANIFEST_READER_VERSION}"
+                ));
+            }
+        }
+        Ok(Self {
+            version: raw.version,
+            segments: raw.segments,
+            segment_footers: raw.segment_footers,
+            footer_crc32: raw.footer_crc32,
+            wal_checkpoint: raw.wal_checkpoint,
+            wal_origin: raw.wal_origin,
+            tombstones: raw.tombstones,
+            deletion_vectors: raw.deletion_vectors,
+            deletion_snapshot: raw.deletion_snapshot,
+            schema: raw.schema,
+            retired: raw.retired,
+            shards: raw.shards,
+            branch: raw.branch,
+            min_reader_version: raw.min_reader_version,
+            shard_manifest_versions: raw.shard_manifest_versions,
+        })
+    }
 }
 
 impl Default for Manifest {
@@ -4719,8 +4794,21 @@ impl Manifest {
             retired: Default::default(),
             shards: None,
             branch: None,
+            min_reader_version: None,
             shard_manifest_versions: Default::default(),
         }
+    }
+
+    /// Verify that this binary supports reading `self.min_reader_version`.
+    pub fn check_reader_version(&self) -> Result<(), KoshaError> {
+        if let Some(required) = self.min_reader_version {
+            if required > MANIFEST_READER_VERSION {
+                return Err(KoshaError::ControlPlane(format!(
+                    "manifest requires reader version {required}, but this binary supports up to {MANIFEST_READER_VERSION}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Semantic equality, independent of hash-map serialization order.
@@ -7432,6 +7520,34 @@ mod tests {
         assert!(
             back.same_contents(&m),
             "footers must not affect CAS idempotency checks"
+        );
+    }
+
+    #[test]
+    fn manifest_with_newer_min_reader_is_refused() {
+        let m = manifest_with(&["s1"]);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(!json.contains("min_reader_version"), "omitted when None");
+
+        let supported = serde_json::json!({
+            "version": 1,
+            "segments": [],
+            "min_reader_version": MANIFEST_READER_VERSION,
+        });
+        let parsed: Manifest = serde_json::from_value(supported).unwrap();
+        assert_eq!(parsed.min_reader_version, Some(MANIFEST_READER_VERSION));
+        parsed.check_reader_version().unwrap();
+
+        let newer = serde_json::json!({
+            "version": 1,
+            "segments": [],
+            "min_reader_version": MANIFEST_READER_VERSION + 1,
+        });
+        let err = serde_json::from_value::<Manifest>(newer).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("reader version"),
+            "expected reader version error, got: {msg}"
         );
     }
 

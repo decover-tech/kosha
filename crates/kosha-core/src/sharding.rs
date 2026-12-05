@@ -53,6 +53,18 @@ pub fn shard_namespaces(root: &NamespaceId, shards: u32) -> Vec<NamespaceId> {
     (0..shards).map(|i| shard_namespace(root, i)).collect()
 }
 
+/// True for internal shard/split/reshard component names reserved by sharding
+/// v2 (P1-6) so user namespaces and branches cannot collide with them.
+pub fn is_shard_internal_name(component: &str) -> bool {
+    matches!(component, "_shard" | "_split" | "_reshard")
+        || component.starts_with("_shard-")
+        || component.starts_with("_shard_")
+        || component.starts_with("_split-")
+        || component.starts_with("_split_")
+        || component.starts_with("_reshard-")
+        || component.starts_with("_reshard_")
+}
+
 /// `Some(index)` when `ns` is a shard namespace (`.../_shard-XXXX`).
 pub fn shard_index_of(ns: &NamespaceId) -> Option<u32> {
     let (_, last) = ns.0.rsplit_once('/')?;
@@ -133,6 +145,7 @@ pub fn merge_shard_manifests(root: &Manifest, shards: &[Option<Arc<Manifest>>]) 
         shards: root.shards,
         retired: Default::default(),
         branch: None,
+        min_reader_version: root.min_reader_version,
         shard_manifest_versions: HashMap::new(),
     };
     for (index, shard) in shards.iter().enumerate() {
@@ -140,6 +153,9 @@ pub fn merge_shard_manifests(root: &Manifest, shards: &[Option<Arc<Manifest>>]) 
         let index = index as u32;
         merged.version += shard.version;
         merged.shard_manifest_versions.insert(index, shard.version);
+        if let Some(v) = shard.min_reader_version {
+            merged.min_reader_version = Some(merged.min_reader_version.map_or(v, |cur| cur.max(v)));
+        }
         let rekey = |segment: &SegmentId| merged_segment_id(index, segment);
         for entry in &shard.segments {
             merged.segments.push(ManifestEntry {
