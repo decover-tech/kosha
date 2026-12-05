@@ -4328,6 +4328,93 @@ impl Indexer {
         sweep(local)
     }
 
+    /// Flush and quiesce a set of namespaces in deterministic sorted order
+    /// (preventing deadlocks), invoke `f` with each namespace's post-flush
+    /// manifest while no write, upsert, delete, or compaction can touch any of
+    /// them, and atomically install any replacement manifests returned by `f`
+    /// before releasing the locks (sharding v2 P3-4 / P4-1).
+    pub fn flush_and_quiesce_many<R>(
+        &self,
+        namespaces: &[NamespaceId],
+        f: impl FnOnce(
+            &HashMap<NamespaceId, Manifest>,
+        ) -> Result<(Vec<(NamespaceId, Manifest)>, R), KoshaError>,
+    ) -> Result<R, KoshaError> {
+        let mut ordered: Vec<NamespaceId> = namespaces.to_vec();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0));
+        ordered.dedup();
+
+        // Flush bulk pending buffers before pausing writes so the pause window
+        // only flushes stragglers that arrived during precomputation.
+        for ns in &ordered {
+            self.ensure_deletes(ns);
+            self.flush_namespace(ns)?;
+        }
+
+        // Acquire per-namespace handles and locks in strict sorted order.
+        let handles: Vec<Arc<NamespaceHandle>> =
+            ordered.iter().map(|ns| self.ns_handle(ns)).collect();
+        let mut write_guards = Vec::with_capacity(handles.len());
+        let mut compact_guards = Vec::with_capacity(handles.len());
+        let mut mutation_guards = Vec::with_capacity(handles.len());
+        for handle in &handles {
+            write_guards.push(Self::lock_writes(handle));
+            compact_guards.push(handle.compact.lock().unwrap());
+            mutation_guards.push(handle.mutation.lock().unwrap());
+        }
+
+        let mut snapshots = HashMap::with_capacity(ordered.len());
+        for (ns, handle) in ordered.iter().zip(&handles) {
+            let mut state = handle.state.lock().unwrap();
+            Self::flush_namespace_in(
+                &mut state,
+                ns,
+                &self.data_dir,
+                self.wal_enabled,
+                self.wal.stripe_for(ns),
+            )?;
+            if state.known {
+                let mut m = state.manifest.clone();
+                m.tombstones = state.tombstones.clone();
+                m.rebuild_tombstone_bitmaps();
+                snapshots.insert(ns.clone(), m);
+            }
+        }
+
+        let (replacements, outcome) = f(&snapshots)?;
+
+        let held_positions: HashMap<&NamespaceId, usize> =
+            ordered.iter().enumerate().map(|(i, ns)| (ns, i)).collect();
+        for (target_ns, mut new_manifest) in replacements {
+            new_manifest.rebuild_tombstone_bitmaps();
+            if let Some(&idx) = held_positions.get(&target_ns) {
+                let handle = &handles[idx];
+                handle.vector_dims.lock().unwrap().take();
+                let mut state = handle.state.lock().unwrap();
+                new_manifest.carry_segment_footers_from(&state.manifest);
+                Self::set_id_index_aside(&mut state);
+                state.tombstones = new_manifest.tombstones.clone();
+                state.published_version = new_manifest.version;
+                state.published_base = PublishedBase::of(&new_manifest, &state.tombstones);
+                state.committed = CommittedRefs::of(&new_manifest);
+                state.manifest = new_manifest;
+                state.shared_manifest = None;
+                state.known = true;
+                state.tail_epoch += 1;
+                handle
+                    .deletes_pending
+                    .store(false, std::sync::atomic::Ordering::Release);
+            } else {
+                self.restore_manifest(target_ns, new_manifest);
+            }
+        }
+
+        drop(mutation_guards);
+        drop(compact_guards);
+        drop(write_guards);
+        Ok(outcome)
+    }
+
     /// Forget a namespace this node only follows (a query replica's copy
     /// of a namespace deleted elsewhere): it reads as unknown until a
     /// manifest is restored for it again. Leaves the WAL alone, unlike

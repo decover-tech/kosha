@@ -61,6 +61,7 @@ mod opensearch_routes;
 mod opensearch_scroll;
 mod placement;
 mod shard_forward;
+mod shard_split;
 // Self-service console (#345): sign-up, sessions, OAuth/SSO, `/console`.
 #[cfg(all(test, feature = "s3"))]
 mod cache_startup_tests;
@@ -216,6 +217,8 @@ struct AppState {
     placement: placement::PlacementConfig,
     /// Cross-pod shard write/exists/delete/flush forwarding (sharding v2 P2-3).
     shard_forward: shard_forward::ShardForwarder,
+    /// Online namespace split / shard-count growth flags (sharding v2 P3-4 / P4-1).
+    split_config: shard_split::SplitConfig,
     /// `KOSHA_COMPACTION_ON_INGEST` (#254): whether a writer pod also runs
     /// the compaction scheduler.
     compaction_on_ingest: bool,
@@ -2699,6 +2702,10 @@ impl AppState {
             Ok(cfg) => cfg,
             Err(e) => fatal(&e),
         };
+        let split_config = match shard_split::SplitConfig::from_env() {
+            Ok(cfg) => cfg,
+            Err(e) => fatal(&e),
+        };
         let need_tail_http = query_role || shard_forward.enabled || placement.is_rendezvous();
         let writer_leases =
             writer_lease::WriterLeases::new(lease_enabled, lease_ttl, lease_backend)
@@ -2925,6 +2932,7 @@ impl AppState {
             writer_leases,
             placement,
             shard_forward,
+            split_config,
             compaction_on_ingest,
             wal_indexing,
             wal_reader_stores,
@@ -14585,6 +14593,24 @@ fn handle_put_shards_with_ns(
         Ok(n) => n,
         Err(_) => return api_error(ErrorCode::InvalidArgument, "shards out of range"),
     };
+    // Online split of a non-empty unsharded namespace (sharding v2 P3-4).
+    if state.split_config.split_enabled && state.indexer.shard_count(&ns).is_none() {
+        let has_data = state
+            .indexer
+            .manifest_shared(&ns)
+            .is_some_and(|m| !m.segments.is_empty())
+            || state.indexer.pending_doc_count(&ns) > 0;
+        if has_data {
+            return match shard_split::split_nonempty_namespace(state, &ns, shards) {
+                Ok(changed) => json_ok(&serde_json::json!({
+                    "namespace": namespace,
+                    "shards": shards,
+                    "changed": changed,
+                })),
+                Err(response) => response,
+            };
+        }
+    }
     let changed = match state.indexer.set_shard_count(&ns, shards) {
         Ok(changed) => changed,
         Err(KoshaError::InvalidQuery(message)) => {

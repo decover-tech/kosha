@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use kosha_core::{Document, DocumentId, Field, FieldType, KoshaError, NamespaceId, WalRecord};
 
-pub(crate) fn durable_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), KoshaError> {
+pub fn durable_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), KoshaError> {
     use std::io::Write;
     let temporary = path.with_extension("tmp");
     let mut file = std::fs::File::create(&temporary)?;
