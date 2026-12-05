@@ -5,7 +5,8 @@
 --
 -- Additive: new tables only, no existing table changes, nothing
 -- backfilled. A binary without #349's second part ignores them. Embedded in
--- the server binary and re-run on every startup after 007 (see
+-- the server binary and run at boot after 007, again whenever
+-- kosha.schema_migrations lacks its current text (see
 -- kosha-control/src/postgres.rs), so every statement is idempotent.
 -- `make db-migrate` also runs it as the RDS admin before 002 hands ownership
 -- of the tables to the `kosha` role.
@@ -20,8 +21,16 @@ CREATE TABLE IF NOT EXISTS kosha.billing_plan_changes (
     to_plan       TEXT NOT NULL,
     source        TEXT NOT NULL         -- admin | checkout
 );
-CREATE INDEX IF NOT EXISTS idx_billing_plan_changes_tenant
-    ON kosha.billing_plan_changes (tenant_id, changed_at_ms);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_billing_plan_changes_tenant')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_billing_plan_changes_tenant
+            ON kosha.billing_plan_changes (tenant_id, changed_at_ms);
+    END IF;
+END
+$$;
 
 -- Stripe event ids already processed: a redelivery is acknowledged and not
 -- applied again.
@@ -53,8 +62,16 @@ CREATE TABLE IF NOT EXISTS kosha.billing_notices (
     kind       TEXT NOT NULL,
     sent_at_ms BIGINT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_billing_notices_sent
-    ON kosha.billing_notices (sent_at_ms);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_billing_notices_sent')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_billing_notices_sent
+            ON kosha.billing_notices (sent_at_ms);
+    END IF;
+END
+$$;
 
 -- The provider's default payment method of each tenant, as last reported
 -- (an id such as pm_..., never card data).

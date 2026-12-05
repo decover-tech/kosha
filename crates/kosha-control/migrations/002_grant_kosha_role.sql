@@ -1,8 +1,15 @@
+-- CAUTION: every `ALTER TABLE ... OWNER TO` below takes an ACCESS EXCLUSIVE
+-- lock on its table until this script ends: on a live instance it blocks
+-- every read and write of kosha.manifests (and the rest) meanwhile, and
+-- waits itself behind any open transaction on them. Run it in a quiet window
+-- (no ingest, no indexer, no queries), not to fix one table: for that, use
+-- the single statement the server's warning names.
+--
 -- 001 runs as the RDS admin (see 000_bootstrap_database.sql and Makefile's
 -- db-migrate), so the schema/tables it creates end up owned by that admin —
 -- not the `kosha` role the server actually connects as. But 001 is also
--- embedded into the server binary and re-run on every startup (see
--- kosha-control/src/postgres.rs), executed as `kosha`. A non-owner role
+-- embedded into the server binary and run at boot, until kosha.schema_migrations
+-- records its text (see kosha-control/src/postgres.rs), executed as `kosha`. A non-owner role
 -- can't run privilege-changing statements on objects it doesn't own, so
 -- ownership has to move to `kosha` itself rather than just granting it
 -- access. Run once per RDS instance as admin, after 001. Safe to re-run.
@@ -69,3 +76,7 @@ ALTER TABLE IF EXISTS kosha.saml_replays OWNER TO kosha;
 ALTER TABLE IF EXISTS kosha.ip_allowlists OWNER TO kosha;
 -- 015_ingest_placement.sql (sharding v2 P2-1)
 ALTER TABLE IF EXISTS kosha.ingest_members OWNER TO kosha;
+-- The server's record of the migrations it applied (SCHEMA_MIGRATIONS_TABLE
+-- in kosha-control/src/postgres.rs). The server creates it itself, so it is
+-- normally its own already; IF EXISTS for an instance it never booted on.
+ALTER TABLE IF EXISTS kosha.schema_migrations OWNER TO kosha;

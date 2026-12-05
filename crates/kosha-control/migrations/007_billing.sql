@@ -3,7 +3,8 @@
 -- Additive: two new tables, no existing table changes, nothing backfilled.
 -- A tenant without a row in billing_accounts behaves exactly as before
 -- (it is on the catalog's default plan, if one is configured). Embedded in
--- the server binary and re-run on every startup after 001, 003 and 005 (see
+-- the server binary and run at boot after 001, 003 and 005, again whenever
+-- kosha.schema_migrations lacks its current text (see
 -- kosha-control/src/postgres.rs), so every statement is idempotent.
 -- `make db-migrate` also runs it as the RDS admin before 002 hands ownership
 -- of the tables to the `kosha` role.
@@ -42,5 +43,13 @@ CREATE TABLE IF NOT EXISTS kosha.billing_invoices (
 );
 
 -- The account-standing refresh reads every unpaid invoice.
-CREATE INDEX IF NOT EXISTS idx_billing_invoices_open
-    ON kosha.billing_invoices (tenant_id) WHERE status = 'open';
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_billing_invoices_open')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_billing_invoices_open
+            ON kosha.billing_invoices (tenant_id) WHERE status = 'open';
+    END IF;
+END
+$$;

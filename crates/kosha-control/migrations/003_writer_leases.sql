@@ -1,8 +1,9 @@
 -- Writer lease and fencing token per namespace (#254).
 --
 -- Additive: no existing table changes. Embedded in the server binary and
--- re-run on every startup after 001 (see kosha-control/src/postgres.rs), so
--- every statement is idempotent. `make db-migrate` also runs it as the RDS
+-- run at boot after 001, again whenever kosha.schema_migrations lacks its
+-- current text (see kosha-control/src/postgres.rs), so every statement is
+-- idempotent. `make db-migrate` also runs it as the RDS
 -- admin before 002 hands ownership of the tables to the `kosha` role.
 --
 -- One row per namespace that ever had a leased writer. `token` only grows:
