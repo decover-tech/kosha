@@ -17,11 +17,11 @@
 //! cold namespace larger than the cache cannot flush another tenant's warm
 //! working set below its floor.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 
 use kosha_core::tenancy::{
@@ -62,23 +62,70 @@ pub use policy::{CachePolicy, Classifier, ReadHint, CLASS_ANY};
 /// removing the local copy loses nothing.
 pub type Evictable = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// Files one write may evict on its own thread before leaving the rest of
-/// an over-budget backlog to [`Cache::evict_over_budget`] (#854). A write
-/// that only needs room for itself frees it well within this; a backlog
-/// (a cache found over its bound at startup, or bytes that were pinned
-/// while the bound was crossed) is never paid for by one request.
+/// Files one [`Cache::put`] / [`Cache::put_bytes`] may evict on its own
+/// thread before leaving the rest of an over-budget backlog to
+/// [`Cache::evict_over_budget`] (#854). Only those two evict on the
+/// caller's thread; every other write only signals the background
+/// evictor (see [`Cache::wait_for_pressure`]).
 const WRITE_PASS_MAX_FILES: u64 = 64;
+
+/// Most victims chosen per hold of the cache's locks (see
+/// `Cache::select_victims`); they are unlinked after the locks are
+/// released.
+const VICTIM_BATCH: u64 = 64;
+
+/// Most LRU entries one victim selection looks at before it releases the
+/// cache's locks: a long run of entries that cannot be evicted (pinned,
+/// not durable elsewhere) is walked a slice at a time, so a `touch` or an
+/// `account` never waits behind more than one slice.
+const SELECT_MAX_VISITS: usize = 4096;
+
+/// Longest one victim selection holds the cache's locks, whatever the
+/// cost of [`Cache::set_evictable`]'s filter per entry.
+const SELECT_MAX_HOLD: Duration = Duration::from_millis(2);
 
 /// What one eviction pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EvictionPass {
-    /// Files (or directories) removed.
+    /// Files (or directories) removed, or found already gone and
+    /// forgotten (their counted bytes freed all the same).
     pub files: u64,
-    /// Tracked bytes freed.
+    /// Tracked bytes freed: what the pass's own removals took out of the
+    /// running total, not the change of the total over the pass (which
+    /// concurrent writes offset).
     pub freed_bytes: u64,
+    /// LRU entries dropped because they counted no bytes (zero-length
+    /// files, keys never sized, or gone from disk, that count nothing).
+    /// Not in `files`: they free nothing and do not use up the pass's
+    /// file limit.
+    pub forgotten: u64,
     /// The pass stopped because nothing over budget could be evicted
     /// (everything left pinned, or not durable elsewhere).
     pub stuck: bool,
+}
+
+/// How far one eviction pass has walked each tenant's LRU order, so the
+/// pass's successive `Cache::select_victims` calls never look at an entry
+/// twice (unless it was touched in between, which moves it to the end).
+#[derive(Default)]
+struct VictimScan {
+    /// Per tenant, the first tick not looked at yet.
+    from: HashMap<String, u64>,
+    /// Tenants whose order was walked to its end.
+    done: HashSet<String>,
+}
+
+/// One `Cache::select_victims` result.
+#[derive(Default)]
+struct VictimBatch {
+    /// Keys to evict, with the bytes the cache counts for each.
+    victims: Vec<(Arc<str>, u64)>,
+    /// Evictable keys that count no bytes (zero, or not tracked at all),
+    /// with the tick they were seen at: evicting them frees nothing, so
+    /// they are settled instead (see `Cache::settle_empty`).
+    empty: Vec<(Arc<str>, u64)>,
+    /// No tenant holding bytes has anything evictable left in this pass.
+    exhausted: bool,
 }
 
 /// Startup scan progress, logged every [`SCAN_PROGRESS_EVERY`] on a large
@@ -298,11 +345,13 @@ impl Recency {
         self.by_tenant.clear();
     }
 
+    #[cfg(test)]
     fn iter(&self) -> impl Iterator<Item = &Arc<str>> {
         self.all.values()
     }
 
     /// `tenant`'s least recently used key that `held` does not hold.
+    #[cfg(test)]
     fn oldest_unpinned_of(&self, tenant: &str, held: &dyn Fn(&str) -> bool) -> Option<&Arc<str>> {
         self.by_tenant.get(tenant)?.values().find(|k| !held(k))
     }
@@ -357,6 +406,17 @@ pub struct Cache {
     /// Which keys the LRU may remove (see [`Self::set_evictable`]). `None`:
     /// every tracked, unpinned key. Read before the other locks.
     evictable: RwLock<Option<Evictable>>,
+    /// Held for the whole of an eviction pass, so two passes never pick
+    /// the same victims. Taken before every other lock; a `put`'s inline
+    /// pass only tries it and leaves the work to the pass already running.
+    eviction_pass: Mutex<()>,
+    /// Set when a write leaves the cache over `max_bytes`, cleared by
+    /// [`Self::wait_for_pressure`]: wakes the background evictor at once
+    /// instead of at its next poll. `pressure_pending` skips the lock when
+    /// a wake-up is already pending.
+    pressure: Mutex<bool>,
+    pressure_cv: Condvar,
+    pressure_pending: AtomicBool,
 }
 
 impl Cache {
@@ -451,6 +511,10 @@ impl Cache {
             policies: policies.map(Mutex::new),
             read_clock: AtomicU64::new(0),
             evictable: RwLock::new(None),
+            eviction_pass: Mutex::new(()),
+            pressure: Mutex::new(false),
+            pressure_cv: Condvar::new(),
+            pressure_pending: AtomicBool::new(false),
         };
         // Never evict here (#854): construction runs before the server
         // knows which local files are durable in S3 (an ingest pod's own
@@ -744,10 +808,32 @@ impl Cache {
         self.pinned.lock().unwrap().contains_key(key)
     }
 
-    /// The next eviction victim: the least recently used unpinned key of
-    /// the tenant [`TenantShares::pick_victim`] chooses, or the least
-    /// recently used unpinned key overall when no tenant qualifies.
-    fn next_victim(&self, max: u64, protect: Option<&str>) -> Option<String> {
+    /// Choose up to `want` eviction victims, enough to bring the cache
+    /// under `max` if the tenants have that much evictable, under one hold
+    /// of the `recency`, `pinned` and `tracked` locks.
+    ///
+    /// Each pick takes the least recently used evictable key of the tenant
+    /// [`TenantShares::pick_victim`] chooses, against the tenants' usage
+    /// minus the victims already chosen. `scan` carries each tenant's walk
+    /// of its LRU order from one call to the next within a pass, so an
+    /// entry is looked at once per pass, not once per victim: before, a
+    /// long run of entries that cannot be evicted (an ingest pod's own
+    /// segments, not durable elsewhere, oldest of all after a restart) was
+    /// walked again for every single victim, with every lookup and write
+    /// on the pod waiting behind the locks. A call looks at no more than
+    /// [`SELECT_MAX_VISITS`] entries and holds the locks no longer than
+    /// [`SELECT_MAX_HOLD`]; the pass calls again to go on.
+    ///
+    /// Evictable keys that count no bytes are returned in `empty`, never
+    /// as victims: removing them frees nothing, and choosing them used up
+    /// a pass's file limit while the cache stayed over budget.
+    fn select_victims(
+        &self,
+        max: u64,
+        protect: Option<&str>,
+        scan: &mut VictimScan,
+        want: usize,
+    ) -> VictimBatch {
         let evictable = self
             .evictable
             .read()
@@ -756,25 +842,66 @@ impl Cache {
         let recency = self.recency.lock().unwrap();
         let pinned = self.pinned.lock().unwrap();
         let tracked = self.tracked.lock().unwrap();
+        let held_since = Instant::now();
         let held = |key: &str| held(&pinned, key) || evictable.as_ref().is_some_and(|ok| !ok(key));
-        let usage = tracked.tenants.usage();
-        // Each active tenant's least recently used unpinned key, from that
-        // tenant's own list: the scan stops at its first unpinned key, and
-        // a tenant with everything pinned costs only its own keys.
-        let oldest: HashMap<&str, &Arc<str>> = usage
-            .iter()
-            .filter_map(|(tenant, _)| {
-                recency
-                    .oldest_unpinned_of(tenant, &held)
-                    .map(|key| (*tenant, key))
-            })
+        let mut usage: Vec<(String, u64)> = tracked
+            .tenants
+            .usage()
+            .into_iter()
+            .map(|(tenant, bytes)| (tenant.to_string(), bytes))
             .collect();
+        let mut need = self.total_bytes.load(Ordering::Relaxed).saturating_sub(max);
+        // Each tenant's next candidate: its tick, key and counted bytes.
+        let mut candidates: HashMap<String, (u64, Arc<str>, u64)> = HashMap::new();
+        // Victims a policy chose out of LRU order, so the LRU walk skips them.
+        let mut chosen: HashSet<Arc<str>> = HashSet::new();
+        let mut batch = VictimBatch::default();
+        let mut visits = 0usize;
+        let out_of_budget = |visits: usize| {
+            visits >= SELECT_MAX_VISITS
+                || (visits.is_multiple_of(64) && held_since.elapsed() >= SELECT_MAX_HOLD)
+        };
         let shares = self.shares.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(tenant) = shares.pick_victim(max, &usage, |tenant| {
-            oldest
-                .get(tenant)
-                .map(|key| tracked.sizes.get(&***key).copied().unwrap_or(0))
-        }) {
+        'pick: while need > 0 && batch.victims.len() < want {
+            for (tenant, _) in &usage {
+                if candidates.contains_key(tenant) || scan.done.contains(tenant) {
+                    continue;
+                }
+                let Some(order) = recency.by_tenant.get(tenant.as_str()) else {
+                    scan.done.insert(tenant.clone());
+                    continue;
+                };
+                let from = scan.from.entry(tenant.clone()).or_insert(0);
+                let mut entries = order.range(*from..);
+                loop {
+                    let Some((tick, key)) = entries.next() else {
+                        scan.done.insert(tenant.clone());
+                        break;
+                    };
+                    *from = tick + 1;
+                    visits += 1;
+                    if !held(key) && !chosen.contains(key) {
+                        match tracked.sizes.get(&**key) {
+                            Some(&size) if size > 0 => {
+                                candidates.insert(tenant.clone(), (*tick, Arc::clone(key), size));
+                                break;
+                            }
+                            _ => batch.empty.push((Arc::clone(key), *tick)),
+                        }
+                    }
+                    if out_of_budget(visits) {
+                        break 'pick;
+                    }
+                }
+            }
+            let usage_now: Vec<(&str, u64)> = usage.iter().map(|(t, b)| (t.as_str(), *b)).collect();
+            let Some(tenant) = shares.pick_victim(max, &usage_now, |tenant| {
+                candidates.get(tenant).map(|(_, _, size)| *size)
+            }) else {
+                batch.exhausted = true;
+                break;
+            };
+            let tenant = tenant.to_string();
             // #389: with an opt-in policy, the tenant's own SIEVE / S3-FIFO
             // state picks which of its files goes (its small queue sized
             // to its current fair share). The tenant choice above used its
@@ -782,32 +909,140 @@ impl Cache {
             // estimate when the policy picks a different file. If the
             // policy has nothing evictable for this tenant, fall back to
             // that LRU candidate, exactly as without a policy.
+            let mut victim: Option<Arc<str>> = None;
             if let Some(policies) = &self.policies {
                 let share = shares
-                    .shares(max, &usage)
+                    .shares(max, &usage_now)
                     .into_iter()
                     .find(|(t, _)| *t == tenant)
                     .map_or(max, |(_, share)| share.max(1));
                 let mut policies = policies.lock().unwrap();
-                if let Some(state) = policies.by_tenant.get_mut(tenant) {
+                if let Some(state) = policies.by_tenant.get_mut(tenant.as_str()) {
                     state.set_budget(share);
-                    if let Some(key) = state.pick_victim(&held, protect) {
-                        return Some(key);
+                    let held_or_chosen = |key: &str| held(key) || chosen.contains(key);
+                    if let Some(key) = state.pick_victim(&held_or_chosen, protect) {
+                        victim = Some(
+                            recency
+                                .pos
+                                .get_key_value(key.as_str())
+                                .map_or_else(|| Arc::from(key.as_str()), |(k, _)| Arc::clone(k)),
+                        );
                     }
                 }
             }
-            return oldest.get(tenant).map(|key| key.to_string());
+            let key = match victim {
+                Some(key) => {
+                    if candidates
+                        .get(&tenant)
+                        .is_some_and(|(_, candidate, _)| *candidate == key)
+                    {
+                        candidates.remove(&tenant);
+                    }
+                    key
+                }
+                None => match candidates.remove(&tenant) {
+                    Some((_, key, _)) => key,
+                    None => {
+                        batch.exhausted = true;
+                        break;
+                    }
+                },
+            };
+            chosen.insert(Arc::clone(&key));
+            let size = tracked.sizes.get(&*key).copied().unwrap_or(0);
+            if size == 0 {
+                if let Some(tick) = recency.pos.get(&*key) {
+                    batch.empty.push((key, *tick));
+                }
+                continue;
+            }
+            if let Some((_, bytes)) = usage.iter_mut().find(|(t, _)| *t == tenant) {
+                *bytes = bytes.saturating_sub(size);
+            }
+            need = need.saturating_sub(size);
+            batch.victims.push((key, size));
         }
-        // No tenant holding bytes has anything evictable: fall back to the
-        // least recently used unpinned key overall (say, an untracked
-        // zero-byte file).
-        let fallback = recency.iter().find(|k| !held(k)).map(|k| k.to_string());
-        fallback
+        // A candidate found but not taken is looked at again next call.
+        for (tenant, (tick, _, _)) in candidates {
+            scan.from.insert(tenant, tick);
+        }
+        drop(shares);
+        drop(tracked);
+        drop(pinned);
+        drop(recency);
+        warn_if_held_long("select_victims", visits, held_since);
+        batch
     }
 
-    /// Evict unpinned files until `total_bytes` is within bound, choosing
-    /// each victim with [`Self::next_victim`], at most `max_files` of them
-    /// (`None`: no limit). Pinned entries (see `pin`) and keys
+    /// Settle evictable LRU entries that count no bytes (see
+    /// [`Self::select_victims`]), with no cache lock held while their
+    /// files are checked: a key whose file is gone, empty or a directory
+    /// leaves the LRU order (a directory's files are their own keys), and
+    /// a file that has bytes the cache never counted is counted now, so it
+    /// becomes a real candidate. Returns how many keys were dropped.
+    fn settle_empty(&self, empty: Vec<(Arc<str>, u64)>) -> u64 {
+        let mut drop_keys = Vec::with_capacity(empty.len());
+        for (key, tick) in empty {
+            match self
+                .path_for(&key)
+                .ok()
+                .and_then(|path| path.symlink_metadata().ok())
+            {
+                Some(meta) if meta.is_file() && meta.len() > 0 => {
+                    self.record_size(&key, meta.len());
+                }
+                _ => drop_keys.push((key, Some(tick))),
+            }
+        }
+        let (dropped, _) = self.forget_unchanged("settle_empty", drop_keys);
+        dropped as u64
+    }
+
+    /// Remove one victim [`Self::select_victims`] chose, unless it was
+    /// pinned (or stopped being evictable) since: the check and the unlink
+    /// of a file hold the pin lock, so a search cannot pin the file in
+    /// between and then lose it. Returns the counted bytes freed, or
+    /// `None` when the victim was skipped. A victim whose file was already
+    /// gone is forgotten, freeing its counted bytes, with nothing removed.
+    fn evict_victim(&self, key: &str) -> Result<Option<u64>, KoshaError> {
+        let path = self.path_for(key)?;
+        let evictable = self
+            .evictable
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let unlinked = {
+            let pinned = self.pinned.lock().unwrap();
+            if held(&pinned, key) || evictable.as_ref().is_some_and(|ok| !ok(key)) {
+                return Ok(None);
+            }
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => None,
+                Ok(_) => Some(ignore_not_found(std::fs::remove_file(&path)).map(|()| true)),
+                Err(_) => Some(Ok(false)),
+            }
+        };
+        let removed = match unlinked {
+            // A directory key: removed whole, as `evict` does.
+            None => {
+                let (_, freed) = self.evict_counted(key)?;
+                return Ok(Some(freed));
+            }
+            Some(removed) => removed,
+        };
+        if removed.as_ref().is_ok_and(|removed| *removed) {
+            // After the pin lock is released (see `evict_files_unless_pinned`).
+            kosha_core::note_local_removal(&path);
+            self.note_eviction(tenant_of_file_key(key));
+        }
+        removed?;
+        Ok(Some(self.forget_gone_under("evict", key.trim_matches('/'))))
+    }
+
+    /// Evict evictable files until `total_bytes` is within bound, at most
+    /// `max_files` of them (`None`: no limit), choosing them a batch at a
+    /// time with [`Self::select_victims`] and unlinking them after its locks
+    /// are released. Pinned entries (see `pin`) and keys
     /// [`Self::set_evictable`] refuses are never chosen as a victim, however
     /// stale; if nothing evictable is left, eviction stops even while still
     /// over budget — the same "nothing safe left to evict" fallback as a
@@ -815,48 +1050,71 @@ impl Cache {
     ///
     /// `protect` (the key just written) is never chosen as a policy victim
     /// (#389). Without a policy `protect` is ignored, as in #342.
+    ///
+    /// One pass runs at a time. With `wait` false (a `put`'s inline pass)
+    /// this returns at once, having done nothing, while another runs.
     fn enforce_limit_protecting(
         &self,
         protect: Option<&str>,
         max_files: Option<u64>,
+        wait: bool,
     ) -> EvictionPass {
         let mut pass = EvictionPass::default();
         let Some(max) = self.max_bytes else {
             return pass;
         };
-        let before = self.total_bytes.load(Ordering::Relaxed);
+        let _running = match self.eviction_pass.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) if wait => {
+                self.eviction_pass.lock().unwrap_or_else(|e| e.into_inner())
+            }
+            Err(TryLockError::WouldBlock) => return pass,
+        };
+        let mut scan = VictimScan::default();
         let mut failed = 0u32;
         loop {
             if self.total_bytes.load(Ordering::Relaxed) <= max {
                 break;
             }
-            if max_files.is_some_and(|limit| pass.files >= limit) {
+            let room = max_files.map_or(VICTIM_BATCH, |limit| {
+                limit.saturating_sub(pass.files).min(VICTIM_BATCH)
+            });
+            if room == 0 {
                 break;
             }
-            let Some(key) = self.next_victim(max, protect) else {
-                pass.stuck = true;
-                break;
-            };
-            match self.evict(&key) {
-                Ok(_) => pass.files += 1,
-                // `evict` returned before dropping the key, so it is still
-                // the next victim: re-picking it would spin this writer
-                // thread forever. Take it out of the candidates instead;
-                // its bytes are still on disk, so they stay counted and
-                // the loop evicts other files to make room for them.
-                Err(e) => {
-                    failed += 1;
-                    self.recency.lock().unwrap().remove(&key);
-                    self.policy_forget([key.as_str()]);
-                    eprintln!(
-                        "WARN: disk cache eviction of {key} failed: {e}; \
-                         left on disk and counted, no longer an eviction candidate"
-                    );
+            let batch = self.select_victims(max, protect, &mut scan, room as usize);
+            pass.forgotten += self.settle_empty(batch.empty);
+            for (key, _) in batch.victims {
+                match self.evict_victim(&key) {
+                    Ok(Some(freed)) => {
+                        pass.files += 1;
+                        pass.freed_bytes += freed;
+                    }
+                    // Pinned since it was chosen: left for a later pass.
+                    Ok(None) => {}
+                    // Still on disk, so its bytes stay counted; take it out
+                    // of the candidates so no later pass re-picks it
+                    // forever, and evict other files to make room for it.
+                    Err(e) => {
+                        failed += 1;
+                        self.recency.lock().unwrap().remove(&key);
+                        self.policy_forget([&*key]);
+                        eprintln!(
+                            "WARN: disk cache eviction of {key} failed: {e}; \
+                             left on disk and counted, no longer an eviction candidate"
+                        );
+                    }
                 }
             }
+            if batch.exhausted {
+                pass.stuck = self.total_bytes.load(Ordering::Relaxed) > max;
+                break;
+            }
+            // Let a lookup or write that queued behind this batch in.
+            std::thread::yield_now();
         }
         let now = self.total_bytes.load(Ordering::Relaxed);
-        pass.freed_bytes = before.saturating_sub(now);
         let over = now > max;
         // "Over budget" is reported once nothing more could go; a pass
         // that only reached its file limit leaves the rest to the next.
@@ -884,10 +1142,41 @@ impl Cache {
     /// One bounded pass of background eviction: evict up to `max_files`
     /// least recently used, evictable files while the cache is over its
     /// bound. Does not log the files it removed (the caller reports
-    /// progress). A cache that starts over budget (#854) is brought down
-    /// by calling this repeatedly from a background thread.
+    /// progress). A cache that starts over budget (#854), or that a write
+    /// pushed over it (writes never evict on their own thread, except
+    /// [`Self::put`] / [`Self::put_bytes`]), is brought down by calling this
+    /// repeatedly from a background thread; see [`Self::wait_for_pressure`].
+    /// Waits for a pass already running to finish.
     pub fn evict_over_budget(&self, max_files: u64) -> EvictionPass {
-        self.enforce_limit_protecting(None, Some(max_files.max(1)))
+        self.enforce_limit_protecting(None, Some(max_files.max(1)), true)
+    }
+
+    /// Block until a write leaves the cache over its bound, or `timeout`
+    /// passes; returns at once when a write did so since the last call.
+    /// True when the cache is over its bound on return. The background
+    /// evictor waits here while the cache is within budget, so it starts
+    /// on a write's overflow at once and no write has to evict on its own
+    /// thread.
+    pub fn wait_for_pressure(&self, timeout: Duration) -> bool {
+        let signaled = self.pressure.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut signaled, _) = self
+            .pressure_cv
+            .wait_timeout_while(signaled, timeout, |signaled| !*signaled)
+            .unwrap_or_else(|e| e.into_inner());
+        *signaled = false;
+        self.pressure_pending.store(false, Ordering::Relaxed);
+        drop(signaled);
+        self.over_budget_bytes() > 0
+    }
+
+    /// Wake [`Self::wait_for_pressure`] when the cache is over its bound.
+    /// Cheap when it is not, or when a wake-up is already pending.
+    fn signal_if_over_budget(&self) {
+        if self.over_budget_bytes() == 0 || self.pressure_pending.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        *self.pressure.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.pressure_cv.notify_all();
     }
 
     /// Attempt to retrieve a file from cache.
@@ -954,6 +1243,7 @@ impl Cache {
         })?;
         let new_len = dest.metadata().map(|m| m.len()).unwrap_or(0);
         self.account(key, new_len);
+        self.evict_inline(key);
         Ok(CachedFile { local_path: dest })
     }
 
@@ -965,7 +1255,30 @@ impl Cache {
         }
         self.write_atomically(key, &dest, |tmp| std::fs::write(tmp, data))?;
         self.account(key, data.len() as u64);
+        self.evict_inline(key);
         Ok(CachedFile { local_path: dest })
+    }
+
+    /// The bounded eviction pass [`Self::put`] and [`Self::put_bytes`] run
+    /// on the caller's thread after their write, so a caller that stores
+    /// files through the cache itself (tools, tests) finds it within its
+    /// bound when the call returns, as it always has. These two copy the
+    /// bytes in themselves and are called with no lock of the caller's
+    /// held; the server's write paths, which may hold a namespace's
+    /// publication lock, report files with [`Self::note_external_write`]
+    /// and [`Self::track_dir`], which never evict. Skipped while another
+    /// pass runs: that pass does the work.
+    fn evict_inline(&self, key: &str) {
+        let pass = self.enforce_limit_protecting(Some(key), Some(WRITE_PASS_MAX_FILES), false);
+        if pass.files > 0 {
+            println!(
+                "disk cache evicted: files={} freed_mb={:.1} size_mb={:.1} max_mb={:.1}",
+                pass.files,
+                pass.freed_bytes as f64 / 1048576.0,
+                self.total_size() as f64 / 1048576.0,
+                self.max_bytes.unwrap_or(u64::MAX) as f64 / 1048576.0
+            );
+        }
     }
 
     /// Write `key`'s file through a temp file and a rename
@@ -984,10 +1297,15 @@ impl Cache {
     }
 
     /// Record `key`'s new size in the running and per-tenant totals and the
-    /// LRU order after a write, then evict if the write pushed the cache
-    /// over `max_bytes`. The previous size is the one the cache tracked
-    /// (zero for a key it never saw), so a rewrite or a repeated report of
-    /// the same file never counts it twice.
+    /// LRU order after a write, and wake the background evictor if the
+    /// write pushed the cache over `max_bytes`. Never evicts on this
+    /// thread: a caller may hold a namespace's publication lock (a publish
+    /// that rebases reads the new segments' files through here), and an
+    /// eviction pass there stalled every write to the namespace for as
+    /// long as the pass took (minutes, on an over-budget ingest pod). The
+    /// previous size is the one the cache tracked (zero for a key it never
+    /// saw), so a rewrite or a repeated report of the same file never
+    /// counts it twice.
     fn account(&self, key: &str, new_len: u64) {
         self.record_size(key, new_len);
         // A removal that ran between this file's write and the accounting
@@ -1001,18 +1319,7 @@ impl Cache {
             let mut once = Some(Arc::<str>::from(key));
             self.forget_gone("account", |_| once.take().into_iter().collect());
         }
-        let max = self.max_bytes.unwrap_or(u64::MAX);
-        let pass = self.enforce_limit_protecting(Some(key), Some(WRITE_PASS_MAX_FILES));
-        if pass.files > 0 {
-            let now = self.total_bytes.load(Ordering::Relaxed);
-            println!(
-                "disk cache evicted: files={} freed_mb={:.1} size_mb={:.1} max_mb={:.1}",
-                pass.files,
-                pass.freed_bytes as f64 / 1048576.0,
-                now as f64 / 1048576.0,
-                max as f64 / 1048576.0
-            );
-        }
+        self.signal_if_over_budget();
     }
 
     /// [`Self::account`] without the eviction that may follow. Touches
@@ -1040,8 +1347,9 @@ impl Cache {
     /// Start tracking every file under directory `key` that is already on
     /// disk (say, a segment an ingest pod wrote itself and has just made
     /// durable in S3), so it counts toward the bound and can be evicted
-    /// like a fetched file. Never evicts on this thread: the next write's
-    /// pass or [`Self::evict_over_budget`] does. Returns the bytes tracked.
+    /// like a fetched file. Never evicts on this thread: it wakes the
+    /// background evictor ([`Self::wait_for_pressure`]) when this puts the
+    /// cache over its bound. Returns the bytes tracked.
     /// A file already tracked is re-counted at its current size, never
     /// twice. Atomic-write temps (`.tmp.` in the name) are skipped.
     pub fn track_dir(&self, key: &str) -> u64 {
@@ -1063,6 +1371,7 @@ impl Cache {
                 bytes += len;
             }
         }
+        self.signal_if_over_budget();
         bytes
     }
 
@@ -1094,6 +1403,11 @@ impl Cache {
     /// Remove a file, or a whole directory such as a segment, from the
     /// cache. Returns the bytes removed.
     pub fn evict(&self, key: &str) -> Result<u64, KoshaError> {
+        self.evict_counted(key).map(|(removed, _)| removed)
+    }
+
+    /// [`Self::evict`], also returning the counted bytes it freed.
+    fn evict_counted(&self, key: &str) -> Result<(u64, u64), KoshaError> {
         let path = self.path_for(key)?;
         let mut removed = 0;
         let mut tenant = None;
@@ -1119,9 +1433,9 @@ impl Cache {
         // hold files written by something that never reported them (an
         // ingest pod's own flushes), and subtracting those would drive the
         // total below real usage, so `KOSHA_CACHE_MAX_BYTES` stops binding.
-        self.forget_gone_under("evict", key.trim_matches('/'));
+        let freed = self.forget_gone_under("evict", key.trim_matches('/'));
         result?;
-        Ok(removed)
+        Ok((removed, freed))
     }
 
     /// The cache key of a file under the cache root.
@@ -1140,8 +1454,9 @@ impl Cache {
     }
 
     /// Forget every tracked key that is `key` or under `key/` and whose
-    /// file is no longer on disk (see [`Self::forget_gone`]).
-    fn forget_gone_under(&self, op: &str, key: &str) {
+    /// file is no longer on disk (see [`Self::forget_gone`]). Returns the
+    /// counted bytes freed.
+    fn forget_gone_under(&self, op: &str, key: &str) -> u64 {
         let mut after: Option<Arc<str>> = None;
         self.forget_gone(op, |recency| {
             let batch = recency.keys_under(key, after.as_deref(), FORGET_BATCH);
@@ -1159,7 +1474,7 @@ impl Cache {
     /// locks are released between batches and while the files are
     /// checked: forgetting a deleted namespace's keys never holds up the
     /// lookups and writes of every other namespace for more than one
-    /// batch's map updates.
+    /// batch's map updates. Returns the counted bytes freed.
     ///
     /// A key is forgotten only if it was not touched since its file was
     /// found missing: [`Self::record_size`] touches a key before it sizes
@@ -1169,7 +1484,8 @@ impl Cache {
     /// twice, never left on disk uncounted. A file removed between its
     /// write and its accounting is forgotten by [`Self::account`]'s own
     /// check.
-    fn forget_gone(&self, op: &str, mut next_batch: impl FnMut(&Recency) -> Vec<Arc<str>>) {
+    fn forget_gone(&self, op: &str, mut next_batch: impl FnMut(&Recency) -> Vec<Arc<str>>) -> u64 {
+        let mut freed = 0;
         loop {
             // The next keys, with the tick of each one's last touch (`None`:
             // sized but not in the LRU order).
@@ -1177,7 +1493,7 @@ impl Cache {
                 let recency = self.recency.lock().unwrap();
                 let keys = next_batch(&recency);
                 if keys.is_empty() {
-                    return;
+                    return freed;
                 }
                 keys.into_iter()
                     .map(|key| {
@@ -1198,26 +1514,39 @@ impl Cache {
             if gone.is_empty() {
                 continue;
             }
-            let mut recency = self.recency.lock().unwrap();
-            let mut tracked = self.tracked.lock().unwrap();
-            let held_since = Instant::now();
-            let mut freed = 0u64;
-            let mut dropped = Vec::with_capacity(gone.len());
-            for (key, tick) in gone {
-                if recency.pos.get(&*key).copied() == tick {
-                    recency.remove(&key);
-                    freed += tracked.forget(&key);
-                    dropped.push(key);
-                }
-            }
-            drop(tracked);
-            drop(recency);
-            warn_if_held_long(op, dropped.len(), held_since);
-            self.sub_total(freed);
-            self.policy_forget(dropped.iter().map(|k| &**k));
+            freed += self.forget_unchanged(op, gone).1;
             // Let a lookup that queued behind this batch in before the next.
             std::thread::yield_now();
         }
+    }
+
+    /// Drop each of `keys` that was not touched since the tick given with
+    /// it (`None`: not in the LRU order) from the LRU order, the size
+    /// accounting and the policy state, under one hold of the `recency`
+    /// and `tracked` locks. Returns how many were dropped and the counted
+    /// bytes that freed.
+    fn forget_unchanged(&self, op: &str, keys: Vec<(Arc<str>, Option<u64>)>) -> (usize, u64) {
+        if keys.is_empty() {
+            return (0, 0);
+        }
+        let mut recency = self.recency.lock().unwrap();
+        let mut tracked = self.tracked.lock().unwrap();
+        let held_since = Instant::now();
+        let mut freed = 0u64;
+        let mut dropped = Vec::with_capacity(keys.len());
+        for (key, tick) in keys {
+            if recency.pos.get(&*key).copied() == tick {
+                recency.remove(&key);
+                freed += tracked.forget(&key);
+                dropped.push(key);
+            }
+        }
+        drop(tracked);
+        drop(recency);
+        warn_if_held_long(op, dropped.len(), held_since);
+        self.sub_total(freed);
+        self.policy_forget(dropped.iter().map(|k| &**k));
+        (dropped.len(), freed)
     }
 
     /// A fresh path under [`TOMBSTONES`] to move a directory or files to,
@@ -3806,5 +4135,164 @@ mod tests {
             assert_accounting_matches_disk(&dir, &cache);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Prod (v0.6.1, an ingest pod over its bound): every write evicted
+    /// "files=64 freed_mb=0.0" and the cache never got under budget. A
+    /// victim that counts no bytes (a zero-length file, a key the cache
+    /// never sized, a key whose file is already gone) frees nothing, yet
+    /// used up one of the pass's file slots, so a run of them at the head
+    /// of the LRU order ate every pass. Such keys are settled (dropped from
+    /// the LRU order, or counted when their file turns out to hold bytes)
+    /// and the pass goes on to files that free real bytes.
+    #[test]
+    fn a_pass_frees_real_bytes_past_entries_that_count_no_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-cache-empty-victims-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Cache::with_max_bytes(dir.clone(), Some(1_000));
+        // Oldest: 200 zero-length files, counted at zero bytes.
+        for i in 0..200 {
+            cache.put_bytes(&format!("ns/empty/f{i:03}"), &[]).unwrap();
+        }
+        // Then 50 keys whose files are gone, and 30 files on disk the cache
+        // never sized (in the LRU order through a lookup only).
+        for i in 0..50 {
+            cache.touch(&format!("ns/gone/f{i:03}"));
+        }
+        fs::create_dir_all(dir.join("ns/unsized")).unwrap();
+        for i in 0..30 {
+            let key = format!("ns/unsized/f{i:03}");
+            fs::write(dir.join(&key), [3u8; 10]).unwrap();
+            assert!(cache.get(&key).is_some());
+        }
+        assert_eq!(cache.total_size(), 0);
+        // Newest: 20 real files, 2,000 bytes, written by something else.
+        fs::create_dir_all(dir.join("ns/real")).unwrap();
+        for i in 0..20 {
+            let key = format!("ns/real/f{i:03}");
+            fs::write(dir.join(&key), [7u8; 100]).unwrap();
+            cache.note_external_write(&key);
+        }
+        assert_eq!(cache.total_size(), 2_000);
+        assert_eq!(cache.eviction_generation(), 0, "writes never evict");
+
+        let pass = cache.evict_over_budget(64);
+        assert!(!pass.stuck);
+        assert_eq!(pass.forgotten, 250, "zero-length and gone keys dropped");
+        assert!(
+            cache.total_size() <= 1_000,
+            "the pass freed real bytes: {pass:?}, size {}",
+            cache.total_size()
+        );
+        assert!(pass.freed_bytes >= 1_000, "{pass:?}");
+        assert!(pass.files >= 10 && pass.files <= 20, "{pass:?}");
+        // Dropping a zero-length key from the LRU order removes nothing.
+        assert!(dir.join("ns/empty/f000").exists());
+        {
+            let recency = cache.recency.lock().unwrap();
+            assert!(!recency.pos.keys().any(|k| k.starts_with("ns/empty/")));
+            assert!(!recency.pos.keys().any(|k| k.starts_with("ns/gone/")));
+            // The unsized files are counted now, at their real size, and
+            // newest: still there.
+            let tracked = cache.tracked.lock().unwrap();
+            for i in 0..30 {
+                assert_eq!(tracked.sizes.get(&format!("ns/unsized/f{i:03}")), Some(&10));
+            }
+        }
+        let mut files = Vec::new();
+        collect_files(&dir, &mut files);
+        let on_disk: u64 = files.iter().map(|(_, len)| len).sum();
+        assert_eq!(cache.total_size(), on_disk, "the total is what is on disk");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The prod stall: a publish that rebases holds the namespace's
+    /// publication lock while it reads the new segments' files, and each
+    /// file's `note_external_write` ran an eviction pass on that thread
+    /// (131 s for three files). Writes now only account and wake the
+    /// background evictor.
+    #[test]
+    fn note_external_write_over_budget_wakes_the_evictor_instead_of_evicting() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-cache-write-signals-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Cache::with_max_bytes(dir.clone(), Some(100));
+        cache
+            .put_bytes("ns/old/doc_store.bin", &[0u8; 100])
+            .unwrap();
+        // Within budget: nothing to wake the evictor for.
+        let t = Instant::now();
+        assert!(!cache.wait_for_pressure(Duration::from_millis(50)));
+        assert!(t.elapsed() >= Duration::from_millis(40));
+
+        fs::create_dir_all(dir.join("ns/new")).unwrap();
+        fs::write(dir.join("ns/new/ids.bin"), [1u8; 50]).unwrap();
+        cache.note_external_write("ns/new/ids.bin");
+        assert_eq!(cache.total_size(), 150, "over budget, and left so");
+        assert!(dir.join("ns/old/doc_store.bin").exists());
+        assert_eq!(cache.eviction_generation(), 0);
+
+        // The evictor wakes at once, not after its timeout.
+        let t = Instant::now();
+        assert!(cache.wait_for_pressure(Duration::from_secs(30)));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let pass = cache.evict_over_budget(64);
+        assert_eq!((pass.files, pass.freed_bytes), (1, 100));
+        assert!(!dir.join("ns/old/doc_store.bin").exists());
+        assert_eq!(cache.total_size(), 50);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The other half of the stall: each victim pick walked the whole run
+    /// of entries that cannot be evicted (on an ingest pod, its own
+    /// segments not yet durable elsewhere, which a restart leaves oldest
+    /// of all) under the cache's locks, calling the server's evictable
+    /// filter on every one, so every lookup and write on the pod waited
+    /// 15-30 s per 64 victims. A pass now walks that run once, a slice at
+    /// a time, releasing the locks in between: a write accounted while a
+    /// long pass runs waits for one slice at most.
+    #[test]
+    fn writes_do_not_wait_behind_a_long_eviction_pass() {
+        use std::time::{Duration, Instant};
+        const HELD: usize = 20_000;
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-cache-long-pass-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = std::sync::Arc::new(Cache::with_max_bytes(dir.clone(), Some(1_000)));
+        // A slow filter (20 µs a key) that refuses every key, as the server's
+        // does for a segment that is not durable in S3.
+        cache.set_evictable(std::sync::Arc::new(|_: &str| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_micros(20) {
+                std::hint::spin_loop();
+            }
+            false
+        }));
+        for i in 0..HELD {
+            cache.record_size(&format!("ns/unsynced/f{i:05}"), 10);
+        }
+        fs::create_dir_all(dir.join("ns/hydrated")).unwrap();
+        fs::write(dir.join("ns/hydrated/ids.bin"), [1u8; 10]).unwrap();
+
+        let (longest, pass_took) = longest_access_during(&cache, "ns/hydrated/ids.bin", |cache| {
+            let pass = cache.evict_over_budget(64);
+            assert!(pass.stuck, "nothing evictable: {pass:?}");
+            assert_eq!(pass.files, 0);
+        });
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            pass_took >= Duration::from_millis(300),
+            "test setup: the pass must be long ({pass_took:?})"
+        );
+        assert!(
+            longest < Duration::from_millis(150),
+            "a write waited {longest:?} behind a {pass_took:?} eviction pass"
+        );
     }
 }
