@@ -22,7 +22,7 @@ permissions:
 jobs:
   build:
     name: Build Redoc
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
