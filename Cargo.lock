@@ -2517,6 +2517,7 @@ dependencies = [
  "bytemuck",
  "cap",
  "crc32fast",
+ "half",
  "instant-distance",
  "kosha-core",
  "kosha-vector-spfresh",

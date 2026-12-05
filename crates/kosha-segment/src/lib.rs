@@ -1625,21 +1625,23 @@ impl SegmentWriter {
             if column.vectors.is_empty() {
                 continue;
             }
-            // i8 entries need the newest header version: a writer pinned
-            // to an older `KOSHA_VECTOR_WRITE_VERSION` for a rolling deploy
-            // keeps writing f32, which every reader of that version reads.
+            // i8/RaBitQ/f16 entries need the newest header version: a
+            // writer pinned to an older `KOSHA_VECTOR_WRITE_VERSION` for a
+            // rolling deploy keeps writing f32, which every reader of that
+            // version reads.
             let requested = self.vector_quantization.for_field(&column.name);
-            // A quantized column is only searchable with its exact vectors
-            // in `doc_vectors.bin` to rescore from: inline vectors (JSON in
-            // the doc store) leave nothing to rescore, so the writer keeps
-            // such a column f32 instead (F42).
+            // A rescored (i8/RaBitQ) column is only searchable with its
+            // exact vectors in `doc_vectors.bin` to rescore from: inline
+            // vectors (JSON in the doc store) leave nothing to rescore, so
+            // the writer keeps such a column f32 instead (F42). f16 entries
+            // are never rescored, so they need no sidecar.
             let inline = self.effective_vector_store_mode() == VectorStoreMode::Inline;
             let quantization = if requested.is_f32() {
                 requested
             } else if write_version < 4 {
                 warn_quantization_needs_v4();
                 VectorQuantization::F32
-            } else if inline {
+            } else if inline && requested.rescores() {
                 warn_quantization_needs_sidecar();
                 VectorQuantization::F32
             } else {
@@ -1797,9 +1799,11 @@ impl SegmentWriter {
             (5, VectorQuantization::F32) => QUANTILE_VECTOR_INDEX_VERSION,
             (5, VectorQuantization::I8) => I8_QUANTILE_VECTOR_INDEX_VERSION,
             (5, VectorQuantization::RaBitQ) => RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
+            (5, VectorQuantization::F16) => F16_QUANTILE_VECTOR_INDEX_VERSION,
             (4, VectorQuantization::F32) => RADIUS_AWARE_VECTOR_INDEX_VERSION,
             (4, VectorQuantization::I8) => I8_VECTOR_INDEX_VERSION,
             (4, VectorQuantization::RaBitQ) => RABITQ_VECTOR_INDEX_VERSION,
+            (4, VectorQuantization::F16) => F16_VECTOR_INDEX_VERSION,
             (3, _) => UNIT_NORM_VECTOR_INDEX_VERSION,
             _ => VECTOR_INDEX_VERSION,
         };
@@ -2678,6 +2682,20 @@ pub const QUANTILE_VECTOR_INDEX_VERSION: u32 = 6;
 pub const I8_QUANTILE_VECTOR_INDEX_VERSION: u32 = 7;
 /// Posting radius quantiles, with the same RaBitQ entry layout as version 5.
 pub const RABITQ_QUANTILE_VECTOR_INDEX_VERSION: u32 = 8;
+/// Version 9: everything version 3 is, but each `vector.idx` entry is the
+/// unit vector in IEEE binary16: `[id:u32][f16×dim]`, half the bytes of an
+/// f32 entry. Entries decode to f32 and score exactly like version 3 (no
+/// rescoring; see `VectorQuantization::F16` for the error bound), so
+/// `doc_vectors.bin` stays the segment's only full-precision copy. Written
+/// only when `KOSHA_VECTOR_QUANTIZATION` (or a per-field override) asks
+/// for `f16`, which must stay off until every pod reads this version. The
+/// footer then records `"quantization": "f16"`, which an older release
+/// cannot parse at all, and compaction never rewrites a lone segment, so
+/// turning it on is one-way for the server version (as sized posting
+/// shards are): roll back the setting, never the reader.
+pub const F16_VECTOR_INDEX_VERSION: u32 = 9;
+/// Posting radius quantiles, with the same f16 entry layout as version 9.
+pub const F16_QUANTILE_VECTOR_INDEX_VERSION: u32 = 10;
 
 pub fn is_known_vector_index_version(version: u32) -> bool {
     version == VECTOR_INDEX_VERSION
@@ -2685,6 +2703,7 @@ pub fn is_known_vector_index_version(version: u32) -> bool {
         || version == RADIUS_AWARE_VECTOR_INDEX_VERSION
         || version == I8_VECTOR_INDEX_VERSION
         || version == RABITQ_VECTOR_INDEX_VERSION
+        || version == F16_VECTOR_INDEX_VERSION
         || has_radius_quantiles(version)
 }
 
@@ -2694,6 +2713,7 @@ fn has_radius_quantiles(version: u32) -> bool {
         QUANTILE_VECTOR_INDEX_VERSION
             | I8_QUANTILE_VECTOR_INDEX_VERSION
             | RABITQ_QUANTILE_VECTOR_INDEX_VERSION
+            | F16_QUANTILE_VECTOR_INDEX_VERSION
     )
 }
 
@@ -2713,6 +2733,14 @@ pub fn is_rabitq_vector_index_version(version: u32) -> bool {
     )
 }
 
+/// Whether `version`'s `vector.idx` entries are binary16 unit vectors.
+pub fn is_f16_vector_index_version(version: u32) -> bool {
+    matches!(
+        version,
+        F16_VECTOR_INDEX_VERSION | F16_QUANTILE_VECTOR_INDEX_VERSION
+    )
+}
+
 /// Whether `version`'s entries score approximately (i8 or RaBitQ), so the
 /// probe rescores its shortlist at full precision.
 fn is_quantized_vector_index_version(version: u32) -> bool {
@@ -2725,6 +2753,8 @@ fn vector_entry_size(dim: u32, version: u32) -> usize {
         4 + 4 + dim as usize
     } else if is_rabitq_vector_index_version(version) {
         4 + 4 + 4 + kosha_vector_spfresh::rabitq_code_bytes(dim as usize)
+    } else if is_f16_vector_index_version(version) {
+        4 + 2 * dim as usize
     } else {
         4 + 4 * dim as usize
     }
@@ -2823,6 +2853,7 @@ struct VectorPostingEncoder {
     radius_aware: bool,
     quantile_aware: bool,
     quantized: bool,
+    half: bool,
     rabitq: Option<kosha_vector_spfresh::RaBitQRotation>,
     codes: Vec<i8>,
     bits: Vec<u8>,
@@ -2835,6 +2866,7 @@ impl VectorPostingEncoder {
             radius_aware: version >= RADIUS_AWARE_VECTOR_INDEX_VERSION,
             quantile_aware: has_radius_quantiles(version),
             quantized: is_i8_vector_index_version(version),
+            half: is_f16_vector_index_version(version),
             rabitq: is_rabitq_vector_index_version(version)
                 .then(|| kosha_vector_spfresh::RaBitQRotation::new(dim as usize)),
             codes: Vec::with_capacity(dim as usize),
@@ -2867,6 +2899,10 @@ impl VectorPostingEncoder {
                 let scale = kosha_vector_spfresh::quantize_i8(v, &mut self.codes);
                 idx_buf.extend_from_slice(&scale.to_le_bytes());
                 idx_buf.extend(self.codes.iter().map(|&c| c as u8));
+            } else if self.half {
+                for &x in v {
+                    idx_buf.extend_from_slice(&half::f16::from_f32(x).to_le_bytes());
+                }
             } else {
                 for &x in v {
                     idx_buf.extend_from_slice(&x.to_le_bytes());
@@ -2975,10 +3011,10 @@ pub fn knn_needs_doc_vectors(footer: Option<&Footer>) -> bool {
 /// Whether a query node should hold this segment's `doc_vectors.bin`
 /// WHOLE, i.e. whether background promotion and warm-up fetch it.
 ///
-/// Only a quantized (i8 / RaBitQ) column keeps it whole: every kNN on it
+/// Only a rescored (i8 / RaBitQ) column keeps it whole: every kNN on it
 /// rescores its shortlist from it, and the whole file makes that read
 /// local. Without it the rescore reads the shortlisted vectors by range
-/// ([`SegmentReader::knn_exact_scores_fetching`]). An f32 column never
+/// ([`SegmentReader::knn_exact_scores_fetching`]). An f32 or f16 column never
 /// rescores, and every other reader works from ranges — page documents'
 /// vectors ([`SegmentReader::doc_is_local`]), exact filtered kNN
 /// (`knn_exact_filtered_fetching`) and global rescoring — so for f32
@@ -2990,7 +3026,7 @@ pub fn doc_vectors_kept_whole(footer: &Footer) -> bool {
         && footer
             .vector_fields
             .as_ref()
-            .is_none_or(|cols| cols.iter().any(|c| !c.quantization.is_f32()))
+            .is_none_or(|cols| cols.iter().any(|c| c.quantization.rescores()))
 }
 
 /// An upper bound on `doc_vectors.bin`'s header length from the footer
@@ -3295,8 +3331,47 @@ fn decode_posting_entries(mut cursor: &[u8], dim: u32, version: u32) -> VectorPo
     let dim = dim as usize;
     let mut ids = Vec::with_capacity(count);
     let mut vectors = Vec::with_capacity(count * dim);
-    decode_f32_entries_into(cursor, dim, &mut ids, &mut vectors);
+    if is_f16_vector_index_version(version) {
+        decode_f16_entries_into(cursor, dim, &mut ids, &mut vectors);
+    } else {
+        decode_f32_entries_into(cursor, dim, &mut ids, &mut vectors);
+    }
     VectorPosting::F32 { dim, ids, vectors }
+}
+
+/// [`decode_f32_entries_into`] for binary16 entries (`[doc_seq: u32][dim ×
+/// f16]`, little endian): each vector widens to f32 exactly (every f16 is
+/// an f32), so an f16 posting is held and scored as an f32 one. A 2-byte
+/// aligned run of halves is widened in one slice conversion (`half`'s,
+/// which uses the CPU's f16 instructions where it has them); otherwise
+/// value by value. Both give the same bits. Trailing bytes short of one
+/// entry are ignored.
+fn decode_f16_entries_into(bytes: &[u8], dim: usize, ids: &mut Vec<u32>, vectors: &mut Vec<f32>) {
+    use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
+    ids.clear();
+    vectors.clear();
+    // At least 4 (the id alone, at dim 0), so `chunks_exact` cannot panic.
+    let record_size = 4 + 2 * dim;
+    let count = bytes.len() / record_size;
+    ids.reserve(count);
+    vectors.resize(count * dim, 0.0);
+    for (i, entry) in bytes.chunks_exact(record_size).enumerate() {
+        let (id, raw) = entry.split_at(4);
+        ids.push(u32::from_le_bytes([id[0], id[1], id[2], id[3]]));
+        let out = &mut vectors[i * dim..(i + 1) * dim];
+        match bytemuck::try_cast_slice::<u8, u16>(raw) {
+            Ok(bits) if cfg!(target_endian = "little") => {
+                bits.reinterpret_cast::<half::f16>()
+                    .convert_to_f32_slice(out);
+            }
+            _ => {
+                let (raw, _) = raw.as_chunks::<2>();
+                for (x, b) in out.iter_mut().zip(raw) {
+                    *x = half::f16::from_le_bytes(*b).to_f32();
+                }
+            }
+        }
+    }
 }
 
 /// Decodes a posting's f32 entries (`[doc_seq: u32][dim × f32]`, little
@@ -5492,14 +5567,18 @@ pub fn doc_vectors_header_len(prefix: &[u8]) -> Result<Result<u64, u64>, KoshaEr
 /// (#210): a default for every field plus per-field overrides.
 ///
 /// Production writers read it once from the environment:
-/// `KOSHA_VECTOR_QUANTIZATION=f32|i8|rabitq` (default `f32`) sets the default and
+/// `KOSHA_VECTOR_QUANTIZATION=f32|i8|rabitq|f16` (default `f32`) sets the default and
 /// `KOSHA_VECTOR_QUANTIZATION_FIELDS=body_emb:i8,title_emb:f32` overrides
 /// it per field. The namespace schema (#220) carries only analyzers so
 /// far; declaring quantization per field there is follow-up work.
 ///
 /// `i8` writes vector index version [`I8_VECTOR_INDEX_VERSION`] and
 /// `rabitq` writes [`RABITQ_VECTOR_INDEX_VERSION`]; a reader built before
-/// either cannot read it (it fails the kNN on that column).
+/// either cannot read it (it fails the kNN on that column). `f16` writes
+/// [`F16_VECTOR_INDEX_VERSION`] (or [`F16_QUANTILE_VECTOR_INDEX_VERSION`]
+/// at write version 5) and records `"quantization": "f16"` in the footer,
+/// which a reader built before it cannot parse at all: such a reader fails
+/// every search of the segment, not just its kNN.
 /// Turn it on only once every query pod runs a build that reads it, and
 /// turn it off and compact before rolling back past one. With it off (the default) segments are byte-identical to those
 /// written before #210. `doc_vectors.bin` keeps full-precision vectors
@@ -5553,7 +5632,9 @@ impl VectorQuantizationConfig {
         let default = match default.map(str::trim) {
             None | Some("") => VectorQuantization::F32,
             Some(raw) => VectorQuantization::parse(raw).unwrap_or_else(|| {
-                eprintln!("WARN: KOSHA_VECTOR_QUANTIZATION={raw} not f32|i8|rabitq — using f32");
+                eprintln!(
+                    "WARN: KOSHA_VECTOR_QUANTIZATION={raw} not f32|i8|rabitq|f16 — using f32"
+                );
                 VectorQuantization::F32
             }),
         };
@@ -5570,7 +5651,7 @@ impl VectorQuantizationConfig {
                     config.fields.insert(name.to_string(), q);
                 }
                 _ => eprintln!(
-                    "WARN: KOSHA_VECTOR_QUANTIZATION_FIELDS entry {entry:?} not <field>:f32|i8|rabitq — ignored"
+                    "WARN: KOSHA_VECTOR_QUANTIZATION_FIELDS entry {entry:?} not <field>:f32|i8|rabitq|f16 — ignored"
                 ),
             }
         }
@@ -5578,13 +5659,13 @@ impl VectorQuantizationConfig {
     }
 }
 
-/// Logged once: i8 was asked for but `KOSHA_VECTOR_WRITE_VERSION` pins an
+/// Logged once: i8, RaBitQ or f16 was asked for but `KOSHA_VECTOR_WRITE_VERSION` pins an
 /// older index version, so the writer keeps writing f32.
 fn warn_quantization_needs_v4() {
     static WARNED: OnceLock<()> = OnceLock::new();
     WARNED.get_or_init(|| {
         eprintln!(
-            "WARN: i8/rabitq vector quantization needs KOSHA_VECTOR_WRITE_VERSION=4 (the default) — writing f32 vectors"
+            "WARN: i8/rabitq/f16 vector quantization needs KOSHA_VECTOR_WRITE_VERSION=4 (the default) or 5 — writing f32 vectors"
         );
     });
 }
@@ -5613,10 +5694,10 @@ fn vector_store_quantization_conflict_of(
     let mut quantized: Vec<String> = config
         .fields
         .iter()
-        .filter(|(_, q)| !q.is_f32())
+        .filter(|(_, q)| q.rescores())
         .map(|(field, q)| format!("{field}:{}", q.as_str()))
         .collect();
-    if !config.default.is_f32() {
+    if config.default.rescores() {
         quantized.push(format!("default {}", config.default.as_str()));
     }
     quantized.sort();
@@ -11310,7 +11391,11 @@ impl SegmentReader {
                     .vector_cache
                     .accepts(f32_posting_resident_bytes(count, vi.dim));
             if !keep {
-                if let Some(words) = f32_entries_in_place(bytes, vi.dim) {
+                // f16 entries are never f32 words: decoded below.
+                let in_place = (!is_f16_vector_index_version(vi.version))
+                    .then(|| f32_entries_in_place(bytes, vi.dim))
+                    .flatten();
+                if let Some(words) = in_place {
                     for_each_f32_similarity_in_place(
                         words,
                         vi.dim,
@@ -11322,7 +11407,11 @@ impl SegmentReader {
                     scan.stats.score_nanos += lap_nanos(&mut clock);
                     return Ok(());
                 }
-                decode_f32_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
+                if is_f16_vector_index_version(vi.version) {
+                    decode_f16_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
+                } else {
+                    decode_f32_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
+                }
                 scan.stats.decode_nanos += lap_nanos(&mut clock);
                 for_each_f32_similarity(
                     &scan.ids,
@@ -20942,5 +21031,12 @@ mod rabitq_duplicate_cluster_tests {
         assert!(vector_store_quantization_conflict_of(inline, &i8_default)
             .unwrap()
             .contains("default i8"));
+        // f16 entries are never rescored: inline vectors are no conflict,
+        // and an f16 field does not appear next to a rescored one.
+        let f16 = VectorQuantizationConfig::all(VectorQuantization::F16);
+        assert!(vector_store_quantization_conflict_of(inline, &f16).is_none());
+        let mixed = f16.with_field("emb", VectorQuantization::RaBitQ);
+        let why = vector_store_quantization_conflict_of(inline, &mixed).unwrap();
+        assert!(why.contains("emb:rabitq") && !why.contains("f16"), "{why}");
     }
 }
