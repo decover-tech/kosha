@@ -126,6 +126,20 @@ fn path(data_dir: &Path) -> PathBuf {
     data_dir.join(DIR).join(FILE)
 }
 
+/// Remove the journal under `data_dir`, when it could not be rewritten
+/// from what this boot found: it may still vouch for a segment just found
+/// not durable. Without one the next boot checks every segment.
+pub(crate) fn discard(data_dir: &Path) {
+    match std::fs::remove_file(path(data_dir)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!(
+            "WARN: upload journal: cannot remove the stale journal ({e}); the next boot may \
+             trust it"
+        ),
+    }
+}
+
 /// Read the journal under `data_dir` for the object store `storage`.
 pub(crate) fn load(data_dir: &Path, storage: &str) -> Loaded {
     match fs::read(path(data_dir)) {

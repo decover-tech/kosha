@@ -2603,6 +2603,7 @@ impl AppState {
         let upload_journal = journal_storage.and_then(|storage| {
             upload_journal::UploadJournal::create(&data_dir, &storage, &synced_segments)
                 .map_err(|e| {
+                    upload_journal::discard(&data_dir);
                     eprintln!(
                         "WARN: upload journal: cannot write it ({e}); the next boot checks \
                          every segment"
