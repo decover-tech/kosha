@@ -1522,12 +1522,18 @@ fn synced_key(
     (manifest.segment_home(ns, segment).clone(), segment.clone())
 }
 
-/// Files one background eviction pass removes (#854).
-const CACHE_EVICTOR_PASS_FILES: u64 = 64;
+/// Most files one background eviction pass removes (#854). A pass walks
+/// the LRU order from its oldest entry, past whatever cannot be evicted
+/// (pinned, or not durable in S3), so a large pass spreads that walk over
+/// many victims; it releases the cache's locks every few milliseconds
+/// either way, and stops once the cache is within its bound.
+const CACHE_EVICTOR_PASS_FILES: u64 = 4096;
 /// Pause between background eviction passes while over budget.
 const CACHE_EVICTOR_PAUSE: Duration = Duration::from_millis(20);
-/// How often the background evictor checks a cache within budget, or one
-/// with nothing evictable.
+/// How long the background evictor waits for a write to push a cache
+/// within budget over it (it wakes at once when one does, see
+/// `Cache::wait_for_pressure`), and how long it waits before trying again
+/// on a cache with nothing evictable.
 const CACHE_EVICTOR_IDLE: Duration = Duration::from_secs(1);
 
 /// `synced_segments`' element type.
@@ -3511,10 +3517,13 @@ impl AppState {
     /// Keep the disk cache under `KOSHA_CACHE_MAX_BYTES` in the background
     /// (#854): a cache found over its bound at startup (construction never
     /// evicts), segments this pod wrote that just became durable
-    /// (`Cache::track_dir`), and bytes that stayed over while pinned. Small
-    /// passes, least recently used and durable files first, with a pause
-    /// between them so the backlog never competes with requests for the
-    /// cache locks for long. A no-op without a bound.
+    /// (`Cache::track_dir`), bytes that stayed over while pinned, and every
+    /// write that pushes the cache over its bound: writes (hydration, span
+    /// fills, published segments) never evict on their own thread, which
+    /// may hold a namespace's publication lock, and wake this thread
+    /// instead. Least recently used and durable files first, in bounded
+    /// passes that release the cache's locks every few milliseconds. A
+    /// no-op without a bound.
     fn spawn_cache_evictor(self: &Arc<Self>) {
         let Some(max) = self.cache.max_bytes() else {
             return;
@@ -3550,7 +3559,8 @@ impl AppState {
                         started.elapsed().as_secs_f64()
                     );
                 }
-                std::thread::sleep(CACHE_EVICTOR_IDLE);
+                // Woken at once by a write that crosses the bound.
+                self.cache.wait_for_pressure(CACHE_EVICTOR_IDLE);
                 continue;
             }
             let (_, files, bytes) = backlog.get_or_insert_with(|| {
@@ -3574,7 +3584,10 @@ impl AppState {
             }
             // Nothing evictable (all pinned, or not yet durable): wait for
             // searches to finish or uploads to land instead of spinning.
-            std::thread::sleep(if pass.stuck || pass.files == 0 {
+            // Not on the pressure signal: every write over the bound sends
+            // one, and each would start another walk that finds nothing.
+            let progressed = pass.files > 0 || pass.freed_bytes > 0 || pass.forgotten > 0;
+            std::thread::sleep(if pass.stuck || !progressed {
                 CACHE_EVICTOR_IDLE
             } else {
                 CACHE_EVICTOR_PAUSE
