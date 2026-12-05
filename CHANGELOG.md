@@ -6,6 +6,162 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.6.2] - 2026-12-04
+
+A fix for publish stalls on an ingest pod whose disk cache is over its bound,
+plus split-mode write fixes, faster boots, a bounded Postgres connection
+budget, fewer objects per flushed segment (opt-in), and the turbopuffer
+high-impact gaps (language analyzers, `hint_cache_warm`, a recall API, sparse
+vectors, namespace pinning, private-only organizations). The HTTP API contract
+moves from 1.9.0 to 1.10.1; every change is additive (see `api/CHANGELOG.md`).
+
+### Cache: no eviction on the write path
+
+- Recording a written or hydrated file in the disk cache no longer runs an
+  eviction pass on the caller's thread. Over budget, an ingest pod used to run
+  a pass of up to 64 victims inside every hydrated file's accounting, including
+  while a rebase held the namespace's publication lock, so after an indexer
+  compaction every write to the namespace stalled for ~130 s (the same step
+  takes ~0.1 s within budget) and clients timed out. Writes now only account
+  and wake the background evictor, which starts as soon as a write crosses the
+  bound (#870).
+- Victims are chosen in batches of up to 64 under one hold of the cache locks,
+  with a per-pass cursor through each tenant's LRU, so an entry that cannot be
+  evicted (pinned, or a segment not yet durable in S3) is looked at once per
+  pass instead of once per victim. A hold stops after 4,096 entries or 2 ms.
+  Files are unlinked outside the selection locks. In the regression test a
+  write waited 1.68 s behind one pass before and stays under 150 ms now (#870).
+- Entries that count no bytes (a zero-length file, a key whose file is gone, a
+  file never sized) no longer use up a pass's slots; a pass used to be able to
+  report `files: 64, freed_bytes: 0` forever. `freed_bytes` in the eviction log
+  is now the bytes the pass itself removed, not the net change of the total,
+  which concurrent hydration and uploads offset (#870).
+- The background evictor runs passes of up to 4,096 files (#870).
+- `k8s/prod`: the ingest cache bound (`KOSHA_CACHE_MAX_BYTES`) is 1.5 TB, a
+  stopgap applied before the fix above. Its comment says to revert to 1.2 TB
+  once the fix ships; that is left to a later change (#868).
+
+### Writes and split mode
+
+- Split mode (`KOSHA_WAL_INDEXING=indexer`): when the ingest's manifest
+  refresher adopts a version an indexer published, it now does so as a writer
+  (through the rebase path), so writes in flight no longer fail with
+  `500 ... missing required file doc_store.bin locally`, the next write no
+  longer downloads the whole namespace and re-uploads the indexer's segments,
+  and a delete applied but not yet published is kept. Putting shards on a
+  second writer now loads their deletes and records their segments; a
+  control-plane failure there answers 503 `control_store` (retryable) instead
+  of being ignored. Adopted deletion-vector generations are recorded, so they
+  are not uploaded again (#852).
+- Split mode: the ingest forgets buffered writes that the indexer's committed
+  checkpoint covers. The buffer, and with it the `unindexed_backlog`
+  backpressure input, used to grow until the 2 GiB per-namespace cap and then
+  answer 429 while the indexer was keeping up; a delete-by-query on the ingest
+  could also flush already-indexed documents into a second copy (#853).
+- Small writes keep Postgres off the request path: a namespace is registered
+  once per process instead of with two `INSERT`s per write, and a write that
+  leaves nothing unpublished skips the publication CAS. Ownership is still
+  checked before the write is acknowledged. A writer that learns its namespace
+  was deleted on another pod discards that incarnation's unpublished writes
+  ("the delete wins", `docs/guarantees.md`) (#845).
+- WAL readers (indexer discovery and tail reads, the public reader, writer
+  open, the migrate-namespace check) skip an object the writer reclaimed
+  between LIST and GET instead of failing the whole tick; an object that
+  vanishes above the writer's reclamation mark still fails loudly (#841).
+
+### Boot
+
+- A writer's boot checks in S3 only the uploads its pending-upload journal
+  (`{KOSHA_DATA_DIR}/_pending_uploads`) never saw commit, instead of every
+  segment of every manifest. `KOSHA_BOOT_DURABILITY_SWEEP` = `journal`
+  (default), `full` (the old sweep) or `background` (#863, #857).
+- Deletes load lazily, one namespace at a time, on first search, write or
+  indexer access: publication also writes one content-addressed deletion
+  snapshot per namespace (`Manifest.deletion_snapshot`, optional), and boot
+  reads no deletion object. Per-segment bitmaps are still written and remain
+  the source of truth; manifests without a snapshot fall back to them. GC
+  removes superseded snapshots (#863, #858).
+
+### Postgres
+
+- Every store in a process shares one bounded set of pools: a general pool of
+  `KOSHA_PG_MAX_CONNECTIONS` (default 4) and two reserved pools of 2
+  connections, one for writer leases and the write check (writer roles only)
+  and one for hydration leases (query pods only). A process holds at most 6
+  connections, where it could open up to 21-26 before. Idle general
+  connections close after 60 s, and connections have no maximum lifetime. New
+  metrics `kosha_postgres_connections{pool,state}` and
+  `kosha_postgres_connections_max{pool}` (#844).
+- Startup waits, not ready, while Postgres is reachable but has no free
+  connection (backoff up to 5 s, at most `KOSHA_POSTGRES_BUSY_WAIT_SECS`,
+  default 300), instead of exiting and crash-looping; it still fails fast when
+  Postgres is down or the credentials are wrong (#844).
+
+### Segments
+
+- `KOSHA_POSTING_SHARD_LAYOUT=sized` (default `fixed`, unchanged output)
+  sizes a segment's posting shard count to keep shards near 1.5 MiB, capped at
+  256: a 1,000-document flush writes 7-10 objects instead of ~265, and mean
+  publication time fell in every cell of the (noisy) local-stack bench, by up
+  to ~35x for text-only segments. Every reader in this
+  release reads both layouts; older readers fail sized segments with 503
+  `hydration_failed`. Warm reads of a whole local raw shard now read the
+  term's span instead of the whole file (#849).
+
+### turbopuffer gaps (Phase Y, #809)
+
+- Language analyzers for 18 Snowball languages, plus `stem_<language>` and
+  `stop_<language>` filters (#804).
+- `POST /v1/namespaces/{namespace}/hint_cache_warm` warms a namespace in the
+  background on the receiving pod; repeat hints within
+  `KOSHA_WARM_HINT_TTL_SECS` (default 60) answer `already_hinted` (#770).
+- `knn.exact` and `POST /v1/namespaces/{namespace}/_debug/recall`;
+  `KOSHA_RECALL_SAMPLE_RATE` (default 0) re-runs a sample of kNN searches
+  exactly into `kosha_knn_recall_{samples,found,expected}_total` (#805).
+- `SparseVector` fields and `sparse_knn` search: exact dot-product scoring
+  with filters (#806).
+- Namespace pinning: `GET`/`POST /v1/namespaces/{namespace}/metadata` with
+  `{"pinning": {"replicas": N}}`, the opt-in `k8s/components/pinned-pool`
+  (`KOSHA_QUERY_POOL=pinned`, `KOSHA_PINNED_POOL_URL` on shared query pods),
+  and `pinning` in namespace stats (#808, #866).
+- Private-only organizations: `KOSHA_PRIVATE_ONLY_TENANTS`,
+  `KOSHA_PRIVATE_NETWORK_CIDRS`, `KOSHA_PRIVATE_CLIENT_IP_HEADER`, and the
+  opt-in `k8s/components/private-link` (internal AWS NLB, GCP PSC). Creating
+  the endpoint service is manual (`k8s/README.md`) (#807).
+
+### Tests and CI
+
+- The guarantees-page check covers the publication-lag rows (#840).
+- A cache eviction test counts each file once when sampling the disk during an
+  eviction (#867).
+
+### Upgrading from 0.6.1
+
+- No migration. New environment variables, all optional:
+  `KOSHA_BOOT_DURABILITY_SWEEP`, `KOSHA_PG_MAX_CONNECTIONS`,
+  `KOSHA_POSTGRES_BUSY_WAIT_SECS`, `KOSHA_POSTING_SHARD_LAYOUT`,
+  `KOSHA_WARM_HINT_TTL_SECS`, `KOSHA_RECALL_SAMPLE_RATE`, `KOSHA_QUERY_POOL`,
+  `KOSHA_PINNED_POOL_URL`, `KOSHA_PRIVATE_ONLY_TENANTS`,
+  `KOSHA_PRIVATE_NETWORK_CIDRS`, `KOSHA_PRIVATE_CLIENT_IP_HEADER`.
+- Size Postgres `max_connections` for at most 6 connections per Kosha pod at
+  its HPA maximum, plus rollout surge. If you raise
+  `KOSHA_POSTGRES_BUSY_WAIT_SECS` past about half the startup-probe budget,
+  raise `startupProbe.failureThreshold` with it.
+- Roll every reader (query, ingest, indexer) to 0.6.2 before writing sparse
+  vectors (new WAL/segment field code 8) or using a non-English analyzer;
+  older servers reject sparse fields and would stem other languages as
+  English.
+- `KOSHA_POSTING_SHARD_LAYOUT=sized` is a one-way door for the server
+  version: enable it only once every pod runs 0.6.2, and before rolling back
+  to an older release run `scripts/sized_posting_segments.py` and confirm it
+  reports 0 sized segments.
+- `Manifest.deletion_snapshot` is optional and ignored by older pods, which
+  keep reading the per-segment bitmaps, so a mixed-version rollout and a
+  rollback both work.
+- Multi-writer deployments: writes acknowledged on one pod after the
+  namespace was deleted on another, before that writer learns of the delete,
+  are now discarded instead of re-creating the namespace (#845).
+
 ## [0.6.1] - 2026-12-04
 
 Faster ingest startup, a retryable answer for transient object-store failures,
