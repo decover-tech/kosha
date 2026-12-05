@@ -29,12 +29,14 @@
 //! Fails open throughout: any Postgres error skips coordination, so an
 //! outage degrades to every pod fetching its own copy.
 //!
-//! Deliberately runs its own small connection pool, separate from
-//! `PgStore`'s. `PgStore` sits behind `AppState::controller`'s single
-//! `Mutex` in kosha-server; a waiter blocked retrying `try_claim` while
-//! holding that lock would serialize every manifest read/write in the
-//! process behind lease contention, which would be a worse regression than
-//! the S3 storm this is meant to fix.
+//! Deliberately a store of its own, not `PgStore`: `PgStore` sits behind
+//! `AppState::controller`'s single `Mutex` in kosha-server; a waiter
+//! blocked retrying `try_claim` while holding that lock would serialize
+//! every manifest read/write in the process behind lease contention, which
+//! would be a worse regression than the S3 storm this is meant to fix. Its
+//! connections are reserved apart from the general budget too (`pg_pool`):
+//! a claim abandoned at its deadline leaves its connection busy until the
+//! statement ends.
 
 use std::time::Duration;
 
@@ -55,34 +57,33 @@ pub enum HydrationLease {
 
 /// Postgres-backed cross-replica lease coordinator for segment hydration.
 pub struct HydrationLeaseStore {
-    pool: sqlx::PgPool,
-    rt: tokio::runtime::Runtime,
+    pg: std::sync::Arc<crate::pg_pool::PgPools>,
 }
 
 impl HydrationLeaseStore {
-    /// Connect a small dedicated pool. Assumes `kosha.hydration_leases`
-    /// already exists — created by `PgStore::new`'s migration, which every
-    /// query pod already runs at startup against the same database.
+    /// A store on the connections the process's shared pools reserve for
+    /// hydration leases (`pg_pool`), which connect on first use. Assumes
+    /// `kosha.hydration_leases` already exists — created by
+    /// `PgStore::new`'s migration, which every query pod already runs at
+    /// startup against the same database.
+    ///
+    /// Opens the warm connection claims use (`pg_pool`'s
+    /// `HYDRATION_WARM_CONNECTIONS`) now, so the first claim does not spend
+    /// its 100 ms on a handshake. Best effort: when that fails, claims open
+    /// their own (failing open meanwhile) and startup goes on.
     pub fn new(database_url: &str) -> Result<Self, String> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .map_err(|e| format!("failed to create tokio runtime: {e}"))?;
-
-        // Lease claims are frequent, cheap, single-row upserts — not worth
-        // competing with PgStore's own pool (or with other replicas) for
-        // connections, hence a small pool of its own.
-        let pool = rt
-            .block_on(
-                crate::postgres::writer_pool_options()
-                    .max_connections(3)
-                    .acquire_timeout(Duration::from_secs(5))
-                    .connect(database_url),
-            )
-            .map_err(|e| format!("failed to connect to postgres: {e}"))?;
-
-        Ok(Self { pool, rt })
+        let pg = crate::pg_pool::shared(database_url)?;
+        let pool = &pg.hydration;
+        if let Err(e) = pg.rt.block_on(crate::pg_pool::open(
+            pool,
+            crate::pg_pool::HYDRATION_WARM_CONNECTIONS,
+        )) {
+            eprintln!(
+                "WARN: hydration leases: could not open a connection yet ({e}); claims \
+                 fail open until one opens"
+            );
+        }
+        Ok(Self { pg })
     }
 
     /// Atomically claim `segment_key` for `self_addr`, or learn who already
@@ -98,7 +99,7 @@ impl HydrationLeaseStore {
         let addr = self_addr.to_string();
         let ttl_secs = ttl.as_secs_f64();
 
-        let result = self.rt.block_on(async {
+        let result = self.pg.rt.block_on(async {
             tokio::time::timeout(
                 LEASE_OPERATION_TIMEOUT,
                 sqlx::query_as::<_, (String,)>(
@@ -121,7 +122,7 @@ impl HydrationLeaseStore {
                 .bind(&key)
                 .bind(&addr)
                 .bind(ttl_secs)
-                .fetch_optional(&self.pool),
+                .fetch_optional(&self.pg.hydration),
             )
             .await
         });
@@ -160,13 +161,13 @@ impl HydrationLeaseStore {
         let key = segment_key.to_string();
         let addr = self_addr.to_string();
         let result =
-            self.rt.block_on(async {
+            self.pg.rt.block_on(async {
                 tokio::time::timeout(LEASE_OPERATION_TIMEOUT, sqlx::query(
                 "DELETE FROM kosha.hydration_leases WHERE segment_key = $1 AND owner_addr = $2",
             )
             .bind(&key)
             .bind(&addr)
-            .execute(&self.pool))
+            .execute(&self.pg.hydration))
             .await
             });
         match result {

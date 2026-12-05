@@ -40,6 +40,9 @@ pub use api_key_store::{
 };
 
 #[cfg(feature = "postgres")]
+pub mod pg_pool;
+
+#[cfg(feature = "postgres")]
 mod postgres;
 
 #[cfg(feature = "postgres")]

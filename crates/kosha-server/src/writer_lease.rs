@@ -44,8 +44,9 @@ pub(crate) enum LeaseBackend {
     /// Through the control store (in-memory `Controller`, or any store
     /// without its own lease client). In-memory calls never block.
     ControlStore,
-    /// Postgres, through a small pool of its own, so a renewal never waits
-    /// on (or holds) `AppState::controller`'s mutex.
+    /// Postgres, on connections reserved for leases (`pg_pool`), so a
+    /// renewal never waits on (or holds) `AppState::controller`'s mutex,
+    /// nor for a connection behind control-plane work.
     #[cfg(feature = "postgres")]
     Postgres(kosha_control::PgWriterLeaseStore),
 }
