@@ -34,17 +34,6 @@ jobs:
           sudo ls -la /proc/1/root/lib/modules 2>&1 | head
           ip -br link; ip netns 2>&1
           sudo readlink /proc/1/ns/net /proc/self/ns/net
-      - name: dockerd started as the agent starts it (F35)
-        continue-on-error: true
-        run: |
-          set +e -x
-          # From the guest's real root (pid 1's), as the agent: the helper pivots into the job root.
-          sudo timeout 25 chroot /proc/1/root /usr/local/bin/tachyon-guest __tachyon-pivot-exec /run/tachyon/root / /usr/bin/dockerd --group 1001 -D >dockerd-own.log 2>&1; echo "exit $?"
-          grep -vE 'level=debug' dockerd-own.log | tail -40
-          grep -iE 'level=(error|fatal|warn)|failed|exit' dockerd-own.log | tail -30
-          echo "--- same, chrooted (the old way)"
-          sudo timeout 25 chroot /proc/1/root chroot /run/tachyon/root /usr/bin/dockerd --group 1001 >dockerd-chroot.log 2>&1; echo "exit $?"
-          grep -iE 'level=(error|fatal)|API listen|Daemon has completed' dockerd-chroot.log | tail -10
       - name: dockerd state (F35 deploy check)
         continue-on-error: true
         run: |
@@ -60,6 +49,16 @@ jobs:
           for i in 1 2 3 4 5 6; do docker info >/dev/null 2>&1 && { echo "DOCKER-UP after ${i}x5s"; break; }; sleep 5; done
           docker info 2>&1 | head -20 || true
           sudo dmesg 2>&1 | tail -20 || true
+      - name: postgres health check (compose's pg_isready)
+        run: |
+          docker run -d --name pg -e POSTGRES_PASSWORD=x -e POSTGRES_USER=kosha \
+            --health-cmd 'pg_isready -U kosha' --health-interval 1s --health-retries 60 -p 5432:5432 postgres:16-alpine
+          for i in $(seq 1 60); do s=$(docker inspect -f '{{.State.Health.Status}}' pg); echo "$i $s"; [ "$s" = healthy ] && break; sleep 1; done
+          docker inspect -f '{{json .State.Health.Log}}' pg | head -c 600; echo
+          docker exec pg sh -c 'head -1 /etc/os-release; which pg_isready'
+          [ "$(docker inspect -f '{{.State.Health.Status}}' pg)" = healthy ]
+          docker run --rm alpine:3.20 sh -c 'wget -q -O /dev/null https://github.com && echo container-egress-ok'
+          (exec 3<>/dev/tcp/127.0.0.1/5432) && echo published-port-ok
       - name: container main process vs docker exec
         run: |
           docker run -d --name probe alpine:3.20 sleep 300
