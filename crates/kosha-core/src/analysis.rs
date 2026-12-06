@@ -367,6 +367,118 @@ impl TimePartitionConfig {
     }
 }
 
+/// Whole-segment retention policy (ILM equivalent, #708).
+///
+/// Segments whose `max(field)` is older than `now - max_age` are dropped from
+/// the manifest in one atomic CAS publish (zero tombstones, zero compaction
+/// rewrites); segments straddling the cutoff are filtered at query time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPolicy {
+    /// Timestamp field (defaults to `NamespaceSchema::effective_time_field()`
+    /// / `@timestamp` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Maximum retained age in seconds. JSON accepts duration strings like
+    /// `"30d"`, `"24h"`, `"90m"`, `"3600s"`, `"1w"`, or a positive integer
+    /// number of seconds.
+    #[serde(
+        deserialize_with = "deserialize_retention_max_age",
+        serialize_with = "serialize_retention_max_age"
+    )]
+    pub max_age: u64,
+}
+
+impl RetentionPolicy {
+    pub fn effective_field<'a>(&'a self, fallback: &'a str) -> &'a str {
+        self.field
+            .as_deref()
+            .filter(|f| !f.is_empty())
+            .unwrap_or(fallback)
+    }
+
+    /// Epoch-millisecond cutoff: documents strictly older than this instant
+    /// are expired (`ts_ms < cutoff_ms`).
+    pub fn cutoff_epoch_ms(&self, now_ms: i64) -> i64 {
+        now_ms.saturating_sub((self.max_age as i64).saturating_mul(1000))
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_age < 60 {
+            return Err(format!(
+                "retention.max_age must be >= 60s, got {}s",
+                self.max_age
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Parse a retention duration such as `"30d"`, `"24h"`, `"90m"`, `"3600s"`,
+/// `"2w"`, or a bare integer number of seconds.
+pub fn parse_retention_duration_secs(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("retention max_age must not be empty".into());
+    }
+    if let Ok(secs) = s.parse::<u64>() {
+        return Ok(secs);
+    }
+    let (num_str, mult) = if let Some(n) = s.strip_suffix('w') {
+        (n, 7 * 86_400u64)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86_400u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3_600u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60u64)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1u64)
+    } else {
+        return Err(format!(
+            "invalid retention max_age {raw:?}: expected integer seconds or suffix s/m/h/d/w"
+        ));
+    };
+    let n: u64 = num_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid retention max_age {raw:?}"))?;
+    n.checked_mul(mult)
+        .ok_or_else(|| format!("retention max_age {raw:?} overflows u64"))
+}
+
+fn deserialize_retention_max_age<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Number(n) => n.as_u64().ok_or_else(|| {
+            serde::de::Error::custom("retention max_age must be a positive integer")
+        }),
+        serde_json::Value::String(s) => {
+            parse_retention_duration_secs(&s).map_err(serde::de::Error::custom)
+        }
+        _ => Err(serde::de::Error::custom(
+            "retention max_age must be a duration string (e.g. \"30d\") or integer seconds",
+        )),
+    }
+}
+
+fn serialize_retention_max_age<S>(secs: &u64, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if *secs > 0 && secs.is_multiple_of(86_400) {
+        serializer.serialize_str(&format!("{}d", secs / 86_400))
+    } else if *secs > 0 && secs.is_multiple_of(3_600) {
+        serializer.serialize_str(&format!("{}h", secs / 3_600))
+    } else if *secs > 0 && secs.is_multiple_of(60) {
+        serializer.serialize_str(&format!("{}m", secs / 60))
+    } else {
+        serializer.serialize_str(&format!("{secs}s"))
+    }
+}
+
 /// Proto `NamespaceSchema`. Kosha is otherwise schemaless (clients send
 /// typed fields with every document), so only the analysis and embedding
 /// settings and `indexed: false` (a store-only field, #727) are honored;
@@ -416,6 +528,9 @@ pub struct NamespaceSchema {
     /// Time-window segment partitioning & compaction policy (#709).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_partition: Option<TimePartitionConfig>,
+    /// Whole-segment retention policy (ILM equivalent, #708).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<RetentionPolicy>,
 }
 
 /// Most pinned replicas one namespace may reserve.
@@ -508,6 +623,12 @@ impl NamespaceSchema {
             .as_ref()
             .and_then(|tp| tp.field.as_deref())
             .filter(|f| !f.is_empty())
+            .or_else(|| {
+                self.retention
+                    .as_ref()
+                    .and_then(|r| r.field.as_deref())
+                    .filter(|f| !f.is_empty())
+            })
             .or_else(|| self.time_field.as_deref().filter(|f| !f.is_empty()))
             .unwrap_or(DEFAULT_TIME_FIELD)
     }
@@ -558,6 +679,9 @@ impl NamespaceSchema {
         self.validate_embeddings()?;
         if let Some(ref tp) = self.time_partition {
             tp.validate()?;
+        }
+        if let Some(ref retention) = self.retention {
+            retention.validate()?;
         }
         let default =
             AnalyzerSpec::resolve(&self.default_analyzer, self.default_stopwords.as_deref())
