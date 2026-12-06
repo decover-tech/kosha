@@ -94,6 +94,9 @@ impl ControlStore for LeasedStore {
     ) -> Result<Option<kosha_core::Manifest>, KoshaError> {
         Ok(self.inner.lock().unwrap().remove_namespace(id))
     }
+    fn retired_version(&self, id: &NamespaceId) -> Result<Option<u64>, KoshaError> {
+        ControlStore::retired_version(&*self.inner.lock().unwrap(), id)
+    }
     fn delete_namespace_recorded(
         &mut self,
         id: &NamespaceId,
@@ -1366,6 +1369,37 @@ fn delete_id(state: &AppState, id: &str) -> String {
     )
 }
 
+/// Split mode, a delete on a pod other than the stream's ingest: an
+/// indexer must not re-create the namespace from WAL records written before
+/// the delete. Once the ingest learns of the delete (its manifest refresh)
+/// it discards those records, and a new incarnation holds only what was
+/// written after.
+#[cfg(feature = "s3")]
+#[test]
+fn wal_indexer_does_not_resurrect_a_namespace_deleted_elsewhere() {
+    let f = SplitFixture::new("split-delete-elsewhere");
+    assert_eq!(status(&write(&f.ingest, &["a"])), 200);
+    assert_eq!(f.tick().indexed_records, 1);
+    f.ingest.run_manifest_refresh_tick();
+    // Acknowledged, not indexed yet; then deleted on another pod.
+    assert_eq!(status(&write(&f.ingest, &["b"])), 200);
+    f.shared.lock().unwrap().delete_namespace(&ns(), 0).unwrap();
+
+    f.tick();
+    assert!(
+        !f.shared.lock().unwrap().has_namespace(&ns()),
+        "the indexer re-created the deleted namespace from its WAL records: {}",
+        f.describe()
+    );
+
+    // The ingest learns of the delete; a later write starts a new
+    // incarnation that holds only itself.
+    f.ingest.run_manifest_refresh_tick();
+    assert_eq!(status(&write(&f.ingest, &["c"])), 200);
+    f.tick();
+    assert_eq!(f.committed_ids(), vec!["c".to_string()], "{}", f.describe());
+}
+
 /// Split mode: an acknowledged write the indexer has not read yet, then a
 /// delete of another (committed) document on the ingest, published before
 /// the next indexer tick. The acknowledged write must end up committed
@@ -2058,6 +2092,67 @@ fn writes_acknowledged_before_this_writer_learns_of_a_delete_are_discarded() {
     assert_eq!(status(&write(&a, &["a4"])), 200);
     assert_eq!(status(&flush(&a)), 200);
     assert_eq!(committed_docs_or_none(&shared), Some(1));
+}
+
+/// A delete on another pod revokes the namespace's writer lease, so the
+/// writer learns of it at its next renewal (every TTL/3) instead of at its
+/// next publication. What it acknowledged before then raced the delete and
+/// goes with it; a write it accepts after that renewal starts a new
+/// incarnation and is kept.
+#[test]
+fn a_delete_on_another_pod_reaches_the_writer_at_its_next_renewal() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    let (b, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(status(&write(&a, &["a2"])), 200);
+    assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
+    a.renew_writer_leases();
+    assert_eq!(
+        a.indexer.pending_doc_count(&ns()),
+        0,
+        "the renewal did not tell the writer of the delete"
+    );
+    // Its WAL records went with it: a restart does not replay a2.
+    let dir = a.data_dir.clone();
+    drop(a);
+    let a = AppState::with_options(
+        dir,
+        StateOptions {
+            control_store: Some(Box::new(LeasedStore::new(shared.clone()))),
+            role: Some(role::Role::Ingest),
+            writer_lease_ttl: Some(Duration::from_secs(60)),
+            writer_lease: Some(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        a.indexer.pending_doc_count(&ns()),
+        0,
+        "a restart replayed a write of the deleted incarnation"
+    );
+    assert_eq!(status(&write(&a, &["a3"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(committed_docs_or_none(&shared), Some(1), "only a3");
+}
+
+/// The deleting pod itself keeps writing to the name: its own lease was
+/// revoked with the rest, so it takes a new one instead of presenting the
+/// revoked token and fencing its new incarnation.
+#[test]
+fn the_deleting_writer_starts_a_new_incarnation_under_a_new_lease() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    let before = shared.lock().unwrap().writer_lease_token(&ns()).unwrap();
+    assert!(a.delete_namespace_recorded(&ns(), None).is_ok());
+    assert_eq!(status(&write(&a, &["a2"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(committed_docs_or_none(&shared), Some(1), "only a2");
+    assert!(shared.lock().unwrap().writer_lease_token(&ns()).unwrap() > before);
+    assert!(!a.writer_leases.is_fenced(&ns()));
 }
 
 /// The reviewer's round-2 probe: a write acknowledged before a delete on

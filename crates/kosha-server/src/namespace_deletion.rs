@@ -233,6 +233,8 @@ impl AppState {
                 ));
             }
             self.forget_namespace_caches(shard);
+            // The delete revoked its lease (`ControlStore::delete_namespace`).
+            self.writer_leases.forget(shard);
         }
         failure
     }
@@ -382,6 +384,10 @@ impl AppState {
             }
         }
         self.forget_namespace_caches(id);
+        // The delete revoked its lease (`ControlStore::delete_namespace`):
+        // this pod's next write to the name takes one afresh rather than
+        // presenting the revoked token and being fenced.
+        self.writer_leases.forget(id);
         // Parsed segments, corpus statistics and score ceilings go now on
         // this pod, not at its next purge pass (#347). Other pods purge
         // theirs from the record.
