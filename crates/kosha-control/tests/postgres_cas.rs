@@ -51,6 +51,57 @@ fn postgres_hydration_lease_fails_open_when_claims_stall() {
     assert!(leases.release(&path, "second"));
 }
 
+#[test]
+#[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
+fn postgres_hydration_lease_batch_claim_and_release() {
+    let url = std::env::var("KOSHA_TEST_DATABASE_URL").expect("set a dedicated test database URL");
+    let _store = PgStore::new(&url).unwrap();
+    let leases = HydrationLeaseStore::new(&url).unwrap();
+    let prefix = format!("hydration-batch-{}", uuid::Uuid::new_v4());
+    let keys = vec![
+        format!("{prefix}/a"),
+        format!("{prefix}/b"),
+        format!("{prefix}/c"),
+    ];
+    let ttl = Duration::from_secs(30);
+
+    // First replica claims a and b via batch.
+    assert_eq!(
+        leases.try_claim_many(&keys[..2], "first", ttl),
+        vec![HydrationLease::Owner, HydrationLease::Owner]
+    );
+    // Second replica claims [a, b, c]: sees OwnedBy(first) for a/b and wins c.
+    assert_eq!(
+        leases.try_claim_many(&keys, "second", ttl),
+        vec![
+            HydrationLease::OwnedBy("first".into()),
+            HydrationLease::OwnedBy("first".into()),
+            HydrationLease::Owner,
+        ]
+    );
+    assert!(leases.release_many(&keys[..2], "first"));
+    // After release, second can claim a/b as well.
+    assert_eq!(
+        leases.try_claim_many(&keys, "second", ttl),
+        vec![
+            HydrationLease::Owner,
+            HydrationLease::Owner,
+            HydrationLease::Owner,
+        ]
+    );
+    leases.release_many_async(keys.clone(), "second".into());
+    // Wait briefly for the background async release to complete.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if leases.try_claim_many(&keys[..1], "first", ttl) == vec![HydrationLease::Owner] {
+            assert!(leases.release_many(&keys[..1], "first"));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("async batch release did not free lease within 2s");
+}
+
 fn candidate(segment: &str, version: u64) -> Manifest {
     Manifest {
         version,

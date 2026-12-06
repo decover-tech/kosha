@@ -20,7 +20,7 @@ sha2 = "0.10"
 # `sslmode=require|verify-ca|verify-full`, and `prefer` silently stays
 # plaintext. Same crypto provider as the server's own rustls stack.
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "uuid", "tls-rustls-aws-lc-rs"], optional = true }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"], optional = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync"], optional = true }
 
 # Ids for organizations, users, projects and API keys (in-memory and Postgres).
 uuid = { version = "1", features = ["v4"] }
