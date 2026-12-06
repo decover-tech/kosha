@@ -869,6 +869,10 @@ fn wal_indexer_turns_durable_wal_into_segments_and_ingest_reclaims_wal() {
     );
     assert!(manifest.wal_checkpoint > 0);
 
+    // Discovery remembered what it read, so later ticks fetch only new
+    // objects.
+    assert!(indexer.wal_discovery.object_count() > 0);
+
     // A second tick sees nothing new to index.
     let second = wal_indexer::run_wal_indexer_tick(&indexer);
     assert_eq!(second.indexed_namespaces, 0);
@@ -876,6 +880,14 @@ fn wal_indexer_turns_durable_wal_into_segments_and_ingest_reclaims_wal() {
     // Once ingest refreshes manifests from the control store, it reclaims
     // the WAL object covered by the indexer's published checkpoint.
     ingest.run_manifest_refresh_tick();
+    // The next discovery forgets the reclaimed objects with the LIST.
+    let groups_left = backend
+        .keys()
+        .iter()
+        .filter(|k| kosha_write::object_wal::is_group_object(k))
+        .count();
+    wal_indexer::run_wal_indexer_tick(&indexer);
+    assert!(indexer.wal_discovery.object_count() <= groups_left);
     assert!(
         !backend
             .keys()

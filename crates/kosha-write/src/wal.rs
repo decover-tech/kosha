@@ -18,9 +18,11 @@
 //! v1 and v2 files remain readable; their records take the LSN in the file
 //! name. A torn final file keeps every complete frame and drops only the
 //! incomplete tail; a corrupt complete frame fails recovery closed.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use kosha_core::{Document, DocumentId, Field, FieldType, KoshaError, NamespaceId, WalRecord};
@@ -813,13 +815,104 @@ pub type RecoveredRecords = Vec<(u64, WalRecord)>;
 pub struct WalReader {
     store: Arc<dyn WalStore>,
     origin: String,
+    window: ReadWindow,
+}
+
+/// How many WAL objects one read fetches at once: the writer's own
+/// group-commit window (`KOSHA_WAL_INFLIGHT_GROUPS` groups, within
+/// `KOSHA_WAL_INFLIGHT_BYTES`, see [`GroupCommitConfig`]). A writer puts at
+/// most that many groups at once and a GET of a group takes no longer than
+/// its PUT, so a reader with the same window keeps up with the stream it
+/// reads. Memory: at most `groups` objects are in flight or waiting to be
+/// consumed, each at most one group (`max_bytes`, 16 MiB by default, plus
+/// one record), so `groups` is also capped at `max_inflight_bytes /
+/// max_bytes` (at least 1): with the defaults 4 × 16 MiB = 64 MiB.
+#[derive(Debug, Clone, Copy)]
+struct ReadWindow {
+    groups: usize,
+}
+
+impl ReadWindow {
+    fn from_env() -> Self {
+        Self::from_config(&GroupCommitConfig::from_env())
+    }
+
+    fn from_config(config: &GroupCommitConfig) -> Self {
+        let by_bytes = config.max_inflight_bytes / config.max_bytes.max(1);
+        Self {
+            groups: config.max_inflight_groups.min(by_bytes).max(1),
+        }
+    }
+}
+
+/// What discovery needs from one WAL object: the highest LSN each namespace
+/// has in it, and the object's last LSN (for the overlap check).
+#[derive(Debug, Clone)]
+struct ObjectSummary {
+    last: Option<u64>,
+    namespaces: Vec<(String, u64)>,
+}
+
+/// Per-object summaries that [`StripedWalReader::discover_pending_cached`]
+/// keeps across passes, so discovery fetches each WAL object once per
+/// process instead of every live object on every pass. A WAL object is
+/// immutable once listed whole (conditional puts never replace a key, and
+/// LSNs, hence keys, are never reused within a stream's origin), so a
+/// summary stays valid while its key is listed. Entries are keyed by
+/// stream origin and object key; each pass keeps only the keys its LIST
+/// returned below the frontier (LIST is the source of truth) and drops the
+/// streams it no longer reads. Size: one entry per live WAL object below
+/// the frontier (tens of bytes plus one name and LSN per namespace in the
+/// object), so it is bounded by the WAL itself, which reclamation and the
+/// unindexed-bytes cap keep bounded.
+#[derive(Debug, Default)]
+pub struct DiscoveryCache {
+    streams: Mutex<HashMap<String, BTreeMap<u64, ObjectSummary>>>,
+}
+
+impl DiscoveryCache {
+    fn take(&self, origin: &str) -> BTreeMap<u64, ObjectSummary> {
+        self.streams
+            .lock()
+            .unwrap()
+            .remove(origin)
+            .unwrap_or_default()
+    }
+
+    fn put(&self, origin: &str, objects: BTreeMap<u64, ObjectSummary>) {
+        self.streams
+            .lock()
+            .unwrap()
+            .insert(origin.to_owned(), objects);
+    }
+
+    fn retain_streams(&self, origins: &[&str]) {
+        self.streams
+            .lock()
+            .unwrap()
+            .retain(|origin, _| origins.contains(&origin.as_str()));
+    }
+
+    /// Objects remembered across every stream.
+    pub fn object_count(&self) -> usize {
+        self.streams
+            .lock()
+            .unwrap()
+            .values()
+            .map(BTreeMap::len)
+            .sum()
+    }
 }
 
 impl WalReader {
     /// Attach to an existing stream. An ingest process creates the origin
     /// before its first append, so a reader may have to retry an empty stream.
     pub fn open(store: Arc<dyn WalStore>) -> Result<Option<Self>, KoshaError> {
-        Ok(read_origin(store.as_ref())?.map(|origin| Self { store, origin }))
+        Ok(read_origin(store.as_ref())?.map(|origin| Self {
+            store,
+            origin,
+            window: ReadWindow::from_env(),
+        }))
     }
 
     pub fn origin(&self) -> &str {
@@ -855,31 +948,40 @@ impl WalReader {
         if through <= after {
             return Ok(Vec::new());
         }
+        self.read_range(&files, namespace, after, through)
+    }
 
+    /// This namespace's records in `(after, through]` from the listed
+    /// `files`, in LSN order. Objects are fetched [`ReadWindow`] at a time
+    /// and decoded on the fetching threads; only this namespace's records
+    /// are decoded, and they are reassembled strictly in key order.
+    fn read_range(
+        &self,
+        files: &[u64],
+        namespace: &NamespaceId,
+        after: u64,
+        through: u64,
+    ) -> Result<RecoveredRecords, KoshaError> {
         // The file that starts at or immediately before `after` can still
         // contain later records if the checkpoint falls inside a group.
         let start = files.partition_point(|key| *key <= after).saturating_sub(1);
+        let end = files.partition_point(|key| *key <= through).max(start);
         let mut records = Vec::new();
-        for (i, &key) in files.iter().enumerate().skip(start) {
-            if key > through {
-                break;
-            }
-            let Some(bytes) = read_listed(self.store.as_ref(), key)? else {
-                continue;
-            };
-            let file = decode_frames(&bytes, key)?;
-            if file.torn {
-                return Err(torn());
-            }
-            if let (Some((last, _)), Some(next_key)) = (file.records.last(), files.get(i + 1)) {
-                if last >= next_key {
-                    return Err(invalid("overlapping WAL groups"));
+        read_ordered(
+            self.store.as_ref(),
+            &files[start..end],
+            self.window,
+            |key, bytes| namespace_records(bytes, key, namespace, after, through),
+            |i, (last, mut found)| {
+                if let (Some(last), Some(next_key)) = (last, files.get(start + i + 1)) {
+                    if last >= *next_key {
+                        return Err(invalid("overlapping WAL groups"));
+                    }
                 }
-            }
-            records.extend(file.records.into_iter().filter(|(lsn, record)| {
-                *lsn > after && *lsn <= through && &record.namespace == namespace
-            }));
-        }
+                records.append(&mut found);
+                Ok(())
+            },
+        )?;
         Ok(records)
     }
 
@@ -895,40 +997,88 @@ impl WalReader {
         &self,
         checkpoints: &HashMap<NamespaceId, u64>,
     ) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
+        self.discover_pending_cached(checkpoints, &DiscoveryCache::default())
+    }
+
+    /// [`Self::discover_pending`], fetching only the objects `cache` has no
+    /// summary of (see [`DiscoveryCache`]), and reading of each only the
+    /// frame headers and record namespaces, never the documents.
+    pub fn discover_pending_cached(
+        &self,
+        checkpoints: &HashMap<NamespaceId, u64>,
+        cache: &DiscoveryCache,
+    ) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
+        let mut known = cache.take(&self.origin);
+        let result = self.discover_with(checkpoints, &mut known);
+        cache.put(&self.origin, known);
+        result
+    }
+
+    fn discover_with(
+        &self,
+        checkpoints: &HashMap<NamespaceId, u64>,
+        known: &mut BTreeMap<u64, ObjectSummary>,
+    ) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
         let (files, frontier) = list_for_read(self.store.as_ref())?;
+        let readable = &files[..files.partition_point(|key| frontier.is_none_or(|f| *key < f))];
+        // LIST is the source of truth: forget every object it no longer
+        // returns (reclaimed) and everything at or past the frontier.
+        known.retain(|key, _| readable.binary_search(key).is_ok());
         if files.is_empty() {
             return Ok(Vec::new());
         }
         let discarded = read_discarded(self.store.as_ref())?;
-        let mut highest: BTreeMap<String, u64> = BTreeMap::new();
-        for (i, &key) in files.iter().enumerate() {
-            if frontier.is_some_and(|f| key >= f) {
-                break;
-            }
-            let Some(bytes) = read_listed(self.store.as_ref(), key)? else {
+        let missing: Vec<u64> = readable
+            .iter()
+            .copied()
+            .filter(|key| !known.contains_key(key))
+            .collect();
+        // Summaries that depend on this pass's frontier (an object with
+        // records at or past it) are used now but not remembered.
+        let mut transient: BTreeMap<u64, ObjectSummary> = BTreeMap::new();
+        read_ordered(
+            self.store.as_ref(),
+            &missing,
+            self.window,
+            |key, bytes| object_summary(bytes, key, frontier),
+            |i, summary| {
+                // An object with no records (an opener's seal) is never
+                // remembered: once reclaimed, its key can be taken again by
+                // a stopped writer's lone group (a create-if-absent put that
+                // the seal used to fence), and a remembered empty summary
+                // would hide that group's records.
+                let whole = summary
+                    .last
+                    .is_some_and(|last| frontier.is_none_or(|f| last < f));
+                if whole {
+                    known.insert(missing[i], summary);
+                } else {
+                    transient.insert(missing[i], summary);
+                }
+                Ok(())
+            },
+        )?;
+        let mut highest: BTreeMap<&str, u64> = BTreeMap::new();
+        for (i, key) in readable.iter().enumerate() {
+            // Absent: deleted after the listing, at or below the
+            // reclamation mark (see `read_listed`).
+            let Some(summary) = known.get(key).or_else(|| transient.get(key)) else {
                 continue;
             };
-            let file = decode_frames(&bytes, key)?;
-            if file.torn {
-                return Err(torn());
-            }
-            if let (Some((last, _)), Some(next_key)) = (file.records.last(), files.get(i + 1)) {
-                if last >= next_key {
+            if let (Some(last), Some(next_key)) = (summary.last, files.get(i + 1)) {
+                if last >= *next_key {
                     return Err(invalid("overlapping WAL groups"));
                 }
             }
-            for (lsn, record) in file.records {
-                if frontier.is_some_and(|f| lsn >= f) {
-                    continue;
-                }
-                let entry = highest.entry(record.namespace.0).or_insert(0);
-                *entry = (*entry).max(lsn);
+            for (name, lsn) in &summary.namespaces {
+                let entry = highest.entry(name.as_str()).or_insert(0);
+                *entry = (*entry).max(*lsn);
             }
         }
         let pending = highest
             .into_iter()
             .filter_map(|(name, max_lsn)| {
-                let ns = NamespaceId(name);
+                let ns = NamespaceId(name.to_owned());
                 let floor = checkpoints
                     .get(&ns)
                     .copied()
@@ -954,38 +1104,11 @@ impl WalReader {
         }
         let discarded = read_discarded(self.store.as_ref())?;
         let effective_after = after.max(discarded.get(&namespace.0).copied().unwrap_or(0));
-        let start = files
-            .partition_point(|key| *key <= effective_after)
-            .saturating_sub(1);
-        let mut records = Vec::new();
-        let mut max_lsn = effective_after;
-        for (i, &key) in files.iter().enumerate().skip(start) {
-            if frontier.is_some_and(|f| key >= f) {
-                break;
-            }
-            let Some(bytes) = read_listed(self.store.as_ref(), key)? else {
-                continue;
-            };
-            let file = decode_frames(&bytes, key)?;
-            if file.torn {
-                return Err(torn());
-            }
-            if let (Some((last, _)), Some(next_key)) = (file.records.last(), files.get(i + 1)) {
-                if last >= next_key {
-                    return Err(invalid("overlapping WAL groups"));
-                }
-            }
-            for (lsn, record) in file.records {
-                if frontier.is_some_and(|f| lsn >= f) {
-                    break;
-                }
-                if lsn > effective_after && &record.namespace == namespace {
-                    max_lsn = max_lsn.max(lsn);
-                    records.push((lsn, record));
-                }
-            }
-        }
-        Ok((max_lsn, records))
+        // Nothing at or past the frontier.
+        let through = frontier.map_or(u64::MAX, |f| f.saturating_sub(1));
+        let records = self.read_range(&files, namespace, effective_after, through)?;
+        let max_lsn = records.last().map_or(effective_after, |(lsn, _)| *lsn);
+        Ok((max_lsn.max(effective_after), records))
     }
 }
 
@@ -1041,12 +1164,29 @@ fn is_not_found(error: &KoshaError) -> bool {
 /// and stays an error. That guard is narrow: it covers only objects written
 /// since the writer's last reclamation.
 pub fn read_listed(store: &dyn WalStore, key: u64) -> Result<Option<Vec<u8>>, KoshaError> {
+    read_listed_marked(store, key, &AtomicU64::new(0))
+}
+
+/// [`read_listed`], remembering in `mark` the highest reclamation mark
+/// read so far. The mark only rises, and a delete raises it to at least
+/// the object's key first, so once a read found it at or above `key` a
+/// later read would too: a miss at or below `mark` is decided without
+/// another `sequence` GET, exactly as a fresh read would decide it.
+fn read_listed_marked(
+    store: &dyn WalStore,
+    key: u64,
+    mark: &AtomicU64,
+) -> Result<Option<Vec<u8>>, KoshaError> {
     let error = match store.read(key) {
         Ok(bytes) => return Ok(Some(bytes)),
         Err(error) if is_not_found(&error) => error,
         Err(error) => return Err(error),
     };
-    let high = read_sequence(store)?;
+    let mut high = mark.load(Ordering::Relaxed);
+    if key > high {
+        high = read_sequence(store)?;
+        mark.fetch_max(high, Ordering::Relaxed);
+    }
     if key > high {
         return Err(KoshaError::NotFound(format!(
             "{error}: vanished above the WAL reclamation mark {high}, so the writer did not \
@@ -1058,6 +1198,132 @@ pub fn read_listed(store: &dyn WalStore, key: u64) -> Result<Option<Vec<u8>>, Ko
          treated as reclaimed"
     );
     Ok(None)
+}
+
+/// Fetch the listed objects `keys` with [`read_listed`] semantics, up to
+/// `window.groups` at once, run `decode` on each on the fetching thread,
+/// and hand the results to `consume` on the calling thread strictly in
+/// `keys` order (`consume(index, value)`); a reclaimed object is skipped.
+/// The first error in key order is returned and stops further fetches.
+///
+/// A fetch starts only while fewer than `window.groups` objects are in
+/// flight or fetched but not yet consumed: the [`std::thread::scope`] pool
+/// bounds concurrency, this bounds the queue of results the caller has not
+/// taken yet.
+fn read_ordered<T: Send>(
+    store: &dyn WalStore,
+    keys: &[u64],
+    window: ReadWindow,
+    decode: impl Fn(u64, &[u8]) -> Result<T, KoshaError> + Sync,
+    mut consume: impl FnMut(usize, T) -> Result<(), KoshaError>,
+) -> Result<(), KoshaError> {
+    let mark = AtomicU64::new(0);
+    let fetch = |key: u64| -> Result<Option<T>, KoshaError> {
+        read_listed_marked(store, key, &mark)?
+            .map(|bytes| decode(key, &bytes))
+            .transpose()
+    };
+    let workers = window.groups.min(keys.len());
+    if workers <= 1 {
+        for (i, key) in keys.iter().enumerate() {
+            if let Some(value) = fetch(*key)? {
+                consume(i, value)?;
+            }
+        }
+        return Ok(());
+    }
+
+    type Fetched<T> = Result<Option<T>, KoshaError>;
+    struct Queue<T> {
+        /// Next index to fetch.
+        next: usize,
+        /// Indexes below this were consumed.
+        consumed: usize,
+        done: HashMap<usize, Fetched<T>>,
+        /// The caller stopped consuming, or a fetching thread panicked.
+        stop: bool,
+    }
+    /// Sets `stop` when dropped: always for the caller, only while
+    /// unwinding for a fetching thread, so nobody waits for a thread that
+    /// is gone.
+    struct Stop<'a, T> {
+        queue: &'a Mutex<Queue<T>>,
+        changed: &'a Condvar,
+        always: bool,
+    }
+    impl<T> Drop for Stop<'_, T> {
+        fn drop(&mut self) {
+            if self.always || std::thread::panicking() {
+                let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                q.stop = true;
+                self.changed.notify_all();
+            }
+        }
+    }
+    let queue = Mutex::new(Queue {
+        next: 0,
+        consumed: 0,
+        done: HashMap::new(),
+        stop: false,
+    });
+    let changed = Condvar::new();
+    let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
+    let wait = |q| changed.wait(q).unwrap_or_else(PoisonError::into_inner);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let _stop = Stop {
+                    queue: &queue,
+                    changed: &changed,
+                    always: false,
+                };
+                loop {
+                    let i = {
+                        let mut q = lock();
+                        while !q.stop && q.next < keys.len() && q.next - q.consumed >= window.groups
+                        {
+                            q = wait(q);
+                        }
+                        if q.stop || q.next >= keys.len() {
+                            return;
+                        }
+                        q.next += 1;
+                        q.next - 1
+                    };
+                    let fetched = fetch(keys[i]);
+                    lock().done.insert(i, fetched);
+                    changed.notify_all();
+                }
+            });
+        }
+        let _stop = Stop {
+            queue: &queue,
+            changed: &changed,
+            always: true,
+        };
+        for i in 0..keys.len() {
+            let fetched = {
+                let mut q = lock();
+                let fetched = loop {
+                    if let Some(fetched) = q.done.remove(&i) {
+                        break fetched;
+                    }
+                    if q.stop {
+                        // A fetching thread panicked; the scope re-raises it.
+                        return Ok(());
+                    }
+                    q = wait(q);
+                };
+                q.consumed = i + 1;
+                changed.notify_all();
+                fetched
+            };
+            if let Some(value) = fetched? {
+                consume(i, value)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Fence a durable WAL stream during shard takeover / handoff (sharding v2
@@ -2244,7 +2510,20 @@ impl StripedWalReader {
         &self,
         checkpoints: &HashMap<(NamespaceId, String), u64>,
     ) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
+        self.discover_pending_cached(checkpoints, &DiscoveryCache::default())
+    }
+
+    /// [`Self::discover_pending`] with summaries of the objects read on
+    /// earlier passes kept in `cache` (see [`DiscoveryCache`]); streams
+    /// this reader no longer has are dropped from it.
+    pub fn discover_pending_cached(
+        &self,
+        checkpoints: &HashMap<(NamespaceId, String), u64>,
+        cache: &DiscoveryCache,
+    ) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
         let active: Vec<&WalReader> = self.stripes.iter().flatten().collect();
+        let origins: Vec<&str> = active.iter().map(|r| r.origin()).collect();
+        cache.retain_streams(&origins);
         if active.is_empty() {
             return Ok(Vec::new());
         }
@@ -2256,7 +2535,7 @@ impl StripedWalReader {
                 .filter(|((_, o), _)| o == origin)
                 .map(|((ns, _), &v)| (ns.clone(), v))
                 .collect();
-            vec![r.discover_pending(&cp)]
+            vec![r.discover_pending_cached(&cp, cache)]
         } else {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = active
@@ -2269,7 +2548,7 @@ impl StripedWalReader {
                                 .filter(|((_, o), _)| o == origin)
                                 .map(|((ns, _), &v)| (ns.clone(), v))
                                 .collect();
-                            r.discover_pending(&cp)
+                            r.discover_pending_cached(&cp, cache)
                         })
                     })
                     .collect();
@@ -2657,40 +2936,78 @@ struct DecodedFile {
 /// reported as `torn` with every complete frame before it; malformed or
 /// checksum-failed data is an error.
 fn decode_frames(data: &[u8], file_lsn: u64) -> Result<DecodedFile, KoshaError> {
-    let torn_empty = DecodedFile {
-        records: Vec::new(),
-        complete_len: 0,
-        torn: true,
-    };
-    if data.len() < 8 {
-        return Ok(torn_empty);
-    }
-    let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
-    if u32::from_le_bytes(data[..4].try_into().unwrap()) != MAGIC {
-        return Err(invalid("invalid WAL magic"));
-    }
-    if version != VERSION && version != VERSION_ZSTD {
+    let mut records = Vec::new();
+    let scanned = scan_frames(data, file_lsn, |lsn, version, payload| {
+        records.push((lsn, frame_record(version, payload)?));
+        Ok(())
+    })?;
+    match scanned {
+        Scanned::Framed { complete_len, torn } => Ok(DecodedFile {
+            records,
+            complete_len,
+            torn,
+        }),
         // v1/v2: a whole file is one unit and takes the file's LSN.
-        return match decode_file(data) {
+        Scanned::Legacy => match decode_file(data) {
             Ok(records) => Ok(DecodedFile {
                 records: records.into_iter().map(|r| (file_lsn, r)).collect(),
                 complete_len: data.len(),
                 torn: false,
             }),
             Err(KoshaError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                Ok(torn_empty)
+                Ok(DecodedFile {
+                    records: Vec::new(),
+                    complete_len: 0,
+                    torn: true,
+                })
             }
             Err(e) => Err(e),
-        };
+        },
     }
-    let mut records = Vec::new();
+}
+
+/// What [`scan_frames`] found.
+enum Scanned {
+    /// A v1/v2 file: no frames; decode it whole with [`decode_file`].
+    Legacy,
+    /// A v3/v4 file (or fewer than 8 bytes: torn, empty).
+    Framed {
+        /// Bytes of whole frames (the whole file unless `torn`).
+        complete_len: usize,
+        /// The file ends in an incomplete frame.
+        torn: bool,
+    },
+}
+
+/// Walk the complete frames of a v3/v4 file in order, passing each one's
+/// LSN, version and stored payload to `visit` once its magic, version,
+/// checksum and LSN order are verified. Payloads are not decoded here:
+/// [`frame_record`] decodes one, [`frame_namespace`] reads only its
+/// namespace.
+fn scan_frames(
+    data: &[u8],
+    file_lsn: u64,
+    mut visit: impl FnMut(u64, u32, &[u8]) -> Result<(), KoshaError>,
+) -> Result<Scanned, KoshaError> {
+    if data.len() < 8 {
+        return Ok(Scanned::Framed {
+            complete_len: 0,
+            torn: true,
+        });
+    }
+    let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    if u32::from_le_bytes(data[..4].try_into().unwrap()) != MAGIC {
+        return Err(invalid("invalid WAL magic"));
+    }
+    if version != VERSION && version != VERSION_ZSTD {
+        return Ok(Scanned::Legacy);
+    }
     let mut offset = 0;
     let mut previous: Option<u64> = None;
     while offset < data.len() {
         let rest = &data[offset..];
         if rest.len() < FRAME_HEADER {
-            return Ok(DecodedFile {
-                records,
+            return Ok(Scanned::Framed {
                 complete_len: offset,
                 torn: true,
             });
@@ -2709,8 +3026,7 @@ fn decode_frames(data: &[u8], file_lsn: u64) -> Result<DecodedFile, KoshaError> 
         let crc = u32_value(&mut header)?;
         let available = (rest.len() - FRAME_HEADER) as u64;
         if len > available {
-            return Ok(DecodedFile {
-                records,
+            return Ok(Scanned::Framed {
                 complete_len: offset,
                 torn: true,
             });
@@ -2723,29 +3039,143 @@ fn decode_frames(data: &[u8], file_lsn: u64) -> Result<DecodedFile, KoshaError> 
             return Err(invalid("WAL LSN out of order"));
         }
         previous = Some(lsn);
-        // The payload is complete and checksummed: a short read inside it
-        // is corruption, not a torn tail.
-        let decompressed;
-        let raw_payload = if frame_version == VERSION_ZSTD {
-            decompressed = zstd::stream::decode_all(payload)
-                .map_err(|_| invalid("corrupt zstd WAL record payload"))?;
-            decompressed.as_slice()
-        } else {
-            payload
-        };
-        let record = decode_record(raw_payload).map_err(|e| match e {
-            KoshaError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
-                invalid("truncated WAL record payload")
-            }
-            other => other,
-        })?;
-        records.push((lsn, record));
+        visit(lsn, frame_version, payload)?;
         offset += FRAME_HEADER + len as usize;
     }
-    Ok(DecodedFile {
-        records,
+    Ok(Scanned::Framed {
         complete_len: data.len(),
         torn: false,
+    })
+}
+
+/// Decode the record in one verified frame payload.
+fn frame_record(version: u32, payload: &[u8]) -> Result<WalRecord, KoshaError> {
+    // The payload is complete and checksummed: a short read inside it
+    // is corruption, not a torn tail.
+    let decompressed;
+    let raw_payload = if version == VERSION_ZSTD {
+        decompressed = zstd::stream::decode_all(payload)
+            .map_err(|_| invalid("corrupt zstd WAL record payload"))?;
+        decompressed.as_slice()
+    } else {
+        payload
+    };
+    decode_record(raw_payload).map_err(|e| match e {
+        KoshaError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+            invalid("truncated WAL record payload")
+        }
+        other => other,
+    })
+}
+
+/// The namespace bytes of the record in one verified frame payload (its
+/// first field), without decoding the rest of the record. A v4 payload is
+/// decompressed only as far as the namespace.
+fn frame_namespace(version: u32, payload: &[u8]) -> Result<Cow<'_, [u8]>, KoshaError> {
+    if version == VERSION_ZSTD {
+        use std::io::Read;
+        let corrupt = |_| invalid("corrupt zstd WAL record payload");
+        let mut decoder = zstd::stream::read::Decoder::with_buffer(payload).map_err(corrupt)?;
+        let mut len = [0u8; 4];
+        decoder.read_exact(&mut len).map_err(corrupt)?;
+        let len = u64::from(u32::from_le_bytes(len));
+        let mut name = Vec::new();
+        decoder.take(len).read_to_end(&mut name).map_err(corrupt)?;
+        if name.len() as u64 != len {
+            return Err(invalid("truncated WAL record payload"));
+        }
+        return Ok(Cow::Owned(name));
+    }
+    let mut input = payload;
+    let truncated = |_| invalid("truncated WAL record payload");
+    let len = u32_value(&mut input).map_err(truncated)? as usize;
+    Ok(Cow::Borrowed(take(&mut input, len).map_err(truncated)?))
+}
+
+/// The records of `namespace` with `after < lsn <= through` in one WAL
+/// object, and the object's last LSN. Other records are skipped after
+/// their frame is verified, without being decoded. A torn object fails
+/// (a reader never reads past one).
+fn namespace_records(
+    data: &[u8],
+    file_lsn: u64,
+    namespace: &NamespaceId,
+    after: u64,
+    through: u64,
+) -> Result<(Option<u64>, RecoveredRecords), KoshaError> {
+    let wanted = |lsn: u64| lsn > after && lsn <= through;
+    let mut last = None;
+    let mut records = Vec::new();
+    let scanned = scan_frames(data, file_lsn, |lsn, version, payload| {
+        last = Some(lsn);
+        if wanted(lsn) && *frame_namespace(version, payload)? == *namespace.0.as_bytes() {
+            records.push((lsn, frame_record(version, payload)?));
+        }
+        Ok(())
+    })?;
+    match scanned {
+        Scanned::Framed { torn: true, .. } => Err(torn()),
+        Scanned::Framed { .. } => Ok((last, records)),
+        Scanned::Legacy => {
+            let file = decode_frames(data, file_lsn)?;
+            if file.torn {
+                return Err(torn());
+            }
+            let last = file.records.last().map(|(lsn, _)| *lsn);
+            let records = file
+                .records
+                .into_iter()
+                .filter(|(lsn, record)| wanted(*lsn) && &record.namespace == namespace)
+                .collect();
+            Ok((last, records))
+        }
+    }
+}
+
+/// Discovery's view of one WAL object: its last LSN and the highest LSN
+/// below `frontier` of each namespace in it, read from frame headers and
+/// record namespaces only. A torn object fails.
+fn object_summary(
+    data: &[u8],
+    file_lsn: u64,
+    frontier: Option<u64>,
+) -> Result<ObjectSummary, KoshaError> {
+    let mut last = None;
+    let mut highest: BTreeMap<String, u64> = BTreeMap::new();
+    let mut note = |name: String, lsn: u64| {
+        if frontier.is_none_or(|f| lsn < f) {
+            let entry = highest.entry(name).or_insert(0);
+            *entry = (*entry).max(lsn);
+        }
+    };
+    let scanned = scan_frames(data, file_lsn, |lsn, version, payload| {
+        last = Some(lsn);
+        if frontier.is_none_or(|f| lsn < f) {
+            let name = frame_namespace(version, payload)?.into_owned();
+            note(
+                String::from_utf8(name).map_err(|_| invalid("invalid UTF-8 in WAL"))?,
+                lsn,
+            );
+        }
+        Ok(())
+    })?;
+    match scanned {
+        Scanned::Framed { torn: true, .. } => return Err(torn()),
+        Scanned::Framed { .. } => {}
+        Scanned::Legacy => {
+            let file = decode_frames(data, file_lsn)?;
+            if file.torn {
+                return Err(torn());
+            }
+            for (lsn, record) in file.records {
+                last = Some(lsn);
+                note(record.namespace.0, lsn);
+            }
+        }
+    }
+    Ok(ObjectSummary {
+        last,
+        namespaces: highest.into_iter().collect(),
     })
 }
 
@@ -3650,5 +4080,602 @@ mod tests {
         let (_reopened, recovered) =
             StripedWalWriter::open(stores, GroupCommitConfig::default()).unwrap();
         assert_eq!(recovered.len(), namespaces.len() * 2);
+    }
+
+    // ── Windowed, namespace-filtered reads and cached discovery (P5 A+B) ──
+
+    use crate::object_wal::{MemoryObjectBackend, ObjectWalStore, WalObjectBackend};
+    use std::sync::atomic::AtomicUsize;
+
+    /// Counts group-object and `sequence` GETs; a group GET of an earlier
+    /// key sleeps longer, so a windowed read sees later objects complete
+    /// first; `vanish` keys answer "not found" while LIST still has them
+    /// (deleted between a reader's LIST and its GET).
+    #[derive(Debug, Default)]
+    struct Probe {
+        inner: MemoryObjectBackend,
+        group_gets: AtomicUsize,
+        sequence_gets: AtomicUsize,
+        reverse_delay: bool,
+        vanish: Mutex<Vec<String>>,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+    }
+
+    impl WalObjectBackend for Probe {
+        fn put_if_absent(&self, key: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+            self.inner.put_if_absent(key, bytes)
+        }
+        fn put(&self, key: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+            self.inner.put(key, bytes)
+        }
+        fn get(&self, key: &str) -> Result<Option<Vec<u8>>, KoshaError> {
+            if key.ends_with("/meta/sequence") {
+                self.sequence_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            if key.ends_with(".bin") {
+                self.group_gets.fetch_add(1, Ordering::SeqCst);
+                if self.vanish.lock().unwrap().iter().any(|v| v == key) {
+                    return Ok(None);
+                }
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                if self.reverse_delay {
+                    let lsn: u64 = key.rsplit('/').next().unwrap()[..20].parse().unwrap();
+                    std::thread::sleep(Duration::from_micros(8_000u64.saturating_sub(lsn * 100)));
+                }
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+            self.inner.get(key)
+        }
+        fn list(&self, prefix: &str) -> Result<Vec<String>, KoshaError> {
+            self.inner.list(prefix)
+        }
+        fn delete(&self, keys: &[String]) -> Result<(), KoshaError> {
+            self.inner.delete(keys)
+        }
+    }
+
+    fn vector_doc(id: &str, seed: f32) -> Document {
+        Document {
+            id: DocumentId(id.into()),
+            fields: vec![
+                Field::text("body", id),
+                Field::vector("v", (0..8).map(|i| seed + i as f32 / 7.0).collect()),
+            ],
+        }
+    }
+
+    /// A stream with no writer: a v2 object, then objects of one to four
+    /// frames over three namespaces (upserts with vectors and deletes),
+    /// alternating plain v3 and zstd v4 frames. Returns every namespace.
+    fn mixed_stream(store: &dyn WalStore) -> Vec<NamespaceId> {
+        let names = ["t/a", "t/b", "t/ü-c"].map(|n| NamespaceId(n.into()));
+        store
+            .write_meta("origin", uuid::Uuid::new_v4().to_string().as_bytes())
+            .unwrap();
+        let legacy = WalRecord::new(names[1].clone(), vec![vector_doc("legacy", 0.5)]);
+        store.append_batch(1, &v2_file(&legacy)).unwrap();
+        let mut lsn = 2u64;
+        for object in 0..24u64 {
+            let key = lsn;
+            let mut bytes = Vec::new();
+            for frame in 0..=(object % 4) {
+                let ns = &names[((object + frame) % 3) as usize];
+                let mut record =
+                    WalRecord::new(ns.clone(), vec![vector_doc(&format!("d{lsn}"), lsn as f32)]);
+                if lsn.is_multiple_of(5) {
+                    record.deleted_ids = vec![DocumentId(format!("d{}", lsn - 3))];
+                }
+                let raw = encode_record(&record);
+                if frame % 2 == 1 {
+                    let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+                    encode_frame_version(&mut bytes, lsn, &compressed, VERSION_ZSTD);
+                } else {
+                    encode_frame(&mut bytes, lsn, &raw);
+                }
+                lsn += 1;
+            }
+            store.append_batch(key, &bytes).unwrap();
+            // Gaps between groups, as LSNs a failed group skipped.
+            lsn += object % 2;
+        }
+        names.to_vec()
+    }
+
+    /// `read_namespace_tail` as it was before windowed reads: every object
+    /// fetched in turn and decoded whole, then filtered.
+    fn sequential_tail(
+        store: &dyn WalStore,
+        namespace: &NamespaceId,
+        after: u64,
+    ) -> (u64, RecoveredRecords) {
+        let (files, frontier) = list_for_read(store).unwrap();
+        let discarded = read_discarded(store).unwrap();
+        let after = after.max(discarded.get(&namespace.0).copied().unwrap_or(0));
+        let start = files.partition_point(|k| *k <= after).saturating_sub(1);
+        let (mut max_lsn, mut records) = (after, Vec::new());
+        for &key in &files[start..] {
+            if frontier.is_some_and(|f| key >= f) {
+                break;
+            }
+            let Some(bytes) = read_listed(store, key).unwrap() else {
+                continue;
+            };
+            for (lsn, record) in decode_frames(&bytes, key).unwrap().records {
+                if frontier.is_some_and(|f| lsn >= f) {
+                    break;
+                }
+                if lsn > after && &record.namespace == namespace {
+                    max_lsn = max_lsn.max(lsn);
+                    records.push((lsn, record));
+                }
+            }
+        }
+        (max_lsn, records)
+    }
+
+    fn json(records: &RecoveredRecords) -> Vec<u8> {
+        serde_json::to_vec(records).unwrap()
+    }
+
+    fn reader_with(store: Arc<dyn WalStore>, groups: usize) -> WalReader {
+        let origin = read_origin(store.as_ref()).unwrap().unwrap();
+        WalReader {
+            store,
+            origin,
+            window: ReadWindow { groups },
+        }
+    }
+
+    #[test]
+    fn windowed_namespace_reads_return_exactly_what_sequential_reads_did() {
+        let probe = Arc::new(Probe {
+            reverse_delay: true,
+            ..Probe::default()
+        });
+        let store: Arc<dyn WalStore> = Arc::new(ObjectWalStore::new(probe.clone(), "w").unwrap());
+        let names = mixed_stream(store.as_ref());
+        // The same objects without the delays, for the reference reads.
+        let plain = ObjectWalStore::new(Arc::new(probe.inner.clone()), "w").unwrap();
+        let high = store.list().unwrap().into_iter().max().unwrap() + 4;
+        for groups in [1, 4, 64] {
+            let reader = reader_with(Arc::clone(&store), groups);
+            probe.max_in_flight.store(0, Ordering::SeqCst);
+            for ns in &names {
+                for after in [0, 1, 7, 20, 33, high] {
+                    let (max_lsn, records) = reader.read_namespace_tail(ns, after).unwrap();
+                    let (want_max, want) = sequential_tail(&plain, ns, after);
+                    assert_eq!(max_lsn, want_max, "{} after {after} groups {groups}", ns.0);
+                    assert_eq!(json(&records), json(&want), "{} after {after}", ns.0);
+                    let lsns: Vec<u64> = records.iter().map(|(l, _)| *l).collect();
+                    assert!(lsns.windows(2).all(|w| w[0] < w[1]), "LSN order {lsns:?}");
+                    for through in [after + 9, high] {
+                        let ranged = reader.read_namespace(ns, after, through).unwrap();
+                        let want: RecoveredRecords = want_records(&want, through);
+                        assert_eq!(json(&ranged), json(&want), "{} ({after}, {through}]", ns.0);
+                    }
+                }
+            }
+            // The window is used, and bounds the GETs in flight.
+            let peak = probe.max_in_flight.load(Ordering::SeqCst);
+            assert!(peak <= groups, "{peak} GETs in flight, window {groups}");
+            assert!(
+                groups == 1 || peak > 1,
+                "window {groups} never overlapped GETs"
+            );
+        }
+        // Every namespace's records together are the whole stream, once.
+        let every: usize = names
+            .iter()
+            .map(|ns| sequential_tail(&plain, ns, 0).1.len())
+            .sum();
+        let mut frames = 0;
+        for key in store.list().unwrap() {
+            frames += decode_frames(&store.read(key).unwrap(), key)
+                .unwrap()
+                .records
+                .len();
+        }
+        assert_eq!(every, frames);
+    }
+
+    fn want_records(records: &RecoveredRecords, through: u64) -> RecoveredRecords {
+        records
+            .iter()
+            .filter(|(l, _)| *l <= through)
+            .cloned()
+            .collect()
+    }
+
+    /// The segments an indexer builds from a windowed tail read are byte for
+    /// byte the ones it builds from the sequential read.
+    #[test]
+    fn segments_built_from_windowed_reads_are_byte_identical() {
+        let probe = Arc::new(Probe {
+            reverse_delay: true,
+            ..Probe::default()
+        });
+        let store: Arc<dyn WalStore> = Arc::new(ObjectWalStore::new(probe, "w").unwrap());
+        let names = mixed_stream(store.as_ref());
+        let reader = reader_with(Arc::clone(&store), 4);
+        let origin = reader.origin().to_owned();
+        let build = |records: &RecoveredRecords, ns: &NamespaceId| {
+            let dir = temp_dir("segments-identical");
+            let indexer = crate::Indexer::new(dir.clone());
+            assert!(indexer.index_wal_records(ns, &origin, records).unwrap());
+            let manifest = indexer.manifest(ns).unwrap();
+            let mut files = Vec::new();
+            for (n, segment) in manifest.segments.iter().enumerate() {
+                let id = segment.segment_id.0.clone();
+                let mut stack = vec![dir.clone()];
+                while let Some(path) = stack.pop() {
+                    for entry in std::fs::read_dir(&path).unwrap() {
+                        let path = entry.unwrap().path();
+                        if path.is_dir() {
+                            stack.push(path);
+                        } else if path.to_string_lossy().contains(&id) {
+                            let name = path
+                                .strip_prefix(&dir)
+                                .unwrap()
+                                .to_string_lossy()
+                                .replace(&id, &format!("segment-{n}"));
+                            let mut bytes = std::fs::read(&path).unwrap();
+                            if name.ends_with("footer.json") {
+                                // The only per-build values: the random id
+                                // and the wall-clock build time.
+                                let mut footer: serde_json::Value =
+                                    serde_json::from_slice(&bytes).unwrap();
+                                let footer = footer.as_object_mut().unwrap();
+                                assert_eq!(footer.remove("segment_id").unwrap(), id.as_str());
+                                footer.remove("created_at").unwrap();
+                                bytes = serde_json::to_vec(footer).unwrap();
+                            }
+                            files.push((name, bytes));
+                        }
+                    }
+                }
+            }
+            files.sort();
+            std::fs::remove_dir_all(dir).unwrap();
+            files
+        };
+        for ns in &names {
+            let (_, windowed) = reader.read_namespace_tail(ns, 0).unwrap();
+            let (_, sequential) = sequential_tail(store.as_ref(), ns, 0);
+            let built = build(&windowed, ns);
+            assert!(!built.is_empty(), "{} built no segment files", ns.0);
+            let reference = build(&sequential, ns);
+            let names = |files: &[(String, Vec<u8>)]| -> Vec<String> {
+                files.iter().map(|(n, _)| n.clone()).collect()
+            };
+            assert_eq!(names(&built), names(&reference), "{}", ns.0);
+            let differing: Vec<&String> = built
+                .iter()
+                .zip(&reference)
+                .filter(|(a, b)| a.1 != b.1)
+                .map(|(a, _)| &a.0)
+                .collect();
+            assert!(differing.is_empty(), "{}: {differing:?} differ", ns.0);
+        }
+    }
+
+    #[test]
+    fn cached_discovery_fetches_each_object_once_and_forgets_reclaimed_ones() {
+        let probe = Arc::new(Probe::default());
+        let store: Arc<dyn WalStore> = Arc::new(ObjectWalStore::new(probe.clone(), "w").unwrap());
+        let (writer, _) =
+            WalWriter::open(Arc::clone(&store), GroupCommitConfig::default()).unwrap();
+        let (a, b) = (NamespaceId("t/a".into()), NamespaceId("t/b".into()));
+        let mut last = HashMap::new();
+        for i in 0..6 {
+            let ns = if i % 2 == 0 { &a } else { &b };
+            last.insert(
+                ns.clone(),
+                writer
+                    .append(ns, &[vector_doc(&format!("d{i}"), 1.0)])
+                    .unwrap(),
+            );
+        }
+        writer.sync_frontier().unwrap();
+        let reader = StripedWalReader::open(std::slice::from_ref(&store)).unwrap();
+        let cache = DiscoveryCache::default();
+        let none = HashMap::new();
+        let gets = || probe.group_gets.load(Ordering::SeqCst);
+        let objects = list_groups(store.as_ref()).unwrap().len();
+
+        let before = gets();
+        let first = reader.discover_pending_cached(&none, &cache).unwrap();
+        assert_eq!(first, reader.discover_pending(&none).unwrap());
+        assert_eq!(first, vec![(a.clone(), last[&a]), (b.clone(), last[&b])]);
+        let uncached = gets() - before;
+        assert!(uncached >= objects, "{uncached} GETs for {objects} objects");
+        assert_eq!(cache.object_count(), objects);
+
+        // A second pass fetches no object, and finds the same.
+        let before = gets();
+        assert_eq!(
+            reader.discover_pending_cached(&none, &cache).unwrap(),
+            first
+        );
+        assert_eq!(gets() - before, 0, "a cached pass fetched objects");
+
+        // Only new objects are fetched.
+        let c = NamespaceId("t/c".into());
+        let lsn_c = writer.append(&c, &[vector_doc("c", 2.0)]).unwrap();
+        writer.sync_frontier().unwrap();
+        let before = gets();
+        let found = reader.discover_pending_cached(&none, &cache).unwrap();
+        assert_eq!(gets() - before, 1);
+        assert!(found.contains(&(c.clone(), lsn_c)));
+        let checkpoints = HashMap::from([(
+            (a.clone(), reader.origin_for(&a).unwrap().to_owned()),
+            last[&a],
+        )]);
+        assert_eq!(
+            reader
+                .discover_pending_cached(&checkpoints, &cache)
+                .unwrap(),
+            reader.discover_pending(&checkpoints).unwrap()
+        );
+
+        // Reclaimed objects leave the cache with the LIST.
+        writer.clear_through(&a, last[&a]).unwrap();
+        writer.clear_through(&b, last[&b]).unwrap();
+        reader.discover_pending_cached(&none, &cache).unwrap();
+        let listed = list_groups(store.as_ref()).unwrap().len();
+        assert!(listed < objects + 1, "reclamation deleted objects");
+        assert!(cache.object_count() <= listed);
+        // A stream the reader no longer has is dropped.
+        StripedWalReader { stripes: vec![] }
+            .discover_pending_cached(&none, &cache)
+            .unwrap();
+        assert_eq!(cache.object_count(), 0);
+    }
+
+    #[test]
+    fn objects_vanished_after_listing_cost_one_reclamation_mark_read_not_one_each() {
+        let probe = Arc::new(Probe::default());
+        let store: Arc<dyn WalStore> = Arc::new(ObjectWalStore::new(probe.clone(), "w").unwrap());
+        let names = mixed_stream(store.as_ref());
+        let keys = store.list().unwrap();
+        // The writer reclaimed (and raised the mark past) all but the last
+        // two objects after the reader listed them.
+        store
+            .write_meta("sequence", keys[keys.len() - 3].to_string().as_bytes())
+            .unwrap();
+        *probe.vanish.lock().unwrap() = keys[..keys.len() - 2]
+            .iter()
+            .map(|k| format!("_wal/w/{k:020}.bin"))
+            .collect();
+        let vanished = keys.len() - 2;
+        for groups in [1, 4] {
+            let reader = reader_with(Arc::clone(&store), groups);
+            probe.sequence_gets.store(0, Ordering::SeqCst);
+            let pending = reader.discover_pending(&HashMap::new()).unwrap();
+            assert!(!pending.is_empty());
+            let reads = probe.sequence_gets.load(Ordering::SeqCst);
+            assert!(
+                reads <= groups,
+                "{reads} mark reads for {vanished} vanished objects"
+            );
+            probe.sequence_gets.store(0, Ordering::SeqCst);
+            for ns in &names {
+                reader.read_namespace_tail(ns, 0).unwrap();
+            }
+            let reads = probe.sequence_gets.load(Ordering::SeqCst);
+            assert!(
+                reads <= groups * names.len(),
+                "{reads} mark reads in tail reads"
+            );
+        }
+        // One above the mark is still lost, not reclaimed.
+        probe
+            .vanish
+            .lock()
+            .unwrap()
+            .push(format!("_wal/w/{:020}.bin", keys[keys.len() - 1]));
+        let reader = reader_with(Arc::clone(&store), 4);
+        assert!(matches!(
+            reader.discover_pending(&HashMap::new()),
+            Err(KoshaError::NotFound(m)) if m.contains("may be lost")
+        ));
+    }
+
+    /// A slow consumer holds back fetching: at most a window of objects is
+    /// fetched ahead of the one being consumed (the queue is bounded, not
+    /// only the threads).
+    #[test]
+    fn windowed_reads_fetch_at_most_one_window_ahead_of_the_consumer() {
+        let store: Arc<dyn WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(Probe::default()), "w").unwrap());
+        mixed_stream(store.as_ref());
+        let keys = store.list().unwrap();
+        let decoded = AtomicUsize::new(0);
+        let mut seen = Vec::new();
+        read_ordered(
+            store.as_ref(),
+            &keys,
+            ReadWindow { groups: 3 },
+            |key, _| {
+                decoded.fetch_add(1, Ordering::SeqCst);
+                Ok(key)
+            },
+            |i, key| {
+                std::thread::sleep(Duration::from_millis(2));
+                let ahead = decoded.load(Ordering::SeqCst);
+                assert!(ahead <= i + 1 + 3, "{ahead} fetched while consuming #{i}");
+                seen.push(key);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, keys);
+    }
+
+    /// A panic on either side of a windowed read unwinds instead of leaving
+    /// the other side waiting.
+    #[test]
+    fn a_panicking_consumer_or_decoder_does_not_hang_a_windowed_read() {
+        let store: Arc<dyn WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(Probe::default()), "w").unwrap());
+        mixed_stream(store.as_ref());
+        let keys = store.list().unwrap();
+        for in_decode in [false, true] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                read_ordered(
+                    store.as_ref(),
+                    &keys,
+                    ReadWindow { groups: 3 },
+                    |key, _| {
+                        assert!(!in_decode || key != keys[1], "decoder panics");
+                        Ok(key)
+                    },
+                    |_, _| {
+                        assert!(in_decode, "consumer panics");
+                        Ok(())
+                    },
+                )
+            }));
+            assert!(result.is_err(), "in_decode={in_decode}");
+        }
+    }
+
+    /// One object holding `(lsn, namespace)` records, each its own frame.
+    fn object_of(records: &[(u64, &str)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (lsn, ns) in records {
+            encode_frame(
+                &mut bytes,
+                *lsn,
+                &encode_record(&record(ns, &format!("d{lsn}"))),
+            );
+        }
+        bytes
+    }
+
+    fn names(pending: &[(NamespaceId, u64)]) -> Vec<(&str, u64)> {
+        pending
+            .iter()
+            .map(|(ns, lsn)| (ns.0.as_str(), *lsn))
+            .collect()
+    }
+
+    /// An opener's seal (an empty object) is reclaimed and a stopped
+    /// writer's lone group lands at the same key before the indexer lists
+    /// again: cached discovery finds that group, as uncached discovery does.
+    #[test]
+    fn a_seal_key_taken_again_by_a_zombie_group_is_not_hidden_by_the_cache() {
+        let store: Arc<dyn WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(Probe::default()), "w").unwrap());
+        mixed_stream(store.as_ref());
+        let seal_key = store.list().unwrap().last().unwrap() + 100;
+        store.append_batch(seal_key, &SEAL).unwrap();
+        let reader = reader_with(Arc::clone(&store), 4);
+        let cache = DiscoveryCache::default();
+        let none = HashMap::new();
+        let before = reader.discover_pending_cached(&none, &cache).unwrap();
+        assert!(before.iter().all(|(ns, _)| ns.0 != "t/zombie"));
+        // The seal is reclaimed (mark raised first); the zombie's group
+        // lands at its key.
+        store
+            .write_meta("sequence", seal_key.to_string().as_bytes())
+            .unwrap();
+        store.delete(&[seal_key]).unwrap();
+        store
+            .append_batch(seal_key, &object_of(&[(seal_key, "t/zombie")]))
+            .unwrap();
+        let uncached = reader.discover_pending(&none).unwrap();
+        assert!(uncached.contains(&(NamespaceId("t/zombie".into()), seal_key)));
+        assert_eq!(
+            reader.discover_pending_cached(&none, &cache).unwrap(),
+            uncached
+        );
+    }
+
+    /// An object with records on both sides of the frontier counts only
+    /// those below it, and is not remembered: once the frontier moves past
+    /// it, the records above the old frontier are found.
+    #[test]
+    fn an_object_straddling_the_frontier_is_summarised_again_once_it_moves() {
+        let store: Arc<dyn WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(Probe::default()), "w").unwrap());
+        store
+            .write_meta("origin", uuid::Uuid::new_v4().to_string().as_bytes())
+            .unwrap();
+        store.append_batch(GATE_KEY, &GATE).unwrap();
+        store.write_meta(&epoch_name(1), b"").unwrap();
+        store
+            .append_batch(
+                10,
+                &object_of(&[(10, "t/low"), (11, "t/high"), (12, "t/high")]),
+            )
+            .unwrap();
+        write_frontier(store.as_ref(), 1, 11).unwrap();
+        let reader = reader_with(Arc::clone(&store), 4);
+        let cache = DiscoveryCache::default();
+        let none = HashMap::new();
+        let first = reader.discover_pending_cached(&none, &cache).unwrap();
+        assert_eq!(names(&first), vec![("t/low", 10)]);
+        assert_eq!(
+            cache.object_count(),
+            0,
+            "a frontier-cut summary is not kept"
+        );
+        write_frontier(store.as_ref(), 1, 100).unwrap();
+        let second = reader.discover_pending_cached(&none, &cache).unwrap();
+        assert_eq!(names(&second), vec![("t/high", 12), ("t/low", 10)]);
+        assert_eq!(second, reader.discover_pending(&none).unwrap());
+        assert_eq!(cache.object_count(), 1);
+    }
+
+    /// Objects whose LSN ranges overlap fail every read, as before.
+    #[test]
+    fn overlapping_objects_fail_tail_reads_and_discovery() {
+        let store: Arc<dyn WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(Probe::default()), "w").unwrap());
+        store
+            .write_meta("origin", uuid::Uuid::new_v4().to_string().as_bytes())
+            .unwrap();
+        store
+            .append_batch(10, &object_of(&[(10, "t/a"), (11, "t/b"), (12, "t/a")]))
+            .unwrap();
+        store.append_batch(12, &object_of(&[(13, "t/a")])).unwrap();
+        let overlapping = |error: KoshaError| {
+            assert!(
+                error.to_string().contains("overlapping WAL groups"),
+                "{error}"
+            );
+        };
+        for groups in [1, 4] {
+            let reader = reader_with(Arc::clone(&store), groups);
+            for ns in ["t/a", "t/b"] {
+                let ns = NamespaceId(ns.into());
+                overlapping(reader.read_namespace_tail(&ns, 0).unwrap_err());
+                overlapping(reader.read_namespace(&ns, 0, 20).unwrap_err());
+            }
+            overlapping(reader.discover_pending(&HashMap::new()).unwrap_err());
+        }
+    }
+
+    /// The read window is the writer's group window, capped by its byte
+    /// window: many slots of large groups do not multiply a read's memory.
+    #[test]
+    fn the_read_window_stays_within_the_writers_byte_window() {
+        let window = |groups, bytes, max_bytes| {
+            ReadWindow::from_config(&GroupCommitConfig {
+                max_inflight_groups: groups,
+                max_inflight_bytes: bytes,
+                max_bytes,
+                ..GroupCommitConfig::default()
+            })
+            .groups
+        };
+        let mib = 1 << 20;
+        assert_eq!(window(4, 64 * mib, 16 * mib), 4);
+        assert_eq!(window(64, 64 * mib, 16 * mib), 4);
+        assert_eq!(window(64, 1024 * mib, 16 * mib), 64);
+        assert_eq!(window(4, 1, 16 * mib), 1);
+        assert_eq!(window(1, 64 * mib, 1), 1);
     }
 }
