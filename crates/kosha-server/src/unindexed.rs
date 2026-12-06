@@ -429,7 +429,22 @@ enum InlineSortVal {
     Str(String),
 }
 
-fn inline_sort_val(hit: &kosha_core::ScoredDocument, field: &str) -> InlineSortVal {
+impl InlineSortVal {
+    fn cmp_raw(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering as Ord;
+        match (self, other) {
+            (Self::Missing, Self::Missing) => Ord::Equal,
+            (Self::Missing, _) => Ord::Less,
+            (_, Self::Missing) => Ord::Greater,
+            (Self::Num(x), Self::Num(y)) => x.total_cmp(y),
+            (Self::Str(x), Self::Str(y)) => x.cmp(y),
+            (Self::Num(_), Self::Str(_)) => Ord::Less,
+            (Self::Str(_), Self::Num(_)) => Ord::Greater,
+        }
+    }
+}
+
+fn inline_sort_val(hit: &kosha_core::ScoredDocument, field: &str, desc: bool) -> InlineSortVal {
     if field == "_score" {
         return InlineSortVal::Num(hit.score);
     }
@@ -437,24 +452,57 @@ fn inline_sort_val(hit: &kosha_core::ScoredDocument, field: &str) -> InlineSortV
         return InlineSortVal::Str(hit.doc_id.0.clone());
     }
     let base = kosha_core::base_field_name(field);
-    let found = hit
-        .fields
-        .iter()
-        .rev()
-        .find(|f| f.name == field || f.name == base);
-    let Some(f) = found else {
-        return InlineSortVal::Missing;
+    let mut best: Option<InlineSortVal> = None;
+    let mut offer = |cand: InlineSortVal| {
+        best = match best.take() {
+            None => Some(cand),
+            Some(cur) => {
+                let ord = cand.cmp_raw(&cur);
+                let better = if desc {
+                    ord == std::cmp::Ordering::Greater
+                } else {
+                    ord == std::cmp::Ordering::Less
+                };
+                if better {
+                    Some(cand)
+                } else {
+                    Some(cur)
+                }
+            }
+        };
     };
-    match f.field_type {
-        kosha_core::FieldType::Integer | kosha_core::FieldType::Float => f
-            .value
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .map(InlineSortVal::Num)
-            .unwrap_or_else(|| InlineSortVal::Str(f.value.clone())),
-        _ => InlineSortVal::Str(f.value.clone()),
+    for f in &hit.fields {
+        if f.name != field && f.name != base {
+            continue;
+        }
+        match f.field_type {
+            kosha_core::FieldType::Integer | kosha_core::FieldType::Float => {
+                let val = f
+                    .value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(InlineSortVal::Num)
+                    .unwrap_or_else(|| InlineSortVal::Str(f.value.clone()));
+                offer(val);
+            }
+            kosha_core::FieldType::Vector | kosha_core::FieldType::SparseVector => {}
+            _ => {
+                if f.value.starts_with('[') {
+                    if let Some(elements) = kosha_core::list_elements(&f.value) {
+                        // An empty list is no value: the document sorts as missing
+                        // (matches `kosha-query`'s sort extraction).
+                        for elem in elements {
+                            offer(InlineSortVal::Str(elem));
+                        }
+                        continue;
+                    }
+                }
+                offer(InlineSortVal::Str(f.value.clone()));
+            }
+        }
     }
+    best.unwrap_or(InlineSortVal::Missing)
 }
 
 fn cmp_inline_hits(
@@ -467,8 +515,8 @@ fn cmp_inline_hits(
         for (field, order) in &spec.fields {
             let desc = order.order.eq_ignore_ascii_case("desc");
             let missing_first = order.missing_first().unwrap_or(!desc);
-            let va = inline_sort_val(a, field);
-            let vb = inline_sort_val(b, field);
+            let va = inline_sort_val(a, field, desc);
+            let vb = inline_sort_val(b, field, desc);
             let ord = match (&va, &vb) {
                 (InlineSortVal::Missing, InlineSortVal::Missing) => Ord::Equal,
                 (InlineSortVal::Missing, _) => {
@@ -485,32 +533,8 @@ fn cmp_inline_hits(
                         Ord::Less
                     }
                 }
-                (InlineSortVal::Num(x), InlineSortVal::Num(y)) => {
-                    let c = x.total_cmp(y);
-                    if desc {
-                        c.reverse()
-                    } else {
-                        c
-                    }
-                }
-                (InlineSortVal::Str(x), InlineSortVal::Str(y)) => {
-                    let c = x.cmp(y);
-                    if desc {
-                        c.reverse()
-                    } else {
-                        c
-                    }
-                }
-                (InlineSortVal::Num(x), InlineSortVal::Str(y)) => {
-                    let c = x.to_string().cmp(y);
-                    if desc {
-                        c.reverse()
-                    } else {
-                        c
-                    }
-                }
-                (InlineSortVal::Str(x), InlineSortVal::Num(y)) => {
-                    let c = x.cmp(&y.to_string());
+                _ => {
+                    let c = va.cmp_raw(&vb);
                     if desc {
                         c.reverse()
                     } else {
@@ -1669,5 +1693,69 @@ mod tests {
         // Lexical query falls back to transient segment build.
         q.query_text = "timeout".into();
         assert!(!query_can_inline_tail(&q));
+    }
+
+    #[test]
+    fn inline_tail_sorts_list_valued_keyword_by_min_asc_and_max_desc() {
+        use kosha_core::{
+            Document, DocumentId, Field, SearchQuery, SearchResult, TotalHitsRelation,
+        };
+
+        let tail = Arc::new(vec![
+            Document {
+                id: DocumentId("d0".into()),
+                fields: vec![Field::keyword("tags", r#"["k0","j2"]"#)],
+            },
+            Document {
+                id: DocumentId("d1".into()),
+                fields: vec![Field::keyword("tags", r#"["k4","j0"]"#)],
+            },
+            Document {
+                id: DocumentId("d2".into()),
+                fields: vec![Field::keyword("tags", r#"["k2","j1"]"#)],
+            },
+            Document {
+                id: DocumentId("d3".into()),
+                fields: vec![Field::keyword("tags", "[]")],
+            },
+        ]);
+
+        let run = |order: &str| {
+            let q: SearchQuery = serde_json::from_value(serde_json::json!({
+                "query_text": "",
+                "sort": [
+                    { "tags": { "order": order } },
+                    { "_id": { "order": "asc" } }
+                ],
+                "max_results": 10
+            }))
+            .unwrap();
+            assert!(query_can_inline_tail(&q));
+            let mut res = SearchResult {
+                results: Vec::new(),
+                total_hits: 0,
+                total_hits_relation: TotalHitsRelation::Eq,
+                aggregations: None,
+                knn_degraded_segments: None,
+                rerank_degraded: None,
+                rerank_degraded_reason: None,
+                knn_mode: None,
+                knn_filtered_candidates: None,
+                exhaustive_search_count: 0,
+                consistency_fallback: None,
+            };
+            merge_inline_tail(&mut res, &[Arc::clone(&tail)], &q, 0, 10).unwrap();
+            res.results
+                .into_iter()
+                .map(|h| h.doc_id.0)
+                .collect::<Vec<_>>()
+        };
+
+        // Ascending uses smallest element per list; empty list `d3` sorts as missing (first for asc).
+        // d3: missing, d1: j0, d2: j1, d0: j2.
+        assert_eq!(run("asc"), vec!["d3", "d1", "d2", "d0"]);
+        // Descending uses largest element per list; empty list `d3` sorts as missing (last for desc).
+        // d1: k4, d2: k2, d0: k0, d3: missing.
+        assert_eq!(run("desc"), vec!["d1", "d2", "d0", "d3"]);
     }
 }

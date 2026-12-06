@@ -361,6 +361,57 @@ fn sort_tagged_hits(hits: &mut [(String, ScoredDocument)], sort_specs: Option<&[
     });
 }
 
+fn extract_multi_sort_str(doc: &ScoredDocument, field: &str, desc: bool) -> Option<String> {
+    let base = kosha_core::base_field_name(field);
+    let mut best: Option<String> = None;
+    let mut offer = |cand: String| {
+        best = match best.take() {
+            None => Some(cand),
+            Some(cur) => {
+                let ord = compare_sort_strs(&cand, &cur);
+                let better = if desc {
+                    ord == Ordering::Greater
+                } else {
+                    ord == Ordering::Less
+                };
+                if better {
+                    Some(cand)
+                } else {
+                    Some(cur)
+                }
+            }
+        };
+    };
+    for f in &doc.fields {
+        if f.name != field && f.name != base {
+            continue;
+        }
+        if f.value.starts_with('[') {
+            if let Some(elements) = kosha_core::list_elements(&f.value) {
+                for elem in elements {
+                    offer(elem);
+                }
+                continue;
+            }
+        }
+        offer(f.value.clone());
+    }
+    best
+}
+
+fn compare_sort_strs(sa: &str, sb: &str) -> Ordering {
+    if let (Ok(na), Ok(nb)) = (sa.parse::<f64>(), sb.parse::<f64>()) {
+        na.partial_cmp(&nb).unwrap_or(Ordering::Equal)
+    } else if let (Some(ta), Some(tb)) = (
+        kosha_core::datetime::parse_epoch_millis(sa),
+        kosha_core::datetime::parse_epoch_millis(sb),
+    ) {
+        ta.cmp(&tb)
+    } else {
+        sa.cmp(sb)
+    }
+}
+
 fn compare_sort_field(
     a: &ScoredDocument,
     b: &ScoredDocument,
@@ -377,17 +428,9 @@ fn compare_sort_field(
         return if desc { ord.reverse() } else { ord };
     }
     let missing_first = opts.missing_first().unwrap_or(!desc);
-    let va = a
-        .fields
-        .iter()
-        .find(|f| f.name == field)
-        .map(|f| f.value.as_str());
-    let vb = b
-        .fields
-        .iter()
-        .find(|f| f.name == field)
-        .map(|f| f.value.as_str());
-    match (va, vb) {
+    let va = extract_multi_sort_str(a, field, desc);
+    let vb = extract_multi_sort_str(b, field, desc);
+    match (va.as_deref(), vb.as_deref()) {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => {
             if missing_first {
@@ -404,16 +447,7 @@ fn compare_sort_field(
             }
         }
         (Some(sa), Some(sb)) => {
-            let ord = if let (Ok(na), Ok(nb)) = (sa.parse::<f64>(), sb.parse::<f64>()) {
-                na.partial_cmp(&nb).unwrap_or(Ordering::Equal)
-            } else if let (Some(ta), Some(tb)) = (
-                kosha_core::datetime::parse_epoch_millis(sa),
-                kosha_core::datetime::parse_epoch_millis(sb),
-            ) {
-                ta.cmp(&tb)
-            } else {
-                sa.cmp(sb)
-            };
+            let ord = compare_sort_strs(sa, sb);
             if desc {
                 ord.reverse()
             } else {

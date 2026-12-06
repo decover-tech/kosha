@@ -103,7 +103,7 @@ CATEGORY_TITLES = {
 OUTCOMES = ("supported", "partial", "rejected")
 CASE_KEYS = {
     "id", "category", "construct", "kinds", "outcome", "note", "divergence",
-    "es_body", "api", "rejected_by", "live", "live_reason", "expect",
+    "es_body", "api", "rejected_by", "http_supported", "live", "live_reason", "expect",
 }
 EXPECT_KEYS = {
     "translated", "translated_absent", "hits", "min_hits", "max_hits",
@@ -167,6 +167,11 @@ def load_cases(path: str = CASES_PATH) -> List[Dict]:
             problems.append("rejected_by must be client or server")
         if "rejected_by" in case and case.get("outcome") != "rejected":
             problems.append("rejected_by only applies to a rejected case")
+        if "http_supported" in case:
+            if not isinstance(case["http_supported"], bool):
+                problems.append("http_supported must be a boolean")
+            if case.get("outcome") != "rejected":
+                problems.append("http_supported only applies to a rejected case")
         if case.get("live", True) is False and not case.get("live_reason"):
             problems.append("live: false needs a live_reason")
         unknown = set(case.get("expect") or {}) - EXPECT_KEYS
@@ -379,11 +384,19 @@ def check_http(case: Dict, refused: Optional[str], live: Live) -> str:
     try:
         got = live.opensearch().search(index=live.kosha.ns, body=body)
     except RequestError as e:
-        _require(case["outcome"] == "rejected", "opensearch-py: HTTP 400 %s" % str(e.info)[:300])
+        _require(
+            case["outcome"] == "rejected" and not case.get("http_supported"),
+            "opensearch-py: HTTP 400 %s" % str(e.info)[:300],
+        )
         if refused is not None:
             reason = (e.info or {}).get("error", {}).get("reason") if isinstance(e.info, dict) else None
             _require(reason and reason in refused, "server reason %r, client %r" % (reason, refused))
         return "opensearch-py refused it: HTTP 400"
+    if case.get("http_supported"):
+        _require(isinstance(got, dict) and "hits" in got, "opensearch-py returned %s" % str(got)[:200])
+        if "aggs" in body or "aggregations" in body:
+            _require("aggregations" in got, "opensearch-py response missing aggregations: %s" % str(got)[:200])
+        return "opensearch-py supported it (server-side)"
     _require(case["outcome"] != "rejected", "opensearch-py: expected a 400, got 200")
     want = live.client().search(index=live.kosha.ns, body=json.loads(json.dumps(case["es_body"])))
     for h in got["hits"]["hits"]:

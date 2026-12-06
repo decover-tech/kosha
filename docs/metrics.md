@@ -244,7 +244,7 @@ caches regardless and only read per scrape.
 | --- | --- | --- |
 | `kosha_retention_segments_expired_total` | counter | Segments dropped from manifests by whole-segment retention policies |
 | `kosha_retention_bytes_expired_total` | counter | Approximate segment bytes expired by whole-segment retention policies |
-| `kosha_retention_oldest_retained_timestamp_ms` | gauge | Oldest retained segment timestamp (epoch ms) across namespaces with a retention policy |
+| `kosha_retention_oldest_retained_timestamp_seconds` | gauge | Oldest retained segment timestamp (epoch seconds) across namespaces with a retention policy |
 
 ## Overhead
 

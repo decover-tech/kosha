@@ -757,7 +757,7 @@ pub(crate) struct Metrics {
     /// Whole-segment retention metrics (#708).
     retention_segments_expired: Counter,
     retention_bytes_expired: Counter,
-    retention_oldest_retained_timestamp_ms: Gauge,
+    retention_oldest_retained_timestamp_seconds: Gauge,
     /// The write path's series (#785).
     pub(crate) write: crate::ingest_stats::WriteMetrics,
 }
@@ -972,11 +972,11 @@ impl Metrics {
             "Approximate segment bytes expired by whole-segment retention policies",
             retention_bytes_expired.clone(),
         );
-        let retention_oldest_retained_timestamp_ms = Gauge::default();
+        let retention_oldest_retained_timestamp_seconds = Gauge::default();
         registry.register(
-            "kosha_retention_oldest_retained_timestamp_ms",
-            "Oldest retained segment timestamp (epoch ms) across namespaces with a retention policy",
-            retention_oldest_retained_timestamp_ms.clone(),
+            "kosha_retention_oldest_retained_timestamp_seconds",
+            "Oldest retained segment timestamp (epoch seconds) across namespaces with a retention policy",
+            retention_oldest_retained_timestamp_seconds.clone(),
         );
 
         Self {
@@ -1010,7 +1010,7 @@ impl Metrics {
             legacy_requests,
             retention_segments_expired,
             retention_bytes_expired,
-            retention_oldest_retained_timestamp_ms,
+            retention_oldest_retained_timestamp_seconds,
             write,
         }
     }
@@ -1020,8 +1020,9 @@ impl Metrics {
         self.retention_bytes_expired.inc_by(bytes);
     }
 
-    pub(crate) fn set_retention_oldest_timestamp_ms(&self, epoch_ms: i64) {
-        self.retention_oldest_retained_timestamp_ms.set(epoch_ms);
+    pub(crate) fn set_retention_oldest_timestamp_seconds(&self, epoch_seconds: i64) {
+        self.retention_oldest_retained_timestamp_seconds
+            .set(epoch_seconds);
     }
 
     /// One request served on a legacy unversioned route (#350), so the

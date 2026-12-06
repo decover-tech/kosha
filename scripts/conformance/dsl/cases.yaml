@@ -399,8 +399,9 @@
   category: query
   construct: query_string, simple_query_string
   outcome: rejected
+  http_supported: true
   es_body: {query: {query_string: {query: "title:w0000 AND body:w0001"}}}
-  note: Rewrite as match / bool clauses.
+  note: Refused by kosha-client (rewrite as match / bool clauses); supported directly on the server's /opensearch routes.
 
 - id: query.fuzzy
   category: query
@@ -692,8 +693,9 @@
   construct: bucket sub-aggregations (terms under terms, ...)
   kinds: [terms]
   outcome: rejected
+  http_supported: true
   es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {by_status: {terms: {field: status}, aggs: {by_owner: {terms: {field: owner}}}}}}
-  note: Refused rather than ignored; the caller would read buckets that are not there.
+  note: Refused by kosha-client rather than ignored; nested bucket sub-aggregations are supported directly on the server's /opensearch routes.
 
 - id: aggregation.composite
   category: aggregation
@@ -784,9 +786,9 @@
 
 - id: aggregation.unsupported
   category: aggregation
-  construct: stats, filter(s), range, significant_terms, ...
+  construct: range, significant_terms, ...
   outcome: rejected
-  es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {s: {stats: {field: amount}}}}
+  es_body: {size: 0, query: {bool: {filter: [{exists: {field: status}}]}}, aggs: {s: {significant_terms: {field: status}}}}
   note: Any other aggregation type is refused by name.
 
 # ─── Sort ───────────────────────────────────────────────────────────────────
