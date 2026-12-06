@@ -2342,3 +2342,170 @@ fn r2_retake_under_new_token_after_takeover_and_release() {
         "A published nothing"
     );
 }
+
+/// A brand-new namespace's first indexer commit fails, then the namespace
+/// is deleted. The indexer's next pass must not publish its unpublished
+/// state: the CAS on expected version 0 would bootstrap the missing row and
+/// bring the deleted documents back.
+#[test]
+fn a_namespace_deleted_after_a_failed_first_commit_stays_deleted() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), "ingest-0").unwrap(),
+    );
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        Duration::from_secs(30),
+    );
+    let (indexer, store) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        Duration::from_secs(30),
+    );
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
+    store
+        .fail_next_cas
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = wal_indexer::run_wal_indexer_tick(&indexer);
+    assert_eq!(failed.errors, 1, "{failed:?}");
+
+    let deleted = call(
+        &ingest,
+        "DELETE /v1/namespaces/docs",
+        serde_json::Value::Null,
+    );
+    assert_eq!(status(&deleted), 200, "{deleted}");
+    assert_eq!(committed_docs_or_none(&shared), None);
+
+    for _ in 0..2 {
+        let report = wal_indexer::run_wal_indexer_tick(&indexer);
+        assert_eq!(report.errors, 0, "{report:?}");
+    }
+    assert_eq!(
+        committed_docs_or_none(&shared),
+        None,
+        "the deleted namespace came back"
+    );
+    assert_eq!(indexer.indexer.manifest_version(&ns()), None);
+}
+
+/// Indexer A's commit fails transiently; B takes the namespace over and
+/// indexes the same records from the committed checkpoint; then, if
+/// `new_write`, another write lands; then A ticks. A's unpublished copy of
+/// the records B indexed must be dropped, not rebased onto B's commit (each
+/// document would be committed twice). Without a new write that rebase ran
+/// only with the publish-on-retry branch; with one it ran on main too.
+/// One FakeS3 is shared by every pod, so a fresh query pod reads what was
+/// committed.
+#[cfg(feature = "s3")]
+fn takeover_after_a_failed_commit(tag: &str, new_write: bool) {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), "ingest-0").unwrap(),
+    );
+    let s3 = FakeS3::start(temp_dir(tag));
+    let pod = |role, writer: bool, reader: bool| {
+        let (state, store) = wal_state(
+            &shared,
+            role,
+            writer.then(|| Arc::clone(&wal)),
+            reader.then(|| Arc::clone(&wal)),
+            Duration::from_secs(30),
+        );
+        (s3.attach(state), store)
+    };
+    let (ingest, _) = pod(role::Role::Ingest, true, false);
+    let (a, store_a) = pod(role::Role::Indexer, false, true);
+    let (b, _) = pod(role::Role::Indexer, false, true);
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
+    store_a
+        .fail_next_cas
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 1, "{report:?}");
+    let report = wal_indexer::run_wal_indexer_tick(&b);
+    assert_eq!(report.errors, 0, "{report:?}");
+    assert_eq!(committed_docs(&shared), 2);
+    drop(b);
+
+    // Documents written, and the live ones (`a` written twice).
+    let (written, live) = if new_write {
+        assert_eq!(status(&write(&ingest, &["a", "c"])), 200);
+        ingest.indexer.sync_wal_frontier().unwrap();
+        (4, 3)
+    } else {
+        (2, 2)
+    };
+    for _ in 0..2 {
+        let report = wal_indexer::run_wal_indexer_tick(&a);
+        assert_eq!(report.errors, 0, "{report:?}");
+    }
+    let manifest = committed(&shared);
+    assert_eq!(committed_docs(&shared), written, "every write indexed once");
+    // The re-written `a` is deleted through a deletion vector.
+    let deleted: u64 = manifest.deletion_vectors.values().map(|v| v.count).sum();
+    assert_eq!(
+        u64::from(live_docs(&manifest)) - deleted,
+        live,
+        "live documents"
+    );
+    assert_eq!(
+        manifest.wal_checkpoint,
+        a.indexer
+            .manifest_cloned(&ns())
+            .map_or(0, |m| m.wal_checkpoint),
+        "A follows the committed checkpoint"
+    );
+    assert_eq!(
+        a.indexer.published_version(&ns()),
+        a.indexer.manifest_version(&ns())
+    );
+
+    if new_write {
+        // A fresh query pod's search answers 500 (`No such file or
+        // directory`) here with or without the failed commit and takeover,
+        // on main too: a FakeS3 harness gap. The manifest counts above
+        // cover this case.
+        return;
+    }
+    let (reader, _) = pod(role::Role::Query, false, false);
+    reader.run_manifest_refresh_tick();
+    let response = call(
+        &reader,
+        "POST /v1/namespaces/docs/search",
+        serde_json::json!({"query_text": "doc", "top_k": 100}),
+    );
+    assert_eq!(status(&response), 200, "{response}");
+    let body: serde_json::Value =
+        serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let mut ids: Vec<&str> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["doc_id"].as_str().unwrap_or_default())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["a", "b"], "search hits");
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn a_takeover_after_a_failed_commit_does_not_double_index_on_the_retry() {
+    takeover_after_a_failed_commit("takeover-retry", false)
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn a_takeover_after_a_failed_commit_does_not_double_index_on_the_next_write() {
+    takeover_after_a_failed_commit("takeover-write", true)
+}

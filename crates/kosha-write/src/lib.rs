@@ -282,6 +282,10 @@ struct PublishedBase {
     /// The namespace schema as published (#220), so a rebase can tell a
     /// local, unpublished schema change from the remote's.
     schema: Option<kosha_core::NamespaceSchema>,
+    /// The published WAL checkpoint of each origin, so the caller can tell
+    /// whether a remote commit indexed WAL records this writer applied but
+    /// has not published ([`Indexer::unpublished_wal_overlap`]).
+    wal_checkpoints: std::collections::BTreeMap<String, u64>,
 }
 
 impl PublishedBase {
@@ -296,10 +300,15 @@ impl PublishedBase {
             .filter(|(segment, ids)| segments.contains(*segment) && !ids.is_empty())
             .map(|(segment, ids)| (segment.clone(), ids.clone()))
             .collect();
+        let mut wal_checkpoints = manifest.wal_checkpoints.clone();
+        if let Some(origin) = &manifest.wal_origin {
+            wal_checkpoints.insert(origin.clone(), manifest.wal_checkpoint_for(origin));
+        }
         Self {
             segments,
             tombstones,
             schema: manifest.schema.clone(),
+            wal_checkpoints,
         }
     }
 
@@ -5551,6 +5560,36 @@ impl Indexer {
         let handle = self.namespaces.lock().unwrap().get(namespace).cloned()?;
         let state = handle.state.lock().unwrap();
         state.known.then_some(state.published_version)
+    }
+
+    /// A WAL origin whose records `namespace`'s local manifest applied past
+    /// its published checkpoint while `remote` also covers records of it
+    /// past that checkpoint: both indexed some of the same records, so a
+    /// rebase of the local state onto `remote` would hold them twice. `None`
+    /// when there is no such origin or the namespace is unknown here.
+    pub fn unpublished_wal_overlap(
+        &self,
+        namespace: &NamespaceId,
+        remote: &Manifest,
+    ) -> Option<String> {
+        let handle = self.namespaces.lock().unwrap().get(namespace).cloned()?;
+        let state = handle.state.lock().unwrap();
+        if !state.known {
+            return None;
+        }
+        let local = &state.manifest;
+        let base = &state.published_base.wal_checkpoints;
+        let origins: BTreeSet<&String> = local
+            .wal_checkpoints
+            .keys()
+            .chain(&local.wal_origin)
+            .collect();
+        let overlap = origins.into_iter().find(|origin| {
+            let published = base.get(*origin).copied().unwrap_or(0);
+            local.wal_checkpoint_for(origin) > published
+                && remote.wal_checkpoint_for(origin) > published
+        });
+        overlap.cloned()
     }
 
     /// Capture the CAS anchor and candidate under one namespace lock. The
@@ -12941,6 +12980,66 @@ mod tests {
             "adaptive flush should avoid 30 tiny segments, got {}",
             manifest.segments.len()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The overlap a takeover after a failed commit leaves: this writer
+    /// applied WAL records past its published checkpoint, and a remote
+    /// commit covers records past that checkpoint too, all of them or some.
+    /// A remote that did not index past it (a compaction), or indexed
+    /// another origin, is no overlap.
+    #[test]
+    fn unpublished_wal_overlap_is_any_remote_progress_past_the_published_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("kosha-wal-overlap-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("docs".into());
+        let record = |id: &str| {
+            kosha_core::WalRecord::new(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId(id.into()),
+                    fields: vec![Field::text("text", id)],
+                }],
+            )
+        };
+        let idx = Indexer::new(dir.clone());
+        assert!(idx
+            .index_wal_records(&ns, "ingest-0", &[(1, record("a")), (2, record("b"))])
+            .unwrap());
+        let published = publish(&idx, &ns);
+        assert_eq!(published.wal_checkpoint_for("ingest-0"), 2);
+        let remote = |origin: &str, through: u64| {
+            let mut remote = published.clone();
+            remote.version += 1;
+            remote.record_wal_checkpoint(origin, through);
+            remote
+        };
+        assert_eq!(
+            idx.unpublished_wal_overlap(&ns, &remote("ingest-0", 4)),
+            None,
+            "nothing unpublished"
+        );
+
+        assert!(idx
+            .index_wal_records(
+                &ns,
+                "ingest-0",
+                &[(3, record("c")), (4, record("d")), (5, record("e"))]
+            )
+            .unwrap());
+        let overlap = |remote: &Manifest| idx.unpublished_wal_overlap(&ns, remote);
+        assert_eq!(
+            overlap(&remote("ingest-0", 2)),
+            None,
+            "the remote indexed nothing new"
+        );
+        assert_eq!(overlap(&remote("ingest-1", 9)), None, "another origin");
+        for through in [3, 5, 7] {
+            assert_eq!(
+                overlap(&remote("ingest-0", through)).as_deref(),
+                Some("ingest-0"),
+                "{through}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

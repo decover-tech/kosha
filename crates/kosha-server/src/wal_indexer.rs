@@ -143,7 +143,7 @@ pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
     let running = state.compaction.running_namespaces();
     for ns in state.indexer.namespaces() {
         if !running.contains(&ns)
-            && has_unpublished_state(state, &ns)
+            && state.publication_behind(&ns)
             && !pending.iter().any(|(pending, _)| *pending == ns)
         {
             pending.push((ns, 0));
@@ -262,9 +262,6 @@ fn index_one_namespace(
     // Re-read the committed manifest after taking the lease in case another
     // indexer published right before we acquired it.
     state.indexer_follow_namespace(ns)?;
-    // Ensure the namespace row exists in the control store so the first
-    // manifest CAS succeeds for a brand-new namespace written to the WAL.
-    state.ensure_namespace_registered(ns);
 
     let after = state
         .indexer
@@ -276,11 +273,17 @@ fn index_one_namespace(
     if records.is_empty() {
         // Records applied by a pass whose commit failed: the tail past the
         // local checkpoint is empty, but they still need publishing.
-        if has_unpublished_state(state, ns) {
+        if state.publication_behind(ns) {
             state.publish_namespace(ns)?;
         }
         return Ok(0);
     }
+    // Ensure the namespace row exists in the control store so the first
+    // manifest CAS succeeds for a brand-new namespace written to the WAL.
+    // Only with records to apply: a namespace deleted since its state here
+    // was dropped (`indexer_follow_namespace`) is no longer registered on
+    // this pod, and registering it would bring it back, empty.
+    state.ensure_namespace_registered(ns);
 
     // Hydrate existing segments locally before applying upserts/deletes so
     // `prepare_recovery` can inspect existing doc IDs and build tombstones.
@@ -295,14 +298,6 @@ fn index_one_namespace(
     // Publish under the writer lease's fencing token.
     state.publish_namespace(ns)?;
     Ok(record_count)
-}
-
-/// Whether `ns`'s local manifest is ahead of the version it last committed.
-fn has_unpublished_state(state: &AppState, ns: &NamespaceId) -> bool {
-    matches!(
-        (state.indexer.published_version(ns), state.indexer.manifest_version(ns)),
-        (Some(published), Some(local)) if published < local
-    )
 }
 
 #[allow(dead_code)]
