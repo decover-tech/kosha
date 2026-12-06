@@ -1,0 +1,43 @@
+# Throwaway (never merged): why kosha's docker-compose Postgres never turns
+# healthy in Tachyon job VMs (kosha PR #878: integration, BM25 + filters,
+# SDK conformance all fail with "container kosha-postgres-1 is unhealthy").
+name: tachyon-debug-pg
+on:
+  push:
+    branches: [tachyon-debug-pg]
+permissions:
+  contents: read
+jobs:
+  pg:
+    runs-on: tachyon-ubuntu-24.04-4x
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: machine, docker and disks
+        run: |
+          set -x
+          nproc; free -m; uname -a; cat /etc/hostname; id
+          docker info 2>&1 | grep -E -i "storage driver|backing|cgroup|docker root|kernel|security|warning" || true
+          findmnt -T /var/lib/docker; findmnt /dev/shm; df -h / /var/lib/docker /tmp
+          mount | grep -E " / | /var/lib/docker | /home" || true
+      - name: postgres exactly as compose starts it
+        run: |
+          docker compose -f docker-compose.yml up -d postgres
+          start=$(date +%s.%N)
+          for i in $(seq 120); do
+            s=$(docker inspect -f '{{.State.Status}} {{.State.Health.Status}} exit={{.State.ExitCode}}' kosha-postgres-1)
+            echo "t=$(echo "$(date +%s.%N) - $start" | bc) $s"
+            case "$s" in *" healthy "*) break ;; exited*) break ;; esac
+            sleep 1
+          done
+          echo "--- health log"; docker inspect -f '{{json .State.Health}}' kosha-postgres-1 | python3 -m json.tool | head -60
+          echo "--- postgres log"; docker logs kosha-postgres-1 2>&1 | tail -80
+          echo "--- pg_isready by hand"; time docker exec kosha-postgres-1 pg_isready -U kosha || true
+      - name: fsync speed of the docker volume and the job disk
+        if: always()
+        run: |
+          docker run --rm -v kosha_pg-data:/d postgres:16-alpine sh -c 'cd /d && time sh -c "dd if=/dev/zero of=f bs=8k count=2000 oflag=dsync 2>&1 | tail -1"; rm -f f' || true
+          time dd if=/dev/zero of=$RUNNER_TEMP/f bs=8k count=2000 oflag=dsync 2>&1 | tail -1; rm -f $RUNNER_TEMP/f
+      - name: kernel log
+        if: always()
+        run: sudo -n dmesg 2>/dev/null | tail -60 || dmesg 2>&1 | tail -60 || echo "no dmesg access"
