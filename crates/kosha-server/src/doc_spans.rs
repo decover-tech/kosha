@@ -884,6 +884,7 @@ mod tests {
                 segment_id: id,
                 doc_count: docs as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         Fixture {

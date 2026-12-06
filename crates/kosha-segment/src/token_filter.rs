@@ -134,6 +134,22 @@ impl SegmentReader {
 
     /// Every dictionary key starting with `key_prefix`, in order.
     pub(crate) fn keys_with_prefix(&self, key_prefix: &str) -> Result<Vec<String>, KoshaError> {
+        if let crate::InvertedAccess::Split(split) = &self.inverted {
+            if let crate::SplitToc::Blocked(toc) = &split.toc {
+                return match toc.keys_with_prefix_bounded(
+                    key_prefix,
+                    MAX_PREFIX_EXPANSIONS,
+                    |_| true,
+                )? {
+                    Some(keys) => Ok(keys),
+                    None => Err(KoshaError::InvalidQuery(format!(
+                        "`contains_tokens` prefix {:?} matches more than {MAX_PREFIX_EXPANSIONS} \
+                         terms in one segment; use a longer prefix",
+                        kosha_core::fields::bloom_term(key_prefix)
+                    ))),
+                };
+            }
+        }
         use kosha_core::fuzzy::SortedTerms;
         let dict = self.term_dictionary();
         let start = partition_point(&dict, 0, dict.term_count(), |t| t < key_prefix);
@@ -162,8 +178,19 @@ impl SegmentReader {
         &self,
         key_prefix: &str,
         limit: usize,
-        keep: impl Fn(&str) -> bool,
+        mut keep: impl FnMut(&str) -> bool,
     ) -> Option<Vec<String>> {
+        if let crate::InvertedAccess::Split(split) = &self.inverted {
+            if let crate::SplitToc::Blocked(toc) = &split.toc {
+                return match toc.keys_with_prefix_bounded(key_prefix, limit, keep) {
+                    Ok(res) => res,
+                    Err(_) => {
+                        split.note_blob_read_failure();
+                        Some(Vec::new())
+                    }
+                };
+            }
+        }
         use kosha_core::fuzzy::SortedTerms;
         let dict = self.term_dictionary();
         let start = partition_point(&dict, 0, dict.term_count(), |t| t < key_prefix);

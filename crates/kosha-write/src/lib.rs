@@ -4253,15 +4253,28 @@ impl Indexer {
         // Research #388: a merge keeps its inputs' doc-store format unless
         // `KOSHA_DOC_STORE_COMPRESSION` says otherwise. Footers only; an
         // unreadable one is decided by the open below, as before.
-        let any_input_compressed = plan.inputs.iter().any(|entry| {
-            !dead_inputs.contains(&entry.segment_id)
-                && kosha_segment::SegmentReader::read_footer(&input_dirs[&entry.segment_id])
-                    .is_ok_and(|footer| footer.doc_store_compression.is_some())
-        });
+        let mut any_input_compressed = false;
+        let mut any_input_blocked = false;
+        for entry in &plan.inputs {
+            if dead_inputs.contains(&entry.segment_id) {
+                continue;
+            }
+            if let Ok(footer) =
+                kosha_segment::SegmentReader::read_footer(&input_dirs[&entry.segment_id])
+            {
+                if footer.doc_store_compression.is_some() {
+                    any_input_compressed = true;
+                }
+                if footer.inverted_prefix_index {
+                    any_input_blocked = true;
+                }
+            }
+        }
         let mut writer = kosha_segment::SegmentWriter::new(seg_id.clone(), seg_dir)
             .with_analysis(&analysis)
             .with_time_field(&time_field)
             .inherit_doc_store_compression(any_input_compressed)
+            .inherit_inverted_prefix_index(any_input_blocked)
             .with_vector_radius_reference(true);
         let mut any_docs = false;
         let old_segment_ids = plan.input_ids();
@@ -5488,12 +5501,13 @@ impl Indexer {
         let mut state = handle.state.lock().unwrap();
         let mut replaced = 0;
         for (footer, crc32) in footers {
-            let referenced = state
+            if let Some(entry) = state
                 .manifest
                 .segments
-                .iter()
-                .any(|entry| entry.segment_id == footer.segment_id);
-            if referenced {
+                .iter_mut()
+                .find(|entry| entry.segment_id == footer.segment_id)
+            {
+                entry.inverted_prefix_index = footer.inverted_prefix_index;
                 state
                     .manifest
                     .footer_crc32
@@ -10844,6 +10858,7 @@ mod tests {
             segment_id: segment.clone(),
             doc_count,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
         segment
     }

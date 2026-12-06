@@ -3773,6 +3773,18 @@ pub struct Footer {
     /// ignore it, and reject the sized TOC itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posting_blob_shards: Option<u32>,
+    /// `true` when `inverted.idx` is written in the blocked dictionary layout
+    /// (`BLOCKED_SPLIT_INVERTED_VERSION`, independently compressed ~32 KiB
+    /// sorted blocks) accompanied by the tiny `inverted.prefix` sparse prefix
+    /// index sidecar (`KOSHA_INVERTED_PREFIX_INDEX=on`). Query nodes fetch
+    /// only `inverted.prefix` in the scoring round and range-GET only the
+    /// dictionary block(s) covering the query's terms into
+    /// `inverted.idx.spans/`, avoiding whole-file `inverted.idx` downloads
+    /// and multi-GiB resident TOC memory on large namespaces. `false` (the
+    /// default, and every legacy segment) uses the monolithic `inverted.idx`
+    /// TOC layout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inverted_prefix_index: bool,
     /// The columnar filter index directory (#244): one entry per filter
     /// column, naming the `filters-NNN.col` file that holds it, plus its
     /// per-segment stats. `Some` means the segment's filter values live in
@@ -5039,6 +5051,13 @@ pub struct ManifestEntry {
     /// Omitted on non-time-series segments (0 B); ~34 B/seg when populated.
     #[serde(default, rename = "tb", skip_serializing_if = "Option::is_none")]
     pub time_bounds: Option<[i64; 2]>,
+    /// `true` when the segment was written with the v9 blocked dictionary +
+    /// `inverted.prefix` sidecar (`Footer::inverted_prefix_index`). Omitted
+    /// when `false` (0 B on legacy manifests). Lets cold query hydration fetch
+    /// `inverted.prefix` (~12 KiB) instead of whole `inverted.idx` (~30 MiB)
+    /// in Round 1 without an extra footer round trip.
+    #[serde(default, rename = "ipx", skip_serializing_if = "std::ops::Not::not")]
+    pub inverted_prefix_index: bool,
 }
 
 impl ManifestEntry {
@@ -5047,6 +5066,7 @@ impl ManifestEntry {
             segment_id,
             doc_count,
             time_bounds: None,
+            inverted_prefix_index: false,
         }
     }
 
@@ -5063,6 +5083,7 @@ impl ManifestEntry {
             segment_id: footer.segment_id.clone(),
             doc_count: footer.doc_count,
             time_bounds,
+            inverted_prefix_index: footer.inverted_prefix_index,
         }
     }
 }
@@ -8139,6 +8160,7 @@ mod tests {
             doc_vectors: false,
             posting_blobs_raw: false,
             posting_blob_shards: None,
+            inverted_prefix_index: false,
             filter_columns: None,
             analysis: None,
             field_index: None,
@@ -8159,6 +8181,7 @@ mod tests {
                     segment_id: SegmentId(id.to_string()),
                     doc_count: 1_000,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 })
                 .collect(),
             segment_footers: Default::default(),
