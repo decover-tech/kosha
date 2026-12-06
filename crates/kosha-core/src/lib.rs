@@ -2650,6 +2650,21 @@ pub enum Aggregation {
     Percentiles {
         percentiles: AggPercentiles,
     },
+    /// Summary statistics (`count`, `min`, `max`, `avg`, `sum`) (#706).
+    Stats {
+        stats: AggMetric,
+    },
+    /// Extended summary statistics (includes `sum_of_squares`, `variance`,
+    /// `std_deviation`, and `std_deviation_bounds`) (#706).
+    ExtendedStats {
+        extended_stats: AggExtendedStats,
+    },
+    /// Multi-bucket aggregation where each bucket corresponds to a filter (#706).
+    Filters {
+        filters: AggFilters,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        aggs: Option<std::collections::HashMap<String, Aggregation>>,
+    },
     /// Fixed-width numeric buckets (issue #219).
     Histogram {
         histogram: AggHistogram,
@@ -2701,6 +2716,8 @@ pub enum MetricKind {
     Avg,
     ValueCount,
     Percentiles,
+    Stats,
+    ExtendedStats,
 }
 
 impl MetricKind {
@@ -2713,16 +2730,46 @@ impl MetricKind {
             MetricKind::Avg => "avg",
             MetricKind::ValueCount => "value_count",
             MetricKind::Percentiles => "percentiles",
+            MetricKind::Stats => "stats",
+            MetricKind::ExtendedStats => "extended_stats",
         }
     }
 }
 
 /// Body of a metric aggregation (`min`, `max`, `sum`, `avg`,
-/// `value_count`).
+/// `value_count`, `stats`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AggMetric {
     pub field: String,
+}
+
+/// Body of an `extended_stats` aggregation (#706).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggExtendedStats {
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma: Option<f64>,
+}
+
+/// Filters map or list inside a `filters` bucket aggregation (#706).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AggFiltersSpec {
+    Keyed(std::collections::BTreeMap<String, FilterClause>),
+    Anonymous(Vec<FilterClause>),
+}
+
+/// Body of a `filters` bucket aggregation (#706).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggFilters {
+    pub filters: AggFiltersSpec,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_bucket: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_bucket_key: Option<String>,
 }
 
 /// Body of a `percentiles` aggregation.
@@ -2802,8 +2849,11 @@ fn reject_unsupported_percentiles_options(body: &serde_json::Value) -> Result<()
     Ok(())
 }
 
+/// Maximum nesting depth of bucket sub-aggregations (#706).
+pub const MAX_AGG_DEPTH: usize = 4;
+
 /// Aggregation type keys `Aggregation` accepts, as reported in parse errors.
-const AGGREGATION_KEYS: [&str; 13] = [
+const AGGREGATION_KEYS: [&str; 16] = [
     "terms",
     "nested",
     "reverse_nested",
@@ -2811,12 +2861,15 @@ const AGGREGATION_KEYS: [&str; 13] = [
     "composite",
     "histogram",
     "date_histogram",
+    "filters",
     "min",
     "max",
     "sum",
     "avg",
     "value_count",
     "percentiles",
+    "stats",
+    "extended_stats",
 ];
 
 impl Aggregation {
@@ -2833,8 +2886,25 @@ impl Aggregation {
             Aggregation::Percentiles { percentiles } => {
                 Some((MetricKind::Percentiles, &percentiles.field))
             }
+            Aggregation::Stats { stats } => Some((MetricKind::Stats, &stats.field)),
+            Aggregation::ExtendedStats { extended_stats } => {
+                Some((MetricKind::ExtendedStats, &extended_stats.field))
+            }
             _ => None,
         }
+    }
+
+    /// Whether this aggregation produces buckets and can sit under another
+    /// bucket aggregation (#706).
+    pub fn is_bucket(&self) -> bool {
+        matches!(
+            self,
+            Aggregation::Terms { .. }
+                | Aggregation::Histogram { .. }
+                | Aggregation::DateHistogram { .. }
+                | Aggregation::Filters { .. }
+                | Aggregation::Composite { .. }
+        )
     }
 
     /// The type key this aggregation is written under.
@@ -2845,6 +2915,7 @@ impl Aggregation {
             Aggregation::Composite { .. } => "composite",
             Aggregation::Histogram { .. } => "histogram",
             Aggregation::DateHistogram { .. } => "date_histogram",
+            Aggregation::Filters { .. } => "filters",
             Aggregation::Nested { .. } => "nested",
             Aggregation::ReverseNested { .. } => "reverse_nested",
             other => other.metric().map(|(kind, _)| kind.name()).unwrap_or(""),
@@ -2858,30 +2929,36 @@ impl Aggregation {
             | Aggregation::Composite { aggs, .. }
             | Aggregation::Histogram { aggs, .. }
             | Aggregation::DateHistogram { aggs, .. }
+            | Aggregation::Filters { aggs, .. }
             | Aggregation::Nested { aggs, .. } => aggs.as_ref(),
             _ => None,
         }
     }
 
-    /// Checks the parser enforces, repeated for values built in code: only
-    /// metric aggregations may be nested, and only under a bucket
-    /// aggregation.
+    /// Checks the parser enforces, repeated for values built in code.
     pub fn validate(&self, name: &str) -> Result<(), String> {
-        self.validate_in(name, false)
+        self.validate_in(name, false, 1)
     }
 
-    /// Whether `sub` may sit directly under this aggregation: anything
-    /// under `nested`; a metric, `cardinality` or (inside a `nested`)
-    /// `reverse_nested` under a bucket aggregation.
+    /// Whether `sub` may sit directly under this aggregation (#706): anything
+    /// under `nested`; metrics, `cardinality`, nested bucket aggs (`terms`,
+    /// `histogram`, `date_histogram`, `filters`, `composite`) up to
+    /// [`MAX_AGG_DEPTH`], or (inside `nested`) `reverse_nested`.
     fn allows_sub(&self, sub: &Aggregation, in_nested: bool) -> bool {
         matches!(self, Aggregation::Nested { .. })
             || sub.metric().is_some()
+            || sub.is_bucket()
             || matches!(sub, Aggregation::Cardinality { .. })
             || (in_nested && matches!(sub, Aggregation::ReverseNested { .. }))
     }
 
-    fn validate_in(&self, name: &str, in_nested: bool) -> Result<(), String> {
+    fn validate_in(&self, name: &str, in_nested: bool, depth: usize) -> Result<(), String> {
         let in_agg = |e: String| format!("in aggregation `{name}`: {e}");
+        if depth > MAX_AGG_DEPTH {
+            return Err(in_agg(format!(
+                "aggregation nesting depth exceeds maximum of {MAX_AGG_DEPTH}"
+            )));
+        }
         if matches!(self, Aggregation::ReverseNested { .. }) && !in_nested {
             return Err(format!(
                 "`reverse_nested` aggregation `{name}` can only be used inside a `nested` \
@@ -2900,6 +2977,15 @@ impl Aggregation {
                 date_histogram.validate().map_err(in_agg)?
             }
             Aggregation::Percentiles { percentiles } => percentiles.validate().map_err(in_agg)?,
+            Aggregation::ExtendedStats { extended_stats } => {
+                if let Some(sigma) = extended_stats.sigma {
+                    if !sigma.is_finite() || sigma < 0.0 {
+                        return Err(in_agg(
+                            "`sigma` must be a non-negative finite number".into(),
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
         if let Some(subs) = self.sub_aggregations() {
@@ -2907,7 +2993,7 @@ impl Aggregation {
                 if !self.allows_sub(sub, in_nested) {
                     return Err(nested_bucket_error(name, sub_name, sub.type_name()));
                 }
-                sub.validate_in(sub_name, in_nested)?;
+                sub.validate_in(sub_name, in_nested, depth + 1)?;
             }
         }
         Ok(())
@@ -2915,11 +3001,12 @@ impl Aggregation {
 }
 
 /// Aggregation types that produce buckets and so may carry `aggs`.
-const BUCKET_AGGREGATION_KEYS: [&str; 5] = [
+const BUCKET_AGGREGATION_KEYS: [&str; 6] = [
     "terms",
     "composite",
     "histogram",
     "date_histogram",
+    "filters",
     "nested",
 ];
 
@@ -2948,22 +3035,13 @@ fn reject_unsupported_histogram_options(
             "in `histogram` aggregation: `time_zone` applies only to `date_histogram`".into(),
         );
     }
-    if kind == "date_histogram" && obj.contains_key("interval") {
-        return Err(
-            "in `date_histogram` aggregation: `interval` is deprecated in Elasticsearch and not \
-             accepted; use `fixed_interval` (e.g. \"1h\", \"7d\")"
-                .into(),
-        );
-    }
     Ok(())
 }
 
 fn nested_bucket_error(parent: &str, name: &str, kind: &str) -> String {
     format!(
-        "sub-aggregation `{name}` of `{parent}` is a `{kind}` aggregation; only metric \
-         aggregations (min, max, sum, avg, value_count, percentiles, cardinality), and \
-         `reverse_nested` inside a `nested` aggregation, can be nested under a bucket \
-         aggregation; any aggregation can be nested under `nested`"
+        "sub-aggregation `{name}` of `{parent}` is a `{kind}` aggregation, which cannot be \
+         nested directly under `{parent}`"
     )
 }
 
@@ -3044,6 +3122,7 @@ impl<'de> Deserialize<'de> for Aggregation {
                 for (name, sub) in &map {
                     let allowed = key == "nested"
                         || sub.metric().is_some()
+                        || sub.is_bucket()
                         || matches!(
                             sub,
                             Aggregation::Cardinality { .. } | Aggregation::ReverseNested { .. }
@@ -3120,6 +3199,24 @@ impl<'de> Deserialize<'de> for Aggregation {
                     .map_err(|e| D::Error::custom(format!("in `percentiles` aggregation: {e}")))?;
                 Ok(Aggregation::Percentiles { percentiles })
             }
+            "stats" => Ok(Aggregation::Stats {
+                stats: body(&key, inner)?,
+            }),
+            "extended_stats" => {
+                let extended_stats: AggExtendedStats = body(&key, inner)?;
+                if let Some(sigma) = extended_stats.sigma {
+                    if !sigma.is_finite() || sigma < 0.0 {
+                        return Err(D::Error::custom(
+                            "in `extended_stats` aggregation: `sigma` must be a non-negative finite number",
+                        ));
+                    }
+                }
+                Ok(Aggregation::ExtendedStats { extended_stats })
+            }
+            "filters" => Ok(Aggregation::Filters {
+                filters: body(&key, inner)?,
+                aggs: subs,
+            }),
             "histogram" => {
                 reject_unsupported_histogram_options(&key, &inner).map_err(D::Error::custom)?;
                 let histogram: AggHistogram = body(&key, inner)?;
@@ -3144,15 +3241,12 @@ impl<'de> Deserialize<'de> for Aggregation {
             }
             other => {
                 let hint = match other {
-                    "stats"
-                    | "extended_stats"
-                    | "percentile_ranks"
+                    "percentile_ranks"
                     | "auto_date_histogram"
                     | "variable_width_histogram"
                     | "range"
                     | "top_hits"
-                    | "filter"
-                    | "filters" => " (not supported yet)",
+                    | "filter" => " (not supported yet)",
                     "count" => " — use `value_count`, or `total_hits` for the number of matches",
                     "average" | "mean" => " — did you mean `avg`?",
                     "minimum" => " — did you mean `min`?",
@@ -3173,6 +3267,16 @@ pub struct AggTerms {
     pub field: String,
     #[serde(default = "default_agg_size")]
     pub size: usize,
+    /// Minimum document count for a bucket to be returned (#706).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_doc_count: Option<usize>,
+    /// Bucket key for documents missing the field (#706).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    /// Sort order override, e.g. `{"_count": "asc"}`, `{"_key": "desc"}`, or
+    /// `{"avg_latency": "desc"}` (#706).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<serde_json::Value>,
 }
 fn default_agg_size() -> usize {
     10
@@ -6815,14 +6919,8 @@ impl SearchQuery {
                 }
             }
         }
-        // Metric aggregations, and metric sub-aggregations under a bucket
-        // aggregation, read their fields from the filter columns too.
-        let subs = self
-            .aggs
-            .values()
-            .filter_map(Aggregation::sub_aggregations)
-            .flat_map(|subs| subs.values());
-        for agg in self.aggs.values().chain(subs) {
+        // Walk aggregations and arbitrarily nested sub-aggregations recursively (#706).
+        fn collect_agg_fields(agg: &Aggregation, add: &mut impl FnMut(&str)) {
             match agg {
                 Aggregation::Terms { terms, .. } => add(&terms.field),
                 Aggregation::Cardinality { cardinality } => add(&cardinality.field),
@@ -6835,12 +6933,24 @@ impl SearchQuery {
                 }
                 Aggregation::Histogram { histogram, .. } => add(&histogram.field),
                 Aggregation::DateHistogram { date_histogram, .. } => add(&date_histogram.field),
-                // The containers the elements are read from; the
-                // sub-aggregations read the elements, not columns.
+                Aggregation::Filters { filters, .. } => match &filters.filters {
+                    AggFiltersSpec::Keyed(map) => {
+                        for clause in map.values() {
+                            clause.for_each_field(add);
+                        }
+                    }
+                    AggFiltersSpec::Anonymous(list) => {
+                        for clause in list {
+                            clause.for_each_field(add);
+                        }
+                    }
+                },
                 Aggregation::Nested { nested, .. } => {
                     for (container, _) in nested::container_splits(&nested.path) {
                         add(container);
                     }
+                    // Nested sub-aggs read elements inside the container, not top-level columns.
+                    return;
                 }
                 _ => {
                     if let Some((_, field)) = agg.metric() {
@@ -6848,6 +6958,14 @@ impl SearchQuery {
                     }
                 }
             }
+            if let Some(subs) = agg.sub_aggregations() {
+                for sub in subs.values() {
+                    collect_agg_fields(sub, add);
+                }
+            }
+        }
+        for agg in self.aggs.values() {
+            collect_agg_fields(agg, &mut add);
         }
         out
     }
@@ -9001,6 +9119,9 @@ mod aggregation_parsing {
             terms: AggTerms {
                 field: "c".into(),
                 size: 10,
+                min_doc_count: None,
+                missing: None,
+                order: None,
             },
             aggs: Some(
                 [(
@@ -9034,8 +9155,8 @@ mod aggregation_parsing {
     fn unknown_or_misspelled_types_are_rejected_with_the_valid_list() {
         for (json, needle) in [
             (
-                r#"{"stats":{"field":"price"}}"#,
-                "unknown aggregation type `stats`",
+                r#"{"percentile_ranks":{"field":"price","values":[50]}}"#,
+                "unknown aggregation type `percentile_ranks`",
             ),
             (r#"{"average":{"field":"price"}}"#, "did you mean `avg`"),
             (
@@ -9080,11 +9201,15 @@ mod aggregation_parsing {
     }
 
     #[test]
-    fn nested_bucket_aggregations_and_misplaced_aggs_are_rejected() {
-        let err = parse(r#"{"terms":{"field":"a"},"aggs":{"inner":{"terms":{"field":"b"}}}}"#)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("only metric aggregations"), "{err}");
+    fn nested_bucket_aggregations_parse_and_misplaced_aggs_are_rejected() {
+        // Nested bucket sub-aggregations (`date_histogram` -> `terms`, etc.) are supported (#706).
+        let nested =
+            parse(r#"{"date_histogram":{"field":"@timestamp","interval":"1m"},"aggs":{"by_level":{"terms":{"field":"level"}}}}"#)
+                .unwrap();
+        assert!(nested.validate("over_time").is_ok());
+        assert!(parse(r#"{"stats":{"field":"latency"}}"#).is_ok());
+        assert!(parse(r#"{"extended_stats":{"field":"latency","sigma":3}}"#).is_ok());
+        assert!(parse(r#"{"filters":{"filters":{"errs":{"term":{"level":"ERROR"}}}}}"#).is_ok());
         let err = parse(r#"{"min":{"field":"a"},"aggs":{"x":{"max":{"field":"b"}}}}"#)
             .unwrap_err()
             .to_string();
@@ -9100,28 +9225,32 @@ mod aggregation_parsing {
     }
 
     #[test]
-    fn search_query_validate_rejects_nested_buckets_built_in_code() {
+    fn search_query_validate_rejects_excessive_bucket_nesting_depth() {
         let mut query: SearchQuery = serde_json::from_str(r#"{"query_text":""}"#).unwrap();
-        query.aggs.insert(
-            "outer".into(),
-            Aggregation::Terms {
-                terms: AggTerms {
-                    field: "a".into(),
-                    size: 10,
-                },
-                aggs: Some(HashMap::from([(
-                    "inner".into(),
-                    Aggregation::Terms {
-                        terms: AggTerms {
-                            field: "b".into(),
-                            size: 10,
-                        },
-                        aggs: None,
-                    },
-                )])),
+        let make_terms = |field: &str, child: Option<Aggregation>| Aggregation::Terms {
+            terms: AggTerms {
+                field: field.into(),
+                size: 10,
+                min_doc_count: None,
+                missing: None,
+                order: None,
             },
+            aggs: child.map(|c| HashMap::from([("sub".into(), c)])),
+        };
+        // Depth 5 exceeds MAX_AGG_DEPTH (4).
+        let deep = make_terms(
+            "l1",
+            Some(make_terms(
+                "l2",
+                Some(make_terms(
+                    "l3",
+                    Some(make_terms("l4", Some(make_terms("l5", None)))),
+                )),
+            )),
         );
-        assert!(query.validate().is_err());
+        query.aggs.insert("outer".into(), deep);
+        let err = query.validate().unwrap_err().to_string();
+        assert!(err.contains("nesting depth"), "{err}");
     }
 
     #[test]
@@ -9151,12 +9280,16 @@ mod aggregation_parsing {
         .unwrap();
         assert_eq!(agg.type_name(), "date_histogram");
         assert!(agg.sub_aggregations().unwrap().contains_key("total"));
-        let err = parse(
+        let nested = parse(
             r#"{"histogram":{"field":"b","interval":1},"aggs":{"x":{"histogram":{"field":"b","interval":1}}}}"#,
         )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("only metric aggregations"), "{err}");
+        .unwrap();
+        assert_eq!(nested.type_name(), "histogram");
+        assert!(nested.sub_aggregations().unwrap().contains_key("x"));
+        let err = parse(r#"{"sum":{"field":"b"},"aggs":{"x":{"sum":{"field":"b"}}}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bucket aggregations"), "{err}");
     }
 
     #[test]
@@ -9228,8 +9361,8 @@ mod aggregation_parsing {
                 "needs `fixed_interval`",
             ),
             (
-                r#"{"date_histogram":{"field":"t","interval":"1h"}}"#,
-                "use `fixed_interval`",
+                r#"{"date_histogram":{"field":"t","interval":"1 banana"}}"#,
+                "invalid `fixed_interval` \"1 banana\"",
             ),
             (
                 r#"{"date_histogram":{"field":"t","fixed_interval":"1h","time_zone":"Europe/Atlantis"}}"#,

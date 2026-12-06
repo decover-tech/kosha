@@ -8,7 +8,9 @@ use serde_json::{json, Map, Value};
 use crate::AppState;
 use crate::{handle_search_post_with_ns, response_body_json};
 use kosha_opensearch::mapping::{mapping_rules, rewrite_fields};
-use kosha_opensearch::search::{translate_search, Context, TopHits};
+use kosha_opensearch::search::{
+    translate_search, Context, TopHits, TopHitsParentKind, TOP_HITS_FETCH_BUDGET,
+};
 use kosha_opensearch::{response::build_search_response, Unsupported};
 
 /// Path prefix of the OpenSearch-shaped API. Root-level ES/OS paths (without
@@ -40,7 +42,7 @@ const RESERVED_ROOT_SEGMENTS: &[&str] = &[
 
 /// The routes this module serves, for `authz`'s dispatch tests.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const ROUTES: [(&str, &str); 35] = [
+pub(crate) const ROUTES: [(&str, &str); 47] = [
     ("GET", "/opensearch"),
     ("GET", "/opensearch/_cluster/health"),
     ("GET", "/opensearch/docs/_search"),
@@ -49,6 +51,8 @@ pub(crate) const ROUTES: [(&str, &str); 35] = [
     ("POST", "/opensearch/docs/_count"),
     ("POST", "/opensearch/docs/_msearch"),
     ("GET", "/opensearch/docs/_msearch"),
+    ("POST", "/opensearch/_msearch"),
+    ("GET", "/opensearch/_msearch"),
     ("POST", "/opensearch/docs/_doc"),
     ("PUT", "/opensearch/docs/_doc/d1"),
     ("POST", "/opensearch/docs/_doc/d1"),
@@ -77,6 +81,17 @@ pub(crate) const ROUTES: [(&str, &str); 35] = [
     ("GET", "/_index_template/logs"),
     ("HEAD", "/_index_template/logs"),
     ("DELETE", "/_index_template/logs"),
+    // Grafana discovery & multi-search routes (#706).
+    ("POST", "/_msearch"),
+    ("GET", "/_msearch"),
+    ("GET", "/_mapping"),
+    ("GET", "/_mappings"),
+    ("GET", "/docs/_mappings"),
+    ("GET", "/_field_caps"),
+    ("POST", "/_field_caps"),
+    ("GET", "/docs/_field_caps"),
+    ("GET", "/_cat/indices"),
+    ("GET", "/_cat/indices/docs"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +144,10 @@ pub(crate) enum Op {
     HeadTemplate,
     /// `DELETE /_index_template/{name}`, `/_template/{name}`, `/_component_template/{name}`.
     DeleteTemplate,
+    /// `GET|POST /_field_caps` and `GET|POST /{index}/_field_caps` (#706).
+    FieldCaps,
+    /// `GET /_cat/indices[/{index}]` (#706).
+    CatIndices,
 }
 
 impl Op {
@@ -209,6 +228,13 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
         // Cluster health (#705): `/_cluster/health[/{index}]` and `/opensearch/_cluster/health[/{index}]`.
         ("GET", ["_cluster", "health"]) => return root(Op::ClusterHealth),
         ("GET", ["_cluster", "health", _index]) => return root(Op::ClusterHealth),
+        // Index discovery (#706): `/_cat/indices[/{index}]`.
+        ("GET", ["_cat", "indices"]) => return root(Op::CatIndices),
+        ("GET", ["_cat", "indices", index])
+            if !index.is_empty() && !index.starts_with('_') && !index.contains(['*', ',']) =>
+        {
+            return Some((Op::CatIndices, crate::path_decode(index), None));
+        }
         // Index / legacy / component template stubs (#705) for Logstash, Fluent Bit, Vector.
         (
             "PUT" | "POST",
@@ -282,7 +308,7 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
     let op = match (method, action, id.is_some()) {
         ("GET" | "POST", "_search", false) if !root => Op::Search,
         ("GET" | "POST", "_count", false) if !root => Op::Count,
-        ("GET" | "POST", "_msearch", false) if !root => Op::Msearch,
+        ("GET" | "POST", "_msearch", false) => Op::Msearch,
         ("POST", "_doc", false) if !root => Op::IndexDoc,
         ("PUT" | "POST", "_doc", true) => Op::IndexDoc,
         ("GET", "_doc", true) => Op::GetDoc,
@@ -297,8 +323,9 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
         ("HEAD", "", false) if !root => Op::IndexExists,
         ("GET", "", false) if !root => Op::GetIndex,
         ("DELETE", "", false) if !root => Op::DeleteIndex,
-        ("GET", "_mapping", false) if !root => Op::GetMapping,
+        ("GET", "_mapping" | "_mappings", false) => Op::GetMapping,
         ("PUT" | "POST", "_mapping", false) if !root => Op::PutMapping,
+        ("GET" | "POST", "_field_caps", false) => Op::FieldCaps,
         ("GET", "_settings", false) if !root => Op::GetSettings,
         ("PUT", "_settings", false) if !root => Op::PutSettings,
         ("GET" | "POST", "_flush", false) => Op::Flush,
@@ -429,6 +456,13 @@ pub(crate) fn route(
             404
         }),
         Op::DeleteTemplate => done(delete_template(tenant, &id)),
+        Op::FieldCaps => done(
+            body_json(body).and_then(|b| indices::field_caps(&index, &b, &params, tenant, state)),
+        ),
+        Op::CatIndices => match indices::cat_indices(&index, &params, tenant, state) {
+            Ok((status, text, content_type)) => respond_raw(status, &text, content_type),
+            Err(e) => error_response(&e),
+        },
     })
 }
 
@@ -605,7 +639,10 @@ fn head(status: u16) -> String {
 }
 
 fn respond(status: u16, body: &Value) -> String {
-    let text = body.to_string();
+    respond_raw(status, &body.to_string(), "application/json")
+}
+
+fn respond_raw(status: u16, text: &str, content_type: &str) -> String {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -618,7 +655,7 @@ fn respond(status: u16, body: &Value) -> String {
         _ => "Error",
     };
     format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\ncontent-type: application/json\r\n\r\n{text}",
+        "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\ncontent-type: {content_type}\r\n\r\n{text}",
         text.len()
     )
 }
@@ -878,16 +915,84 @@ fn run_top_hits(
                 let hits = one_top_hits(index, base, &th.spec, None, matching, tenant, state)?;
                 response["aggregations"][&th.name] = hits;
             }
-            Some((parent, field)) => {
-                let keys: Vec<Value> = response["aggregations"][parent]["buckets"]
+            Some(parent) => {
+                let buckets: Vec<Value> = response["aggregations"][&parent.name]["buckets"]
                     .as_array()
-                    .map(|b| b.iter().map(|b| b["key"].clone()).collect())
+                    .cloned()
                     .unwrap_or_default();
-                for (i, key) in keys.into_iter().enumerate() {
-                    let term = json!({"term": {field.clone(): key}});
-                    let hits =
-                        one_top_hits(index, base, &th.spec, Some(term), matching, tenant, state)?;
-                    response["aggregations"][parent]["buckets"][i][&th.name] = hits;
+                let from = th.spec.get("from").and_then(Value::as_i64).unwrap_or(0);
+                let size = th.spec.get("size").and_then(Value::as_i64).unwrap_or(3);
+                let docs = (buckets.len() as i64).saturating_mul(from.saturating_add(size));
+                if docs > TOP_HITS_FETCH_BUDGET {
+                    return Err(Unsupported::new(format!(
+                        "top_hits '{}' under '{}': {docs} documents exceeds the fetch budget of {TOP_HITS_FETCH_BUDGET}",
+                        th.name, parent.name
+                    ))
+                    .into());
+                }
+                let date_plan = match &parent.kind {
+                    TopHitsParentKind::DateHistogram { spec } => {
+                        serde_json::from_value::<kosha_core::histogram::AggDateHistogram>(
+                            Value::Object(spec.clone()),
+                        )
+                        .ok()
+                        .and_then(|dh| dh.plan().ok())
+                    }
+                    _ => None,
+                };
+                for (i, bucket) in buckets.iter().enumerate() {
+                    let key = &bucket["key"];
+                    let narrowed = match &parent.kind {
+                        TopHitsParentKind::Terms => json!({"term": {parent.field.clone(): key}}),
+                        TopHitsParentKind::Histogram { interval } => {
+                            let Some(start) = key.as_f64() else {
+                                continue;
+                            };
+                            json!({"range": {parent.field.clone(): {
+                                "gte": start.to_string(),
+                                "lt": (start + interval).to_string(),
+                            }}})
+                        }
+                        TopHitsParentKind::DateHistogram { .. } => {
+                            let Some(start_ms) = key.as_i64() else {
+                                continue;
+                            };
+                            let next_ms = date_plan
+                                .as_ref()
+                                .and_then(|plan| {
+                                    let idx = plan.bucket(start_ms)?;
+                                    let stride = plan.index_stride() as i64;
+                                    // Step until we find the next bucket key strictly after start_ms.
+                                    (1..=4).find_map(|step| {
+                                        let k = plan.key(idx + step * stride)?;
+                                        (k > start_ms).then_some(k)
+                                    })
+                                })
+                                .or_else(|| buckets.get(i + 1).and_then(|b| b["key"].as_i64()));
+                            let start_str = kosha_core::datetime::format_epoch_millis(start_ms);
+                            let mut range = Map::new();
+                            range.insert("gte".into(), Value::String(start_str));
+                            if let Some(end_ms) = next_ms {
+                                range.insert(
+                                    "lt".into(),
+                                    Value::String(kosha_core::datetime::format_epoch_millis(
+                                        end_ms,
+                                    )),
+                                );
+                            }
+                            json!({"range": {parent.field.clone(): Value::Object(range)}})
+                        }
+                    };
+                    let hits = one_top_hits(
+                        index,
+                        base,
+                        &th.spec,
+                        Some(narrowed),
+                        matching,
+                        tenant,
+                        state,
+                    )?;
+                    response["aggregations"][&parent.name]["buckets"][i][&th.name] = hits;
                 }
             }
         }
@@ -955,6 +1060,9 @@ fn count(
 
 /// `_msearch`: NDJSON header / body pairs, answered in order; a failing
 /// search is an error item, not a failed request.
+///
+/// Supports both index-scoped `/{index}/_msearch` and cluster-level
+/// `/_msearch` (as Grafana sends, naming `"index"` per NDJSON header, #706).
 fn msearch(index: &str, body: &[u8], tenant: &str, state: &AppState) -> Value {
     let started = std::time::Instant::now();
     let text = String::from_utf8_lossy(body);
@@ -962,17 +1070,53 @@ fn msearch(index: &str, body: &[u8], tenant: &str, state: &AppState) -> Value {
     let mut responses = Vec::new();
     for pair in lines.chunks(2) {
         let item = (|| -> Result<Value, OsError> {
-            let header = body_json(pair[0].as_bytes())?;
+            let mut header = body_json(pair[0].as_bytes())?;
             let search_body = body_json(pair.get(1).copied().unwrap_or("{}").as_bytes())?;
-            let target = match header.get("index") {
-                None => index.to_string(),
-                Some(Value::String(i)) if i == index => i.clone(),
+            let header_index = match header.remove("index") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s),
+                Some(Value::Array(arr)) if arr.len() == 1 => arr[0].as_str().map(str::to_string),
                 Some(other) => {
                     return Err(bad_request(format!(
-                        "_msearch on /{index} cannot search index {other}"
+                        "_msearch header index must be a string, got {other}"
                     )))
                 }
             };
+            let target = if index.is_empty() {
+                let Some(idx) = header_index else {
+                    return Err(bad_request(
+                        "_msearch requires an index in the header or URL",
+                    ));
+                };
+                crate::opensearch_docs::check_index(&idx, tenant, state)?;
+                idx
+            } else {
+                match header_index {
+                    None => index.to_string(),
+                    Some(i) if i == index => i,
+                    Some(other) => {
+                        return Err(bad_request(format!(
+                            "_msearch on /{index} cannot search index \"{other}\""
+                        )))
+                    }
+                }
+            };
+            // Drop benign ES/Grafana per-item header directives before passing
+            // remaining params into `search()`.
+            for ignored in [
+                "ignore_unavailable",
+                "allow_no_indices",
+                "expand_wildcards",
+                "search_type",
+                "preference",
+                "routing",
+                "ccs_minimize_roundtrips",
+                "max_concurrent_shard_requests",
+                "rest_total_hits_as_int",
+                "typed_keys",
+            ] {
+                header.remove(ignored);
+            }
             let mut v = search(&target, &search_body, &header, tenant, state)?;
             v["status"] = json!(200);
             Ok(v)
@@ -1277,5 +1421,272 @@ mod tests {
         )
         .unwrap()
         .starts_with("HTTP/1.1 404 Not Found"));
+    }
+
+    #[test]
+    fn grafana_discovery_msearch_lucene_and_nested_aggs_end_to_end() {
+        let state = crate::tests::test_state();
+        // Ingest realistic schemaless logs into `app-logs` and a second index `secret-logs`.
+        let ndjson = concat!(
+            "{\"index\":{\"_index\":\"app-logs\",\"_id\":\"1\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T10:00:10.000Z\",\"service\":\"api\",\"level\":\"error\",\"status\":500,\"latency_ms\":400,\"message\":\"db connection timeout\",\"trace_id\":\"t1\"}\n",
+            "{\"index\":{\"_index\":\"app-logs\",\"_id\":\"2\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T10:00:40.000Z\",\"service\":\"api\",\"level\":\"error\",\"status\":503,\"latency_ms\":600,\"message\":\"upstream unavailable\",\"trace_id\":\"t2\"}\n",
+            "{\"index\":{\"_index\":\"app-logs\",\"_id\":\"3\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T10:00:50.000Z\",\"service\":\"web\",\"level\":\"info\",\"status\":200,\"latency_ms\":20,\"message\":\"ok request\"}\n",
+            "{\"index\":{\"_index\":\"app-logs\",\"_id\":\"4\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T10:01:15.000Z\",\"service\":\"web\",\"level\":\"warn\",\"status\":429,\"latency_ms\":100,\"message\":\"rate limited\",\"trace_id\":\"t3\"}\n",
+            "{\"index\":{\"_index\":\"app-logs\",\"_id\":\"5\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T10:01:45.000Z\",\"service\":\"api\",\"level\":\"info\",\"status\":200,\"latency_ms\":30,\"message\":\"ok health\"}\n",
+            "{\"index\":{\"_index\":\"secret-logs\",\"_id\":\"s1\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T10:00:10.000Z\",\"service\":\"vault\",\"level\":\"info\",\"status\":200,\"message\":\"classified\"}\n",
+        );
+        let bulk = route(
+            "POST /_bulk?refresh=true HTTP/1.1",
+            ndjson.as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(bulk.starts_with("HTTP/1.1 200 OK"), "{bulk}");
+        assert_eq!(crate::response_body_json(&bulk)["errors"], json!(false));
+
+        // 1. Inferred `_mapping` & `_mappings` expose `@timestamp` as `date` even without explicit schema.
+        let mapping_resp = route("GET /app-logs/_mapping HTTP/1.1", b"", "dev", &state).unwrap();
+        assert!(
+            mapping_resp.starts_with("HTTP/1.1 200 OK"),
+            "{mapping_resp}"
+        );
+        let props = &crate::response_body_json(&mapping_resp)["app-logs"]["mappings"]["properties"];
+        assert_eq!(props["@timestamp"]["type"], json!("date"), "{props}");
+        assert_eq!(props["status"]["type"], json!("double"), "{props}");
+        assert_eq!(props["latency_ms"]["type"], json!("double"), "{props}");
+        assert!(props.get("service").is_some(), "{props}");
+
+        // 2. `_field_caps` filters by glob pattern and reports searchable/aggregatable flags.
+        let caps_resp = route(
+            "GET /app-logs/_field_caps?fields=@timestamp,lat*,service HTTP/1.1",
+            b"",
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(caps_resp.starts_with("HTTP/1.1 200 OK"), "{caps_resp}");
+        let caps = crate::response_body_json(&caps_resp);
+        assert_eq!(caps["indices"], json!(["app-logs"]));
+        assert_eq!(
+            caps["fields"]["@timestamp"]["date"]["aggregatable"],
+            json!(true)
+        );
+        assert_eq!(
+            caps["fields"]["latency_ms"]["double"]["aggregatable"],
+            json!(true)
+        );
+        assert!(caps["fields"].get("status").is_none());
+
+        // 3. `_cat/indices` returns JSON array and aligned plain text.
+        let cat_json = route("GET /_cat/indices?format=json HTTP/1.1", b"", "dev", &state).unwrap();
+        assert!(cat_json.starts_with("HTTP/1.1 200 OK"), "{cat_json}");
+        let rows = crate::response_body_json(&cat_json);
+        let arr = rows.as_array().unwrap();
+        let app_row = arr.iter().find(|r| r["index"] == "app-logs").unwrap();
+        assert_eq!(app_row["docs.count"], json!("5"));
+        let cat_text = route("GET /_cat/indices?v HTTP/1.1", b"", "dev", &state).unwrap();
+        assert!(cat_text.contains("content-type: text/plain"), "{cat_text}");
+        assert!(cat_text.contains("app-logs"), "{cat_text}");
+
+        // 4. Grafana cluster-level `POST /_msearch` combining:
+        //    - Panel 1: Logs panel (`epoch_millis` range + Lucene `query_string` + `adjust_pure_negative` + `docvalue_fields`)
+        //    - Panel 2: Logs Volume (`date_histogram` with legacy `interval: "1m"` -> nested `terms` on `level` -> nested `avg` on `latency_ms`)
+        //    - Panel 3: Metrics (`stats`, `extended_stats`, `cardinality`, `filters`, `terms` with `missing`/`min_doc_count`/`order`, `date_histogram` -> `top_hits`)
+        let t_start = kosha_core::datetime::parse_epoch_millis("2026-12-01T10:00:00.000Z").unwrap();
+        let t_end = kosha_core::datetime::parse_epoch_millis("2026-12-01T10:02:00.000Z").unwrap();
+        let q1 = json!({
+            "size": 10,
+            "query": {
+                "bool": {
+                    "adjust_pure_negative": true,
+                    "filter": [
+                        {"range": {"@timestamp": {"gte": t_start, "lte": t_end, "format": "epoch_millis"}}},
+                        {"query_string": {"analyze_wildcard": true, "query": "level:error AND status:[500 TO 599]"}}
+                    ]
+                }
+            },
+            "docvalue_fields": [{"field": "@timestamp", "format": "date_time"}],
+            "sort": [{"@timestamp": {"order": "desc"}}]
+        });
+        let q2 = json!({
+            "size": 0,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"range": {"@timestamp": {"gte": t_start, "lte": t_end, "format": "epoch_millis"}}},
+                        {"query_string": {"analyze_wildcard": true, "query": "*"}}
+                    ]
+                }
+            },
+            "aggs": {
+                "logs_volume": {
+                    "date_histogram": {"field": "@timestamp", "interval": "1m", "min_doc_count": 1},
+                    "aggs": {
+                        "by_level": {
+                            "terms": {"field": "level", "size": 10},
+                            "aggs": {
+                                "avg_lat": {"avg": {"field": "latency_ms"}}
+                            }
+                        },
+                        "sample": {
+                            "top_hits": {"size": 1, "sort": [{"latency_ms": {"order": "desc"}}]}
+                        }
+                    }
+                }
+            }
+        });
+        let q3 = json!({
+            "size": 0,
+            "aggs": {
+                "lat_stats": {"stats": {"field": "latency_ms"}},
+                "lat_ext": {"extended_stats": {"field": "latency_ms", "sigma": 2.0}},
+                "uniq_svc": {"cardinality": {"field": "service"}},
+                "by_sev": {
+                    "filters": {
+                        "other_bucket": true,
+                        "other_bucket_key": "other",
+                        "filters": {
+                            "errors": {"query_string": {"query": "level:error"}},
+                            "slow": {"range": {"latency_ms": {"gte": 100}}}
+                        }
+                    }
+                },
+                "by_svc": {
+                    "terms": {
+                        "field": "service",
+                        "size": 10,
+                        "min_doc_count": 2,
+                        "order": {"avg_lat": "desc"}
+                    },
+                    "aggs": {
+                        "avg_lat": {"avg": {"field": "latency_ms"}}
+                    }
+                },
+                "traces": {
+                    "terms": {"field": "trace_id", "missing": "no-trace", "size": 10}
+                }
+            }
+        });
+        let msearch_body = format!(
+            "{{\"index\":\"app-logs\",\"ignore_unavailable\":true,\"search_type\":\"query_then_fetch\"}}\n{q1}\n\
+             {{\"index\":\"app-logs\"}}\n{q2}\n\
+             {{\"index\":\"app-logs\"}}\n{q3}\n"
+        );
+        let ms_resp = route(
+            "POST /_msearch HTTP/1.1",
+            msearch_body.as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(ms_resp.starts_with("HTTP/1.1 200 OK"), "{ms_resp}");
+        let ms = crate::response_body_json(&ms_resp);
+        let responses = ms["responses"].as_array().unwrap();
+        assert_eq!(responses.len(), 3, "{ms}");
+
+        // Panel 1 assertions: only the two 5xx error logs match, newest first.
+        assert_eq!(responses[0]["status"], json!(200), "{}", responses[0]);
+        let hits = responses[0]["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{}", responses[0]);
+        assert_eq!(hits[0]["_id"], json!("2"));
+        assert_eq!(hits[1]["_id"], json!("1"));
+
+        // Panel 2 assertions: 2 one-minute buckets, nested `by_level` + `avg_lat`, plus `top_hits` sample.
+        assert_eq!(responses[1]["status"], json!(200), "{}", responses[1]);
+        let vol_buckets = responses[1]["aggregations"]["logs_volume"]["buckets"]
+            .as_array()
+            .unwrap();
+        assert_eq!(vol_buckets.len(), 2, "{}", responses[1]);
+        assert_eq!(vol_buckets[0]["doc_count"], json!(3));
+        assert_eq!(vol_buckets[1]["doc_count"], json!(2));
+        let min0_levels = vol_buckets[0]["by_level"]["buckets"].as_array().unwrap();
+        let err_bucket = min0_levels.iter().find(|b| b["key"] == "error").unwrap();
+        assert_eq!(err_bucket["doc_count"], json!(2));
+        assert_eq!(err_bucket["avg_lat"]["value"], json!(500.0));
+        // `top_hits` under `date_histogram` picked doc 2 (latency 600) in minute 0 and doc 4 (latency 100) in minute 1.
+        assert_eq!(
+            vol_buckets[0]["sample"]["hits"]["hits"][0]["_id"],
+            json!("2"),
+            "{}",
+            vol_buckets[0]
+        );
+        assert_eq!(
+            vol_buckets[1]["sample"]["hits"]["hits"][0]["_id"],
+            json!("4"),
+            "{}",
+            vol_buckets[1]
+        );
+
+        // Panel 3 assertions: stats, extended_stats, cardinality, filters, terms(order/min_doc_count/missing).
+        assert_eq!(responses[2]["status"], json!(200), "{}", responses[2]);
+        let aggs = &responses[2]["aggregations"];
+        assert_eq!(aggs["lat_stats"]["count"], json!(5));
+        assert_eq!(aggs["lat_stats"]["min"], json!(20.0));
+        assert_eq!(aggs["lat_stats"]["max"], json!(600.0));
+        assert_eq!(aggs["lat_stats"]["sum"], json!(1150.0));
+        assert_eq!(aggs["lat_stats"]["avg"], json!(230.0));
+        assert_eq!(aggs["lat_ext"]["count"], json!(5));
+        assert!(aggs["lat_ext"]["std_deviation"].as_f64().unwrap() > 200.0);
+        assert!(aggs["lat_ext"]["std_deviation_bounds"]["upper"].is_number());
+        assert_eq!(aggs["uniq_svc"]["value"], json!(2));
+        assert_eq!(aggs["by_sev"]["buckets"]["errors"]["doc_count"], json!(2));
+        assert_eq!(aggs["by_sev"]["buckets"]["slow"]["doc_count"], json!(3));
+        assert_eq!(aggs["by_sev"]["buckets"]["other"]["doc_count"], json!(2));
+        // `by_svc` ordered by `avg_lat desc`: api (avg 343.33) before web (avg 60).
+        let svc_buckets = aggs["by_svc"]["buckets"].as_array().unwrap();
+        assert_eq!(svc_buckets[0]["key"], json!("api"));
+        assert_eq!(svc_buckets[1]["key"], json!("web"));
+        // `traces` fills missing `trace_id` (docs 3 & 5) into `"no-trace"` bucket.
+        let trace_buckets = aggs["traces"]["buckets"].as_array().unwrap();
+        let missing_bucket = trace_buckets
+            .iter()
+            .find(|b| b["key"] == "no-trace")
+            .unwrap();
+        assert_eq!(missing_bucket["doc_count"], json!(2));
+
+        // 5. Namespace-restricted key cannot access `secret-logs` through `/_msearch`, `/_mapping`, `/_field_caps`, or `/_cat/indices`.
+        let restricted = crate::auth::Principal {
+            tenant: "dev".into(),
+            scopes: kosha_control::Scopes::of(&[kosha_control::Scope::Read]),
+            namespaces: Some(vec!["app-logs".into()].into()),
+            expires_at: None,
+            key_id: Some("k-grafana".into()),
+        };
+        crate::authz::with_principal(Some(restricted), || {
+            let m = crate::response_body_json(
+                &route("GET /_mapping HTTP/1.1", b"", "dev", &state).unwrap(),
+            );
+            assert!(m.get("app-logs").is_some());
+            assert!(m.get("secret-logs").is_none());
+
+            let c = crate::response_body_json(
+                &route("GET /_cat/indices?format=json HTTP/1.1", b"", "dev", &state).unwrap(),
+            );
+            assert_eq!(c.as_array().unwrap().len(), 1);
+            assert_eq!(c[0]["index"], json!("app-logs"));
+
+            let fc = crate::response_body_json(
+                &route("GET /_field_caps?fields=* HTTP/1.1", b"", "dev", &state).unwrap(),
+            );
+            assert_eq!(fc["indices"], json!(["app-logs"]));
+
+            let forbidden = crate::response_body_json(
+                &route(
+                    "POST /_msearch HTTP/1.1",
+                    b"{\"index\":\"secret-logs\"}\n{}\n",
+                    "dev",
+                    &state,
+                )
+                .unwrap(),
+            );
+            assert_eq!(forbidden["responses"][0]["status"], json!(403));
+        });
     }
 }
