@@ -530,6 +530,7 @@ impl AppState {
                         })
                         .map_err(|e| crate::server_error("shard branch deletion failed", &e))?;
                     self.forget_namespace_caches(&shard_ns);
+                    self.writer_leases.forget(&shard_ns);
                     self.purge_deleted_from_memory(&shard_ns.0);
                     shard_reclaimed.absorb(shard_outcome);
                 }
@@ -613,6 +614,8 @@ impl AppState {
         // Parsed segments, corpus statistics and ceilings go now on this
         // pod (#347); other pods purge theirs from the record.
         self.forget_namespace_caches(ns);
+        // The delete revoked its lease (`ControlStore::delete_namespace`).
+        self.writer_leases.forget(ns);
         self.purge_deleted_from_memory(&ns.0);
         if let Some(e) = self.erase_exports_for(&record, || self.delete_namespace_exports(ns)) {
             reclaimed.errors.push(format!("exports: {e}"));

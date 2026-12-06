@@ -997,3 +997,259 @@ fn postgres_records_namespace_and_tenant_deletions() {
     assert_eq!(store.delete_api_keys(&tenant).unwrap(), 0);
     store.delete_api_keys(&other_tenant).unwrap();
 }
+
+/// A delete and a rename of one namespace, both queued behind a third
+/// transaction holding its manifest row: each takes the lease row before
+/// the manifest row (#886), so one waits for the other instead of the two
+/// deadlocking (rename took manifest -> lease, delete lease -> manifest).
+#[test]
+#[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
+fn postgres_delete_and_rename_of_one_namespace_never_deadlock() {
+    use kosha_control::NamespaceRename;
+    let url = std::env::var("KOSHA_TEST_DATABASE_URL").expect("set a dedicated test database URL");
+    let mut store = PgStore::new(&url).unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let (x, y) = (
+        NamespaceId(format!("dlx{suffix}")),
+        NamespaceId(format!("dly{suffix}")),
+    );
+    store.create_namespace(x.clone()).unwrap();
+    let token = store
+        .acquire_writer_lease(&x, "pod-a", Duration::from_secs(60))
+        .unwrap()
+        .unwrap();
+    store
+        .compare_and_swap_manifest_fenced(&x, 0, candidate("s1", 1), Some(token))
+        .unwrap();
+    let version = store.manifest_version(&x).unwrap().unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pool = rt.block_on(sqlx::PgPool::connect(&url)).unwrap();
+    // Opened (and migrated) before the race: a migration waits on the
+    // rename's open transaction.
+    let (rename_store, other_store) = (PgStore::new(&url).unwrap(), PgStore::new(&url).unwrap());
+    let blocker = rt.block_on(async {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM kosha.manifests WHERE namespace_id = $1 FOR UPDATE")
+            .bind(&x.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    });
+    let rename = {
+        let (mut store, x, y) = (rename_store, x.clone(), y.clone());
+        std::thread::spawn(move || store.rename_namespace(&x, &y, version))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let delete = {
+        let (mut store, x) = (other_store, x.clone());
+        std::thread::spawn(move || store.delete_namespace(&x, 0))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    rt.block_on(blocker.rollback()).unwrap();
+    let renamed = rename.join().unwrap();
+    let deleted = delete.join().unwrap();
+    let outcome = format!(
+        "rename: {:?}; delete: {:?}",
+        renamed.as_ref().map(|_| "ok"),
+        deleted.as_ref().map(|_| "ok")
+    );
+    assert!(!outcome.contains("deadlock"), "{outcome}");
+    assert!(renamed.is_ok(), "{outcome}");
+    assert!(
+        matches!(deleted, Err(KoshaError::NamespaceNotFound(_))),
+        "{outcome}"
+    );
+}
+
+/// Deadlocks the server detected in this database so far. Statistics are
+/// flushed asynchronously: wait for the flush before reading.
+fn deadlocks(rt: &tokio::runtime::Runtime, pool: &sqlx::PgPool) -> i64 {
+    std::thread::sleep(Duration::from_millis(1500));
+    rt.block_on(async {
+        sqlx::query("SELECT pg_stat_clear_snapshot()")
+            .execute(pool)
+            .await
+            .unwrap();
+        let (n,): (i64,) = sqlx::query_as(
+            "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        n
+    })
+}
+
+/// Hold `id`'s `retired_namespaces` row in a transaction of its own: a
+/// rename of `id` stops there, after inserting its target's rows.
+fn hold_retired_row(
+    rt: &tokio::runtime::Runtime,
+    pool: &sqlx::PgPool,
+    id: &NamespaceId,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    rt.block_on(async {
+        let mut tx = pool.begin().await.unwrap();
+        let held = sqlx::query("SELECT 1 FROM kosha.retired_namespaces WHERE id = $1 FOR UPDATE")
+            .bind(&id.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(held.rows_affected(), 1);
+        tx
+    })
+}
+
+/// A rename onto a deleted name (whose lease row stays, #886) racing a
+/// fenced CAS that creates the same name: both take the target's lease row
+/// before its namespace row, so neither waits on the other in a cycle. The
+/// CAS retries a deadlock on its own, so the server's deadlock count is
+/// what is checked.
+#[test]
+#[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
+fn postgres_rename_onto_a_name_a_fenced_cas_is_creating_never_deadlocks() {
+    use kosha_control::NamespaceRename;
+    let url = std::env::var("KOSHA_TEST_DATABASE_URL").expect("set a dedicated test database URL");
+    let mut store = PgStore::new(&url).unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let (x, y) = (
+        NamespaceId(format!("tox{suffix}")),
+        NamespaceId(format!("toy{suffix}")),
+    );
+    let ttl = Duration::from_secs(60);
+    // `x` has a retired row (deleted once) and a lease; `y` was deleted and
+    // keeps its (revoked) lease row.
+    store.create_namespace(x.clone()).unwrap();
+    store.delete_namespace(&x, 0).unwrap();
+    store.create_namespace(x.clone()).unwrap();
+    store
+        .acquire_writer_lease(&x, "pod-a", ttl)
+        .unwrap()
+        .unwrap();
+    let version = store.manifest_version(&x).unwrap().unwrap();
+    store.create_namespace(y.clone()).unwrap();
+    store
+        .acquire_writer_lease(&y, "pod-y", ttl)
+        .unwrap()
+        .unwrap();
+    store.delete_namespace(&y, 0).unwrap();
+    let token_b = store
+        .acquire_writer_lease(&y, "pod-b", ttl)
+        .unwrap()
+        .unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pool = rt.block_on(sqlx::PgPool::connect(&url)).unwrap();
+    // Opened (and migrated) before the race: a migration waits on the
+    // rename's open transaction.
+    let (rename_store, other_store) = (PgStore::new(&url).unwrap(), PgStore::new(&url).unwrap());
+    let before = deadlocks(&rt, &pool);
+    let blocker = hold_retired_row(&rt, &pool, &x);
+    let rename = {
+        let (mut store, x, y) = (rename_store, x.clone(), y.clone());
+        std::thread::spawn(move || store.rename_namespace(&x, &y, version))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let cas = {
+        let (mut store, y) = (other_store, y.clone());
+        std::thread::spawn(move || {
+            store.compare_and_swap_manifest_fenced(&y, 0, candidate("y1", 1), Some(token_b))
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    rt.block_on(blocker.rollback()).unwrap();
+    let renamed = rename.join().unwrap();
+    let created = cas.join().unwrap();
+    let outcome = format!(
+        "rename: {:?}; cas: {created:?}",
+        renamed.as_ref().map(|_| "ok")
+    );
+    assert_eq!(
+        deadlocks(&rt, &pool),
+        before,
+        "deadlock detected: {outcome}"
+    );
+    assert!(!outcome.contains("deadlock"), "{outcome}");
+}
+
+/// `rename_sharded_root` takes each source's lease row before its
+/// manifest row, as a delete does: the two never deadlock.
+#[test]
+#[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
+fn postgres_delete_and_sharded_rename_of_one_shard_never_deadlock() {
+    use kosha_control::NamespaceRename;
+    let url = std::env::var("KOSHA_TEST_DATABASE_URL").expect("set a dedicated test database URL");
+    let mut store = PgStore::new(&url).unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let (from_root, to_root) = (
+        NamespaceId(format!("shx{suffix}")),
+        NamespaceId(format!("shy{suffix}")),
+    );
+    let shard = NamespaceId(format!("{}/__shard_0", from_root.0));
+    let target = NamespaceId(format!("{}/__shard_0", to_root.0));
+    store.create_namespace(shard.clone()).unwrap();
+    let token = store
+        .acquire_writer_lease(&shard, "pod-a", Duration::from_secs(60))
+        .unwrap()
+        .unwrap();
+    store
+        .compare_and_swap_manifest_fenced(&shard, 0, candidate("s1", 1), Some(token))
+        .unwrap();
+    let version = store.manifest_version(&shard).unwrap().unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let pool = rt.block_on(sqlx::PgPool::connect(&url)).unwrap();
+    // Opened (and migrated) before the race: a migration waits on the
+    // rename's open transaction.
+    let (rename_store, other_store) = (PgStore::new(&url).unwrap(), PgStore::new(&url).unwrap());
+    let before = deadlocks(&rt, &pool);
+    let blocker = rt.block_on(async {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM kosha.manifests WHERE namespace_id = $1 FOR UPDATE")
+            .bind(&shard.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    });
+    let rename = {
+        let mut store = rename_store;
+        let (from_root, to_root) = (from_root.clone(), to_root.clone());
+        let entries = vec![(shard.clone(), target.clone(), version)];
+        std::thread::spawn(move || store.rename_sharded_root(&from_root, &to_root, &entries))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let delete = {
+        let (mut store, shard) = (other_store, shard.clone());
+        std::thread::spawn(move || store.delete_namespace(&shard, 0))
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    rt.block_on(blocker.rollback()).unwrap();
+    let renamed = rename.join().unwrap();
+    let deleted = delete.join().unwrap();
+    let outcome = format!(
+        "rename: {:?}; delete: {:?}",
+        renamed.as_ref().map(|_| "ok"),
+        deleted.as_ref().map(|_| "ok")
+    );
+    assert_eq!(
+        deadlocks(&rt, &pool),
+        before,
+        "deadlock detected: {outcome}"
+    );
+    assert!(renamed.is_ok(), "{outcome}");
+    assert!(
+        matches!(deleted, Err(KoshaError::NamespaceNotFound(_))),
+        "{outcome}"
+    );
+}

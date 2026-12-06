@@ -376,7 +376,8 @@ mod pg {
     }
 
     impl NamespaceRename for PgStore {
-        /// One transaction: lock `from`'s manifest row, check the version
+        /// One transaction: lock `from`'s lease and manifest rows (in that
+        /// order, as every transaction that takes both does), check the version
         /// and that `to` is free, insert `to`'s rows, delete `from`'s,
         /// record `from` as retired and move the writer lease. Any error
         /// drops the transaction, which rolls it back.
@@ -392,6 +393,21 @@ mod pg {
             let (pool, rt) = self.pool_and_runtime();
             rt.block_on(async {
                 let mut tx = pool.begin().await.map_err(control_plane_error)?;
+                // `from`'s lease row before its manifest row: the order a
+                // fenced CAS and a delete take them in, so none of the three
+                // waits on another in a cycle.
+                let lease: Option<(
+                    String,
+                    i64,
+                    sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
+                )> = sqlx::query_as(
+                    "SELECT holder, token, expires_at FROM kosha.writer_leases \
+                         WHERE namespace_id = $1 FOR UPDATE",
+                )
+                .bind(&from.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(control_plane_error)?;
                 let row: Option<(i64, String)> = sqlx::query_as(
                     "SELECT version, segments_json FROM kosha.manifests \
                      WHERE namespace_id = $1 FOR UPDATE",
@@ -421,6 +437,41 @@ mod pg {
                 let new_version = renamed_version(version, to_retired.map(|(v,)| v as u64));
                 let new_json = renamed_segments_json(&segments_json, from, to, new_version)?;
 
+                // `to`'s lease row before its namespace and manifest rows: a fenced
+                // CAS creating `to` takes the lease row first too, so the two never
+                // wait on each other in a cycle.
+                let lease_token = match lease {
+                    Some((holder, token, expires_at)) => {
+                        let (carried,): (i64,) = sqlx::query_as(
+                            "INSERT INTO kosha.writer_leases AS l \
+                                 (namespace_id, holder, token, expires_at) \
+                             VALUES ($1, $2, $3, $4) \
+                             ON CONFLICT (namespace_id) DO UPDATE SET \
+                                 holder = EXCLUDED.holder, \
+                                 token = GREATEST(l.token, EXCLUDED.token), \
+                                 expires_at = EXCLUDED.expires_at \
+                             RETURNING token",
+                        )
+                        .bind(&to.0)
+                        .bind(&holder)
+                        .bind(token)
+                        .bind(expires_at)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(control_plane_error)?;
+                        // Fence whoever still holds `from`.
+                        sqlx::query(
+                            "UPDATE kosha.writer_leases SET token = token + 1, expires_at = now() \
+                             WHERE namespace_id = $1",
+                        )
+                        .bind(&from.0)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(control_plane_error)?;
+                        Some(carried as u64)
+                    }
+                    None => None,
+                };
                 let inserted = sqlx::query(
                     "INSERT INTO kosha.namespaces (id, created_at) \
                      SELECT $2, created_at FROM kosha.namespaces WHERE id = $1 \
@@ -471,50 +522,6 @@ mod pg {
                 .await
                 .map_err(control_plane_error)?;
 
-                let lease: Option<(
-                    String,
-                    i64,
-                    sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
-                )> = sqlx::query_as(
-                    "SELECT holder, token, expires_at FROM kosha.writer_leases \
-                         WHERE namespace_id = $1 FOR UPDATE",
-                )
-                .bind(&from.0)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(control_plane_error)?;
-                let lease_token = match lease {
-                    Some((holder, token, expires_at)) => {
-                        let (carried,): (i64,) = sqlx::query_as(
-                            "INSERT INTO kosha.writer_leases AS l \
-                                 (namespace_id, holder, token, expires_at) \
-                             VALUES ($1, $2, $3, $4) \
-                             ON CONFLICT (namespace_id) DO UPDATE SET \
-                                 holder = EXCLUDED.holder, \
-                                 token = GREATEST(l.token, EXCLUDED.token), \
-                                 expires_at = EXCLUDED.expires_at \
-                             RETURNING token",
-                        )
-                        .bind(&to.0)
-                        .bind(&holder)
-                        .bind(token)
-                        .bind(expires_at)
-                        .fetch_one(&mut *tx)
-                        .await
-                        .map_err(control_plane_error)?;
-                        // Fence whoever still holds `from`.
-                        sqlx::query(
-                            "UPDATE kosha.writer_leases SET token = token + 1, expires_at = now() \
-                             WHERE namespace_id = $1",
-                        )
-                        .bind(&from.0)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(control_plane_error)?;
-                        Some(carried as u64)
-                    }
-                    None => None,
-                };
                 tx.commit().await.map_err(control_plane_error)?;
                 Ok(RenameOutcome {
                     manifest: decode(new_version, &new_json),
@@ -558,6 +565,19 @@ mod pg {
                     vec![None; entries.len()];
                 for idx in order {
                     let (from, to, expected_version) = &entries[idx];
+                    // Lease row before manifest row, as in `rename_namespace`.
+                    let lease: Option<(
+                        String,
+                        i64,
+                        sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
+                    )> = sqlx::query_as(
+                        "SELECT holder, token, expires_at FROM kosha.writer_leases \
+                         WHERE namespace_id = $1 FOR UPDATE",
+                    )
+                    .bind(&from.0)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(control_plane_error)?;
                     let row: Option<(i64, String)> = sqlx::query_as(
                         "SELECT version, segments_json FROM kosha.manifests \
                          WHERE namespace_id = $1 FOR UPDATE",
@@ -592,6 +612,40 @@ mod pg {
                         new_version,
                     )?;
 
+                    // `to`'s lease row before its namespace and manifest rows: a fenced
+                    // CAS creating `to` takes the lease row first too, so the two never
+                    // wait on each other in a cycle.
+                    let lease_token = match lease {
+                        Some((holder, token, expires_at)) => {
+                            let (carried,): (i64,) = sqlx::query_as(
+                                "INSERT INTO kosha.writer_leases AS l \
+                                     (namespace_id, holder, token, expires_at) \
+                                 VALUES ($1, $2, $3, $4) \
+                                 ON CONFLICT (namespace_id) DO UPDATE SET \
+                                     holder = EXCLUDED.holder, \
+                                     token = GREATEST(l.token, EXCLUDED.token), \
+                                     expires_at = EXCLUDED.expires_at \
+                                 RETURNING token",
+                            )
+                            .bind(&to.0)
+                            .bind(&holder)
+                            .bind(token)
+                            .bind(expires_at)
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(control_plane_error)?;
+                            sqlx::query(
+                                "UPDATE kosha.writer_leases SET token = token + 1, expires_at = now() \
+                                 WHERE namespace_id = $1",
+                            )
+                            .bind(&from.0)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(control_plane_error)?;
+                            Some(carried as u64)
+                        }
+                        None => None,
+                    };
                     let inserted = sqlx::query(
                         "INSERT INTO kosha.namespaces (id, created_at) \
                          SELECT $2, created_at FROM kosha.namespaces WHERE id = $1 \
@@ -640,49 +694,6 @@ mod pg {
                     .await
                     .map_err(control_plane_error)?;
 
-                    let lease: Option<(
-                        String,
-                        i64,
-                        sqlx::types::chrono::DateTime<sqlx::types::chrono::Utc>,
-                    )> = sqlx::query_as(
-                        "SELECT holder, token, expires_at FROM kosha.writer_leases \
-                         WHERE namespace_id = $1 FOR UPDATE",
-                    )
-                    .bind(&from.0)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(control_plane_error)?;
-                    let lease_token = match lease {
-                        Some((holder, token, expires_at)) => {
-                            let (carried,): (i64,) = sqlx::query_as(
-                                "INSERT INTO kosha.writer_leases AS l \
-                                     (namespace_id, holder, token, expires_at) \
-                                 VALUES ($1, $2, $3, $4) \
-                                 ON CONFLICT (namespace_id) DO UPDATE SET \
-                                     holder = EXCLUDED.holder, \
-                                     token = GREATEST(l.token, EXCLUDED.token), \
-                                     expires_at = EXCLUDED.expires_at \
-                                 RETURNING token",
-                            )
-                            .bind(&to.0)
-                            .bind(&holder)
-                            .bind(token)
-                            .bind(expires_at)
-                            .fetch_one(&mut *tx)
-                            .await
-                            .map_err(control_plane_error)?;
-                            sqlx::query(
-                                "UPDATE kosha.writer_leases SET token = token + 1, expires_at = now() \
-                                 WHERE namespace_id = $1",
-                            )
-                            .bind(&from.0)
-                            .execute(&mut *tx)
-                            .await
-                            .map_err(control_plane_error)?;
-                            Some(carried as u64)
-                        }
-                        None => None,
-                    };
                     results[idx] = Some((
                         to.clone(),
                         RenameOutcome {

@@ -3551,12 +3551,15 @@ impl AppState {
             .expect("failed to spawn writer lease thread");
     }
 
-    /// One renewal pass over every held writer lease.
+    /// One renewal pass over every held writer lease. A lease another
+    /// writer took over fences its namespace; one a delete revoked (on any
+    /// pod) discards this writer's state of the deleted incarnation
+    /// (`fence_namespace`).
     fn renew_writer_leases(&self) {
         for ns in self.writer_leases.renew_all(&self.controller) {
             let lock = self.publication_lock(&ns);
             let _guard = lock.lock().unwrap();
-            self.fence_namespace(&ns, "its writer lease was taken over");
+            self.fence_namespace(&ns, "its writer lease was taken over or revoked");
         }
     }
 
@@ -3633,7 +3636,13 @@ impl AppState {
     /// stay in its WAL (they are not replayed while the namespace's WAL
     /// checkpoint belongs to the other writer). The caller holds `ns`'s
     /// publication lock.
-    fn fence_namespace(&self, ns: &NamespaceId, why: &str) {
+    ///
+    /// A namespace the control store no longer has, while this writer holds
+    /// a published incarnation of it, was deleted (which revokes its lease,
+    /// `ControlStore::delete_namespace`): the delete wins, and this writer's
+    /// state of the deleted incarnation, WAL records included, goes as in
+    /// [`Self::discard_deleted_incarnation`]. Returns whether that was so.
+    fn fence_namespace(&self, ns: &NamespaceId, why: &str) -> bool {
         if self.writer_leases.lost(ns) {
             self.metrics.record_writer_fenced();
             eprintln!(
@@ -3641,6 +3650,16 @@ impl AppState {
                  unpublished local state",
                 ns.0
             );
+        }
+        let held_published = self.indexer.published_version(ns).is_some_and(|v| v > 0);
+        if held_published
+            && matches!(
+                self.controller.lock().unwrap().manifest_version(ns),
+                Ok(None)
+            )
+        {
+            self.discard_deleted_incarnation(ns, why);
+            return true;
         }
         self.indexer.forget_namespace(ns);
         self.forget_namespace_caches(ns);
@@ -3657,6 +3676,7 @@ impl AppState {
                 ns.0
             ),
         }
+        false
     }
 
     /// Indexer role (#254): bring `ns` up to the committed manifest before
@@ -4560,13 +4580,33 @@ impl AppState {
                     continue;
                 }
             }
+            self.manifest_follow.forget(&ns);
+            // A writer (the split-mode ingest) holding a published
+            // incarnation learns of the delete here: the delete wins, and
+            // its WAL records of that incarnation go too, so no indexer
+            // re-creates the namespace from them and none surfaces in a
+            // later incarnation. Under the publication lock and re-checked,
+            // as a write that re-creates the namespace discards under it.
+            if self.role.accepts_writes()
+                && self.indexer.published_version(&ns).is_some_and(|v| v > 0)
+            {
+                let lock = self.publication_lock(&ns);
+                let _guard = lock.lock().unwrap();
+                if matches!(
+                    self.controller.lock().unwrap().manifest_version(&ns),
+                    Ok(None)
+                ) && self.indexer.published_version(&ns).is_some_and(|v| v > 0)
+                {
+                    self.discard_deleted_incarnation(&ns, "the manifest refresher found it gone");
+                }
+                continue;
+            }
             if self.indexer.forget_namespace(&ns) {
                 println!(
                     "manifest refresh: ns={} deleted from the control store; forgotten",
                     ns.0
                 );
             }
-            self.manifest_follow.forget(&ns);
             self.forget_namespace_caches(&ns);
         }
         let mut control_plane_ok = true;
@@ -4973,6 +5013,8 @@ impl AppState {
         });
         self.forget_namespace_caches(ns);
         self.purge_deleted_from_memory(&ns.0);
+        // The delete revoked its lease; a new incarnation takes one afresh.
+        self.writer_leases.forget(ns);
         eprintln!(
             "WARN: namespace {} is gone from the control store ({why}): discarded this writer's \
              state of the deleted incarnation, including {buffered} acknowledged unflushed \
@@ -5388,7 +5430,15 @@ impl AppState {
                     }
                 }
                 Err(fenced @ KoshaError::Fenced { .. }) => {
-                    self.fence_namespace(ns, "a manifest commit was fenced");
+                    if self.fence_namespace(ns, "a manifest commit was fenced") {
+                        // Deleted (its lease revoked): the same answer as a
+                        // publication that finds no stored manifest.
+                        return Err(KoshaError::ManifestConflict {
+                            namespace: ns.clone(),
+                            expected: expected_version,
+                            actual: None,
+                        });
+                    }
                     return Err(fenced);
                 }
                 Err(e) => return Err(e),
@@ -18558,6 +18608,9 @@ mod tests {
         ) -> Result<Option<kosha_core::Manifest>, KoshaError> {
             Ok(self.inner.lock().unwrap().remove_namespace(id))
         }
+        fn retired_version(&self, id: &NamespaceId) -> Result<Option<u64>, KoshaError> {
+            ControlStore::retired_version(&*self.inner.lock().unwrap(), id)
+        }
         fn delete_namespace_recorded(
             &mut self,
             id: &NamespaceId,
@@ -20121,6 +20174,10 @@ mod tests {
         ) -> Result<Option<kosha_core::Manifest>, KoshaError> {
             self.check()?;
             self.inner.remove_namespace(id)
+        }
+        fn retired_version(&self, id: &NamespaceId) -> Result<Option<u64>, KoshaError> {
+            self.check()?;
+            self.inner.retired_version(id)
         }
         fn delete_namespace_recorded(
             &mut self,
