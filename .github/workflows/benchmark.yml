@@ -435,8 +435,8 @@ jobs:
           fi
           # http_logs_opts (#701): validated key=value pairs -> HTTP_LOGS_*.
           HL_CORPUS=real_12m; HL_DOCS=0; HL_DAYS=30; HL_ITERS=50; HL_COLD_ITERS=5
-          HL_WARMUP=5; HL_PROBES=20; HL_BATCH=5000; HL_CONC=8; HL_SHARDS=8; HL_KOSHA_SHARDS=1
-          HL_ENGINES=kosha,opensearch,elasticsearch
+          HL_WARMUP=5; HL_PROBES=20; HL_BATCH=5000; HL_CONC=12; HL_SHARDS=8; HL_KOSHA_SHARDS=8
+          HL_KOSHA_INGEST=bulk; HL_ENGINES=kosha,opensearch,elasticsearch
           set -f
           for kv in $IN_HTTP_LOGS_OPTS; do
             k="${kv%%=*}"; v="${kv#*=}"
@@ -455,6 +455,9 @@ jobs:
               conc) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts conc must be integer"; HL_CONC=$v ;;
               shards) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts shards must be integer"; HL_SHARDS=$v ;;
               kosha_shards) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts kosha_shards must be integer"; HL_KOSHA_SHARDS=$v ;;
+              kosha_ingest)
+                case "$v" in bulk|native) HL_KOSHA_INGEST=$v ;;
+                  *) fail "http_logs_opts kosha_ingest invalid: $v" ;; esac ;;
               engines) [[ "$v" =~ ^(kosha|opensearch|elasticsearch)(,(kosha|opensearch|elasticsearch))*$ ]] || fail "http_logs_opts engines invalid: $v"; HL_ENGINES=$v ;;
               *) fail "unknown http_logs_opts key: $k" ;;
             esac
@@ -475,6 +478,7 @@ jobs:
             echo "HTTP_LOGS_CONCURRENCY=$HL_CONC"
             echo "HTTP_LOGS_SHARDS=$HL_SHARDS"
             echo "HTTP_LOGS_KOSHA_SHARDS=$HL_KOSHA_SHARDS"
+            echo "HTTP_LOGS_KOSHA_INGEST=$HL_KOSHA_INGEST"
             echo "HTTP_LOGS_ENGINES=$HL_ENGINES"
           } >> "$GITHUB_ENV"
           echo "SERVER_ENV_ARGS=$ARGS" >> "$GITHUB_ENV"
@@ -588,10 +592,12 @@ jobs:
               WARMUP_ARGS="$WARMUP_ARGS -e KOSHA_WARMUP_USAGE=off"
             fi
             # http_logs (#701): disable boot usage warming so cold restarts stay
-            # strictly cold from S3, use columnar filter index (v2) + sized posting
-            # shards + 8 flush workers/writers matching 8 Lucene shards on 32 vCPU.
+            # strictly cold from S3, use columnar filter index (v2), sized posting
+            # shards, zstd dictionary-compressed doc_store (level 1, 16 KiB dict),
+            # 16 pipelined flush/publish workers across 8 shards, backlog factor 4,
+            # and upload concurrency 32 on 32 vCPU.
             if [ "${{ inputs.suite }}" = http_logs ]; then
-              WARMUP_ARGS="$WARMUP_ARGS -e KOSHA_WARMUP_USAGE=off -e KOSHA_FILTERS_WRITE_VERSION=2 -e KOSHA_POSTING_SHARD_LAYOUT=sized -e KOSHA_FLUSH_WORKERS=8 -e KOSHA_MAX_CONCURRENT_FLUSH_WRITERS=8"
+              WARMUP_ARGS="$WARMUP_ARGS -e KOSHA_WARMUP_USAGE=off -e KOSHA_FILTERS_WRITE_VERSION=2 -e KOSHA_POSTING_SHARD_LAYOUT=sized -e KOSHA_DOC_STORE_COMPRESSION=zstd -e KOSHA_DOC_STORE_ZSTD_LEVEL=1 -e KOSHA_DOC_STORE_ZSTD_DICT_BYTES=16384 -e KOSHA_FLUSH_WORKERS=16 -e KOSHA_MAX_CONCURRENT_FLUSH_WRITERS=4 -e KOSHA_FLUSH_BACKLOG_FACTOR=4 -e KOSHA_UPLOAD_CONCURRENCY=32"
             fi
             echo "warm gate: ${{ env.WARM_GATE }} (container args: ${WARMUP_ARGS:-none})"
             # Research #389 disk-cache knobs. Defaults add nothing, so the
@@ -867,6 +873,7 @@ jobs:
             HTTP_LOGS_CONCURRENCY='$HTTP_LOGS_CONCURRENCY' \
             HTTP_LOGS_SHARDS='$HTTP_LOGS_SHARDS' \
             HTTP_LOGS_KOSHA_SHARDS='$HTTP_LOGS_KOSHA_SHARDS' \
+            HTTP_LOGS_KOSHA_INGEST='$HTTP_LOGS_KOSHA_INGEST' \
             HTTP_LOGS_ENGINES='$HTTP_LOGS_ENGINES' \
             ./run_http_logs_vm.sh /data/results-ci/http_logs"
 

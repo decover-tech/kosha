@@ -33,9 +33,31 @@ use std::time::Instant;
 
 use kosha_core::NamespaceId;
 
-/// A namespace buffering this many times its flush trigger is flushed by
-/// the writing request itself.
+/// Default multiplier for [`backlog_factor_from_env`]: a namespace buffering
+/// this many times its flush trigger is flushed synchronously by the writing
+/// request as backpressure. Kept at 2 for [`over_backlog`] callers; runtime
+/// default is tunable via `KOSHA_FLUSH_BACKLOG_FACTOR` (default 4 when
+/// background flush workers pipeline segment builds with S3 publishes).
 pub(crate) const BACKLOG_FACTOR: u64 = 2;
+
+/// Runtime default for `KOSHA_FLUSH_BACKLOG_FACTOR`.
+const DEFAULT_BACKLOG_FACTOR: u64 = 4;
+
+/// `KOSHA_FLUSH_BACKLOG_FACTOR`: multiple of the flush trigger at which a
+/// writing request flushes the memtable locally as backpressure (minimum 1).
+pub(crate) fn backlog_factor_from_env() -> u64 {
+    static FACTOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FACTOR.get_or_init(|| {
+        parse_backlog_factor(std::env::var("KOSHA_FLUSH_BACKLOG_FACTOR").ok().as_deref())
+    })
+}
+
+fn parse_backlog_factor(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(DEFAULT_BACKLOG_FACTOR)
+        .min(64)
+}
 
 /// Default `KOSHA_FLUSH_WORKERS`.
 const DEFAULT_WORKERS: usize = 4;
@@ -68,8 +90,12 @@ struct Queued {
     /// Queued namespaces that need only their manifest published, not
     /// their buffer flushed (a subset of `members`).
     publish_only: HashSet<NamespaceId>,
-    /// Namespaces a worker is flushing now.
-    running: HashSet<NamespaceId>,
+    /// Namespaces currently building a local segment (`Pass::Flush`).
+    flushing: HashSet<NamespaceId>,
+    /// Namespaces currently uploading/publishing to S3 + control store (`Pass::Publish`).
+    /// Tracked separately from `flushing` so segment N+1 can build on CPU while
+    /// segment N uploads to S3 concurrently.
+    publishing: HashSet<NamespaceId>,
     /// Passes put back because another thread was publishing the
     /// namespace, queued again at the instant given ([`FlushQueue::defer`]).
     deferred: HashMap<NamespaceId, (Pass, Instant)>,
@@ -170,16 +196,24 @@ impl FlushQueue {
                 queued.deferred.remove(&namespace);
                 queued.enqueue(&namespace, pass);
             }
-            let running = &queued.running;
-            if let Some(i) = queued.order.iter().position(|ns| !running.contains(ns)) {
+            let pos = queued.order.iter().position(|ns| {
+                let is_publish_only = queued.publish_only.contains(ns);
+                if is_publish_only {
+                    !queued.publishing.contains(ns)
+                } else {
+                    !queued.flushing.contains(ns)
+                }
+            });
+            if let Some(i) = pos {
                 let namespace = queued.order.remove(i).expect("index in range");
                 queued.members.remove(&namespace);
                 let pass = if queued.publish_only.remove(&namespace) {
+                    queued.publishing.insert(namespace.clone());
                     Pass::Publish
                 } else {
+                    queued.flushing.insert(namespace.clone());
                     Pass::Flush
                 };
-                queued.running.insert(namespace.clone());
                 return (namespace, pass);
             }
             queued = match queued.deferred.values().map(|(_, at)| *at).min() {
@@ -194,10 +228,41 @@ impl FlushQueue {
         }
     }
 
-    /// The worker that popped `namespace` finished flushing it.
+    /// The worker that popped `(namespace, pass)` finished that pass.
+    pub(crate) fn done_pass(&self, namespace: &NamespaceId, pass: Pass) {
+        let mut queued = self.queue.lock().unwrap();
+        match pass {
+            Pass::Flush => {
+                queued.flushing.remove(namespace);
+            }
+            Pass::Publish => {
+                queued.publishing.remove(namespace);
+            }
+        }
+        drop(queued);
+        self.ready.notify_all();
+    }
+
+    /// Atomically release a completed `Pass::Flush` and (when `queue_publish` is
+    /// true) enqueue `Pass::Publish` so [`Self::idle`] never observes a gap
+    /// between flush completion and publish enqueue.
+    pub(crate) fn finish_flush(&self, namespace: &NamespaceId, queue_publish: bool) {
+        let mut queued = self.queue.lock().unwrap();
+        queued.flushing.remove(namespace);
+        if queue_publish {
+            queued.enqueue(namespace, Pass::Publish);
+        }
+        drop(queued);
+        self.ready.notify_all();
+    }
+
+    /// Convenience used by tests: clear both flush and publish slots for `namespace`.
+    #[cfg(test)]
     pub(crate) fn done(&self, namespace: &NamespaceId) {
-        self.queue.lock().unwrap().running.remove(namespace);
-        // A request for `namespace` made during the flush may be waiting.
+        let mut queued = self.queue.lock().unwrap();
+        queued.flushing.remove(namespace);
+        queued.publishing.remove(namespace);
+        drop(queued);
         self.ready.notify_all();
     }
 
@@ -217,16 +282,30 @@ impl FlushQueue {
     #[cfg(test)]
     pub(crate) fn idle(&self) -> bool {
         let queued = self.queue.lock().unwrap();
-        queued.order.is_empty() && queued.running.is_empty() && queued.deferred.is_empty()
+        queued.order.is_empty()
+            && queued.flushing.is_empty()
+            && queued.publishing.is_empty()
+            && queued.deferred.is_empty()
     }
 }
 
 /// Whether a namespace holding `docs` / `bytes` unindexed should flush on
-/// the writing request rather than wait for a worker.
+/// the writing request rather than wait for a worker (default [`BACKLOG_FACTOR`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn over_backlog(docs: usize, bytes: u64, triggers: (usize, u64)) -> bool {
+    over_backlog_with_factor(docs, bytes, triggers, BACKLOG_FACTOR)
+}
+
+/// Like [`over_backlog`] with an explicit multiplier (`KOSHA_FLUSH_BACKLOG_FACTOR`).
+pub(crate) fn over_backlog_with_factor(
+    docs: usize,
+    bytes: u64,
+    triggers: (usize, u64),
+    factor: u64,
+) -> bool {
     let (threshold, flush_bytes) = triggers;
-    (docs as u64) >= (threshold as u64).saturating_mul(BACKLOG_FACTOR)
-        || (flush_bytes > 0 && bytes >= flush_bytes.saturating_mul(BACKLOG_FACTOR))
+    (docs as u64) >= (threshold as u64).saturating_mul(factor)
+        || (flush_bytes > 0 && bytes >= flush_bytes.saturating_mul(factor))
 }
 
 #[cfg(test)]
@@ -336,5 +415,48 @@ mod tests {
         assert_eq!(parse_workers(Some("0")), 0);
         assert_eq!(parse_workers(Some("8")), 8);
         assert_eq!(parse_workers(Some("x")), DEFAULT_WORKERS);
+        assert_eq!(parse_backlog_factor(None), DEFAULT_BACKLOG_FACTOR);
+        assert_eq!(parse_backlog_factor(Some("0")), DEFAULT_BACKLOG_FACTOR);
+        assert_eq!(parse_backlog_factor(Some("1")), 1);
+        assert_eq!(parse_backlog_factor(Some("8")), 8);
+        assert_eq!(parse_backlog_factor(Some("999")), 64);
+        assert_eq!(parse_backlog_factor(Some("bad")), DEFAULT_BACKLOG_FACTOR);
+        assert!(!over_backlog_with_factor(3_999, 0, (1_000, 0), 4));
+        assert!(over_backlog_with_factor(4_000, 0, (1_000, 0), 4));
+    }
+
+    #[test]
+    fn flush_and_publish_pipeline_concurrently_per_namespace() {
+        let queue = std::sync::Arc::new(FlushQueue::default());
+        let a = NamespaceId("t/a".into());
+        queue.push(&a);
+        assert_eq!(queue.pop(), (a.clone(), Pass::Flush));
+
+        // Atomic handoff: releasing Flush and queuing Publish never leaves idle() true.
+        queue.finish_flush(&a, true);
+        assert!(!queue.idle());
+        assert_eq!(queue.pop(), (a.clone(), Pass::Publish));
+
+        // While Publish is in flight for `a`, a new Flush for `a` can pop immediately
+        // so segment N+1 builds on CPU while segment N uploads to S3.
+        queue.push(&a);
+        assert_eq!(queue.pop(), (a.clone(), Pass::Flush));
+
+        // Finishing the second Flush queues another Publish, which must wait until
+        // the first Publish finishes.
+        queue.finish_flush(&a, true);
+        let waiter = {
+            let queue = queue.clone();
+            std::thread::spawn(move || queue.pop())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(
+            !waiter.is_finished(),
+            "second Publish started while first Publish was still running"
+        );
+        queue.done_pass(&a, Pass::Publish);
+        assert_eq!(waiter.join().unwrap(), (a.clone(), Pass::Publish));
+        queue.done_pass(&a, Pass::Publish);
+        assert!(queue.idle());
     }
 }
