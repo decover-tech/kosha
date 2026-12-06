@@ -3694,6 +3694,20 @@ pub struct Footer {
     /// with `KOSHA_DOC_STORE_COMPRESSION=none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_store_compression: Option<DocStoreCompression>,
+    /// Chronological epoch-millisecond bounds for the namespace's designated
+    /// time field (default `@timestamp`), recorded for both row-format and
+    /// columnar segments (#702) so time-range pruning works even before
+    /// columnar filters are enabled and populates `ManifestEntry::time_bounds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_bounds: Option<SegmentTimeBounds>,
+}
+
+/// Per-segment chronological bounds for one time field (#702).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentTimeBounds {
+    pub field: String,
+    pub min_ms: i64,
+    pub max_ms: i64,
 }
 
 /// `Footer::doc_store_compression` (research #388).
@@ -3764,6 +3778,14 @@ pub struct FilterColumnStats {
     /// `min`/`max` do not describe.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub non_finite: bool,
+    /// Chronological epoch-millisecond bounds when every non-empty value in a
+    /// string column parsed as an ISO-8601/RFC 3339 date (#702). Enables exact
+    /// chronological range pruning across mixed timezone offsets, variable
+    /// fractional-second precision, and numeric `epoch_millis` bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_epoch_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_epoch_ms: Option<i64>,
 }
 
 /// Longest string min/max kept in [`FilterColumnStats`].
@@ -4403,6 +4425,11 @@ pub fn footer_may_match(filter: &FilterClause, footer: &Footer) -> bool {
     if columns.is_some_and(|columns| has_numeric_pattern(filter, columns)) {
         return true;
     }
+    if let Some(tb) = footer.time_bounds.as_ref() {
+        if !manifest_entry_may_match_range(filter, &tb.field, [tb.min_ms, tb.max_ms]) {
+            return false;
+        }
+    }
     segment_filter_may_match(filter, footer.filter_blooms.as_ref(), columns)
 }
 
@@ -4411,8 +4438,14 @@ pub fn footer_may_match(filter: &FilterClause, footer: &Footer) -> bool {
 /// elements, or a row-format one whose `filters.bin` would reject a
 /// numeric `prefix`/`glob`, must still be opened so a delete neither
 /// misses documents nor commits past a 400. Row-format segments (no
-/// `filter_columns`) are never pruned.
+/// `filter_columns`) are pruned only when `Footer::time_bounds` rules out a
+/// pure time-range filter (with no pattern clauses).
 pub fn footer_stats_may_match(filter: &FilterClause, footer: &Footer) -> bool {
+    if let Some(tb) = footer.time_bounds.as_ref() {
+        if !manifest_entry_may_match_range(filter, &tb.field, [tb.min_ms, tb.max_ms]) {
+            return false;
+        }
+    }
     let Some(columns) = footer.filter_columns.as_deref() else {
         return true;
     };
@@ -4614,7 +4647,124 @@ fn float_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool 
         || parse(&bound.lt).is_some_and(|b| min >= b))
 }
 
+/// Parse a range bound string as epoch milliseconds: accepts ISO-8601 / RFC
+/// 3339 timestamps (via [`datetime::parse_epoch_millis`]) or a signed integer
+/// epoch-ms literal (as Grafana sends with `format: "epoch_millis"`).
+fn parse_bound_epoch_ms(raw: &str) -> Option<i64> {
+    datetime::parse_epoch_millis(raw).or_else(|| raw.trim().parse::<i64>().ok())
+}
+
+/// Chronological range overlap check against `[min_ms, max_ms]`.
+/// Bounds that do not parse as ISO-8601 or epoch-ms are ignored (never
+/// false-pruning).
+pub fn epoch_ms_range_may_match(min_ms: i64, max_ms: i64, bound: &RangeBound) -> bool {
+    let mut lo = i64::MIN;
+    let mut hi = i64::MAX;
+    if let Some(b) = bound.gte.as_deref().and_then(parse_bound_epoch_ms) {
+        lo = lo.max(b);
+    }
+    if let Some(b) = bound.gt.as_deref().and_then(parse_bound_epoch_ms) {
+        match b.checked_add(1) {
+            Some(b) => lo = lo.max(b),
+            None => return false,
+        }
+    }
+    if let Some(b) = bound.lte.as_deref().and_then(parse_bound_epoch_ms) {
+        hi = hi.min(b);
+    }
+    if let Some(b) = bound.lt.as_deref().and_then(parse_bound_epoch_ms) {
+        match b.checked_sub(1) {
+            Some(b) => hi = hi.min(b),
+            None => return false,
+        }
+    }
+    lo <= hi && max_ms >= lo && min_ms <= hi
+}
+
+fn contains_pattern_clause(filter: &FilterClause) -> bool {
+    match filter {
+        FilterClause::Prefix { .. } | FilterClause::Glob { .. } | FilterClause::Regex { .. } => {
+            true
+        }
+        FilterClause::Bool { bool: b } => b
+            .must
+            .iter()
+            .chain(&b.must_not)
+            .chain(&b.should)
+            .any(contains_pattern_clause),
+        _ => false,
+    }
+}
+
+/// Pre-footer range pruning against a segment's manifest-level `[min_ms, max_ms]`
+/// bounds on `time_field` (#702). Returns `false` only when `filter` proves
+/// that no document inside `[min_ms, max_ms]` can match. Conservative when
+/// `filter` contains a pattern clause (`prefix`/`glob`/`regex`) so numeric
+/// pattern HTTP 400 validation is never masked.
+pub fn manifest_entry_may_match_range(
+    filter: &FilterClause,
+    time_field: &str,
+    bounds: [i64; 2],
+) -> bool {
+    if contains_pattern_clause(filter) {
+        return true;
+    }
+    manifest_range_may_match_inner(filter, time_field, bounds)
+}
+
+fn manifest_range_may_match_inner(
+    filter: &FilterClause,
+    time_field: &str,
+    bounds: [i64; 2],
+) -> bool {
+    match filter {
+        FilterClause::Range { range } => {
+            if range.is_empty() {
+                return true;
+            }
+            // Fields inside a single Range map are OR'd by the evaluator.
+            range.iter().any(|(field, bound)| {
+                if field == time_field || base_field_name(field) == time_field {
+                    epoch_ms_range_may_match(bounds[0], bounds[1], bound)
+                } else {
+                    true
+                }
+            })
+        }
+        FilterClause::Bool { bool: b } => {
+            for child in &b.must {
+                if !manifest_range_may_match_inner(child, time_field, bounds) {
+                    return false;
+                }
+            }
+            if !b.should.is_empty() && b.minimum_should_match > 0 {
+                let matching = b
+                    .should
+                    .iter()
+                    .filter(|c| manifest_range_may_match_inner(c, time_field, bounds))
+                    .count();
+                if matching < b.minimum_should_match {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
 fn string_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool {
+    // Chronological date pruning when every value in the column parsed as a
+    // date and every supplied range bound parses as a date or epoch-ms (#702).
+    if let (Some(min_ms), Some(max_ms)) = (stats.min_epoch_ms, stats.max_epoch_ms) {
+        let all_bounds_chrono = [&bound.gte, &bound.gt, &bound.lte, &bound.lt]
+            .into_iter()
+            .flatten()
+            .all(|s| parse_bound_epoch_ms(s).is_some());
+        if all_bounds_chrono {
+            return epoch_ms_range_may_match(min_ms, max_ms, bound);
+        }
+    }
     let (Some(FilterStatValue::String(min)), Some(FilterStatValue::String(max))) =
         (&stats.min, &stats.max)
     else {
@@ -4650,6 +4800,37 @@ fn string_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool
 pub struct ManifestEntry {
     pub segment_id: SegmentId,
     pub doc_count: u32,
+    /// Compact persisted `[min_epoch_ms, max_epoch_ms]` for the namespace's
+    /// designated time field (`Manifest::effective_time_field`, #702).
+    /// Omitted on non-time-series segments (0 B); ~34 B/seg when populated.
+    #[serde(default, rename = "tb", skip_serializing_if = "Option::is_none")]
+    pub time_bounds: Option<[i64; 2]>,
+}
+
+impl ManifestEntry {
+    pub fn new(segment_id: SegmentId, doc_count: u32) -> Self {
+        Self {
+            segment_id,
+            doc_count,
+            time_bounds: None,
+        }
+    }
+
+    /// Build a manifest entry from a freshly finalized segment footer,
+    /// carrying `[min_ms, max_ms]` when the footer recorded bounds for
+    /// `time_field`.
+    pub fn from_footer(footer: &Footer, time_field: &str) -> Self {
+        let time_bounds = footer
+            .time_bounds
+            .as_ref()
+            .filter(|tb| tb.field == time_field)
+            .map(|tb| [tb.min_ms, tb.max_ms]);
+        Self {
+            segment_id: footer.segment_id.clone(),
+            doc_count: footer.doc_count,
+            time_bounds,
+        }
+    }
 }
 /// Highest `Manifest::min_reader_version` this binary understands (sharding v2
 /// P1-6). Any manifest whose `min_reader_version` exceeds this constant is
@@ -4928,6 +5109,18 @@ impl Manifest {
             shard_manifest_versions: Default::default(),
             tombstone_bitmaps: Default::default(),
         }
+    }
+
+    /// Designated timestamp field tracked in [`ManifestEntry::time_bounds`] (#702).
+    pub fn effective_time_field(&self) -> &str {
+        self.schema
+            .as_ref()
+            .map_or(analysis::DEFAULT_TIME_FIELD, |s| s.effective_time_field())
+    }
+
+    /// True if any segment in this manifest carries persisted `time_bounds`.
+    pub fn has_time_bounds(&self) -> bool {
+        self.segments.iter().any(|e| e.time_bounds.is_some())
     }
 
     /// Verify that this binary supports reading `self.min_reader_version`.
@@ -6424,6 +6617,21 @@ impl SearchQuery {
             })
     }
 
+    /// Whether a manifest entry's persisted `time_bounds` allows this query's
+    /// range filters to match, without opening or fetching `footer.json` (#702).
+    pub fn manifest_entry_may_match_range(&self, time_field: &str, entry: &ManifestEntry) -> bool {
+        let Some(bounds) = entry.time_bounds else {
+            return true;
+        };
+        self.filters_may_match(|filter| manifest_entry_may_match_range(filter, time_field, bounds))
+    }
+
+    /// True when `entry` is definitely ruled out by its manifest `time_bounds`
+    /// before fetching or reading `footer.json` (#702).
+    pub fn manifest_entry_pruned_by_range(&self, time_field: &str, entry: &ManifestEntry) -> bool {
+        !self.manifest_entry_may_match_range(time_field, entry)
+    }
+
     fn filters_may_match(&self, may_match: impl Fn(&FilterClause) -> bool) -> bool {
         if let Some(ref filter) = self.filter {
             if !may_match(filter) {
@@ -7690,6 +7898,7 @@ mod tests {
             vector_fields: None,
             multi_vectors: Vec::new(),
             doc_store_compression: None,
+            time_bounds: None,
         }
     }
 
@@ -7701,6 +7910,7 @@ mod tests {
                 .map(|id| ManifestEntry {
                     segment_id: SegmentId(id.to_string()),
                     doc_count: 1_000,
+                    time_bounds: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -7785,6 +7995,79 @@ mod tests {
             "~{} B per segment row, want < 100",
             bytes / 1_500
         );
+    }
+
+    /// Persisted `time_bounds` on 1,500 segments still stays slim (< 200 KB, < 100 B/seg).
+    #[test]
+    fn fifteen_hundred_segment_manifest_with_time_bounds_stays_slim() {
+        let ids: Vec<String> = (0..1_500).map(|i| format!("logs-{i:06x}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut m = manifest_with(&refs);
+        for (i, entry) in m.segments.iter_mut().enumerate() {
+            let start = 1_764_547_200_000i64 + (i as i64) * 3_600_000;
+            entry.time_bounds = Some([start, start + 3_599_999]);
+        }
+        let bytes = serde_json::to_vec(&m).unwrap().len();
+        assert!(bytes < 200 * 1024, "manifest row is {bytes} bytes");
+        assert!(
+            bytes / 1_500 < 100,
+            "~{} B per segment row with time_bounds, want < 100",
+            bytes / 1_500
+        );
+    }
+
+    #[test]
+    fn chronological_date_and_manifest_time_bounds_pruning() {
+        let day1_start = datetime::parse_epoch_millis("2026-12-01T00:00:00Z").unwrap();
+        let day1_end = datetime::parse_epoch_millis("2026-12-01T23:59:59.999Z").unwrap();
+        let bounds = [day1_start, day1_end];
+
+        // Mixed timezone offset: 2026-12-01T20:00:00-08:00 == 2026-12-02T04:00:00Z (after day 1).
+        let after_offset: FilterClause = serde_json::from_value(serde_json::json!({
+            "range": {"@timestamp": {"gte": "2026-12-01T20:00:00-08:00"}}
+        }))
+        .unwrap();
+        assert!(!manifest_entry_may_match_range(
+            &after_offset,
+            "@timestamp",
+            bounds
+        ));
+
+        // Grafana epoch_millis integer bounds inside day 1 match; outside day 1 prune.
+        let inside_epoch: FilterClause = serde_json::from_value(serde_json::json!({
+            "range": {"@timestamp": {"gte": (day1_start + 1000).to_string(), "lte": day1_end.to_string()}}
+        }))
+        .unwrap();
+        assert!(manifest_entry_may_match_range(
+            &inside_epoch,
+            "@timestamp",
+            bounds
+        ));
+        let before_epoch: FilterClause = serde_json::from_value(serde_json::json!({
+            "range": {"@timestamp": {"lt": day1_start.to_string()}}
+        }))
+        .unwrap();
+        assert!(!manifest_entry_may_match_range(
+            &before_epoch,
+            "@timestamp",
+            bounds
+        ));
+
+        // String column stats with min_epoch_ms/max_epoch_ms also prune chronologically.
+        let stats = FilterColumnStats {
+            values: 10,
+            docs: 10,
+            distinct: 10,
+            min: Some(FilterStatValue::String("2026-12-01T00:00:00Z".into())),
+            max: Some(FilterStatValue::String("2026-12-01T23:59:59Z".into())),
+            non_finite: false,
+            min_epoch_ms: Some(day1_start),
+            max_epoch_ms: Some(day1_end),
+        };
+        let bound: RangeBound =
+            serde_json::from_value(serde_json::json!({"gte": "2026-12-01T20:00:00-08:00"}))
+                .unwrap();
+        assert!(!string_range_may_match(&stats, &bound));
     }
 
     /// Manifests written before #241 inline footers; they must still load,
@@ -7936,6 +8219,8 @@ mod tests {
             min: Some(min),
             max: Some(max),
             non_finite: false,
+            min_epoch_ms: None,
+            max_epoch_ms: None,
         }
     }
 

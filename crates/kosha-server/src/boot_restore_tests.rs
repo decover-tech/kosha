@@ -138,6 +138,7 @@ fn fixture(
             manifest.segments.push(ManifestEntry {
                 segment_id: segment,
                 doc_count: DOC_COUNT,
+                time_bounds: None,
             });
         }
         out.push((ns, manifest));

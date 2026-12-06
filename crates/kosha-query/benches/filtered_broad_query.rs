@@ -104,6 +104,7 @@ fn run(work: &std::path::Path, label: &str, version: u32, segs: usize, docs: usi
         entries.push(ManifestEntry {
             segment_id: seg_id,
             doc_count: docs as u32,
+            time_bounds: None,
         });
     }
     let manifest = Manifest {

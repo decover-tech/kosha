@@ -44,6 +44,7 @@ fn main() {
         segments: vec![ManifestEntry {
             segment_id: segment.clone(),
             doc_count: footer.doc_count,
+            time_bounds: None,
         }],
         segment_footers: Default::default(),
         footer_crc32: Default::default(),

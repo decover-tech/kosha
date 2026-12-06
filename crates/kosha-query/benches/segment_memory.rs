@@ -127,6 +127,7 @@ fn build_corpus(root: &Path, ns: &NamespaceId, segs: usize, docs: usize, vocab: 
         entries.push(ManifestEntry {
             segment_id: seg_id,
             doc_count: docs as u32,
+            time_bounds: None,
         });
     }
     Manifest {

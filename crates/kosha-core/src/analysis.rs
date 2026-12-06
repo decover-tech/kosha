@@ -327,6 +327,10 @@ pub enum DynamicMappingMode {
     LogTextAndKeyword,
 }
 
+/// Default field name tracked for per-segment timestamp bounds (#702),
+/// time-window compaction (#709), and whole-segment retention (#708).
+pub const DEFAULT_TIME_FIELD: &str = "@timestamp";
+
 /// Proto `NamespaceSchema`. Kosha is otherwise schemaless (clients send
 /// typed fields with every document), so only the analysis and embedding
 /// settings and `indexed: false` (a store-only field, #727) are honored;
@@ -378,6 +382,10 @@ pub struct NamespaceSchema {
     /// `None` defers to the server default (`KOSHA_DEFAULT_TOTAL_FIELDS_LIMIT`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_fields_limit: Option<u32>,
+    /// Designated timestamp field for manifest-level segment time-range
+    /// pruning (#702). Defaults to `@timestamp` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_field: Option<String>,
 }
 
 /// Most pinned replicas one namespace may reserve.
@@ -463,6 +471,14 @@ impl EmbeddingSpec {
 }
 
 impl NamespaceSchema {
+    /// Designated timestamp field name for per-segment time bounds (#702).
+    pub fn effective_time_field(&self) -> &str {
+        self.time_field
+            .as_deref()
+            .filter(|f| !f.is_empty())
+            .unwrap_or(DEFAULT_TIME_FIELD)
+    }
+
     /// The fields that declare an embedding model. Empty for every schema
     /// that does not opt in.
     pub fn embedded_fields(&self) -> impl Iterator<Item = (&String, &EmbeddingSpec)> {

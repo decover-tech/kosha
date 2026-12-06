@@ -5205,6 +5205,7 @@ mod error_path_tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("keep".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
