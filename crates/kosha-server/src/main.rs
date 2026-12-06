@@ -11103,7 +11103,13 @@ fn validate_embedding_schema_field_types(schema: &serde_json::Value) -> Result<(
 /// field's `stopwords`)
 /// and embedding declarations pass through unchanged.
 fn parse_namespace_schema(value: &serde_json::Value) -> Result<serde_json::Value, String> {
-    const EXTENSIONS: [&str; 3] = ["default_analyzer", "default_stopwords", "default_operator"];
+    const EXTENSIONS: [&str; 5] = [
+        "default_analyzer",
+        "default_stopwords",
+        "default_operator",
+        "dynamic_mapping",
+        "total_fields_limit",
+    ];
     let obj = value
         .as_object()
         .ok_or("schema must be an object with a 'fields' map")?;

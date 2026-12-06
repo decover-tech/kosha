@@ -5422,9 +5422,9 @@ impl Searcher {
         segment_id: &str,
         seg_dir: PathBuf,
         load_vectors: bool,
-        // Borrowed: only a cold open needs its own copy, and most calls
-        // find the segment already open.
-        footer: Option<&kosha_core::Footer>,
+        // Shared Arc: avoids deep-cloning wide footers (5,000+ blooms /
+        // column metas) on cold segment opens (#704).
+        footer: Option<Arc<kosha_core::Footer>>,
         permit: Option<&AdmissionPermit>,
         stats: Option<&OpenStatsCollector>,
     ) -> Result<Arc<TrackedSegment>, KoshaError> {
@@ -5451,10 +5451,10 @@ impl Searcher {
                 ledger: Arc::clone(&self.ledger),
                 tenant: tenant.to_string(),
             });
-        let reader = SegmentReader::open_with_footer_options(
+        let reader = SegmentReader::open_with_arc_footer(
             seg_dir,
             load_vectors,
-            footer.cloned(),
+            footer,
             Some(postings_account),
         )?;
         let tracked = Arc::new(TrackedSegment::new(
@@ -5643,7 +5643,7 @@ impl Searcher {
                 &entry.segment_id.0,
                 seg_dir,
                 load_vectors,
-                manifest.segment_footer(&entry.segment_id),
+                manifest.segment_footer_arc(&entry.segment_id),
                 Some(&permit),
                 None,
             ) {
@@ -5812,7 +5812,7 @@ impl Searcher {
                         &entry.segment_id.0,
                         seg_dir,
                         true,
-                        manifest.segment_footer(&entry.segment_id),
+                        manifest.segment_footer_arc(&entry.segment_id),
                         Some(permit),
                         Some(open_stats),
                     )
@@ -6052,7 +6052,7 @@ impl Searcher {
                         &entry.segment_id.0,
                         seg_dir,
                         true,
-                        manifest.segment_footer(&entry.segment_id),
+                        manifest.segment_footer_arc(&entry.segment_id),
                         Some(permit),
                         Some(open_stats),
                     )
@@ -6683,7 +6683,7 @@ impl Searcher {
                             &entry.segment_id.0,
                             dir,
                             load_vectors,
-                            manifest.segment_footer(&entry.segment_id),
+                            manifest.segment_footer_arc(&entry.segment_id),
                             Some(permit),
                             Some(open_stats),
                         )
@@ -6953,7 +6953,7 @@ impl Searcher {
                         dir,
                         // Lexical only: the shared floor never runs for kNN.
                         false,
-                        manifest.segment_footer(&entry.segment_id),
+                        manifest.segment_footer_arc(&entry.segment_id),
                         Some(permit),
                         Some(open_stats),
                     ) else {
@@ -7092,20 +7092,17 @@ impl Searcher {
         // ceiling (issue #248); `None` prunes against the local floor only.
         shared_wand: Option<SharedWand<'_>>,
     ) -> Result<Option<SegmentOutput>, KoshaError> {
-        let manifest_footer = manifest.segment_footer(&entry.segment_id);
+        let mut manifest_footer = manifest.segment_footer_arc(&entry.segment_id);
         let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
 
         // Prune via footer blooms before opening inverted/filters/vectors.
         // A pruned segment needs nothing local: a query node never
         // hydrates it.
         if query.has_prunable_filter() || term_prune.is_some() {
-            let footer = match manifest_footer {
-                Some(footer) => Some(std::borrow::Cow::Borrowed(footer)),
-                None => SegmentReader::read_footer(&seg_dir)
-                    .ok()
-                    .map(std::borrow::Cow::Owned),
-            };
-            if let Some(footer) = footer.as_deref() {
+            if manifest_footer.is_none() {
+                manifest_footer = SegmentReader::read_footer(&seg_dir).ok().map(Arc::new);
+            }
+            if let Some(footer) = manifest_footer.as_deref() {
                 if !query.segment_may_match_filters(footer) {
                     if query.segment_pruned_by_range(footer) {
                         open_stats

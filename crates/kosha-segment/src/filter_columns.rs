@@ -78,10 +78,11 @@ const TOC_HEADER_LEN: usize = 12;
 pub const ZONE_BLOCK: usize = 4096;
 
 /// Filter index format this process writes: `1` (`filters.bin`, the
-/// default) or `2` (columnar). Read from `KOSHA_FILTERS_WRITE_VERSION`.
+/// default), `2` (columnar `filters-NNN.col`), or `3` (packed columnar
+/// `filters.pack`, #704). Read from `KOSHA_FILTERS_WRITE_VERSION`.
 ///
-/// Rollout: every reader in this release reads both formats. Keep the gate
-/// at `1` until every query and write node runs a release that reads `2`,
+/// Rollout: every reader in this release reads all three formats. Keep the gate
+/// at `1` until every query and write node runs a release that reads `2`/`3`,
 /// then flip writers. Rollback: set it back to `1`; compaction rewrites
 /// columnar segments as `filters.bin` as it merges them. Columnar segments
 /// already in S3 stay unreadable by a pre-#244 binary (it finds no
@@ -93,9 +94,10 @@ pub fn filters_write_version() -> u32 {
         Ok(v) => match v.trim() {
             "1" | "" => 1,
             "2" => 2,
+            "3" => 3,
             other => {
                 eprintln!(
-                    "WARN: KOSHA_FILTERS_WRITE_VERSION={other} not supported (expected 1 or 2); \
+                    "WARN: KOSHA_FILTERS_WRITE_VERSION={other} not supported (expected 1, 2 or 3); \
                      writing filters.bin"
                 );
                 1
@@ -1065,9 +1067,15 @@ impl FiltersToc {
     }
 
     pub fn find(&self, name: &str, kind: FilterColumnKind) -> Option<&FilterColumnMeta> {
-        self.columns
-            .iter()
-            .find(|c| c.name == name && c.kind == kind)
+        // `build_columns` and `build_packed_columns` always emit columns sorted
+        // by `(kind, name)`, making lookup O(log N) for wide schemas (#704).
+        if let Ok(idx) = self
+            .columns
+            .binary_search_by(|c| (c.kind, c.name.as_str()).cmp(&(kind, name)))
+        {
+            return Some(&self.columns[idx]);
+        }
+        None
     }
 }
 
@@ -1112,6 +1120,7 @@ pub fn build_columns(
             kind,
             id: id as u32,
             bytes: bytes.len() as u64,
+            pack_offset: None,
             stats: column_stats(&column),
         };
         drop(column);
@@ -1119,6 +1128,59 @@ pub fn build_columns(
         metas.push(meta);
     }
     Ok(metas)
+}
+
+/// Build and encode every column into a single packed `filters.pack` buffer
+/// (`KOSHA_FILTERS_WRITE_VERSION=3`, #704). Eliminates per-field file sprawl
+/// for wide schemas (5,000+ fields -> 1 file instead of 5,000+ files) while
+/// keeping O(1) range-read access to each column via `pack_offset` + `bytes`.
+pub fn build_packed_columns(
+    doc_count: u32,
+    strings: &HashMap<String, Vec<(u32, String)>>,
+    integers: &HashMap<String, Vec<(u32, i64)>>,
+    floats: &HashMap<String, Vec<(u32, f64)>>,
+) -> Result<(Vec<FilterColumnMeta>, Vec<u8>), KoshaError> {
+    let mut keys: Vec<(FilterColumnKind, &str)> = strings
+        .keys()
+        .map(|n| (FilterColumnKind::String, n.as_str()))
+        .chain(
+            integers
+                .keys()
+                .map(|n| (FilterColumnKind::Integer, n.as_str())),
+        )
+        .chain(floats.keys().map(|n| (FilterColumnKind::Float, n.as_str())))
+        .collect();
+    keys.sort_unstable();
+    let mut metas = Vec::with_capacity(keys.len());
+    let mut pack = Vec::new();
+    for (id, (kind, name)) in keys.into_iter().enumerate() {
+        let column = match kind {
+            FilterColumnKind::String => {
+                FilterColumn::String(StringColumn::from_entries(&strings[name])?)
+            }
+            FilterColumnKind::Integer => {
+                FilterColumn::Integer(NumericColumn::from_entries(&integers[name]))
+            }
+            FilterColumnKind::Float => {
+                FilterColumn::Float(NumericColumn::from_entries(&floats[name]))
+            }
+        };
+        let bytes = encode_column(&column, doc_count);
+        let offset = pack.len() as u64;
+        let len = bytes.len() as u64;
+        let meta = FilterColumnMeta {
+            name: name.to_string(),
+            kind,
+            id: id as u32,
+            bytes: len,
+            pack_offset: Some(offset),
+            stats: column_stats(&column),
+        };
+        drop(column);
+        pack.extend_from_slice(&bytes);
+        metas.push(meta);
+    }
+    Ok((metas, pack))
 }
 
 /// Read a whole file; `Ok(None)` when it is absent or empty (not hydrated
@@ -1130,6 +1192,51 @@ pub(crate) fn read_present(path: &Path) -> Result<Option<Vec<u8>>, KoshaError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Read `[offset .. offset + len]` from an open packed column file.
+pub(crate) fn read_range_from_file(
+    file: &mut std::fs::File,
+    file_len: u64,
+    offset: u64,
+    len: u64,
+    what: &str,
+) -> Result<Vec<u8>, KoshaError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| corrupt(what, "column offset/length overflow"))?;
+    if end > file_len {
+        return Err(corrupt(
+            what,
+            format!("column range {offset}..{end} past packed file length {file_len}"),
+        ));
+    }
+    let len_usize = usize::try_from(len).map_err(|_| corrupt(what, "column length overflow"))?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len_usize];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Read `[offset .. offset + len]` from a packed `filters.pack` file;
+/// `Ok(None)` when the file is absent or empty (not hydrated yet).
+pub(crate) fn read_present_range(
+    path: &Path,
+    offset: u64,
+    len: u64,
+    what: &str,
+) -> Result<Option<Vec<u8>>, KoshaError> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let file_len = file.metadata()?.len();
+    if file_len == 0 {
+        return Ok(None);
+    }
+    read_range_from_file(&mut file, file_len, offset, len, what).map(Some)
 }
 
 /// Whether every filter file `footer` names is present (non-empty) in
@@ -1311,5 +1418,68 @@ mod tests {
         let last = bad.len() - 2;
         bad[last] ^= 1;
         assert!(FiltersToc::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn packed_columns_round_trip_range_read_and_fail_closed() {
+        let mut strings_map = HashMap::new();
+        strings_map.insert("service".to_string(), strings());
+        strings_map.insert(
+            "host".to_string(),
+            vec![(0, "h1".into()), (1, "h2".into()), (2, "h1".into())],
+        );
+        let mut ints = HashMap::new();
+        ints.insert("status".to_string(), vec![(0, 200i64), (1, 500i64)]);
+        let mut floats = HashMap::new();
+        floats.insert("latency".to_string(), vec![(0, 1.5f64), (1, 12.25f64)]);
+
+        let (metas, pack) = build_packed_columns(8, &strings_map, &ints, &floats).unwrap();
+        assert_eq!(metas.len(), 4);
+        assert!(metas.iter().all(|m| m.pack_offset.is_some()));
+        assert!(metas
+            .iter()
+            .all(|m| m.file_name() == kosha_core::FILTERS_PACK_FILE));
+
+        let toc = FiltersToc {
+            doc_count: 8,
+            columns: metas.clone(),
+        };
+        assert!(toc.find("service", FilterColumnKind::String).is_some());
+        assert!(toc.find("status", FilterColumnKind::Integer).is_some());
+        assert!(toc.find("latency", FilterColumnKind::Float).is_some());
+        assert!(toc.find("missing", FilterColumnKind::String).is_none());
+
+        let dir =
+            std::env::temp_dir().join(format!("kosha-packed-cols-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack_path = dir.join(kosha_core::FILTERS_PACK_FILE);
+        std::fs::write(&pack_path, &pack).unwrap();
+
+        for meta in &metas {
+            let bytes = read_present_range(
+                &pack_path,
+                meta.pack_offset.unwrap(),
+                meta.bytes,
+                "filters.pack",
+            )
+            .unwrap()
+            .expect("present");
+            let decoded = decode_column(&bytes, meta.kind, 8, &meta.name).unwrap();
+            assert!(!decoded.is_empty());
+        }
+
+        // Truncated pack file fails closed on out-of-range offset/len.
+        let last = metas.last().unwrap();
+        std::fs::write(&pack_path, &pack[..pack.len() - 1]).unwrap();
+        assert!(read_present_range(
+            &pack_path,
+            last.pack_offset.unwrap(),
+            last.bytes,
+            "filters.pack",
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

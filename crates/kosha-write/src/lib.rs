@@ -657,6 +657,10 @@ struct NamespaceHandle {
     /// vector column and a late-interaction bag field (#205, whose
     /// dimension is its tokens') are tracked apart.
     vector_dims: Mutex<Option<HashMap<VectorDimKey, usize>>>,
+    /// Distinct field names written to this namespace (#704), learned lazily
+    /// from segment footers, schema declarations and the write buffer only
+    /// when a `total_fields_limit` is active.
+    known_fields: Mutex<Option<HashSet<String>>>,
     /// One id index build at a time per namespace ([`Indexer::ensure_id_index`]):
     /// callers that find the index missing share one fetch and one build,
     /// and the build owns [`NamespaceState::id_index_base`] while it runs.
@@ -760,6 +764,30 @@ pub struct DeleteOutcome {
     pub segments_pruned: usize,
 }
 
+/// Server-wide fallback cap on distinct field names per namespace when a
+/// namespace's schema does not declare `total_fields_limit` (#704).
+/// `0` or unset means unlimited.
+fn default_total_fields_limit_from_env() -> Option<u32> {
+    match std::env::var("KOSHA_DEFAULT_TOTAL_FIELDS_LIMIT") {
+        Ok(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                return None;
+            }
+            match trimmed.parse::<u32>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => {
+                    eprintln!(
+                        "WARN: KOSHA_DEFAULT_TOTAL_FIELDS_LIMIT={trimmed} not valid (expected non-negative integer); leaving unlimited"
+                    );
+                    None
+                }
+            }
+        }
+        Err(_) => None,
+    }
+}
+
 /// Thread-safe indexer with per-namespace isolation (DESIGN.md §7.1).
 ///
 /// Request handlers share one `Indexer` without a process-wide mutex: each
@@ -819,6 +847,10 @@ pub struct Indexer {
     deletes_loader: Mutex<Option<Arc<DeletesLoader>>>,
     post_durable_lease_check: Mutex<Option<Arc<PostDurableLeaseCheck>>>,
     deletes_loads: std::sync::atomic::AtomicU64,
+    /// Server-wide fallback cap on distinct field names per namespace when
+    /// `NamespaceSchema::total_fields_limit` is unset (#704). `None` = unlimited.
+    /// Read from `KOSHA_DEFAULT_TOTAL_FIELDS_LIMIT` (`0` or unset = unlimited).
+    default_total_fields_limit: Option<u32>,
 }
 
 impl Indexer {
@@ -910,6 +942,7 @@ impl Indexer {
             deletes_loader: Mutex::new(None),
             post_durable_lease_check: Mutex::new(None),
             deletes_loads: std::sync::atomic::AtomicU64::new(0),
+            default_total_fields_limit: default_total_fields_limit_from_env(),
         };
 
         // Recover un-flushed documents from WAL on startup.
@@ -961,6 +994,13 @@ impl Indexer {
     /// Enable or disable the WAL.
     pub fn with_wal(mut self, enabled: bool) -> Self {
         self.wal_enabled = enabled;
+        self
+    }
+
+    /// Override the default per-namespace `total_fields_limit` (#704) when
+    /// a namespace's schema does not declare one. `None` = unlimited.
+    pub fn with_default_total_fields_limit(mut self, limit: Option<u32>) -> Self {
+        self.default_total_fields_limit = limit.filter(|&n| n > 0);
         self
     }
 
@@ -1208,6 +1248,7 @@ impl Indexer {
                     }),
                     flush_done: Condvar::new(),
                     vector_dims: Mutex::new(None),
+                    known_fields: Mutex::new(None),
                     id_index_build: Mutex::new(()),
                     append_prep: Mutex::new(()),
                 })
@@ -1995,6 +2036,127 @@ impl Indexer {
         Ok(())
     }
 
+    /// Enforce `NamespaceSchema::total_fields_limit` (or
+    /// `KOSHA_DEFAULT_TOTAL_FIELDS_LIMIT`, #704) on incoming documents before
+    /// writing to the WAL. Rejects the batch with `InvalidQuery` (HTTP 400)
+    /// when accepting it would push distinct field names past the cap.
+    ///
+    /// Fast path: zero work when neither schema nor server default sets a cap.
+    fn check_total_fields_limit(
+        &self,
+        namespace: &NamespaceId,
+        handle: &NamespaceHandle,
+        documents: &[Document],
+    ) -> Result<(), KoshaError> {
+        let limit = handle
+            .state
+            .lock()
+            .unwrap()
+            .manifest
+            .schema
+            .as_ref()
+            .and_then(|s| s.total_fields_limit)
+            .or(self.default_total_fields_limit);
+        let Some(limit) = limit else {
+            return Ok(());
+        };
+        let mut guard = handle.known_fields.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(self.known_fields(namespace, handle));
+        }
+        let known = guard.as_mut().unwrap();
+        let mut new_fields: HashSet<&str> = HashSet::new();
+        for doc in documents {
+            for f in &doc.fields {
+                if !known.contains(&f.name) {
+                    new_fields.insert(f.name.as_str());
+                }
+            }
+        }
+        if known.len() + new_fields.len() > limit as usize {
+            return Err(KoshaError::InvalidQuery(format!(
+                "Limit of total fields [{limit}] in namespace '{}' has been exceeded \
+                 (existing: {}, new: {})",
+                namespace.0,
+                known.len(),
+                new_fields.len()
+            )));
+        }
+        for name in new_fields {
+            known.insert(name.to_string());
+        }
+        Ok(())
+    }
+
+    /// Distinct field names already present in `namespace`, collected from
+    /// declared schema fields, segment footers, flushing docs and buffered docs.
+    fn known_fields(&self, namespace: &NamespaceId, handle: &NamespaceHandle) -> HashSet<String> {
+        let state = handle.state.lock().unwrap().clone();
+        let mut fields = HashSet::new();
+        if let Some(schema) = &state.manifest.schema {
+            for name in schema.fields.keys() {
+                fields.insert(name.clone());
+            }
+        }
+        for entry in &state.manifest.segments {
+            let local;
+            let footer = match state.manifest.segment_footer(&entry.segment_id) {
+                Some(f) => f,
+                None => {
+                    let seg_dir =
+                        state
+                            .manifest
+                            .segment_dir(&self.data_dir, namespace, &entry.segment_id);
+                    match kosha_segment::SegmentReader::read_footer(&seg_dir) {
+                        Ok(f) => {
+                            local = f;
+                            &local
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            };
+            if let Some(cols) = footer.filter_columns.as_ref() {
+                for col in cols {
+                    fields.insert(col.name.clone());
+                }
+            }
+            if let Some(blooms) = footer.filter_blooms.as_ref() {
+                for name in blooms.keys() {
+                    fields.insert(name.clone());
+                }
+            }
+            if let Some(fi) = footer.field_index.as_ref() {
+                for name in fi.fields.keys() {
+                    fields.insert(name.clone());
+                }
+            }
+            if let Some(vfields) = footer.vector_fields.as_ref() {
+                for vf in vfields {
+                    fields.insert(vf.name.clone());
+                }
+            }
+            for mv in &footer.multi_vectors {
+                fields.insert(mv.name.clone());
+            }
+        }
+        for batch in &state.flushing_docs {
+            for doc in batch.iter() {
+                for f in &doc.fields {
+                    fields.insert(f.name.clone());
+                }
+            }
+        }
+        if let Some(buf) = &state.buffer {
+            for doc in &buf.documents {
+                for f in &doc.fields {
+                    fields.insert(f.name.clone());
+                }
+            }
+        }
+        fields
+    }
+
     /// Vector field dimensions already in the namespace: from the schema
     /// (`vector_dims` / `embedding.dims`), from the footers
     /// of its segments (those written since #204 list their columns, and
@@ -2290,6 +2452,7 @@ impl Indexer {
                 self.flush_namespace(&namespace)?;
             }
             self.check_vector_dims(&namespace, &handle, &documents)?;
+            self.check_total_fields_limit(&namespace, &handle, &documents)?;
             let state = handle.state.lock().unwrap();
             if state.id_index.is_some() {
                 break (writes, state);
@@ -2588,6 +2751,7 @@ impl Indexer {
                 self.flush_namespace(&namespace)?;
             }
             self.check_vector_dims(&namespace, &handle, &documents)?;
+            self.check_total_fields_limit(&namespace, &handle, &documents)?;
             let compact = handle.compact.lock().unwrap();
             let mutation = handle.mutation.lock().unwrap();
             let state = handle.state.lock().unwrap();
@@ -4007,6 +4171,7 @@ impl Indexer {
         // write (#204); `vector_dims` is only ever locked before `state`.
         drop(state);
         handle.vector_dims.lock().unwrap().take();
+        handle.known_fields.lock().unwrap().take();
         let mut state = handle.state.lock().unwrap();
         if state.known && state.manifest.version > manifest.version {
             return;
@@ -4167,6 +4332,7 @@ impl Indexer {
         state.known = true;
         drop(state);
         *handle.vector_dims.lock().unwrap() = None;
+        *handle.known_fields.lock().unwrap() = None;
         Ok(true)
     }
 
@@ -4533,6 +4699,7 @@ impl Indexer {
             if let Some(&idx) = held_positions.get(&target_ns) {
                 let handle = &handles[idx];
                 handle.vector_dims.lock().unwrap().take();
+                handle.known_fields.lock().unwrap().take();
                 let mut state = handle.state.lock().unwrap();
                 new_manifest.carry_segment_footers_from(&state.manifest);
                 Self::set_id_index_aside(&mut state);
@@ -11768,6 +11935,130 @@ mod tests {
         let mut expected_sorted = expected_live;
         expected_sorted.sort();
         assert_eq!(actual_live, expected_sorted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn total_fields_limit_enforced_from_schema_and_default() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-total-fields-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let idx = Indexer::new(dir.clone())
+            .with_wal(false)
+            .with_default_total_fields_limit(Some(3));
+        let ns = NamespaceId("logs".into());
+
+        // First write adds 3 distinct fields -> accepted.
+        let doc1 = Document {
+            id: DocumentId("d1".into()),
+            fields: vec![
+                Field::keyword("a", "1"),
+                Field::keyword("b", "2"),
+                Field::integer("c", 3),
+            ],
+        };
+        idx.index_documents(ns.clone(), vec![doc1]).unwrap();
+        idx.flush_namespace(&ns).unwrap();
+
+        // Repeat of existing fields -> still 3 distinct -> accepted.
+        let doc2 = Document {
+            id: DocumentId("d2".into()),
+            fields: vec![Field::keyword("a", "x"), Field::integer("c", 9)],
+        };
+        idx.index_documents(ns.clone(), vec![doc2]).unwrap();
+
+        // New 4th field -> rejected with InvalidQuery mentioning the limit.
+        let doc3 = Document {
+            id: DocumentId("d3".into()),
+            fields: vec![Field::keyword("d", "overflow")],
+        };
+        let err = idx.index_documents(ns.clone(), vec![doc3]).unwrap_err();
+        assert!(
+            matches!(&err, KoshaError::InvalidQuery(msg) if msg.contains("Limit of total fields [3]")),
+            "expected field-limit error, got {err:?}"
+        );
+
+        // Raising the namespace's schema cap overrides the server default.
+        idx.set_schema(
+            &ns,
+            kosha_core::NamespaceSchema {
+                total_fields_limit: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let doc4 = Document {
+            id: DocumentId("d4".into()),
+            fields: vec![Field::keyword("d", "ok"), Field::keyword("e", "ok")],
+        };
+        idx.index_documents(ns.clone(), vec![doc4]).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packed_v3_wide_segment_round_trips_and_filters() {
+        let dir = std::env::temp_dir().join(format!("kosha-packed-v3-wide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let seg_dir = dir.join("seg-v3");
+        std::fs::create_dir_all(&seg_dir).unwrap();
+        let mut w = kosha_segment::SegmentWriter::new(SegmentId("seg-v3".into()), seg_dir.clone())
+            .with_filters_write_version(3);
+        for d in 0..20u32 {
+            let mut fields = vec![
+                Field::date_val("@timestamp", format!("2026-12-01T00:00:{:02}Z", d)),
+                Field::keyword("service", format!("svc-{}", d % 4)),
+            ];
+            for f in 0..100usize {
+                fields.push(Field::keyword(
+                    format!("attr.{f:03}"),
+                    format!("v{}", d % 5),
+                ));
+            }
+            w.add_document(DocumentId(format!("d{d}")), fields);
+        }
+        let footer = w.finalize(kosha_core::Bm25Params::default()).unwrap();
+        // Packed v3 emits filters.pack + filters.toc, zero filters-NNN.col files.
+        assert!(seg_dir.join(kosha_core::FILTERS_TOC_FILE).is_file());
+        assert!(seg_dir.join(kosha_core::FILTERS_PACK_FILE).is_file());
+        let col_files: usize = std::fs::read_dir(&seg_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".col"))
+            .count();
+        assert_eq!(
+            col_files, 0,
+            "v3 packed mode must not emit per-column .col files"
+        );
+
+        // Wide footer (>64 columns) uses compact JSON (no pretty newlines).
+        let raw_footer = std::fs::read_to_string(seg_dir.join("footer.json")).unwrap();
+        assert!(
+            !raw_footer.contains('\n'),
+            "wide footer should be compact JSON"
+        );
+
+        // Deduplicated filter_files_for lists filters.pack only once.
+        assert_eq!(
+            footer.filter_files_for(None),
+            vec![
+                kosha_core::FILTERS_TOC_FILE.to_string(),
+                kosha_core::FILTERS_PACK_FILE.to_string()
+            ]
+        );
+
+        let reader = kosha_segment::SegmentReader::open_with_arc_footer(
+            seg_dir.clone(),
+            false,
+            Some(std::sync::Arc::new(footer)),
+            None,
+        )
+        .unwrap();
+        let clause: kosha_core::FilterClause =
+            serde_json::from_str(r#"{"term": {"attr.042": "v2"}}"#).unwrap();
+        let matched: Vec<u32> = reader.evaluate_filter(&clause).unwrap().iter().collect();
+        assert_eq!(matched, vec![2, 7, 12, 17]);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

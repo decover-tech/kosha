@@ -28,8 +28,8 @@ pub mod sharding;
 pub mod split;
 pub mod tenancy;
 pub use analysis::{
-    AnalysisConfig, AnalyzerSpec, EmbeddingSpec, FieldSchema, NamespaceSchema, Pinning,
-    SegmentAnalysis, TokenFilterSpec, TokenizerKind, MAX_PINNED_REPLICAS,
+    AnalysisConfig, AnalyzerSpec, DynamicMappingMode, EmbeddingSpec, FieldSchema, NamespaceSchema,
+    Pinning, SegmentAnalysis, TokenFilterSpec, TokenizerKind, MAX_PINNED_REPLICAS,
 };
 pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
@@ -3769,19 +3769,24 @@ pub struct FilterColumnStats {
 /// Longest string min/max kept in [`FilterColumnStats`].
 pub const FILTER_STAT_MAX_STRING_BYTES: usize = 64;
 
-/// One entry of the columnar filter directory (#244). See
+/// One entry of the columnar filter directory (#244, #704). See
 /// `Footer::filter_columns`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FilterColumnMeta {
     pub name: String,
     pub kind: FilterColumnKind,
-    /// Column file id: the data lives in `filters-{id:03}.col`. Files are
-    /// numbered rather than named after the field because field names are
-    /// arbitrary strings (`/`, `..`, very long, non-ASCII).
+    /// Column id: in v2 the data lives in `filters-{id:03}.col`; in v3
+    /// (`pack_offset.is_some()`) it lives inside `filters.pack` at
+    /// `[pack_offset .. pack_offset + bytes]`.
     pub id: u32,
-    /// Size of the column file in bytes.
+    /// Size of the encoded column payload in bytes.
     #[serde(default)]
     pub bytes: u64,
+    /// Byte offset inside [`FILTERS_PACK_FILE`] (`KOSHA_FILTERS_WRITE_VERSION=3`,
+    /// #704). `None` means the column lives in its own `filters-{id:03}.col`
+    /// file (`KOSHA_FILTERS_WRITE_VERSION=2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_offset: Option<u64>,
     #[serde(default)]
     pub stats: FilterColumnStats,
 }
@@ -3789,12 +3794,18 @@ pub struct FilterColumnMeta {
 impl FilterColumnMeta {
     /// Basename of this column's file inside the segment directory.
     pub fn file_name(&self) -> String {
-        filter_column_file_name(self.id)
+        if self.pack_offset.is_some() {
+            FILTERS_PACK_FILE.to_string()
+        } else {
+            filter_column_file_name(self.id)
+        }
     }
 }
 
 /// Name of the columnar filter directory file (#244).
 pub const FILTERS_TOC_FILE: &str = "filters.toc";
+/// Name of the packed columnar filter file (`KOSHA_FILTERS_WRITE_VERSION=3`, #704).
+pub const FILTERS_PACK_FILE: &str = "filters.pack";
 /// Name of the legacy row-oriented filter file.
 pub const FILTERS_BIN_FILE: &str = "filters.bin";
 
@@ -3803,10 +3814,11 @@ pub fn filter_column_file_name(id: u32) -> String {
     format!("filters-{id:03}.col")
 }
 
-/// Whether `name` is a columnar filter file (`filters.toc` or a
-/// `filters-NNN.col`).
+/// Whether `name` is a columnar filter file (`filters.toc`, `filters.pack`,
+/// or a `filters-NNN.col`).
 pub fn is_filter_column_file(name: &str) -> bool {
     name == FILTERS_TOC_FILE
+        || name == FILTERS_PACK_FILE
         || name.strip_prefix("filters-").is_some_and(|rest| {
             rest.strip_suffix(".col")
                 .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
@@ -3814,9 +3826,10 @@ pub fn is_filter_column_file(name: &str) -> bool {
 }
 
 impl Footer {
-    /// The filter files a query touching `fields` needs locally (#244):
+    /// The filter files a query touching `fields` needs locally (#244, #704):
     /// `filters.bin` for a legacy segment, otherwise `filters.toc` plus
-    /// the column of every `(name, kind)` whose name is in `fields`.
+    /// the file(s) of every `(name, kind)` whose name is in `fields`
+    /// (deduplicated so packed `filters.pack` appears at most once).
     /// `fields == None` means every column (admin paths, compaction).
     pub fn filter_files_for(
         &self,
@@ -3826,12 +3839,20 @@ impl Footer {
             None => vec![FILTERS_BIN_FILE.to_string()],
             Some(columns) => {
                 let mut files = vec![FILTERS_TOC_FILE.to_string()];
-                files.extend(
-                    columns
-                        .iter()
-                        .filter(|c| fields.is_none_or(|f| f.contains(&c.name)))
-                        .map(FilterColumnMeta::file_name),
-                );
+                let mut seen_pack = false;
+                for c in columns
+                    .iter()
+                    .filter(|c| fields.is_none_or(|f| f.contains(&c.name)))
+                {
+                    if c.pack_offset.is_some() {
+                        if !seen_pack {
+                            seen_pack = true;
+                            files.push(FILTERS_PACK_FILE.to_string());
+                        }
+                    } else {
+                        files.push(c.file_name());
+                    }
+                }
                 files
             }
         }
@@ -5018,6 +5039,10 @@ impl Manifest {
 
     pub fn segment_footer(&self, segment_id: &SegmentId) -> Option<&Footer> {
         self.segment_footers.get(segment_id).map(Arc::as_ref)
+    }
+
+    pub fn segment_footer_arc(&self, segment_id: &SegmentId) -> Option<Arc<Footer>> {
+        self.segment_footers.get(segment_id).cloned()
     }
 
     /// The segment's footer for pruning: the manifest's own copy, borrowed,
@@ -7895,6 +7920,7 @@ mod tests {
                     kind,
                     id: id as u32,
                     bytes: 0,
+                    pack_offset: None,
                     stats,
                 })
                 .collect(),
@@ -8429,7 +8455,12 @@ mod filter_column_field_tests {
     fn column_file_names() {
         assert_eq!(filter_column_file_name(7), "filters-007.col");
         assert_eq!(filter_column_file_name(1234), "filters-1234.col");
-        for yes in ["filters.toc", "filters-000.col", "filters-1234.col"] {
+        for yes in [
+            "filters.toc",
+            "filters.pack",
+            "filters-000.col",
+            "filters-1234.col",
+        ] {
             assert!(is_filter_column_file(yes), "{yes}");
         }
         for no in [

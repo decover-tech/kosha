@@ -306,6 +306,27 @@ impl AnalyzerSpec {
     }
 }
 
+/// Dynamic field typing mode for schemaless JSON ingestion (#704),
+/// primarily used by the OpenSearch document and `_bulk` endpoints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DynamicMappingMode {
+    /// Legacy default: JSON strings map to `Text`, numbers to `Float`.
+    #[default]
+    Default,
+    /// Log-optimized dynamic mapping (#704): ISO-8601 date strings map to
+    /// `Date`, short strings (`<= 256` chars) map to `Keyword` (avoiding
+    /// inverted-index postings bloat on dynamic labels/tags), longer strings
+    /// map to `Text`, and whole integers map to `Integer`. Explicit schema
+    /// field types always override dynamic inference.
+    Log,
+    /// Log multi-field mode (#704): ISO-8601 date strings map to `Date`,
+    /// whole integers map to `Integer`, and strings map to `Text` (searchable
+    /// full-text while still filterable/aggregatable via `.keyword` /
+    /// `text_filter_ignore_above`).
+    LogTextAndKeyword,
+}
+
 /// Proto `NamespaceSchema`. Kosha is otherwise schemaless (clients send
 /// typed fields with every document), so only the analysis and embedding
 /// settings and `indexed: false` (a store-only field, #727) are honored;
@@ -348,6 +369,15 @@ pub struct NamespaceSchema {
     /// distinct shards cannot disagree on dimensions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vector_dims: BTreeMap<String, u32>,
+    /// Dynamic field typing mode for schemaless JSON writes (#704).
+    /// `None` preserves [`DynamicMappingMode::Default`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_mapping: Option<DynamicMappingMode>,
+    /// Maximum number of distinct field names allowed in this namespace (#704),
+    /// analogous to OpenSearch's `index.mapping.total_fields.limit`.
+    /// `None` defers to the server default (`KOSHA_DEFAULT_TOTAL_FIELDS_LIMIT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_fields_limit: Option<u32>,
 }
 
 /// Most pinned replicas one namespace may reserve.
@@ -477,6 +507,9 @@ impl NamespaceSchema {
 
     pub fn resolve(&self) -> Result<AnalysisConfig, String> {
         self.validate_embeddings()?;
+        if self.total_fields_limit == Some(0) {
+            return Err("total_fields_limit must be at least 1".into());
+        }
         let default =
             AnalyzerSpec::resolve(&self.default_analyzer, self.default_stopwords.as_deref())
                 .map_err(|e| format!("default_analyzer: {e}"))?;
