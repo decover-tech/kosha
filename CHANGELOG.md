@@ -6,6 +6,30 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.6.5] - 2026-12-05
+
+Hotfix on the 0.6.4 line (branch `release/0.6.x`): backport of PR #906 first-time BM25 query latency fixes only.
+
+### Performance
+
+- Query / posting spans: resolve `is_split_inverted` and `posting_term_spans` directly from
+  `Searcher`'s open `SegmentCache` in memory before touching on-disk `inverted.idx`; resolve cold
+  misses in parallel via `rayon` in `PostingSpanHydrator::hydrate_with` and confirm queued span
+  ranges directly without re-running `SpanIndex::load` (#906).
+- Segment open / norms: validate contiguous `SplitInvertedIndex` term pools with a single SIMD
+  `from_utf8` pass, and stream `(doc_id, tf)` blocks in `SegmentReader::field_lengths` without
+  allocating `Vec<Posting>` or polluting `PostingsCache` (#906).
+- Hydration coordination: batch Postgres `hydration_leases` claims/releases in chunks of 500
+  (`try_claim_many`, `release_many`, bounded `release_many_async`), fetch owned files from S3
+  before peer waits, and stream peer-owned files concurrently (#906).
+- Cold scaffolding: collapse `footer.json`, `inverted.idx`, and `doc_store.offsets` into one S3
+  round trip for unfiltered non-kNN queries with no filter columns or term-bloom pruning (such as
+  unfiltered composite `rank_by` BM25) (#906).
+- Compaction & warming: raise `DEFAULT_MAX_MERGEABLE_DOCS` to `500_000` (with `0` disabling the
+  doc-count ceiling), record `FileClass::Postings` for composite `rank_by` BM25 / fuzzy /
+  multi-RRF lexical queries, and warm `SegmentCache` (`load_vectors = false`) for lexical-only
+  namespaces (#906).
+
 ## [0.6.4] - 2026-12-05
 
 Hotfix on the 0.6.3 line (branch `release/0.6.x`): SPFresh rebalance thrash fix and compaction throughput / disk-safety fixes only.
