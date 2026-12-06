@@ -440,6 +440,10 @@ struct AppState {
     /// scheduled or requested through the API, is registered here, so the
     /// global concurrency budget and one-pass-per-namespace hold across both.
     compaction: compaction_sched::CompactionRegistry,
+    /// Cached remote byte sizes of immutable segments, keyed by namespace and
+    /// segment id. Avoids re-paginating the entire namespace prefix in S3 on
+    /// every compaction pass or merge group.
+    compaction_size_cache: Mutex<HashMap<NamespaceId, HashMap<kosha_core::SegmentId, u64>>>,
     /// Segment GC settings (`KOSHA_GC_GRACE`, `KOSHA_LOCAL_GC_GRACE`, …)
     /// and counters (#239).
     gc_settings: segment_gc::GcSettings,
@@ -2320,7 +2324,8 @@ impl AppState {
             .with_flush_bytes(effective_flush_bytes)
             .with_max_concurrent_flush_writers(max_concurrent_flush_writers)
             .with_min_docs_per_flush_writer(min_docs_per_flush_writer)
-            .with_buffered_upserts(buffered_upserts);
+            .with_buffered_upserts(buffered_upserts)
+            .with_compaction_policy(kosha_write::CompactionPolicy::from_env());
 
         // `KOSHA_SEGMENT_CACHE_CAPACITY` / `KOSHA_SEGMENT_CACHE_MAX_BYTES`:
         // how many parsed segments the searcher keeps resident in memory
@@ -2956,6 +2961,7 @@ impl AppState {
             compaction: compaction_sched::CompactionRegistry::new(
                 compaction_sched::SchedulerConfig::from_env(),
             ),
+            compaction_size_cache: Mutex::new(HashMap::new()),
             gc_settings: segment_gc::GcSettings::from_env(),
             gc_stats: segment_gc::GcStats::default(),
             deletion_purge: deletion_purge::PurgeState::default(),
@@ -3287,9 +3293,12 @@ impl AppState {
         let state = Arc::clone(self);
         std::thread::Builder::new()
             .name("kosha-compaction-scheduler".into())
-            .spawn(move || loop {
-                std::thread::sleep(interval);
-                run_compaction_scheduler_tick(&state, Instant::now());
+            .spawn(move || {
+                let mut wake_cursor = 0u64;
+                loop {
+                    state.compaction.wait_for_tick(interval, &mut wake_cursor);
+                    run_compaction_scheduler_tick(&state, Instant::now());
+                }
             })
             .expect("failed to spawn compaction scheduler thread");
     }
@@ -5259,12 +5268,19 @@ impl AppState {
                 let _permit = self.hydration_semaphore.acquire("full_segment");
 
                 let mut logical_paths: Vec<(String, u64)> = Vec::new();
-                for (seg_path, _) in owned {
-                    let Ok(rel_path) = seg_path.strip_prefix(&self.data_dir) else {
-                        continue;
-                    };
-                    let s3_prefix = rel_path.to_string_lossy().into_owned();
-                    match s3.list_with_sizes(&s3_prefix) {
+                let prefixes: Vec<String> = owned
+                    .iter()
+                    .filter_map(|(seg_path, _)| {
+                        seg_path
+                            .strip_prefix(&self.data_dir)
+                            .ok()
+                            .map(|rel| rel.to_string_lossy().into_owned())
+                    })
+                    .collect();
+                for (s3_prefix, listed) in
+                    s3.list_many_with_sizes(&prefixes, self.hydrate_concurrency)
+                {
+                    match listed {
                         Ok(files) if !files.is_empty() => {
                             logical_paths.extend(
                                 files
@@ -14384,6 +14400,9 @@ fn handle_compact_namespace(body: &[u8], tenant: &str, state: &AppState) -> Stri
         state,
         mode,
         req.get("max_segment_bytes").and_then(|v| v.as_u64()),
+        req.get("max_segments_per_merge")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| usize::try_from(v).ok()),
     );
 
     // A sharded namespace (#207) holds its segments in its shards: run one
@@ -14415,6 +14434,35 @@ fn handle_compact_namespace(body: &[u8], tenant: &str, state: &AppState) -> Stri
         Ok(body) if run_async => json_accepted(&body),
         Ok(body) => json_ok(&body),
         Err((status, message)) => api_error_status(status, &message),
+    }
+}
+
+/// RAII guard for a per-namespace compaction lease held on a synchronous path.
+struct CompactionLeaseGuard<'a> {
+    state: &'a AppState,
+    ns: NamespaceId,
+}
+
+impl Drop for CompactionLeaseGuard<'_> {
+    fn drop(&mut self) {
+        self.state
+            .writer_leases
+            .release_compaction_lease(&self.ns, &self.state.controller);
+    }
+}
+
+/// Owned RAII guard for a per-namespace compaction lease held on a spawned
+/// background thread.
+struct OwnedCompactionLeaseGuard {
+    state: Arc<AppState>,
+    ns: NamespaceId,
+}
+
+impl Drop for OwnedCompactionLeaseGuard {
+    fn drop(&mut self) {
+        self.state
+            .writer_leases
+            .release_compaction_lease(&self.ns, &self.state.controller);
     }
 }
 
@@ -14458,6 +14506,29 @@ fn compact_one(
         }
     };
 
+    // Coordinate with peer indexers / writers via the per-namespace compaction
+    // lease (`__compact__/{ns}`), preventing an API `full` pass from racing
+    // scheduled `tiered` passes on another pod and aborting on rebase.
+    let holds_compaction_lease = if state.writer_leases.enabled() {
+        if !state
+            .writer_leases
+            .try_acquire_compaction_lease(ns, &state.controller)
+        {
+            state.compaction.abort_unstarted(&job_id);
+            return Err((
+                409,
+                format!(
+                    "namespace '{}' is currently being compacted by another pod; \
+                     retry once that pass finishes",
+                    ns.0
+                ),
+            ));
+        }
+        true
+    } else {
+        false
+    };
+
     if let Some(job_state) = job_state {
         let response = serde_json::json!({
             "job_id": job_id,
@@ -14466,14 +14537,29 @@ fn compact_one(
             "state": "running",
             "status_url": format!("/v1/admin/compaction-jobs/{job_id}"),
         });
-        let ns = ns.clone();
-        std::thread::Builder::new()
+        let ns_clone = ns.clone();
+        let lease_guard = holds_compaction_lease.then(|| OwnedCompactionLeaseGuard {
+            state: Arc::clone(&job_state),
+            ns: ns_clone.clone(),
+        });
+        let spawned_job_id = job_id.clone();
+        let spawned = std::thread::Builder::new()
             .name("kosha-compaction-job".into())
-            .spawn(move || run_compaction_job(&job_state, &ns, opts, &job_id))
-            .expect("failed to spawn compaction job thread");
+            .spawn(move || {
+                let _lease_guard = lease_guard;
+                run_compaction_job(&job_state, &ns_clone, opts, &spawned_job_id)
+            });
+        if let Err(e) = spawned {
+            state.compaction.abort_unstarted(&job_id);
+            return Err((500, format!("failed to spawn compaction job thread: {e}")));
+        }
         return Ok(response);
     }
 
+    let _lease_guard = holds_compaction_lease.then(|| CompactionLeaseGuard {
+        state,
+        ns: ns.clone(),
+    });
     match run_compaction_job(state, ns, opts, &job_id) {
         Ok(outcome) => Ok(serde_json::json!({
             "job_id": job_id,
@@ -14539,15 +14625,16 @@ fn compact_mode_name(mode: kosha_write::CompactMode) -> &'static str {
     }
 }
 
-/// The indexer's policy with the merge-size cap resolved. Precedence:
-/// policy default (5 GiB) < `KOSHA_COMPACT_MAX_SEGMENT_BYTES` < request
-/// body. `0` disables the cap (the legacy all-to-one full merge, the
-/// 167→1 merge that put the 10M bench box into reclaim stalls; opt back in
-/// explicitly if that's really wanted).
+/// The indexer's policy with merge caps resolved. Precedence:
+/// policy default < env var (`KOSHA_COMPACT_MAX_SEGMENT_BYTES`,
+/// `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE`) < request body. `0` for
+/// `max_segment_bytes` disables the byte cap (the legacy all-to-one full
+/// merge; opt back in explicitly if that's really wanted).
 fn compact_options(
     state: &AppState,
     mode: kosha_write::CompactMode,
     request_max_segment_bytes: Option<u64>,
+    request_max_segments_per_merge: Option<usize>,
 ) -> kosha_write::CompactOptions {
     let mut policy = state.indexer.compaction_policy().clone();
     if let Some(n) = std::env::var("KOSHA_COMPACT_MAX_SEGMENT_BYTES")
@@ -14556,8 +14643,19 @@ fn compact_options(
     {
         policy.max_merged_segment_bytes = n;
     }
+    if let Some(n) = std::env::var("KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= policy.min_mergeable_segments)
+    {
+        policy.max_segments_per_merge = n;
+    }
     if let Some(n) = request_max_segment_bytes {
         policy.max_merged_segment_bytes = n;
+    }
+    if let Some(n) = request_max_segments_per_merge.filter(|&n| n >= policy.min_mergeable_segments)
+    {
+        policy.max_segments_per_merge = n;
     }
     kosha_write::CompactOptions {
         mode,
@@ -14629,27 +14727,152 @@ trait CompactionStorage {
     fn evicts_superseded(&self) -> bool;
 }
 
+/// Maximum missing segments to resolve with parallel per-segment S3 LISTs
+/// before falling back to a single paginated namespace-wide S3 LIST.
+#[cfg(feature = "s3")]
+const COMPACTION_INCREMENTAL_LIST_THRESHOLD: usize = 64;
+
+impl AppState {
+    /// Update the cached remote sizes after a compaction group publishes:
+    /// drop superseded inputs and record the freshly merged output so the next
+    /// pass needs zero S3 LIST calls.
+    fn update_compaction_size_cache(
+        &self,
+        ns: &NamespaceId,
+        removed: &[kosha_core::SegmentId],
+        added: Option<(&kosha_core::SegmentId, u64)>,
+    ) {
+        let mut cache = self.compaction_size_cache.lock().unwrap();
+        let entry = cache.entry(ns.clone()).or_default();
+        for id in removed {
+            entry.remove(id);
+        }
+        if let Some((id, bytes)) = added {
+            if bytes > 0 {
+                entry.insert(id.clone(), bytes);
+            }
+        }
+    }
+}
+
 impl CompactionStorage for AppState {
     fn segment_sizes(
         &self,
         ns: &NamespaceId,
         manifest: &kosha_core::Manifest,
     ) -> HashMap<kosha_core::SegmentId, u64> {
+        let live_ids: std::collections::HashSet<&kosha_core::SegmentId> =
+            manifest.segments.iter().map(|e| &e.segment_id).collect();
         #[cfg_attr(not(feature = "s3"), allow(unused_mut))]
-        let mut remote: HashMap<String, u64> = HashMap::new();
+        let mut remote: HashMap<kosha_core::SegmentId, u64> = {
+            let mut cache = self.compaction_size_cache.lock().unwrap();
+            let ns_cache = cache.entry(ns.clone()).or_default();
+            ns_cache.retain(|id, _| live_ids.contains(id));
+            ns_cache.clone()
+        };
+
         #[cfg(feature = "s3")]
         if let Some(ref s3) = self.s3_storage {
-            // Compaction rewrites segments, so it hydrates (and must size)
-            // vectors too.
-            match s3.segment_sizes(&ns.0, |file| hydration_wants_file(file, true)) {
-                Ok(sizes) => remote = sizes,
-                Err(e) => eprintln!(
-                    "WARN: compaction: S3 size listing failed for {}: {e}; \
-                     only local segments can be planned",
-                    ns.0
-                ),
+            let missing: Vec<&kosha_core::SegmentId> = manifest
+                .segments
+                .iter()
+                .map(|e| &e.segment_id)
+                .filter(|id| !remote.contains_key(*id))
+                .collect();
+
+            if !missing.is_empty() {
+                let mut newly_listed: HashMap<kosha_core::SegmentId, u64> = HashMap::new();
+                if missing.len() <= COMPACTION_INCREMENTAL_LIST_THRESHOLD {
+                    let reqs: Vec<(kosha_core::SegmentId, String)> = missing
+                        .iter()
+                        .filter_map(|id| {
+                            let dir = manifest.segment_dir(&self.data_dir, ns, id);
+                            let rel = dir.strip_prefix(&self.data_dir).ok()?;
+                            Some(((*id).clone(), rel.to_string_lossy().into_owned()))
+                        })
+                        .collect();
+                    let prefixes: Vec<String> = reqs.iter().map(|(_, p)| p.clone()).collect();
+                    for ((id, _), (_, res)) in reqs
+                        .into_iter()
+                        .zip(s3.list_many_with_sizes(&prefixes, self.hydrate_concurrency))
+                    {
+                        if let Ok(files) = res {
+                            let bytes: u64 = files
+                                .into_iter()
+                                .filter(|(name, _)| hydration_wants_file(name, true))
+                                .map(|(_, size)| size)
+                                .sum();
+                            if bytes > 0 {
+                                newly_listed.insert(id, bytes);
+                            }
+                        }
+                    }
+                } else {
+                    // Cold cache with many unknown segments: one bulk paginated
+                    // namespace listing populates every segment in the prefix.
+                    match s3.segment_sizes(&ns.0, |file| hydration_wants_file(file, true)) {
+                        Ok(sizes) => {
+                            for (seg_id, bytes) in sizes {
+                                if bytes > 0 {
+                                    let id = kosha_core::SegmentId(seg_id);
+                                    if live_ids.contains(&id) {
+                                        newly_listed.insert(id, bytes);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => eprintln!(
+                            "WARN: compaction: S3 size listing failed for {}: {e}; \
+                             only local segments can be planned",
+                            ns.0
+                        ),
+                    }
+                    // Branch-inherited segments live under a parent prefix, so
+                    // resolve any still-missing ones incrementally.
+                    if manifest.branch.is_some() {
+                        let inherited: Vec<(kosha_core::SegmentId, String)> = missing
+                            .iter()
+                            .filter(|id| !newly_listed.contains_key(*id))
+                            .filter_map(|id| {
+                                let dir = manifest.segment_dir(&self.data_dir, ns, id);
+                                let rel = dir.strip_prefix(&self.data_dir).ok()?;
+                                Some(((*id).clone(), rel.to_string_lossy().into_owned()))
+                            })
+                            .collect();
+                        if !inherited.is_empty()
+                            && inherited.len() <= COMPACTION_INCREMENTAL_LIST_THRESHOLD
+                        {
+                            let prefixes: Vec<String> =
+                                inherited.iter().map(|(_, p)| p.clone()).collect();
+                            for ((id, _), (_, res)) in inherited
+                                .into_iter()
+                                .zip(s3.list_many_with_sizes(&prefixes, self.hydrate_concurrency))
+                            {
+                                if let Ok(files) = res {
+                                    let bytes: u64 = files
+                                        .into_iter()
+                                        .filter(|(name, _)| hydration_wants_file(name, true))
+                                        .map(|(_, size)| size)
+                                        .sum();
+                                    if bytes > 0 {
+                                        newly_listed.insert(id, bytes);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !newly_listed.is_empty() {
+                    let mut cache = self.compaction_size_cache.lock().unwrap();
+                    let ns_cache = cache.entry(ns.clone()).or_default();
+                    for (id, bytes) in &newly_listed {
+                        ns_cache.insert(id.clone(), *bytes);
+                    }
+                    remote.extend(newly_listed);
+                }
             }
         }
+
         manifest
             .segments
             .iter()
@@ -14660,7 +14883,7 @@ impl CompactionStorage for AppState {
                 // only for segments S3 doesn't list, i.e. local-only mode
                 // or a flush not yet published.
                 let bytes =
-                    remote.get(&id.0).copied().filter(|b| *b > 0).or_else(|| {
+                    remote.get(id).copied().filter(|b| *b > 0).or_else(|| {
                         local_dir_bytes(&manifest.segment_dir(&self.data_dir, ns, id))
                     })?;
                 Some((id.clone(), bytes))
@@ -14776,11 +14999,35 @@ fn compaction_pass_with(
     let group_bytes =
         |paths: &[PathBuf]| -> u64 { paths.iter().filter_map(|path| local_dir_bytes(path)).sum() };
 
+    // Cache segment sizes across groups of a `full` pass: segments are
+    // immutable, so re-listing a million-object namespace prefix after every
+    // group wastes minutes per group. Re-query only if the manifest gained a
+    // segment not produced by our own previous group (e.g. a rebased flush).
+    let mut cached_sizes: Option<HashMap<kosha_core::SegmentId, u64>> = None;
+    let mut known_unknown: std::collections::HashSet<kosha_core::SegmentId> =
+        std::collections::HashSet::new();
+
     loop {
         let Some(manifest) = state.indexer.manifest_cloned(ns) else {
             break;
         };
-        let sizes = storage.segment_sizes(ns, &manifest);
+        let need_refresh = match &cached_sizes {
+            None => true,
+            Some(known) => manifest.segments.iter().any(|e| {
+                !known.contains_key(&e.segment_id) && !known_unknown.contains(&e.segment_id)
+            }),
+        };
+        if need_refresh {
+            let listed = storage.segment_sizes(ns, &manifest);
+            known_unknown.clear();
+            for entry in &manifest.segments {
+                if !listed.contains_key(&entry.segment_id) {
+                    known_unknown.insert(entry.segment_id.clone());
+                }
+            }
+            cached_sizes = Some(listed);
+        }
+        let sizes = cached_sizes.as_ref().unwrap();
         let Some(plan) =
             kosha_write::plan_merge_group(&manifest, &opts, |id| sizes.get(id).copied())
         else {
@@ -14849,6 +15096,26 @@ fn compaction_pass_with(
             .as_ref()
             .and_then(|id| local_dir_bytes(&ns_dir.join(&id.0)))
             .unwrap_or(0);
+        if let Some(ref mut known) = cached_sizes {
+            for id in &result.merged_inputs {
+                known.remove(id);
+                known_unknown.remove(id);
+            }
+            if let Some(ref output_id) = result.output {
+                if output_bytes > 0 {
+                    known.insert(output_id.clone(), output_bytes);
+                }
+            }
+        }
+        state.update_compaction_size_cache(
+            ns,
+            &result.merged_inputs,
+            result
+                .output
+                .as_ref()
+                .filter(|_| output_bytes > 0)
+                .map(|id| (id, output_bytes)),
+        );
         outcome.peak_local_bytes = outcome
             .peak_local_bytes
             .max(local_inputs.saturating_add(output_bytes));
@@ -14953,17 +15220,6 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
         .collect();
     let mut started = Vec::new();
     for ns in state.compaction.select_due(&candidates, now) {
-        let holds_compaction_lease = if state.role == role::Role::Indexer {
-            if !state
-                .writer_leases
-                .try_acquire_compaction_lease(&ns, &state.controller)
-            {
-                continue; // another indexer replica is compacting this namespace
-            }
-            true
-        } else {
-            false
-        };
         let job_id = match state.compaction.try_start(
             &ns,
             "tiered",
@@ -14971,34 +15227,36 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
             now,
         ) {
             Ok(id) => id,
-            Err(_) => {
-                if holds_compaction_lease {
-                    state
-                        .writer_leases
-                        .release_compaction_lease(&ns, &state.controller);
-                }
-                continue; // an API job got there first
-            }
+            Err(_) => continue, // an API job got there first
         };
-        let opts = compact_options(state, kosha_write::CompactMode::Tiered, None);
+        let holds_compaction_lease = if state.role == role::Role::Indexer {
+            if !state
+                .writer_leases
+                .try_acquire_compaction_lease(&ns, &state.controller)
+            {
+                state.compaction.abort_unstarted(&job_id);
+                continue; // another indexer replica is compacting this namespace
+            }
+            true
+        } else {
+            false
+        };
+        let opts = compact_options(state, kosha_write::CompactMode::Tiered, None, None);
         let job_state = Arc::clone(state);
         let job_ns = ns.clone();
+        let lease_guard = holds_compaction_lease.then(|| OwnedCompactionLeaseGuard {
+            state: Arc::clone(&job_state),
+            ns: job_ns.clone(),
+        });
+        let spawned_job_id = job_id.clone();
         let spawned = std::thread::Builder::new()
             .name("kosha-compaction-job".into())
             .spawn(move || {
-                let _ = run_compaction_job(&job_state, &job_ns, opts, &job_id);
-                if holds_compaction_lease {
-                    job_state
-                        .writer_leases
-                        .release_compaction_lease(&job_ns, &job_state.controller);
-                }
+                let _lease_guard = lease_guard;
+                let _ = run_compaction_job(&job_state, &job_ns, opts, &spawned_job_id);
             });
         if let Err(e) = spawned {
-            if holds_compaction_lease {
-                state
-                    .writer_leases
-                    .release_compaction_lease(&ns, &state.controller);
-            }
+            state.compaction.abort_unstarted(&job_id);
             eprintln!(
                 "compaction scheduler: failed to spawn pass for {}: {e}",
                 ns.0
@@ -26579,6 +26837,8 @@ mod tests {
         /// Per hydrate call: (requested segment ids, segment dirs local
         /// afterwards, local bytes of the requested group afterwards).
         calls: Mutex<Vec<HydrateCall>>,
+        /// Number of `segment_sizes` calls issued against object storage.
+        size_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl FakeObjectStore {
@@ -26615,6 +26875,8 @@ mod tests {
             ns: &NamespaceId,
             manifest: &kosha_core::Manifest,
         ) -> HashMap<kosha_core::SegmentId, u64> {
+            self.size_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             manifest
                 .segments
                 .iter()
@@ -26691,6 +26953,7 @@ mod tests {
             data_dir: state.data_dir.clone(),
             unknown_size: [unknown.clone()].into_iter().collect(),
             calls: Mutex::new(Vec::new()),
+            size_calls: std::sync::atomic::AtomicUsize::new(0),
         };
         assert!(store.local_segments(&ns).is_empty(), "cold start");
 
@@ -26703,7 +26966,7 @@ mod tests {
             total > 2 * cap,
             "namespace must exceed the cap: {total} vs {cap}"
         );
-        let mut opts = compact_options(&state, kosha_write::CompactMode::Full, Some(cap));
+        let mut opts = compact_options(&state, kosha_write::CompactMode::Full, Some(cap), None);
         opts.policy.max_merged_segment_bytes = cap;
 
         let mut progress = Vec::new();
@@ -26724,6 +26987,11 @@ mod tests {
         );
         assert!(calls.len() >= 2, "several groups: {calls:?}");
         assert_eq!(outcome.groups, calls.len(), "{outcome:?}");
+        assert_eq!(
+            store.size_calls.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "multi-group full pass should list remote segment sizes only once"
+        );
         for (requested, local_after, group_bytes) in &calls {
             // Only the planned group's original segments are ever local:
             // nothing outside the group was downloaded, and every earlier
@@ -26819,7 +27087,7 @@ mod tests {
     }
 
     fn opts_for(state: &AppState, cap: u64) -> kosha_write::CompactOptions {
-        compact_options(state, kosha_write::CompactMode::Full, Some(cap))
+        compact_options(state, kosha_write::CompactMode::Full, Some(cap), None)
     }
 
     /// A `tiered` pass plans the same way and merges at most one group; it
@@ -26848,8 +27116,9 @@ mod tests {
             data_dir: state.data_dir.clone(),
             unknown_size: Default::default(),
             calls: Mutex::new(Vec::new()),
+            size_calls: std::sync::atomic::AtomicUsize::new(0),
         };
-        let mut opts = compact_options(&state, kosha_write::CompactMode::Tiered, None);
+        let mut opts = compact_options(&state, kosha_write::CompactMode::Tiered, None, None);
         opts.policy.max_segments_per_merge = 3;
         let outcome = compaction_pass_with(&state, &store, &ns, opts, |_| {}).unwrap();
         assert!(outcome.merged);

@@ -488,7 +488,7 @@ fn indexer_compaction_racing_ingest_flushes_loses_nothing_and_keeps_the_wal_chec
             assert_eq!(status(&flush(&ingest)), 200);
         }))),
     };
-    let opts = compact_options(&indexer, kosha_write::CompactMode::Full, None);
+    let opts = compact_options(&indexer, kosha_write::CompactMode::Full, None, None);
     let outcome = compaction_pass_with(&indexer, &storage, &ns(), opts, |_| {}).unwrap();
     assert!(outcome.merged, "{outcome:?}");
 
@@ -609,7 +609,7 @@ fn indexer_drops_a_compaction_it_cannot_rebase_and_compacts_the_committed_manife
             share_deletion_bitmaps(&ingest.data_dir, &indexer.data_dir);
         }))),
     };
-    let opts = compact_options(&indexer, kosha_write::CompactMode::Full, None);
+    let opts = compact_options(&indexer, kosha_write::CompactMode::Full, None, None);
     let first = compaction_pass_with(&indexer, &storage, &ns(), opts.clone(), |_| {});
     assert!(
         first
@@ -649,7 +649,7 @@ fn indexer_drops_a_fully_superseded_segment_without_hydrating_it() {
         on_hydrate: Mutex::new(None),
         requested: Mutex::default(),
     };
-    let opts = compact_options(&indexer, kosha_write::CompactMode::Tiered, None);
+    let opts = compact_options(&indexer, kosha_write::CompactMode::Tiered, None, None);
     let outcome = compaction_pass_with(&indexer, &storage, &ns(), opts, |_| {}).unwrap();
     assert!(outcome.merged, "{outcome:?}");
     let requested = storage.requested.lock().unwrap().clone();
@@ -698,7 +698,7 @@ fn indexer_dead_segment_drop_survives_an_aborted_live_merge() {
             share_deletion_bitmaps(&ingest.data_dir, &indexer.data_dir);
         }))),
     };
-    let opts = compact_options(&indexer, kosha_write::CompactMode::Tiered, None);
+    let opts = compact_options(&indexer, kosha_write::CompactMode::Tiered, None, None);
     let outcome = compaction_pass_with(&indexer, &storage, &ns(), opts, |_| {});
     assert!(
         outcome
@@ -990,4 +990,49 @@ fn two_indexers_coordinate_compaction_with_per_namespace_compaction_leases() {
     assert!(indexer_b
         .writer_leases
         .try_acquire_compaction_lease(&ns(), &indexer_b.controller));
+}
+
+/// Acceptance: `POST /v1/admin/compact-namespace` acquires the per-namespace
+/// compaction lease (`__compact__/{ns}`), returning 409 when another pod
+/// already holds it and releasing it when the pass finishes.
+#[test]
+fn api_compaction_acquires_and_releases_compaction_lease() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    let (indexer, _) = state(&shared, role::Role::Indexer, true);
+
+    // Seed two segments on ingest so `ns()` exists in the control store.
+    for id in ["d0", "d1"] {
+        assert_eq!(status(&write(&ingest, &[id])), 200);
+        assert_eq!(status(&flush(&ingest)), 200);
+    }
+    indexer.indexer_follow_all();
+
+    // While the indexer holds the compaction lease on `ns()`, an API compact
+    // call on ingest is refused with 409 instead of racing and failing rebase.
+    assert!(indexer
+        .writer_leases
+        .try_acquire_compaction_lease(&ns(), &indexer.controller));
+    let body = serde_json::json!({"namespace": ns().0, "mode": "full"}).to_string();
+    let refused = handle_compact_namespace(body.as_bytes(), "acme", &ingest);
+    assert!(
+        refused.starts_with("HTTP/1.1 409 "),
+        "expected 409 while peer holds compaction lease, got: {refused}"
+    );
+    // Refusal must not leak a running job slot on ingest.
+    assert!(ingest.compaction.running_namespaces().is_empty());
+
+    // Once the indexer releases the lease, the API call succeeds and releases
+    // its own lease afterwards so the indexer can re-acquire it.
+    indexer
+        .writer_leases
+        .release_compaction_lease(&ns(), &indexer.controller);
+    let ok = handle_compact_namespace(body.as_bytes(), "acme", &ingest);
+    assert!(
+        ok.starts_with("HTTP/1.1 200 "),
+        "expected 200 after peer released lease, got: {ok}"
+    );
+    assert!(indexer
+        .writer_leases
+        .try_acquire_compaction_lease(&ns(), &indexer.controller));
 }

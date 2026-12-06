@@ -22,6 +22,9 @@ use kosha_core::{KoshaError, LocalStorage, ObjectMeta, StorageBackend};
 use crate::hydration_budget::{BudgetPermit, HydrationBudget, RequestHydration};
 use crate::segment_commit;
 
+/// Result of listing one directory prefix's `(filename, size)` entries.
+pub type DirSizeListing = (String, Result<Vec<(String, u64)>, KoshaError>);
+
 /// Log an S3 SDK error's whole cause chain server-side, and return the
 /// short form for the error message.
 ///
@@ -1678,47 +1681,120 @@ impl S3Storage {
         let prefix_for_strip = prefix.clone();
 
         self.rt.block_on(async move {
-            // Fully paginated: ListObjectsV2 returns at most 1,000 keys per
-            // page. A segment that has collected many deletion generations
-            // (`deletes-*.roaring`, one per upsert batch that tombstones its
-            // rows) can hold more than that, and a single page silently
-            // dropped the rest, so hydration could never load the segment.
-            let mut out = Vec::new();
-            let mut continuation: Option<String> = None;
-            loop {
-                let mut req = client.list_objects_v2().bucket(&bucket).prefix(&prefix);
-                if let Some(token) = continuation.take() {
-                    req = req.continuation_token(token);
-                }
-                let resp = req.send().await.map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!(
-                            "S3 list_objects_v2: {}",
-                            log_s3_error("list_objects_v2", &prefix, &e)
-                        ),
-                    )
-                })?;
-                for obj in resp.contents() {
-                    if let Some(key) = obj.key() {
-                        let relative = key
-                            .strip_prefix(&prefix_for_strip)
-                            .unwrap_or(key)
-                            .trim_start_matches('/');
-                        // Only immediate children (files), not nested paths.
-                        if !relative.is_empty() && !relative.contains('/') {
-                            let size = obj.size().unwrap_or(0).max(0) as u64;
-                            out.push((relative.to_string(), size));
-                        }
+            Self::list_remote_with_sizes_async(&client, &bucket, &prefix, &prefix_for_strip).await
+        })
+    }
+
+    async fn list_remote_with_sizes_async(
+        client: &aws_sdk_s3::Client,
+        bucket: &str,
+        prefix: &str,
+        prefix_for_strip: &str,
+    ) -> Result<Vec<(String, u64)>, KoshaError> {
+        // Fully paginated: ListObjectsV2 returns at most 1,000 keys per
+        // page. A segment that has collected many deletion generations
+        // (`deletes-*.roaring`, one per upsert batch that tombstones its
+        // rows) can hold more than that, and a single page silently
+        // dropped the rest, so hydration could never load the segment.
+        let mut out = Vec::new();
+        let mut continuation: Option<String> = None;
+        loop {
+            let mut req = client.list_objects_v2().bucket(bucket).prefix(prefix);
+            if let Some(token) = continuation.take() {
+                req = req.continuation_token(token);
+            }
+            let resp = req.send().await.map_err(|e| {
+                s3_error(
+                    &e,
+                    format!(
+                        "S3 list_objects_v2: {}",
+                        log_s3_error("list_objects_v2", prefix, &e)
+                    ),
+                )
+            })?;
+            for obj in resp.contents() {
+                if let Some(key) = obj.key() {
+                    let relative = key
+                        .strip_prefix(prefix_for_strip)
+                        .unwrap_or(key)
+                        .trim_start_matches('/');
+                    // Only immediate children (files), not nested paths.
+                    if !relative.is_empty() && !relative.contains('/') {
+                        let size = obj.size().unwrap_or(0).max(0) as u64;
+                        out.push((relative.to_string(), size));
                     }
                 }
-                match resp.next_continuation_token() {
-                    Some(t) => continuation = Some(t.to_string()),
-                    None => break,
+            }
+            match resp.next_continuation_token() {
+                Some(t) => continuation = Some(t.to_string()),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Concurrent [`Self::list_with_sizes`] over many logical directory
+    /// prefixes, bounded by `concurrency`. Avoids serial per-segment S3 LIST
+    /// round trips when hydrating a multi-segment compaction batch or filling
+    /// incremental segment-size cache misses.
+    pub fn list_many_with_sizes(
+        &self,
+        paths: &[String],
+        concurrency: usize,
+    ) -> Vec<DirSizeListing> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let prepared: Vec<(String, String)> = paths
+            .iter()
+            .map(|path| {
+                let mut prefix = self.s3_key(path);
+                if !prefix.is_empty() && !prefix.ends_with('/') {
+                    prefix.push('/');
+                }
+                (path.clone(), prefix)
+            })
+            .collect();
+        let client = self.client.clone();
+        let bucket = self.bucket.clone();
+        let limit = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+        let raw = self.rt.block_on(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, (path, prefix)) in prepared.into_iter().enumerate() {
+                let permit = limit.clone().acquire_owned().await.unwrap();
+                let client = client.clone();
+                let bucket = bucket.clone();
+                set.spawn(async move {
+                    let _permit = permit;
+                    let res =
+                        Self::list_remote_with_sizes_async(&client, &bucket, &prefix, &prefix)
+                            .await;
+                    (idx, path, res)
+                });
+            }
+            let mut results = Vec::with_capacity(paths.len());
+            while let Some(joined) = set.join_next().await {
+                if let Ok(item) = joined {
+                    results.push(item);
                 }
             }
-            Ok(out)
-        })
+            results.sort_by_key(|(idx, _, _)| *idx);
+            results
+        });
+        raw.into_iter()
+            .map(|(_, path, res)| match res {
+                Ok(entries) if !entries.is_empty() => (path, Ok(entries)),
+                Ok(_) => {
+                    let fallback = local_list_with_zero_sizes(&self.local, &path);
+                    (path, fallback)
+                }
+                Err(e) => {
+                    eprintln!("WARN: S3 list failed for '{path}': {e}; falling back to local");
+                    let fallback = local_list_with_zero_sizes(&self.local, &path);
+                    (path, fallback)
+                }
+            })
+            .collect()
     }
 
     /// Immediate child "directories" under a logical path — the S3
