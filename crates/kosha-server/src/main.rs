@@ -120,6 +120,10 @@ mod retention_sched;
 mod role;
 mod routes;
 #[cfg(feature = "s3")]
+mod s3_metrics;
+#[cfg(all(test, feature = "s3"))]
+mod s3_metrics_tests;
+#[cfg(feature = "s3")]
 mod s3_storage;
 #[cfg(feature = "s3")]
 mod s3_wal;
@@ -2981,7 +2985,7 @@ impl AppState {
         searcher.set_admission_tenant_shares(admission_tenant_shares);
         let mut result_cache = ResultCache::new(result_cache_budget());
         result_cache.shares = tenant_shares;
-        let metrics = pipeline_metrics::server_metrics(usage.as_ref(), billing.as_deref());
+        let metrics = pipeline_metrics::server_metrics(role, usage.as_ref(), billing.as_deref());
         let ingest_stats = Arc::new(ingest_stats::IngestStats::new(metrics.write.clone()));
         indexer.set_write_observer(ingest_stats.clone());
 
