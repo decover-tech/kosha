@@ -241,6 +241,13 @@ struct AppState {
     wal_index_failures: publish_lag::ThrottledWarn,
     /// Poll interval for the `indexer` WAL consumer (`KOSHA_INDEXER_WAL_POLL_MS`).
     indexer_wal_poll: Duration,
+    /// Bytes of WAL records one round of a WAL-indexer pass takes
+    /// ([`wal_indexer::wal_round_bytes`]); `None`: the whole tail.
+    wal_round_bytes: Option<u64>,
+    /// Tests: runs in a WAL-indexer pass right before a round is applied,
+    /// with the checkpoint the round must follow.
+    #[cfg(test)]
+    wal_round_hook: Mutex<Option<wal_indexer::RoundHook>>,
     namespace_centroids_enabled: bool,
     admin_auth_key: Option<String>,
     /// Organizations, users, projects and the audit log (#345), served
@@ -2051,6 +2058,13 @@ struct StateOptions {
     cache_max_bytes: Option<u64>,
     /// Boot restore threads instead of `KOSHA_BOOT_RESTORE_CONCURRENCY`.
     boot_restore_concurrency: Option<usize>,
+    /// Segment writers per flush round instead of
+    /// `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS`.
+    max_concurrent_flush_writers: Option<usize>,
+    /// The WAL indexer's round bound instead of the one derived from the
+    /// memory budget ([`wal_indexer::wal_round_bytes`]); `0`: a round is
+    /// the whole tail.
+    wal_round_bytes: Option<u64>,
     /// Object store instead of `KOSHA_S3_BUCKET` and its settings, there
     /// from the boot restore on (tests).
     #[cfg(feature = "s3")]
@@ -2260,15 +2274,17 @@ impl AppState {
         // above the CPU count too.
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let max_concurrent_flush_writers: usize =
-            std::env::var("KOSHA_MAX_CONCURRENT_FLUSH_WRITERS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|n| *n > 0)
-                .unwrap_or(if role == role::Role::Indexer {
-                    cores
-                } else {
-                    4
-                });
+            options.max_concurrent_flush_writers.unwrap_or_else(|| {
+                std::env::var("KOSHA_MAX_CONCURRENT_FLUSH_WRITERS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(if role == role::Role::Indexer {
+                        cores
+                    } else {
+                        4
+                    })
+            });
         let min_docs_per_flush_writer: usize = std::env::var("KOSHA_MIN_DOCS_PER_FLUSH_WRITER")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -2373,6 +2389,14 @@ impl AppState {
         };
         let indexer_wal_poll =
             role::indexer_wal_poll_from(std::env::var("KOSHA_INDEXER_WAL_POLL_MS").ok().as_deref());
+        let wal_round_bytes = match options.wal_round_bytes {
+            Some(bytes) => (bytes > 0).then_some(bytes),
+            None => wal_indexer::wal_round_bytes(
+                wal_indexer::cgroup_memory_limit(),
+                unindexed::UnindexedCap::from_env().max_bytes,
+                wal_indexer::wal_indexer_concurrency(),
+            ),
+        };
         let (effective_flush_threshold, effective_flush_bytes) =
             if role == role::Role::Ingest && wal_indexing == role::WalIndexingMode::Indexer {
                 println!(
@@ -3002,6 +3026,9 @@ impl AppState {
                 "WAL indexer failure(s) (WAL scans or namespaces that could not be indexed)",
             ),
             indexer_wal_poll,
+            wal_round_bytes,
+            #[cfg(test)]
+            wal_round_hook: Mutex::new(None),
             namespace_centroids_enabled: kosha_segment::namespace_centroids::enabled(),
             // `None` when `KOSHA_ADMIN_BOOTSTRAP_KEY` switches it off (#346).
             admin_auth_key: auth::bootstrap_admin_key(),

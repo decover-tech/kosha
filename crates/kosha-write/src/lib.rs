@@ -2943,17 +2943,64 @@ impl Indexer {
         records: Vec<(u64, kosha_core::WalRecord)>,
     ) -> Result<bool, KoshaError> {
         let handle = self.ns_handle(namespace);
-        let _writes = Self::lock_writes(&handle);
-        Self::refuse_sharded_root(&handle, namespace)?;
+        self.index_wal_records_in(&handle, namespace, wal_origin, None, records)
+            .map(|applied| applied == Some(true))
+    }
+
+    /// One round of a WAL tail read in rounds: [`Self::index_wal_records`]
+    /// for `records`, the namespace's next records past `after`, only if
+    /// its checkpoint for `wal_origin` has not fallen behind `after` -- the
+    /// checkpoint the round before it left (or the one the read started
+    /// from). Returns the checkpoint this round leaves, or `None`, applying
+    /// nothing, when the checkpoint is behind `after`: the namespace was
+    /// replaced under the caller by a state that lacks the rounds before
+    /// this one (a fenced writer's state is dropped and the committed
+    /// manifest installed), so applying these records would skip the ones
+    /// between. A checkpoint ahead of `after` (a rebase onto a commit that
+    /// covers records this pass read) is no gap: the records it covers are
+    /// skipped like any at or below the checkpoint.
+    pub fn index_wal_round(
+        &self,
+        namespace: &NamespaceId,
+        wal_origin: &str,
+        after: u64,
+        records: Vec<(u64, kosha_core::WalRecord)>,
+    ) -> Result<Option<u64>, KoshaError> {
+        let handle = self.ns_handle(namespace);
+        if self
+            .index_wal_records_in(&handle, namespace, wal_origin, Some(after), records)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let state = handle.state.lock().unwrap();
+        Ok(Some(state.manifest.wal_checkpoint_for(wal_origin)))
+    }
+
+    /// `Some(applied)`, or `None` when `after` is given and the
+    /// namespace's checkpoint for `wal_origin` is behind it.
+    fn index_wal_records_in(
+        &self,
+        handle: &NamespaceHandle,
+        namespace: &NamespaceId,
+        wal_origin: &str,
+        after: Option<u64>,
+        records: Vec<(u64, kosha_core::WalRecord)>,
+    ) -> Result<Option<bool>, KoshaError> {
+        let _writes = Self::lock_writes(handle);
+        Self::refuse_sharded_root(handle, namespace)?;
         let applied = {
             let mut state = handle.state.lock().unwrap();
             let checkpoint = state.manifest.wal_checkpoint_for(wal_origin);
+            if after.is_some_and(|after| checkpoint < after) {
+                return Ok(None);
+            }
             let pending = records
                 .into_iter()
                 .filter(|(seq, record)| *seq > checkpoint && &record.namespace == namespace);
             let count = self.apply_recovered_records(&mut state, pending);
             if count == 0 {
-                return Ok(false);
+                return Ok(Some(false));
             }
             let has_docs = state
                 .buffer
@@ -2964,9 +3011,9 @@ impl Indexer {
             true
         };
         if applied {
-            self.run_one_flush_pass_with_origin(namespace, &handle, Some(wal_origin))?;
+            self.run_one_flush_pass_with_origin(namespace, handle, Some(wal_origin))?;
         }
-        Ok(applied)
+        Ok(Some(applied))
     }
 
     /// Safe shard takeover WAL handoff (sharding v2 P2-4):
