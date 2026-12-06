@@ -123,7 +123,7 @@ pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
         }
     }
 
-    let pending = match reader.discover_pending_cached(&checkpoints, &state.wal_discovery) {
+    let mut pending = match reader.discover_pending_cached(&checkpoints, &state.wal_discovery) {
         Ok(pending) => pending,
         Err(error) => {
             state
@@ -135,6 +135,20 @@ pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
             return report;
         }
     };
+    // A namespace whose last commit failed after its records were applied
+    // locally: the local `wal_checkpoint` above already covers them, so
+    // discovery reports nothing, yet they are not committed. Retry its
+    // publish here; an indexer pod has no idle-flush timer and following
+    // does not publish, so nothing else would until the next write.
+    let running = state.compaction.running_namespaces();
+    for ns in state.indexer.namespaces() {
+        if !running.contains(&ns)
+            && has_unpublished_state(state, &ns)
+            && !pending.iter().any(|(pending, _)| *pending == ns)
+        {
+            pending.push((ns, 0));
+        }
+    }
     if pending.is_empty() {
         return report;
     }
@@ -260,6 +274,11 @@ fn index_one_namespace(
 
     let (_max_lsn, records) = reader.read_namespace_tail(ns, after)?;
     if records.is_empty() {
+        // Records applied by a pass whose commit failed: the tail past the
+        // local checkpoint is empty, but they still need publishing.
+        if has_unpublished_state(state, ns) {
+            state.publish_namespace(ns)?;
+        }
         return Ok(0);
     }
 
@@ -276,6 +295,14 @@ fn index_one_namespace(
     // Publish under the writer lease's fencing token.
     state.publish_namespace(ns)?;
     Ok(record_count)
+}
+
+/// Whether `ns`'s local manifest is ahead of the version it last committed.
+fn has_unpublished_state(state: &AppState, ns: &NamespaceId) -> bool {
+    matches!(
+        (state.indexer.published_version(ns), state.indexer.manifest_version(ns)),
+        (Some(published), Some(local)) if published < local
+    )
 }
 
 #[allow(dead_code)]

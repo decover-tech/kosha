@@ -15,6 +15,8 @@ struct LeasedStore {
     /// Runs once, inside the next `ensure_namespace`: something happening
     /// while a write is in flight.
     on_ensure: Arc<Mutex<Option<Hook>>>,
+    /// Fails the next fenced CAS with a transient (non-fence) error.
+    fail_next_cas: Arc<std::sync::atomic::AtomicBool>,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -25,6 +27,7 @@ impl LeasedStore {
             inner,
             takeover_before_next_cas: Default::default(),
             on_ensure: Default::default(),
+            fail_next_cas: Default::default(),
         }
     }
 }
@@ -190,6 +193,12 @@ impl ControlStore for LeasedStore {
         manifest: kosha_core::Manifest,
         token: Option<u64>,
     ) -> Result<(), KoshaError> {
+        if self
+            .fail_next_cas
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(KoshaError::ControlPlane("transient CAS failure".into()));
+        }
         let mut inner = self.inner.lock().unwrap();
         if let Some((old, new)) = self.takeover_before_next_cas.lock().unwrap().take() {
             let current = inner.writer_lease_token(id).unwrap();
@@ -925,6 +934,60 @@ fn an_indexer_pod_builds_segments_on_every_cpu_it_may_use() {
     let (ingest, _) = wal_state(&shared, role::Role::Ingest, Some(wal), None, ttl);
     assert_eq!(ingest.indexer.max_concurrent_flush_writers(), 4);
     assert_eq!(ingest.indexer.max_concurrent_segment_builds(), None);
+}
+
+/// A transient (non-fence) failure on an indexer's commit leaves its local
+/// manifest, and with it the local `wal_checkpoint`, ahead of the committed
+/// one. Discovery and the tail read go by the local checkpoint, so the next
+/// pass finds nothing to read; indexer pods have no idle-flush timer and
+/// following does not publish. Without a write to the namespace, those
+/// records stayed invisible until a restart. A later pass publishes them.
+#[test]
+fn a_transient_failure_on_the_last_commit_is_published_by_the_next_pass() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), "ingest-0").unwrap(),
+    );
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        Duration::from_secs(30),
+    );
+    let (indexer, store) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        Duration::from_secs(30),
+    );
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
+
+    store
+        .fail_next_cas
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = wal_indexer::run_wal_indexer_tick(&indexer);
+    assert_eq!(failed.errors, 1, "{failed:?}");
+    assert_eq!(committed_docs(&shared), 0);
+
+    let retry = wal_indexer::run_wal_indexer_tick(&indexer);
+    assert_eq!(retry.errors, 0, "{retry:?}");
+    assert_eq!(committed_docs(&shared), 2, "{retry:?}");
+    let manifest = committed(&shared);
+    assert_eq!(
+        Some(manifest.wal_checkpoint),
+        indexer
+            .indexer
+            .manifest_cloned(&ns())
+            .map(|m| m.wal_checkpoint)
+    );
+    assert_eq!(
+        indexer.indexer.published_version(&ns()),
+        indexer.indexer.manifest_version(&ns())
+    );
 }
 
 /// Two indexers on one stream: ingest reclaims the object indexer A's
