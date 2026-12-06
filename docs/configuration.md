@@ -1090,6 +1090,8 @@ Read in `GroupCommitConfig::from_env` (`crates/kosha-write/src/wal.rs`).
 | `KOSHA_COMPACTION_MAX_CONCURRENT` | Compaction passes at once, including API jobs. Must be > 0 | `1` | passes |
 | `KOSHA_COMPACT_TOMBSTONE_RATIO` | Experimental (#464). A segment whose tombstoned share of documents is at or above this fraction is a tiered compaction input whatever its size, goes first, and is rewritten on its own when nothing else fits with it, which expunges its deleted documents and their vectors. It also makes `needs_compaction` true. Unset, it is never considered: large segments keep their deletes until a `full` pass. A fraction in (0, 1], e.g. `0.2`; unset or `off` disables it | off | ratio |
 | `KOSHA_COMPACT_MAX_SEGMENT_BYTES` | Largest merged segment; `0` removes the cap. A request's own value overrides it (`compact_options`) | `5368709120` (5 GiB) | bytes |
+| `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE` | Cap on how many segments one tiered compaction pass may merge (must be >= 2). A request's `max_segments_per_merge` overrides it | `32` | segments |
+| `KOSHA_COMPACT_MAX_MERGEABLE_DOCS` | Tiered compaction skips segments with at least this many documents (`CompactionPolicy::from_env`, must be > 0) | `50000` | documents |
 
 ## Segment garbage collection
 
