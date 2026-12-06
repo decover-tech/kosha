@@ -49,14 +49,19 @@ pub struct CompactionPolicy {
     pub tombstone_ratio_bp: Option<u32>,
 }
 
+/// Default `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE`.
+pub const DEFAULT_MAX_SEGMENTS_PER_MERGE: usize = 32;
+/// Default `KOSHA_COMPACT_MAX_SEGMENT_BYTES` (5 GiB).
+pub const DEFAULT_MAX_MERGED_SEGMENT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
 impl Default for CompactionPolicy {
     fn default() -> Self {
         Self {
             max_mergeable_docs: max_mergeable_docs_from_env(),
-            max_segments_per_merge: 32,
+            max_segments_per_merge: DEFAULT_MAX_SEGMENTS_PER_MERGE,
             min_mergeable_segments: 2,
             trigger_mergeable_segments: 8,
-            max_merged_segment_bytes: 5 * 1024 * 1024 * 1024,
+            max_merged_segment_bytes: DEFAULT_MAX_MERGED_SEGMENT_BYTES,
             tombstone_ratio_bp: tombstone_ratio_bp_from_env(),
         }
     }
@@ -98,6 +103,60 @@ fn parse_max_mergeable_docs(raw: Option<&str>) -> u32 {
             );
             DEFAULT_MAX_MERGEABLE_DOCS
         }
+    }
+}
+
+impl CompactionPolicy {
+    /// Policy seeded from process environment variables:
+    /// - `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE` (default 32, >= 2)
+    /// - `KOSHA_COMPACT_MAX_MERGEABLE_DOCS` (default 500,000, 0 disables)
+    /// - `KOSHA_COMPACT_MAX_SEGMENT_BYTES` (default 5 GiB, 0 disables)
+    /// - `KOSHA_COMPACT_TOMBSTONE_RATIO` (default off)
+    pub fn from_env() -> Self {
+        Self::parse_env(
+            std::env::var("KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE")
+                .ok()
+                .as_deref(),
+            std::env::var("KOSHA_COMPACT_MAX_MERGEABLE_DOCS")
+                .ok()
+                .as_deref(),
+            std::env::var("KOSHA_COMPACT_MAX_SEGMENT_BYTES")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    pub fn parse_env(
+        max_segments_per_merge: Option<&str>,
+        max_mergeable_docs: Option<&str>,
+        max_segment_bytes: Option<&str>,
+    ) -> Self {
+        let mut policy = Self::default();
+        if let Some(v) = max_segments_per_merge
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match v.parse::<usize>() {
+                Ok(n) if n >= policy.min_mergeable_segments => policy.max_segments_per_merge = n,
+                _ => eprintln!(
+                    "WARN: KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE={v} must be an integer >= {} — \
+                     using {}",
+                    policy.min_mergeable_segments, policy.max_segments_per_merge
+                ),
+            }
+        }
+        policy.max_mergeable_docs = parse_max_mergeable_docs(max_mergeable_docs);
+        if let Some(v) = max_segment_bytes.map(str::trim).filter(|s| !s.is_empty()) {
+            match v.parse::<u64>() {
+                Ok(n) => policy.max_merged_segment_bytes = n,
+                _ => eprintln!(
+                    "WARN: KOSHA_COMPACT_MAX_SEGMENT_BYTES={v} must be a non-negative integer — \
+                     using {}",
+                    policy.max_merged_segment_bytes
+                ),
+            }
+        }
+        policy
     }
 }
 
@@ -1033,5 +1092,31 @@ mod tests {
         )
         .expect("plan");
         assert_eq!(ids(&plan), vec!["h60", "h30"]);
+    }
+
+    #[test]
+    fn parse_env_overrides_tiered_caps_and_rejects_invalid_values() {
+        let d = CompactionPolicy::parse_env(None, None, None);
+        assert_eq!(d.max_segments_per_merge, DEFAULT_MAX_SEGMENTS_PER_MERGE);
+        assert_eq!(d.max_mergeable_docs, DEFAULT_MAX_MERGEABLE_DOCS);
+        assert_eq!(d.max_merged_segment_bytes, DEFAULT_MAX_MERGED_SEGMENT_BYTES);
+
+        let custom = CompactionPolicy::parse_env(Some("128"), Some("200000"), Some("2147483648"));
+        assert_eq!(custom.max_segments_per_merge, 128);
+        assert_eq!(custom.max_mergeable_docs, 200_000);
+        assert_eq!(custom.max_merged_segment_bytes, 2 * 1024 * 1024 * 1024);
+
+        let uncapped = CompactionPolicy::parse_env(Some("2"), Some("0"), Some("0"));
+        assert_eq!(uncapped.max_segments_per_merge, 2);
+        assert_eq!(uncapped.max_mergeable_docs, 0);
+        assert_eq!(uncapped.max_merged_segment_bytes, 0);
+
+        let bad = CompactionPolicy::parse_env(Some("1"), Some("-1"), Some("nope"));
+        assert_eq!(bad.max_segments_per_merge, DEFAULT_MAX_SEGMENTS_PER_MERGE);
+        assert_eq!(bad.max_mergeable_docs, DEFAULT_MAX_MERGEABLE_DOCS);
+        assert_eq!(
+            bad.max_merged_segment_bytes,
+            DEFAULT_MAX_MERGED_SEGMENT_BYTES
+        );
     }
 }

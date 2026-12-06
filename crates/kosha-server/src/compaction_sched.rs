@@ -32,7 +32,7 @@
 use kosha_core::NamespaceId;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Default for `KOSHA_COMPACTION_INTERVAL_MS`: how often the scheduler
@@ -222,6 +222,10 @@ struct Inner {
 pub struct CompactionRegistry {
     config: SchedulerConfig,
     inner: Mutex<Inner>,
+    /// Bumped whenever a pass finishes after merging segments, so the
+    /// scheduler thread wakes up immediately instead of sleeping a full
+    /// interval while backlog remains.
+    wake: (Mutex<u64>, Condvar),
 }
 
 fn epoch_ms() -> u64 {
@@ -236,7 +240,30 @@ impl CompactionRegistry {
         Self {
             config,
             inner: Mutex::new(Inner::default()),
+            wake: (Mutex::new(0), Condvar::new()),
         }
+    }
+
+    /// Wait up to `interval` for the next scheduler tick, returning early if
+    /// a pass finished merging segments since the previous wait completed.
+    pub fn wait_for_tick(&self, interval: Duration, last_wake: &mut u64) {
+        let (lock, cv) = &self.wake;
+        let guard = lock.lock().unwrap();
+        if *guard != *last_wake {
+            *last_wake = *guard;
+            return;
+        }
+        let (guard, _) = cv
+            .wait_timeout_while(guard, interval, |seq| *seq == *last_wake)
+            .unwrap();
+        *last_wake = *guard;
+    }
+
+    fn notify_merged(&self) {
+        let (lock, cv) = &self.wake;
+        let mut seq = lock.lock().unwrap();
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
     }
 
     pub fn config(&self) -> &SchedulerConfig {
@@ -300,6 +327,26 @@ impl CompactionRegistry {
         Ok(job_id)
     }
 
+    /// Undo a [`Self::try_start`] slot that could not begin running (e.g.
+    /// another pod held the compaction lease or thread spawn failed) without
+    /// recording a failed pass or backoff.
+    pub fn abort_unstarted(&self, job_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(job) = inner.jobs.remove(job_id) else {
+            return;
+        };
+        if job.state != JobState::Running {
+            return;
+        }
+        inner.running = inner.running.saturating_sub(1);
+        let namespace = NamespaceId(job.namespace);
+        if let Some(stats) = inner.namespaces.get_mut(&namespace) {
+            if stats.running_job.as_deref() == Some(job_id) {
+                stats.running_job = None;
+            }
+        }
+    }
+
     /// Record a finished pass. `manifest_version` is the namespace's version
     /// after the pass (unchanged when nothing merged).
     pub fn finish(
@@ -350,6 +397,7 @@ impl CompactionRegistry {
         stats.last_job = Some(job_id.to_string());
         stats.last_finished = Some(now);
         stats.last_finished_at_ms = finished_at_ms;
+        let mut wake_scheduler = false;
         match outcome {
             Ok(result) => {
                 stats.consecutive_failures = 0;
@@ -362,6 +410,7 @@ impl CompactionRegistry {
                     stats.merges += 1;
                     stats.segments_merged_total += result.segments_merged as u64;
                     stats.idle_at_version = None;
+                    wake_scheduler = true;
                 } else {
                     stats.idle_at_version = Some(manifest_version);
                 }
@@ -376,6 +425,10 @@ impl CompactionRegistry {
                     .min(MAX_FAILURE_BACKOFF);
                 stats.retry_after = Some(now + backoff);
             }
+        }
+        drop(inner);
+        if wake_scheduler {
+            self.notify_merged();
         }
     }
 
@@ -737,5 +790,43 @@ mod tests {
             r.finish(&job, Ok(noop()), 1, now);
         }
         assert!(r.job(first.as_ref().unwrap()).is_none(), "oldest evicted");
+    }
+
+    #[test]
+    fn wait_for_tick_wakes_early_on_merged_pass_only() {
+        use std::sync::Arc;
+        let r = Arc::new(registry(1));
+        let mut cursor = 0u64;
+
+        // Noop pass does not wake early.
+        let now = Instant::now();
+        let j_noop = r
+            .try_start(&ns("a"), "tiered", Trigger::Scheduler, now)
+            .unwrap();
+        r.finish(&j_noop, Ok(noop()), 1, now);
+        let t0 = Instant::now();
+        r.wait_for_tick(Duration::from_millis(40), &mut cursor);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(30),
+            "noop must not spuriously wake"
+        );
+
+        // Merged pass wakes a blocked waiter immediately.
+        let r2 = Arc::clone(&r);
+        let j_merge = r
+            .try_start(&ns("b"), "tiered", Trigger::Scheduler, Instant::now())
+            .unwrap();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            r2.finish(&j_merge, Ok(merged(8)), 2, Instant::now());
+        });
+        let t1 = Instant::now();
+        r.wait_for_tick(Duration::from_secs(5), &mut cursor);
+        handle.join().unwrap();
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "merged pass should wake scheduler immediately, took {:?}",
+            t1.elapsed()
+        );
     }
 }
