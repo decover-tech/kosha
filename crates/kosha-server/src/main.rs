@@ -16946,6 +16946,22 @@ fn compaction_pass_with(
             let (evicted, kept) = evict_superseded_inputs(state, ns, &result.merged_inputs);
             outcome.bytes_evicted += evicted;
             outcome.not_evicted.extend(kept);
+            // An indexer pod never serves reads; once a merged output segment
+            // is durably uploaded and published to object storage, keeping its
+            // local copy only fills the scratch volume across consecutive
+            // merge groups (ENOSPC).
+            if state.role == role::Role::Indexer {
+                if let Some(ref output_id) = result.output {
+                    let key = format!("{}/{}", ns.0, output_id.0);
+                    match state.cache.evict_dir_unless_pinned(&key) {
+                        Ok(Some(bytes)) => outcome.bytes_evicted += bytes,
+                        Ok(None) => {}
+                        Err(e) => eprintln!(
+                            "WARN: compaction: could not evict published output {key}: {e}"
+                        ),
+                    }
+                }
+            }
         }
 
         outcome.merged = true;
