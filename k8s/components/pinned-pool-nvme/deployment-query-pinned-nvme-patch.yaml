@@ -1,0 +1,106 @@
+# Hot-NVMe patch for `kosha-query-pinned` (compose after `components/pinned-pool`).
+#
+# Two-stage boot warm-up (`KOSHA_WARMUP_BACKGROUND_DEEP=on`):
+#   1. Before `/v1/readyz` passes: warm only `FileClass::Scoring` (`footer.json`,
+#      `doc_store.offsets`, `inverted.prefix` / legacy `inverted.idx`) — fast
+#      readiness (~10–20 s even for 200M+ doc namespaces).
+#   2. After Ready: asynchronously deep-warm whole `inverted.idx`, all
+#      `postings-*.bin` shards, `doc_store.bin`, and vector indexes onto local
+#      NVMe so unseen terms and result pages hit local NVMe with zero S3 GETs.
+#
+# Tune `KOSHA_CACHE_MAX_BYTES`, `KOSHA_WARMUP_BUDGET_BYTES`, and resources in
+# your environment overlay to match the NVMe instance family you provision
+# (defaults below target an ~900 GiB–1.8 TiB local NVMe instance such as
+# `i4i.2xlarge` / `r6id.2xlarge` / `i4i.4xlarge`).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kosha-query-pinned
+  namespace: kosha
+spec:
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    spec:
+      terminationGracePeriodSeconds: 75
+      securityContext:
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+      # Dedicated query NVMe pool — deliberately separate from the ingest
+      # `kosha.dev/instance-store: nvme` pool so query replicas never starve
+      # ingest scheduling or I/O.
+      nodeSelector:
+        kosha.dev/instance-store: nvme-query
+      tolerations:
+        - key: dedicated
+          operator: Equal
+          value: kosha-query-nvme
+          effect: NoSchedule
+      # Required (not preferred) anti-affinity: because `/var/lib/kosha-cache`
+      # is a node-local hostPath directory, two pinned pods must never land on
+      # the same node (including during a surge rollout).
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: kosha
+                  role: query-pinned
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: kosha
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+          env:
+            # Reserve NVMe strictly for explicitly pinned namespaces.
+            - name: KOSHA_WARMUP_USAGE
+              value: "0"
+            - name: KOSHA_WARMUP_POSTING_BLOBS
+              value: "1"
+            - name: KOSHA_WARMUP_BACKGROUND_DEEP
+              value: "on"
+            # Local NVMe cache & deep-warm budget (size below the node's
+            # mounted NVMe capacity, leaving headroom for OS + compaction churn).
+            - name: KOSHA_CACHE_MAX_BYTES
+              value: "858993459200"
+            - name: KOSHA_WARMUP_BUDGET_BYTES
+              value: "700G"
+            # High-throughput local NVMe span persistence while background
+            # deep-warm or live traffic is hydrating.
+            - name: KOSHA_SPAN_WRITE_WORKERS
+              value: "8"
+            - name: KOSHA_SPAN_WRITE_QUEUE_BYTES
+              value: "1G"
+            # Parsed-segment + vector-posting RAM budgets (match prod query pod).
+            - name: KOSHA_SEGMENT_CACHE_MAX_BYTES
+              value: "17179869184"
+            - name: KOSHA_SEGMENT_LIVE_MAX_BYTES
+              value: "21474836480"
+            - name: KOSHA_VECTOR_POSTINGS_CACHE_MAX_BYTES
+              value: "4294967296"
+            - name: KOSHA_HYDRATE_REQUEST_MAX_BYTES
+              value: "8589934592"
+            - name: KOSHA_HTTP_SHUTDOWN_GRACE_SECS
+              value: "60"
+          resources:
+            requests:
+              cpu: "4"
+              memory: "24Gi"
+              # Container FS only (logs, /tmp); segment cache is on hostPath NVMe.
+              ephemeral-storage: "2Gi"
+            limits:
+              cpu: "8"
+              memory: "32Gi"
+              ephemeral-storage: "16Gi"
+      volumes:
+        - name: cache
+          emptyDir: null
+          hostPath:
+            path: /var/lib/kosha-cache
+            type: DirectoryOrCreate

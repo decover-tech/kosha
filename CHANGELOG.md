@@ -6,6 +6,46 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.7.3] - 2026-12-06
+
+Hotfix on the `0.7.x` line carrying PR #929 (bloom short-circuit fix, parallel
+span writers, fast two-stage background warmup, and opt-in hot-NVMe pinned pool):
+
+- **Fix multi-word OR rare-term `500 CorruptSegment` on v9 blocked segments (#929)**:
+  `SegmentReader` (`contains_term`, `postings`, `read_postings`,
+  `postings_for_terms`, `scoring_postings_for_terms`, `posting_span_len`,
+  `dict_block_spans`, `posting_term_spans`, and `field_lengths`) now
+  short-circuits on `term_may_exist_in_footer` before probing
+  `SplitToc::Blocked`, matching `ensure_query_dict_and_postings`'s per-term
+  pruning so bloom/field-index-rejected terms never touch unfetched dictionary
+  blocks or set `blob_read_failure`.
+- **Parallel `SpanWriteQueue` workers + configurable queue cap (#929)**: spawns
+  a bounded pool of background span-writer threads (`KOSHA_SPAN_WRITE_WORKERS`,
+  default `4`, max `16`) and raises default `SPAN_WRITE_QUEUE_BYTES` to
+  `512 MiB` (override via `KOSHA_SPAN_WRITE_QUEUE_BYTES`), preventing span
+  drops under `KOSHA_RANGED_GET_CONCURRENCY=256` bursts so warm repeats stay on
+  local disk (`~30 ms` vs re-fetching dropped spans from S3).
+- **Fast active-segment warmup listing, blocked-dict budget accounting &
+  two-stage background deep-warm (#929)**:
+  - `WarmStorage::list_objects` lists only active manifest segment prefixes in
+    parallel (`s3.list_many_with_sizes`) instead of paginating the entire
+    namespace prefix (cutting Haven Health boot listing from `18 min` to `~3 s`).
+  - Whole `inverted.idx` on v9 blocked segments in ranged dict mode moves from
+    `FileClass::Scoring` into `FileClass::Postings` so boot scoring stays lean
+    (`footer.json` + `doc_store.offsets` + `inverted.prefix`) while deep-warm
+    promotes whole `inverted.idx` + `postings-*.bin` onto local NVMe.
+  - Two-stage boot warm-up (`KOSHA_WARMUP_BACKGROUND_DEEP`, default `on`) gates
+    `/v1/readyz` only on `FileClass::Scoring` and runs `Postings`/`DocStore`/
+    `Vectors` asynchronously in the background (`deep_boot` in
+    `GET /v1/admin/warmup-status`). Newly pinned namespaces also trigger
+    full-namespace re-warming on `KOSHA_QUERY_POOL=pinned` without a pod
+    restart.
+- **Hot-NVMe pinned-pool Kustomize component (#929)**: adds opt-in
+  `k8s/components/pinned-pool-nvme` (composing on `k8s/components/pinned-pool`)
+  with dedicated query-NVMe scheduling, strict per-host anti-affinity,
+  `/var/lib/kosha-cache` hostPath, and a Karpenter v1 `NodePool`/`EC2NodeClass`
+  example.
+
 ## [0.7.2] - 2026-12-06
 
 Hotfix on the `0.7.x` line carrying PR #926 (unseen 1-word & 3-word composite
