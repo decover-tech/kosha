@@ -11,13 +11,38 @@ use kosha_opensearch::mapping::{mapping_rules, rewrite_fields};
 use kosha_opensearch::search::{translate_search, Context, TopHits};
 use kosha_opensearch::{response::build_search_response, Unsupported};
 
-/// Path prefix of the OpenSearch-shaped API.
+/// Path prefix of the OpenSearch-shaped API. Root-level ES/OS paths (without
+/// `/opensearch`) are also routed here so stock log shippers (Fluent Bit,
+/// Vector, Logstash) and Grafana work out of the box (#705).
 pub(crate) const PREFIX: &str = "/opensearch";
+
+/// Top-level path segments owned by Kosha native/legacy/UI/ops routes that
+/// must never be parsed as a root-level OpenSearch index name (#705).
+const RESERVED_ROOT_SEGMENTS: &[&str] = &[
+    "v1",
+    "internal",
+    "opensearch",
+    "healthz",
+    "readyz",
+    "metrics",
+    "status",
+    "dashboard",
+    "console",
+    "openapi.json",
+    "index",
+    "exists",
+    "replace",
+    "search",
+    "flush",
+    "delete",
+    "stats",
+];
 
 /// The routes this module serves, for `authz`'s dispatch tests.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const ROUTES: [(&str, &str); 25] = [
+pub(crate) const ROUTES: [(&str, &str); 35] = [
     ("GET", "/opensearch"),
+    ("GET", "/opensearch/_cluster/health"),
     ("GET", "/opensearch/docs/_search"),
     ("POST", "/opensearch/docs/_search"),
     ("GET", "/opensearch/docs/_count"),
@@ -42,6 +67,16 @@ pub(crate) const ROUTES: [(&str, &str); 25] = [
     ("GET", "/opensearch/docs/_refresh"),
     ("POST", "/opensearch/_refresh"),
     ("GET", "/opensearch/_refresh"),
+    // Root-level shipper & ES/OS compat routes (#705).
+    ("POST", "/_bulk"),
+    ("PUT", "/_bulk"),
+    ("POST", "/docs/_bulk"),
+    ("POST", "/docs/_doc"),
+    ("POST", "/docs/_refresh"),
+    ("PUT", "/_index_template/logs"),
+    ("GET", "/_index_template/logs"),
+    ("HEAD", "/_index_template/logs"),
+    ("DELETE", "/_index_template/logs"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +119,16 @@ pub(crate) enum Op {
     CreatePit,
     /// `DELETE /_search/point_in_time[/_all]`.
     DeletePit,
+    /// `GET /_cluster/health[/{index}]` and `/opensearch/_cluster/health[/{index}]` (#705).
+    ClusterHealth,
+    /// `PUT /_index_template/{name}`, `/_template/{name}`, `/_component_template/{name}` (#705).
+    PutTemplate,
+    /// `GET /_index_template[/{name}]`, `/_template[/{name}]`, `/_component_template[/{name}]`.
+    GetTemplate,
+    /// `HEAD /_index_template/{name}`, `/_template/{name}`, `/_component_template/{name}`.
+    HeadTemplate,
+    /// `DELETE /_index_template/{name}`, `/_template/{name}`, `/_component_template/{name}`.
+    DeleteTemplate,
 }
 
 impl Op {
@@ -100,6 +145,8 @@ impl Op {
                 | Op::Flush
                 | Op::UpdateByQuery
                 | Op::DeleteByQuery
+                | Op::PutTemplate
+                | Op::DeleteTemplate
         ) || self.admin()
     }
 
@@ -124,21 +171,85 @@ pub(crate) fn parse(method: &str, path: &str) -> Option<(Op, String)> {
     parse_full(method, path).map(|(op, index, _)| (op, index))
 }
 
-/// [`parse`], plus the document id of the `_doc`, `_create` and `_update`
-/// forms.
+/// [`parse`], plus the document id (or template key) of the `_doc`,
+/// `_create`, `_update`, and template forms.
+///
+/// Accepts both `/opensearch/...` and root-level `/...` paths (#705), while
+/// never hijacking Kosha's reserved top-level segments (`/v1`, `/internal`,
+/// `/healthz`, `/metrics`, `/dashboard`, `/console`, legacy `/index`, etc.).
 pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option<String>)> {
     let bare = path.split('?').next().unwrap_or(path);
-    let rest = bare.strip_prefix(PREFIX)?;
-    if rest.is_empty() || rest == "/" {
-        return (method == "GET").then(|| (Op::Info, String::new(), None));
-    }
+    let (prefixed, rest) = if let Some(r) = bare.strip_prefix(PREFIX) {
+        if r.is_empty() || r == "/" {
+            return (method == "GET").then(|| (Op::Info, String::new(), None));
+        }
+        (true, r)
+    } else {
+        if bare.is_empty() || bare == "/" {
+            // `GET /` is answered unauthenticated by `es_handshake`.
+            return None;
+        }
+        (false, bare)
+    };
     let parts: Vec<&str> = rest.strip_prefix('/')?.split('/').collect();
+    // At root `/`, never intercept paths owned by Kosha native/legacy/UI routes.
+    if !prefixed
+        && parts
+            .first()
+            .is_some_and(|seg| RESERVED_ROOT_SEGMENTS.contains(seg))
+    {
+        return None;
+    }
     if let ["_tasks", id] = parts.as_slice() {
         return (method == "GET" && !id.is_empty())
             .then(|| (Op::Task, String::new(), Some(crate::path_decode(id))));
     }
     let root = |op| Some((op, String::new(), None));
     match (method, parts.as_slice()) {
+        // Cluster health (#705): `/_cluster/health[/{index}]` and `/opensearch/_cluster/health[/{index}]`.
+        ("GET", ["_cluster", "health"]) => return root(Op::ClusterHealth),
+        ("GET", ["_cluster", "health", _index]) => return root(Op::ClusterHealth),
+        // Index / legacy / component template stubs (#705) for Logstash, Fluent Bit, Vector.
+        (
+            "PUT" | "POST",
+            [kind @ ("_index_template" | "_template" | "_component_template"), name],
+        ) if !name.is_empty() => {
+            return Some((
+                Op::PutTemplate,
+                String::new(),
+                Some(format!("{kind}/{}", crate::path_decode(name))),
+            ));
+        }
+        ("GET", [kind @ ("_index_template" | "_template" | "_component_template")]) => {
+            return Some((Op::GetTemplate, String::new(), Some((*kind).to_string())));
+        }
+        ("GET", [kind @ ("_index_template" | "_template" | "_component_template"), name])
+            if !name.is_empty() =>
+        {
+            return Some((
+                Op::GetTemplate,
+                String::new(),
+                Some(format!("{kind}/{}", crate::path_decode(name))),
+            ));
+        }
+        ("HEAD", [kind @ ("_index_template" | "_template" | "_component_template"), name])
+            if !name.is_empty() =>
+        {
+            return Some((
+                Op::HeadTemplate,
+                String::new(),
+                Some(format!("{kind}/{}", crate::path_decode(name))),
+            ));
+        }
+        ("DELETE", [kind @ ("_index_template" | "_template" | "_component_template"), name])
+            if !name.is_empty() =>
+        {
+            return Some((
+                Op::DeleteTemplate,
+                String::new(),
+                Some(format!("{kind}/{}", crate::path_decode(name))),
+            ));
+        }
         // A search in a point in time names no index.
         ("GET" | "POST", ["_search"]) => return root(Op::Search),
         ("GET" | "POST", ["_search", "scroll"]) => return root(Op::Scroll),
@@ -307,7 +418,146 @@ pub(crate) fn route(
         ),
         Op::Close => done(indices::close(&index, tenant, state)),
         Op::Open => done(indices::open(&index, tenant, state)),
+        Op::ClusterHealth => respond(200, &cluster_health_json(state)),
+        Op::PutTemplate => {
+            done(body_json(body).map(|b| put_template(tenant, &id, Value::Object(b))))
+        }
+        Op::GetTemplate => done(get_template(tenant, &id)),
+        Op::HeadTemplate => head(if template_exists(tenant, &id) {
+            200
+        } else {
+            404
+        }),
+        Op::DeleteTemplate => done(delete_template(tenant, &id)),
     })
+}
+
+fn template_store() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), Value>>
+{
+    static STORE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), Value>>,
+    > = std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn put_template(tenant: &str, key: &str, body: Value) -> (u16, Value) {
+    template_store()
+        .lock()
+        .unwrap()
+        .insert((tenant.to_string(), key.to_string()), body);
+    (200, json!({"acknowledged": true}))
+}
+
+fn template_exists(tenant: &str, key: &str) -> bool {
+    template_store()
+        .lock()
+        .unwrap()
+        .contains_key(&(tenant.to_string(), key.to_string()))
+}
+
+fn get_template(tenant: &str, key: &str) -> Result<(u16, Value), OsError> {
+    let store = template_store().lock().unwrap();
+    if let Some((kind, name)) = key.split_once('/') {
+        let Some(body) = store.get(&(tenant.to_string(), key.to_string())) else {
+            return Err(OsError {
+                status: 404,
+                kind: "resource_not_found_exception",
+                reason: format!("index template [{name}] not found"),
+            });
+        };
+        let payload = match kind {
+            "_index_template" => {
+                json!({"index_templates": [{"name": name, "index_template": body}]})
+            }
+            "_component_template" => {
+                json!({"component_templates": [{"name": name, "component_template": body}]})
+            }
+            _ => json!({name: body}),
+        };
+        return Ok((200, payload));
+    }
+    // List all templates of `key` kind for this tenant.
+    let prefix = format!("{key}/");
+    let matching: Vec<(&str, &Value)> = store
+        .iter()
+        .filter_map(|((t, k), v)| {
+            if t == tenant {
+                k.strip_prefix(&prefix).map(|name| (name, v))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let payload = match key {
+        "_index_template" => json!({
+            "index_templates": matching
+                .into_iter()
+                .map(|(n, v)| json!({"name": n, "index_template": v}))
+                .collect::<Vec<_>>()
+        }),
+        "_component_template" => json!({
+            "component_templates": matching
+                .into_iter()
+                .map(|(n, v)| json!({"name": n, "component_template": v}))
+                .collect::<Vec<_>>()
+        }),
+        _ => {
+            let mut m = Map::new();
+            for (n, v) in matching {
+                m.insert(n.to_string(), v.clone());
+            }
+            Value::Object(m)
+        }
+    };
+    Ok((200, payload))
+}
+
+fn delete_template(tenant: &str, key: &str) -> Result<(u16, Value), OsError> {
+    let removed = template_store()
+        .lock()
+        .unwrap()
+        .remove(&(tenant.to_string(), key.to_string()));
+    if removed.is_none() {
+        let name = key.split_once('/').map_or(key, |(_, n)| n);
+        return Err(OsError {
+            status: 404,
+            kind: "resource_not_found_exception",
+            reason: format!("index template [{name}] not found"),
+        });
+    }
+    Ok((200, json!({"acknowledged": true})))
+}
+
+pub(crate) fn cluster_health_json(state: &AppState) -> Value {
+    json!({
+        "cluster_name": "kosha",
+        "status": if state.is_ready() { "green" } else { "yellow" },
+        "timed_out": false,
+        "number_of_nodes": 1,
+        "number_of_data_nodes": 1,
+        "active_primary_shards": 0,
+        "active_shards": 0,
+        "relocating_shards": 0,
+        "initializing_shards": 0,
+        "unassigned_shards": 0,
+    })
+}
+
+/// Elasticsearch/OpenSearch-shaped `429 Too Many Requests` response with
+/// `es_rejected_execution_exception` and `Retry-After` so log shippers
+/// (Fluent Bit, Vector, Logstash) back off and retry cleanly (#705).
+pub(crate) fn es_rate_limit_response(reason: &str, retry_after_ms: u64) -> String {
+    let err = OsError {
+        status: 429,
+        kind: "es_rejected_execution_exception",
+        reason: reason.to_string(),
+    };
+    let text = error_json(&err).to_string();
+    let retry_secs = retry_after_ms.div_ceil(1000).max(1);
+    format!(
+        "HTTP/1.1 429 Too Many Requests\r\ncontent-length: {}\r\ncontent-type: application/json\r\nretry-after: {retry_secs}\r\n\r\n{text}",
+        text.len()
+    )
 }
 
 /// An OpenSearch-shaped error: status, type and reason.
@@ -488,7 +738,7 @@ pub(crate) fn native(response: &str) -> Result<Value, OsError> {
         404 => "index_not_found_exception",
         409 => "version_conflict_engine_exception",
         413 => "content_too_long_exception",
-        429 => "rejected_execution_exception",
+        429 => "es_rejected_execution_exception",
         _ => "exception",
     };
     Err(OsError {
@@ -873,5 +1123,159 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("unsupported by Kosha"));
+    }
+
+    #[test]
+    fn root_level_shipper_routes_and_reserved_segments() {
+        // Root-level ES/OS routes work without `/opensearch` prefix (#705).
+        assert_eq!(parse("POST", "/_bulk"), Some((Op::Bulk, String::new())));
+        assert_eq!(parse("PUT", "/_bulk"), Some((Op::Bulk, String::new())));
+        assert_eq!(
+            parse("POST", "/logs-2026/_bulk"),
+            Some((Op::Bulk, "logs-2026".into()))
+        );
+        assert_eq!(
+            parse("POST", "/logs-2026/_doc"),
+            Some((Op::IndexDoc, "logs-2026".into()))
+        );
+        assert_eq!(
+            parse("GET", "/opensearch/_cluster/health"),
+            Some((Op::ClusterHealth, String::new()))
+        );
+        assert_eq!(
+            parse("GET", "/_cluster/health/logs-2026"),
+            Some((Op::ClusterHealth, String::new()))
+        );
+        assert_eq!(
+            parse_full("PUT", "/_index_template/fluentbit"),
+            Some((
+                Op::PutTemplate,
+                String::new(),
+                Some("_index_template/fluentbit".into())
+            ))
+        );
+        assert_eq!(
+            parse_full("HEAD", "/_template/logstash"),
+            Some((
+                Op::HeadTemplate,
+                String::new(),
+                Some("_template/logstash".into())
+            ))
+        );
+
+        // Kosha native/legacy/ops segments at root `/` are never hijacked.
+        assert_eq!(parse("GET", "/"), None);
+        assert_eq!(parse("GET", "/healthz"), None);
+        assert_eq!(parse("GET", "/readyz"), None);
+        assert_eq!(parse("GET", "/metrics"), None);
+        assert_eq!(parse("GET", "/dashboard"), None);
+        assert_eq!(parse("GET", "/console"), None);
+        assert_eq!(parse("POST", "/index"), None);
+        assert_eq!(parse("POST", "/search"), None);
+        assert_eq!(parse("GET", "/stats"), None);
+        assert_eq!(parse("POST", "/v1/namespaces/docs/search"), None);
+        assert_eq!(parse("GET", "/internal/namespaces/docs/unindexed"), None);
+    }
+
+    #[test]
+    fn shipper_apikey_auth_and_es_429_shape() {
+        use base64::Engine;
+        let encode = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let mk = |v: &str| std::collections::HashMap::from([("authorization".into(), v.into())]);
+
+        // Raw ApiKey, base64(id:secret) ApiKey, and case-insensitive Bearer/Basic.
+        assert_eq!(
+            crate::extract_auth_candidates(Some("ApiKey sk-raw"), &mk("ApiKey sk-raw")),
+            vec!["sk-raw"]
+        );
+        let b64 = encode("key-id-1:sk-secret-42");
+        let hdr = format!("apikey {b64}");
+        assert_eq!(
+            crate::extract_auth_candidates(Some(&hdr), &mk(&hdr)),
+            vec![b64, "sk-secret-42".to_string()]
+        );
+        assert_eq!(
+            crate::extract_auth_candidates(Some("bearer sk-lower"), &mk("bearer sk-lower")),
+            vec!["sk-lower"]
+        );
+        let basic_hdr = format!("basic {}", encode("u:sk-basic"));
+        assert_eq!(
+            crate::extract_auth_candidates(Some(&basic_hdr), &mk(&basic_hdr)),
+            vec!["sk-basic"]
+        );
+
+        // ES-shaped 429 carries es_rejected_execution_exception and retry-after.
+        let r429 = es_rate_limit_response("write rate exceeded", 1500);
+        assert!(r429.starts_with("HTTP/1.1 429 Too Many Requests"));
+        assert!(r429.contains("retry-after: 2"));
+        let body = crate::response_body_json(&r429);
+        assert_eq!(body["status"], json!(429));
+        assert_eq!(
+            body["error"]["type"],
+            json!("es_rejected_execution_exception")
+        );
+        assert_eq!(
+            body["error"]["root_cause"][0]["type"],
+            json!("es_rejected_execution_exception")
+        );
+    }
+
+    #[test]
+    fn shipper_bulk_tolerates_fluentbit_and_logstash_meta_keys() {
+        let state = crate::tests::test_state();
+        // Fluent Bit sends `_type: "_doc"` and `require_alias`; Logstash sends `op_type: "create"`.
+        let ndjson = concat!(
+            "{\"index\":{\"_index\":\"shipper-logs\",\"_type\":\"_doc\",\"require_alias\":false}}\n",
+            "{\"@timestamp\":\"2026-12-01T00:00:00Z\",\"service\":\"web\",\"message\":\"hello from fluent-bit\"}\n",
+            "{\"index\":{\"_index\":\"shipper-logs\",\"_id\":\"ev-1\",\"op_type\":\"create\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T00:00:01Z\",\"service\":\"api\",\"message\":\"hello from vector\"}\n",
+        );
+        let resp = route("POST /_bulk HTTP/1.1", ndjson.as_bytes(), "dev", &state).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let body = crate::response_body_json(&resp);
+        assert_eq!(body["errors"], json!(false), "{body}");
+        assert_eq!(body["items"].as_array().unwrap().len(), 2);
+        assert_eq!(body["items"][0]["index"]["status"], json!(201));
+        assert_eq!(body["items"][1]["create"]["status"], json!(201));
+
+        // Template lifecycle: PUT -> HEAD 200 -> GET 200 -> DELETE 200 -> HEAD 404.
+        let put = route(
+            "PUT /_index_template/logs-tpl HTTP/1.1",
+            br#"{"index_patterns":["logs-*"]}"#,
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(put.starts_with("HTTP/1.1 200 OK"));
+        assert!(route(
+            "HEAD /_index_template/logs-tpl HTTP/1.1",
+            b"",
+            "dev",
+            &state
+        )
+        .unwrap()
+        .starts_with("HTTP/1.1 200 OK"));
+        let get = route("GET /_index_template/logs-tpl HTTP/1.1", b"", "dev", &state).unwrap();
+        assert!(get.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(
+            crate::response_body_json(&get)["index_templates"][0]["name"],
+            json!("logs-tpl")
+        );
+        assert!(route(
+            "DELETE /_index_template/logs-tpl HTTP/1.1",
+            b"",
+            "dev",
+            &state
+        )
+        .unwrap()
+        .starts_with("HTTP/1.1 200 OK"));
+        assert!(route(
+            "HEAD /_index_template/logs-tpl HTTP/1.1",
+            b"",
+            "dev",
+            &state
+        )
+        .unwrap()
+        .starts_with("HTTP/1.1 404 Not Found"));
     }
 }
