@@ -898,6 +898,35 @@ fn wal_indexer_turns_durable_wal_into_segments_and_ingest_reclaims_wal() {
     );
 }
 
+/// An indexer pod defaults to one segment writer per CPU it may use, and
+/// bounds builds across all its namespaces by the same count; other roles
+/// keep 4 writers and no process-wide bound.
+#[test]
+fn an_indexer_pod_builds_segments_on_every_cpu_it_may_use() {
+    if std::env::var_os("KOSHA_MAX_CONCURRENT_FLUSH_WRITERS").is_some() {
+        return;
+    }
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let ttl = Duration::from_secs(30);
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), "ingest-0").unwrap(),
+    );
+    let (indexer, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+    assert_eq!(indexer.indexer.max_concurrent_flush_writers(), cores);
+    assert_eq!(indexer.indexer.max_concurrent_segment_builds(), Some(cores));
+    let (ingest, _) = wal_state(&shared, role::Role::Ingest, Some(wal), None, ttl);
+    assert_eq!(ingest.indexer.max_concurrent_flush_writers(), 4);
+    assert_eq!(ingest.indexer.max_concurrent_segment_builds(), None);
+}
+
 /// Two indexers on one stream: ingest reclaims the object indexer A's
 /// publish covers while indexer B has listed the stream and not yet read
 /// it. B's tick must still index the namespace that is pending, not lose
