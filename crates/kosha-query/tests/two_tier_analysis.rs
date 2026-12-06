@@ -62,6 +62,7 @@ fn build(root: &Path, ns: &NamespaceId, sizes: &[usize]) -> Manifest {
         entries.push(ManifestEntry {
             segment_id: id,
             doc_count: docs as u32,
+            time_bounds: None,
         });
     }
     Manifest {
@@ -134,6 +135,7 @@ fn tiered_search_certifies_or_fetches_and_matches_full_postings() {
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: docs as u32,
+            time_bounds: None,
         });
     }
 

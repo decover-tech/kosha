@@ -288,6 +288,7 @@ Read once in `crates/kosha-query/src/lib.rs`.
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_BM25_STATS` | Server-wide BM25 statistics scope: `namespace` or `segment` (debugging). A request's `bm25_params.stats` overrides it | `namespace` | enum |
+| `KOSHA_RANGE_PRUNE_SKIPS_BM25_STATS` | Skip hydrating and opening range-pruned segments solely for namespace-wide BM25 `df` statistics (#702); set to `0`/`off` to force cross-history `df` | `on` | flag |
 | `KOSHA_EXACT_TOTAL_HITS` | Default for `exact_total_hits` when a request omits it | off | flag |
 | `KOSHA_TOTAL_HITS_CAP` | Default `total_hits` cap (`relation: gte` above it). `0` is treated as `1` | `10000` | hits |
 | `KOSHA_TWO_TIER_QUERY` | Set to `exact` to try head-only certification on eligible v8 BM25 queries (#387); when off or uncertified, read full postings | off | enum |

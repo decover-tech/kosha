@@ -243,6 +243,7 @@ fn strong_tail_searches_keep_the_published_routing_snapshot_cached() {
     strong.segments.push(ManifestEntry {
         segment_id: tail,
         doc_count: footer.doc_count,
+        time_bounds: None,
     });
     strong.remember_segment_footer(footer);
 

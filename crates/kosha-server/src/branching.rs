@@ -1362,6 +1362,7 @@ mod tests {
             manifest.segments.push(kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId(format!("acme_big-{i:06}")),
                 doc_count: 25_000,
+                time_bounds: None,
             });
         }
         state.import_manifest(&prod, manifest).unwrap();

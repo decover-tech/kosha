@@ -226,7 +226,7 @@ impl WarmStorage for AppState {
         #[cfg(feature = "s3")]
         if self.s3_storage.is_some() {
             let (files, bytes) =
-                self.fetch_missing_footers(ns, manifest, &RequestHydration::unlimited());
+                self.fetch_missing_footers(ns, manifest, None, &RequestHydration::unlimited());
             return (files as u64, bytes);
         }
         // Local-only mode: every `footer.json` is already local.

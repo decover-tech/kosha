@@ -241,10 +241,9 @@ impl TailSegment {
             }
         }
         if let Some((segment_id, footer)) = &self.segment {
-            manifest.segments.push(ManifestEntry {
-                segment_id: segment_id.clone(),
-                doc_count: footer.doc_count,
-            });
+            let mut entry = ManifestEntry::from_footer(footer, manifest.effective_time_field());
+            entry.segment_id = segment_id.clone();
+            manifest.segments.push(entry);
             manifest.remember_segment_footer(Arc::clone(footer));
         }
         let manifest = Arc::new(manifest);
@@ -849,7 +848,8 @@ impl AppState {
             let dir = self.data_dir.join(&namespace.0).join(&id.0);
             let _ = std::fs::remove_dir_all(&dir);
             let mut writer = kosha_segment::SegmentWriter::new(id.clone(), dir.clone())
-                .with_analysis(&base.analysis_config());
+                .with_analysis(&base.analysis_config())
+                .with_time_field(base.effective_time_field());
             for doc in tail.documents {
                 writer.add_document(doc.id, doc.fields);
             }
