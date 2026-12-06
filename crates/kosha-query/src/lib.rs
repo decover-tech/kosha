@@ -18662,6 +18662,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             ..Default::default()
         };

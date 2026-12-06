@@ -12687,7 +12687,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn total_fields_limit_enforced_from_schema_and_default() {
         let dir =
             std::env::temp_dir().join(format!("kosha-total-fields-limit-{}", std::process::id()));

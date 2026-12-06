@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use kosha_core::pattern::{is_pattern_expr, resolve_index_expression};
 use kosha_core::{
-    FilterClause, NamespaceId, ScoredDocument, SearchQuery, SortOrder, SortSpec, TotalHitsRelation,
+    NamespaceId, ScoredDocument, SearchQuery, SortOrder, SortSpec, TotalHitsRelation,
 };
 use kosha_opensearch::response::build_search_response;
 use kosha_opensearch::search::{translate_search, Context};
@@ -82,7 +82,7 @@ pub(crate) fn resolve_pattern_or_alias(
 /// local footer fails `footer_may_match`).
 pub(crate) fn namespace_may_match(
     index: &str,
-    filter: Option<&FilterClause>,
+    query: &SearchQuery,
     tenant: &str,
     state: &AppState,
 ) -> bool {
@@ -100,10 +100,15 @@ pub(crate) fn namespace_may_match(
     if manifest.segments.is_empty() {
         return false;
     }
-    let Some(filter) = filter else {
+    let Some(filter) = query.filter.as_ref() else {
         return true;
     };
+    let time_field = manifest.effective_time_field();
     for entry in &manifest.segments {
+        // #702 + #707: prune on manifest `time_bounds` before touching any footer.
+        if query.has_prunable_filter() && query.manifest_entry_pruned_by_range(time_field, entry) {
+            continue;
+        }
         let dir = manifest.segment_dir(&state.data_dir, &root_id, &entry.segment_id);
         let footer = manifest.footer_or_read(&entry.segment_id, || {
             kosha_segment::SegmentReader::read_footer(&dir).ok()
@@ -173,7 +178,7 @@ pub(crate) fn search_multi(
     let mut searched_count: usize = 0;
 
     for target in targets {
-        if !namespace_may_match(target, orig_query.filter.as_ref(), tenant, state) {
+        if !namespace_may_match(target, &orig_query, tenant, state) {
             skipped += 1;
             continue;
         }

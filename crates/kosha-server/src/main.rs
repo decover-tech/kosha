@@ -13482,7 +13482,7 @@ fn search_post_in(
                 &ns,
                 consistency,
                 max_staleness,
-                Some(search_query),
+                Some(first_stage.as_ref().unwrap_or(&query)),
             ) {
                 Ok(Some(view)) => view,
                 Ok(None) => return namespace_not_found(&ns.0),
