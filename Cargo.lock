@@ -2409,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-build-segments"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "clap",
  "kosha-core",
@@ -2422,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-cache"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "kosha-core",
  "serde",
@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-cli"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "clap",
  "clap_complete",
@@ -2446,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-control"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "argon2",
  "getrandom 0.2.17",
@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "base64 0.22.1",
  "jiff",
@@ -2474,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-grep"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "regex",
  "regex-automata",
@@ -2485,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-opensearch"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "chrono",
  "regex",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-query"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "cap",
  "criterion",
@@ -2512,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-segment"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "bytemuck",
  "cap",
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-server"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-vector-spfresh"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "criterion",
  "instant-distance",
@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-write"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "crc32c",
  "criterion",
