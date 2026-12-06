@@ -1108,7 +1108,8 @@ Read in `GroupCommitConfig::from_env` (`crates/kosha-write/src/wal.rs`).
 | `KOSHA_WAL_COMPRESSION` | WAL v4 frame compression (`zstd`, `zstd:<1-19>`, or `none`/`off`). Compresses on caller threads outside the commit lock and falls back to v3 when compression does not shrink a record (Phase V.2) | `zstd` (level 1) | enum |
 | `KOSHA_WAL_MODE` | `local` keeps the WAL on the ingest pod's disk; `s3` writes every group-commit file to S3 (create-if-absent) before acknowledging it (#236). `s3` needs **s3** and `KOSHA_S3_BUCKET` (`main.rs`) | `local` | enum |
 | `KOSHA_WAL_WRITER_ID` | `KOSHA_WAL_MODE=s3`: the writer stream, stored under `_wal/{id}/`. Give each ingest writer its own | `default` | string |
-| `KOSHA_WAL_STRIPES` | `KOSHA_WAL_MODE=s3`: number of independent WAL stripes (`_wal/{writer}-s{0..N-1}/`, clamped to 1..=64) so distinct namespaces issue concurrent S3 PUTs in parallel (Phase V.2). `1` keeps the single `_wal/{writer}/` prefix | `1` | stripes |
+| `KOSHA_WAL_STRIPES` | Number of independent WAL stripes (clamped to 1..=64) so distinct namespaces/shards commit in parallel. Under `KOSHA_WAL_MODE=s3`, stripes live under `_wal/{writer}-s{0..N-1}/` (`1` keeps `_wal/{writer}/`). Under `KOSHA_WAL_MODE=local`, stripe `0` uses `_wal/` and stripes `1..N-1` use `_wal/s{1..N-1}/` | `1` | stripes |
+| `KOSHA_LOCAL_WAL_ROLL_BYTES` | `KOSHA_WAL_MODE=local`: target roll size for each stripe's active append-only `.wal` file before rotating to a new file and syncing the parent directory (`sync_data()` per commit in between, eliminating per-batch create/rename/dir-fsync overhead). Set `0` for legacy one-file-per-commit writes | `67108864` (64 MiB) | bytes |
 | `KOSHA_WAL_S3_TIMEOUT_MS` | `KOSHA_WAL_MODE=s3`: deadline for each S3 WAL call (`s3_wal.rs`) | `10000` | milliseconds |
 
 ## Compaction

@@ -12,9 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::TcpListener;
-#[cfg(feature = "s3")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -898,6 +896,11 @@ struct HydrationOutcome {
     bloom_pruned: bool,
     /// Coarse kNN pruning decided from the same footers as hydration.
     knn_pruned: Option<kosha_query::KnnPrunedSegments>,
+    /// Segments proven strictly worse than the global top-`k` on the primary
+    /// columnar sort key during filter-first hydration (#701), so their
+    /// `doc_store.offsets` were intentionally skipped and scoring runs them
+    /// count-only.
+    count_only_segments: std::collections::HashSet<kosha_core::SegmentId>,
     /// `true` when this request hit its hydration byte ceiling
     /// (`KOSHA_HYDRATE_REQUEST_MAX_BYTES`) or waited out the process-wide
     /// in-flight byte budget, and stopped fetching on purpose.
@@ -1053,8 +1056,38 @@ fn search_fully_cached(
 /// Vectors are verified per `knn.field` (#204): a kNN hydrates only the
 /// files of the vector column it searches, so a pass for one column says
 /// nothing about another's.
+/// Which per-segment scoring files a query actually reads (#701).
+/// Filter- and aggregation-only queries skip `inverted.idx` and (for
+/// zero-hit or count-only sorted segments) `doc_store.offsets` / `doc_store.bin`.
+#[cfg_attr(not(feature = "s3"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScoringNeeds {
+    inverted: bool,
+    doc_access: bool,
+}
+
+impl ScoringNeeds {
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    const ALL: Self = Self {
+        inverted: true,
+        doc_access: true,
+    };
+
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    fn for_query(query: &SearchQuery) -> Self {
+        Self {
+            inverted: kosha_query::query_reads_inverted(query),
+            doc_access: kosha_query::query_reads_doc_offsets(query),
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 struct HydrationVerdict {
+    /// A pass verified every segment's `inverted.idx` (or `inverted.prefix`).
+    inverted_verified: bool,
+    /// A pass verified every segment's `doc_store.offsets` (or `doc_store.bin`).
+    doc_access_verified: bool,
     /// A filter-needing pass verified every segment's `filters.bin` or
     /// `filters.toc`.
     filters_verified: bool,
@@ -1070,18 +1103,43 @@ impl HydrationVerdict {
     /// `needs_filters` is the query's filter column names, `None` when it
     /// needs no filter files at all. `knn_field` is the query's
     /// `knn.field`, `None` for a non-kNN query.
-    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    #[cfg(test)]
     fn covers(&self, needs_filters: Option<&FilterFields>, knn_field: Option<&str>) -> bool {
+        self.covers_with_needs(needs_filters, knn_field, ScoringNeeds::ALL)
+    }
+
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    fn covers_with_needs(
+        &self,
+        needs_filters: Option<&FilterFields>,
+        knn_field: Option<&str>,
+        needs: ScoringNeeds,
+    ) -> bool {
+        let scoring_ok = (!needs.inverted || self.inverted_verified)
+            && (!needs.doc_access || self.doc_access_verified);
         let filters_ok = needs_filters.is_none_or(|fields| {
             self.filters_verified && fields.is_subset(&self.filter_fields_verified)
         });
-        filters_ok && knn_field.is_none_or(|field| self.vector_fields_verified.contains(field))
+        scoring_ok
+            && filters_ok
+            && knn_field.is_none_or(|field| self.vector_fields_verified.contains(field))
     }
 
     /// Record what a successful, non-bloom-pruned pass for a query with
     /// these needs actually verified, merging with (not replacing) whatever
     /// was already known for this manifest version.
     fn merge(&mut self, needs_filters: Option<&FilterFields>, knn_field: Option<&str>) {
+        self.merge_with_needs(needs_filters, knn_field, ScoringNeeds::ALL);
+    }
+
+    fn merge_with_needs(
+        &mut self,
+        needs_filters: Option<&FilterFields>,
+        knn_field: Option<&str>,
+        needs: ScoringNeeds,
+    ) {
+        self.inverted_verified |= needs.inverted;
+        self.doc_access_verified |= needs.doc_access;
         if let Some(fields) = needs_filters {
             self.filters_verified = true;
             self.filter_fields_verified.extend(fields.iter().cloned());
@@ -2094,11 +2152,8 @@ fn fatal(message: &str) -> ! {
     std::process::exit(1)
 }
 
-/// `KOSHA_WAL_MODE` (#236): `local` (default) keeps the WAL in
-/// `data_dir/_wal`; `s3` puts every group commit in the segment bucket
-/// before acknowledging it, under `_wal/{KOSHA_WAL_WRITER_ID}/`, so an
-/// acknowledged write survives losing the node. Only a node that accepts
-#[cfg(feature = "s3")]
+/// `KOSHA_WAL_STRIPES`: number of independent WAL stripes (`1..=64`, default 1).
+/// Works in both `KOSHA_WAL_MODE=local` and `KOSHA_WAL_MODE=s3`.
 fn wal_stripes_from_env() -> usize {
     std::env::var("KOSHA_WAL_STRIPES")
         .ok()
@@ -2118,9 +2173,10 @@ fn wal_stripe_writer_id(base: &str, stripe: usize, total: usize) -> String {
 }
 
 /// Build the durable WAL store(s) from `KOSHA_WAL_MODE` and `KOSHA_WAL_STRIPES`
-/// (Phase V.2). `None` means the default local directory WAL. Only a node that
-/// accepts writes uses it: a query pod forwards writes to ingest.
+/// (Phase V.2). Only a node that accepts writes uses it: a query pod forwards
+/// writes to ingest.
 fn wal_stores_from_env(
+    data_dir: &Path,
     role: role::Role,
     #[cfg(feature = "s3")] s3: Option<&s3_storage::S3Storage>,
 ) -> Option<Vec<Arc<dyn kosha_write::wal::WalStore>>> {
@@ -2130,10 +2186,23 @@ fn wal_stores_from_env(
         .to_ascii_lowercase();
     match mode.as_str() {
         "" | "local" => {
+            let stripes = wal_stripes_from_env();
+            let roll_bytes = kosha_write::wal::local_wal_roll_bytes_from_env();
             println!(
-                "WAL: local (KOSHA_WAL_MODE=local); acked writes are not S3-durable until flushed"
+                "WAL: local (KOSHA_WAL_MODE=local, stripes={stripes}, roll_bytes={roll_bytes}); acked writes are not S3-durable until flushed"
             );
-            None
+            let mut stores: Vec<Arc<dyn kosha_write::wal::WalStore>> = Vec::with_capacity(stripes);
+            for stripe in 0..stripes {
+                let dir = if stripe == 0 {
+                    data_dir.join("_wal")
+                } else {
+                    data_dir.join("_wal").join(format!("s{stripe}"))
+                };
+                stores.push(Arc::new(kosha_write::wal::LocalWalStore::append_only(
+                    dir, roll_bytes,
+                )));
+            }
+            Some(stores)
         }
         "s3" => {
             if role == role::Role::Query {
@@ -2419,6 +2488,7 @@ impl AppState {
 
         let wal_stores = options.wal_store.map(|store| vec![store]).or_else(|| {
             wal_stores_from_env(
+                &data_dir,
                 role,
                 #[cfg(feature = "s3")]
                 s3_storage.as_ref(),
@@ -7068,7 +7138,7 @@ impl AppState {
         manifest: &kosha_core::Manifest,
         query: &SearchQuery,
         request: &Arc<RequestHydration>,
-        search: Option<(&mut SegmentPins<'_>, &kosha_core::Manifest)>,
+        mut search: Option<(&mut SegmentPins<'_>, &kosha_core::Manifest)>,
         exact_quantized_vectors: bool,
     ) -> HydrationOutcome {
         // The query is analyzed per segment with the chains its footer
@@ -7082,6 +7152,7 @@ impl AppState {
         // vector column at all.
         let knn_field = single_vector_knn_field(query);
         let filter_fields = query_filter_fields(query);
+        let scoring_needs = ScoringNeeds::for_query(query);
         let all_seg_paths: Vec<PathBuf> = manifest
             .segments
             .iter()
@@ -7166,6 +7237,7 @@ impl AppState {
                 request,
                 true,
                 true,
+                scoring_needs,
             );
             drop(manifest_footers);
             // Parse and cache the footers that just landed alongside the
@@ -7236,7 +7308,7 @@ impl AppState {
                     })
                     .map(|(path, entry)| (path, segment_footer(entry))),
             );
-            if let Some((pins, _)) = search {
+            if let Some((pins, _)) = search.as_mut() {
                 pins.hold_all(to_hydrate.iter().chain(&stats_only));
             }
             // The filter files each segment needs for this query (#244): its
@@ -7255,16 +7327,95 @@ impl AppState {
                 }
             }
             let prefix_eligible = prefix_eligible_set(&manifest_footers);
-            let mut outcome = self.ensure_scoring_files_local_inner(
-                &to_hydrate,
-                knn_field,
-                &filter_files,
-                &manifest_footers,
-                &prefix_eligible,
-                request,
-                true,
-                false,
-            );
+            let two_phase_sort_prune = !scoring_needs.inverted
+                && scoring_needs.doc_access
+                && to_hydrate.len() > 1
+                && kosha_query::filter_only_column_sort_k(query).is_some();
+            let mut outcome = if two_phase_sort_prune {
+                // Phase 1 (#701): hydrate only the filter columns across the
+                // candidate segments (no `inverted.idx`, no `doc_store.offsets`).
+                let mut phase1 = self.ensure_scoring_files_local_inner(
+                    &to_hydrate,
+                    knn_field,
+                    &filter_files,
+                    &manifest_footers,
+                    &prefix_eligible,
+                    request,
+                    true,
+                    false,
+                    ScoringNeeds {
+                        inverted: false,
+                        doc_access: false,
+                    },
+                );
+                if phase1.missing.is_empty() && !request.is_shed() {
+                    let effective_tombstones = search
+                        .as_ref()
+                        .map_or(&manifest.tombstones, |(_, searched)| &searched.tombstones);
+                    let count_only = self.searcher.column_sort_count_only_segments(
+                        ns,
+                        manifest,
+                        query,
+                        effective_tombstones,
+                        |entry| {
+                            manifest
+                                .segment_footer_arc(&entry.segment_id)
+                                .or_else(|| fetched_footers.get(&entry.segment_id).cloned())
+                        },
+                    );
+                    let seg_id_by_path: HashMap<&PathBuf, &kosha_core::SegmentId> = all_seg_paths
+                        .iter()
+                        .zip(&manifest.segments)
+                        .map(|(p, e)| (p, &e.segment_id))
+                        .collect();
+                    let need_doc_paths: Vec<PathBuf> = to_hydrate
+                        .iter()
+                        .filter(|p| {
+                            seg_id_by_path
+                                .get(p)
+                                .is_none_or(|id| !count_only.contains(*id))
+                        })
+                        .cloned()
+                        .collect();
+                    // Phase 2 (#701): hydrate `doc_store.offsets` ONLY for the
+                    // few segments that can still contribute top-`k` hits.
+                    if !need_doc_paths.is_empty() {
+                        let phase2 = self.ensure_scoring_files_local_inner(
+                            &need_doc_paths,
+                            None,
+                            &HashMap::new(),
+                            &manifest_footers,
+                            &prefix_eligible,
+                            request,
+                            true,
+                            false,
+                            ScoringNeeds {
+                                inverted: false,
+                                doc_access: true,
+                            },
+                        );
+                        phase1.files_fetched += phase2.files_fetched;
+                        phase1.bytes_fetched += phase2.bytes_fetched;
+                        phase1.rounds += phase2.rounds;
+                        phase1.missing.extend(phase2.missing);
+                        phase1.shed |= phase2.shed;
+                    }
+                    phase1.count_only_segments = count_only;
+                }
+                phase1
+            } else {
+                self.ensure_scoring_files_local_inner(
+                    &to_hydrate,
+                    knn_field,
+                    &filter_files,
+                    &manifest_footers,
+                    &prefix_eligible,
+                    request,
+                    true,
+                    false,
+                    scoring_needs,
+                )
+            };
             if let Some(field) =
                 knn_field.filter(|_| !filter_files.is_empty() || exact_quantized_vectors)
             {
@@ -7302,37 +7453,42 @@ impl AppState {
             .iter()
             .map(|entry| segment_footer(entry).and_then(|f| f.analysis.as_ref()))
             .collect();
-        let posting_files =
-            posting_blob_files_for_query(query, &query_analysis, analyses.iter().copied());
-        let posting_terms =
-            posting_terms_for_query(query, &query_analysis, analyses.iter().copied());
+        let (posting_files, posting_terms) = if scoring_needs.inverted {
+            let posting_files =
+                posting_blob_files_for_query(query, &query_analysis, analyses.iter().copied());
+            let posting_terms =
+                posting_terms_for_query(query, &query_analysis, analyses.iter().copied());
 
-        let dict_outcome = self.ensure_query_dict_blocks(
-            ns,
-            manifest,
-            &to_hydrate,
-            &posting_terms,
-            needs_full_dict,
-            request,
-        );
-        outcome.files_fetched += dict_outcome.files_fetched;
-        outcome.bytes_fetched += dict_outcome.bytes_fetched;
-        outcome.missing.extend(dict_outcome.missing);
-        outcome.rounds += dict_outcome.rounds;
+            let dict_outcome = self.ensure_query_dict_blocks(
+                ns,
+                manifest,
+                &to_hydrate,
+                &posting_terms,
+                needs_full_dict,
+                request,
+            );
+            outcome.files_fetched += dict_outcome.files_fetched;
+            outcome.bytes_fetched += dict_outcome.bytes_fetched;
+            outcome.missing.extend(dict_outcome.missing);
+            outcome.rounds += dict_outcome.rounds;
 
-        let postings_outcome = self.ensure_query_postings(
-            ns,
-            manifest,
-            &to_hydrate,
-            &posting_terms,
-            &posting_files,
-            request,
-        );
-        outcome.files_fetched += postings_outcome.files_fetched;
-        outcome.bytes_fetched += postings_outcome.bytes_fetched;
-        outcome.missing.extend(postings_outcome.missing);
-        outcome.rounds += postings_outcome.rounds;
-        outcome.postings = postings_outcome.postings;
+            let postings_outcome = self.ensure_query_postings(
+                ns,
+                manifest,
+                &to_hydrate,
+                &posting_terms,
+                &posting_files,
+                request,
+            );
+            outcome.files_fetched += postings_outcome.files_fetched;
+            outcome.bytes_fetched += postings_outcome.bytes_fetched;
+            outcome.missing.extend(postings_outcome.missing);
+            outcome.rounds += postings_outcome.rounds;
+            outcome.postings = postings_outcome.postings;
+            (posting_files, posting_terms)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         // Late interaction (#205) reads the queried field's bag store and
         // token index, which only some segments have (their footers say
         // which); single-vector kNN never fetches them.
@@ -7388,6 +7544,7 @@ impl AppState {
                 request,
                 false, // best effort: a miss does not fail the search
                 false,
+                ScoringNeeds::ALL,
             );
             let stats_dict = self.ensure_query_dict_blocks(
                 ns,
@@ -7492,6 +7649,7 @@ impl AppState {
             filter_files,
             manifest_footer,
             false,
+            ScoringNeeds::ALL,
         )
     }
 
@@ -7503,6 +7661,7 @@ impl AppState {
         filter_files: &[String],
         manifest_footer: Option<&kosha_core::Footer>,
         prefix_eligible: bool,
+        needs: ScoringNeeds,
     ) -> bool {
         Self::scoring_gap_with_prefix(
             seg_path,
@@ -7511,6 +7670,7 @@ impl AppState {
             filter_files,
             manifest_footer,
             prefix_eligible,
+            needs,
         )
         .is_none()
     }
@@ -7525,15 +7685,18 @@ impl AppState {
         filter_files: &'a [String],
         manifest_footer: Option<&kosha_core::Footer>,
         prefix_eligible: bool,
+        needs: ScoringNeeds,
     ) -> Option<ScoringGap<'a>> {
         if manifest_footer.is_none() && !file_present_nonempty(&seg_path.join("footer.json")) {
             return Some(ScoringGap::Footer);
         }
-        let inverted_ok = file_present_nonempty(&seg_path.join("inverted.idx"))
-            || (prefix_eligible
-                && file_present_nonempty(&seg_path.join(kosha_segment::INVERTED_PREFIX_FILE)));
-        if !inverted_ok {
-            return Some(ScoringGap::InvertedIdx);
+        if needs.inverted {
+            let inverted_ok = file_present_nonempty(&seg_path.join("inverted.idx"))
+                || (prefix_eligible
+                    && file_present_nonempty(&seg_path.join(kosha_segment::INVERTED_PREFIX_FILE)));
+            if !inverted_ok {
+                return Some(ScoringGap::InvertedIdx);
+            }
         }
         if let Some(f) = filter_files
             .iter()
@@ -7541,11 +7704,13 @@ impl AppState {
         {
             return Some(ScoringGap::FilterFile(f));
         }
-        let doc_access_ok = file_present_nonempty(&seg_path.join("doc_store.bin"))
-            || (file_present_nonempty(&seg_path.join("doc_store.offsets"))
-                && kosha_segment::doc_store_offsets_plausible(seg_path, manifest_footer));
-        if !doc_access_ok {
-            return Some(ScoringGap::DocAccess);
+        if needs.doc_access {
+            let doc_access_ok = file_present_nonempty(&seg_path.join("doc_store.bin"))
+                || (file_present_nonempty(&seg_path.join("doc_store.offsets"))
+                    && kosha_segment::doc_store_offsets_plausible(seg_path, manifest_footer));
+            if !doc_access_ok {
+                return Some(ScoringGap::DocAccess);
+            }
         }
         // `vector.offsets` is required only where it exists: legacy flat
         // segments never have one. A clustered segment without it is served
@@ -7690,6 +7855,7 @@ impl AppState {
             request,
             log_missing,
             false,
+            ScoringNeeds::ALL,
         )
     }
 
@@ -7705,6 +7871,7 @@ impl AppState {
         request: &Arc<RequestHydration>,
         log_missing: bool,
         assume_lazy_without_footer: bool,
+        needs: ScoringNeeds,
     ) -> HydrationOutcome {
         let Some(ref s3) = self.s3_storage else {
             return HydrationOutcome::default();
@@ -7726,6 +7893,7 @@ impl AppState {
                     filters_of(p),
                     manifest_footers.get(p).copied(),
                     is_prefix(p),
+                    needs,
                 );
                 // A search's segment found with its scoring files already local
                 // is a disk-cache hit for its tenant; one that must hydrate is a
@@ -7796,7 +7964,7 @@ impl AppState {
                     {
                         logical_paths.push((format!("{s3_prefix}/footer.json"), 0));
                     }
-                    if !file_present_nonempty(&seg_path.join("inverted.idx")) {
+                    if needs.inverted && !file_present_nonempty(&seg_path.join("inverted.idx")) {
                         if is_prefix(seg_path) {
                             if !file_present_nonempty(
                                 &seg_path.join(kosha_segment::INVERTED_PREFIX_FILE),
@@ -7823,30 +7991,34 @@ impl AppState {
                     // legacy (format_version 0) segments need the full
                     // doc_store.bin because eager open parses it. See
                     // `segment_is_lazy_capable` for how that is decided and
-                    // what it used to get wrong.
-                    let has_offsets = file_present_nonempty(&seg_path.join("doc_store.offsets"));
-                    let has_doc_store = file_present_nonempty(&seg_path.join("doc_store.bin"));
-                    let has_known_footer = manifest_footers.contains_key(seg_path)
-                        || file_present_nonempty(&seg_path.join("footer.json"));
-                    let lazy_capable = has_offsets
-                        || (assume_lazy_without_footer && !has_known_footer)
-                        || segment_is_lazy_capable(
-                            manifest_footers.get(seg_path).map(|f| f.format_version),
-                            || {
-                                SegmentReader::read_footer(seg_path)
-                                    .ok()
-                                    .map(|ft| ft.format_version)
-                            },
-                        );
-                    if lazy_capable {
-                        if !has_offsets {
-                            logical_paths.push((format!("{s3_prefix}/doc_store.offsets"), 0));
+                    // what it used to get wrong. Filter/agg-only queries that
+                    // need no hits (`!needs.doc_access`) skip both (#701).
+                    if needs.doc_access {
+                        let has_offsets =
+                            file_present_nonempty(&seg_path.join("doc_store.offsets"));
+                        let has_doc_store = file_present_nonempty(&seg_path.join("doc_store.bin"));
+                        let has_known_footer = manifest_footers.contains_key(seg_path)
+                            || file_present_nonempty(&seg_path.join("footer.json"));
+                        let lazy_capable = has_offsets
+                            || (assume_lazy_without_footer && !has_known_footer)
+                            || segment_is_lazy_capable(
+                                manifest_footers.get(seg_path).map(|f| f.format_version),
+                                || {
+                                    SegmentReader::read_footer(seg_path)
+                                        .ok()
+                                        .map(|ft| ft.format_version)
+                                },
+                            );
+                        if lazy_capable {
+                            if !has_offsets {
+                                logical_paths.push((format!("{s3_prefix}/doc_store.offsets"), 0));
+                            }
+                            if !has_doc_store {
+                                lazy_segments.push(seg_path);
+                            }
+                        } else if !has_doc_store {
+                            logical_paths.push((format!("{s3_prefix}/doc_store.bin"), 0));
                         }
-                        if !has_doc_store {
-                            lazy_segments.push(seg_path);
-                        }
-                    } else if !has_doc_store {
-                        logical_paths.push((format!("{s3_prefix}/doc_store.bin"), 0));
                     }
 
                     // Only the queried column's files (#204), as the segment's
@@ -8108,6 +8280,7 @@ impl AppState {
                 filters_of(p),
                 manifest_footers.get(p).copied(),
                 is_prefix(p),
+                needs,
             ) else {
                 continue;
             };
@@ -8219,7 +8392,9 @@ impl AppState {
         let posting_terms =
             posting_terms_for_query(query, &query_analysis, analyses.iter().copied());
         let needs_full_dict = query_needs_full_inverted_dict(query);
-        if posting_files.is_empty() && !needs_full_dict {
+        if !kosha_query::query_reads_inverted(query)
+            || (posting_files.is_empty() && !needs_full_dict)
+        {
             return HydrationOutcome::default();
         }
         // As `hydrate_segments_for_search` does: blocked v9 segments fetch only
@@ -14052,6 +14227,7 @@ fn search_post_in(
         // need one of them; `covers` enforces that per-file-class check
         // instead of trusting a flat "namespace hydrated" bool.
         let needs_filters = query_filter_fields(search_query);
+        let scoring_needs = ScoringNeeds::for_query(search_query);
         let exact_quantized_vectors = fused
             && state.s3_storage.is_some()
             && search_query
@@ -14068,7 +14244,9 @@ fn search_post_in(
                 .lock()
                 .unwrap()
                 .get(&verdict_key)
-                .is_some_and(|v| v.covers(needs_filters.as_ref(), needs_vectors));
+                .is_some_and(|v| {
+                    v.covers_with_needs(needs_filters.as_ref(), needs_vectors, scoring_needs)
+                });
         let outcome = if cached_covers {
             // The cached verdict can only ever cover the *static* scoring
             // set (footers/TOCs/offsets/filters). Posting blobs are fetched
@@ -14126,13 +14304,17 @@ fn search_post_in(
                     .is_none_or(|pruned| pruned.is_empty())
                 && outcome.exact_knn_headers_missing == 0
             {
+                let verified_needs = ScoringNeeds {
+                    inverted: scoring_needs.inverted,
+                    doc_access: scoring_needs.doc_access && outcome.count_only_segments.is_empty(),
+                };
                 state
                     .completed_hydrations
                     .lock()
                     .unwrap()
                     .entry(verdict_key)
                     .or_default()
-                    .merge(needs_filters.as_ref(), needs_vectors);
+                    .merge_with_needs(needs_filters.as_ref(), needs_vectors, verified_needs);
             }
             outcome
         };
@@ -14238,7 +14420,7 @@ fn search_post_in(
         search_query
     };
 
-    match state.searcher.search_with_hydrators_and_pruning(
+    match state.searcher.search_with_hydrators_and_plan(
         &ns,
         searched,
         effective_query,
@@ -14246,6 +14428,7 @@ fn search_post_in(
         doc_store_hydrator,
         vector_fetch,
         hydration.knn_pruned.as_ref(),
+        (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
     ) {
         Ok((mut result, phases)) => {
             // Scoring is done; a reranker round trip must not hold a
@@ -14986,6 +15169,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         // bool.
         let verdict_key = (ns.0.clone(), manifest.version);
         let needs_filters = query_filter_fields(&query);
+        let scoring_needs = ScoringNeeds::for_query(&query);
         let needs_vectors_key = knn_verdict_key(&query);
         let needs_vectors = needs_vectors_key.as_deref();
         let cached_covers = state
@@ -14993,7 +15177,9 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
             .lock()
             .unwrap()
             .get(&verdict_key)
-            .is_some_and(|v| v.covers(needs_filters.as_ref(), needs_vectors));
+            .is_some_and(|v| {
+                v.covers_with_needs(needs_filters.as_ref(), needs_vectors, scoring_needs)
+            });
         let outcome = if cached_covers {
             // Posting blobs are per-query and outside the cached verdict —
             // see `handle_search_post` for the full rationale.
@@ -15023,13 +15209,17 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
                     .is_none_or(|pruned| pruned.is_empty())
                 && outcome.exact_knn_headers_missing == 0
             {
+                let verified_needs = ScoringNeeds {
+                    inverted: scoring_needs.inverted,
+                    doc_access: scoring_needs.doc_access && outcome.count_only_segments.is_empty(),
+                };
                 state
                     .completed_hydrations
                     .lock()
                     .unwrap()
                     .entry(verdict_key)
                     .or_default()
-                    .merge(needs_filters.as_ref(), needs_vectors);
+                    .merge_with_needs(needs_filters.as_ref(), needs_vectors, verified_needs);
             }
             outcome
         };
@@ -15092,7 +15282,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
     #[cfg(not(feature = "s3"))]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
-    match state.searcher.search_with_hydrators_and_pruning(
+    match state.searcher.search_with_hydrators_and_plan(
         &ns,
         searched,
         &query,
@@ -15100,6 +15290,7 @@ fn search_get(request_line: &str, state: &AppState, obs: &SearchObservation) -> 
         doc_store_hydrator,
         vector_fetch,
         hydration.knn_pruned.as_ref(),
+        (!hydration.count_only_segments.is_empty()).then_some(&hydration.count_only_segments),
     ) {
         Ok((mut result, phases)) => {
             result.exhaustive_search_count = view.exhaustive_search_count();
@@ -28060,8 +28251,59 @@ mod tests {
         let none = fields(&[]);
         let mut v = HydrationVerdict::default();
         assert!(
+            !v.covers(None, None),
+            "an empty verdict has not verified inverted/doc_store yet"
+        );
+        assert!(
+            v.covers_with_needs(
+                None,
+                None,
+                ScoringNeeds {
+                    inverted: false,
+                    doc_access: false,
+                },
+            ),
+            "a query needing no file classes is covered even before inverted/doc_store are verified"
+        );
+        // A filter/agg-only pass (inverted=false, doc_access=false) must NOT
+        // cover lexical (`inverted=true`) or hit-returning (`doc_access=true`) queries.
+        v.merge_with_needs(
+            Some(&fields(&["@timestamp"])),
+            None,
+            ScoringNeeds {
+                inverted: false,
+                doc_access: false,
+            },
+        );
+        assert!(v.covers_with_needs(
+            Some(&fields(&["@timestamp"])),
+            None,
+            ScoringNeeds {
+                inverted: false,
+                doc_access: false,
+            },
+        ));
+        assert!(
+            !v.covers_with_needs(
+                Some(&fields(&["@timestamp"])),
+                None,
+                ScoringNeeds {
+                    inverted: false,
+                    doc_access: true,
+                },
+            ),
+            "filter/agg-only verdict must not claim doc_store.offsets are verified"
+        );
+        assert!(
+            !v.covers(Some(&fields(&["@timestamp"])), None),
+            "filter/agg-only verdict must not claim inverted.idx is verified"
+        );
+
+        let mut v = HydrationVerdict::default();
+        v.merge(None, None);
+        assert!(
             v.covers(None, None),
-            "a query needing neither file class is trivially covered by any verdict"
+            "a query needing neither filters nor vectors is covered after inverted+doc_access merge"
         );
         assert!(
             !v.covers(Some(&none), None),
@@ -28093,6 +28335,94 @@ mod tests {
             !v.covers(None, Some("other_emb")),
             "verifying one vector column's files must not cover a kNN on another (#204)"
         );
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn scoring_complete_respects_selective_scoring_needs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seg = std::env::temp_dir().join(format!("kosha-selective-scoring-{nanos}"));
+        std::fs::create_dir_all(&seg).unwrap();
+        std::fs::write(seg.join("footer.json"), b"{}").unwrap();
+        std::fs::write(seg.join("filters.toc"), b"toc").unwrap();
+        std::fs::write(seg.join("filters-000.col"), b"col").unwrap();
+        let filter_files = vec!["filters.toc".to_string(), "filters-000.col".to_string()];
+
+        // Filter/agg-only needs neither inverted.idx nor doc_store.offsets.
+        assert!(AppState::scoring_complete_with_prefix(
+            &seg,
+            None,
+            false,
+            &filter_files,
+            None,
+            false,
+            ScoringNeeds {
+                inverted: false,
+                doc_access: false,
+            },
+        ));
+        // Requiring doc_access fails until doc_store.bin or plausible doc_store.offsets exists.
+        assert!(!AppState::scoring_complete_with_prefix(
+            &seg,
+            None,
+            false,
+            &filter_files,
+            None,
+            false,
+            ScoringNeeds {
+                inverted: false,
+                doc_access: true,
+            },
+        ));
+        // Requiring inverted fails until inverted.idx exists.
+        assert!(!AppState::scoring_complete_with_prefix(
+            &seg,
+            None,
+            false,
+            &filter_files,
+            None,
+            false,
+            ScoringNeeds {
+                inverted: true,
+                doc_access: false,
+            },
+        ));
+        std::fs::write(seg.join("doc_store.bin"), b"docs").unwrap();
+        assert!(AppState::scoring_complete_with_prefix(
+            &seg,
+            None,
+            false,
+            &filter_files,
+            None,
+            false,
+            ScoringNeeds {
+                inverted: false,
+                doc_access: true,
+            },
+        ));
+        assert!(!AppState::scoring_complete_with_prefix(
+            &seg,
+            None,
+            false,
+            &filter_files,
+            None,
+            false,
+            ScoringNeeds::ALL,
+        ));
+        std::fs::write(seg.join("inverted.idx"), b"inv").unwrap();
+        assert!(AppState::scoring_complete_with_prefix(
+            &seg,
+            None,
+            false,
+            &filter_files,
+            None,
+            false,
+            ScoringNeeds::ALL,
+        ));
+        let _ = std::fs::remove_dir_all(&seg);
     }
 
     /// #244: columnar segments hydrate only the columns a query names, so a

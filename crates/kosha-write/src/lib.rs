@@ -986,8 +986,9 @@ impl Indexer {
             "with_wal_stores requires at least one store"
         );
         std::fs::create_dir_all(&data_dir)?;
-        if stores.len() == 1 {
-            crate::object_wal::migrate_local_wal(&data_dir.join("_wal"), stores[0].as_ref())?;
+        let local_wal_dir = data_dir.join("_wal");
+        if stores.len() == 1 && !stores[0].is_local_dir(&local_wal_dir) {
+            crate::object_wal::migrate_local_wal(&local_wal_dir, stores[0].as_ref())?;
         }
         let (wal, records) = crate::wal::StripedWalWriter::open(stores, config)?;
         Ok(Self::with_wal_writer(data_dir, wal, records))
