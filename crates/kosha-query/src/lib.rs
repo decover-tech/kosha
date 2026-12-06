@@ -33868,6 +33868,105 @@ mod filtered_knn_tests {
         }
     }
 
+    /// A namespace whose segments mix f32 and f16 (`KOSHA_VECTOR_QUANTIZATION
+    /// =f16`) posting columns, as it does while the writer setting rolls out
+    /// and until compaction rewrites the old segments: the exact path scores
+    /// every segment from `doc_vectors.bin` (bit-identical to an all-f32
+    /// namespace), and the probed path returns the same neighbours with
+    /// scores within the binary16 bound (2^-11) of the f32 ones.
+    #[test]
+    fn a_namespace_mixing_f32_and_f16_segments_searches_like_f32() {
+        use kosha_core::VectorQuantization;
+        use kosha_segment::VectorQuantizationConfig;
+        let f32_dir = temp_dir("mixed-f32");
+        let mixed_dir = temp_dir("mixed");
+        let f16_dir = temp_dir("mixed-f16");
+        let corpus = corpus_encoded(
+            &f32_dir,
+            2,
+            1_000,
+            VectorStoreMode::Sidecar,
+            VectorQuantizationConfig::default(),
+        );
+        corpus_encoded(
+            &mixed_dir,
+            2,
+            1_000,
+            VectorStoreMode::Sidecar,
+            VectorQuantizationConfig::default(),
+        );
+        corpus_encoded(
+            &f16_dir,
+            2,
+            1_000,
+            VectorStoreMode::Sidecar,
+            VectorQuantizationConfig::all(VectorQuantization::F16),
+        );
+        // Same documents (same seed), so seg1 swaps for its f16 twin.
+        let seg1 = mixed_dir.join(&corpus.ns.0).join("seg1");
+        std::fs::remove_dir_all(&seg1).unwrap();
+        std::fs::create_dir_all(&seg1).unwrap();
+        for entry in std::fs::read_dir(f16_dir.join(&corpus.ns.0).join("seg1")).unwrap() {
+            let path = entry.unwrap().path();
+            std::fs::copy(&path, seg1.join(path.file_name().unwrap())).unwrap();
+        }
+        let footer = kosha_segment::SegmentReader::read_footer(&seg1).unwrap();
+        assert_eq!(
+            footer.vector_fields.unwrap()[0].quantization,
+            VectorQuantization::F16
+        );
+        for q in 0..10u64 {
+            let query = Lcg(100 + q).vector();
+            for (path, filter, exact_policy) in [
+                ("exact", Some(term("s5")), None),
+                ("probed", None, Some((0, 0.0))),
+                ("probed-filtered", Some(term("s5")), Some((0, 0.0))),
+            ] {
+                let label = format!("query {q} {path}");
+                let mut request = knn_query(query.clone(), 10, filter);
+                request.knn.as_mut().unwrap().num_candidates = 100_000;
+                let run = |dir: &Path| {
+                    let searcher = Searcher::new(dir.to_path_buf());
+                    let searcher = match exact_policy {
+                        Some((n, f)) => searcher.with_knn_exact_policy(n, f),
+                        None => searcher,
+                    };
+                    searcher
+                        .search(&corpus.ns, &corpus.manifest, &request, None)
+                        .unwrap()
+                };
+                let (want, got) = (run(&f32_dir), run(&mixed_dir));
+                assert_eq!(want.knn_mode, got.knn_mode, "{label}");
+                assert_eq!(ids(&want), ids(&got), "{label}");
+                for (a, b) in want.results.iter().zip(&got.results) {
+                    if path == "exact" {
+                        assert_eq!(a.score, b.score, "{label}: {}", a.doc_id.0);
+                    } else {
+                        // The hit score is the cosine times a per-query
+                        // factor; the binary16 bound on the cosine (2^-11)
+                        // scales with it.
+                        let (_, _, v) = corpus
+                            .docs
+                            .iter()
+                            .find(|(id, _, _)| *id == a.doc_id.0)
+                            .unwrap();
+                        let factor = a.score / cosine(&query, v);
+                        assert!(
+                            (a.score - b.score).abs() <= factor.abs() * (1.0 / 2048.0 + 1e-6),
+                            "{label}: {} {} vs {} (factor {factor})",
+                            a.doc_id.0,
+                            a.score,
+                            b.score
+                        );
+                    }
+                }
+            }
+        }
+        for dir in [f32_dir, mixed_dir, f16_dir] {
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     /// A filter-only request on segments with no text field (`avgdl = 0`)
     /// used to score every hit `0 / 0 = NaN` in BM25's length norm, which
     /// serializes as a `null` score. Every hit now has the same finite

@@ -7,7 +7,10 @@ It reads every `footer.json` under the prefix (one GET each) and reports the one
 carries `posting_blob_shards`. Segments that compaction replaced but garbage collection has not
 deleted yet are listed too: they no longer matter to readers, but count until GC removes them.
 
-  sized_posting_segments.py --bucket B [--prefix kosha/] [--endpoint URL] [--profile P]
+With `--f16` it lists segments with an f16 vector column (`KOSHA_VECTOR_QUANTIZATION=f16`)
+instead, which a release older than that setting cannot read either (it cannot parse their footer).
+
+  sized_posting_segments.py --bucket B [--prefix kosha/] [--endpoint URL] [--profile P] [--f16]
 """
 
 from __future__ import annotations
@@ -23,13 +26,21 @@ def sized_shards(footer: bytes) -> int | None:
     return int(shards) if shards is not None else None
 
 
+def f16_columns(footer: bytes) -> str | None:
+    """Comma-separated names of the footer's f16 vector columns, or None when it has none."""
+    cols = [c["name"] for c in json.loads(footer).get("vector_fields") or [] if c.get("quantization") == "f16"]
+    return ",".join(cols) if cols else None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bucket", required=True)
     ap.add_argument("--prefix", default="")
     ap.add_argument("--endpoint")
     ap.add_argument("--profile")
+    ap.add_argument("--f16", action="store_true", help="list segments with f16 vector columns instead")
     a = ap.parse_args(argv)
+    found, what = (f16_columns, "f16") if a.f16 else (sized_shards, "sized")
 
     import boto3
     from botocore.config import Config
@@ -44,11 +55,11 @@ def main(argv=None) -> int:
             if not obj["Key"].endswith("/footer.json"):
                 continue
             footers += 1
-            shards = sized_shards(s3.get_object(Bucket=a.bucket, Key=obj["Key"])["Body"].read())
-            if shards is not None:
+            detail = found(s3.get_object(Bucket=a.bucket, Key=obj["Key"])["Body"].read())
+            if detail is not None:
                 sized += 1
-                print(f"{obj['Key'].rsplit('/', 1)[0]}\t{shards}")
-    print(f"{sized} sized segments of {footers} footers under s3://{a.bucket}/{a.prefix}", file=sys.stderr)
+                print(f"{obj['Key'].rsplit('/', 1)[0]}\t{detail}")
+    print(f"{sized} {what} segments of {footers} footers under s3://{a.bucket}/{a.prefix}", file=sys.stderr)
     return 1 if sized else 0
 
 
