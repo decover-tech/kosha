@@ -179,6 +179,8 @@ All **s3**. Read in `AppState::new` (`crates/kosha-server/src/main.rs`).
 | `KOSHA_POSTING_SPAN_{COALESCE_GAP_BYTES,PROMOTE_GETS,PROMOTE_BYTES}` | The same three settings for ranged posting reads (the `KOSHA_POSTING_SPAN` prefix) | `65536`, `32`, `8388608` (8 MiB) | bytes, GETs, bytes |
 | `KOSHA_INVERTED_DICT_READ_MODE` | How v9 blocked `inverted.idx` dictionaries are fetched: `ranged` (`inverted.prefix` sidecar + ranged dictionary blocks into `inverted.idx.spans/`) or `whole` (whole `inverted.idx`) (`dict_spans.rs`) | `ranged` | enum |
 | `KOSHA_DICT_SPAN_{COALESCE_GAP_BYTES,PROMOTE_GETS,PROMOTE_BYTES}` | The same three settings for ranged dictionary-block reads (the `KOSHA_DICT_SPAN` prefix) | `65536`, `64`, `8388608` (8 MiB) | bytes, GETs, bytes |
+| `KOSHA_SPAN_WRITE_WORKERS` | Background worker threads persisting fetched ranged spans into `*.spans/` (`span_writes.rs`, clamped `1..=16`) | `4` | threads |
+| `KOSHA_SPAN_WRITE_QUEUE_BYTES` | In-memory byte cap for queued background span writes before newly fetched spans fall back to request-scoped holds. Accepts a `K`/`M`/`G`/`T` suffix (`span_writes.rs`) | `536870912` (512 MiB) | bytes |
 
 Peers share cold segments through hydration leases when the binary has **s3** and
 **postgres**, `DATABASE_URL` is set and `POD_IP` is set (the pod's own address, with
@@ -350,7 +352,8 @@ Query pods warm the listed namespaces before `/readyz` passes. Needs **s3**. Rea
 | Variable | Purpose | Default | Units |
 | --- | --- | --- | --- |
 | `KOSHA_WARMUP_NAMESPACES` | Comma-separated namespaces to prefetch at boot. The manifest refresher also prefetches a new version's scoring set for them before swapping it in | empty (no warmup, ready at once) | list |
-| `KOSHA_WARMUP_POSTING_BLOBS` | Also prefetch posting blobs, not only the scoring set | on | flag (default on) |
+| `KOSHA_WARMUP_POSTING_BLOBS` | Also prefetch posting blobs (plus whole `inverted.idx` for blocked segments), doc stores and vector indexes, not only the scoring set | on | flag (default on) |
+| `KOSHA_WARMUP_BACKGROUND_DEEP` | Two-stage boot warm-up: gate `/v1/readyz` only on `FileClass::Scoring` (`footer.json`, `doc_store.offsets`, `inverted.prefix` / legacy `inverted.idx`), then warm `Postings`, `DocStore`, and `Vectors` asynchronously after the pod is Ready (`warm.rs`). Set `0`/`off` to run every class synchronously before `/readyz` | on | flag (default on) |
 | `KOSHA_WARMUP_HYDRATE_SEGMENT_CACHE` | Also open the segments into the in-memory segment cache | on | flag (default on) |
 | `KOSHA_WARMUP_USAGE` | Usage-driven warming (#213): track reads, persist the warm set and warm it at boot. Off leaves only `KOSHA_WARMUP_NAMESPACES` (`warm.rs`) | on | flag (default on) |
 | `KOSHA_WARMUP_BUDGET_BYTES` | Ceiling on the bytes warming keeps local (the boot pass, then boot plus every re-warm). Accepts a `K`/`M`/`G`/`T` suffix | unset (unlimited) | bytes |

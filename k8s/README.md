@@ -106,6 +106,30 @@ sets `KOSHA_PINNED_POOL_URL` on the shared `kosha-query` pods:
 
 Size the pinned Deployment to the largest `pinning.replicas` in use.
 
+### Hot-NVMe pinned pool (`components/pinned-pool-nvme`)
+
+To keep large pinned namespaces 100% resident on local NVMe (whole
+`inverted.idx`, all `postings-*.bin` shards, `doc_store.bin`, and vector
+indexes — eliminating S3 round-trips for unseen terms and cold doc pages),
+compose `components/pinned-pool-nvme` right after `components/pinned-pool`:
+
+```yaml
+components:
+  - ../components/pinned-pool
+  - ../components/pinned-pool-nvme
+```
+
+It places `kosha-query-pinned` on its own Karpenter NVMe pool
+(`kosha.dev/instance-store: nvme-query`, separate from the ingest NVMe pool,
+with `requiredDuringSchedulingIgnoredDuringExecution` per-host anti-affinity),
+mounts `/var/lib/kosha-cache`, and relies on two-stage boot warm-up
+(`KOSHA_WARMUP_BACKGROUND_DEEP=on`) so `/v1/readyz` passes as soon as
+`FileClass::Scoring` is local while `Postings`, `DocStore`, and `Vectors`
+stream onto NVMe asynchronously in the background. Newly pinned namespaces
+automatically trigger background NVMe warming on the next re-warm tick without
+a pod restart. See `components/pinned-pool-nvme/karpenter-nodepool.example.yaml`
+for a Karpenter v1 `NodePool`/`EC2NodeClass` template.
+
 ## Private networking (PrivateLink / PSC)
 
 The opt-in component `components/private-link` (#807) adds internal load
