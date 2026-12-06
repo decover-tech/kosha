@@ -8485,10 +8485,15 @@ impl SplitInvertedIndex {
         Some(arc)
     }
 
-    fn postings_for_terms<'a>(&'a self, terms: &'a [String]) -> Vec<(&'a str, Arc<Vec<Posting>>)> {
+    fn postings_for_terms<'a>(
+        &'a self,
+        terms: &'a [String],
+        may_exist: impl Fn(&str) -> bool,
+    ) -> Vec<(&'a str, Arc<Vec<Posting>>)> {
         if self.is_tiered() {
             return terms
                 .iter()
+                .filter(|term| may_exist(term))
                 .filter_map(|term| self.postings(term).map(|p| (term.as_str(), p)))
                 .collect();
         }
@@ -8505,6 +8510,9 @@ impl SplitInvertedIndex {
         let mut by_blob: HashMap<usize, PendingBlobReads<'a>> = HashMap::new();
 
         for (slot, term) in terms.iter().enumerate() {
+            if !may_exist(term) {
+                continue;
+            }
             let entry = match self.lookup_term(term) {
                 inverted_prefix::BlockLookup::Found(e) => e,
                 inverted_prefix::BlockLookup::Absent => continue,
@@ -8641,6 +8649,7 @@ impl SplitInvertedIndex {
     fn scoring_postings_for_terms<'a>(
         &'a self,
         terms: &'a [String],
+        may_exist: impl Fn(&str) -> bool,
     ) -> Option<Vec<(&'a str, Arc<BlockedTermPostings>)>> {
         let version = self.encoding.skip_split()?;
         // Slot-assembled in requested-term order — same load-bearing
@@ -8655,6 +8664,9 @@ impl SplitInvertedIndex {
         let mut by_blob: HashMap<usize, PendingBlobReads<'a>> = HashMap::new();
 
         for (slot, term) in terms.iter().enumerate() {
+            if !may_exist(term) {
+                continue;
+            }
             let entry = match self.lookup_term(term) {
                 inverted_prefix::BlockLookup::Found(e) => e,
                 inverted_prefix::BlockLookup::Absent => continue,
@@ -8798,10 +8810,15 @@ impl InvertedAccess {
         }
     }
 
-    fn postings_for_terms<'a>(&'a self, terms: &'a [String]) -> Vec<(&'a str, PostingsRef<'a>)> {
+    fn postings_for_terms<'a>(
+        &'a self,
+        terms: &'a [String],
+        may_exist: impl Fn(&str) -> bool,
+    ) -> Vec<(&'a str, PostingsRef<'a>)> {
         match self {
             Self::Eager(map) => terms
                 .iter()
+                .filter(|term| may_exist(term))
                 .filter_map(|term| {
                     map.get(term)
                         .map(|v| (term.as_str(), PostingsRef::Borrowed(v.as_slice())))
@@ -8809,13 +8826,14 @@ impl InvertedAccess {
                 .collect(),
             Self::Lazy(lazy) => terms
                 .iter()
+                .filter(|term| may_exist(term))
                 .filter_map(|term| {
                     lazy.postings(term)
                         .map(|p| (term.as_str(), PostingsRef::Shared(p)))
                 })
                 .collect(),
             Self::Split(split) => split
-                .postings_for_terms(terms)
+                .postings_for_terms(terms, may_exist)
                 .into_iter()
                 .map(|(term, p)| (term, PostingsRef::Shared(p)))
                 .collect(),
@@ -13886,6 +13904,19 @@ impl SegmentReader {
         &self.footer.bm25_params
     }
 
+    /// Whether `term` (combined term, per-field term, or per-field norms key)
+    /// can exist in this segment according to its immutable footer.
+    ///
+    /// Hydration (`ensure_query_dict_and_postings`) skips fetching dictionary
+    /// blocks and posting spans for terms rejected here; short-circuiting on
+    /// the same predicate before touching `SplitToc::Blocked` guarantees a
+    /// bloom- or field-index-pruned term on a multi-term OR query never probes
+    /// an unfetched dictionary block and trips `blob_read_failure`.
+    #[inline]
+    fn term_may_exist(&self, term: &str) -> bool {
+        kosha_core::fields::term_may_exist_in_footer(term, &self.footer)
+    }
+
     /// Postings for one term, as a slice-deref handle (see [`PostingsRef`]):
     /// legacy (v1) segments lend a borrow into their parsed map; v2 segments
     /// hand out a shared `Arc` of the on-demand decode, served from a small
@@ -13893,11 +13924,17 @@ impl SegmentReader {
     /// [`PostingsCache`]). Call once per term per query and hold the
     /// result — don't re-fetch per document.
     pub fn postings(&self, term: &str) -> Option<PostingsRef<'_>> {
+        if !self.term_may_exist(term) {
+            return None;
+        }
         self.inverted.postings(term)
     }
 
     /// Read a term without reporting a v8 read failure on the shared reader.
     pub fn read_postings(&self, term: &str) -> Result<Option<PostingsRef<'_>>, KoshaError> {
+        if !self.term_may_exist(term) {
+            return Ok(None);
+        }
         if let InvertedAccess::Split(index) = &self.inverted {
             if index.is_tiered() {
                 return match index.lookup_term(term) {
@@ -13947,7 +13984,8 @@ impl SegmentReader {
         &'a self,
         terms: &'a [String],
     ) -> Vec<(&'a str, PostingsRef<'a>)> {
-        self.inverted.postings_for_terms(terms)
+        self.inverted
+            .postings_for_terms(terms, |term| self.term_may_exist(term))
     }
 
     /// Postings for the BM25/WAND scoring pass: `(doc_id, tf)` only. On v5
@@ -14000,10 +14038,22 @@ impl SegmentReader {
 
     /// Dictionary block byte ranges in `inverted.idx` covering `terms` from
     /// the already-open sparse prefix index (zero disk I/O), or `None` for
-    /// non-blocked segments.
+    /// non-blocked segments. Terms proven absent by this segment's footer
+    /// (`term_bloom` / `field_index`) are skipped.
     pub fn dict_block_spans(&self, terms: &[String]) -> Option<Vec<DictBlockSpan>> {
         match &self.inverted {
-            InvertedAccess::Split(split) => split.dict_block_spans(terms),
+            InvertedAccess::Split(split) => {
+                if terms.iter().all(|t| self.term_may_exist(t)) {
+                    split.dict_block_spans(terms)
+                } else {
+                    let filtered: Vec<String> = terms
+                        .iter()
+                        .filter(|t| self.term_may_exist(t))
+                        .cloned()
+                        .collect();
+                    split.dict_block_spans(&filtered)
+                }
+            }
             _ => None,
         }
     }
@@ -14011,13 +14061,25 @@ impl SegmentReader {
     /// TOC spans of `terms` from the already-open split inverted index,
     /// avoiding a disk read and zstd decompress of `inverted.idx`. `None` for
     /// non-split segments; `Some(Err(..))` if a blocked segment's covering
-    /// dictionary block is not local yet.
+    /// dictionary block is not local yet. Terms proven absent by this segment's
+    /// footer (`term_bloom` / `field_index`) are skipped.
     pub fn posting_term_spans(
         &self,
         terms: &[String],
     ) -> Option<Result<Vec<TermSpan>, KoshaError>> {
         match &self.inverted {
-            InvertedAccess::Split(split) => Some(split.term_spans(terms)),
+            InvertedAccess::Split(split) => {
+                if terms.iter().all(|t| self.term_may_exist(t)) {
+                    Some(split.term_spans(terms))
+                } else {
+                    let filtered: Vec<String> = terms
+                        .iter()
+                        .filter(|t| self.term_may_exist(t))
+                        .cloned()
+                        .collect();
+                    Some(split.term_spans(&filtered))
+                }
+            }
             _ => None,
         }
     }
@@ -14027,6 +14089,9 @@ impl SegmentReader {
     /// the term is absent. Read-only metadata for offline analysis tools
     /// (research #387); the query path does not use it.
     pub fn posting_span_len(&self, term: &str) -> Option<u64> {
+        if !self.term_may_exist(term) {
+            return None;
+        }
         match &self.inverted {
             InvertedAccess::Split(split) => match split.lookup_term(term) {
                 inverted_prefix::BlockLookup::Found(e) => Some(e.postings_len as u64),
@@ -14042,7 +14107,7 @@ impl SegmentReader {
     ) -> Vec<(&'a str, ScoringPostingsRef<'a>)> {
         let blocked = match &self.inverted {
             InvertedAccess::Split(split) if !split.is_tiered() => {
-                split.scoring_postings_for_terms(terms)
+                split.scoring_postings_for_terms(terms, |term| self.term_may_exist(term))
             }
             _ => None,
         };
@@ -14518,6 +14583,9 @@ impl SegmentReader {
     }
 
     pub fn contains_term(&self, term: &str) -> bool {
+        if !self.term_may_exist(term) {
+            return false;
+        }
         self.inverted.contains_term(term)
     }
 
@@ -14563,13 +14631,23 @@ impl SegmentReader {
     /// no per-field index. An error when the norms' posting blob can't be
     /// read: scoring without lengths would silently skew every score.
     pub fn field_lengths(&self, field: &str) -> Result<Option<Arc<Vec<u32>>>, KoshaError> {
-        if self.footer.field_index.is_none() {
+        let Some(ref field_index) = self.footer.field_index else {
             return Ok(None);
-        }
+        };
         if let Some(found) = self.field_lengths.lock().unwrap().get(field) {
             return Ok(Some(Arc::clone(found)));
         }
         let mut lengths = vec![0u32; self.doc_count() as usize];
+        if !field_index.fields.contains_key(field) {
+            // The footer's per-field index proves this segment has zero tokens
+            // in `field` (hydration skips its norms key on the same check).
+            let lengths = Arc::new(lengths);
+            self.field_lengths
+                .lock()
+                .unwrap()
+                .insert(field.to_string(), Arc::clone(&lengths));
+            return Ok(Some(lengths));
+        }
         let norms_key = kosha_core::fields::field_norms_key(field);
         let used_blocked = match &self.inverted {
             InvertedAccess::Split(split) => {
