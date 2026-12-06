@@ -10,6 +10,14 @@ jobs:
     runs-on: tachyon-ubuntu-24.04-4x
     timeout-minutes: 10
     steps:
+      - name: docker config
+        continue-on-error: true
+        run: |
+          set +e -x
+          ls -la /etc/docker/ 2>&1; cat /etc/docker/daemon.json 2>&1
+          sudo ls /var/lib/docker 2>&1; sudo ls -la /var/lib/docker/network/files 2>&1
+          sudo cat /proc/1/root/etc/docker/daemon.json 2>&1
+          sudo md5sum /proc/1/root/run/tachyon/base/etc/docker/daemon.json /etc/docker/daemon.json 2>&1
       - name: netfilter in the VM
         continue-on-error: true
         run: |
