@@ -38,6 +38,11 @@ struct NamespaceBuffer {
     /// commits them, not this writer's flush. As long as `documents`; only
     /// the methods below change either.
     seqs: Vec<u64>,
+    /// Set of document ids currently buffered (#703). Lets `apply_indexed`
+    /// skip the O(buffer_len) `retain` scan when no incoming id collides with
+    /// an already-buffered document (turning O(N^2) large-buffer log ingest
+    /// into O(N)).
+    doc_ids: HashSet<DocumentId>,
     /// Approximate bytes ([`approx_document_bytes`]) added to `documents`
     /// since a flush last took them: the `KOSHA_FLUSH_BYTES` trigger
     /// (#785). Not reduced when a buffered copy is replaced, so it may
@@ -55,14 +60,23 @@ const NOT_IN_WAL: u64 = u64::MAX;
 impl NamespaceBuffer {
     /// Append `documents`, all from the write at WAL sequence `seq`.
     fn push_write(&mut self, seq: u64, documents: impl IntoIterator<Item = Document>) {
-        self.documents.extend(documents);
+        for doc in documents {
+            self.doc_ids.insert(doc.id.clone());
+            self.documents.push(doc);
+        }
         self.seqs.resize(self.documents.len(), seq);
+    }
+
+    /// True if any document in `incoming` shares an id with a buffered doc.
+    fn has_any_id(&self, incoming: &[Document]) -> bool {
+        !self.doc_ids.is_empty() && incoming.iter().any(|doc| self.doc_ids.contains(&doc.id))
     }
 
     /// Keep the documents `keep(document, seq)` accepts.
     fn retain(&mut self, mut keep: impl FnMut(&Document, u64) -> bool) {
         let (mut next, mut kept) = (0, 0);
         let seqs = &mut self.seqs;
+        let doc_ids = &mut self.doc_ids;
         // `Vec::retain` visits every element once, in order.
         self.documents.retain(|doc| {
             let seq = seqs[next];
@@ -71,20 +85,38 @@ impl NamespaceBuffer {
             if keep {
                 seqs[kept] = seq;
                 kept += 1;
+            } else {
+                doc_ids.remove(&doc.id);
             }
             keep
         });
         seqs.truncate(kept);
+        if doc_ids.len() < self.documents.len() {
+            self.rebuild_doc_ids();
+        }
+    }
+
+    fn rebuild_doc_ids(&mut self) {
+        self.doc_ids.clear();
+        self.doc_ids.reserve(self.documents.len());
+        for doc in &self.documents {
+            self.doc_ids.insert(doc.id.clone());
+        }
     }
 
     /// Take every document, last copy of each id winning
     /// ([`dedupe_buffered_last_wins`]), with its sequence.
     fn take_all(&mut self) -> (Vec<Document>, Vec<u64>) {
         self.approx_bytes = 0;
-        dedupe_buffered_last_wins(
-            std::mem::take(&mut self.documents),
-            std::mem::take(&mut self.seqs),
-        )
+        let unique = self.doc_ids.len() == self.documents.len();
+        self.doc_ids.clear();
+        let docs = std::mem::take(&mut self.documents);
+        let seqs = std::mem::take(&mut self.seqs);
+        if unique {
+            (docs, seqs)
+        } else {
+            dedupe_buffered_last_wins(docs, seqs)
+        }
     }
 
     /// Put documents a failed flush took back ahead of what was buffered
@@ -93,6 +125,7 @@ impl NamespaceBuffer {
         documents.append(&mut self.documents);
         seqs.append(&mut self.seqs);
         (self.documents, self.seqs) = dedupe_buffered_last_wins(documents, seqs);
+        self.rebuild_doc_ids();
     }
 }
 
@@ -179,6 +212,10 @@ struct NamespaceState {
     /// rebuilding the same candidate (a retried publish) yields the same
     /// bytes for the compare-and-swap.
     retire_stamps: HashMap<(SegmentId, Option<String>), u64>,
+    /// Rolling ingest-rate tracker for `KOSHA_ADAPTIVE_FLUSH` (#703).
+    rate_window_start: Instant,
+    rate_window_docs: usize,
+    ingest_rate_ewma: f64,
 }
 
 /// A segment (or one deletion generation of a segment) this node's
@@ -438,6 +475,9 @@ impl NamespaceState {
             snapshots: Vec::new(),
             committed: CommittedRefs::default(),
             retire_stamps: HashMap::new(),
+            rate_window_start: Instant::now(),
+            rate_window_docs: 0,
+            ingest_rate_ewma: 0.0,
         }
     }
 }
@@ -760,6 +800,27 @@ pub struct DeleteOutcome {
     pub segments_pruned: usize,
 }
 
+/// Default ceiling for `KOSHA_ADAPTIVE_FLUSH_MAX_DOCS` (#703).
+pub const DEFAULT_ADAPTIVE_FLUSH_MAX_DOCS: usize = 50_000;
+
+fn adaptive_flush_from_env() -> bool {
+    matches!(
+        std::env::var("KOSHA_ADAPTIVE_FLUSH")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "on" | "ON")
+    )
+}
+
+fn adaptive_flush_max_docs_from_env() -> usize {
+    std::env::var("KOSHA_ADAPTIVE_FLUSH_MAX_DOCS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_ADAPTIVE_FLUSH_MAX_DOCS)
+}
+
 /// Thread-safe indexer with per-namespace isolation (DESIGN.md §7.1).
 ///
 /// Request handlers share one `Indexer` without a process-wide mutex: each
@@ -816,6 +877,8 @@ pub struct Indexer {
     /// Fetches the id files of remote segments for id index builds; unset
     /// when every segment is local (tests, tools, local storage).
     doc_id_fetcher: OnceLock<Arc<dyn DocIdFetcher>>,
+    adaptive_flush: bool,
+    adaptive_flush_max_docs: usize,
     deletes_loader: Mutex<Option<Arc<DeletesLoader>>>,
     post_durable_lease_check: Mutex<Option<Arc<PostDurableLeaseCheck>>>,
     deletes_loads: std::sync::atomic::AtomicU64,
@@ -907,6 +970,8 @@ impl Indexer {
             buffered_upserts: false,
             observer: write_stats::ObserverSlot::default(),
             doc_id_fetcher: OnceLock::new(),
+            adaptive_flush: adaptive_flush_from_env(),
+            adaptive_flush_max_docs: adaptive_flush_max_docs_from_env(),
             deletes_loader: Mutex::new(None),
             post_durable_lease_check: Mutex::new(None),
             deletes_loads: std::sync::atomic::AtomicU64::new(0),
@@ -956,6 +1021,7 @@ impl Indexer {
             std::mem::take(&mut buf.documents),
             std::mem::take(&mut buf.seqs),
         );
+        buf.rebuild_doc_ids();
     }
 
     /// Enable or disable the WAL.
@@ -981,6 +1047,17 @@ impl Indexer {
 
     pub fn with_flush_threshold(mut self, threshold: usize) -> Self {
         self.flush_threshold = threshold;
+        self
+    }
+
+    /// Enable or disable adaptive byte-targeted flush sizing (#703,
+    /// `KOSHA_ADAPTIVE_FLUSH` / `KOSHA_ADAPTIVE_FLUSH_MAX_DOCS`). Under
+    /// sustained high ingest rates, scales the effective document flush
+    /// threshold up toward `max_docs` (bounded by `flush_bytes`) to prevent
+    /// micro-segment sprawl while keeping low-rate latency unchanged.
+    pub fn with_adaptive_flush(mut self, enabled: bool, max_docs: usize) -> Self {
+        self.adaptive_flush = enabled;
+        self.adaptive_flush_max_docs = max_docs.max(1);
         self
     }
 
@@ -1255,6 +1332,7 @@ impl Indexer {
             state.buffer = Some(NamespaceBuffer {
                 documents: Vec::new(),
                 seqs: Vec::new(),
+                doc_ids: HashSet::new(),
                 approx_bytes: 0,
                 segment_counter: counter,
                 segment_prefix: format!(
@@ -2229,6 +2307,24 @@ impl Indexer {
         Ok(count)
     }
 
+    /// Append-only fast path (#703) for workloads with guaranteed-unique
+    /// document ids (e.g. log events with freshly generated ids): skips
+    /// `IdIndex` hydration and flushed-id collision lookups while preserving
+    /// full WAL durability, schema/vector checks, and flush triggers.
+    pub fn index_documents_append_only(
+        &self,
+        namespace: NamespaceId,
+        documents: Vec<Document>,
+    ) -> Result<usize, KoshaError> {
+        let ns = namespace.clone();
+        let (count, needs_flush) =
+            self.index_documents_deferred_append_only(namespace, documents)?;
+        if needs_flush {
+            self.flush_for_write(&ns)?;
+        }
+        Ok(count)
+    }
+
     /// The flush a write runs (or joins) because its namespace crossed a
     /// flush trigger, timed as the write's `flush` stage.
     pub fn flush_for_write(&self, namespace: &NamespaceId) -> Result<(), KoshaError> {
@@ -2250,13 +2346,40 @@ impl Indexer {
         namespace: NamespaceId,
         documents: Vec<Document>,
     ) -> Result<(usize, bool), KoshaError> {
-        let documents = dedupe_documents_last_wins(documents);
+        self.index_documents_deferred_mode(namespace, documents, false)
+    }
+
+    /// Append-only variant of [`Self::index_documents_deferred`] (#703): skips
+    /// `IdIndex` catch-up and flushed-id lookup for guaranteed-unique ids.
+    pub fn index_documents_deferred_append_only(
+        &self,
+        namespace: NamespaceId,
+        documents: Vec<Document>,
+    ) -> Result<(usize, bool), KoshaError> {
+        self.index_documents_deferred_mode(namespace, documents, true)
+    }
+
+    fn index_documents_deferred_mode(
+        &self,
+        namespace: NamespaceId,
+        documents: Vec<Document>,
+        append_only: bool,
+    ) -> Result<(usize, bool), KoshaError> {
+        let documents = if append_only {
+            documents
+        } else {
+            dedupe_documents_last_wins(documents)
+        };
         let count = documents.len();
         if count == 0 {
             return Ok((0, false));
         }
 
-        let ids: Vec<DocumentId> = documents.iter().map(|doc| doc.id.clone()).collect();
+        let ids: Vec<DocumentId> = if append_only {
+            Vec::new()
+        } else {
+            documents.iter().map(|doc| doc.id.clone()).collect()
+        };
         let handle = self.ns_handle(&namespace);
         let wal = self.wal.stripe_for(&namespace);
         // Encode (and compress) the WAL record before taking any lock: it
@@ -2278,9 +2401,11 @@ impl Indexer {
         // for the lock, it lets go and catches up again.
         let (mut lock_wait, mut indexing) = (Duration::ZERO, None);
         let (writes, mut state) = loop {
-            let started = Instant::now();
-            if self.ensure_id_index(&namespace, &handle)? {
-                indexing = Some(indexing.unwrap_or_default() + started.elapsed());
+            if !append_only {
+                let started = Instant::now();
+                if self.ensure_id_index(&namespace, &handle)? {
+                    indexing = Some(indexing.unwrap_or_default() + started.elapsed());
+                }
             }
             let waited = Instant::now();
             let writes = handle.writes.lock().unwrap();
@@ -2291,7 +2416,7 @@ impl Indexer {
             }
             self.check_vector_dims(&namespace, &handle, &documents)?;
             let state = handle.state.lock().unwrap();
-            if state.id_index.is_some() {
+            if append_only || state.id_index.is_some() {
                 break (writes, state);
             }
         };
@@ -2299,7 +2424,11 @@ impl Indexer {
         if let Some(indexing) = indexing {
             self.observe_duration(&namespace, write_stats::WriteStage::IdIndex, indexing);
         }
-        let collides = Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)?;
+        let collides = if append_only {
+            false
+        } else {
+            Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)?
+        };
         if collides && !self.buffered_upserts {
             drop(state);
             drop(writes);
@@ -2351,7 +2480,7 @@ impl Indexer {
                     state.inflight.first() != Some(&lsn)
                 })
                 .unwrap();
-            if durable.is_err() || state.id_index.is_some() {
+            if durable.is_err() || append_only || state.id_index.is_some() {
                 break state;
             }
             drop(state);
@@ -2372,7 +2501,11 @@ impl Indexer {
                 // last-write-wins), so either publish through the upsert
                 // path or mark buffered upserts pending for the next flush
                 // pass.
-                Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)
+                if append_only {
+                    Ok(false)
+                } else {
+                    Self::has_flushed_ids_in(&mut state, &namespace, &self.data_dir, &ids)
+                }
             };
             after_durable().map_err(KoshaError::after_durable)
         });
@@ -2401,6 +2534,42 @@ impl Indexer {
         }
     }
 
+    /// Effective document flush threshold for `state`: fixed `flush_threshold`
+    /// unless `adaptive_flush` is enabled, in which case sustained ingest
+    /// rates scale the threshold up toward `adaptive_flush_max_docs` (~1s of
+    /// buffered events, bounded by `flush_bytes`) to prevent micro-segment
+    /// sprawl (#703).
+    fn effective_doc_threshold(&self, state: &NamespaceState) -> usize {
+        if !self.adaptive_flush {
+            return self.flush_threshold;
+        }
+        let elapsed = state.rate_window_start.elapsed().as_secs_f64();
+        let live_rate = if state.rate_window_docs > 0 {
+            state.rate_window_docs as f64 / elapsed.max(0.05)
+        } else {
+            0.0
+        };
+        let rate = state.ingest_rate_ewma.max(live_rate);
+        let ceiling = self.adaptive_flush_max_docs.max(self.flush_threshold);
+        (rate.ceil() as usize).clamp(self.flush_threshold, ceiling)
+    }
+
+    /// Effective auto-flush triggers `(doc_threshold, flush_bytes)` for
+    /// `namespace` (accounting for `KOSHA_ADAPTIVE_FLUSH` when active).
+    pub fn effective_flush_triggers(&self, namespace: &NamespaceId) -> (usize, u64) {
+        if !self.adaptive_flush {
+            return (self.flush_threshold, self.flush_bytes);
+        }
+        let docs = self
+            .namespaces
+            .lock()
+            .unwrap()
+            .get(namespace)
+            .map(|h| self.effective_doc_threshold(&h.state.lock().unwrap()))
+            .unwrap_or(self.flush_threshold);
+        (docs, self.flush_bytes)
+    }
+
     /// Put an acknowledged batch, the write at WAL sequence `seq`, into
     /// the namespace buffer; whether the buffer is now due for a flush
     /// (`flush_threshold` documents or `flush_bytes` bytes).
@@ -2415,18 +2584,38 @@ impl Indexer {
         if collides {
             state.buffered_upserts_pending = true;
         }
-        let id_set: HashSet<&DocumentId> = documents.iter().map(|doc| &doc.id).collect();
+        // Only scan `buf.documents` when an incoming id actually collides with
+        // an already-buffered doc (#703): turns O(N^2) large-buffer ingest into O(N).
         if let Some(buf) = state.buffer.as_mut() {
-            buf.retain(|doc, _| !id_set.contains(&doc.id));
+            if buf.has_any_id(&documents) {
+                let id_set: HashSet<&DocumentId> = documents.iter().map(|doc| &doc.id).collect();
+                buf.retain(|doc, _| !id_set.contains(&doc.id));
+            }
         }
-        drop(id_set);
+        let batch_len = documents.len();
+        if self.adaptive_flush {
+            state.rate_window_docs += batch_len;
+            let now = Instant::now();
+            let elapsed = now.duration_since(state.rate_window_start);
+            if elapsed >= Duration::from_millis(250) {
+                let rate = state.rate_window_docs as f64 / elapsed.as_secs_f64();
+                state.ingest_rate_ewma = if state.ingest_rate_ewma == 0.0 {
+                    rate
+                } else {
+                    0.7 * rate + 0.3 * state.ingest_rate_ewma
+                };
+                state.rate_window_start = now;
+                state.rate_window_docs = 0;
+            }
+        }
+        let threshold = self.effective_doc_threshold(state);
         state.known = true;
         state.tail_epoch += 1;
         let added: u64 = documents.iter().map(approx_document_bytes).sum();
         let buf = Self::buffer_mut_in(state, namespace.clone(), &self.data_dir, &self.bm25_params);
         buf.push_write(seq, documents);
         buf.approx_bytes += added;
-        buf.documents.len() >= self.flush_threshold
+        buf.documents.len() >= threshold
             || (self.flush_bytes > 0 && buf.approx_bytes >= self.flush_bytes)
     }
 
@@ -11768,6 +11957,48 @@ mod tests {
         let mut expected_sorted = expected_live;
         expected_sorted.sort();
         assert_eq!(actual_live, expected_sorted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_only_and_adaptive_flush_reduce_segment_sprawl() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-adaptive-flush-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let idx = Indexer::new(dir.clone())
+            .with_wal(false)
+            .with_flush_threshold(100)
+            .with_adaptive_flush(true, 5_000);
+        let ns = NamespaceId("logs".into());
+
+        // Write 3,000 events rapidly in batches of 100 via append-only fast path.
+        // Without adaptive flush, threshold=100 would flush 30 tiny segments;
+        // with adaptive flush, the effective threshold scales up immediately.
+        for b in 0..30usize {
+            let batch: Vec<Document> = (0..100usize)
+                .map(|i| Document {
+                    id: DocumentId(format!("e-{b}-{i}")),
+                    fields: vec![
+                        Field::date_val("@timestamp", "2026-12-01T00:00:00Z"),
+                        Field::keyword("service", "api"),
+                    ],
+                })
+                .collect();
+            idx.index_documents_append_only(ns.clone(), batch).unwrap();
+        }
+        idx.flush_namespace(&ns).unwrap();
+        let manifest = idx.manifest(&ns).unwrap();
+        let total_docs: u64 = manifest
+            .segments
+            .iter()
+            .map(|s| u64::from(s.doc_count))
+            .sum();
+        assert_eq!(total_docs, 3_000);
+        assert!(
+            manifest.segments.len() <= 5,
+            "adaptive flush should avoid 30 tiny segments, got {}",
+            manifest.segments.len()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

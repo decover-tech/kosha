@@ -175,41 +175,73 @@ fn conflict(id: &str) -> OsError {
     }
 }
 
-/// Write `docs` (`(id, _source)`) to `index`; per document, its
+/// Whether `_bulk` `index` skips pre-write existence lookups even for
+/// explicit client-supplied `_id`s (#703, `KOSHA_OPENSEARCH_BULK_FAST_INDEX`).
+/// Freshly auto-generated `_id`s always skip the lookup regardless.
+fn bulk_fast_index_enabled() -> bool {
+    matches!(
+        std::env::var("KOSHA_OPENSEARCH_BULK_FAST_INDEX")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "on" | "ON")
+    )
+}
+
+/// Write `docs` (`(id, generated_id, _source)`) to `index`; per document, its
 /// OpenSearch `result` (`created` / `updated`), or `None` for a `create`
 /// whose id exists.
 fn write_docs(
     index: &str,
-    docs: &[(String, &Map<String, Value>)],
+    docs: &[(String, bool, &Map<String, Value>)],
     create: bool,
     tenant: &str,
     state: &AppState,
 ) -> Result<Vec<Option<&'static str>>, OsError> {
-    let existing = if create {
+    let skip_lookup = create || bulk_fast_index_enabled();
+    let existing = if skip_lookup {
         HashMap::new()
     } else {
-        let ids: Vec<String> = docs.iter().map(|(id, _)| id.clone()).collect();
-        lookup(index, &ids, Some(&json!(false)), true, tenant, state).or_else(|e| {
-            match e.status {
+        // Freshly generated 120-bit ids are guaranteed new (#703): only look
+        // up client-supplied explicit ids so log-shipper `_bulk` requests
+        // never pay a strong-consistency search round trip per batch.
+        let explicit_ids: Vec<String> = docs
+            .iter()
+            .filter(|(_, generated, _)| !*generated)
+            .map(|(id, _, _)| id.clone())
+            .collect();
+        if explicit_ids.is_empty() {
+            HashMap::new()
+        } else {
+            lookup(
+                index,
+                &explicit_ids,
+                Some(&json!(false)),
+                true,
+                tenant,
+                state,
+            )
+            .or_else(|e| match e.status {
                 404 => Ok(HashMap::new()),
                 _ => Err(e),
-            }
-        })?
+            })?
+        }
     };
+    let all_generated = !create && !docs.is_empty() && docs.iter().all(|(_, gen, _)| *gen);
     let documents: Vec<Value> = docs
         .iter()
-        .map(|(id, source)| json!({"id": id, "fields": source_to_fields(source)}))
+        .map(|(id, _, source)| json!({"id": id, "fields": source_to_fields(source)}))
         .collect();
     let mut body = json!({"documents": documents});
     if create {
         body["condition"] = json!({"not_exists": true});
     }
-    let response = native(&crate::handle_index_with_ns(
-        index,
-        tenant,
-        body.to_string().as_bytes(),
-        state,
-    ))?;
+    let raw_response = if all_generated {
+        crate::handle_index_with_ns_append_only(index, tenant, body.to_string().as_bytes(), state)
+    } else {
+        crate::handle_index_with_ns(index, tenant, body.to_string().as_bytes(), state)
+    };
+    let response = native(&raw_response)?;
     let skipped: HashSet<&str> = response["results"]
         .as_array()
         .into_iter()
@@ -219,7 +251,7 @@ fn write_docs(
         .collect();
     Ok(docs
         .iter()
-        .map(|(id, _)| match id.as_str() {
+        .map(|(id, _, _)| match id.as_str() {
             id if skipped.contains(id) => None,
             id if existing.contains_key(id) => Some("updated"),
             _ => Some("created"),
@@ -236,12 +268,15 @@ pub(crate) fn index_doc(
     tenant: &str,
     state: &AppState,
 ) -> Done {
-    let id = if id.is_empty() {
-        new_id()
-    } else {
-        id.to_string()
-    };
-    let written = write_docs(index, &[(id.clone(), source)], create, tenant, state)?;
+    let generated = id.is_empty();
+    let id = if generated { new_id() } else { id.to_string() };
+    let written = write_docs(
+        index,
+        &[(id.clone(), generated, source)],
+        create,
+        tenant,
+        state,
+    )?;
     let Some(result) = written[0] else {
         return Err(conflict(&id));
     };
@@ -577,6 +612,7 @@ struct Action {
     op: &'static str,
     index: String,
     id: String,
+    generated_id: bool,
     source: Map<String, Value>,
 }
 
@@ -646,6 +682,7 @@ fn parse_bulk(default_index: &str, body: &[u8]) -> Result<Vec<Action>, OsError> 
             op,
             index,
             id,
+            generated_id: false,
             source,
         });
     }
@@ -680,6 +717,7 @@ pub(crate) fn bulk(
     for a in &mut actions {
         if a.id.is_empty() {
             a.id = new_id();
+            a.generated_id = true;
         }
     }
     let mut items: Vec<Value> = Vec::with_capacity(actions.len());
@@ -704,13 +742,13 @@ pub(crate) fn bulk(
                     .iter()
                     .take_while(|b| b.op == a.op && b.index == a.index && ids.insert(&b.id))
                     .count();
-                let batch: Vec<(String, &Map<String, Value>)> = actions[i..i + run]
+                let batch: Vec<(String, bool, &Map<String, Value>)> = actions[i..i + run]
                     .iter()
-                    .map(|b| (b.id.clone(), &b.source))
+                    .map(|b| (b.id.clone(), b.generated_id, &b.source))
                     .collect();
                 match write_docs(&a.index, &batch, a.op == "create", tenant, state) {
                     Ok(written) => {
-                        for ((id, _), result) in batch.iter().zip(written) {
+                        for ((id, _, _), result) in batch.iter().zip(written) {
                             items.push(match result {
                                 Some(r) => {
                                     bulk_item(a.op, status_of(r), write_result(&a.index, id, r))
@@ -720,7 +758,7 @@ pub(crate) fn bulk(
                         }
                     }
                     Err(e) => {
-                        for (id, _) in &batch {
+                        for (id, _, _) in &batch {
                             items.push(bulk_error(a.op, &a.index, id, &e));
                         }
                     }

@@ -453,6 +453,14 @@ impl SegmentWriter {
         self
     }
 
+    /// Force all postings into a single `postings-000.bin` shard (#703).
+    /// Used for transient unindexed-tail segments so strong searches create
+    /// one posting file instead of 256 on disk.
+    pub fn with_single_posting_shard(mut self) -> Self {
+        self.posting_shard_target_bytes = Some(u64::MAX);
+        self
+    }
+
     /// Sized shards with another per-shard target, so tests reach every
     /// shard count without writing hundreds of MiB.
     #[cfg(test)]
@@ -4539,7 +4547,7 @@ pub const DEFAULT_TEXT_FILTER_IGNORE_ABOVE: u32 = 256;
 /// searchable via BM25 and are still returned in hits; they just cannot be
 /// matched by `term`/`terms`/`range` filters, sorted on, or aggregated.
 /// Keyword/Boolean/Date values are never capped. Read once.
-fn text_filter_ignore_above() -> Option<u32> {
+pub fn text_filter_ignore_above() -> Option<u32> {
     static CAP: OnceLock<Option<u32>> = OnceLock::new();
     *CAP.get_or_init(|| {
         parse_text_filter_ignore_above(
