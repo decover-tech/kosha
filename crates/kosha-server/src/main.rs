@@ -16601,6 +16601,17 @@ fn handle_backfill_offset_tables(body: &[u8], tenant: &str, state: &AppState) ->
             .manifest_cloned(&ns)
             .expect("namespace existence checked above")
     };
+    let inverted_prefix_mode = req
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.eq_ignore_ascii_case("inverted_prefix"))
+        || req
+            .get("inverted_prefix")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    if inverted_prefix_mode {
+        return handle_backfill_inverted_prefix(&req, ns, &manifest, state);
+    }
     let total = manifest.segments.len();
 
     // The work runs on a background thread: hydrating + parsing a legacy
@@ -16722,6 +16733,327 @@ fn handle_backfill_offset_tables(body: &[u8], tenant: &str, state: &AppState) ->
         "namespace": ns.0,
         "status": "started",
         "segments": total,
+    }))
+}
+
+fn handle_backfill_inverted_prefix_route(body: &[u8], tenant: &str, state: &AppState) -> String {
+    let req: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
+    };
+    let ns_raw = match req.get("namespace").and_then(|v| v.as_str()) {
+        Some(n) => n,
+        None => return api_error(ErrorCode::InvalidArgument, "missing 'namespace'"),
+    };
+    let ns = {
+        let indexer = &state.indexer;
+        if ns_raw.contains('/') {
+            let ns = NamespaceId(ns_raw.to_string());
+            if indexer.manifest_cloned(&ns).is_some() {
+                ns
+            } else {
+                return namespace_not_found(&ns.0);
+            }
+        } else {
+            let bare = NamespaceId(ns_raw.to_string());
+            if indexer.manifest_cloned(&bare).is_some() {
+                bare
+            } else {
+                let scoped = NamespaceId(tenant_namespace(tenant, ns_raw));
+                if indexer.manifest_cloned(&scoped).is_some() {
+                    scoped
+                } else {
+                    return namespace_not_found(ns_raw);
+                }
+            }
+        }
+    };
+    let manifest = state
+        .indexer
+        .manifest_cloned(&ns)
+        .expect("namespace existence checked above");
+    handle_backfill_inverted_prefix(&req, ns, &manifest, state)
+}
+
+/// In-place v6 -> v9 blocked dictionary + `inverted.prefix` backfill for
+/// existing compacted segments (`POST /v1/admin/backfill-inverted-prefix`).
+///
+/// Expands sharded namespaces automatically across all `_shard-XXXX` shards,
+/// downloads only `footer.json` and `inverted.idx` per segment, rewrites them
+/// in place with [`kosha_segment::rewrite_inverted_to_blocked`], uploads
+/// `inverted.idx` -> `inverted.prefix` -> `footer.json` + `_COMMIT` in safe
+/// reader order, and publishes updated manifests with `ipx: true`.
+fn handle_backfill_inverted_prefix(
+    req: &serde_json::Value,
+    ns: NamespaceId,
+    root_manifest: &kosha_core::Manifest,
+    state: &AppState,
+) -> String {
+    let concurrency = req
+        .get("concurrency")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8)
+        .clamp(1, 32) as usize;
+    let target_block_bytes = req
+        .get("target_block_bytes")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    let wait = req.get("wait").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let targets: Vec<NamespaceId> = match state.indexer.shard_count(&ns) {
+        Some(shards) => {
+            let mut v = kosha_core::sharding::shard_namespaces(&ns, shards);
+            if !root_manifest.segments.is_empty() {
+                v.insert(0, ns.clone());
+            }
+            v
+        }
+        None => vec![ns.clone()],
+    };
+    let total_segments: usize = targets
+        .iter()
+        .filter_map(|t| state.indexer.manifest_cloned(t))
+        .map(|m| m.segments.len())
+        .sum();
+
+    let ns_name = ns.0.clone();
+    let job_key = format!("ipx:{ns_name}");
+    {
+        let mut jobs = state.backfill_jobs.lock().unwrap();
+        if !jobs.insert(job_key.clone()) {
+            return json_ok(&serde_json::json!({
+                "namespace": ns_name,
+                "mode": "inverted_prefix",
+                "status": "already_running",
+                "shards": targets.len(),
+                "segments": total_segments,
+            }));
+        }
+    }
+
+    let shards_count = targets.len();
+    let run_ns_name = ns_name.clone();
+    let run_job_key = job_key.clone();
+    let run = move |state: &AppState| -> (usize, usize, usize, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let converted = AtomicUsize::new(0);
+        let skipped = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        let mut published_shards = 0usize;
+
+        for shard_ns in &targets {
+            let Some(manifest) = state.indexer.manifest_cloned(shard_ns) else {
+                continue;
+            };
+            let shard_total = manifest.segments.len();
+            if shard_total == 0 {
+                continue;
+            }
+            let next_idx = AtomicUsize::new(0);
+            let updated_footers: Mutex<Vec<(kosha_core::Footer, u32)>> = Mutex::new(Vec::new());
+            let worker_count = concurrency.min(shard_total);
+
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= shard_total {
+                            break;
+                        }
+                        let entry = &manifest.segments[i];
+                        if manifest.is_inherited_segment(shard_ns, &entry.segment_id)
+                            || entry.inverted_prefix_index
+                        {
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let seg_path =
+                            manifest.segment_dir(&state.data_dir, shard_ns, &entry.segment_id);
+
+                        #[cfg(feature = "s3")]
+                        let already_in_s3 = state
+                            .s3_storage
+                            .as_ref()
+                            .map(|s3| {
+                                let rel = manifest.segment_rel_dir(shard_ns, &entry.segment_id);
+                                s3.list_with_sizes(&rel)
+                                    .map(|files| {
+                                        files
+                                            .iter()
+                                            .any(|(n, _)| n == kosha_segment::INVERTED_PREFIX_FILE)
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        #[cfg(not(feature = "s3"))]
+                        let already_in_s3 =
+                            seg_path.join(kosha_segment::INVERTED_PREFIX_FILE).is_file();
+
+                        if already_in_s3 {
+                            // Segment already has `inverted.prefix` in S3 (e.g. from an earlier
+                            // run before manifest publish): ensure footer is local so we still
+                            // flip `ipx: true` on the manifest.
+                            #[cfg(feature = "s3")]
+                            {
+                                let req = RequestHydration::unlimited();
+                                state.ensure_files_local(
+                                    std::slice::from_ref(&seg_path),
+                                    "footer.json",
+                                    &req,
+                                );
+                            }
+                            if let (Ok(mut footer), Ok(bytes)) = (
+                                SegmentReader::read_footer(&seg_path),
+                                std::fs::read(seg_path.join("footer.json")),
+                            ) {
+                                footer.inverted_prefix_index = true;
+                                updated_footers
+                                    .lock()
+                                    .unwrap()
+                                    .push((footer, crc32fast::hash(&bytes)));
+                            }
+                            skipped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+
+                        #[cfg(feature = "s3")]
+                        {
+                            let req = RequestHydration::unlimited();
+                            state.ensure_files_local(
+                                std::slice::from_ref(&seg_path),
+                                "footer.json",
+                                &req,
+                            );
+                            state.ensure_files_local(
+                                std::slice::from_ref(&seg_path),
+                                "inverted.idx",
+                                &req,
+                            );
+                        }
+
+                        match kosha_segment::rewrite_inverted_to_blocked(
+                            &seg_path,
+                            target_block_bytes,
+                        ) {
+                            Ok(_) => {
+                                // Safe reader upload order: v9 inverted.idx first (self-contained),
+                                // then inverted.prefix, then footer.json + _COMMIT.
+                                #[cfg(feature = "s3")]
+                                if let Err(e) = state.sync_files_to_s3(
+                                    &seg_path,
+                                    &[
+                                        "inverted.idx",
+                                        kosha_segment::INVERTED_PREFIX_FILE,
+                                        "footer.json",
+                                    ],
+                                ) {
+                                    failed.fetch_add(1, Ordering::Relaxed);
+                                    eprintln!(
+                                        "WARN: backfill-inverted-prefix: ns={} segment={} S3 sync failed: {e}",
+                                        shard_ns.0, entry.segment_id.0
+                                    );
+                                    continue;
+                                }
+                                match (
+                                    SegmentReader::read_footer(&seg_path),
+                                    std::fs::read(seg_path.join("footer.json")),
+                                ) {
+                                    (Ok(footer), Ok(bytes)) => {
+                                        updated_footers
+                                            .lock()
+                                            .unwrap()
+                                            .push((footer, crc32fast::hash(&bytes)));
+                                        let n = converted.fetch_add(1, Ordering::Relaxed) + 1;
+                                        println!(
+                                            "backfill-inverted-prefix progress: ns={} segment={} ({n}/{total_segments}) ok",
+                                            shard_ns.0, entry.segment_id.0
+                                        );
+                                    }
+                                    _ => {
+                                        failed.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                                eprintln!(
+                                    "WARN: backfill-inverted-prefix failed: ns={} segment={}: {e}",
+                                    shard_ns.0, entry.segment_id.0
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+
+            let footers = updated_footers.into_inner().unwrap();
+            if !footers.is_empty() && state.indexer.replace_segment_footers(shard_ns, footers) > 0 {
+                // Segments already exist in S3 and their rewritten `inverted.idx`,
+                // `inverted.prefix`, `footer.json`, and `_COMMIT` were uploaded
+                // above; only the manifest metadata (`ipx: true`, `footer_crc32`,
+                // version bump) needs a CAS publish without hydrating `doc_store.bin`.
+                let fenced = !matches!(state.role, role::Role::Indexer);
+                let publish_res = {
+                    let lock = state.publication_lock(shard_ns);
+                    let _guard = lock.lock().unwrap();
+                    state.publish_locked(shard_ns, fenced, Duration::ZERO, |_| Ok(()))
+                };
+                match publish_res {
+                    Ok(()) => published_shards += 1,
+                    Err(e) => {
+                        eprintln!(
+                            "WARN: backfill-inverted-prefix: manifest publish failed for {}: {e}",
+                            shard_ns.0
+                        );
+                    }
+                }
+            }
+        }
+
+        let done = converted.load(Ordering::Relaxed);
+        let skip = skipped.load(Ordering::Relaxed);
+        let fail = failed.load(Ordering::Relaxed);
+        println!(
+            "backfill-inverted-prefix complete: ns={} converted={done} skipped={skip} failed={fail} published_shards={published_shards} total={total_segments}",
+            run_ns_name
+        );
+        state.backfill_jobs.lock().unwrap().remove(&run_job_key);
+        (done, skip, fail, published_shards)
+    };
+
+    if wait {
+        let (done, skip, fail, published_shards) = run(state);
+        return json_ok(&serde_json::json!({
+            "namespace": ns_name,
+            "mode": "inverted_prefix",
+            "status": "completed",
+            "shards": shards_count,
+            "segments": total_segments,
+            "converted": done,
+            "skipped": skip,
+            "failed": fail,
+            "published_shards": published_shards,
+        }));
+    }
+
+    let Some(job_state) = state.self_ref.upgrade() else {
+        state.backfill_jobs.lock().unwrap().remove(&job_key);
+        return api_error(
+            ErrorCode::Internal,
+            "server not initialized for background jobs",
+        );
+    };
+    std::thread::spawn(move || {
+        run(&job_state);
+    });
+
+    json_ok(&serde_json::json!({
+        "namespace": ns_name,
+        "mode": "inverted_prefix",
+        "status": "started",
+        "shards": shards_count,
+        "segments": total_segments,
+        "concurrency": concurrency,
     }))
 }
 

@@ -711,4 +711,98 @@ mod tests {
             "superseded inverted.idx.spans/ must be dropped after promotion"
         );
     }
+
+    #[test]
+    fn backfill_inverted_prefix_converts_legacy_v6_segments_online() {
+        // Build 2 monolithic v6 segments and upload them to FakeS3.
+        let writer_dir = temp_dir("ipx-backfill-writer");
+        let writer_state = AppState::new(writer_dir.clone());
+        let ns = NamespaceId(TEST_NS.into());
+        for seg_i in 0..2usize {
+            let docs: Vec<Document> = (0..40usize)
+                .map(|j| Document {
+                    id: DocumentId(format!("bf-s{seg_i}-d{j:03}")),
+                    fields: vec![Field::text(
+                        "text",
+                        format!("horizon banana quartz word_{seg_i}_{j:03}"),
+                    )],
+                })
+                .collect();
+            writer_state
+                .indexer
+                .index_documents(ns.clone(), docs)
+                .unwrap();
+            writer_state.indexer.flush_namespace(&ns).unwrap();
+        }
+        let manifest = writer_state.indexer.manifest_cloned(&ns).unwrap();
+        assert_eq!(manifest.segments.len(), 2);
+        assert!(manifest.segments.iter().all(|e| !e.inverted_prefix_index));
+
+        let bucket_root = temp_dir("ipx-backfill-bucket");
+        for entry in &manifest.segments {
+            let src = writer_dir.join(TEST_NS).join(&entry.segment_id.0);
+            let dst = bucket_root.join(TEST_NS).join(&entry.segment_id.0);
+            fs::create_dir_all(&dst).unwrap();
+            for file in fs::read_dir(&src).unwrap().flatten() {
+                if file.path().is_file() {
+                    fs::copy(file.path(), dst.join(file.file_name())).unwrap();
+                }
+            }
+            assert!(!dst.join(kosha_segment::INVERTED_PREFIX_FILE).exists());
+        }
+        let s3 = FakeS3::start(bucket_root.clone());
+
+        // Run online backfill via `POST /v1/admin/backfill-inverted-prefix`
+        // on a cold node backed by FakeS3.
+        let admin_node = cold_node(&s3, TEST_NS, manifest.clone());
+        admin_node.import_manifest(&ns, manifest.clone()).unwrap();
+        let body = serde_json::json!({
+            "namespace": TEST_NS,
+            "concurrency": 2,
+            "target_block_bytes": 96,
+            "wait": true,
+        });
+        let resp = crate::handle_backfill_inverted_prefix_route(
+            body.to_string().as_bytes(),
+            crate::SERVICE_TENANT,
+            &admin_node,
+        );
+        let (_, resp_body) = resp.split_once("\r\n\r\n").unwrap();
+        let resp_json: serde_json::Value = serde_json::from_str(resp_body).unwrap();
+        assert_eq!(resp_json["status"], "completed", "{resp_json}");
+        assert_eq!(resp_json["converted"], 2, "{resp_json}");
+        assert_eq!(resp_json["failed"], 0, "{resp_json}");
+        assert_eq!(resp_json["published_shards"], 1, "{resp_json}");
+
+        // Verify updated manifest has `ipx: true` and S3 bucket has `inverted.prefix`.
+        let mut updated = admin_node.indexer.manifest_cloned(&ns).unwrap();
+        assert!(updated.segments.iter().all(|e| e.inverted_prefix_index));
+        for entry in &updated.segments {
+            assert!(bucket_root
+                .join(TEST_NS)
+                .join(&entry.segment_id.0)
+                .join(kosha_segment::INVERTED_PREFIX_FILE)
+                .is_file());
+        }
+
+        // Brand-new cold query pod serving the stripped updated manifest now
+        // fetches ONLY `inverted.prefix` + ranged blocks (0 whole inverted.idx!).
+        updated.segment_footers.clear();
+        let s3_query = FakeS3::start(bucket_root);
+        let query_node = cold_node(&s3_query, TEST_NS, updated.clone());
+        let q = serde_json::json!({
+            "namespace": TEST_NS,
+            "query_text": "quartz",
+            "max_results": 100,
+            "no_cache": true,
+        });
+        let (status, search_body) = post_search(&query_node, q);
+        assert_eq!(status, 200, "{search_body}");
+        assert_eq!(hit_ids(&search_body).len(), 80);
+        assert!(
+            s3_query.whole_gets_ending_with("/inverted.idx").is_empty(),
+            "post-backfill cold search must never fetch whole inverted.idx"
+        );
+        assert_eq!(s3_query.gets_ending_with("/inverted.prefix").len(), 2);
+    }
 }

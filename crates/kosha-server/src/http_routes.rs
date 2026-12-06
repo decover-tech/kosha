@@ -4,19 +4,20 @@ use std::collections::HashMap;
 
 use super::{
     addressable_namespace, admin_actor, admin_audit, api_error, api_key_admin, auth,
-    bare_namespace, billing, branching, exports, extract_namespace, handle_backfill_offset_tables,
-    handle_compact_namespace, handle_compaction_job, handle_compaction_status,
-    handle_create_namespace, handle_delete, handle_delete_namespace, handle_delete_with_ns,
-    handle_exists, handle_exists_with_ns, handle_flush, handle_flush_with_ns,
-    handle_get_schema_with_ns, handle_import_namespace, handle_index, handle_index_with_ns,
-    handle_list_embedding_models, handle_list_namespaces, handle_namespace_stats,
-    handle_put_schema_with_ns, handle_put_shards_with_ns, handle_rebuild_filter_blooms,
-    handle_replace, handle_replace_with_ns, handle_search_get, handle_search_post,
-    handle_search_post_with_ns, handle_segment_gc, handle_stats, handle_whoami, http,
-    is_create_namespace_route, is_list_namespaces_route, json_ok, legacy_route, namespace_deletion,
-    opensearch_routes, operator_admin, org_admin, parse_method_and_path, path_decode, routes,
-    service_authorized, shard_forward, tenant_key_admin, tenant_namespace, unindexed, url_decode,
-    usage, usage_reconcile, valid_name_component, with_header, ApiError, AppState, ErrorCode,
+    bare_namespace, billing, branching, exports, extract_namespace,
+    handle_backfill_inverted_prefix_route, handle_backfill_offset_tables, handle_compact_namespace,
+    handle_compaction_job, handle_compaction_status, handle_create_namespace, handle_delete,
+    handle_delete_namespace, handle_delete_with_ns, handle_exists, handle_exists_with_ns,
+    handle_flush, handle_flush_with_ns, handle_get_schema_with_ns, handle_import_namespace,
+    handle_index, handle_index_with_ns, handle_list_embedding_models, handle_list_namespaces,
+    handle_namespace_stats, handle_put_schema_with_ns, handle_put_shards_with_ns,
+    handle_rebuild_filter_blooms, handle_replace, handle_replace_with_ns, handle_search_get,
+    handle_search_post, handle_search_post_with_ns, handle_segment_gc, handle_stats, handle_whoami,
+    http, is_create_namespace_route, is_list_namespaces_route, json_ok, legacy_route,
+    namespace_deletion, opensearch_routes, operator_admin, org_admin, parse_method_and_path,
+    path_decode, routes, service_authorized, shard_forward, tenant_key_admin, tenant_namespace,
+    unindexed, url_decode, usage, usage_reconcile, valid_name_component, with_header, ApiError,
+    AppState, ErrorCode,
 };
 
 /// Authorize before dispatch, including compatibility and internal routes.
@@ -459,6 +460,10 @@ pub(super) fn route_inner(
 
     if request_line.starts_with("POST /v1/admin/backfill-offset-tables") {
         return handle_backfill_offset_tables(body, tenant, state);
+    }
+
+    if request_line.starts_with("POST /v1/admin/backfill-inverted-prefix") {
+        return handle_backfill_inverted_prefix_route(body, tenant, state);
     }
 
     if request_line.starts_with("POST /v1/admin/compact-namespace") {
