@@ -38,6 +38,10 @@ required-features = ["failpoints"]
 name = "after_durable"
 required-features = ["failpoints"]
 
+[[test]]
+name = "split_mode_races"
+required-features = ["failpoints"]
+
 [[bench]]
 name = "sustained_concurrent_flush"
 harness = false
