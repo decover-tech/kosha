@@ -29,7 +29,8 @@ pub mod split;
 pub mod tenancy;
 pub use analysis::{
     AnalysisConfig, AnalyzerSpec, DynamicMappingMode, EmbeddingSpec, FieldSchema, NamespaceSchema,
-    Pinning, SegmentAnalysis, TokenFilterSpec, TokenizerKind, MAX_PINNED_REPLICAS,
+    Pinning, SegmentAnalysis, TimePartitionConfig, TokenFilterSpec, TokenizerKind,
+    MAX_PINNED_REPLICAS,
 };
 pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
@@ -4645,6 +4646,25 @@ fn float_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool 
         || parse(&bound.gt).is_some_and(|b| max <= b)
         || parse(&bound.lte).is_some_and(|b| min > b)
         || parse(&bound.lt).is_some_and(|b| min >= b))
+}
+
+/// Extract the chronological epoch-millisecond timestamp for `time_field` from
+/// a document's fields (used by time-window flush splitting, intra-segment
+/// timestamp sorting, and streaming k-way compaction merge, #709).
+pub fn extract_doc_epoch_ms(fields: &[Field], time_field: &str) -> Option<i64> {
+    fields.iter().find_map(|field| {
+        if field.name != time_field {
+            return None;
+        }
+        match field.field_type {
+            FieldType::Integer => field.value.trim().parse::<i64>().ok(),
+            FieldType::Date | FieldType::Keyword | FieldType::Text => {
+                datetime::parse_epoch_millis(&field.value)
+                    .or_else(|| field.value.trim().parse::<i64>().ok())
+            }
+            _ => None,
+        }
+    })
 }
 
 /// Parse a range bound string as epoch milliseconds: accepts ISO-8601 / RFC
