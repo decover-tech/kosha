@@ -21535,13 +21535,22 @@ mod tests {
         };
         let resp = post(
             r#"{"avg_amount":{"avg":{"field":"amount"}},
-                "by_cat":{"terms":{"field":"category"},"aggs":{"total":{"sum":{"field":"amount"}}}}}"#,
+                "stats_amount":{"stats":{"field":"amount"}},
+                "by_cat":{"terms":{"field":"category"},"aggs":{
+                    "total":{"sum":{"field":"amount"}},
+                    "nested_cat":{"terms":{"field":"category"}}
+                }}}"#,
         );
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         let v: serde_json::Value =
             serde_json::from_str(&resp[resp.find("\r\n\r\n").unwrap() + 4..]).unwrap();
         let aggs = &v["aggregations"];
         assert_eq!(aggs["avg_amount"]["value"], 2.5, "{v}");
+        assert_eq!(aggs["stats_amount"]["count"], 3, "{v}");
+        assert_eq!(aggs["stats_amount"]["min"], 1.0, "{v}");
+        assert_eq!(aggs["stats_amount"]["max"], 4.0, "{v}");
+        assert_eq!(aggs["stats_amount"]["sum"], 7.5, "{v}");
+        assert_eq!(aggs["stats_amount"]["avg"], 2.5, "{v}");
         let a = aggs["by_cat"]["buckets"]
             .as_array()
             .unwrap()
@@ -21549,6 +21558,11 @@ mod tests {
             .find(|b| b["key"] == "a")
             .unwrap();
         assert_eq!(a["total"]["value"], 3.5, "{v}");
+        assert_eq!(
+            a["nested_cat"]["buckets"].as_array().unwrap().len(),
+            1,
+            "{v}"
+        );
 
         for (bad, needle) in [
             (
@@ -21556,12 +21570,12 @@ mod tests {
                 "unknown aggregation type `averag`",
             ),
             (
-                r#"{"x":{"stats":{"field":"amount"}}}"#,
-                "unknown aggregation type `stats`",
+                r#"{"x":{"significant_terms":{"field":"category"}}}"#,
+                "unknown aggregation type `significant_terms`",
             ),
             (
-                r#"{"x":{"terms":{"field":"category"},"aggs":{"y":{"terms":{"field":"category"}}}}}"#,
-                "only metric aggregations",
+                r#"{"x":{"sum":{"field":"amount"},"aggs":{"y":{"sum":{"field":"amount"}}}}}"#,
+                "bucket aggregations",
             ),
         ] {
             let resp = post(bad);

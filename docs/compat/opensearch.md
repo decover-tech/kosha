@@ -73,7 +73,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | bool minimum_should_match > 1 over text | supported | A filter tree `should` with `minimum_should_match`, scored by the sum of the matching clauses' BM25. | live | `query.bool.msm_over_text` |
 | term, terms, range, exists, prefix in query context | partial | The clause runs as a Kosha filter and matches the same documents. **Divergence:** Hits get a small length-normalised constant score instead of Elasticsearch's term score (or constant 1.0), so ties are ordered differently. | exact | `query.term_level` |
 | has_child, has_parent, nested with a text query inside | rejected (client) | Kosha has no parent/child joins. A `nested` query holds filters only (filter.nested); text inside an object array is not indexed per element. | client | `query.has_child` |
-| query_string, simple_query_string | rejected (client) | Rewrite as match / bool clauses. | client | `query.query_string` |
+| query_string, simple_query_string | rejected (client) | Refused by kosha-client (rewrite as match / bool clauses); supported directly on the server's /opensearch routes. | client | `query.query_string` |
 | fuzzy, and match with fuzziness | supported | Kosha's native `fuzzy` query: `fuzziness` (an edit count or `AUTO`), `prefix_length`, `max_expansions` and `transpositions`. A `match` with `fuzziness` keeps its `operator` (OR by default). | live | `query.fuzzy` |
 | regexp, match_phrase_prefix, match_bool_prefix | rejected (client) | No regular-expression or prefix-phrase matching. | client | `query.regexp` |
 | ids, and term / terms on _id | supported | An `ids` filter on the document id, usable anywhere in a bool next to other clauses. | live | `query.ids` |
@@ -113,7 +113,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | cardinality under a bucket aggregation | supported | Distinct values per bucket, counted exactly like the top-level `cardinality`. | live | `aggregation.terms.cardinality_sub` |
 | top_hits at the top level | supported | Run by the client as a second search with the aggregation's size, from, sort and _source. | live | `aggregation.top_hits` |
 | top_hits under terms | supported | Run by the client as one search per bucket; terms size x (from + size) is capped at 10,000 documents and refused above that. Under composite or histogram it is refused. | live | `aggregation.terms.top_hits` |
-| bucket sub-aggregations (terms under terms, ...) | rejected (client) | Refused rather than ignored; the caller would read buckets that are not there. | client | `aggregation.bucket_sub` |
+| bucket sub-aggregations (terms under terms, ...) | rejected (client) | Refused by kosha-client rather than ignored; nested bucket sub-aggregations are supported directly on the server's /opensearch routes. | client | `aggregation.bucket_sub` |
 | composite | partial | Paginate with `after`. **Divergence:** `size` is required; Elasticsearch defaults it to 10. | live | `aggregation.composite` |
 | composite without size | rejected (server) | The server answers 400 (missing field `size`). | live | `aggregation.composite.no_size` |
 | histogram | supported | Numeric buckets. | live | `aggregation.histogram` |
@@ -122,7 +122,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | min, max, sum, avg, value_count | supported | Single-value metrics. | live | `aggregation.metrics` |
 | percentiles (percents, keyed) | supported | Top level or under a bucket aggregation. Exact up to 4,096 values per aggregation or bucket, then a DDSketch within 1% relative error. | live | `aggregation.percentiles` |
 | nested, reverse_nested; terms / metrics / cardinality inside | supported | Sub-aggregations run over the elements, each counting as one document; `reverse_nested` counts the root documents of a bucket's elements. `reverse_nested` with a `path` or sub-aggregations, `nested` under a bucket, and `top_hits` inside `nested` are refused. | live | `aggregation.nested` |
-| stats, filter(s), range, significant_terms, ... | rejected (client) | Any other aggregation type is refused by name. | client | `aggregation.unsupported` |
+| range, significant_terms, ... | rejected (client) | Any other aggregation type is refused by name. | client | `aggregation.unsupported` |
 
 ## Sort
 

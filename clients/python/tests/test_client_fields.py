@@ -127,6 +127,8 @@ def test_decode_field_value_restores_python_types():
     the exact bug behind a caller's ``TypeError: must be real number, not str``
     when building a protobuf Coordinates from a search hit.
     """
+    assert KoshaClient._decode_field_value("2", "Integer") == 2
+    assert type(KoshaClient._decode_field_value("2", "Integer")) is int
     assert KoshaClient._decode_field_value("3", "Float") == 3.0
     assert KoshaClient._decode_field_value("true", "Boolean") is True
     assert KoshaClient._decode_field_value("false", "Boolean") is False
@@ -134,6 +136,7 @@ def test_decode_field_value_restores_python_types():
         KoshaClient._decode_field_value(json.dumps(_EMBEDDING), "Vector") == _EMBEDDING
     )
     assert KoshaClient._decode_field_value("[12.5, 640.2]", "Keyword") == [12.5, 640.2]
+    assert KoshaClient._decode_field_value("200", "Keyword") == "200"
     assert KoshaClient._decode_field_value("hello", "Text") == "hello"
 
 

@@ -129,7 +129,9 @@ pub(crate) fn run_retention_tick(state: &Arc<AppState>, now_ms: i64) -> Retentio
     }
 
     if let Some(oldest) = summary.oldest_retained_ms {
-        state.metrics.set_retention_oldest_timestamp_ms(oldest);
+        state
+            .metrics
+            .set_retention_oldest_timestamp_seconds(oldest.div_euclid(1000));
     }
     summary
 }
