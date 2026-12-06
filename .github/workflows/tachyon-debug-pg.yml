@@ -33,6 +33,17 @@ jobs:
           echo "--- health log"; docker inspect -f '{{json .State.Health}}' kosha-postgres-1 | python3 -m json.tool | head -60
           echo "--- postgres log"; docker logs kosha-postgres-1 2>&1 | tail -80
           echo "--- pg_isready by hand"; time docker exec kosha-postgres-1 pg_isready -U kosha || true
+          echo "--- where 5433 comes from"
+          echo "job env:"; env | grep -i -E "^PG|postgres" || echo "(no PG* in the job env)"
+          echo "/etc/environment:"; grep -i -E "PG|postgres" /etc/environment || echo "(none)"
+          echo "container Config.Env:"; docker inspect -f '{{json .Config.Env}}' kosha-postgres-1
+          echo "image:"; docker inspect -f '{{.Id}} {{json .RepoDigests}}' postgres:16-alpine
+          echo "image Config.Env:"; docker inspect -f '{{json .Config.Env}}' postgres:16-alpine
+          echo "exec env:"; docker exec kosha-postgres-1 env | grep -i -E "^PG" || true
+          echo "plain docker run:"; docker run --rm postgres:16-alpine sh -c 'env | grep ^PG; pg_isready --help | grep -i port' || true
+          echo "pg_service / pgpass:"; docker exec kosha-postgres-1 sh -c 'ls -la ~ /etc/postgresql* 2>/dev/null; cat ~/.pg_service.conf /etc/pg_service.conf 2>/dev/null' || true
+          echo "daemon.json:"; cat /etc/docker/daemon.json 2>/dev/null || echo "(none)"; ls -R /etc/containerd/certs.d 2>/dev/null | head || true
+          echo "compose config:"; docker compose -f docker-compose.yml config postgres 2>&1 | sed -n '/postgres:/,/volumes:/p' | head -30
       - name: fsync speed of the docker volume and the job disk
         if: always()
         run: |
