@@ -4,9 +4,11 @@
 //! where the mapping is straightforward, settings Kosha has no equivalent
 //! for are answered as no-ops, and a mapping change is not applied.
 
+use kosha_core::{FieldType, FilterColumnKind, NamespaceId};
 use kosha_opensearch::mapping::mapping_rules;
 use kosha_opensearch::Unsupported;
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashSet};
 
 use crate::opensearch_routes::{native, OsError};
 use crate::AppState;
@@ -375,8 +377,172 @@ pub(crate) fn exists(index: &str, tenant: &str, state: &AppState) -> u16 {
     }
 }
 
+/// Visible tenant-relative namespace names, sorted and filtered by
+/// `authz::may_see_namespace`.
+pub(crate) fn visible_tenant_namespaces(tenant: &str, state: &AppState) -> Vec<String> {
+    let prefix = format!("{tenant}/");
+    let all = state.controller.lock().unwrap().list_namespaces();
+    let mut names: Vec<String> = all
+        .into_iter()
+        .filter_map(|ns| ns.0.strip_prefix(&prefix).map(str::to_string))
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+        .filter(|name| crate::authz::may_see_namespace(name))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn es_type_for_field_type(name: &str, ft: FieldType) -> &'static str {
+    if matches!(name, "@timestamp" | "timestamp") {
+        return "date";
+    }
+    match ft {
+        FieldType::Text => "text",
+        FieldType::Keyword | FieldType::Uuid => "keyword",
+        FieldType::Integer => "long",
+        FieldType::Float => "double",
+        FieldType::Date => "date",
+        FieldType::Boolean => "boolean",
+        FieldType::Vector | FieldType::SparseVector => "knn_vector",
+        FieldType::GeoPoint => "geo_point",
+    }
+}
+
+/// Infer field properties from locally cached segment footers and any
+/// unindexed buffered documents, filling in fields absent from explicit schema
+/// (#706). Explicit schema declarations always win.
+fn infer_properties_into(
+    index: &str,
+    tenant: &str,
+    state: &AppState,
+    props: &mut Map<String, Value>,
+) {
+    let root_id = NamespaceId(crate::tenant_namespace(tenant, index));
+    let mut text_fields: HashSet<String> = HashSet::new();
+    let mut inferred: BTreeMap<String, (&'static str, bool)> = BTreeMap::new();
+
+    if let Some(base_manifest) = state.indexer.manifest_shared(&root_id) {
+        let manifest = match state.indexer.shard_count(&root_id) {
+            Some(_) => state.sharded_view(&root_id, base_manifest),
+            None => base_manifest,
+        };
+        for entry in &manifest.segments {
+            let seg_dir = manifest.segment_dir(&state.data_dir, &root_id, &entry.segment_id);
+            let Ok(footer) = kosha_segment::SegmentReader::read_footer(&seg_dir) else {
+                continue;
+            };
+            if let Some(fi) = &footer.field_index {
+                for name in fi.fields.keys() {
+                    text_fields.insert(name.clone());
+                }
+            }
+            if let Some(cols) = &footer.filter_columns {
+                for col in cols {
+                    let is_ts = matches!(col.name.as_str(), "@timestamp" | "timestamp");
+                    let (es, has_kw) = match col.kind {
+                        FilterColumnKind::Integer => ("long", false),
+                        FilterColumnKind::Float => ("double", false),
+                        FilterColumnKind::String if is_ts => ("date", false),
+                        FilterColumnKind::String => ("keyword", true),
+                    };
+                    inferred.entry(col.name.clone()).or_insert((es, has_kw));
+                }
+            } else if seg_dir.join(kosha_core::FILTERS_BIN_FILE).is_file() {
+                // Legacy v1 segments keep numeric fields in `filters.bin` rather
+                // than `footer.filter_columns`; inspect its field keys when local.
+                if let Ok(reader) = kosha_segment::SegmentReader::open(seg_dir.clone()) {
+                    if let Ok(store) = reader.try_filter_store() {
+                        for name in store.integer_fields.keys() {
+                            inferred.entry(name.clone()).or_insert(("long", false));
+                        }
+                        for name in store.float_fields.keys() {
+                            inferred.entry(name.clone()).or_insert(("double", false));
+                        }
+                        for name in store.string_fields.keys() {
+                            let is_ts = matches!(name.as_str(), "@timestamp" | "timestamp");
+                            inferred
+                                .entry(name.clone())
+                                .or_insert((if is_ts { "date" } else { "keyword" }, !is_ts));
+                        }
+                    }
+                }
+            }
+            if let Some(blooms) = &footer.filter_blooms {
+                for name in blooms.keys() {
+                    let es = if matches!(name.as_str(), "@timestamp" | "timestamp") {
+                        "date"
+                    } else {
+                        "keyword"
+                    };
+                    inferred
+                        .entry(name.clone())
+                        .or_insert((es, es == "keyword"));
+                }
+            }
+            if let Some(vecs) = &footer.vector_fields {
+                for v in vecs {
+                    inferred
+                        .entry(v.name.clone())
+                        .or_insert(("knn_vector", false));
+                }
+            }
+        }
+    }
+
+    // Also inspect unindexed buffered writes so newly-created log indices
+    // expose `@timestamp` and fields to Grafana before the first flush.
+    if let Ok(Some(tail)) = state.indexer.unindexed_tail(&root_id, None, None) {
+        for doc in &tail.documents {
+            for field in &doc.fields {
+                let es = es_type_for_field_type(&field.name, field.field_type);
+                if es == "text" {
+                    text_fields.insert(field.name.clone());
+                    inferred.entry(field.name.clone()).or_insert(("text", true));
+                } else {
+                    inferred.entry(field.name.clone()).or_insert((es, false));
+                }
+            }
+        }
+    }
+
+    for name in &text_fields {
+        let entry = inferred.entry(name.clone()).or_insert(("text", false));
+        if entry.0 == "keyword" {
+            // Seen in both inverted index and string filter columns: expose
+            // as `text` with a `.keyword` subfield, matching Elasticsearch.
+            *entry = ("text", true);
+        }
+    }
+
+    for (name, (es, has_kw)) in inferred {
+        if props.contains_key(&name) || name.starts_with("__type__") {
+            continue;
+        }
+        let mut entry = Map::new();
+        entry.insert("type".into(), json!(es));
+        if es == "text" && has_kw {
+            entry.insert(
+                "fields".into(),
+                json!({"keyword": {"type": "keyword", "ignore_above": 256}}),
+            );
+        }
+        props.insert(name, Value::Object(entry));
+    }
+}
+
+pub(crate) fn merged_properties(
+    index: &str,
+    tenant: &str,
+    state: &AppState,
+) -> Result<Map<String, Value>, OsError> {
+    let mut props = properties(&schema(index, tenant, state)?);
+    infer_properties_into(index, tenant, state, &mut props);
+    Ok(props)
+}
+
 pub(crate) fn get(index: &str, tenant: &str, state: &AppState) -> Done {
-    let props = properties(&schema(index, tenant, state)?);
+    let props = merged_properties(index, tenant, state)?;
     Ok((
         200,
         json!({index: {"aliases": {}, "mappings": {"properties": props}, "settings": settings(index)}}),
@@ -384,8 +550,265 @@ pub(crate) fn get(index: &str, tenant: &str, state: &AppState) -> Done {
 }
 
 pub(crate) fn get_mapping(index: &str, tenant: &str, state: &AppState) -> Done {
-    let props = properties(&schema(index, tenant, state)?);
+    if index.is_empty() {
+        return get_all_mappings(tenant, state);
+    }
+    let props = merged_properties(index, tenant, state)?;
     Ok((200, json!({index: {"mappings": {"properties": props}}})))
+}
+
+pub(crate) fn get_all_mappings(tenant: &str, state: &AppState) -> Done {
+    let mut out = Map::new();
+    for name in visible_tenant_namespaces(tenant, state) {
+        if let Ok(props) = merged_properties(&name, tenant, state) {
+            out.insert(name, json!({"mappings": {"properties": props}}));
+        }
+    }
+    Ok((200, Value::Object(out)))
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn matches_field_patterns(name: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    patterns.iter().any(|pat| glob_match(pat, name))
+}
+
+fn parse_field_patterns(body: &Map<String, Value>, params: &Map<String, Value>) -> Vec<String> {
+    let mut patterns = Vec::new();
+    if let Some(v) = params.get("fields").or_else(|| body.get("fields")) {
+        match v {
+            Value::String(s) => {
+                for p in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    patterns.push(p.to_string());
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|p| !p.is_empty()) {
+                        patterns.push(s.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    patterns
+}
+
+/// `GET|POST /[index]/_field_caps` (#706): reports field types, searchability,
+/// and aggregatability across visible namespaces for Grafana autocomplete and
+/// time-field discovery.
+pub(crate) fn field_caps(
+    index: &str,
+    body: &Map<String, Value>,
+    params: &Map<String, Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Done {
+    let patterns = parse_field_patterns(body, params);
+    let targets: Vec<String> = if index.is_empty() {
+        visible_tenant_namespaces(tenant, state)
+    } else {
+        // Verify index exists (404 if absent).
+        schema(index, tenant, state)?;
+        vec![index.to_string()]
+    };
+
+    let mut fields: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+    let mut record = |name: &str, es_type: &str, searchable: bool, aggregatable: bool| {
+        if !matches_field_patterns(name, &patterns) {
+            return;
+        }
+        let by_type = fields.entry(name.to_string()).or_default();
+        by_type.entry(es_type.to_string()).or_insert_with(|| {
+            json!({
+                "type": es_type,
+                "searchable": searchable,
+                "aggregatable": aggregatable,
+            })
+        });
+    };
+
+    record("_id", "_id", true, false);
+    record("_index", "_index", true, true);
+    record("_source", "_source", false, false);
+
+    for target in &targets {
+        let Ok(props) = merged_properties(target, tenant, state) else {
+            continue;
+        };
+        for (name, spec) in props {
+            let Some(obj) = spec.as_object() else {
+                continue;
+            };
+            let es = obj.get("type").and_then(Value::as_str).unwrap_or("keyword");
+            let aggregatable = !matches!(es, "text" | "knn_vector");
+            record(&name, es, true, aggregatable);
+            if let Some(subs) = obj.get("fields").and_then(Value::as_object) {
+                for (sub_name, sub_spec) in subs {
+                    let sub_es = sub_spec
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("keyword");
+                    let sub_agg = !matches!(sub_es, "text" | "knn_vector");
+                    record(&format!("{name}.{sub_name}"), sub_es, true, sub_agg);
+                }
+            }
+        }
+    }
+
+    let fields_json: Map<String, Value> = fields
+        .into_iter()
+        .map(|(k, v)| (k, Value::Object(v)))
+        .collect();
+    Ok((
+        200,
+        json!({
+            "indices": targets,
+            "fields": fields_json,
+        }),
+    ))
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    if bytes >= GB {
+        format!("{:.1}gb", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1}mb", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1}kb", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes}b")
+    }
+}
+
+/// `GET /_cat/indices[/{index}]` (#706): returns either JSON (`?format=json`)
+/// or an aligned plain-text table (`?v` includes column headers), filtered to
+/// the caller's authorized namespaces.
+pub(crate) fn cat_indices(
+    index: &str,
+    params: &Map<String, Value>,
+    tenant: &str,
+    state: &AppState,
+) -> Result<(u16, String, &'static str), OsError> {
+    let targets: Vec<String> = if index.is_empty() {
+        visible_tenant_namespaces(tenant, state)
+    } else {
+        schema(index, tenant, state)?;
+        vec![index.to_string()]
+    };
+
+    let mut rows = Vec::with_capacity(targets.len());
+    for name in targets {
+        let id = NamespaceId(crate::tenant_namespace(tenant, &name));
+        let manifest = state
+            .ensure_query_manifest_fresh(&id, None)
+            .ok()
+            .and_then(|()| state.indexer.manifest_shared(&id))
+            .map(|m| match state.indexer.shard_count(&id) {
+                Some(_) => state.sharded_view(&id, m),
+                None => m,
+            });
+        let docs: u64 = manifest
+            .as_ref()
+            .map(|m| m.segments.iter().map(|s| s.doc_count as u64).sum())
+            .unwrap_or(0)
+            + state.indexer.pending_doc_count(&id) as u64;
+        let bytes: u64 = manifest
+            .as_ref()
+            .map(|m| {
+                m.segments
+                    .iter()
+                    .map(|s| {
+                        let dir = m.segment_dir(&state.data_dir, &id, &s.segment_id);
+                        std::fs::read_dir(&dir)
+                            .ok()
+                            .map(|rd| {
+                                rd.filter_map(Result::ok)
+                                    .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                                    .sum::<u64>()
+                            })
+                            .unwrap_or(0)
+                    })
+                    .sum()
+            })
+            .unwrap_or(0);
+        let size = format_bytes_human(bytes);
+        rows.push((name, docs, size));
+    }
+
+    let wants_json = params
+        .get("format")
+        .and_then(Value::as_str)
+        .is_some_and(|f| f.eq_ignore_ascii_case("json"));
+    if wants_json {
+        let body: Vec<Value> = rows
+            .into_iter()
+            .map(|(name, docs, size)| {
+                json!({
+                    "health": "green",
+                    "status": "open",
+                    "index": name,
+                    "uuid": name,
+                    "pri": "1",
+                    "rep": "0",
+                    "docs.count": docs.to_string(),
+                    "docs.deleted": "0",
+                    "store.size": size,
+                    "pri.store.size": size,
+                })
+            })
+            .collect();
+        return Ok((200, Value::Array(body).to_string(), "application/json"));
+    }
+
+    let verbose = params.contains_key("v");
+    let mut text = String::new();
+    if verbose {
+        text.push_str(
+            "health status index                uuid                 pri rep docs.count docs.deleted store.size pri.store.size\n",
+        );
+    }
+    for (name, docs, size) in rows {
+        text.push_str(&format!(
+            "green  open   {name:<20} {name:<20}   1   0 {docs:>10}            0 {size:>10} {size:>14}\n"
+        ));
+    }
+    Ok((200, text, "text/plain; charset=UTF-8"))
 }
 
 pub(crate) fn get_settings(index: &str, tenant: &str, state: &AppState) -> Done {

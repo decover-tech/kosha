@@ -253,6 +253,11 @@ pub struct AggDateHistogram {
     /// `1q` / `quarter`, `1y` / `year`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calendar_interval: Option<String>,
+    /// Legacy Elasticsearch `interval` alias (#706, used by Grafana 7.x ES
+    /// datasource): accepted as `calendar_interval` when it names a calendar
+    /// unit, otherwise as `fixed_interval`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<String>,
     /// Shifts the bucket boundaries, e.g. `"+6h"` for days that start at
     /// 06:00. A duration string (sign optional) or milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,22 +302,33 @@ impl AggDateHistogram {
     /// The bucketing this body describes, or a message for the 400.
     pub fn plan(&self) -> Result<DateHistogram, String> {
         let interval =
-            match (&self.fixed_interval, &self.calendar_interval) {
-                (Some(_), Some(_)) => return Err(
-                    "`date_histogram` takes one of `fixed_interval` or `calendar_interval`, not \
-                     both"
+            match (&self.fixed_interval, &self.calendar_interval, &self.interval) {
+                (Some(_), Some(_), _)
+                | (Some(_), _, Some(_))
+                | (_, Some(_), Some(_)) => return Err(
+                    "`date_histogram` takes only one of `fixed_interval`, `calendar_interval`, or `interval`"
                         .into(),
                 ),
-                (None, None) => return Err(
-                    "`date_histogram` needs `fixed_interval` (e.g. \"1h\", \"30s\", \"7d\") or \
-                     `calendar_interval` (e.g. \"1d\", \"1M\")"
+                (None, None, None) => return Err(
+                    "`date_histogram` needs `fixed_interval` (e.g. \"1h\", \"30s\", \"7d\"), \
+                     `calendar_interval` (e.g. \"1d\", \"1M\"), or `interval`"
                         .into(),
                 ),
-                (Some(fixed), None) => Interval::Fixed {
+                (Some(fixed), None, None) => Interval::Fixed {
                     width: parse_fixed_interval(fixed)?,
                     base: 0,
                 },
-                (None, Some(calendar)) => parse_calendar_interval(calendar)?,
+                (None, Some(calendar), None) => parse_calendar_interval(calendar)?,
+                (None, None, Some(legacy)) => {
+                    if let Ok(cal) = parse_calendar_interval(legacy) {
+                        cal
+                    } else {
+                        Interval::Fixed {
+                            width: parse_fixed_interval(legacy)?,
+                            base: 0,
+                        }
+                    }
+                }
             };
         let offset = match &self.offset {
             None => 0,
@@ -1020,7 +1036,20 @@ mod tests {
             serde_json::json!({"field": "t", "fixed_interval": "1h", "calendar_interval": "1h"}),
         )
         .unwrap_err();
-        assert!(err.contains("not both"), "{err}");
+        assert!(err.contains("only one of"), "{err}");
+        // Legacy `interval` alias (#706) dispatches to calendar or fixed intervals.
+        assert_eq!(
+            plan(serde_json::json!({"field": "t", "interval": "1M"}))
+                .unwrap()
+                .interval,
+            Interval::Month
+        );
+        assert_eq!(
+            plan(serde_json::json!({"field": "t", "interval": "5m"}))
+                .unwrap()
+                .interval,
+            fixed(5 * MS_PER_MINUTE, 0)
+        );
     }
 
     #[test]
