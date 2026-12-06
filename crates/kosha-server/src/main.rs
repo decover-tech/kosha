@@ -3752,6 +3752,17 @@ impl AppState {
     /// committed manifest installed; nothing is lost, since an indexer's
     /// unpublished state is a re-plannable compaction or WAL records still
     /// in the durable WAL stream.
+    ///
+    /// Unpublished state is dropped without a rebase in two more cases,
+    /// where publishing it would commit a wrong manifest:
+    /// - the namespace has no committed manifest (deleted since, or never
+    ///   committed): a publish would bootstrap the missing row and bring a
+    ///   deleted namespace back with its documents;
+    /// - the committed manifest indexed WAL records of an origin past the
+    ///   checkpoint this indexer last published, which it also applied (its
+    ///   commit failed, and another indexer took the namespace over): a
+    ///   rebase would add this indexer's copy of those records on top of
+    ///   the other's, so the committed manifest would hold them twice.
     fn indexer_follow_namespace(&self, ns: &NamespaceId) -> Result<(), KoshaError> {
         let lock = self.publication_lock(ns);
         let _guard = lock.lock().unwrap();
@@ -3762,7 +3773,14 @@ impl AppState {
         let clean = published.is_none_or(|(published, local)| published == local);
         let local = self.indexer.manifest_version(ns);
         let Some(remote) = self.hydrated_remote_manifest(ns)? else {
-            if local.is_some() && clean {
+            if !clean {
+                eprintln!(
+                    "WARN: indexer: ns={} has unpublished state but no committed manifest \
+                     (deleted, or never committed); dropping it",
+                    ns.0
+                );
+            }
+            if local.is_some() {
                 self.indexer.forget_namespace(ns);
                 self.forget_namespace_caches(ns);
             }
@@ -3772,19 +3790,26 @@ impl AppState {
             if published.is_some_and(|(published, _)| published >= remote.version) {
                 return Ok(());
             }
-            match self.rebase_write_manifest(ns, remote.clone()) {
-                Ok(_) => return Ok(()),
-                Err(KoshaError::ManifestConflict { .. }) => {
-                    eprintln!(
-                        "WARN: indexer: ns={} unpublished state cannot be rebased onto \
-                         committed version {}; dropping it and following the committed manifest",
-                        ns.0, remote.version
-                    );
-                    self.indexer.forget_namespace(ns);
-                    self.forget_namespace_caches(ns);
-                }
-                Err(error) => return Err(error),
-            }
+            let why = match self.indexer.unpublished_wal_overlap(ns, &remote) {
+                Some(origin) => format!(
+                    "indexed WAL records of origin {origin} this indexer applied but did not \
+                     publish"
+                ),
+                None => match self.rebase_write_manifest(ns, remote.clone()) {
+                    Ok(_) => return Ok(()),
+                    Err(KoshaError::ManifestConflict { .. }) => {
+                        "cannot take the unpublished state rebased onto it".to_string()
+                    }
+                    Err(error) => return Err(error),
+                },
+            };
+            eprintln!(
+                "WARN: indexer: ns={} committed version {} {why}; dropping the unpublished \
+                 state and following the committed manifest",
+                ns.0, remote.version
+            );
+            self.indexer.forget_namespace(ns);
+            self.forget_namespace_caches(ns);
         } else if local.is_some_and(|v| v >= remote.version) {
             return Ok(());
         }

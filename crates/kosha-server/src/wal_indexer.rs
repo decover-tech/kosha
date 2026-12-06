@@ -179,7 +179,7 @@ pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
         }
     }
 
-    let pending = match reader.discover_pending_cached(&checkpoints, &state.wal_discovery) {
+    let mut pending = match reader.discover_pending_cached(&checkpoints, &state.wal_discovery) {
         Ok(pending) => pending,
         Err(error) => {
             state
@@ -191,6 +191,20 @@ pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
             return report;
         }
     };
+    // A namespace whose last commit failed after its records were applied
+    // locally: the local `wal_checkpoint` above already covers them, so
+    // discovery reports nothing, yet they are not committed. Retry its
+    // publish here; an indexer pod has no idle-flush timer and following
+    // does not publish, so nothing else would until the next write.
+    let running = state.compaction.running_namespaces();
+    for ns in state.indexer.namespaces() {
+        if !running.contains(&ns)
+            && state.publication_behind(&ns)
+            && !pending.iter().any(|(pending, _)| *pending == ns)
+        {
+            pending.push((ns, 0));
+        }
+    }
     if pending.is_empty() {
         return report;
     }
@@ -308,9 +322,6 @@ fn index_one_namespace(
     // Re-read the committed manifest after taking the lease in case another
     // indexer published right before we acquired it.
     state.indexer_follow_namespace(ns)?;
-    // Ensure the namespace row exists in the control store so the first
-    // manifest CAS succeeds for a brand-new namespace written to the WAL.
-    state.ensure_namespace_registered(ns);
 
     let after = state
         .indexer
@@ -320,8 +331,19 @@ fn index_one_namespace(
 
     let (_max_lsn, records) = reader.read_namespace_tail(ns, after)?;
     if records.is_empty() {
+        // Records applied by a pass whose commit failed: the tail past the
+        // local checkpoint is empty, but they still need publishing.
+        if state.publication_behind(ns) {
+            state.publish_namespace(ns)?;
+        }
         return Ok(0);
     }
+    // Ensure the namespace row exists in the control store so the first
+    // manifest CAS succeeds for a brand-new namespace written to the WAL.
+    // Only with records to apply: a namespace deleted since its state here
+    // was dropped (`indexer_follow_namespace`) is no longer registered on
+    // this pod, and registering it would bring it back, empty.
+    state.ensure_namespace_registered(ns);
 
     // Applying the records needs the ids of the documents already in
     // segments, to delete the copies they replace or delete: the id index.
