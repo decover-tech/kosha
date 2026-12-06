@@ -57,11 +57,50 @@ use std::time::{Duration, Instant};
 use kosha_cache::Cache;
 use kosha_segment::span_cache::{self, PendingSpan};
 
-/// Most span bytes queued for writing (including the one being written).
-/// They live in memory until written. 256 MiB is about two seconds of the
-/// cache disk's 125 MiB/s, so a queued span is on disk within seconds of
-/// its fetch, and ~1% of the pod's 24 GiB live-memory watermark.
-pub const SPAN_WRITE_QUEUE_BYTES: u64 = 256 << 20;
+/// Most span bytes queued for writing (including writes in progress).
+/// They live in memory until written. 512 MiB absorbs multi-query ranged-GET
+/// bursts (e.g. `KOSHA_RANGED_GET_CONCURRENCY=256` across hundreds of segments)
+/// without dropping spans out of `posting_blob_presence`, while staying ~2% of
+/// a pod's 24 GiB live-memory watermark. Override via
+/// `KOSHA_SPAN_WRITE_QUEUE_BYTES`.
+pub const SPAN_WRITE_QUEUE_BYTES: u64 = 512 << 20;
+
+/// Default background worker threads draining [`SpanWriteQueue`]. Multiple
+/// writers keep tiny span temp-file + rename bursts ahead of ranged S3 ingest
+/// on both EBS gp3 and local NVMe. Override via `KOSHA_SPAN_WRITE_WORKERS`.
+pub const DEFAULT_SPAN_WRITE_WORKERS: usize = 4;
+
+/// Upper bound on `KOSHA_SPAN_WRITE_WORKERS`.
+pub const MAX_SPAN_WRITE_WORKERS: usize = 16;
+
+/// Parse `KOSHA_SPAN_WRITE_QUEUE_BYTES` (accepts plain bytes or `K`/`M`/`G`/`T`
+/// binary suffixes, matching `KOSHA_WARMUP_BUDGET_BYTES`), falling back to
+/// [`SPAN_WRITE_QUEUE_BYTES`].
+pub fn parse_queue_bytes(raw: Option<&str>) -> u64 {
+    crate::warm::parse_budget(raw)
+        .filter(|&b| b >= (1 << 20))
+        .unwrap_or(SPAN_WRITE_QUEUE_BYTES)
+}
+
+pub fn queue_bytes_from_env() -> u64 {
+    parse_queue_bytes(
+        std::env::var("KOSHA_SPAN_WRITE_QUEUE_BYTES")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Parse `KOSHA_SPAN_WRITE_WORKERS`, clamped to `1..=MAX_SPAN_WRITE_WORKERS`.
+pub fn parse_workers(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .map(|n| n.min(MAX_SPAN_WRITE_WORKERS))
+        .unwrap_or(DEFAULT_SPAN_WRITE_WORKERS)
+}
+
+pub fn workers_from_env() -> usize {
+    parse_workers(std::env::var("KOSHA_SPAN_WRITE_WORKERS").ok().as_deref())
+}
 
 /// Most bytes of dropped writes held in memory by the requests that fetched
 /// them (~4% of the 24 GiB watermark). Past it a span is written inline.
@@ -952,6 +991,75 @@ mod tests {
         blocked.join().unwrap();
         writes.drain(&cache);
         assert_eq!(cache.total_size(), 20);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn env_parsers_apply_defaults_and_bounds() {
+        assert_eq!(parse_queue_bytes(None), SPAN_WRITE_QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("1G")), 1 << 30);
+        assert_eq!(parse_queue_bytes(Some("256M")), 256 << 20);
+        assert_eq!(parse_queue_bytes(Some("0")), SPAN_WRITE_QUEUE_BYTES);
+        assert_eq!(parse_queue_bytes(Some("invalid")), SPAN_WRITE_QUEUE_BYTES);
+
+        assert_eq!(parse_workers(None), DEFAULT_SPAN_WRITE_WORKERS);
+        assert_eq!(parse_workers(Some("8")), 8);
+        assert_eq!(parse_workers(Some("0")), DEFAULT_SPAN_WRITE_WORKERS);
+        assert_eq!(parse_workers(Some("999")), MAX_SPAN_WRITE_WORKERS);
+    }
+
+    #[test]
+    fn parallel_workers_drain_burst_without_drops_or_miscounting() {
+        let (root, cache) = fixture("parallel-workers");
+        let cache = Arc::new(cache);
+        let writes = Arc::new(SpanWriteQueue::new(16 << 20, 16 << 20));
+        for s in 0..8 {
+            fs::create_dir_all(root.join(format!("ns/seg{s}"))).unwrap();
+        }
+        let total_spans = 160u64;
+        let span_len = 256u64;
+        for i in 0..total_spans {
+            let seg_idx = i % 8;
+            let rel = format!("ns/seg{seg_idx}");
+            let seg = root.join(&rel);
+            let start = (i / 8) * span_len;
+            let hold = writes.persist(
+                &seg,
+                &rel,
+                "postings-00.bin",
+                start,
+                vec![(i % 251) as u8; span_len as usize],
+            );
+            assert!(hold.is_none(), "queue should absorb burst without dropping");
+        }
+
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let writes = Arc::clone(&writes);
+            let cache = Arc::clone(&cache);
+            threads.push(std::thread::spawn(move || {
+                while let Some(job) = writes.pop_timeout(Duration::from_millis(50)) {
+                    writes.write(&cache, job);
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+
+        let stats = writes.stats();
+        assert_eq!(stats.queued_bytes, 0);
+        assert_eq!(stats.dropped, 0);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.written, total_spans);
+        assert_eq!(stats.written_bytes, total_spans * span_len);
+        assert_eq!(cache.total_size(), total_spans * span_len);
+        for s in 0..8 {
+            let idx = SpanIndex::load(&root.join(format!("ns/seg{s}")), "postings-00.bin");
+            for j in 0..(total_spans / 8) {
+                assert!(idx.covers(j * span_len, (j + 1) * span_len));
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

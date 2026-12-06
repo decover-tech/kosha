@@ -1,0 +1,85 @@
+# Example Karpenter v1 NodePool + EC2NodeClass for `components/pinned-pool-nvme`.
+#
+# NOT applied by Kustomize (cluster infra manages Karpenter CRDs). Adapt the
+# cluster name, IAM role, subnet/SG selectors, and instance families (`i4i`,
+# `r6id`, `c6id`) to your EKS cluster before applying.
+#
+# Sizing reference (us-east-1):
+#   - i4i.2xlarge:  8 vCPU, 64 GiB RAM, 1 x 1,875 GB local NVMe
+#   - i4i.4xlarge: 16 vCPU, 128 GiB RAM, 1 x 3,750 GB local NVMe
+#   - r6id.4xlarge: 16 vCPU, 128 GiB RAM, 1 x 950 GB local NVMe
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: kosha-query-nvme
+spec:
+  template:
+    metadata:
+      labels:
+        kosha.dev/instance-store: nvme-query
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: kosha-query-nvme
+      taints:
+        - key: dedicated
+          value: kosha-query-nvme
+          effect: NoSchedule
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: ["amd64"]
+        - key: kubernetes.io/os
+          operator: In
+          values: ["linux"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: ["on-demand"]
+        - key: karpenter.k8s.aws/instance-family
+          operator: In
+          values: ["i4i", "r6id"]
+        - key: karpenter.k8s.aws/instance-size
+          operator: In
+          values: ["2xlarge", "4xlarge"]
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 5m
+  limits:
+    cpu: "48"
+    memory: 384Gi
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: kosha-query-nvme
+spec:
+  amiSelectorTerms:
+    - alias: al2023@latest
+  role: KarpenterNodeRole-REPLACE_ME
+  subnetSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: REPLACE_CLUSTER_NAME
+  securityGroupSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: REPLACE_CLUSTER_NAME
+  instanceStorePolicy: RAID0
+  userData: |
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed; boundary="BOUNDARY"
+
+    --BOUNDARY
+    Content-Type: text/x-shellscript; charset="us-ascii"
+
+    #!/bin/bash
+    set -euxo pipefail
+    mkdir -p /var/lib/kosha-cache
+    # When instanceStorePolicy: RAID0 mounts /mnt/k8s-disks/0, bind-mount or
+    # format the NVMe RAID device at /var/lib/kosha-cache (owned by uid 10001).
+    if mountpoint -q /mnt/k8s-disks/0; then
+      mkdir -p /mnt/k8s-disks/0/kosha-cache
+      mount --bind /mnt/k8s-disks/0/kosha-cache /var/lib/kosha-cache
+    fi
+    chown -R 10001:10001 /var/lib/kosha-cache
+    --BOUNDARY--
