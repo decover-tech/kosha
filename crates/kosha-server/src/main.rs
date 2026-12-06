@@ -115,6 +115,7 @@ mod publish_lag;
 mod query_pool;
 mod registered;
 mod rerank;
+mod retention_sched;
 mod role;
 mod routes;
 #[cfg(feature = "s3")]
@@ -9347,6 +9348,7 @@ fn main() {
     #[cfg(feature = "s3")]
     state.spawn_background_durability_sweep();
     state.spawn_local_gc();
+    state.spawn_retention_scheduler();
     state.spawn_cache_evictor();
     state.spawn_deletion_purge(deletion_purge_settings);
     state.spawn_exports(export_settings);
@@ -13444,10 +13446,9 @@ fn search_post_in(
         },
         None => None,
     };
-    let first_stage = query.first_stage_query();
     // What hydration and the searcher see. The cache key below uses the
     // full request, so rerank parameters are part of it.
-    let search_query = first_stage.as_ref().unwrap_or(&query);
+    let first_stage = query.first_stage_query();
 
     // Shared, not copied: see `Indexer::manifest_shared`. A sharded
     // namespace (#207) is searched through one merged view of its shards.
@@ -13471,22 +13472,22 @@ fn search_post_in(
     let searched: &kosha_core::Manifest = &view.search;
     let tombstones = Some(&searched.tombstones);
 
-    // ── Whole-response result cache ─────────────────────────────────────
-    // Real query traffic is Zipfian in queries too; identical requests
-    // against an unchanged namespace re-pay the full scoring pass today.
-    // Keyed by (namespace, manifest_version, canonical query): a publish
-    // bumps the version and orphans stale entries, the same free
-    // invalidation the hydration-verdict and blob-presence caches use.
-    // kNN queries are cacheable too — ANN probing is deterministic for a
-    // fixed manifest — but their embedding is digested rather than
-    // inlined (see `canonical_query_for_cache`): a 1024-dim vector is
-    // ~14KB of JSON. Deletions are part of a versioned snapshot; immutable
-    // generation references also participate in cache identity.
-    // A `rank_by` decaying from `"now"` (#212) answers differently a moment
-    // later on an unchanged manifest, so it is never cached.
-    let time_dependent = query
-        .score_modifiers()
-        .is_some_and(|rank_by| rank_by.is_time_dependent());
+    // #708: inject query-time cutoff filter for segments straddling a
+    // namespace's retention policy so expired docs disappear immediately.
+    let mut query = query;
+    let retention_straddling =
+        kosha_core::apply_retention_cutoff(&mut query, searched, unix_millis() as i64);
+    let first_stage = if retention_straddling {
+        query.first_stage_query()
+    } else {
+        first_stage
+    };
+    let search_query = first_stage.as_ref().unwrap_or(&query);
+
+    let time_dependent = retention_straddling
+        || query
+            .score_modifiers()
+            .is_some_and(|rank_by| rank_by.is_time_dependent());
     // A search that included unindexed writes (#255) answers for more than
     // `manifest.version`, so it neither reads nor fills the cache.
     let cache_key = if result_cache_budget() > 0

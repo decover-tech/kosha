@@ -750,6 +750,15 @@ impl Drop for WriterSlotGuard<'_> {
     }
 }
 
+/// Result of one whole-segment retention sweep (#708).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetentionExpiryOutcome {
+    pub segments_dropped: usize,
+    pub dropped_ids: Vec<SegmentId>,
+    pub oldest_retained_ms: Option<i64>,
+    pub cutoff_ms: i64,
+}
+
 /// What [`Indexer::delete_by_query_measured`] deleted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DeleteOutcome {
@@ -3670,6 +3679,119 @@ impl Indexer {
             namespace,
             CompactOptions::tiered(self.compaction_policy.clone()),
         )
+    }
+
+    /// Drop every segment in `namespace` whose `max(field) < now_ms - max_age`
+    /// from the manifest in one version bump, with zero tombstones, zero
+    /// hydration, and zero compaction rewrites (#708).
+    ///
+    /// Dropped segments are scheduled for local GC via [`Self::retire_locally`],
+    /// and the caller's subsequent publish (`prepare_publication`) records them
+    /// in `Manifest::retired` in one atomic CAS so S3 segment GC reclaims their
+    /// objects cleanly.
+    pub fn expire_segments_by_retention(
+        &self,
+        namespace: &NamespaceId,
+        now_ms: i64,
+    ) -> Result<RetentionExpiryOutcome, KoshaError> {
+        let handle = self.ns_handle(namespace);
+        let _compact = handle.compact.lock().unwrap();
+        let _mutation = handle.mutation.lock().unwrap();
+        let mut state = handle.state.lock().unwrap();
+        if !state.known {
+            return Ok(RetentionExpiryOutcome::default());
+        }
+        let Some(policy) = state
+            .manifest
+            .schema
+            .as_ref()
+            .and_then(|s| s.retention.clone())
+        else {
+            return Ok(RetentionExpiryOutcome::default());
+        };
+        let cutoff_ms = policy.cutoff_epoch_ms(now_ms);
+        let manifest_time_field = state.manifest.effective_time_field().to_string();
+        let field = policy.effective_field(&manifest_time_field).to_string();
+
+        let mut expired: Vec<SegmentId> = Vec::new();
+        let mut oldest_retained_ms: Option<i64> = None;
+
+        for entry in &state.manifest.segments {
+            let bounds = if field == manifest_time_field {
+                entry.time_bounds
+            } else {
+                None
+            }
+            .or_else(|| {
+                state
+                    .manifest
+                    .segment_footer(&entry.segment_id)
+                    .and_then(|f| {
+                        if let Some(tb) = f.time_bounds.as_ref().filter(|tb| tb.field == field) {
+                            return Some([tb.min_ms, tb.max_ms]);
+                        }
+                        f.filter_columns.as_deref().and_then(|cols| {
+                            cols.iter().find_map(|c| {
+                                if c.name == field {
+                                    c.stats
+                                        .min_epoch_ms
+                                        .zip(c.stats.max_epoch_ms)
+                                        .map(|(a, b)| [a, b])
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                    })
+            });
+
+            if let Some([min_ms, max_ms]) = bounds {
+                if max_ms < cutoff_ms {
+                    expired.push(entry.segment_id.clone());
+                } else {
+                    oldest_retained_ms =
+                        Some(oldest_retained_ms.map_or(min_ms, |cur| cur.min(min_ms)));
+                }
+            }
+        }
+
+        if expired.is_empty() {
+            return Ok(RetentionExpiryOutcome {
+                segments_dropped: 0,
+                dropped_ids: Vec::new(),
+                oldest_retained_ms,
+                cutoff_ms,
+            });
+        }
+
+        let expired_set: HashSet<SegmentId> = expired.iter().cloned().collect();
+        state
+            .manifest
+            .segments
+            .retain(|e| !expired_set.contains(&e.segment_id));
+        state.manifest.version += 1;
+        for seg_id in &expired {
+            state.tombstones.remove(seg_id);
+            state.manifest.segment_footers.remove(seg_id);
+            state.manifest.deletion_vectors.remove(seg_id);
+        }
+        state.manifest.tombstones = state.tombstones.clone();
+        // Reset cached IdIndex lazily so expired segment IDs are forgotten.
+        state.id_index = None;
+        let version = state.manifest.version;
+        self.retire_locally(
+            &mut state,
+            namespace,
+            version,
+            expired.iter().map(|id| (id.clone(), None)).collect(),
+        );
+
+        Ok(RetentionExpiryOutcome {
+            segments_dropped: expired.len(),
+            dropped_ids: expired,
+            oldest_retained_ms,
+            cutoff_ms,
+        })
     }
 
     /// Compact a namespace under explicit options (tiered vs emergency full).

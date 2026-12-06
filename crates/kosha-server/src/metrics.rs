@@ -26,7 +26,7 @@ use prometheus_client::collector::Collector;
 use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric, MetricEncoder, NoLabelSet};
 use prometheus_client::metrics::counter::{ConstCounter, Counter};
 use prometheus_client::metrics::family::Family;
-use prometheus_client::metrics::gauge::ConstGauge;
+use prometheus_client::metrics::gauge::{ConstGauge, Gauge};
 use prometheus_client::metrics::{MetricType, TypedMetric};
 use prometheus_client::registry::Registry;
 
@@ -754,6 +754,10 @@ pub(crate) struct Metrics {
     tenant_rejections: Family<Labels, Counter>,
     tenant_rejection_reasons: [Counter; crate::tenant_limits::RejectReason::ALL.len()],
     legacy_requests: Family<Labels, Counter>,
+    /// Whole-segment retention metrics (#708).
+    retention_segments_expired: Counter,
+    retention_bytes_expired: Counter,
+    retention_oldest_retained_timestamp_ms: Gauge,
     /// The write path's series (#785).
     pub(crate) write: crate::ingest_stats::WriteMetrics,
 }
@@ -956,6 +960,25 @@ impl Metrics {
         });
         registry.register_collector(Box::new(Arc::clone(&scrape)));
 
+        let retention_segments_expired = Counter::default();
+        registry.register(
+            "kosha_retention_segments_expired",
+            "Segments dropped from manifests by whole-segment retention policies",
+            retention_segments_expired.clone(),
+        );
+        let retention_bytes_expired = Counter::default();
+        registry.register(
+            "kosha_retention_bytes_expired",
+            "Approximate segment bytes expired by whole-segment retention policies",
+            retention_bytes_expired.clone(),
+        );
+        let retention_oldest_retained_timestamp_ms = Gauge::default();
+        registry.register(
+            "kosha_retention_oldest_retained_timestamp_ms",
+            "Oldest retained segment timestamp (epoch ms) across namespaces with a retention policy",
+            retention_oldest_retained_timestamp_ms.clone(),
+        );
+
         Self {
             config,
             registry,
@@ -985,8 +1008,20 @@ impl Metrics {
             tenant_rejections,
             tenant_rejection_reasons,
             legacy_requests,
+            retention_segments_expired,
+            retention_bytes_expired,
+            retention_oldest_retained_timestamp_ms,
             write,
         }
+    }
+
+    pub(crate) fn record_retention_expiry(&self, segments: u64, bytes: u64) {
+        self.retention_segments_expired.inc_by(segments);
+        self.retention_bytes_expired.inc_by(bytes);
+    }
+
+    pub(crate) fn set_retention_oldest_timestamp_ms(&self, epoch_ms: i64) {
+        self.retention_oldest_retained_timestamp_ms.set(epoch_ms);
     }
 
     /// One request served on a legacy unversioned route (#350), so the

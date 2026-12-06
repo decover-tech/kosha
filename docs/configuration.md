@@ -1123,6 +1123,7 @@ seconds or a unit (`90s`, `5m`, `1h`).
 | `KOSHA_GC_ORPHAN_GRACE` | How old an object no manifest ever referenced must be before GC deletes it | `24h` | duration |
 | `KOSHA_LOCAL_GC_GRACE` | How long a retired segment's local files stay after the publish that dropped it (and after every search that could read them ends) | `5m` | duration |
 | `KOSHA_LOCAL_GC_INTERVAL_MS` | How often each pod reclaims retired local segments; `0` disables | `60000` | milliseconds |
+| `KOSHA_RETENTION_INTERVAL_MS` | How often whole-segment retention sweeps expire segments older than `retention.max_age` (#708); `0` disables | `60000` | milliseconds |
 
 The Kubernetes `kosha-segment-gc` CronJob uses `KOSHA_GC_INGEST_SCHEME` as the URL scheme for
 `POST /v1/admin/gc`. The base manifest sets it to `http` for plaintext ingest; the
