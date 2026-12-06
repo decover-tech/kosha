@@ -325,6 +325,8 @@ jobs:
         with:
           environment: staging
           image_tag: main
+          # Skip while a staging test run holds deploys (scripts/staging_hold.sh).
+          honor_deploy_hold: "true"
           aws_role_arn: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
           database_url: ${{ secrets.KOSHA_DATABASE_URL }}
           kosha_api_key: ${{ secrets.KOSHA_API_KEY }}
