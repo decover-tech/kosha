@@ -103,18 +103,79 @@ pub trait WalStore: Send + Sync + std::fmt::Debug {
     fn delete_meta(&self, _names: &[String]) -> Result<(), KoshaError> {
         Ok(())
     }
+    /// Whether this store writes directly to `dir` on local disk (so
+    /// `Indexer::with_wal_stores` does not attempt to migrate `dir` into itself).
+    fn is_local_dir(&self, _dir: &Path) -> bool {
+        false
+    }
 }
 
-/// WAL files in one local directory: `wal-{first_lsn:020x}.wal`, written
-/// to a temporary file, fsynced, renamed, and the directory fsynced.
+/// Default roll size (64 MiB) for append-only [`LocalWalStore`] files
+/// (`KOSHA_LOCAL_WAL_ROLL_BYTES`). Setting `0` reverts to one file per group
+/// commit (`durable_write` with temp + rename + dir fsync).
+pub const DEFAULT_LOCAL_WAL_ROLL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Parse `KOSHA_LOCAL_WAL_ROLL_BYTES` (default 64 MiB; `0` disables append-only
+/// coalescing and writes one file per group commit).
+pub fn local_wal_roll_bytes_from_env() -> u64 {
+    parse_local_wal_roll_bytes(std::env::var("KOSHA_LOCAL_WAL_ROLL_BYTES").ok().as_deref())
+}
+
+fn parse_local_wal_roll_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_LOCAL_WAL_ROLL_BYTES)
+}
+
+#[derive(Debug)]
+struct ActiveWalFile {
+    file_lsn: u64,
+    last_key: u64,
+    bytes_written: u64,
+    file: std::fs::File,
+}
+
+#[derive(Debug, Default)]
+struct AppendState {
+    active: Option<ActiveWalFile>,
+    /// Logical batch key (`first_lsn`) -> physical file key (`file_lsn`).
+    key_to_file: HashMap<u64, u64>,
+    /// Physical file key -> logical batch keys still live (not yet deleted).
+    live_keys: HashMap<u64, std::collections::HashSet<u64>>,
+}
+
+/// WAL files in one local directory: `wal-{first_lsn:020x}.wal`.
+///
+/// With `roll_bytes == 0` ([`Self::new`]), every group commit writes a
+/// separate file via [`durable_write`] (temp + fsync + rename + dir fsync).
+/// With `roll_bytes > 0` ([`Self::append_only`]), consecutive group commits
+/// append CRC32C-checked v3/v4 frames to one open `.wal` file with a single
+/// `sync_data()` per commit, rolling (with one dir fsync) every `roll_bytes`.
 #[derive(Debug, Clone)]
 pub struct LocalWalStore {
     dir: PathBuf,
+    roll_bytes: u64,
+    append: Arc<Mutex<AppendState>>,
 }
 
 impl LocalWalStore {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            roll_bytes: 0,
+            append: Arc::new(Mutex::new(AppendState::default())),
+        }
+    }
+
+    /// Append-only local WAL store: coalesces consecutive group commits into an
+    /// open `wal-{file_lsn:020x}.wal` file using `sync_data()`, rolling to a
+    /// new file once `bytes_written >= roll_bytes` (or falling back to
+    /// [`durable_write`] when `roll_bytes == 0`).
+    pub fn append_only(dir: PathBuf, roll_bytes: u64) -> Self {
+        Self {
+            dir,
+            roll_bytes,
+            append: Arc::new(Mutex::new(AppendState::default())),
+        }
     }
 
     fn path(&self, first_lsn: u64) -> PathBuf {
@@ -123,9 +184,70 @@ impl LocalWalStore {
 }
 
 impl WalStore for LocalWalStore {
+    fn is_local_dir(&self, dir: &Path) -> bool {
+        self.dir == dir
+    }
+
     fn append_batch(&self, first_lsn: u64, bytes: &[u8]) -> Result<(), KoshaError> {
+        if self.roll_bytes == 0 {
+            kosha_core::create_dir_named(&self.dir)?;
+            return durable_write(&self.path(first_lsn), bytes);
+        }
+        use std::io::Write;
+        let mut st = self.append.lock().unwrap();
+        // Sentinel keys (e.g. GATE_KEY / seal markers) always get their own file.
+        if first_lsn >= u64::MAX - 1024 {
+            st.active = None;
+            kosha_core::create_dir_named(&self.dir)?;
+            return durable_write(&self.path(first_lsn), bytes);
+        }
+        let can_append = st.active.as_ref().is_some_and(|act| {
+            first_lsn > act.last_key
+                && act.bytes_written.saturating_add(bytes.len() as u64) <= self.roll_bytes
+        });
+        if can_append {
+            let file_lsn = {
+                let act = st.active.as_mut().expect("checked above");
+                if let Err(err) = act
+                    .file
+                    .write_all(bytes)
+                    .and_then(|()| act.file.sync_data())
+                {
+                    // Drop the active handle so the next attempt rolls a clean file
+                    // instead of appending past a partial write.
+                    st.active = None;
+                    return Err(err.into());
+                }
+                act.last_key = first_lsn;
+                act.bytes_written = act.bytes_written.saturating_add(bytes.len() as u64);
+                act.file_lsn
+            };
+            st.key_to_file.insert(first_lsn, file_lsn);
+            st.live_keys.entry(file_lsn).or_default().insert(first_lsn);
+            return Ok(());
+        }
+
+        // Roll to a fresh file (one create + dir fsync per `roll_bytes`).
+        st.active = None;
         kosha_core::create_dir_named(&self.dir)?;
-        durable_write(&self.path(first_lsn), bytes)
+        let path = self.path(first_lsn);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::File::open(&self.dir)?.sync_all()?;
+        st.active = Some(ActiveWalFile {
+            file_lsn: first_lsn,
+            last_key: first_lsn,
+            bytes_written: bytes.len() as u64,
+            file,
+        });
+        st.key_to_file.insert(first_lsn, first_lsn);
+        st.live_keys.entry(first_lsn).or_default().insert(first_lsn);
+        Ok(())
     }
 
     fn list(&self) -> Result<Vec<u64>, KoshaError> {
@@ -152,12 +274,59 @@ impl WalStore for LocalWalStore {
     }
 
     fn read(&self, first_lsn: u64) -> Result<Vec<u8>, KoshaError> {
-        Ok(std::fs::read(self.path(first_lsn))?)
+        let file_lsn = if self.roll_bytes > 0 {
+            self.append
+                .lock()
+                .unwrap()
+                .key_to_file
+                .get(&first_lsn)
+                .copied()
+                .unwrap_or(first_lsn)
+        } else {
+            first_lsn
+        };
+        Ok(std::fs::read(self.path(file_lsn))?)
     }
 
     fn delete(&self, first_lsns: &[u64]) -> Result<(), KoshaError> {
+        if self.roll_bytes == 0 {
+            for lsn in first_lsns {
+                match std::fs::remove_file(self.path(*lsn)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            return Ok(());
+        }
+        let mut st = self.append.lock().unwrap();
+        let mut to_remove = Vec::new();
         for lsn in first_lsns {
-            match std::fs::remove_file(self.path(*lsn)) {
+            if let Some(file_lsn) = st.key_to_file.remove(lsn) {
+                let empty = if let Some(keys) = st.live_keys.get_mut(&file_lsn) {
+                    keys.remove(lsn);
+                    keys.is_empty()
+                } else {
+                    true
+                };
+                if empty {
+                    st.live_keys.remove(&file_lsn);
+                    if st.active.as_ref().is_some_and(|a| a.file_lsn == file_lsn) {
+                        st.active = None;
+                    }
+                    to_remove.push(file_lsn);
+                }
+            } else {
+                // Recovered file from before this process started.
+                if st.active.as_ref().is_some_and(|a| a.file_lsn == *lsn) {
+                    st.active = None;
+                }
+                to_remove.push(*lsn);
+            }
+        }
+        drop(st);
+        for file_lsn in to_remove {
+            match std::fs::remove_file(self.path(file_lsn)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -167,6 +336,12 @@ impl WalStore for LocalWalStore {
     }
 
     fn truncate_torn_tail(&self, first_lsn: u64, complete_len: usize) -> Result<(), KoshaError> {
+        if self.roll_bytes > 0 {
+            let mut st = self.append.lock().unwrap();
+            if st.active.as_ref().is_some_and(|a| a.file_lsn == first_lsn) {
+                st.active = None;
+            }
+        }
         let path = self.path(first_lsn);
         let torn = path.with_extension("torn");
         if complete_len == 0 {
@@ -189,6 +364,7 @@ impl WalStore for LocalWalStore {
     }
 
     fn write_meta(&self, name: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+        kosha_core::create_dir_named(&self.dir)?;
         durable_write(&self.dir.join(name), bytes)
     }
 }
@@ -4677,5 +4853,82 @@ mod tests {
         assert_eq!(window(64, 1024 * mib, 16 * mib), 64);
         assert_eq!(window(4, 1, 16 * mib), 1);
         assert_eq!(window(1, 64 * mib, 1), 1);
+    }
+
+    #[test]
+    fn append_only_local_wal_coalesces_rolls_recovers_and_gcs() {
+        let dir = temp_dir("append-only");
+        let store = Arc::new(LocalWalStore::append_only(dir.clone(), 4096));
+        let (wal, recovered) =
+            WalWriter::open(store.clone(), GroupCommitConfig::default()).unwrap();
+        assert!(recovered.is_empty());
+
+        let ns_a = NamespaceId("t/a".into());
+        let ns_b = NamespaceId("t/b".into());
+        let lsn1 = wal.append(&ns_a, &[doc("a1")]).unwrap();
+        let lsn2 = wal.append(&ns_b, &[doc("b1")]).unwrap();
+        let lsn3 = wal.append(&ns_a, &[doc("a2")]).unwrap();
+
+        // All three sequential commits coalesced into ONE physical file.
+        assert_eq!(wal_files(&dir).len(), 1, "expected 1 coalesced WAL file");
+
+        // Fresh recovery replays every coalesced record in order.
+        let replayed = WalWriter::recover(&dir).unwrap();
+        assert_eq!(ids(&replayed), vec!["a1", "b1", "a2"]);
+
+        // Clearing only ns_a keeps the coalesced file alive because ns_b still needs it.
+        wal.clear_through(&ns_a, lsn3).unwrap();
+        assert_eq!(
+            wal_files(&dir).len(),
+            1,
+            "ns_b still live in coalesced file"
+        );
+
+        // Clearing ns_b deletes the now-empty coalesced file.
+        wal.clear_through(&ns_b, lsn2).unwrap();
+        assert!(
+            wal_files(&dir).is_empty(),
+            "fully checkpointed file deleted"
+        );
+
+        // Rolling past roll_bytes creates multiple physical files and recovers all records.
+        // Use incompressible text so zstd-compressed WAL frames exceed the 4 KiB roll size.
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        let payload: String = (0..6000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (b'a' + (x % 26) as u8) as char
+            })
+            .collect();
+        let big = Document {
+            id: DocumentId("big".into()),
+            fields: vec![Field::text("body", payload)],
+        };
+        let lsn4 = wal.append(&ns_a, std::slice::from_ref(&big)).unwrap();
+        let lsn5 = wal.append(&ns_a, &[big]).unwrap();
+        assert!(lsn5 > lsn4 && lsn4 > lsn1);
+        assert_eq!(wal_files(&dir).len(), 2, "roll_bytes triggered second file");
+
+        // Corrupt the tail of the second file with torn bytes and verify crash recovery.
+        let files = wal_files(&dir);
+        let tail = file_path(&dir, *files.last().unwrap());
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&tail)
+                .unwrap();
+            f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
+        }
+        let (_reopened, replayed2) = WalWriter::open(
+            Arc::new(LocalWalStore::append_only(dir.clone(), 4096)),
+            GroupCommitConfig::default(),
+        )
+        .unwrap();
+        let recs: Vec<WalRecord> = replayed2.into_iter().map(|(_, r)| r).collect();
+        assert_eq!(ids(&recs), vec!["big", "big"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

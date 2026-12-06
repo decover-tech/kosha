@@ -10881,11 +10881,54 @@ pub struct TierHead<'a> {
     pub frontier: &'a [(u32, u32)],
 }
 
+/// Lazy one-shot cache that only stores `Ok` initializations: unlike a bare
+/// `OnceLock::get_or_init`, a failed open (e.g. a file not yet hydrated from
+/// S3) is never frozen permanently, while steady-state warm reads hit a single
+/// lock-free `OnceLock::get()` load.
+struct LazyLoaded<T> {
+    value: OnceLock<T>,
+    init_lock: Mutex<()>,
+}
+
+impl<T> LazyLoaded<T> {
+    fn new(v: T) -> Self {
+        let value = OnceLock::new();
+        let _ = value.set(v);
+        Self {
+            value,
+            init_lock: Mutex::new(()),
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            value: OnceLock::new(),
+            init_lock: Mutex::new(()),
+        }
+    }
+
+    fn get(&self) -> Option<&T> {
+        self.value.get()
+    }
+
+    fn get_or_try_init<E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
+        if let Some(v) = self.value.get() {
+            return Ok(v);
+        }
+        let _guard = self.init_lock.lock().unwrap();
+        if let Some(v) = self.value.get() {
+            return Ok(v);
+        }
+        let v = f()?;
+        Ok(self.value.get_or_init(|| v))
+    }
+}
+
 pub struct SegmentReader {
     segment_dir: PathBuf,
     footer: Arc<Footer>,
-    doc_store: DocStoreAccess,
-    inverted: InvertedAccess,
+    doc_store: LazyLoaded<DocStoreAccess>,
+    inverted: LazyLoaded<InvertedAccess>,
     filters: LazyFilters,
     /// The segment's vector columns (#204), empty unless opened with
     /// `load_vectors`. Each is loaded on first use.
@@ -11055,6 +11098,30 @@ impl SegmentReader {
         footer: Option<Arc<Footer>>,
         postings_account: Option<Arc<dyn PostingsMemoryAccount + Send + Sync>>,
     ) -> Result<Self, KoshaError> {
+        Self::open_with_arc_footer_lazy(
+            segment_dir,
+            load_vectors,
+            footer,
+            postings_account,
+            true,
+            true,
+        )
+    }
+
+    /// Like [`Self::open_with_arc_footer`], but lets filter-only / agg-only
+    /// queries defer opening `inverted.idx` (`load_inverted = false`) and/or
+    /// `doc_store.offsets` (`load_doc_store = false`) so cold searches never
+    /// download or parse files they do not read (#701). Subsequent queries
+    /// hitting the same cached reader load them on demand via
+    /// [`Self::ensure_inverted_loaded`] / [`Self::ensure_doc_store_loaded`].
+    pub fn open_with_arc_footer_lazy(
+        segment_dir: PathBuf,
+        load_vectors: bool,
+        footer: Option<Arc<Footer>>,
+        postings_account: Option<Arc<dyn PostingsMemoryAccount + Send + Sync>>,
+        load_inverted: bool,
+        load_doc_store: bool,
+    ) -> Result<Self, KoshaError> {
         let footer = resolve_open_footer_arc(&segment_dir, footer)?;
         let posting_spans = footer.posting_blobs_raw;
         let filters = LazyFilters {
@@ -11068,24 +11135,25 @@ impl SegmentReader {
         } else {
             Vec::new()
         };
-        let doc_store = match &footer.doc_store_compression {
-            None => match try_read_doc_index(&segment_dir, footer.doc_count) {
-                Some(index) => DocStoreAccess::Lazy {
-                    doc_store_path: segment_dir.join("doc_store.bin"),
-                    index,
-                    decoder: None,
-                },
-                None => DocStoreAccess::Eager(Self::read_doc_store_for_fallback(&segment_dir)?),
-            },
-            Some(compression) => {
-                Self::open_compressed_doc_store(&segment_dir, &footer, compression)?
-            }
+        let doc_store = if load_doc_store {
+            LazyLoaded::new(Self::open_doc_store_access(&segment_dir, &footer)?)
+        } else {
+            LazyLoaded::empty()
+        };
+        let inverted = if load_inverted {
+            LazyLoaded::new(Self::read_inverted(
+                &segment_dir,
+                postings_account.clone(),
+                posting_spans,
+            )?)
+        } else {
+            LazyLoaded::empty()
         };
         Ok(Self {
             segment_dir: segment_dir.clone(),
             footer,
             doc_store,
-            inverted: Self::read_inverted(&segment_dir, postings_account.clone(), posting_spans)?,
+            inverted,
             filters,
             vector_slots,
             vector_cache: shared_vector_cache(),
@@ -11101,6 +11169,62 @@ impl SegmentReader {
                 &LATE_INTERACTION_POSTINGS_COUNTERS,
             ),
         })
+    }
+
+    fn open_doc_store_access(
+        segment_dir: &Path,
+        footer: &Footer,
+    ) -> Result<DocStoreAccess, KoshaError> {
+        match &footer.doc_store_compression {
+            None => match try_read_doc_index(segment_dir, footer.doc_count) {
+                Some(index) => Ok(DocStoreAccess::Lazy {
+                    doc_store_path: segment_dir.join("doc_store.bin"),
+                    index,
+                    decoder: None,
+                }),
+                None => Ok(DocStoreAccess::Eager(Self::read_doc_store_for_fallback(
+                    segment_dir,
+                )?)),
+            },
+            Some(compression) => Self::open_compressed_doc_store(segment_dir, footer, compression),
+        }
+    }
+
+    fn doc_store_loaded(&self) -> Result<&DocStoreAccess, KoshaError> {
+        self.doc_store
+            .get_or_try_init(|| Self::open_doc_store_access(&self.segment_dir, &self.footer))
+    }
+
+    fn inverted_loaded(&self) -> Result<&InvertedAccess, KoshaError> {
+        self.inverted.get_or_try_init(|| {
+            Self::read_inverted(
+                &self.segment_dir,
+                self.postings_account.clone(),
+                self.footer.posting_blobs_raw,
+            )
+        })
+    }
+
+    /// Ensure `inverted.idx` (or `inverted.prefix`) has been opened on this reader.
+    pub fn ensure_inverted_loaded(&self) -> Result<(), KoshaError> {
+        self.inverted_loaded().map(|_| ())
+    }
+
+    /// Ensure `doc_store.offsets` (or `doc_store.bin`) has been opened on this reader.
+    pub fn ensure_doc_store_loaded(&self) -> Result<(), KoshaError> {
+        self.doc_store_loaded().map(|_| ())
+    }
+
+    /// Whether `inverted.idx` (or `inverted.prefix`) is already loaded in memory
+    /// on this reader (zero disk I/O).
+    pub fn is_inverted_loaded(&self) -> bool {
+        self.inverted.get().is_some()
+    }
+
+    /// Whether `doc_store.offsets` (or `doc_store.bin`) is already loaded in
+    /// memory on this reader (zero disk I/O).
+    pub fn is_doc_store_loaded(&self) -> bool {
+        self.doc_store.get().is_some()
     }
 
     /// A compressed doc store (research #388) opens only lazily: the
@@ -11179,10 +11303,10 @@ impl SegmentReader {
     /// Bytes of the compressed doc store's dictionary held resident (0 for
     /// a raw doc store).
     pub fn doc_store_dict_bytes(&self) -> usize {
-        match &self.doc_store {
-            DocStoreAccess::Lazy {
+        match self.doc_store.get() {
+            Some(DocStoreAccess::Lazy {
                 decoder: Some(d), ..
-            } => d.dict_len(),
+            }) => d.dict_len(),
             _ => 0,
         }
     }
@@ -13978,7 +14102,7 @@ impl SegmentReader {
     /// validation — order-sensitive algorithms (the WAND leapfrog join)
     /// must fall back to order-agnostic paths for those.
     pub fn has_ordered_postings(&self) -> bool {
-        !matches!(self.inverted, InvertedAccess::Eager(_))
+        !matches!(self.inverted_loaded().ok(), Some(InvertedAccess::Eager(_)))
     }
     pub fn avg_field_length(&self) -> f64 {
         self.footer.avg_field_length
@@ -13994,12 +14118,13 @@ impl SegmentReader {
     /// [`PostingsCache`]). Call once per term per query and hold the
     /// result — don't re-fetch per document.
     pub fn postings(&self, term: &str) -> Option<PostingsRef<'_>> {
-        self.inverted.postings(term)
+        self.inverted_loaded().ok()?.postings(term)
     }
 
     /// Read a term without reporting a v8 read failure on the shared reader.
     pub fn read_postings(&self, term: &str) -> Result<Option<PostingsRef<'_>>, KoshaError> {
-        if let InvertedAccess::Split(index) = &self.inverted {
+        let inverted = self.inverted_loaded()?;
+        if let InvertedAccess::Split(index) = inverted {
             if index.is_tiered() {
                 return match index.lookup_term(term) {
                     inverted_prefix::BlockLookup::Found(entry) => index
@@ -14020,7 +14145,7 @@ impl SegmentReader {
                 };
             }
         }
-        Ok(self.postings(term))
+        Ok(inverted.postings(term))
     }
 
     /// Batch read with the same per-call v8 failure semantics as `read_postings`.
@@ -14048,7 +14173,10 @@ impl SegmentReader {
         &'a self,
         terms: &'a [String],
     ) -> Vec<(&'a str, PostingsRef<'a>)> {
-        self.inverted.postings_for_terms(terms)
+        match self.inverted_loaded() {
+            Ok(inv) => inv.postings_for_terms(terms),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Postings for the BM25/WAND scoring pass: `(doc_id, tf)` only. On v5
@@ -14063,8 +14191,8 @@ impl SegmentReader {
     /// failure class — this is what makes presence caching safe against
     /// disk-cache eviction races). Inline formats never flag.
     pub fn take_blob_read_failure(&self) -> bool {
-        match &self.inverted {
-            InvertedAccess::Split(split) => split.take_blob_read_failure(),
+        match self.inverted.get() {
+            Some(InvertedAccess::Split(split)) => split.take_blob_read_failure(),
             _ => false,
         }
     }
@@ -14072,8 +14200,8 @@ impl SegmentReader {
     /// Peek at whether a blob or blocked-dictionary read failure is pending
     /// without clearing the flag (so a subsequent scoring pass still drains it).
     pub fn has_blob_read_failure(&self) -> bool {
-        match &self.inverted {
-            InvertedAccess::Split(split) => split.has_blob_read_failure(),
+        match self.inverted.get() {
+            Some(InvertedAccess::Split(split)) => split.has_blob_read_failure(),
             _ => false,
         }
     }
@@ -14081,13 +14209,13 @@ impl SegmentReader {
     /// Whether this segment's inverted index uses split posting-blob shards
     /// (v3+), answered from the already-open TOC without re-reading disk.
     pub fn is_split_inverted(&self) -> bool {
-        matches!(self.inverted, InvertedAccess::Split(_))
+        matches!(self.inverted_loaded().ok(), Some(InvertedAccess::Split(_)))
     }
 
     /// Posting-blob shard count from the already-open split TOC, or `None`
     /// for non-split segments.
     pub fn posting_blob_shard_count(&self) -> Option<usize> {
-        match &self.inverted {
+        match self.inverted_loaded().ok()? {
             InvertedAccess::Split(split) => Some(split.shard_count()),
             _ => None,
         }
@@ -14096,14 +14224,17 @@ impl SegmentReader {
     /// Whether this segment's inverted index uses the v9 blocked dictionary
     /// + sparse prefix index.
     pub fn is_blocked_inverted(&self) -> bool {
-        matches!(&self.inverted, InvertedAccess::Split(split) if split.is_blocked())
+        matches!(
+            self.inverted_loaded().ok(),
+            Some(InvertedAccess::Split(split)) if split.is_blocked()
+        )
     }
 
     /// Dictionary block byte ranges in `inverted.idx` covering `terms` from
     /// the already-open sparse prefix index (zero disk I/O), or `None` for
     /// non-blocked segments.
     pub fn dict_block_spans(&self, terms: &[String]) -> Option<Vec<DictBlockSpan>> {
-        match &self.inverted {
+        match self.inverted_loaded().ok()? {
             InvertedAccess::Split(split) => split.dict_block_spans(terms),
             _ => None,
         }
@@ -14117,7 +14248,7 @@ impl SegmentReader {
         &self,
         terms: &[String],
     ) -> Option<Result<Vec<TermSpan>, KoshaError>> {
-        match &self.inverted {
+        match self.inverted_loaded().ok()? {
             InvertedAccess::Split(split) => Some(split.term_spans(terms)),
             _ => None,
         }
@@ -14128,7 +14259,7 @@ impl SegmentReader {
     /// the term is absent. Read-only metadata for offline analysis tools
     /// (research #387); the query path does not use it.
     pub fn posting_span_len(&self, term: &str) -> Option<u64> {
-        match &self.inverted {
+        match self.inverted_loaded().ok()? {
             InvertedAccess::Split(split) => match split.lookup_term(term) {
                 inverted_prefix::BlockLookup::Found(e) => Some(e.postings_len as u64),
                 _ => None,
@@ -14141,8 +14272,8 @@ impl SegmentReader {
         &'a self,
         terms: &'a [String],
     ) -> Vec<(&'a str, ScoringPostingsRef<'a>)> {
-        let blocked = match &self.inverted {
-            InvertedAccess::Split(split) if !split.is_tiered() => {
+        let blocked = match self.inverted_loaded().ok() {
+            Some(InvertedAccess::Split(split)) if !split.is_tiered() => {
                 split.scoring_postings_for_terms(terms)
             }
             _ => None,
@@ -14174,12 +14305,15 @@ impl SegmentReader {
     }
 
     pub fn is_tiered(&self) -> bool {
-        matches!(&self.inverted, InvertedAccess::Split(index) if index.is_tiered())
+        matches!(
+            self.inverted.get(),
+            Some(InvertedAccess::Split(index)) if index.is_tiered()
+        )
     }
 
     /// The head plus full document frequency and the tail's (dl, tf) frontier.
     pub fn tier_head(&self, term: &str) -> Result<Option<TierHead<'_>>, KoshaError> {
-        let InvertedAccess::Split(index) = &self.inverted else {
+        let InvertedAccess::Split(index) = self.inverted_loaded()? else {
             return Ok(None);
         };
         let (Some(terms), Some(i)) = (index.monolithic_tier_terms(), index.monolithic_find(term))
@@ -14219,7 +14353,8 @@ impl SegmentReader {
         terms: impl IntoIterator<Item = &'a str>,
         fetch: Option<VectorSpanFetch<'_>>,
     ) -> span_cache::SpanHolds {
-        let (InvertedAccess::Split(index), Some(fetch)) = (&self.inverted, fetch) else {
+        let (Ok(InvertedAccess::Split(index)), Some(fetch)) = (self.inverted_loaded(), fetch)
+        else {
             return span_cache::SpanHolds::new();
         };
         let Some(metadata) = index.monolithic_tier_terms() else {
@@ -14251,7 +14386,7 @@ impl SegmentReader {
     /// `None` when a TOC-present term's posting blob could not be read —
     /// a partial answer would silently understate `df`.
     pub fn doc_frequencies(&self, terms: &[String]) -> Option<Vec<(String, u32)>> {
-        if let InvertedAccess::Split(index) = &self.inverted {
+        if let Ok(InvertedAccess::Split(index)) = self.inverted_loaded() {
             if let Some(tier) = index.monolithic_tier_terms() {
                 return Some(
                     terms
@@ -14283,7 +14418,7 @@ impl SegmentReader {
     /// touching its full field content on disk. This is all BM25 scoring
     /// and default/`_id` sorting ever need — see `DocMetaRef`.
     pub fn doc_meta(&self, doc_seq: u32) -> Option<DocMetaRef<'_>> {
-        match &self.doc_store {
+        match self.doc_store_loaded().ok()? {
             DocStoreAccess::Eager(records) => records.get(doc_seq as usize).map(|r| DocMetaRef {
                 doc_id: &r.doc_id.0,
                 doc_seq: r.doc_seq,
@@ -14355,7 +14490,7 @@ impl SegmentReader {
         doc_seq: u32,
         spans: &mut Option<span_cache::SpanIndex>,
     ) -> Result<Option<DocRecord>, KoshaError> {
-        match &self.doc_store {
+        match self.doc_store_loaded()? {
             DocStoreAccess::Eager(records) => Ok(records.get(doc_seq as usize).cloned()),
             DocStoreAccess::Lazy {
                 doc_store_path,
@@ -14396,7 +14531,7 @@ impl SegmentReader {
     /// what lets a remote store serve one document with a ranged read of
     /// `length` bytes instead of shipping the whole doc store.
     pub fn doc_span(&self, doc_seq: u32) -> Option<(u64, u32)> {
-        match &self.doc_store {
+        match self.doc_store_loaded().ok()? {
             DocStoreAccess::Eager(_) => None,
             DocStoreAccess::Lazy { index, .. } => {
                 let entry = index.entries.get(doc_seq as usize)?;
@@ -14417,13 +14552,13 @@ impl SegmentReader {
         {
             return false;
         }
-        match &self.doc_store {
-            DocStoreAccess::Eager(_) => true,
-            DocStoreAccess::Lazy {
+        match self.doc_store_loaded().ok() {
+            Some(DocStoreAccess::Eager(_)) => true,
+            Some(DocStoreAccess::Lazy {
                 doc_store_path,
                 index,
                 ..
-            } => {
+            }) => {
                 // Existence alone is not enough: an interrupted hydration
                 // write can leave a zero-byte or truncated `doc_store.bin`
                 // on disk, and treating it as present makes every
@@ -14436,6 +14571,7 @@ impl SegmentReader {
                     .map(|m| m.len() >= expected && m.len() > 0)
                     .unwrap_or(false)
             }
+            None => false,
         }
     }
 
@@ -14455,7 +14591,10 @@ impl SegmentReader {
     /// see [`Self::page_reads_doc_vectors`]) only the record must be local.
     pub fn page_doc_is_local(&self, doc_seq: u32, vectors: bool, spans: &mut PageSpans) -> bool {
         let vectors = vectors && self.footer.doc_vectors;
-        let DocStoreAccess::Lazy { index, .. } = &self.doc_store else {
+        let Ok(doc_store) = self.doc_store_loaded() else {
+            return false;
+        };
+        let DocStoreAccess::Lazy { index, .. } = doc_store else {
             // Eager record: local; its vectors only with the whole sidecar.
             return !vectors || self.has_local_doc_store();
         };
@@ -14496,7 +14635,7 @@ impl SegmentReader {
     /// Length `doc_store.bin` has when complete, from the offsets sidecar;
     /// `None` for `Eager` (legacy) segments.
     pub fn doc_store_len(&self) -> Option<u64> {
-        match &self.doc_store {
+        match self.doc_store_loaded().ok()? {
             DocStoreAccess::Eager(_) => None,
             DocStoreAccess::Lazy { index, .. } => Some(index.complete_len()),
         }
@@ -14545,7 +14684,7 @@ impl SegmentReader {
                 self.segment_dir
             )));
         }
-        let decoder = match &self.doc_store {
+        let decoder = match self.doc_store_loaded()? {
             DocStoreAccess::Lazy { decoder, .. } => decoder.as_deref(),
             DocStoreAccess::Eager(_) => None,
         };
@@ -14619,13 +14758,17 @@ impl SegmentReader {
     }
 
     pub fn contains_term(&self, term: &str) -> bool {
-        self.inverted.contains_term(term)
+        self.inverted_loaded()
+            .is_ok_and(|inv| inv.contains_term(term))
     }
 
     /// The whole term table, sorted, read in place (no copy for v2+
     /// segments). See [`TermDictionary`].
     pub fn term_dictionary(&self) -> TermDictionary<'_> {
-        TermDictionary(match &self.inverted {
+        let Ok(inv) = self.inverted_loaded() else {
+            return TermDictionary(TermDictionaryInner::Sorted(Vec::new()));
+        };
+        TermDictionary(match inv {
             InvertedAccess::Lazy(lazy) => TermDictionaryInner::Lazy(lazy),
             InvertedAccess::Split(split) => match &split.toc {
                 SplitToc::Monolithic { .. } => TermDictionaryInner::Split(split),
@@ -14639,7 +14782,7 @@ impl SegmentReader {
                     }
                 },
             },
-            InvertedAccess::Eager(_) => TermDictionaryInner::Sorted(self.inverted.all_terms()),
+            InvertedAccess::Eager(_) => TermDictionaryInner::Sorted(inv.all_terms()),
         })
     }
 
@@ -14647,7 +14790,10 @@ impl SegmentReader {
     /// are left out). Zero-copy for v2 segments (borrows the term pool);
     /// allocates only the pointer Vec.
     pub fn all_terms(&self) -> Vec<&str> {
-        let mut terms = self.inverted.all_terms();
+        let Ok(inv) = self.inverted_loaded() else {
+            return Vec::new();
+        };
+        let mut terms = inv.all_terms();
         terms.retain(|t| !kosha_core::fields::is_field_key(t));
         terms
     }
@@ -14672,7 +14818,7 @@ impl SegmentReader {
         }
         let mut lengths = vec![0u32; self.doc_count() as usize];
         let norms_key = kosha_core::fields::field_norms_key(field);
-        let used_blocked = match &self.inverted {
+        let used_blocked = match self.inverted_loaded()? {
             InvertedAccess::Split(split) => {
                 split.for_each_scoring_posting(&norms_key, |doc_id, tf| {
                     if let Some(slot) = lengths.get_mut(doc_id as usize) {
@@ -16039,7 +16185,7 @@ mod tests {
 
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(
-            matches!(r.inverted, InvertedAccess::Split(_)),
+            matches!(r.inverted.get(), Some(InvertedAccess::Split(_))),
             "split v4 file must open on the split lazy path"
         );
         for (term, postings) in &expected {
@@ -16071,7 +16217,7 @@ mod tests {
 
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(
-            matches!(r.inverted, InvertedAccess::Split(_)),
+            matches!(r.inverted.get(), Some(InvertedAccess::Split(_))),
             "v3 split file must still open on the split path"
         );
         for (term, postings) in &expected {
@@ -16117,7 +16263,7 @@ mod tests {
 
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(
-            matches!(r.inverted, InvertedAccess::Lazy(_)),
+            matches!(r.inverted.get(), Some(InvertedAccess::Lazy(_))),
             "inline v2 file must still open on the lazy fallback path"
         );
         for (term, postings) in &expected {
@@ -16158,7 +16304,7 @@ mod tests {
 
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(
-            matches!(r.inverted, InvertedAccess::Split(_)),
+            matches!(r.inverted.get(), Some(InvertedAccess::Split(_))),
             "compressed TOC must unwrap onto the split path"
         );
         for (term, postings) in &expected {
@@ -16423,7 +16569,7 @@ mod tests {
 
         let r = SegmentReader::open(dir.clone()).unwrap();
         assert!(
-            matches!(r.inverted, InvertedAccess::Eager(_)),
+            matches!(r.inverted.get(), Some(InvertedAccess::Eager(_))),
             "v1 file must open on the eager fallback path"
         );
         assert!(
@@ -16728,7 +16874,10 @@ mod tests {
         w.finalize(Bm25Params::default()).unwrap();
 
         let r = SegmentReader::open_with_options(dir.clone(), false).unwrap();
-        assert!(matches!(r.doc_store, DocStoreAccess::Lazy { .. }));
+        assert!(matches!(
+            r.doc_store.get(),
+            Some(DocStoreAccess::Lazy { .. })
+        ));
         for i in 0..50u32 {
             let meta = r.doc_meta(i).unwrap();
             assert_eq!(
@@ -16801,7 +16950,10 @@ mod tests {
         w.finalize(Bm25Params::default()).unwrap();
 
         let r = SegmentReader::open_with_options(dir.clone(), false).unwrap();
-        assert!(matches!(r.doc_store, DocStoreAccess::Lazy { .. }));
+        assert!(matches!(
+            r.doc_store.get(),
+            Some(DocStoreAccess::Lazy { .. })
+        ));
         assert!(r.has_local_doc_store());
 
         let store = fs::read(dir.join("doc_store.bin")).unwrap();
@@ -16845,7 +16997,10 @@ mod tests {
         fs::write(dir.join("doc_store.bin"), &store).unwrap();
         fs::remove_file(dir.join("doc_store.offsets")).unwrap();
         let legacy = SegmentReader::open_with_options(dir.clone(), false).unwrap();
-        assert!(matches!(legacy.doc_store, DocStoreAccess::Eager(_)));
+        assert!(matches!(
+            legacy.doc_store.get(),
+            Some(DocStoreAccess::Eager(_))
+        ));
         assert!(legacy.doc_span(0).is_none());
         assert!(legacy.has_local_doc_store());
 
@@ -17570,7 +17725,10 @@ mod tests {
             3,
             "uses the segment's own footer"
         );
-        assert!(matches!(reader.doc_store, DocStoreAccess::Lazy { .. }));
+        assert!(matches!(
+            reader.doc_store.get(),
+            Some(DocStoreAccess::Lazy { .. })
+        ));
 
         // Without footer.json there is nothing to reconcile against: the
         // sidecar is rejected, and the eager fallback names what is missing
@@ -17605,7 +17763,7 @@ mod tests {
             SegmentReader::open_with_footer_options(dir.clone(), false, Some(footer.clone()), None)
                 .unwrap();
         assert!(
-            matches!(reader.doc_store, DocStoreAccess::Eager(_)),
+            matches!(reader.doc_store.get(), Some(DocStoreAccess::Eager(_))),
             "doc_store.bin is local, so the eager fallback works"
         );
 
@@ -18548,7 +18706,7 @@ mod bounded_build_tests {
         ));
         let reader = SegmentReader::open(dir.clone()).unwrap();
         assert_eq!(reader.postings("test").unwrap().len(), 1);
-        let InvertedAccess::Split(index) = &reader.inverted else {
+        let Some(InvertedAccess::Split(index)) = reader.inverted.get() else {
             panic!("expected a split reader");
         };
         let terms = index.monolithic_tier_terms().unwrap();
@@ -19076,8 +19234,8 @@ mod bounded_build_tests {
                 stats.shard_logical_bytes
             );
             let merged = SegmentReader::open(dst.clone()).unwrap();
-            let terms = reader.inverted.all_terms();
-            assert_eq!(terms, merged.inverted.all_terms());
+            let terms = reader.inverted_loaded().unwrap().all_terms();
+            assert_eq!(terms, merged.inverted_loaded().unwrap().all_terms());
             let norms = kosha_core::fields::field_norms_key("body");
             assert!(terms.contains(&norms.as_str()));
             assert!(merged

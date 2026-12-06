@@ -3208,6 +3208,162 @@ pub fn query_reads_vector_columns(query: &SearchQuery) -> bool {
     leg_reads_vector_columns(&query.knn)
 }
 
+fn is_filter_only_query(query: &SearchQuery) -> bool {
+    query.filter.is_some()
+        && query.query_text.trim().is_empty()
+        && query.wildcard.is_none()
+        && query.fuzzy.is_none()
+        && query.match_phrase.is_none()
+        && query.rank_by.is_none()
+        && query.knn.is_none()
+        && query.sparse_knn.is_none()
+}
+
+fn filter_clause_reads_inverted(clause: &FilterClause) -> bool {
+    match clause {
+        FilterClause::ContainsTokens { .. }
+        | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Spans { .. } => true,
+        FilterClause::Bool { bool } => bool
+            .must
+            .iter()
+            .chain(&bool.should)
+            .chain(&bool.must_not)
+            .any(filter_clause_reads_inverted),
+        FilterClause::Nested { nested } => filter_clause_reads_inverted(&nested.query),
+        FilterClause::Term { .. }
+        | FilterClause::Terms { .. }
+        | FilterClause::Range { .. }
+        | FilterClause::MatchAll { .. }
+        | FilterClause::Ids { .. }
+        | FilterClause::Exists { .. }
+        | FilterClause::Prefix { .. }
+        | FilterClause::Glob { .. }
+        | FilterClause::Regex { .. }
+        | FilterClause::GeoDistance { .. } => false,
+    }
+}
+
+fn filter_clause_reads_doc_offsets(clause: &FilterClause) -> bool {
+    match clause {
+        FilterClause::Ids { .. } => true,
+        FilterClause::Bool { bool } => bool
+            .must
+            .iter()
+            .chain(&bool.should)
+            .chain(&bool.must_not)
+            .any(filter_clause_reads_doc_offsets),
+        FilterClause::Nested { nested } => filter_clause_reads_doc_offsets(&nested.query),
+        FilterClause::Term { .. }
+        | FilterClause::Terms { .. }
+        | FilterClause::Range { .. }
+        | FilterClause::MatchAll { .. }
+        | FilterClause::Exists { .. }
+        | FilterClause::Prefix { .. }
+        | FilterClause::Glob { .. }
+        | FilterClause::Regex { .. }
+        | FilterClause::GeoDistance { .. }
+        | FilterClause::ContainsTokens { .. }
+        | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Spans { .. } => false,
+    }
+}
+
+fn agg_reads_inverted(agg: &Aggregation) -> bool {
+    let own = match agg {
+        Aggregation::Filters { filters, .. } => match &filters.filters {
+            kosha_core::AggFiltersSpec::Keyed(map) => {
+                map.values().any(filter_clause_reads_inverted)
+            }
+            kosha_core::AggFiltersSpec::Anonymous(list) => {
+                list.iter().any(filter_clause_reads_inverted)
+            }
+        },
+        _ => false,
+    };
+    own || agg
+        .sub_aggregations()
+        .is_some_and(|subs| subs.values().any(agg_reads_inverted))
+}
+
+fn agg_reads_doc_offsets(agg: &Aggregation) -> bool {
+    let own = match agg {
+        Aggregation::Filters { filters, .. } => match &filters.filters {
+            kosha_core::AggFiltersSpec::Keyed(map) => {
+                map.values().any(filter_clause_reads_doc_offsets)
+            }
+            kosha_core::AggFiltersSpec::Anonymous(list) => {
+                list.iter().any(filter_clause_reads_doc_offsets)
+            }
+        },
+        _ => false,
+    };
+    own || agg
+        .sub_aggregations()
+        .is_some_and(|subs| subs.values().any(agg_reads_doc_offsets))
+}
+
+/// Whether `query` needs each segment's `inverted.idx` / `inverted.prefix`
+/// loaded. Filter- and aggregation-only queries (e.g. `range(@timestamp)` +
+/// `date_histogram` / `terms` / `percentiles`, or sorted filter-only scans)
+/// answer solely from columnar filters and never touch the inverted index (#701).
+pub fn query_reads_inverted(query: &SearchQuery) -> bool {
+    if !is_filter_only_query(query) {
+        return true;
+    }
+    query
+        .filter
+        .as_ref()
+        .is_some_and(filter_clause_reads_inverted)
+        || query.aggs.values().any(agg_reads_inverted)
+}
+
+/// Whether `query` needs each segment's `doc_store.offsets` / `doc_store.bin`
+/// loaded for scoring. Filter- and aggregation-only queries with `from +
+/// max_results == 0` (and no `ids` filter) never read `doc_meta` (#701).
+pub fn query_reads_doc_offsets(query: &SearchQuery) -> bool {
+    if !is_filter_only_query(query) {
+        return true;
+    }
+    query.from.saturating_add(query.max_results) > 0
+        || query_reads_inverted(query)
+        || query
+            .filter
+            .as_ref()
+            .is_some_and(filter_clause_reads_doc_offsets)
+        || query.aggs.values().any(agg_reads_doc_offsets)
+}
+
+/// `Some((sort_field, descending, k))` when `query` is a filter-only top-`k`
+/// query whose leading sort is a single columnar field where missing values
+/// sort last (so any segment whose column bound is strictly worse than the
+/// global `k`-th matching value can be pruned to count-only without reading
+/// `doc_store.offsets` or scanning its sort column).
+pub fn filter_only_column_sort_k(query: &SearchQuery) -> Option<(&str, bool, usize)> {
+    if !is_filter_only_query(query)
+        || query_reads_inverted(query)
+        || query
+            .filter
+            .as_ref()
+            .is_some_and(filter_clause_reads_doc_offsets)
+        || query.collapse.is_some()
+        || query.limit_per.is_some()
+        || query.search_after.as_ref().is_some_and(|a| !a.is_empty())
+    {
+        return None;
+    }
+    let k = query.from.saturating_add(query.max_results);
+    if k == 0 {
+        return None;
+    }
+    let (sort_field, descending, missing_first) = leading_column_order(&query.sort)?;
+    let missing_sorts_first = missing_first.unwrap_or(!descending);
+    if missing_sorts_first {
+        return None;
+    }
+    Some((sort_field, descending, k))
+}
+
 fn leg_reads_vector_columns(knn: &Option<kosha_core::KnnQuery>) -> bool {
     knn.as_ref().is_some_and(|knn| !knn.is_late_interaction())
 }
@@ -5504,8 +5660,44 @@ impl Searcher {
         permit: Option<&AdmissionPermit>,
         stats: Option<&OpenStatsCollector>,
     ) -> Result<Arc<TrackedSegment>, KoshaError> {
+        self.open_segment_lazy(
+            namespace,
+            segment_id,
+            seg_dir,
+            load_vectors,
+            true,
+            true,
+            footer,
+            permit,
+            stats,
+        )
+    }
+
+    /// Like [`Self::open_segment`], allowing filter/agg-only queries (#701) to
+    /// skip opening `inverted.idx` and/or `doc_store.offsets` when not needed.
+    /// On a cache hit where a later query requires a previously skipped file,
+    /// that file is loaded on demand into the same cached [`SegmentReader`].
+    #[allow(clippy::too_many_arguments)]
+    fn open_segment_lazy(
+        &self,
+        namespace: &str,
+        segment_id: &str,
+        seg_dir: PathBuf,
+        load_vectors: bool,
+        load_inverted: bool,
+        load_doc_store: bool,
+        footer: Option<Arc<kosha_core::Footer>>,
+        permit: Option<&AdmissionPermit>,
+        stats: Option<&OpenStatsCollector>,
+    ) -> Result<Arc<TrackedSegment>, KoshaError> {
         let key = (namespace.to_string(), segment_id.to_string(), load_vectors);
         if let Some(cached) = self.segment_cache.get(&key) {
+            if load_inverted {
+                cached.ensure_inverted_loaded()?;
+            }
+            if load_doc_store {
+                cached.ensure_doc_store_loaded()?;
+            }
             if let Some(stats) = stats {
                 stats.cached.fetch_add(1, Ordering::Relaxed);
             }
@@ -5527,11 +5719,13 @@ impl Searcher {
                 ledger: Arc::clone(&self.ledger),
                 tenant: tenant.to_string(),
             });
-        let reader = SegmentReader::open_with_arc_footer(
+        let reader = SegmentReader::open_with_arc_footer_lazy(
             seg_dir,
             load_vectors,
             footer,
             Some(postings_account),
+            load_inverted,
+            load_doc_store,
         )?;
         let tracked = Arc::new(TrackedSegment::new(
             reader,
@@ -5594,10 +5788,19 @@ impl Searcher {
             })
     }
 
+    fn cached_inverted_segment(
+        &self,
+        namespace: &str,
+        segment_id: &str,
+    ) -> Option<Arc<TrackedSegment>> {
+        self.cached_segment(namespace, segment_id)
+            .filter(|seg| seg.is_inverted_loaded())
+    }
+
     /// Whether an already-open cached segment uses split posting-blob shards,
     /// avoiding a disk read / zstd header decode on warm pods.
     pub fn cached_is_split_inverted(&self, namespace: &str, segment_id: &str) -> Option<bool> {
-        self.cached_segment(namespace, segment_id)
+        self.cached_inverted_segment(namespace, segment_id)
             .map(|seg| seg.is_split_inverted())
     }
 
@@ -5608,14 +5811,14 @@ impl Searcher {
         namespace: &str,
         segment_id: &str,
     ) -> Option<Option<usize>> {
-        self.cached_segment(namespace, segment_id)
+        self.cached_inverted_segment(namespace, segment_id)
             .map(|seg| seg.posting_blob_shard_count())
     }
 
     /// Whether an already-open cached segment uses the v9 blocked dictionary
     /// + sparse prefix index. `None` on segment-cache miss.
     pub fn cached_is_blocked_inverted(&self, namespace: &str, segment_id: &str) -> Option<bool> {
-        self.cached_segment(namespace, segment_id)
+        self.cached_inverted_segment(namespace, segment_id)
             .map(|seg| seg.is_blocked_inverted())
     }
 
@@ -5628,7 +5831,7 @@ impl Searcher {
         segment_id: &str,
         terms: &[String],
     ) -> Option<Option<Vec<kosha_segment::DictBlockSpan>>> {
-        self.cached_segment(namespace, segment_id)
+        self.cached_inverted_segment(namespace, segment_id)
             .map(|seg| seg.dict_block_spans(terms))
     }
 
@@ -5653,7 +5856,7 @@ impl Searcher {
         segment_id: &str,
         terms: &[String],
     ) -> Option<Option<Result<Vec<kosha_segment::TermSpan>, KoshaError>>> {
-        self.cached_segment(namespace, segment_id)
+        self.cached_inverted_segment(namespace, segment_id)
             .map(|seg| seg.posting_term_spans(terms))
     }
 
@@ -7211,6 +7414,11 @@ impl Searcher {
         // The namespace-wide block-max WAND floor and this segment's score
         // ceiling (issue #248); `None` prunes against the local floor only.
         shared_wand: Option<SharedWand<'_>>,
+        // When `true`, another segment already supplied `from + max_results`
+        // strictly better hits on the leading columnar sort key, so this
+        // segment only contributes its exact `total_hits` count (and
+        // aggregations) and needs neither `doc_store.offsets` nor sort scans.
+        count_only_segment: bool,
     ) -> Result<Option<SegmentOutput>, KoshaError> {
         let mut manifest_footer = manifest.segment_footer_arc(&entry.segment_id);
         let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
@@ -7266,11 +7474,17 @@ impl Searcher {
         // scaling with embedding volume/segment count. Neither does a
         // late-interaction kNN (#205): it reads the multivec files, which
         // need no vector columns (see `query_reads_vector_columns`).
-        let reader = self.open_segment(
+        // Filter/agg-only queries (#701) likewise skip `inverted.idx` and (for
+        // zero-hit or count-only sorted segments) `doc_store.offsets`.
+        let need_inverted = query_reads_inverted(query);
+        let need_doc_store = !count_only_segment && query_reads_doc_offsets(query);
+        let reader = self.open_segment_lazy(
             &namespace.0,
             &entry.segment_id.0,
             seg_dir,
             query_reads_vector_columns(query),
+            need_inverted,
+            need_doc_store,
             manifest_footer,
             Some(permit),
             Some(open_stats),
@@ -7386,13 +7600,14 @@ impl Searcher {
         // non-neighbours.
         let has_only_filter =
             !has_query && query.filter.is_some() && rrf.is_none() && query.knn.is_none();
-        // A filter-only request for no hits (`size: 0`), with no kNN leg
-        // and nothing to aggregate, needs only the number of passing
-        // documents, not each of them materialized as a candidate.
-        let count_only_filter = has_only_filter
-            && query.knn.is_none()
-            && query.aggs.is_empty()
-            && query.from.saturating_add(query.max_results) == 0;
+        // A filter-only request for no hits (`size: 0`), or a segment already
+        // proven strictly worse than the global top-`k` on the primary
+        // columnar sort key (`count_only_segment`), never needs per-document
+        // BM25 scores or `doc_meta` lookups: it only needs the exact match
+        // count (and, when `aggs` is non-empty, the sorted matching doc_seqs
+        // straight from `filter_set`).
+        let filter_only_no_hits = has_only_filter
+            && (count_only_segment || query.from.saturating_add(query.max_results) == 0);
         let mut filter_only_count: Option<usize> = None;
 
         // Per-segment hits keyed by doc_seq for O(1) kNN hybrid merge.
@@ -8727,11 +8942,55 @@ impl Searcher {
             let set = filter_set
                 .as_ref()
                 .expect("a filter-only query has a filter set");
-            if count_only_filter {
+            let effective_k_pre = query.collect_depth();
+            let has_cursor_pre = query.search_after.as_ref().is_some_and(|a| !a.is_empty());
+            let group_cap_pre = GroupCap::for_query(query, sort_value_fields);
+            let col_topk = if !filter_only_no_hits
+                && columnar_filters
+                && query.rank_by.is_none()
+                && !has_cursor_pre
+                && group_cap_pre.is_none()
+                && effective_k_pre > 0
+            {
+                if let Some((sort_field, descending, missing_first)) =
+                    leading_column_order(&query.sort)
+                {
+                    select_filter_only_column_topk(
+                        &reader,
+                        set,
+                        sort_field,
+                        descending,
+                        missing_first,
+                        effective_k_pre,
+                    )?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if filter_only_no_hits {
                 // Nothing will be returned or ranked from this segment's
-                // hits, so only their number is needed.
-                // Deleted documents are already out of the set.
+                // hits, so only their number (and aggregations, if any, read
+                // directly from `filter_set`) is needed. Deleted documents
+                // are already out of `filter_set`.
                 filter_only_count = Some(set.count());
+            } else if let Some(selected) = col_topk {
+                // Bounded per-segment top-k (including all boundary ties) from
+                // the primary columnar sort field: avoids allocating millions
+                // of `DocScores`, `SortValue`, and `HitCandidate` entries on
+                // multi-day log scans (#701).
+                filter_only_count = Some(set.count());
+                for doc_seq in selected {
+                    if let Some(meta) = reader.doc_meta(doc_seq) {
+                        let score = scorer.score_term(
+                            1,
+                            scorer.match_all_doc_frequency(),
+                            meta.field_length,
+                        );
+                        seg_hits.insert(doc_seq, score);
+                    }
+                }
             } else {
                 for doc_seq in set.iter() {
                     if !accept(doc_seq) {
@@ -9213,8 +9472,19 @@ impl Searcher {
         let aggs = if !aggregate_in_segment {
             HashMap::new()
         } else {
-            let mut wanted: Vec<u32> = seg_hits.keys().copied().collect();
-            wanted.sort_unstable();
+            let wanted: Vec<u32> = if filter_only_count.is_some() {
+                // `filter_set` already yields matching, non-deleted doc_seqs
+                // in ascending order — skip `seg_hits` extraction & sorting.
+                filter_set
+                    .as_ref()
+                    .expect("filter_only_count requires filter_set")
+                    .iter()
+                    .collect()
+            } else {
+                let mut w: Vec<u32> = seg_hits.keys().copied().collect();
+                w.sort_unstable();
+                w
+            };
             let src = if columnar_filters {
                 AggSource::Columns(&reader)
             } else {
@@ -9667,7 +9937,7 @@ impl Searcher {
         >,
     ) -> Result<SearchResult, KoshaError> {
         self.search_inner(
-            namespace, manifest, query, tombstones, None, None, None, None,
+            namespace, manifest, query, tombstones, None, None, None, None, None,
         )
         .map(|(result, _stats)| result)
     }
@@ -9694,6 +9964,7 @@ impl Searcher {
             None,
             None,
             None,
+            None,
             Some(&mut aggs),
         )?;
         Ok((result, aggs))
@@ -9712,7 +9983,7 @@ impl Searcher {
         >,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
         self.search_inner(
-            namespace, manifest, query, tombstones, None, None, None, None,
+            namespace, manifest, query, tombstones, None, None, None, None, None,
         )
     }
 
@@ -9740,7 +10011,7 @@ impl Searcher {
         hydrator: DocStoreHydrator<'_>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
         self.search_inner(
-            namespace, manifest, query, tombstones, hydrator, None, None, None,
+            namespace, manifest, query, tombstones, hydrator, None, None, None, None,
         )
     }
 
@@ -9791,7 +10062,7 @@ impl Searcher {
         vector_fetch: Option<VectorSpanFetch<'_>>,
         pruned: Option<&KnnPrunedSegments>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
-        self.search_inner(
+        self.search_with_hydrators_and_plan(
             namespace,
             manifest,
             query,
@@ -9801,6 +10072,225 @@ impl Searcher {
             pruned,
             None,
         )
+    }
+
+    /// Like [`Searcher::search_with_hydrators_and_pruning`], additionally
+    /// reusing `count_only_segments` computed during hydration (#701) so
+    /// segments strictly worse than the global top-`k` on the primary columnar
+    /// sort key skip `doc_store.offsets` and sort-column scans.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_hydrators_and_plan(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<
+            &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
+        >,
+        hydrator: DocStoreHydrator<'_>,
+        vector_fetch: Option<VectorSpanFetch<'_>>,
+        pruned: Option<&KnnPrunedSegments>,
+        count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
+    ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
+        self.search_inner(
+            namespace,
+            manifest,
+            query,
+            tombstones,
+            hydrator,
+            vector_fetch,
+            pruned,
+            count_only_segments,
+            None,
+        )
+    }
+
+    /// Identify segments that cannot contribute any top-`k` hit (or boundary
+    /// tie) to a filter-only query sorted by a bounded columnar field (#701).
+    ///
+    /// Walks segments best-bound-first using only their footers and filter
+    /// columns (never opening `inverted.idx` or `doc_store.offsets`). Once `k`
+    /// live matching documents establish a cutoff value, every remaining
+    /// bounded segment whose best possible value is strictly worse than the
+    /// cutoff is returned in the `count_only` set. The caller can skip
+    /// hydrating `doc_store.offsets` for those segments and pass the set to
+    /// [`Searcher::search_with_hydrators_and_plan`] so they still contribute
+    /// exact `total_hits` and aggregations.
+    pub fn column_sort_count_only_segments<F>(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: &HashMap<kosha_core::SegmentId, HashSet<u32>>,
+        footer_for: F,
+    ) -> HashSet<kosha_core::SegmentId>
+    where
+        F: FnMut(&ManifestEntry) -> Option<Arc<kosha_core::Footer>>,
+    {
+        self.column_sort_count_only_segments_inner(
+            namespace, manifest, query, tombstones, footer_for, None, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn column_sort_count_only_segments_inner<F>(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: &HashMap<kosha_core::SegmentId, HashSet<u32>>,
+        mut footer_for: F,
+        permit: Option<&AdmissionPermit>,
+        open_stats: Option<&OpenStatsCollector>,
+    ) -> HashSet<kosha_core::SegmentId>
+    where
+        F: FnMut(&ManifestEntry) -> Option<Arc<kosha_core::Footer>>,
+    {
+        use std::cmp::{Ordering, Reverse};
+        use std::collections::BinaryHeap;
+
+        let Some((sort_field, descending, k)) = filter_only_column_sort_k(query) else {
+            return HashSet::new();
+        };
+        let Some(filter_clause) = query.filter.as_ref() else {
+            return HashSet::new();
+        };
+        let Some(filter_key) = FilterKeys::for_query(query).query else {
+            return HashSet::new();
+        };
+        let time_field = manifest.effective_time_field();
+
+        let mut bounded: Vec<(
+            &ManifestEntry,
+            PathBuf,
+            Arc<kosha_core::Footer>,
+            kosha_core::FilterColumnKind,
+            SortValue,
+        )> = Vec::new();
+        for entry in &manifest.segments {
+            if query.has_prunable_filter()
+                && query.manifest_entry_pruned_by_range(time_field, entry)
+            {
+                continue;
+            }
+            let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+            if !seg_dir.exists() {
+                continue;
+            }
+            let Some(footer) = footer_for(entry)
+                .or_else(|| manifest.segment_footer_arc(&entry.segment_id))
+                .or_else(|| SegmentReader::read_footer(&seg_dir).ok().map(Arc::new))
+            else {
+                continue;
+            };
+            if query.has_prunable_filter() && !query.segment_may_match_filters(&footer) {
+                continue;
+            }
+            if let Some((kind, bound)) = segment_column_sort_bound(&footer, sort_field, descending)
+            {
+                bounded.push((entry, seg_dir, footer, kind, bound));
+            }
+        }
+        if bounded.len() <= 1 {
+            return HashSet::new();
+        }
+        bounded.sort_unstable_by(|a, b| {
+            if descending {
+                b.4.compare(&a.4)
+            } else {
+                a.4.compare(&b.4)
+            }
+        });
+
+        let mut desc_heap: BinaryHeap<Reverse<OrdSortValue>> = if descending {
+            BinaryHeap::with_capacity(k + 1)
+        } else {
+            BinaryHeap::new()
+        };
+        let mut asc_heap: BinaryHeap<OrdSortValue> = if !descending {
+            BinaryHeap::with_capacity(k + 1)
+        } else {
+            BinaryHeap::new()
+        };
+
+        let mut count_only = HashSet::new();
+        for (idx, (entry, seg_dir, footer, kind, bound)) in bounded.iter().enumerate() {
+            let strictly_worse = if descending {
+                desc_heap.len() == k
+                    && desc_heap
+                        .peek()
+                        .is_some_and(|cutoff| bound.compare(&cutoff.0 .0) == Ordering::Less)
+            } else {
+                asc_heap.len() == k
+                    && asc_heap
+                        .peek()
+                        .is_some_and(|cutoff| bound.compare(&cutoff.0) == Ordering::Greater)
+            };
+            if strictly_worse {
+                for (rem_entry, _, _, _, _) in &bounded[idx..] {
+                    count_only.insert(rem_entry.segment_id.clone());
+                }
+                break;
+            }
+            // Do not count documents from a segment whose deletion vector has
+            // not been hydrated into `tombstones`: deleted matches could
+            // prematurely establish a cutoff.
+            if manifest.deletion_vectors.contains_key(&entry.segment_id)
+                && !tombstones.contains_key(&entry.segment_id)
+            {
+                continue;
+            }
+            let Ok(reader) = self.open_segment_lazy(
+                &namespace.0,
+                &entry.segment_id.0,
+                seg_dir.clone(),
+                false,
+                false,
+                false,
+                Some(Arc::clone(footer)),
+                permit,
+                open_stats,
+            ) else {
+                continue;
+            };
+            let Ok(mut set) = reader.filter_set(&filter_key, filter_clause) else {
+                continue;
+            };
+            if let Some(dead) = tombstones.get(&entry.segment_id).filter(|s| !s.is_empty()) {
+                let mut live = (*set).clone();
+                live.remove_all(dead);
+                set = Arc::new(live);
+            }
+            if set.is_empty() {
+                continue;
+            }
+            let Ok(Some(col)) =
+                kosha_segment::filter_eval::resolve_column(&**reader, sort_field, *kind)
+            else {
+                continue;
+            };
+            collect_segment_topk_sort_values(col.as_ref(), &set, descending, k, &mut |val| {
+                let wrapped = OrdSortValue(val);
+                if descending {
+                    if desc_heap.len() < k {
+                        desc_heap.push(Reverse(wrapped));
+                    } else if let Some(worst) = desc_heap.peek() {
+                        if wrapped > worst.0 {
+                            desc_heap.pop();
+                            desc_heap.push(Reverse(wrapped));
+                        }
+                    }
+                } else if asc_heap.len() < k {
+                    asc_heap.push(wrapped);
+                } else if let Some(worst) = asc_heap.peek() {
+                    if wrapped < *worst {
+                        asc_heap.pop();
+                        asc_heap.push(wrapped);
+                    }
+                }
+            });
+        }
+        count_only
     }
 
     /// A request with `rerank`: run its first-stage query, then
@@ -9821,7 +10311,7 @@ impl Searcher {
             KoshaError::InvalidQuery("search_reranked needs a request with rerank".into())
         })?;
         let (result, _) = self.search_inner(
-            namespace, manifest, &first, tombstones, None, None, None, None,
+            namespace, manifest, &first, tombstones, None, None, None, None, None,
         )?;
         Ok(rerank::apply(query, result, provider))
     }
@@ -9838,6 +10328,7 @@ impl Searcher {
         doc_store_hydrator: DocStoreHydrator<'_>,
         vector_fetch: Option<VectorSpanFetch<'_>>,
         pruned: Option<&KnnPrunedSegments>,
+        count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
         out_aggs: Option<&mut HashMap<String, AggregationState>>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
         // Out-of-range BM25 parameters are a client error, not something
@@ -9930,6 +10421,7 @@ impl Searcher {
             None,
             permit.as_ref(),
             pruned,
+            count_only_segments,
             out_aggs,
         )?;
         stats.admit_wall_ms = admit_wall_ms;
@@ -10006,6 +10498,7 @@ impl Searcher {
         fused_shortlist: Option<ShortlistHydrationLimit>,
         permit: Option<&AdmissionPermit>,
         pruned: Option<&KnnPrunedSegments>,
+        count_only_segments: Option<&HashSet<kosha_core::SegmentId>>,
         out_aggs: Option<&mut HashMap<String, AggregationState>>,
     ) -> Result<(Vec<HitCandidate>, SearchResult, SearchPhaseStats), KoshaError> {
         if let Some(subqueries) = query.rrf_subqueries() {
@@ -10036,6 +10529,7 @@ impl Searcher {
                     vector_fetch,
                     Some(shortlist_limit),
                     permit,
+                    None,
                     None,
                     None,
                 )?;
@@ -10377,11 +10871,30 @@ impl Searcher {
         phase_stats.bm25_stats_ms = t_stats.elapsed().as_secs_f64() * 1e3;
 
         let t_score = Instant::now();
+        let local_count_only;
+        let effective_count_only = match count_only_segments {
+            Some(set) => Some(set),
+            None if manifest.segments.len() > 1 && filter_only_column_sort_k(query).is_some() => {
+                local_count_only = self.column_sort_count_only_segments_inner(
+                    namespace,
+                    manifest,
+                    query,
+                    effective_tombstones,
+                    |entry| manifest.segment_footer_arc(&entry.segment_id),
+                    Some(permit),
+                    Some(&stats_open_stats),
+                );
+                (!local_count_only.is_empty()).then_some(&local_count_only)
+            }
+            None => None,
+        };
         let score_one = |entry: &ManifestEntry, shared_wand: Option<SharedWand<'_>>| {
             if !pruned.is_empty() && pruned.contains(&entry.segment_id) {
                 return Ok(None);
             }
             permit.check_deadline("scoring a segment")?;
+            let count_only =
+                effective_count_only.is_some_and(|set| set.contains(&entry.segment_id));
             self.score_segment(
                 namespace,
                 entry,
@@ -10405,6 +10918,7 @@ impl Searcher {
                 fused_shortlist,
                 corpus.as_ref(),
                 shared_wand,
+                count_only,
             )
         };
         // ── Namespace-wide block-max WAND floor (issue #248) ───────────
@@ -10519,7 +11033,6 @@ impl Searcher {
         let t_materialize = Instant::now();
 
         let mut candidates: Vec<HitCandidate> = Vec::new();
-        let mut all_aggs: HashMap<String, AggregationState> = HashMap::new();
         // Total hits summed across segments. Replaces the old
         // `candidates.len()` base. The block-max WAND early-termination
         // path returns only the top-`from+max_results` candidates but
@@ -10533,6 +11046,12 @@ impl Searcher {
         let mut total_hits: usize = 0;
         let mut any_capped = false;
         let mut vector_candidates: Vec<(HitCandidate, bool)> = Vec::new();
+        let mut per_segment_aggs: Vec<HashMap<String, AggregationState>> = if query.aggs.is_empty()
+        {
+            Vec::new()
+        } else {
+            Vec::with_capacity(segment_outputs.len())
+        };
         for output in segment_outputs {
             candidates.extend(output.candidates);
             vector_candidates.extend(output.vector_candidates);
@@ -10549,10 +11068,20 @@ impl Searcher {
                 }
                 phase_stats.knn_failed_segments.push(failure.segment);
             }
-            for (agg_name, result) in output.aggs {
-                all_aggs.entry(agg_name).or_default().merge(result);
+            if !output.aggs.is_empty() {
+                per_segment_aggs.push(output.aggs);
             }
         }
+        let mut all_aggs: HashMap<String, AggregationState> = if per_segment_aggs.len() >= 4 {
+            use rayon::prelude::*;
+            per_segment_aggs
+                .into_par_iter()
+                .reduce(HashMap::new, merge_agg_maps)
+        } else {
+            per_segment_aggs
+                .into_iter()
+                .fold(HashMap::new(), merge_agg_maps)
+        };
 
         // ── Hybrid: Reciprocal Rank Fusion over namespace-wide lists ──
         // Each segment handed back its best `rank_window_size` lexical hits
@@ -12311,6 +12840,200 @@ impl SortValue {
     }
 }
 
+/// Wrapper providing a total `Ord` on finite [`SortValue`]s for top-`k`
+/// cutoff heaps in [`Searcher::column_sort_count_only_segments`].
+#[derive(Debug, Clone)]
+struct OrdSortValue(SortValue);
+
+impl PartialEq for OrdSortValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.compare(&other.0) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for OrdSortValue {}
+
+impl PartialOrd for OrdSortValue {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdSortValue {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.compare(&other.0)
+    }
+}
+
+/// Best possible `SortValue` for `sort_field` in a segment from its footer
+/// column statistics, or `None` when the segment cannot be safely bounded
+/// (missing/ambiguous column, non-finite floats, or non-date string columns
+/// that might hold JSON-encoded list values).
+fn segment_column_sort_bound(
+    footer: &kosha_core::Footer,
+    sort_field: &str,
+    descending: bool,
+) -> Option<(kosha_core::FilterColumnKind, SortValue)> {
+    use kosha_core::{FilterColumnKind, FilterStatValue};
+
+    let columns = footer.filter_columns.as_deref()?;
+    let mut matching: Vec<&kosha_core::FilterColumnMeta> =
+        columns.iter().filter(|c| c.name == sort_field).collect();
+    if matching.is_empty() {
+        let base = kosha_core::base_field_name(sort_field);
+        if base.len() < sort_field.len() {
+            matching = columns.iter().filter(|c| c.name == base).collect();
+        }
+    }
+    if matching.len() != 1 {
+        return None;
+    }
+    let col = matching[0];
+    if col.stats.non_finite {
+        return None;
+    }
+    // For String columns, require `min_epoch_ms.is_some()` (every distinct term
+    // parsed as an ISO-8601 date) which guarantees no JSON-list values exist in
+    // the dictionary, so `stats.min` / `stats.max` are exact lexicographical
+    // bounds for `SortValue::Text`.
+    if col.kind == FilterColumnKind::String && col.stats.min_epoch_ms.is_none() {
+        return None;
+    }
+    let stat = if descending {
+        col.stats.max.as_ref()?
+    } else {
+        col.stats.min.as_ref()?
+    };
+    let bound = match stat {
+        FilterStatValue::String(s) => SortValue::Text(s.clone()),
+        FilterStatValue::Integer(i) => SortValue::Number(*i as f64),
+        FilterStatValue::Float(f) if f.is_finite() => SortValue::Number(*f),
+        FilterStatValue::Float(_) => return None,
+    };
+    Some((col.kind, bound))
+}
+
+/// Push up to `k` best matching `SortValue`s from one segment's filter column
+/// into `push_val`, coalescing multi-valued entries per `doc_seq` identically
+/// to `load_sort_values` (max for desc, min for asc).
+fn collect_segment_topk_sort_values<F: FnMut(SortValue)>(
+    column: &kosha_segment::filter_columns::FilterColumn,
+    set: &DocSet,
+    descending: bool,
+    k: usize,
+    push_val: &mut F,
+) {
+    use kosha_segment::filter_columns::FilterColumn;
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    fn topk_keys<T: Copy + Ord>(
+        docs: &[u32],
+        values: &[T],
+        set: &DocSet,
+        descending: bool,
+        k: usize,
+    ) -> Vec<T> {
+        let mut desc_heap: BinaryHeap<Reverse<T>> = if descending {
+            BinaryHeap::with_capacity(k + 1)
+        } else {
+            BinaryHeap::new()
+        };
+        let mut asc_heap: BinaryHeap<T> = if !descending {
+            BinaryHeap::with_capacity(k + 1)
+        } else {
+            BinaryHeap::new()
+        };
+        let mut cur_doc: Option<u32> = None;
+        let mut cur_val: Option<T> = None;
+        let mut flush = |val: T| {
+            if descending {
+                if desc_heap.len() < k {
+                    desc_heap.push(Reverse(val));
+                } else if let Some(&Reverse(worst)) = desc_heap.peek() {
+                    if val > worst {
+                        desc_heap.pop();
+                        desc_heap.push(Reverse(val));
+                    }
+                }
+            } else if asc_heap.len() < k {
+                asc_heap.push(val);
+            } else if let Some(&worst) = asc_heap.peek() {
+                if val < worst {
+                    asc_heap.pop();
+                    asc_heap.push(val);
+                }
+            }
+        };
+        for (&doc, &val) in docs.iter().zip(values.iter()) {
+            if !set.contains(doc) {
+                continue;
+            }
+            if cur_doc == Some(doc) {
+                if let Some(prev) = cur_val {
+                    cur_val = Some(if descending {
+                        prev.max(val)
+                    } else {
+                        prev.min(val)
+                    });
+                }
+            } else {
+                if let Some(prev) = cur_val {
+                    flush(prev);
+                }
+                cur_doc = Some(doc);
+                cur_val = Some(val);
+            }
+        }
+        if let Some(prev) = cur_val {
+            flush(prev);
+        }
+        if descending {
+            desc_heap.into_iter().map(|Reverse(v)| v).collect()
+        } else {
+            asc_heap.into_iter().collect()
+        }
+    }
+
+    match column {
+        FilterColumn::String(c) => {
+            if !c.list_index().lists.is_empty() {
+                return;
+            }
+            for ord in topk_keys(c.docs(), c.ords(), set, descending, k) {
+                push_val(SortValue::Text(c.term(ord).to_string()));
+            }
+        }
+        FilterColumn::Integer(c) => {
+            for v in topk_keys(c.docs(), c.values(), set, descending, k) {
+                push_val(SortValue::Number(v as f64));
+            }
+        }
+        FilterColumn::Float(c) => {
+            let values = c.values();
+            if values.iter().any(|v| !v.is_finite()) {
+                return;
+            }
+            let to_key = |v: f64| -> i64 {
+                let bits = (if v == 0.0 { 0.0f64 } else { v }).to_bits() as i64;
+                if bits < 0 {
+                    bits ^ i64::MAX
+                } else {
+                    bits
+                }
+            };
+            let from_key = |key: i64| -> f64 {
+                let bits = if key < 0 { key ^ i64::MAX } else { key } as u64;
+                f64::from_bits(bits)
+            };
+            let keys: Vec<i64> = values.iter().map(|&v| to_key(v)).collect();
+            for key in topk_keys(c.docs(), &keys, set, descending, k) {
+                push_val(SortValue::Number(from_key(key)));
+            }
+        }
+    }
+}
+
 fn candidate_sort_value<'a>(
     cand: &'a HitCandidate,
     field: &str,
@@ -12406,6 +13129,254 @@ fn wand_eligible_query(query: &SearchQuery, has_text: bool) -> bool {
 /// cut produce.
 fn sort_is_default_ranking(sort: &[SortSpec]) -> bool {
     kosha_core::sort_is_by_score(sort)
+}
+
+/// `Some((field, descending, missing_first))` when the request's first sort
+/// spec names a single non-meta field (not `_score` or `_id`).
+fn leading_column_order(sort: &[SortSpec]) -> Option<(&str, bool, Option<bool>)> {
+    let first = sort.first()?;
+    if first.fields.len() != 1 {
+        return None;
+    }
+    let (field, order) = first.fields.iter().next()?;
+    if field == "_score" || field == "_id" {
+        return None;
+    }
+    Some((field.as_str(), order.order == "desc", order.missing_first()))
+}
+
+/// Bounded top-k selection (including all boundary ties) over a columnar
+/// primary sort field for filter-only queries (`has_only_filter`).
+///
+/// Returns `Ok(Some(selected_doc_seqs))` when the segment's matching hits can
+/// be safely pruned to the top `k` (plus ties on the `k`-th key value) without
+/// reading `doc_meta` or building full `DocScores` / `SortValue` maps, or
+/// `Ok(None)` to fall back to the general path (missing column, list-valued
+/// string terms, `NaN` floats, small match sets, or missing-first values).
+fn select_filter_only_column_topk(
+    reader: &SegmentReader,
+    set: &DocSet,
+    field: &str,
+    descending: bool,
+    missing_first: Option<bool>,
+    k: usize,
+) -> Result<Option<Vec<u32>>, KoshaError> {
+    use kosha_core::FilterColumnKind;
+    use kosha_segment::filter_columns::FilterColumn;
+    use kosha_segment::filter_eval::resolve_column;
+
+    let total_matching = set.count();
+    if k == 0 || total_matching <= k.saturating_mul(2) {
+        return Ok(None);
+    }
+    let missing_sorts_first = missing_first.unwrap_or(!descending);
+
+    let mut column = None;
+    for kind in [
+        FilterColumnKind::String,
+        FilterColumnKind::Integer,
+        FilterColumnKind::Float,
+    ] {
+        column = resolve_column(reader, field, kind)?;
+        if column.is_some() {
+            break;
+        }
+    }
+    let Some(column) = column else {
+        return Ok(None);
+    };
+
+    match column.as_ref() {
+        FilterColumn::String(c) => {
+            if !c.list_index().lists.is_empty() {
+                return Ok(None);
+            }
+            Ok(topk_from_ordered_column(
+                c.docs(),
+                c.ords(),
+                set,
+                total_matching,
+                k,
+                descending,
+                missing_sorts_first,
+            ))
+        }
+        FilterColumn::Integer(c) => Ok(topk_from_ordered_column(
+            c.docs(),
+            c.values(),
+            set,
+            total_matching,
+            k,
+            descending,
+            missing_sorts_first,
+        )),
+        FilterColumn::Float(c) => {
+            let values = c.values();
+            if values.iter().any(|v| v.is_nan()) {
+                return Ok(None);
+            }
+            // Total-order key for non-NaN f64 values (matches `f64::partial_cmp`).
+            let docs = c.docs();
+            let to_key = |v: f64| -> i64 {
+                let bits = (if v == 0.0 { 0.0f64 } else { v }).to_bits() as i64;
+                if bits < 0 {
+                    bits ^ i64::MAX
+                } else {
+                    bits
+                }
+            };
+            let keys: Vec<i64> = values.iter().map(|&v| to_key(v)).collect();
+            Ok(topk_from_ordered_column(
+                docs,
+                &keys,
+                set,
+                total_matching,
+                k,
+                descending,
+                missing_sorts_first,
+            ))
+        }
+    }
+}
+
+/// Two-pass exact boundary-preserving top-k over parallel `(docs, values)`
+/// column arrays (non-decreasing `docs`).
+fn topk_from_ordered_column<T: Copy + Ord>(
+    docs: &[u32],
+    values: &[T],
+    set: &DocSet,
+    total_matching: usize,
+    k: usize,
+    descending: bool,
+    missing_sorts_first: bool,
+) -> Option<Vec<u32>> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    // Pass 1: coalesce multi-valued entries per doc_seq (keeping max for desc,
+    // min for asc) and find the exact k-th cutoff key using an O(k) heap.
+    let mut present_count: usize = 0;
+    let mut desc_heap: BinaryHeap<Reverse<T>> = if descending {
+        BinaryHeap::with_capacity(k + 1)
+    } else {
+        BinaryHeap::new()
+    };
+    let mut asc_heap: BinaryHeap<T> = if !descending {
+        BinaryHeap::with_capacity(k + 1)
+    } else {
+        BinaryHeap::new()
+    };
+
+    let mut cur_doc: Option<u32> = None;
+    let mut cur_val: Option<T> = None;
+    let mut flush_doc = |val: T| {
+        present_count += 1;
+        if descending {
+            if desc_heap.len() < k {
+                desc_heap.push(Reverse(val));
+            } else if let Some(&Reverse(worst)) = desc_heap.peek() {
+                if val > worst {
+                    desc_heap.pop();
+                    desc_heap.push(Reverse(val));
+                }
+            }
+        } else if asc_heap.len() < k {
+            asc_heap.push(val);
+        } else if let Some(&worst) = asc_heap.peek() {
+            if val < worst {
+                asc_heap.pop();
+                asc_heap.push(val);
+            }
+        }
+    };
+
+    for (&doc, &val) in docs.iter().zip(values.iter()) {
+        if !set.contains(doc) {
+            continue;
+        }
+        if cur_doc == Some(doc) {
+            let best = cur_val.unwrap();
+            cur_val = Some(if descending {
+                best.max(val)
+            } else {
+                best.min(val)
+            });
+        } else {
+            if let Some(prev_val) = cur_val.take() {
+                flush_doc(prev_val);
+            }
+            cur_doc = Some(doc);
+            cur_val = Some(val);
+        }
+    }
+    if let Some(prev_val) = cur_val.take() {
+        flush_doc(prev_val);
+    }
+
+    // If missing values sort ahead of present values and any matching doc is
+    // missing a value in this column, or if fewer than `k` matching docs have
+    // a value, fall back to the general path so missing-value ordering stays exact.
+    if (missing_sorts_first && present_count < total_matching) || present_count < k {
+        return None;
+    }
+
+    let cutoff = if descending {
+        desc_heap.peek()?.0
+    } else {
+        *asc_heap.peek()?
+    };
+
+    // Pass 2: emit every matching doc_seq whose coalesced value is at least as
+    // good as `cutoff` (boundary ties included for secondary sort / `_id` tie-break).
+    let mut out = Vec::with_capacity(k);
+    let mut cur_doc2: Option<u32> = None;
+    let mut cur_val2: Option<T> = None;
+    let mut emit_if_kept = |doc: u32, val: T| {
+        let keep = if descending {
+            val >= cutoff
+        } else {
+            val <= cutoff
+        };
+        if keep {
+            out.push(doc);
+        }
+    };
+    for (&doc, &val) in docs.iter().zip(values.iter()) {
+        if !set.contains(doc) {
+            continue;
+        }
+        if cur_doc2 == Some(doc) {
+            let best = cur_val2.unwrap();
+            cur_val2 = Some(if descending {
+                best.max(val)
+            } else {
+                best.min(val)
+            });
+        } else {
+            if let (Some(prev_doc), Some(prev_val)) = (cur_doc2.take(), cur_val2.take()) {
+                emit_if_kept(prev_doc, prev_val);
+            }
+            cur_doc2 = Some(doc);
+            cur_val2 = Some(val);
+        }
+    }
+    if let (Some(prev_doc), Some(prev_val)) = (cur_doc2, cur_val2) {
+        emit_if_kept(prev_doc, prev_val);
+    }
+    Some(out)
+}
+
+fn merge_agg_maps(
+    mut a: HashMap<String, AggregationState>,
+    b: HashMap<String, AggregationState>,
+) -> HashMap<String, AggregationState> {
+    if a.is_empty() {
+        return b;
+    }
+    for (name, state) in b {
+        a.entry(name).or_default().merge(state);
+    }
+    a
 }
 
 /// `Some(descending)` when the request's sort starts with `_score` as a
@@ -12661,7 +13632,10 @@ struct NestedPartial {
 }
 
 impl AggregationState {
-    pub fn merge(&mut self, other: Self) {
+    pub fn merge(&mut self, mut other: Self) {
+        if other.buckets.len() > self.buckets.len() {
+            std::mem::swap(&mut self.buckets, &mut other.buckets);
+        }
         for (key, count) in other.buckets {
             *self.buckets.entry(key).or_default() += count;
         }
@@ -12672,11 +13646,17 @@ impl AggregationState {
             }
         }
         self.metric.merge(&other.metric);
+        if other.sub.len() > self.sub.len() {
+            std::mem::swap(&mut self.sub, &mut other.sub);
+        }
         for (key, subs) in other.sub {
             let mine = self.sub.entry(key).or_default();
             for (name, partial) in subs {
                 mine.entry(name).or_default().merge(&partial);
             }
+        }
+        if other.sub_aggs.len() > self.sub_aggs.len() {
+            std::mem::swap(&mut self.sub_aggs, &mut other.sub_aggs);
         }
         for (key, subs) in other.sub_aggs {
             let mine = self.sub_aggs.entry(key).or_default();
@@ -12696,14 +13676,23 @@ impl AggregationState {
         if self.histogram_params.is_none() {
             self.histogram_params = other.histogram_params;
         }
+        if other.histogram.len() > self.histogram.len() {
+            std::mem::swap(&mut self.histogram, &mut other.histogram);
+        }
         for (index, count) in other.histogram {
             *self.histogram.entry(index).or_default() += count;
+        }
+        if other.histogram_sub.len() > self.histogram_sub.len() {
+            std::mem::swap(&mut self.histogram_sub, &mut other.histogram_sub);
         }
         for (index, subs) in other.histogram_sub {
             let mine = self.histogram_sub.entry(index).or_default();
             for (name, partial) in subs {
                 mine.entry(name).or_default().merge(&partial);
             }
+        }
+        if other.histogram_sub_aggs.len() > self.histogram_sub_aggs.len() {
+            std::mem::swap(&mut self.histogram_sub_aggs, &mut other.histogram_sub_aggs);
         }
         for (index, subs) in other.histogram_sub_aggs {
             let mine = self.histogram_sub_aggs.entry(index).or_default();
@@ -35889,6 +36878,293 @@ mod aggregation_identity_tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn filter_only_column_topk_and_zero_size_aggs_match_oracle() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kosha-col-topk-{nanos}"));
+        let ns = NamespaceId("col-topk".into());
+        let mut manifest = Manifest::empty(1);
+        let mut expected: Vec<(String, i64, String)> = Vec::new();
+        // 6 columnar segments (exercises parallel rayon agg merge + bounded per-segment top-k).
+        for seg_idx in 0..6u32 {
+            let seg_id = SegmentId(format!("seg-{seg_idx:02}"));
+            let seg_dir = manifest.segment_dir(&dir, &ns, &seg_id);
+            let mut w = SegmentWriter::new(seg_id.clone(), seg_dir).with_filters_write_version(2);
+            for i in 0..40u32 {
+                let g = seg_idx * 40 + i;
+                let id = format!("doc-{g:04}");
+                // Deliberate boundary ties on timestamp (4 docs share each timestamp).
+                let ts_bucket = (g / 4) % 30;
+                let ts = format!("2026-12-01T00:{ts_bucket:02}:00.000Z");
+                let status = if g % 3 == 0 { 500 } else { 200 };
+                let size = ((g * 17) % 50) as i64;
+                let req = format!("GET /p/{}", g % 11);
+                w.add_document(
+                    DocumentId(id.clone()),
+                    vec![
+                        Field {
+                            name: "@timestamp".into(),
+                            field_type: FieldType::Date,
+                            value: ts.clone(),
+                        },
+                        Field::integer("status", status),
+                        Field::integer("size", size),
+                        Field::keyword("request", &req),
+                    ],
+                );
+                if status == 200 {
+                    expected.push((ts, size, id));
+                }
+            }
+            let footer = w.finalize(Bm25Params::default()).unwrap();
+            manifest.segments.push(ManifestEntry {
+                segment_id: seg_id,
+                doc_count: footer.doc_count,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            });
+            manifest.remember_segment_footer(footer);
+        }
+
+        let searcher = Searcher::new(dir.clone());
+        // 1. Filter-only `@timestamp desc` top-10 with boundary ties -> exact `_id asc` tiebreak.
+        let q_desc: SearchQuery = serde_json::from_value(json!({
+            "query_text": "",
+            "max_results": 10,
+            "exact_total_hits": true,
+            "no_cache": true,
+            "filter": {"term": {"status": "200"}},
+            "sort": [{"@timestamp": {"order": "desc"}}]
+        }))
+        .unwrap();
+        let res = searcher.search(&ns, &manifest, &q_desc, None).unwrap();
+        assert_eq!(res.total_hits, expected.len());
+        let mut by_ts = expected.clone();
+        by_ts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+        let got_ids: Vec<String> = res.results.iter().map(|r| r.doc_id.0.clone()).collect();
+        let want_ids: Vec<String> = by_ts.iter().take(10).map(|x| x.2.clone()).collect();
+        assert_eq!(got_ids, want_ids, "date desc top-k with boundary ties");
+
+        // 2. Filter-only integer `size asc` top-10 with ties.
+        let q_int: SearchQuery = serde_json::from_value(json!({
+            "query_text": "",
+            "max_results": 10,
+            "exact_total_hits": true,
+            "no_cache": true,
+            "filter": {"term": {"status": "200"}},
+            "sort": [{"size": {"order": "asc"}}]
+        }))
+        .unwrap();
+        let res_int = searcher.search(&ns, &manifest, &q_int, None).unwrap();
+        assert_eq!(res_int.total_hits, expected.len());
+        let mut by_size = expected.clone();
+        by_size.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+        let got_int: Vec<String> = res_int.results.iter().map(|r| r.doc_id.0.clone()).collect();
+        let want_int: Vec<String> = by_size.iter().take(10).map(|x| x.2.clone()).collect();
+        assert_eq!(got_int, want_int, "integer asc top-k with ties");
+
+        // 3. Filter-only `max_results: 0` with terms agg across 6 segments (parallel reduce).
+        let q_agg: SearchQuery = serde_json::from_value(json!({
+            "query_text": "",
+            "max_results": 0,
+            "exact_total_hits": true,
+            "no_cache": true,
+            "filter": {"term": {"status": "200"}},
+            "aggs": {"by_req": {"terms": {"field": "request", "size": 20}}}
+        }))
+        .unwrap();
+        let res_agg = searcher.search(&ns, &manifest, &q_agg, None).unwrap();
+        assert_eq!(res_agg.total_hits, expected.len());
+        assert!(res_agg.results.is_empty());
+        let agg_json = serde_json::to_value(res_agg.aggregations.unwrap()).unwrap();
+        let buckets = agg_json["by_req"]["buckets"].as_array().unwrap().clone();
+        let sum_counts: u64 = buckets
+            .iter()
+            .map(|b| b["doc_count"].as_u64().unwrap())
+            .sum();
+        assert_eq!(sum_counts as usize, expected.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazy_open_skips_inverted_and_doc_offsets_and_recovers_on_cache_hit() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kosha-lazy-open-{nanos}"));
+        let backup = std::env::temp_dir().join(format!("kosha-lazy-open-bak-{nanos}"));
+        let ns = NamespaceId("lazy-open".into());
+        let mut manifest = Manifest::empty(1);
+        let mut expected_200: Vec<(String, String)> = Vec::new();
+        let mut expected_timeout = 0usize;
+
+        // 4 chronological days, 1 segment per day.
+        for day in 1..=4u32 {
+            let seg_id = SegmentId(format!("seg-d{day:02}"));
+            let seg_dir = manifest.segment_dir(&dir, &ns, &seg_id);
+            let mut w =
+                SegmentWriter::new(seg_id.clone(), seg_dir.clone()).with_filters_write_version(2);
+            for i in 0..30u32 {
+                let id = format!("d{day:02}-{i:03}");
+                let ts = format!("2026-12-0{day}T00:{i:02}:00.000Z");
+                let status = if i % 2 == 0 { 200 } else { 500 };
+                let body = if i % 5 == 0 {
+                    expected_timeout += 1;
+                    "upstream timeout error"
+                } else {
+                    "ok response"
+                };
+                w.add_document(
+                    DocumentId(id.clone()),
+                    vec![
+                        Field {
+                            name: "@timestamp".into(),
+                            field_type: FieldType::Date,
+                            value: ts.clone(),
+                        },
+                        Field::integer("status", status),
+                        Field::text("request", body),
+                    ],
+                );
+                if status == 200 {
+                    expected_200.push((ts, id));
+                }
+            }
+            let footer = w.finalize(Bm25Params::default()).unwrap();
+            manifest.segments.push(ManifestEntry {
+                segment_id: seg_id.clone(),
+                doc_count: footer.doc_count,
+                time_bounds: footer.time_bounds.as_ref().map(|tb| [tb.min_ms, tb.max_ms]),
+                inverted_prefix_index: footer.inverted_prefix_index,
+            });
+            manifest.remember_segment_footer(footer);
+
+            // Stash inverted.idx, doc_store.offsets, doc_store.bin out of the segment dir.
+            let seg_bak = backup.join(&seg_id.0);
+            std::fs::create_dir_all(&seg_bak).unwrap();
+            for fname in ["inverted.idx", "doc_store.offsets", "doc_store.bin"] {
+                let src = seg_dir.join(fname);
+                if src.exists() {
+                    std::fs::rename(&src, seg_bak.join(fname)).unwrap();
+                }
+            }
+        }
+
+        let searcher = Searcher::new(dir.clone());
+
+        // 1. Filter + agg-only (`max_results: 0`) must succeed with NO inverted.idx
+        //    and NO doc_store.offsets / doc_store.bin on disk.
+        let q_agg: SearchQuery = serde_json::from_value(json!({
+            "query_text": "",
+            "max_results": 0,
+            "exact_total_hits": true,
+            "no_cache": true,
+            "filter": {"range": {"@timestamp": {"gte": "2026-12-01T00:00:00.000Z", "lte": "2026-12-05T00:00:00.000Z"}}},
+            "aggs": {"by_status": {"terms": {"field": "status", "size": 10}}}
+        }))
+        .unwrap();
+        assert!(!query_reads_inverted(&q_agg));
+        assert!(!query_reads_doc_offsets(&q_agg));
+        let res_agg = searcher.search(&ns, &manifest, &q_agg, None).unwrap();
+        assert_eq!(res_agg.total_hits, 120);
+        // Cached segments opened without inverted must report cache-miss to inverted inspectors.
+        assert_eq!(searcher.cached_is_split_inverted(&ns.0, "seg-d04"), None);
+
+        // 2. Descending `@timestamp` top-5 (`status=200`): `column_sort_count_only_segments`
+        //    must prune the 3 older days (d01..d03), leaving only d04 needing doc_store.
+        let q_recent: SearchQuery = serde_json::from_value(json!({
+            "query_text": "",
+            "max_results": 5,
+            "exact_total_hits": true,
+            "no_cache": true,
+            "filter": {"term": {"status": "200"}},
+            "sort": [{"@timestamp": {"order": "desc"}}]
+        }))
+        .unwrap();
+        assert!(!query_reads_inverted(&q_recent));
+        assert!(query_reads_doc_offsets(&q_recent));
+        assert!(filter_only_column_sort_k(&q_recent).is_some());
+        let count_only = searcher.column_sort_count_only_segments(
+            &ns,
+            &manifest,
+            &q_recent,
+            &manifest.tombstones,
+            |e| manifest.segment_footer_arc(&e.segment_id),
+        );
+        assert_eq!(
+            count_only.len(),
+            3,
+            "older 3 days must be count-only: {count_only:?}"
+        );
+        assert!(!count_only.contains(&SegmentId("seg-d04".into())));
+
+        // Restore doc_store ONLY for seg-d04 (keep d01..d03 without doc_store AND all 4 without inverted.idx).
+        let d04_dir = manifest.segment_dir(&dir, &ns, &SegmentId("seg-d04".into()));
+        let d04_bak = backup.join("seg-d04");
+        for fname in ["doc_store.offsets", "doc_store.bin"] {
+            std::fs::rename(d04_bak.join(fname), d04_dir.join(fname)).unwrap();
+        }
+        let (res_recent, _) = searcher
+            .search_with_hydrators_and_plan(
+                &ns,
+                &manifest,
+                &q_recent,
+                None,
+                None,
+                None,
+                None,
+                Some(&count_only),
+            )
+            .unwrap();
+        assert_eq!(res_recent.total_hits, expected_200.len());
+        expected_200.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let got: Vec<String> = res_recent
+            .results
+            .iter()
+            .map(|r| r.doc_id.0.clone())
+            .collect();
+        let want: Vec<String> = expected_200.iter().take(5).map(|x| x.1.clone()).collect();
+        assert_eq!(got, want);
+
+        // 3. Restore all files on disk and run a lexical query on the SAME Searcher
+        //    (warm segment cache hits must lazily load inverted + doc_store on demand).
+        for day in 1..=4u32 {
+            let seg_id = SegmentId(format!("seg-d{day:02}"));
+            let seg_dir = manifest.segment_dir(&dir, &ns, &seg_id);
+            let seg_bak = backup.join(&seg_id.0);
+            for fname in ["inverted.idx", "doc_store.offsets", "doc_store.bin"] {
+                let src = seg_bak.join(fname);
+                if src.exists() {
+                    std::fs::rename(&src, seg_dir.join(fname)).unwrap();
+                }
+            }
+        }
+        let q_lex: SearchQuery = serde_json::from_value(json!({
+            "query_text": "timeout",
+            "max_results": 10,
+            "exact_total_hits": true,
+            "no_cache": true
+        }))
+        .unwrap();
+        assert!(query_reads_inverted(&q_lex));
+        assert!(query_reads_doc_offsets(&q_lex));
+        let res_lex = searcher.search(&ns, &manifest, &q_lex, None).unwrap();
+        assert_eq!(res_lex.total_hits, expected_timeout);
+        assert!(
+            searcher
+                .cached_is_split_inverted(&ns.0, "seg-d04")
+                .is_some(),
+            "after lexical open on cached segment, inverted TOC inspector must report Some"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&backup);
     }
 }
 

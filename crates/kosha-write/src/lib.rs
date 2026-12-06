@@ -15,7 +15,7 @@ pub use compaction::{
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use kosha_core::gc::CommittedRefs;
@@ -43,10 +43,9 @@ struct NamespaceBuffer {
     /// an already-buffered document (turning O(N^2) large-buffer log ingest
     /// into O(N)).
     doc_ids: HashSet<DocumentId>,
-    /// Approximate bytes ([`approx_document_bytes`]) added to `documents`
-    /// since a flush last took them: the `KOSHA_FLUSH_BYTES` trigger
-    /// (#785). Not reduced when a buffered copy is replaced, so it may
-    /// overestimate, which only flushes a little early.
+    /// Approximate bytes ([`approx_document_bytes`]) of `documents` currently
+    /// held in the buffer: used for both the `KOSHA_FLUSH_BYTES` trigger
+    /// (#785) and O(1) `unindexed_usage` / `pending_storage_bytes` accounting.
     approx_bytes: u64,
     segment_counter: u64,
     segment_prefix: String,
@@ -61,6 +60,9 @@ impl NamespaceBuffer {
     /// Append `documents`, all from the write at WAL sequence `seq`.
     fn push_write(&mut self, seq: u64, documents: impl IntoIterator<Item = Document>) {
         for doc in documents {
+            self.approx_bytes = self
+                .approx_bytes
+                .saturating_add(approx_document_bytes(&doc));
             self.doc_ids.insert(doc.id.clone());
             self.documents.push(doc);
         }
@@ -77,6 +79,7 @@ impl NamespaceBuffer {
         let (mut next, mut kept) = (0, 0);
         let seqs = &mut self.seqs;
         let doc_ids = &mut self.doc_ids;
+        let approx_bytes = &mut self.approx_bytes;
         // `Vec::retain` visits every element once, in order.
         self.documents.retain(|doc| {
             let seq = seqs[next];
@@ -87,10 +90,14 @@ impl NamespaceBuffer {
                 kept += 1;
             } else {
                 doc_ids.remove(&doc.id);
+                *approx_bytes = approx_bytes.saturating_sub(approx_document_bytes(doc));
             }
             keep
         });
         seqs.truncate(kept);
+        if self.documents.is_empty() {
+            self.approx_bytes = 0;
+        }
         if doc_ids.len() < self.documents.len() {
             self.rebuild_doc_ids();
         }
@@ -104,19 +111,41 @@ impl NamespaceBuffer {
         }
     }
 
+    fn rebuild_metadata(&mut self) {
+        self.rebuild_doc_ids();
+        self.approx_bytes = self
+            .documents
+            .iter()
+            .map(approx_document_bytes)
+            .fold(0u64, u64::saturating_add);
+    }
+
     /// Take every document, last copy of each id winning
-    /// ([`dedupe_buffered_last_wins`]), with its sequence.
-    fn take_all(&mut self) -> (Vec<Document>, Vec<u64>) {
+    /// ([`dedupe_buffered_last_wins`]), with its sequence and total approximate bytes.
+    fn take_all_with_bytes(&mut self) -> (Vec<Document>, Vec<u64>, u64) {
+        let approx_bytes = self.approx_bytes;
         self.approx_bytes = 0;
         let unique = self.doc_ids.len() == self.documents.len();
         self.doc_ids.clear();
         let docs = std::mem::take(&mut self.documents);
         let seqs = std::mem::take(&mut self.seqs);
         if unique {
-            (docs, seqs)
+            (docs, seqs, approx_bytes)
         } else {
-            dedupe_buffered_last_wins(docs, seqs)
+            let (docs, seqs) = dedupe_buffered_last_wins(docs, seqs);
+            let bytes = docs
+                .iter()
+                .map(approx_document_bytes)
+                .fold(0u64, u64::saturating_add);
+            (docs, seqs, bytes)
         }
+    }
+
+    /// Take every document, last copy of each id winning
+    /// ([`dedupe_buffered_last_wins`]), with its sequence.
+    fn take_all(&mut self) -> (Vec<Document>, Vec<u64>) {
+        let (docs, seqs, _) = self.take_all_with_bytes();
+        (docs, seqs)
     }
 
     /// Put documents a failed flush took back ahead of what was buffered
@@ -125,7 +154,7 @@ impl NamespaceBuffer {
         documents.append(&mut self.documents);
         seqs.append(&mut self.seqs);
         (self.documents, self.seqs) = dedupe_buffered_last_wins(documents, seqs);
-        self.rebuild_doc_ids();
+        self.rebuild_metadata();
     }
 }
 
@@ -181,6 +210,10 @@ struct NamespaceState {
     /// namespace's unindexed tail. Shared with the writer threads, not
     /// copied.
     flushing_docs: Vec<Arc<Vec<Document>>>,
+    /// Document count of `flushing_docs` for O(1) `unindexed_usage`.
+    flushing_doc_count: usize,
+    /// Sum of `approx_document_bytes` over `flushing_docs` for O(1) `unindexed_usage`.
+    flushing_approx_bytes: u64,
     /// Bumped whenever the unindexed tail (buffer, flushing documents,
     /// pending deletes) may have changed without a manifest version bump.
     /// With the manifest version and [`Indexer::instance`] it names one
@@ -466,6 +499,8 @@ impl NamespaceState {
             inflight: BTreeSet::new(),
             flushing_ids: HashSet::new(),
             flushing_docs: Vec::new(),
+            flushing_doc_count: 0,
+            flushing_approx_bytes: 0,
             tail_epoch: 0,
             recovered: Vec::new(),
             recovered_deletes: HashMap::new(),
@@ -876,7 +911,7 @@ pub struct Indexer {
     wal: crate::wal::StripedWalWriter,
     /// Whether WAL is enabled
     wal_enabled: bool,
-    namespaces: Mutex<HashMap<NamespaceId, Arc<NamespaceHandle>>>,
+    namespaces: RwLock<HashMap<NamespaceId, Arc<NamespaceHandle>>>,
     compaction_policy: CompactionPolicy,
     /// Upper bound on concurrent `SegmentWriter`s for one namespace's flush
     /// round (see `NamespaceHandle::writer_slots` / `run_one_flush_pass`).
@@ -986,8 +1021,9 @@ impl Indexer {
             "with_wal_stores requires at least one store"
         );
         std::fs::create_dir_all(&data_dir)?;
-        if stores.len() == 1 {
-            crate::object_wal::migrate_local_wal(&data_dir.join("_wal"), stores[0].as_ref())?;
+        let local_wal_dir = data_dir.join("_wal");
+        if stores.len() == 1 && !stores[0].is_local_dir(&local_wal_dir) {
+            crate::object_wal::migrate_local_wal(&local_wal_dir, stores[0].as_ref())?;
         }
         let (wal, records) = crate::wal::StripedWalWriter::open(stores, config)?;
         Ok(Self::with_wal_writer(data_dir, wal, records))
@@ -1005,7 +1041,7 @@ impl Indexer {
             bm25_params: Bm25Params::default(),
             wal,
             wal_enabled: true,
-            namespaces: Mutex::new(HashMap::new()),
+            namespaces: RwLock::new(HashMap::new()),
             compaction_policy: CompactionPolicy::default(),
             max_concurrent_flush_writers: 4,
             // Matches `flush_threshold`'s default: a threshold flush is one
@@ -1061,17 +1097,12 @@ impl Indexer {
             &self.bm25_params,
         );
         buf.retain(|doc, _| !deleted.contains(&doc.id));
-        buf.approx_bytes += record
-            .documents
-            .iter()
-            .map(approx_document_bytes)
-            .sum::<u64>();
         buf.push_write(seq, record.documents.iter().cloned());
         (buf.documents, buf.seqs) = dedupe_buffered_last_wins(
             std::mem::take(&mut buf.documents),
             std::mem::take(&mut buf.seqs),
         );
-        buf.rebuild_doc_ids();
+        buf.rebuild_metadata();
     }
 
     /// Enable or disable the WAL.
@@ -1219,7 +1250,7 @@ impl Indexer {
     /// The namespace's deletion data loaded, or the load's error: for an
     /// answer that would be wrong without it (#858).
     fn require_deletes(&self, namespace: &NamespaceId) -> Result<(), KoshaError> {
-        let handle = self.namespaces.lock().unwrap().get(namespace).cloned();
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned();
         match handle {
             Some(handle) => self.load_pending_deletes(namespace, &handle, false),
             None => Ok(()),
@@ -1228,7 +1259,7 @@ impl Indexer {
 
     /// [`Self::ns_handle`] for a namespace whose handle already exists.
     fn ensure_deletes(&self, namespace: &NamespaceId) {
-        let handle = self.namespaces.lock().unwrap().get(namespace).cloned();
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned();
         if let Some(handle) = handle {
             if let Err(error) = self.load_pending_deletes(namespace, &handle, false) {
                 eprintln!(
@@ -1294,7 +1325,7 @@ impl Indexer {
     /// access has loaded it yet (#858).
     pub fn deletes_pending(&self, namespace: &NamespaceId) -> bool {
         self.namespaces
-            .lock()
+            .read()
             .unwrap()
             .get(namespace)
             .is_some_and(|h| h.deletes_pending.load(std::sync::atomic::Ordering::Acquire))
@@ -1303,7 +1334,7 @@ impl Indexer {
     /// Load `namespace`'s deletion data now if it was restored without
     /// (#858); a no-op otherwise. Concurrent callers share one load.
     pub fn load_deletes(&self, namespace: &NamespaceId) -> Result<(), KoshaError> {
-        let handle = self.namespaces.lock().unwrap().get(namespace).cloned();
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned();
         match handle {
             Some(handle) => self.load_pending_deletes(namespace, &handle, true),
             None => Ok(()),
@@ -1328,7 +1359,7 @@ impl Indexer {
     /// loaded yet.
     pub fn namespaces_with_deletes_unloaded(&self) -> usize {
         self.namespaces
-            .lock()
+            .read()
             .unwrap()
             .values()
             .filter(|h| h.deletes_pending.load(std::sync::atomic::Ordering::Acquire))
@@ -1342,7 +1373,10 @@ impl Indexer {
     }
 
     fn ns_handle_raw(&self, namespace: &NamespaceId) -> Arc<NamespaceHandle> {
-        let mut map = self.namespaces.lock().unwrap();
+        if let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() {
+            return handle;
+        }
+        let mut map = self.namespaces.write().unwrap();
         map.entry(namespace.clone())
             .or_insert_with(|| {
                 Arc::new(NamespaceHandle {
@@ -1549,8 +1583,7 @@ impl Indexer {
         namespace: &NamespaceId,
     ) -> Option<HashMap<SegmentId, HashSet<u32>>> {
         self.ensure_deletes(namespace);
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let state = handle.state.lock().unwrap();
         if !state.known && state.tombstones.is_empty() {
             return None;
@@ -2044,7 +2077,7 @@ impl Indexer {
     /// `IdIndex`, if built (for tests verifying M2 shared-segment filtering).
     #[cfg(test)]
     pub fn id_index_len(&self, namespace: &NamespaceId) -> Option<usize> {
-        let handle = self.namespaces.lock().unwrap().get(namespace)?.clone();
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let len = handle
             .state
             .lock()
@@ -2387,7 +2420,7 @@ impl Indexer {
         let Some(fetcher) = self.doc_id_fetcher.get() else {
             return Ok(false);
         };
-        let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return Ok(false);
         };
         let _prep = handle.append_prep.lock().unwrap();
@@ -2774,11 +2807,8 @@ impl Indexer {
         if !self.adaptive_flush {
             return (self.flush_threshold, self.flush_bytes);
         }
-        let docs = self
-            .namespaces
-            .lock()
-            .unwrap()
-            .get(namespace)
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned();
+        let docs = handle
             .map(|h| self.effective_doc_threshold(&h.state.lock().unwrap()))
             .unwrap_or(self.flush_threshold);
         (docs, self.flush_bytes)
@@ -2825,10 +2855,8 @@ impl Indexer {
         let threshold = self.effective_doc_threshold(state);
         state.known = true;
         state.tail_epoch += 1;
-        let added: u64 = documents.iter().map(approx_document_bytes).sum();
         let buf = Self::buffer_mut_in(state, namespace.clone(), &self.data_dir, &self.bm25_params);
         buf.push_write(seq, documents);
-        buf.approx_bytes += added;
         buf.documents.len() >= threshold
             || (self.flush_bytes > 0 && buf.approx_bytes >= self.flush_bytes)
     }
@@ -2851,7 +2879,7 @@ impl Indexer {
     /// only the id files of the segments it has not seen (after a
     /// compaction, the merged segment), not by making every segment local.
     pub fn append_ready(&self, namespace: &NamespaceId) -> bool {
-        let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return false;
         };
         let catch_up = self.doc_id_fetcher.get().is_some();
@@ -3455,7 +3483,7 @@ impl Indexer {
             state.flushing_ids = state
                 .buffer
                 .as_ref()
-                .map(|b| b.documents.iter().map(|doc| doc.id.clone()).collect())
+                .map(|b| b.doc_ids.clone())
                 .unwrap_or_default();
             let mut upsert_tombstones: HashMap<SegmentId, HashSet<u32>> = HashMap::new();
             if state.buffered_upserts_pending {
@@ -3480,16 +3508,19 @@ impl Indexer {
             }
             // Each chunk's WAL sequences stay here: a failed round puts
             // its documents back into the buffer with them.
-            let (chunks, chunk_seqs): (Vec<_>, Vec<_>) = Self::take_flush_chunks_in(
+            let (raw_chunks, taken_docs, taken_bytes) = Self::take_flush_chunks_in(
                 &mut state,
                 self.max_concurrent_flush_writers,
                 self.min_docs_per_flush_writer,
-            )
-            .into_iter()
-            .map(|(docs, seqs, seg_id, params)| ((Arc::new(docs), seg_id, params), seqs))
-            .unzip();
+            );
+            let (chunks, chunk_seqs): (Vec<_>, Vec<_>) = raw_chunks
+                .into_iter()
+                .map(|(docs, seqs, seg_id, params)| ((Arc::new(docs), seg_id, params), seqs))
+                .unzip();
             // Still unindexed until phase 3 commits them (#255).
             state.flushing_docs = chunks.iter().map(|(docs, _, _)| Arc::clone(docs)).collect();
+            state.flushing_doc_count = taken_docs;
+            state.flushing_approx_bytes = taken_bytes;
             state.tail_epoch += 1;
             (
                 chunks,
@@ -3604,6 +3635,8 @@ impl Indexer {
             let mut state = handle.state.lock().unwrap();
             // Released first so the chunks below unwrap without a copy.
             state.flushing_docs.clear();
+            state.flushing_doc_count = 0;
+            state.flushing_approx_bytes = 0;
             state.tail_epoch += 1;
             let (mut docs, mut seqs) = (Vec::new(), Vec::new());
             for (chunk, chunk_seqs) in failed_docs {
@@ -3646,6 +3679,8 @@ impl Indexer {
             }
             state.flushing_ids.clear();
             state.flushing_docs.clear();
+            state.flushing_doc_count = 0;
+            state.flushing_approx_bytes = 0;
             state.tail_epoch += 1;
             state.manifest.record_wal_checkpoint(origin, checkpoint);
             for (seg_id, docs, footer) in succeeded {
@@ -3709,11 +3744,16 @@ impl Indexer {
     /// `min_docs_per_writer` documents *per* writer to give it -- a handful
     /// of buffered docs (the common case under light load) always yields
     /// exactly one chunk, matching pre-parallel behavior exactly.
+    #[allow(clippy::type_complexity)]
     fn take_flush_chunks_in(
         state: &mut NamespaceState,
         max_writers: usize,
         min_docs_per_writer: usize,
-    ) -> Vec<(Vec<Document>, Vec<u64>, SegmentId, Bm25Params)> {
+    ) -> (
+        Vec<(Vec<Document>, Vec<u64>, SegmentId, Bm25Params)>,
+        usize,
+        u64,
+    ) {
         let time_partition = state
             .manifest
             .schema
@@ -3721,15 +3761,16 @@ impl Indexer {
             .and_then(|s| s.time_partition.clone());
         let time_field = state.manifest.effective_time_field().to_string();
         let Some(buf) = state.buffer.as_mut() else {
-            return Vec::new();
+            return (Vec::new(), 0, 0);
         };
         if buf.documents.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0, 0);
         }
         let max_writers = max_writers.max(1);
         let min_docs_per_writer = min_docs_per_writer.max(1);
 
-        let (docs, seqs) = buf.take_all();
+        let (docs, seqs, taken_bytes) = buf.take_all_with_bytes();
+        let taken_docs = docs.len();
         let bm25_params = buf.bm25_params.clone();
         let ns_prefix = buf.segment_prefix.clone();
 
@@ -3805,7 +3846,7 @@ impl Indexer {
                     chunks.push((piece, piece_seqs, seg_id, bm25_params.clone()));
                 }
             }
-            return chunks;
+            return (chunks, taken_docs, taken_bytes);
         }
 
         let total = docs.len();
@@ -3820,7 +3861,7 @@ impl Indexer {
             buf.segment_counter += 1;
             chunks.push((piece, piece_seqs, seg_id, bm25_params.clone()));
         }
-        chunks
+        (chunks, taken_docs, taken_bytes)
     }
 
     /// Synchronous flush used only by callers already holding `state` for
@@ -4681,7 +4722,7 @@ impl Indexer {
 
     pub fn flush_all(&self) -> Result<(), KoshaError> {
         let namespaces: Vec<NamespaceId> = {
-            let map = self.namespaces.lock().unwrap();
+            let map = self.namespaces.read().unwrap();
             map.keys().cloned().collect()
         };
         for ns in namespaces {
@@ -5332,7 +5373,7 @@ impl Indexer {
     /// [`Self::drop_namespace`]. Returns whether it was known.
     pub fn forget_namespace(&self, namespace: &NamespaceId) -> bool {
         let handle = {
-            let map = self.namespaces.lock().unwrap();
+            let map = self.namespaces.read().unwrap();
             match map.get(namespace) {
                 Some(handle) => handle.clone(),
                 None => return false,
@@ -5405,8 +5446,7 @@ impl Indexer {
     /// The fixed shard count of a sharded root namespace (#207); `None` for
     /// an ordinary namespace, a shard, or one this indexer does not know.
     pub fn shard_count(&self, namespace: &NamespaceId) -> Option<u32> {
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let state = handle.state.lock().unwrap();
         if !state.known {
             return None;
@@ -5422,8 +5462,7 @@ impl Indexer {
         &self,
         namespace: &NamespaceId,
     ) -> Option<Vec<(String, kosha_core::EmbeddingSpec)>> {
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let state = handle.state.lock().unwrap();
         let schema = state.manifest.schema.as_ref()?;
         let mut fields = schema.embedded_fields().peekable();
@@ -5450,8 +5489,7 @@ impl Indexer {
         namespace: &NamespaceId,
         footers: impl IntoIterator<Item = std::sync::Arc<kosha_core::Footer>>,
     ) -> usize {
-        let map = self.namespaces.lock().unwrap();
-        let Some(handle) = map.get(namespace) else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return 0;
         };
         let mut state = handle.state.lock().unwrap();
@@ -5475,16 +5513,14 @@ impl Indexer {
 
     /// Segments in the namespace's local manifest, without cloning it.
     pub fn segment_count(&self, namespace: &NamespaceId) -> Option<usize> {
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let state = handle.state.lock().unwrap();
         state.known.then_some(state.manifest.segments.len())
     }
 
     /// The namespace's manifest version, without cloning the manifest.
     pub fn manifest_version(&self, namespace: &NamespaceId) -> Option<u64> {
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let state = handle.state.lock().unwrap();
         state.known.then_some(state.manifest.version)
     }
@@ -5538,8 +5574,7 @@ impl Indexer {
     /// it only when the namespace changes (see [`ManifestStamp`]).
     pub fn manifest_shared(&self, namespace: &NamespaceId) -> Option<Arc<Manifest>> {
         self.ensure_deletes(namespace);
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let mut state = handle.state.lock().unwrap();
         if !state.known {
             return None;
@@ -5568,7 +5603,7 @@ impl Indexer {
 
     /// The committed version the writer's local manifest is based on.
     pub fn published_version(&self, namespace: &NamespaceId) -> Option<u64> {
-        let handle = self.namespaces.lock().unwrap().get(namespace).cloned()?;
+        let handle = self.namespaces.read().unwrap().get(namespace).cloned()?;
         let state = handle.state.lock().unwrap();
         state.known.then_some(state.published_version)
     }
@@ -5577,8 +5612,7 @@ impl Indexer {
     /// anchor advances only after a successful control-store commit.
     pub fn publication_snapshot(&self, namespace: &NamespaceId) -> Option<(u64, Manifest)> {
         self.ensure_deletes(namespace);
-        let map = self.namespaces.lock().unwrap();
-        let handle = map.get(namespace)?;
+        let handle = self.namespaces.read().unwrap().get(namespace)?.clone();
         let state = handle.state.lock().unwrap();
         if !state.known {
             return None;
@@ -5609,8 +5643,7 @@ impl Indexer {
     /// flush timer (`KOSHA_FLUSH_MAX_AGE_MS`) to tell which namespaces still
     /// have invisible writes.
     pub fn pending_doc_count(&self, namespace: &NamespaceId) -> usize {
-        let map = self.namespaces.lock().unwrap();
-        let Some(handle) = map.get(namespace) else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return 0;
         };
         let state = handle.state.lock().unwrap();
@@ -5628,43 +5661,38 @@ impl Indexer {
     /// plus a flush round in progress. The backlog `KOSHA_MAX_UNINDEXED_*`
     /// caps (#255). `(0, 0)` for an unknown namespace.
     pub fn unindexed_usage(&self, namespace: &NamespaceId) -> (usize, u64) {
-        let map = self.namespaces.lock().unwrap();
-        let Some(handle) = map.get(namespace) else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return (0, 0);
         };
         let state = handle.state.lock().unwrap();
-        let flushing = state.flushing_docs.iter().flat_map(|chunk| chunk.iter());
-        let buffered = state.buffer.iter().flat_map(|b| b.documents.iter());
-        flushing.chain(buffered).fold((0, 0), |(docs, bytes), doc| {
-            (docs + 1, bytes + approx_document_bytes(doc))
-        })
+        let (buf_docs, buf_bytes) = state
+            .buffer
+            .as_ref()
+            .map_or((0, 0), |b| (b.documents.len(), b.approx_bytes));
+        (
+            state.flushing_doc_count + buf_docs,
+            state.flushing_approx_bytes.saturating_add(buf_bytes),
+        )
     }
 
     /// Approximate bytes not yet represented by a segment, including WAL
     /// records awaiting replay after recovery.
     pub fn pending_storage_bytes(&self, namespace: &NamespaceId) -> u64 {
-        let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return 0;
         };
         let state = handle.state.lock().unwrap();
-        state
-            .flushing_docs
+        let buf_bytes = state.buffer.as_ref().map_or(0, |b| b.approx_bytes);
+        let recovered_bytes = state
+            .recovered
             .iter()
-            .flat_map(|chunk| chunk.iter())
-            .chain(
-                state
-                    .buffer
-                    .iter()
-                    .flat_map(|buffer| buffer.documents.iter()),
-            )
-            .chain(
-                state
-                    .recovered
-                    .iter()
-                    .flat_map(|(_, record)| record.documents.iter()),
-            )
+            .flat_map(|(_, record)| record.documents.iter())
             .map(approx_document_bytes)
-            .fold(0, u64::saturating_add)
+            .fold(0u64, u64::saturating_add);
+        state
+            .flushing_approx_bytes
+            .saturating_add(buf_bytes)
+            .saturating_add(recovered_bytes)
     }
 
     /// The namespace's unindexed tail (#255): every acknowledged write that
@@ -5687,7 +5715,7 @@ impl Indexer {
         known_fingerprint: Option<&str>,
     ) -> Result<Option<UnindexedTail>, KoshaError> {
         self.ensure_deletes(namespace);
-        let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return Ok(None);
         };
         loop {
@@ -5950,16 +5978,13 @@ impl Indexer {
     fn forget_committed_in(state: &mut NamespaceState, checkpoint: u64) {
         let mut changed = false;
         if let Some(buf) = state.buffer.as_mut() {
-            let mut dropped_bytes = 0u64;
-            buf.retain(|doc, seq| {
+            buf.retain(|_, seq| {
                 let keep = seq > checkpoint;
                 if !keep {
-                    dropped_bytes += approx_document_bytes(doc);
                     changed = true;
                 }
                 keep
             });
-            buf.approx_bytes = buf.approx_bytes.saturating_sub(dropped_bytes);
             if buf.documents.is_empty() {
                 state.replay_required = false;
             }
@@ -6433,7 +6458,7 @@ impl Indexer {
     /// Empty in the common case. A superset is harmless.
     pub fn rebase_reads(&self, namespace: &NamespaceId, remote: &Manifest) -> Vec<PathBuf> {
         self.ensure_deletes(namespace);
-        let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
+        let Some(handle) = self.namespaces.read().unwrap().get(namespace).cloned() else {
             return Vec::new();
         };
         let state = handle.state.lock().unwrap();
@@ -6635,7 +6660,7 @@ impl Indexer {
             let (referenced, committed) = {
                 let handle = self
                     .namespaces
-                    .lock()
+                    .read()
                     .unwrap()
                     .get(&entry.namespace)
                     .cloned();
@@ -6721,7 +6746,7 @@ impl Indexer {
     /// retired, waiting for object-store GC (`kosha_retired_segments`).
     pub fn retired_segment_count(&self) -> usize {
         let handles: Vec<Arc<NamespaceHandle>> =
-            self.namespaces.lock().unwrap().values().cloned().collect();
+            self.namespaces.read().unwrap().values().cloned().collect();
         handles
             .iter()
             .map(|h| {
@@ -6738,16 +6763,16 @@ impl Indexer {
     }
 
     pub fn namespaces(&self) -> Vec<NamespaceId> {
-        let map = self.namespaces.lock().unwrap();
-        map.iter()
-            .filter_map(|(id, handle)| {
-                let state = handle.state.lock().unwrap();
-                if state.known {
-                    Some(id.clone())
-                } else {
-                    None
-                }
-            })
+        let entries: Vec<(NamespaceId, Arc<NamespaceHandle>)> = self
+            .namespaces
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(id, handle)| (id.clone(), Arc::clone(handle)))
+            .collect();
+        entries
+            .into_iter()
+            .filter_map(|(id, handle)| handle.state.lock().unwrap().known.then_some(id))
             .collect()
     }
 }
@@ -7779,6 +7804,40 @@ mod tests {
         assert!(flushed.is_empty());
         assert_eq!(flushed.manifest_version, idx.manifest_version(&ns).unwrap());
         assert_eq!(idx.unindexed_usage(&ns), (0, 0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unindexed_usage_tracks_exact_bytes_across_upserts_and_flushes() {
+        let dir = std::env::temp_dir().join(format!("kosha-unindexed-o1-{}", uuid::Uuid::new_v4()));
+        let idx = Indexer::new(dir.clone()).with_flush_threshold(100);
+        let ns = NamespaceId("ns".into());
+        let doc = |id: &str, text: &str| Document {
+            id: DocumentId(id.into()),
+            fields: vec![Field::text("text", text)],
+        };
+        let d1 = doc("a", "short");
+        let d2 = doc("b", "medium-sized-payload");
+        let d1_v2 = doc("a", "much-longer-replacement-payload-for-a");
+        let d3 = doc("c", "third-doc");
+
+        idx.index_documents(ns.clone(), vec![d1.clone(), d2.clone()])
+            .unwrap();
+        let expected_1 = approx_document_bytes(&d1) + approx_document_bytes(&d2);
+        assert_eq!(idx.unindexed_usage(&ns), (2, expected_1));
+        assert_eq!(idx.pending_storage_bytes(&ns), expected_1);
+
+        // Overwriting an already-buffered doc replaces its bytes cleanly.
+        idx.index_documents(ns.clone(), vec![d1_v2.clone(), d3.clone()])
+            .unwrap();
+        let expected_2 =
+            approx_document_bytes(&d2) + approx_document_bytes(&d1_v2) + approx_document_bytes(&d3);
+        assert_eq!(idx.unindexed_usage(&ns), (3, expected_2));
+        assert_eq!(idx.pending_storage_bytes(&ns), expected_2);
+
+        idx.flush_namespace(&ns).unwrap();
+        assert_eq!(idx.unindexed_usage(&ns), (0, 0));
+        assert_eq!(idx.pending_storage_bytes(&ns), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

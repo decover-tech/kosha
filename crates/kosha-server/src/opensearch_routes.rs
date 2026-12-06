@@ -492,7 +492,10 @@ pub(crate) fn route(
         Op::Mget => {
             done(body_json(body).and_then(|b| docs::mget(&index, &b, &params, tenant, state)))
         }
-        Op::Bulk => done(docs::bulk(&index, body, &params, tenant, state)),
+        Op::Bulk => match docs::bulk_raw(&index, body, &params, tenant, state) {
+            Ok((status, text)) => respond_raw(status, &text, "application/json"),
+            Err(e) => error_response(&e),
+        },
         Op::Refresh => done(docs::refresh(&index, tenant, state)),
         Op::Flush => done(docs::refresh(&index, tenant, state)),
         Op::DocExists => head(match docs::get_doc(&index, &id, &params, tenant, state) {
