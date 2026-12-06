@@ -23,8 +23,18 @@ use crate::usage::{PipelineStats, UsageMeter};
 
 /// The server's metrics, with the usage and billing collectors of this
 /// pod registered when they are on.
-pub(crate) fn server_metrics(usage: Option<&UsageMeter>, billing: Option<&Billing>) -> Metrics {
+pub(crate) fn server_metrics(
+    role: crate::role::Role,
+    usage: Option<&UsageMeter>,
+    billing: Option<&Billing>,
+) -> Metrics {
     let mut metrics = Metrics::from_env();
+    #[cfg(feature = "s3")]
+    metrics.register_collector(Box::new(crate::s3_metrics::S3Collector {
+        role: role.as_str(),
+    }));
+    #[cfg(not(feature = "s3"))]
+    let _ = role;
     if let Some(usage) = usage {
         metrics.register_collector(Box::new(UsageCollector(usage.stats())));
     }

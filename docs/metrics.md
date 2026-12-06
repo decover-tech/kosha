@@ -196,6 +196,60 @@ Present only on a pod with `KOSHA_BILLING=on` (#349).
 | `kosha_billing_catalog_reloads_total` | counter | `outcome` | Plan catalog reloads: `applied`, or `rejected` (invalid, or drops a plan an account is on; the old catalog stays) |
 | `kosha_billing_refresh_failures_total` | counter | none | Standings refreshes that failed; the pod enforces its previous standings |
 
+### S3 requests
+
+Present on builds with the **s3** feature. One SDK interceptor on the S3 client counts every
+request Kosha sends: segment uploads and reads, the object-store WAL, exports, segment GC and
+namespace migration all share that client. Only series that have counted something are
+emitted. Labels:
+
+- `op`: the S3 API call. `put` (PutObject), `get` (GetObject), `head` (HeadObject), `list`
+  (ListObjectsV2, ListObjectVersions), `delete` (DeleteObject), `delete_batch` (DeleteObjects,
+  up to 1,000 keys each), `copy` (CopyObject), `multipart_create`, `multipart_upload_part`,
+  `multipart_upload_part_copy`, `multipart_complete`, `multipart_abort`, `multipart_list`
+  (ListMultipartUploads), `other`.
+- `component`: what the object is, from its key. `segment` (files under
+  `{tenant}/{namespace}/{segment}/`, and listings of a namespace), `wal` (`_wal/`), `manifest`
+  (a segment's `_COMMIT` marker: the per-segment object manifest listing every file with its
+  size and CRC; the namespace manifest itself lives in the control store, not S3), `export`
+  (`_exports/`), `deletion` (deletion vectors, `deletes-*.roaring`), `other` (the warm set,
+  startup probes, bucket-wide listings, and `delete_batch`, whose keys travel in the body).
+- `outcome`: `ok` (2xx/3xx). `transient`: throttled (429 or a throttling code such as `503
+  SlowDown`), a 5xx, a request timeout, or no answer at all (connection reset or timed out;
+  the request may have reached S3) — the classes the SDK retries. `permanent`: any other 4xx,
+  including the expected ones (a 404 from an existence check, a 412 from a conditional put that
+  lost). `cancelled`: sent, then abandoned because the caller's deadline passed (the WAL's
+  `KOSHA_WAL_S3_TIMEOUT_MS`, a search deadline); S3 may still have served and billed it.
+- `role`: this process's `KOSHA_ROLE`. There is no namespace or tenant label.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `kosha_s3_requests_total` | counter | `op`, `component`, `outcome`, `role` | Requests sent, **one per SDK attempt**: a put the SDK retried after a `503 SlowDown` is two requests. S3 bills each attempt, so this is the series to cost. An attempt that never left the process (a credential or signing failure) is not counted |
+| `kosha_s3_operations_total` | counter | `op`, `component`, `outcome`, `role` | Logical calls, one per SDK operation, with the outcome after the SDK's retries. `requests - operations` is the retry count |
+| `kosha_s3_bytes_total` | counter | `op` (`put`, `get`), `component`, `role` | Payload bytes. `put`: the request body of every transmitted PutObject and UploadPart attempt (retries included). `get`: the `content-length` of every 2xx GetObject answer (a ranged read counts its range), whether or not the caller read the whole body |
+
+S3 list prices (S3 Standard, us-east-1, at the time of writing — verify against the AWS
+pricing page for your region and storage class): PUT, COPY, POST and LIST requests $0.005 per
+1,000; GET and all other requests (HEAD included) $0.0004 per 1,000; DELETE and CANCEL requests
+are free (`delete_batch` is DeleteObjects, sent as a POST: check how your bill classes it). In `op` terms: `put`, `copy`, `list`, `multipart_create`, `multipart_upload_part`,
+`multipart_upload_part_copy`, `multipart_complete` and `multipart_list` are the
+$0.005 class; `get`, `head` and `other` are the $0.0004 class; `delete`, `delete_batch` and
+`multipart_abort` are free. Request cost per hour over every pod:
+
+    3600 * (
+        sum(rate(kosha_s3_requests_total{op=~"put|copy|list|multipart_create|multipart_upload_part|multipart_upload_part_copy|multipart_complete|multipart_list"}[5m])) * 0.005
+      + sum(rate(kosha_s3_requests_total{op=~"get|head|other"}[5m])) * 0.0004
+    ) / 1000
+
+Add `by (role)` or `by (component)` to both sums to split it. PUTs per flushed segment, as a
+benchmark reads them: `increase(kosha_s3_requests_total{op="put",component=~"segment|manifest"}[1h])`
+divided by the segments flushed in the hour. Retry rate:
+`sum(rate(kosha_s3_requests_total[5m])) - sum(rate(kosha_s3_operations_total[5m]))`.
+
+Cost of counting: per attempt (never per cache hit), one typed lookup in the SDK's config bag,
+a scan of the request path without allocating, one small state entry in the config bag, and a
+few relaxed atomic adds. Against an S3 round trip of milliseconds it is noise.
+
 ### Postgres connections
 
 Present once the process has opened a Postgres store (`DATABASE_URL`, **postgres** build). Read

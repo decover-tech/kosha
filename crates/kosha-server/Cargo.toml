@@ -10,7 +10,13 @@ workspace = true
 
 [features]
 default = []
-s3 = ["dep:aws-sdk-s3", "dep:aws-config", "dep:aws-smithy-types"]
+s3 = [
+    "dep:aws-sdk-s3",
+    "dep:aws-config",
+    "dep:aws-smithy-types",
+    # `s3_metrics`: the operation name (`Metadata`) an interceptor reads.
+    "dep:aws-smithy-runtime-api",
+]
 postgres = ["kosha-control/postgres"]
 onnx = ["dep:tract-onnx", "dep:tokenizers"]
 migrate = [
