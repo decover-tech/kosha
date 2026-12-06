@@ -74,6 +74,7 @@ mod console_oauth;
 mod console_saml;
 mod dashboard;
 mod deletion_purge;
+mod dict_spans;
 mod doc_read;
 mod doc_spans;
 #[cfg(all(test, feature = "s3"))]
@@ -413,6 +414,19 @@ struct AppState {
     posting_promotions: doc_spans::PromotionQueue,
     /// Process totals of posting bytes fetched, for `GET /stats`.
     posting_reads: posting_spans::PostingReadCounters,
+    /// How blocked v9 `inverted.idx` dictionaries are fetched from S3: ranged
+    /// dictionary blocks via `inverted.prefix` (default) or whole files
+    /// (`KOSHA_INVERTED_DICT_READ_MODE`). See [`dict_spans`].
+    #[cfg(feature = "s3")]
+    dict_read_mode: doc_spans::ReadMode,
+    /// Ranged dictionary-block fetcher + promotion bookkeeping for v9 blocked
+    /// `inverted.idx` segments.
+    #[cfg(feature = "s3")]
+    dict_span_hydrator: dict_spans::DictSpanHydrator,
+    /// Blocked `inverted.idx` files hot enough on the ranged path to hydrate
+    /// whole, drained by the `kosha-dict-promote` thread.
+    #[cfg(feature = "s3")]
+    dict_promotions: doc_spans::PromotionQueue,
     /// Writes of fetched spans into the span cache, drained by the
     /// `kosha-span-writer` thread so no request (or rayon scoring task)
     /// writes to disk. See [`span_writes`].
@@ -2947,6 +2961,9 @@ impl AppState {
             posting_spans::config_from_env(),
         );
         #[cfg(feature = "s3")]
+        let dict_span_hydrator =
+            dict_spans::DictSpanHydrator::new(data_dir.clone(), dict_spans::config_from_env());
+        #[cfg(feature = "s3")]
         let hydrate_request_max_bytes = std::env::var("KOSHA_HYDRATE_REQUEST_MAX_BYTES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -3115,6 +3132,12 @@ impl AppState {
             #[cfg(feature = "s3")]
             posting_promotions: doc_spans::PromotionQueue::default(),
             posting_reads: posting_spans::PostingReadCounters::default(),
+            #[cfg(feature = "s3")]
+            dict_read_mode: dict_spans::read_mode_from_env(),
+            #[cfg(feature = "s3")]
+            dict_span_hydrator,
+            #[cfg(feature = "s3")]
+            dict_promotions: doc_spans::PromotionQueue::default(),
             span_writes: span_writes::SpanWriteQueue::new(
                 span_writes::SPAN_WRITE_QUEUE_BYTES,
                 span_writes::SPAN_HELD_BYTES,
@@ -7076,6 +7099,28 @@ impl AppState {
         };
         let mut fetched_footers = self.remember_local_footers(ns, manifest);
 
+        let needs_full_dict = query_needs_full_inverted_dict(query);
+        let dict_ranged = self.dict_read_mode == doc_spans::ReadMode::Ranged && !needs_full_dict;
+        let prefix_eligible_set =
+            |footers: &HashMap<PathBuf, &kosha_core::Footer>| -> std::collections::HashSet<PathBuf> {
+                if !dict_ranged {
+                    return std::collections::HashSet::new();
+                }
+                manifest
+                    .segments
+                    .iter()
+                    .zip(&all_seg_paths)
+                    .filter(|(entry, seg_path)| {
+                        segment_is_blocked_inverted(
+                            Some(entry),
+                            footers.get(*seg_path).copied(),
+                            seg_path,
+                        )
+                    })
+                    .map(|(_, seg_path)| seg_path.clone())
+                    .collect()
+            };
+
         let (knn_pruned, to_hydrate, stats_only, mut outcome) = if defer_footers {
             let knn_pruned = search.as_ref().map(|_| std::collections::HashSet::new());
             let to_hydrate = all_seg_paths.clone();
@@ -7097,11 +7142,13 @@ impl AppState {
                         })
                 })
                 .collect();
+            let prefix_eligible = prefix_eligible_set(&manifest_footers);
             let outcome = self.ensure_scoring_files_local_inner(
                 &to_hydrate,
                 None,
                 &HashMap::new(),
                 &manifest_footers,
+                &prefix_eligible,
                 request,
                 true,
                 true,
@@ -7193,11 +7240,13 @@ impl AppState {
                     filter_files.insert(seg_path, files);
                 }
             }
+            let prefix_eligible = prefix_eligible_set(&manifest_footers);
             let mut outcome = self.ensure_scoring_files_local_inner(
                 &to_hydrate,
                 knn_field,
                 &filter_files,
                 &manifest_footers,
+                &prefix_eligible,
                 request,
                 true,
                 false,
@@ -7243,6 +7292,19 @@ impl AppState {
             posting_blob_files_for_query(query, &query_analysis, analyses.iter().copied());
         let posting_terms =
             posting_terms_for_query(query, &query_analysis, analyses.iter().copied());
+
+        let dict_outcome = self.ensure_query_dict_blocks(
+            ns,
+            manifest,
+            &to_hydrate,
+            &posting_terms,
+            needs_full_dict,
+            request,
+        );
+        outcome.files_fetched += dict_outcome.files_fetched;
+        outcome.bytes_fetched += dict_outcome.bytes_fetched;
+        outcome.missing.extend(dict_outcome.missing);
+        outcome.rounds += dict_outcome.rounds;
 
         let postings_outcome = self.ensure_query_postings(
             ns,
@@ -7302,13 +7364,24 @@ impl AppState {
             // rather than with a `df` that leaves the segment out. The
             // terms' postings come the same way as for scored segments:
             // ranged spans where the segment allows (#245).
-            let stats_files = self.ensure_scoring_files_local(
+            let stats_prefix_eligible = prefix_eligible_set(&manifest_footers);
+            let stats_files = self.ensure_scoring_files_local_inner(
                 &stats_only,
                 None,
                 &HashMap::new(),
                 &manifest_footers,
+                &stats_prefix_eligible,
                 request,
                 false, // best effort: a miss does not fail the search
+                false,
+            );
+            let stats_dict = self.ensure_query_dict_blocks(
+                ns,
+                manifest,
+                &stats_only,
+                &posting_terms,
+                needs_full_dict,
+                request,
             );
             let stats_postings = self.ensure_query_postings(
                 ns,
@@ -7318,8 +7391,10 @@ impl AppState {
                 &posting_files,
                 request,
             );
-            outcome.files_fetched += stats_files.files_fetched + stats_postings.files_fetched;
-            outcome.bytes_fetched += stats_files.bytes_fetched + stats_postings.bytes_fetched;
+            outcome.files_fetched +=
+                stats_files.files_fetched + stats_dict.files_fetched + stats_postings.files_fetched;
+            outcome.bytes_fetched +=
+                stats_files.bytes_fetched + stats_dict.bytes_fetched + stats_postings.bytes_fetched;
         }
         outcome.files_fetched += footer_files;
         outcome.bytes_fetched += footer_bytes;
@@ -7383,12 +7458,12 @@ impl AppState {
     /// [`Self::segment_is_scoring_complete`] with `vectors_ranged`: kNN
     /// postings are read by range (#245), so a clustered segment needs only
     /// its `vector.offsets` locally, not the whole `vector.idx`.
-    #[cfg(feature = "s3")]
     ///
     /// `filter_files` is what this query needs of the segment's filter
     /// index (#244): empty for a query that reads no filter columns,
     /// `filters.bin` for a legacy segment, `filters.toc` plus the query's
     /// columns for a columnar one.
+    #[cfg(all(test, feature = "s3"))]
     fn scoring_complete(
         seg_path: &Path,
         knn_field: Option<&str>,
@@ -7396,12 +7471,32 @@ impl AppState {
         filter_files: &[String],
         manifest_footer: Option<&kosha_core::Footer>,
     ) -> bool {
-        Self::scoring_gap(
+        Self::scoring_complete_with_prefix(
             seg_path,
             knn_field,
             vectors_ranged,
             filter_files,
             manifest_footer,
+            false,
+        )
+    }
+
+    #[cfg(feature = "s3")]
+    fn scoring_complete_with_prefix(
+        seg_path: &Path,
+        knn_field: Option<&str>,
+        vectors_ranged: bool,
+        filter_files: &[String],
+        manifest_footer: Option<&kosha_core::Footer>,
+        prefix_eligible: bool,
+    ) -> bool {
+        Self::scoring_gap_with_prefix(
+            seg_path,
+            knn_field,
+            vectors_ranged,
+            filter_files,
+            manifest_footer,
+            prefix_eligible,
         )
         .is_none()
     }
@@ -7409,17 +7504,21 @@ impl AppState {
     /// The first check of [`Self::scoring_complete`] that `seg_path` fails,
     /// or `None` when it is complete.
     #[cfg(feature = "s3")]
-    fn scoring_gap<'a>(
+    fn scoring_gap_with_prefix<'a>(
         seg_path: &Path,
         knn_field: Option<&'a str>,
         vectors_ranged: bool,
         filter_files: &'a [String],
         manifest_footer: Option<&kosha_core::Footer>,
+        prefix_eligible: bool,
     ) -> Option<ScoringGap<'a>> {
         if manifest_footer.is_none() && !file_present_nonempty(&seg_path.join("footer.json")) {
             return Some(ScoringGap::Footer);
         }
-        if !file_present_nonempty(&seg_path.join("inverted.idx")) {
+        let inverted_ok = file_present_nonempty(&seg_path.join("inverted.idx"))
+            || (prefix_eligible
+                && file_present_nonempty(&seg_path.join(kosha_segment::INVERTED_PREFIX_FILE)));
+        if !inverted_ok {
             return Some(ScoringGap::InvertedIdx);
         }
         if let Some(f) = filter_files
@@ -7557,7 +7656,7 @@ impl AppState {
     /// `log_missing` (a set whose miss fails the request) one WARN then names
     /// the count and the first few segments with the failed check and this
     /// request's role.
-    #[cfg(feature = "s3")]
+    #[cfg(all(test, feature = "s3"))]
     fn ensure_scoring_files_local(
         &self,
         seg_paths: &[PathBuf],
@@ -7567,11 +7666,13 @@ impl AppState {
         request: &Arc<RequestHydration>,
         log_missing: bool,
     ) -> HydrationOutcome {
+        let no_prefix = std::collections::HashSet::new();
         self.ensure_scoring_files_local_inner(
             seg_paths,
             knn_field,
             filter_files,
             manifest_footers,
+            &no_prefix,
             request,
             log_missing,
             false,
@@ -7586,6 +7687,7 @@ impl AppState {
         knn_field: Option<&str>,
         filter_files: &HashMap<PathBuf, Vec<String>>,
         manifest_footers: &HashMap<PathBuf, &kosha_core::Footer>,
+        prefix_eligible: &std::collections::HashSet<PathBuf>,
         request: &Arc<RequestHydration>,
         log_missing: bool,
         assume_lazy_without_footer: bool,
@@ -7596,18 +7698,20 @@ impl AppState {
 
         let vectors_ranged = self.posting_read_mode == doc_spans::ReadMode::Ranged;
         let filters_of = |p: &Path| filter_files.get(p).map(Vec::as_slice).unwrap_or(&[]);
+        let is_prefix = |p: &Path| prefix_eligible.contains(p);
         let mut outcome = HydrationOutcome::default();
         let roles = hydrate_single_flight(
             &self.in_flight_segments,
             seg_paths,
             HYDRATE_OWNER_SCORING,
             |p, first_round| {
-                let complete = Self::scoring_complete(
+                let complete = Self::scoring_complete_with_prefix(
                     p,
                     knn_field,
                     vectors_ranged,
                     filters_of(p),
                     manifest_footers.get(p).copied(),
+                    is_prefix(p),
                 );
                 // A search's segment found with its scoring files already local
                 // is a disk-cache hit for its tenant; one that must hydrate is a
@@ -7679,7 +7783,18 @@ impl AppState {
                         logical_paths.push((format!("{s3_prefix}/footer.json"), 0));
                     }
                     if !file_present_nonempty(&seg_path.join("inverted.idx")) {
-                        logical_paths.push((format!("{s3_prefix}/inverted.idx"), 0));
+                        if is_prefix(seg_path) {
+                            if !file_present_nonempty(
+                                &seg_path.join(kosha_segment::INVERTED_PREFIX_FILE),
+                            ) {
+                                logical_paths.push((
+                                    format!("{s3_prefix}/{}", kosha_segment::INVERTED_PREFIX_FILE),
+                                    0,
+                                ));
+                            }
+                        } else {
+                            logical_paths.push((format!("{s3_prefix}/inverted.idx"), 0));
+                        }
                     }
                     // Only the filter files this query reads: a columnar
                     // segment's TOC plus the columns the query names (#244),
@@ -7972,12 +8087,13 @@ impl AppState {
         const LOGGED_SEGMENTS: usize = 3;
         let mut detail: Vec<String> = Vec::new();
         for p in seg_paths {
-            let Some(gap) = Self::scoring_gap(
+            let Some(gap) = Self::scoring_gap_with_prefix(
                 p,
                 knn_field,
                 vectors_ranged,
                 filters_of(p),
                 manifest_footers.get(p).copied(),
+                is_prefix(p),
             ) else {
                 continue;
             };
@@ -8088,14 +8204,25 @@ impl AppState {
             posting_blob_files_for_query(query, &query_analysis, analyses.iter().copied());
         let posting_terms =
             posting_terms_for_query(query, &query_analysis, analyses.iter().copied());
-        if posting_files.is_empty() {
+        let needs_full_dict = query_needs_full_inverted_dict(query);
+        if posting_files.is_empty() && !needs_full_dict {
             return HydrationOutcome::default();
         }
-        // As `hydrate_segments_for_search` does: the scored segments'
-        // postings must be local, the stats-only ones' are best effort, and
-        // a segment the search skips gets none (it is never read, and its
-        // files would be fetched unpinned).
-        let mut outcome = self.ensure_query_postings(
+        // As `hydrate_segments_for_search` does: blocked v9 segments fetch only
+        // the dictionary blocks covering this query's terms (or whole
+        // `inverted.idx` for wildcard/fuzzy/prefix), then the scored segments'
+        // postings must be local, the stats-only ones' are best effort, and a
+        // segment the search skips gets none (it is never read, and its files
+        // would be fetched unpinned).
+        let mut outcome = self.ensure_query_dict_blocks(
+            ns,
+            manifest,
+            &scoring,
+            &posting_terms,
+            needs_full_dict,
+            request,
+        );
+        let scoring_postings = self.ensure_query_postings(
             ns,
             manifest,
             &scoring,
@@ -8103,7 +8230,20 @@ impl AppState {
             &posting_files,
             request,
         );
+        outcome.files_fetched += scoring_postings.files_fetched;
+        outcome.bytes_fetched += scoring_postings.bytes_fetched;
+        outcome.missing.extend(scoring_postings.missing);
+        outcome.rounds += scoring_postings.rounds;
+        outcome.postings = scoring_postings.postings;
         if !stats_only.is_empty() {
+            let stats_dict = self.ensure_query_dict_blocks(
+                ns,
+                manifest,
+                &stats_only,
+                &posting_terms,
+                needs_full_dict,
+                request,
+            );
             let stats = self.ensure_query_postings(
                 ns,
                 manifest,
@@ -8112,11 +8252,146 @@ impl AppState {
                 &posting_files,
                 request,
             );
-            outcome.files_fetched += stats.files_fetched;
-            outcome.bytes_fetched += stats.bytes_fetched;
+            outcome.files_fetched += stats_dict.files_fetched + stats.files_fetched;
+            outcome.bytes_fetched += stats_dict.bytes_fetched + stats.bytes_fetched;
         }
         // A shed anywhere above, the best-effort stats fetch included, is a
         // 429, as on the cold path.
+        outcome.set_shed(request);
+        outcome
+    }
+
+    /// Make dictionary blocks covering `terms` (or whole `inverted.idx` when
+    /// `needs_full_dict` or `KOSHA_INVERTED_DICT_READ_MODE=whole`) local for
+    /// every v9 blocked segment in `seg_paths`.
+    ///
+    /// Legacy monolithic segments (which already have whole `inverted.idx`
+    /// local from the scoring round) are skipped in O(1).
+    #[cfg(feature = "s3")]
+    fn ensure_query_dict_blocks(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+        seg_paths: &[PathBuf],
+        terms: &[String],
+        needs_full_dict: bool,
+        request: &Arc<RequestHydration>,
+    ) -> HydrationOutcome {
+        let Some(ref s3) = self.s3_storage else {
+            return HydrationOutcome::default();
+        };
+        if seg_paths.is_empty() {
+            return HydrationOutcome::default();
+        }
+        let whole_mode = self.dict_read_mode == doc_spans::ReadMode::Whole || needs_full_dict;
+        if !whole_mode && terms.is_empty() {
+            return HydrationOutcome::default();
+        }
+
+        let seg_entries: HashMap<PathBuf, &kosha_core::ManifestEntry> = manifest
+            .segments
+            .iter()
+            .map(|e| (manifest.segment_dir(&self.data_dir, ns, &e.segment_id), e))
+            .collect();
+
+        let mut blocked_without_whole: Vec<PathBuf> = Vec::new();
+        for seg in seg_paths {
+            let entry = seg_entries.get(seg).copied();
+            let footer = entry.and_then(|e| manifest.segment_footer(&e.segment_id));
+            if !segment_is_blocked_inverted(entry, footer, seg) {
+                continue;
+            }
+            if file_present_nonempty(&seg.join("inverted.idx")) {
+                continue;
+            }
+            blocked_without_whole.push(seg.clone());
+        }
+        if blocked_without_whole.is_empty() {
+            return HydrationOutcome::default();
+        }
+
+        let mut outcome = HydrationOutcome::default();
+        if whole_mode {
+            let (files, bytes) =
+                self.ensure_files_local(&blocked_without_whole, "inverted.idx", request);
+            outcome.files_fetched += files;
+            outcome.bytes_fetched += bytes;
+            let mut any_missing = false;
+            for seg in &blocked_without_whole {
+                if !file_present_nonempty(&seg.join("inverted.idx")) {
+                    any_missing = true;
+                    if let Ok(rel) = seg.strip_prefix(&self.data_dir) {
+                        outcome
+                            .missing
+                            .push(format!("{}/inverted.idx", rel.to_string_lossy()));
+                    }
+                }
+            }
+            if files > 0 || any_missing {
+                outcome.rounds += 1;
+            }
+            outcome.set_shed(request);
+            return outcome;
+        }
+
+        let fetcher = doc_spans::S3RangeFetcher {
+            s3,
+            concurrency: self.scoring_hydrate_concurrency,
+            budget: &self.hydration_budget,
+            request,
+        };
+        let o = {
+            let _permit = self.hydration_semaphore.acquire("dict_spans");
+            let resolve_blocks = |seg: &Path, terms: &[String]| {
+                if let Some(Some(spans)) = seg_entries.get(seg).and_then(|e| {
+                    self.searcher
+                        .cached_dict_block_spans(&ns.0, &e.segment_id.0, terms)
+                }) {
+                    return Ok(spans);
+                }
+                kosha_segment::inverted_prefix_block_spans(seg, terms)
+            };
+            self.dict_span_hydrator.hydrate_with(
+                &blocked_without_whole,
+                terms,
+                &fetcher,
+                &self.span_writes,
+                &resolve_blocks,
+            )
+        };
+        request.hold_spans(o.held);
+        outcome.rounds += o.rounds;
+        outcome.bytes_fetched += o.bytes;
+        outcome.missing.extend(o.missing);
+        outcome.shed |= o.shed;
+        for file_path in o.promote {
+            self.dict_promotions.push(file_path);
+        }
+        if !o.whole_fallback.is_empty() {
+            let fallback_error = o.fallback_error.unwrap_or_default();
+            let (files, bytes) =
+                self.ensure_files_local(&o.whole_fallback, "inverted.idx", request);
+            for seg in &o.whole_fallback {
+                log_ranged_fallback(
+                    seg,
+                    "inverted.idx",
+                    1,
+                    &fallback_error,
+                    bytes,
+                    &request_id(),
+                );
+                if !file_present_nonempty(&seg.join("inverted.idx")) {
+                    if let Ok(rel) = seg.strip_prefix(&self.data_dir) {
+                        outcome
+                            .missing
+                            .push(format!("{}/inverted.idx", rel.to_string_lossy()));
+                    }
+                }
+            }
+            outcome.files_fetched += files;
+            outcome.bytes_fetched += bytes;
+            outcome.rounds += 1;
+        }
         outcome.set_shed(request);
         outcome
     }
@@ -8289,11 +8564,11 @@ impl AppState {
             let o = {
                 let _permit = self.hydration_semaphore.acquire("posting_spans");
                 let resolve_spans = |seg: &Path, terms: &[String]| {
-                    if let Some(Some(spans)) = seg_ids
+                    if let Some(Some(spans_res)) = seg_ids
                         .get(seg)
                         .and_then(|id| self.searcher.cached_posting_term_spans(&ns.0, &id.0, terms))
                     {
-                        return Ok(spans);
+                        return spans_res;
                     }
                     kosha_segment::posting_term_spans(seg, terms)
                 };
@@ -8548,6 +8823,54 @@ impl AppState {
             "posting shard promote: shard={} landed={landed} fetched {files} file(s) \
              ({:.1} MB) in {:.0} ms",
             shard.display(),
+            bytes as f64 / (1024.0 * 1024.0),
+            t.elapsed().as_secs_f64() * 1e3,
+        );
+    }
+
+    /// Start the thread that promotes hot blocked `inverted.idx` files from
+    /// ranged dictionary blocks to whole local files, then drops their spans.
+    fn spawn_dict_promoter(self: &Arc<Self>) {
+        #[cfg(feature = "s3")]
+        {
+            if self.s3_storage.is_none() || self.dict_read_mode != doc_spans::ReadMode::Ranged {
+                return;
+            }
+            let weak = Arc::downgrade(self);
+            std::thread::Builder::new()
+                .name("kosha-dict-promote".into())
+                .spawn(move || loop {
+                    let Some(state) = weak.upgrade() else { return };
+                    if let Some(file_path) =
+                        state.dict_promotions.pop_timeout(Duration::from_secs(1))
+                    {
+                        state.promote_inverted_dict(&file_path);
+                    }
+                })
+                .expect("failed to spawn dict promotion thread");
+        }
+    }
+
+    /// Hydrate one whole blocked `inverted.idx` for promotion and drop its
+    /// `inverted.idx.spans/` once in place.
+    #[cfg(feature = "s3")]
+    fn promote_inverted_dict(&self, file_path: &Path) {
+        let Some(seg) = file_path.parent() else {
+            return;
+        };
+        let t = Instant::now();
+        let (files, bytes) = self.ensure_files_local(
+            &[seg.to_path_buf()],
+            "inverted.idx",
+            &RequestHydration::background(),
+        );
+        let landed = file_present_nonempty(file_path);
+        self.dict_span_hydrator
+            .finish_promotion(&self.cache, &self.span_writes, file_path, landed);
+        println!(
+            "inverted dict promote: file={} landed={landed} fetched {files} file(s) \
+             ({:.1} MB) in {:.0} ms",
+            file_path.display(),
             bytes as f64 / (1024.0 * 1024.0),
             t.elapsed().as_secs_f64() * 1e3,
         );
@@ -9380,6 +9703,7 @@ fn main() {
     state.spawn_warm_set_persister();
     state.spawn_doc_store_promoter();
     state.spawn_posting_promoter();
+    state.spawn_dict_promoter();
     state.spawn_idle_flush_timer();
     state.spawn_flush_workers();
     state.spawn_compaction_scheduler();
@@ -17377,6 +17701,7 @@ fn manifest_from_footers(footers: Vec<kosha_core::Footer>) -> kosha_core::Manife
             segment_id: footer.segment_id.clone(),
             doc_count: footer.doc_count,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
         segment_footers.insert(footer.segment_id.clone(), std::sync::Arc::new(footer));
     }
@@ -17657,6 +17982,35 @@ fn segment_filter_files(
 #[cfg(feature = "s3")]
 fn query_filter_fields(query: &SearchQuery) -> Option<FilterFields> {
     query_needs_filter_store(query).then(|| query.filter_column_fields())
+}
+
+/// Whether `query` scans the full inverted dictionary (wildcard, fuzzy, or
+/// prefix token filter) and therefore requires whole `inverted.idx` rather than
+/// ranged dictionary blocks via `inverted.prefix`.
+#[cfg(feature = "s3")]
+fn query_needs_full_inverted_dict(query: &SearchQuery) -> bool {
+    query.wildcard.is_some()
+        || query.fuzzy.is_some()
+        || token_filter_terms_for_query(query).is_none()
+        || query.rrf_subqueries().is_some_and(|mut subs| {
+            subs.any(|sub| {
+                sub.wildcard.is_some()
+                    || sub.fuzzy.is_some()
+                    || token_filter_terms_for_query(&sub).is_none()
+            })
+        })
+}
+
+/// Whether a segment uses the v9 blocked dictionary + `inverted.prefix` layout.
+#[cfg(feature = "s3")]
+fn segment_is_blocked_inverted(
+    entry: Option<&kosha_core::ManifestEntry>,
+    footer: Option<&kosha_core::Footer>,
+    seg_path: &Path,
+) -> bool {
+    entry.is_some_and(|e| e.inverted_prefix_index)
+        || footer.is_some_and(|f| f.inverted_prefix_index)
+        || file_present_nonempty(&seg_path.join(kosha_segment::INVERTED_PREFIX_FILE))
 }
 
 /// The terms whose postings a query reads, for ranged posting reads
@@ -20878,6 +21232,7 @@ mod tests {
                 segment_id: kosha_core::SegmentId(segment.into()),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22829,6 +23184,7 @@ mod tests {
             multi_vectors: Vec::new(),
             doc_store_compression: None,
             time_bounds: None,
+            inverted_prefix_index: false,
         };
         let mut query: SearchQuery = serde_json::from_str(
             r#"{"query_text": "contract breach", "filter": {"term": {"matter": "m1"}}}"#,
@@ -24467,16 +24823,19 @@ mod tests {
                     segment_id: kosha_core::SegmentId("seg-1".into()),
                     doc_count: 10,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-2".into()),
                     doc_count: 10,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-3".into()),
                     doc_count: 10,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
             ],
             segment_footers: Default::default(),
@@ -25204,6 +25563,7 @@ mod tests {
             multi_vectors: Default::default(),
             doc_store_compression: None,
             time_bounds: None,
+            inverted_prefix_index: false,
         }
     }
 
@@ -27158,6 +27518,7 @@ mod tests {
                 segment_id: kosha_core::SegmentId("seg-1".into()),
                 doc_count: 10,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -27444,6 +27805,7 @@ mod tests {
                 segment_id: kosha_core::SegmentId("seg".into()),
                 doc_count: 2000,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -27504,6 +27866,7 @@ mod tests {
                 segment_id: kosha_core::SegmentId("seg-1".into()),
                 doc_count: 10,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -30950,6 +31313,7 @@ mod tests {
             multi_vectors: Vec::new(),
             doc_store_compression: None,
             time_bounds: None,
+            inverted_prefix_index: false,
         };
         // Deliberately unsorted input: S3 listing order must not leak into
         // the rebuilt manifest.

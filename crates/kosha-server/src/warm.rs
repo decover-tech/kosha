@@ -69,9 +69,8 @@ impl FileClass {
     /// files warming never fetches (`_COMMIT`, span-cache entries).
     pub fn of_file(name: &str) -> Option<Self> {
         match name {
-            "footer.json" | "inverted.idx" | "doc_store.offsets" | "filters.bin" => {
-                Some(Self::Scoring)
-            }
+            "footer.json" | "inverted.idx" | "inverted.prefix" | "doc_store.offsets"
+            | "filters.bin" => Some(Self::Scoring),
             // Columnar filter index (#244): the TOC and its column files.
             n if kosha_core::is_filter_column_file(n) => Some(Self::Scoring),
             "doc_store.bin" | "doc_vectors.bin" => Some(Self::DocStore),
@@ -1077,6 +1076,10 @@ mod tests {
     #[test]
     fn file_classes_cover_the_segment_files_warming_fetches() {
         assert_eq!(FileClass::of_file("inverted.idx"), Some(FileClass::Scoring));
+        assert_eq!(
+            FileClass::of_file("inverted.prefix"),
+            Some(FileClass::Scoring)
+        );
         assert_eq!(
             FileClass::of_file("doc_store.offsets"),
             Some(FileClass::Scoring)

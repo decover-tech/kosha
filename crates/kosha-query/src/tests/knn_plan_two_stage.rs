@@ -391,6 +391,7 @@ fn corpus(name: &'static str, dim: usize, segments: Vec<Vec<Vec<f32>>>) -> Corpu
             segment_id: SegmentId(seg),
             doc_count,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
     }
     Corpus {
