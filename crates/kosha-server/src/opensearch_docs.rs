@@ -36,9 +36,86 @@ fn is_token_bag(items: &[Value]) -> bool {
             == 1
 }
 
+/// Maximum character length of a string mapped to `Keyword` under
+/// `DynamicMappingMode::Log` (#704). Longer strings map to `Text`.
+const LOG_KEYWORD_MAX_CHARS: usize = 256;
+
+/// Fast check for ISO-8601 / RFC 3339 timestamp strings (`YYYY-MM-DDTHH:MM:SS...`).
+fn is_iso8601_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return false;
+    }
+    b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4] == b'-'
+        && b[5].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && b[7] == b'-'
+        && b[8].is_ascii_digit()
+        && b[9].is_ascii_digit()
+        && matches!(b[10], b'T' | b't' | b' ')
+        && b[11].is_ascii_digit()
+        && b[12].is_ascii_digit()
+        && b[13] == b':'
+        && b[14].is_ascii_digit()
+        && b[15].is_ascii_digit()
+        && b[16] == b':'
+        && b[17].is_ascii_digit()
+        && b[18].is_ascii_digit()
+}
+
+/// Kosha `FieldType` wire name declared on `schema` for `name`, if any.
+fn schema_field_type(schema: &kosha_core::NamespaceSchema, name: &str) -> Option<&'static str> {
+    let raw = schema.fields.get(name)?.field_type.as_ref()?;
+    match raw {
+        Value::Number(n) => match n.as_i64()? {
+            1 => Some("Text"),
+            2 => Some("Keyword"),
+            3 => Some("Integer"),
+            4 => Some("Float"),
+            5 => Some("Date"),
+            6 => Some("Boolean"),
+            7 => Some("Vector"),
+            8 => Some("GeoPoint"),
+            _ => None,
+        },
+        Value::String(s) => {
+            let norm = s.trim().to_uppercase();
+            let norm = norm.strip_prefix("FIELD_TYPE_").unwrap_or(&norm);
+            match norm {
+                "TEXT" => Some("Text"),
+                "KEYWORD" => Some("Keyword"),
+                "INTEGER" => Some("Integer"),
+                "FLOAT" => Some("Float"),
+                "DATE" => Some("Date"),
+                "BOOLEAN" => Some("Boolean"),
+                "VECTOR" => Some("Vector"),
+                "GEO_POINT" | "GEOPOINT" => Some("GeoPoint"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Kosha fields for an OpenSearch `_source`, typed as the Python client's
-/// `_source_to_fields` types them.
+/// `_source_to_fields` types them when `schema` uses default dynamic mapping,
+/// or with log-optimized keyword/date/integer typing under
+/// `DynamicMappingMode::Log` / `LogTextAndKeyword` (#704).
+#[cfg(test)]
 pub(crate) fn source_to_fields(source: &Map<String, Value>) -> Vec<Value> {
+    source_to_fields_for_schema(source, None)
+}
+
+pub(crate) fn source_to_fields_for_schema(
+    source: &Map<String, Value>,
+    schema: Option<&kosha_core::NamespaceSchema>,
+) -> Vec<Value> {
+    use kosha_core::DynamicMappingMode;
+    let mode = schema.and_then(|s| s.dynamic_mapping).unwrap_or_default();
     let mut out = Vec::with_capacity(source.len());
     for (name, value) in source {
         if name.starts_with("__type__") {
@@ -47,16 +124,53 @@ pub(crate) fn source_to_fields(source: &Map<String, Value>) -> Vec<Value> {
         let declared = source
             .get(&format!("__type__{name}"))
             .and_then(Value::as_str);
+        let schema_type = schema.and_then(|s| schema_field_type(s, name));
         let (field_type, text) = match value {
             Value::Null => continue,
-            Value::String(s) => (
-                declared
-                    .filter(|t| matches!(*t, "Text" | "Keyword"))
-                    .unwrap_or("Text"),
-                s.clone(),
-            ),
+            Value::String(s) => {
+                let kind = declared
+                    .filter(|t| matches!(*t, "Text" | "Keyword" | "Date"))
+                    .or_else(|| {
+                        schema_type
+                            .filter(|t| matches!(*t, "Text" | "Keyword" | "Date" | "GeoPoint"))
+                    })
+                    .unwrap_or_else(|| match mode {
+                        DynamicMappingMode::Default => "Text",
+                        DynamicMappingMode::Log => {
+                            if is_iso8601_timestamp(s) {
+                                "Date"
+                            } else if s.chars().count() <= LOG_KEYWORD_MAX_CHARS {
+                                "Keyword"
+                            } else {
+                                "Text"
+                            }
+                        }
+                        DynamicMappingMode::LogTextAndKeyword => {
+                            if is_iso8601_timestamp(s) {
+                                "Date"
+                            } else {
+                                "Text"
+                            }
+                        }
+                    });
+                (kind, s.clone())
+            }
             Value::Bool(b) => ("Boolean", b.to_string()),
-            Value::Number(n) => ("Float", n.to_string()),
+            Value::Number(n) => {
+                let kind = schema_type
+                    .filter(|t| matches!(*t, "Integer" | "Float"))
+                    .unwrap_or_else(|| match mode {
+                        DynamicMappingMode::Default => "Float",
+                        DynamicMappingMode::Log | DynamicMappingMode::LogTextAndKeyword => {
+                            if n.is_i64() {
+                                "Integer"
+                            } else {
+                                "Float"
+                            }
+                        }
+                    });
+                (kind, n.to_string())
+            }
             Value::Array(_) if is_vector(value) => ("Vector", value.to_string()),
             Value::Array(items) if is_token_bag(items) => (
                 if declared == Some("Keyword") {
@@ -196,9 +310,16 @@ fn write_docs(
             }
         })?
     };
+    let ns = kosha_core::NamespaceId(crate::tenant_namespace(tenant, index));
+    let schema = state
+        .indexer
+        .manifest_shared(&ns)
+        .and_then(|m| m.schema.clone());
     let documents: Vec<Value> = docs
         .iter()
-        .map(|(id, source)| json!({"id": id, "fields": source_to_fields(source)}))
+        .map(|(id, source)| {
+            json!({"id": id, "fields": source_to_fields_for_schema(source, schema.as_ref())})
+        })
         .collect();
     let mut body = json!({"documents": documents});
     if create {
@@ -864,5 +985,57 @@ mod tests {
         let (a, b) = (new_id(), new_id());
         assert_eq!(a.len(), 20);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn log_dynamic_mapping_types_keywords_dates_integers_and_respects_schema() {
+        let long_msg = "x".repeat(300);
+        let source = json!({
+            "@timestamp": "2026-12-01T12:34:56.789Z",
+            "service": "checkout",
+            "status": 503,
+            "latency_ms": 12.5,
+            "message": "short message overridden to text by schema",
+            "stacktrace": long_msg,
+            "ok": false,
+        });
+        let schema: kosha_core::NamespaceSchema = serde_json::from_value(json!({
+            "dynamic_mapping": "log",
+            "fields": {
+                "message": {"type": "FIELD_TYPE_TEXT"}
+            }
+        }))
+        .unwrap();
+        let fields = source_to_fields_for_schema(source.as_object().unwrap(), Some(&schema));
+        let types: BTreeMap<&str, &str> = fields
+            .iter()
+            .map(|f| {
+                (
+                    f["name"].as_str().unwrap(),
+                    f["field_type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(types["@timestamp"], "Date");
+        assert_eq!(types["service"], "Keyword");
+        assert_eq!(types["status"], "Integer");
+        assert_eq!(types["latency_ms"], "Float");
+        assert_eq!(types["message"], "Text");
+        assert_eq!(types["stacktrace"], "Text");
+        assert_eq!(types["ok"], "Boolean");
+
+        // Round-trip decode_field_value preserves Integer numbers and string keywords like "200".
+        assert_eq!(
+            kosha_opensearch::response::decode_field_value(&json!("503"), Some("Integer")),
+            json!(503)
+        );
+        assert_eq!(
+            kosha_opensearch::response::decode_field_value(&json!("200"), Some("Keyword")),
+            json!("200")
+        );
+        assert_eq!(
+            kosha_opensearch::response::decode_field_value(&json!(r#"["a","b"]"#), Some("Keyword")),
+            json!(["a", "b"])
+        );
     }
 }

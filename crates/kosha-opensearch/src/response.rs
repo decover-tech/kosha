@@ -26,13 +26,27 @@ pub fn decode_field_value(value: &Value, field_type: Option<&str>) -> Value {
         return value.clone();
     };
     match field_type {
+        Some("Integer") => s
+            .parse::<i64>()
+            .ok()
+            .map(|i| Value::Number(i.into()))
+            .unwrap_or_else(|| value.clone()),
         Some("Float") => s
             .parse::<f64>()
             .ok()
             .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
             .unwrap_or_else(|| value.clone()),
         Some("Boolean") => Value::Bool(s == "true"),
-        Some("Vector" | "Keyword") => serde_json::from_str(s).unwrap_or_else(|_| value.clone()),
+        Some("Vector") => serde_json::from_str(s).unwrap_or_else(|_| value.clone()),
+        Some("Keyword") => {
+            // Only parse JSON arrays/objects stored as Keyword; keep plain
+            // keyword strings like `"200"` or `"true"` as JSON strings (#704).
+            if s.starts_with('[') || s.starts_with('{') {
+                serde_json::from_str(s).unwrap_or_else(|_| value.clone())
+            } else {
+                value.clone()
+            }
+        }
         _ => value.clone(),
     }
 }

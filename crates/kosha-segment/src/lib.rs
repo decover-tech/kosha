@@ -1478,7 +1478,10 @@ impl SegmentWriter {
     }
 
     fn write_filters(&mut self) -> Result<(), KoshaError> {
-        if self.filters_write_version >= 2 {
+        if self.filters_write_version >= 3 {
+            return self.write_filter_columns_packed();
+        }
+        if self.filters_write_version == 2 {
             return self.write_filter_columns();
         }
         let mut buf = Vec::new();
@@ -1552,6 +1555,31 @@ impl SegmentWriter {
             &self.filter_float,
             |meta, bytes| backend.write(&meta.file_name(), bytes),
         )?;
+        let toc = filter_columns::FiltersToc {
+            doc_count,
+            columns: metas,
+        };
+        self.backend
+            .write(kosha_core::FILTERS_TOC_FILE, &toc.encode())?;
+        self.filter_columns_meta = Some(toc.columns);
+        Ok(())
+    }
+
+    /// Packed columnar filter index (`KOSHA_FILTERS_WRITE_VERSION=3`, #704):
+    /// one `filters.pack` holding all columns contiguously plus `filters.toc`
+    /// written last. Eliminates per-field file sprawl for wide schemas while
+    /// preserving O(1) per-column range reads.
+    fn write_filter_columns_packed(&mut self) -> Result<(), KoshaError> {
+        let doc_count = self.field_lengths.len() as u32;
+        let (metas, pack) = filter_columns::build_packed_columns(
+            doc_count,
+            &self.filter_string,
+            &self.filter_integer,
+            &self.filter_float,
+        )?;
+        if !pack.is_empty() {
+            self.backend.write(kosha_core::FILTERS_PACK_FILE, &pack)?;
+        }
         let toc = filter_columns::FiltersToc {
             doc_count,
             columns: metas,
@@ -1858,8 +1886,16 @@ impl SegmentWriter {
             multi_vectors,
             doc_store_compression: self.doc_store_compression_meta.clone(),
         };
-        let json = serde_json::to_string_pretty(&footer)?;
-        self.backend.write("footer.json", json.as_bytes())?;
+        // Compact JSON for wide schemas (>64 filter columns or string blooms):
+        // shrinks footer.json ~2.5x and cuts parse latency roughly in half (#704).
+        let wide = footer.filter_columns.as_ref().is_some_and(|c| c.len() > 64)
+            || footer.filter_blooms.as_ref().is_some_and(|b| b.len() > 64);
+        let json = if wide {
+            serde_json::to_vec(&footer)?
+        } else {
+            serde_json::to_string_pretty(&footer)?.into_bytes()
+        };
+        self.backend.write("footer.json", &json)?;
         Ok(footer)
     }
 }
@@ -8630,17 +8666,32 @@ impl LazyFilters {
         Ok(toc)
     }
 
-    /// Read and decode one column file. Not local, or present but damaged,
-    /// is an error: it fails the query rather than quietly matching nothing.
+    /// Read and decode one column file (or byte slice inside `filters.pack`).
+    /// Not local, or present but damaged, is an error: it fails the query
+    /// rather than quietly matching nothing.
     fn read_column(
         &self,
         meta: &kosha_core::FilterColumnMeta,
     ) -> Result<filter_columns::FilterColumn, KoshaError> {
         let file = meta.file_name();
-        let Some(bytes) = filter_columns::read_present(&self.segment_dir.join(&file))? else {
-            return Err(self.not_local(&file));
-        };
         let what = format!("{}/{file} ({:?})", self.segment_dir.display(), meta.name);
+        let bytes = if let Some(offset) = meta.pack_offset {
+            let Some(bytes) = filter_columns::read_present_range(
+                &self.segment_dir.join(&file),
+                offset,
+                meta.bytes,
+                &what,
+            )?
+            else {
+                return Err(self.not_local(&file));
+            };
+            bytes
+        } else {
+            let Some(bytes) = filter_columns::read_present(&self.segment_dir.join(&file))? else {
+                return Err(self.not_local(&file));
+            };
+            bytes
+        };
         filter_columns::decode_column(&bytes, meta.kind, self.doc_count, &what)
     }
 
@@ -8666,10 +8717,41 @@ impl LazyFilters {
         if wanted.is_empty() {
             return Ok(Arc::clone(&state.merged));
         }
-        let loaded = wanted
-            .into_iter()
-            .map(|meta| Ok((meta, self.read_column(meta)?)))
-            .collect::<Result<Vec<_>, KoshaError>>()?;
+        let mut pack_handle: Option<(fs::File, u64)> = None;
+        let mut loaded = Vec::with_capacity(wanted.len());
+        for meta in wanted {
+            let col = if let Some(offset) = meta.pack_offset {
+                let what = format!(
+                    "{}/{} ({:?})",
+                    self.segment_dir.display(),
+                    kosha_core::FILTERS_PACK_FILE,
+                    meta.name
+                );
+                if pack_handle.is_none() {
+                    let path = self.segment_dir.join(kosha_core::FILTERS_PACK_FILE);
+                    let file = match fs::File::open(&path) {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            return Err(self.not_local(kosha_core::FILTERS_PACK_FILE));
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    let len = file.metadata()?.len();
+                    if len == 0 {
+                        return Err(self.not_local(kosha_core::FILTERS_PACK_FILE));
+                    }
+                    pack_handle = Some((file, len));
+                }
+                let (file, file_len) = pack_handle.as_mut().unwrap();
+                let bytes = filter_columns::read_range_from_file(
+                    file, *file_len, offset, meta.bytes, &what,
+                )?;
+                filter_columns::decode_column(&bytes, meta.kind, self.doc_count, &what)?
+            } else {
+                self.read_column(meta)?
+            };
+            loaded.push((meta, col));
+        }
         // Copy-on-grow: readers holding the previous Arc keep it. Rare —
         // only when a query touches a column this segment has not loaded.
         let mut store = (*state.merged).clone();
@@ -10299,7 +10381,7 @@ pub struct TierHead<'a> {
 
 pub struct SegmentReader {
     segment_dir: PathBuf,
-    footer: Footer,
+    footer: Arc<Footer>,
     doc_store: DocStoreAccess,
     inverted: InvertedAccess,
     filters: LazyFilters,
@@ -10455,7 +10537,23 @@ impl SegmentReader {
         footer: Option<Footer>,
         postings_account: Option<Arc<dyn PostingsMemoryAccount + Send + Sync>>,
     ) -> Result<Self, KoshaError> {
-        let footer = resolve_open_footer(&segment_dir, footer)?;
+        Self::open_with_arc_footer(
+            segment_dir,
+            load_vectors,
+            footer.map(Arc::new),
+            postings_account,
+        )
+    }
+
+    /// Like [`Self::open_with_footer_options`] but shares an `Arc<Footer>`
+    /// directly without cloning per-field blooms or column metadata (#704).
+    pub fn open_with_arc_footer(
+        segment_dir: PathBuf,
+        load_vectors: bool,
+        footer: Option<Arc<Footer>>,
+        postings_account: Option<Arc<dyn PostingsMemoryAccount + Send + Sync>>,
+    ) -> Result<Self, KoshaError> {
+        let footer = resolve_open_footer_arc(&segment_dir, footer)?;
         let posting_spans = footer.posting_blobs_raw;
         let filters = LazyFilters {
             segment_dir: segment_dir.clone(),
@@ -14608,6 +14706,32 @@ fn parse_one_doc_record(cursor: &mut &[u8], doc_seq: u32) -> Result<DocRecord, K
 /// for segments whose `footer.json` and `doc_store.offsets` both said 1 or 2;
 /// trusting the manifest made the sanity check reject a correct sidecar and
 /// fall back to a `doc_store.bin` that was never hydrated.
+fn resolve_open_footer_arc(
+    segment_dir: &Path,
+    supplied: Option<Arc<Footer>>,
+) -> Result<Arc<Footer>, KoshaError> {
+    let Some(supplied) = supplied else {
+        return SegmentReader::read_footer(segment_dir).map(Arc::new);
+    };
+    match doc_store_offsets_header_count(segment_dir) {
+        Some(declared) if declared != supplied.doc_count => {}
+        _ => return Ok(supplied),
+    }
+    match SegmentReader::read_footer(segment_dir) {
+        Ok(own) if own.segment_id == supplied.segment_id && own.doc_count != supplied.doc_count => {
+            eprintln!(
+                "WARN: {}: the manifest's cached footer says {} doc(s) but the segment's own \
+                 footer.json says {}; using footer.json",
+                segment_dir.display(),
+                supplied.doc_count,
+                own.doc_count
+            );
+            Ok(Arc::new(own))
+        }
+        _ => Ok(supplied),
+    }
+}
+
 fn resolve_open_footer(segment_dir: &Path, supplied: Option<Footer>) -> Result<Footer, KoshaError> {
     let Some(supplied) = supplied else {
         return SegmentReader::read_footer(segment_dir);

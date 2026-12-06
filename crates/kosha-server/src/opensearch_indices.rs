@@ -216,6 +216,37 @@ fn text(v: &Value) -> String {
     }
 }
 
+/// Extract an optional `total_fields.limit` from OpenSearch index settings
+/// (`index.mapping.total_fields.limit` in nested or dotted form, #704).
+fn settings_total_fields_limit(settings: &Value) -> Option<u32> {
+    let raw = settings
+        .pointer("/index/mapping/total_fields/limit")
+        .or_else(|| settings.pointer("/mapping/total_fields/limit"))
+        .or_else(|| settings.get("index.mapping.total_fields.limit"))
+        .or_else(|| settings.get("mapping.total_fields.limit"))
+        .or_else(|| {
+            settings
+                .get("index")
+                .and_then(|i| i.get("mapping.total_fields.limit"))
+        })?;
+    match raw {
+        Value::Number(n) => n.as_u64().and_then(|v| u32::try_from(v).ok()),
+        Value::String(s) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+/// Extract an optional `kosha.dynamic_mapping` from index settings (#704).
+fn settings_dynamic_mapping(settings: &Value) -> Option<String> {
+    settings
+        .pointer("/index/kosha/dynamic_mapping")
+        .or_else(|| settings.pointer("/kosha/dynamic_mapping"))
+        .or_else(|| settings.get("index.kosha.dynamic_mapping"))
+        .or_else(|| settings.get("kosha.dynamic_mapping"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
 /// `NamespaceSchema` for the plain fields of an OpenSearch `mappings`;
 /// `None` when nothing translates.
 pub(crate) fn schema_from_mappings(
@@ -228,15 +259,14 @@ pub(crate) fn schema_from_mappings(
         .get("analysis")
         .or_else(|| settings.get("index").and_then(|i| i.get("analysis")))
         .unwrap_or(&null);
-    let Some(properties) = mappings
+    let total_fields_limit = settings_total_fields_limit(settings);
+    let dynamic_mapping = settings_dynamic_mapping(settings);
+    let properties = mappings
         .and_then(|m| m.get("properties"))
-        .and_then(Value::as_object)
-    else {
-        return Ok(None);
-    };
+        .and_then(Value::as_object);
     let keyword = || json!({"type": "FIELD_TYPE_KEYWORD", "indexed": true, "stored": true});
     let mut fields = Map::new();
-    for (name, spec) in properties {
+    for (name, spec) in properties.into_iter().flatten() {
         let Some(spec) = spec.as_object() else {
             continue;
         };
@@ -282,7 +312,18 @@ pub(crate) fn schema_from_mappings(
             }
         }
     }
-    Ok((!fields.is_empty()).then(|| json!({"fields": fields})))
+    if fields.is_empty() && total_fields_limit.is_none() && dynamic_mapping.is_none() {
+        return Ok(None);
+    }
+    let mut out = Map::new();
+    out.insert("fields".into(), Value::Object(fields));
+    if let Some(limit) = total_fields_limit {
+        out.insert("total_fields_limit".into(), json!(limit));
+    }
+    if let Some(mode) = dynamic_mapping {
+        out.insert("dynamic_mapping".into(), json!(mode));
+    }
+    Ok(Some(Value::Object(out)))
 }
 
 /// OpenSearch `properties` for exactly the fields a schema declares.
