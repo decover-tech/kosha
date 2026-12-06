@@ -25,6 +25,10 @@ spec:
               value: "64"
             - name: KOSHA_UPLOAD_CONCURRENCY
               value: "64"
+            # Bound scratch disk on the 100Gi EBS volume so hydrated inputs or
+            # published outputs can never accumulate to ENOSPC.
+            - name: KOSHA_CACHE_MAX_BYTES
+              value: "20000000000"
           resources:
             requests:
               cpu: "1"

@@ -1036,3 +1036,89 @@ fn api_compaction_acquires_and_releases_compaction_lease() {
         .writer_leases
         .try_acquire_compaction_lease(&ns(), &indexer.controller));
 }
+
+/// Regression: an indexer pod never serves reads; when object storage is
+/// authoritative (`evicts_superseded() == true`), it must evict the freshly
+/// published merged output segment from local scratch disk as well as the
+/// superseded inputs so long multi-group runs cannot fill the volume (ENOSPC).
+#[test]
+fn indexer_compaction_evicts_published_output_from_local_disk() {
+    struct EvictingStorage {
+        remote: PathBuf,
+        local: PathBuf,
+    }
+    impl CompactionStorage for EvictingStorage {
+        fn segment_sizes(
+            &self,
+            ns: &NamespaceId,
+            manifest: &kosha_core::Manifest,
+        ) -> HashMap<kosha_core::SegmentId, u64> {
+            manifest
+                .segments
+                .iter()
+                .filter_map(|e| {
+                    let rel = std::path::Path::new(&ns.0).join(&e.segment_id.0);
+                    Some((
+                        e.segment_id.clone(),
+                        local_dir_bytes(&self.remote.join(rel))?,
+                    ))
+                })
+                .collect()
+        }
+        fn hydrate(&self, seg_paths: &[PathBuf]) {
+            fn copy(from: &std::path::Path, to: &std::path::Path) {
+                std::fs::create_dir_all(to).unwrap();
+                for entry in std::fs::read_dir(from).unwrap().flatten() {
+                    if entry.path().is_dir() {
+                        copy(&entry.path(), &to.join(entry.file_name()));
+                    } else {
+                        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+                    }
+                }
+            }
+            for path in seg_paths {
+                let rel = path.strip_prefix(&self.local).unwrap();
+                if !path.exists() {
+                    copy(&self.remote.join(rel), path);
+                }
+            }
+        }
+        fn evicts_superseded(&self) -> bool {
+            true
+        }
+    }
+
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    let (indexer, _) = state(&shared, role::Role::Indexer, true);
+
+    for id in ["d0", "d1"] {
+        assert_eq!(status(&write(&ingest, &[id])), 200);
+        assert_eq!(status(&flush(&ingest)), 200);
+    }
+    indexer.indexer_follow_all();
+
+    let storage = EvictingStorage {
+        remote: ingest.data_dir.clone(),
+        local: indexer.data_dir.clone(),
+    };
+    let opts = compact_options(&indexer, kosha_write::CompactMode::Full, None, None);
+    let outcome = compaction_pass_with(&indexer, &storage, &ns(), opts, |_| {}).unwrap();
+    assert!(outcome.merged);
+    assert_eq!(outcome.segments_after, 1);
+    assert!(outcome.bytes_evicted > 0);
+
+    let ns_dir = indexer.data_dir.join(&ns().0);
+    let remaining: Vec<String> = std::fs::read_dir(&ns_dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        remaining.is_empty(),
+        "indexer left local segments on scratch disk after publish: {remaining:?}"
+    );
+}
