@@ -2246,12 +2246,30 @@ impl AppState {
         // loaded in 500-doc batches -> 80 segments). Set
         // `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS=1` to fall back to strictly
         // single-writer-per-namespace behavior.
+        //
+        // An indexer pod (`KOSHA_ROLE=indexer`) builds every segment of the
+        // WAL tail it indexes and serves no queries, so its default is one
+        // writer per CPU it may use: `available_parallelism`, which on
+        // Linux honours the container's cgroup CPU quota (the pod's
+        // `limits.cpu`). Its WAL indexer works on up to
+        // `KOSHA_WAL_INDEXER_CONCURRENCY` namespaces at once, each round
+        // with up to this many writers, so the same CPU count also bounds
+        // the builds running at once across all of them
+        // (`with_max_concurrent_segment_builds`): concurrency x writers
+        // threads may exist, never more than that many building. That
+        // bound applies to an explicit `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS`
+        // above the CPU count too.
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let max_concurrent_flush_writers: usize =
             std::env::var("KOSHA_MAX_CONCURRENT_FLUSH_WRITERS")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .filter(|n| *n > 0)
-                .unwrap_or(4);
+                .unwrap_or(if role == role::Role::Indexer {
+                    cores
+                } else {
+                    4
+                });
         let min_docs_per_flush_writer: usize = std::env::var("KOSHA_MIN_DOCS_PER_FLUSH_WRITER")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -2395,6 +2413,11 @@ impl AppState {
             .with_min_docs_per_flush_writer(min_docs_per_flush_writer)
             .with_buffered_upserts(buffered_upserts)
             .with_compaction_policy(kosha_write::CompactionPolicy::from_env());
+        let indexer = if role == role::Role::Indexer {
+            indexer.with_max_concurrent_segment_builds(cores)
+        } else {
+            indexer
+        };
 
         // `KOSHA_SEGMENT_CACHE_CAPACITY` / `KOSHA_SEGMENT_CACHE_MAX_BYTES`:
         // how many parsed segments the searcher keeps resident in memory

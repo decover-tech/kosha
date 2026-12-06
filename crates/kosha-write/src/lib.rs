@@ -758,11 +758,13 @@ impl Drop for InflightWrite<'_> {
 struct WriterSlots {
     available: Mutex<usize>,
     released: Condvar,
+    capacity: usize,
 }
 
 impl WriterSlots {
     fn new(capacity: usize) -> Self {
         Self {
+            capacity: capacity.max(1),
             available: Mutex::new(capacity.max(1)),
             released: Condvar::new(),
         }
@@ -886,6 +888,11 @@ pub struct Indexer {
     /// the common case) on the cheap single-writer path instead of paying
     /// thread-spawn overhead for work too small to benefit from it.
     min_docs_per_flush_writer: usize,
+    /// Segment builds running at once across every namespace of this
+    /// process, on top of each namespace's `writer_slots`
+    /// ([`Self::with_max_concurrent_segment_builds`]). `None`: no bound
+    /// beyond the per-namespace one.
+    segment_builds: Option<WriterSlots>,
     /// Segments and deletion generations retired from this node's
     /// manifests whose local files are not yet removed (#239).
     ///
@@ -1004,6 +1011,7 @@ impl Indexer {
             // Matches `flush_threshold`'s default: a threshold flush is one
             // segment; only a >= 2x backlog splits (#241).
             min_docs_per_flush_writer: 1000,
+            segment_builds: None,
             local_retired: Mutex::new(Vec::new()),
             instance: uuid::Uuid::new_v4().simple().to_string(),
             doc_reorder: kosha_segment::DocReorder::from_env(),
@@ -1170,6 +1178,27 @@ impl Indexer {
     pub fn with_min_docs_per_flush_writer(mut self, n: usize) -> Self {
         self.min_docs_per_flush_writer = n.max(1);
         self
+    }
+
+    /// Run at most `n` segment builds at once across every namespace of
+    /// this process (floored at 1), each still within its namespace's
+    /// `max_concurrent_flush_writers`. Several namespaces flushing at once
+    /// otherwise run up to namespaces x writers builds, each a CPU-bound
+    /// thread.
+    pub fn with_max_concurrent_segment_builds(mut self, n: usize) -> Self {
+        self.segment_builds = Some(WriterSlots::new(n));
+        self
+    }
+
+    /// See `Indexer::max_concurrent_flush_writers`.
+    pub fn max_concurrent_flush_writers(&self) -> usize {
+        self.max_concurrent_flush_writers
+    }
+
+    /// The process-wide bound set by
+    /// [`Self::with_max_concurrent_segment_builds`], if any.
+    pub fn max_concurrent_segment_builds(&self) -> Option<usize> {
+        self.segment_builds.as_ref().map(|slots| slots.capacity)
     }
 
     /// The namespace's handle, created if absent, with its deletion data
@@ -3498,6 +3527,7 @@ impl Indexer {
             vec![Self::write_flush_chunk(
                 &ns_dir,
                 handle,
+                self.segment_builds.as_ref(),
                 docs,
                 seg_id,
                 bm25_params,
@@ -3512,10 +3542,12 @@ impl Indexer {
                         let ns_dir = &ns_dir;
                         let analysis = &analysis;
                         let time_field = &time_field;
+                        let builds = self.segment_builds.as_ref();
                         scope.spawn(move || {
                             Self::write_flush_chunk(
                                 ns_dir,
                                 handle,
+                                builds,
                                 docs,
                                 seg_id,
                                 bm25_params,
@@ -3631,9 +3663,16 @@ impl Indexer {
     /// error so a sibling chunk's failure can't take down chunks that
     /// already succeeded -- the caller decides how to handle a mix of
     /// `Ok`/`Err` results across chunks.
+    ///
+    /// `builds`: the process-wide bound
+    /// ([`Indexer::with_max_concurrent_segment_builds`]), taken after the
+    /// namespace's slot and never the other way round, so no build holds
+    /// one while waiting for the other in a cycle.
+    #[allow(clippy::too_many_arguments)]
     fn write_flush_chunk(
         ns_dir: &Path,
         handle: &NamespaceHandle,
+        builds: Option<&WriterSlots>,
         docs: Arc<Vec<Document>>,
         seg_id: SegmentId,
         bm25_params: Bm25Params,
@@ -3641,6 +3680,7 @@ impl Indexer {
         time_field: &str,
     ) -> FlushChunkOutcome {
         let _permit = handle.writer_slots.acquire();
+        let _build = builds.map(WriterSlots::acquire);
         let seg_dir = ns_dir.join(seg_id.0.as_str());
         let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir)
             .with_analysis(analysis)
@@ -10521,6 +10561,58 @@ mod tests {
             "segment IDs must stay collision-free across concurrent writers"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The process-wide segment-build bound holds across namespaces: with
+    /// every build slot taken, no namespace's flush writes a segment; once
+    /// one is free, each flush still splits across its own writers.
+    #[test]
+    fn segment_builds_wait_for_the_process_wide_bound_across_namespaces() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-segment-build-bound-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let idx = Arc::new(
+            Indexer::new(dir.clone())
+                .with_flush_threshold(10_000)
+                .with_max_concurrent_flush_writers(4)
+                .with_min_docs_per_flush_writer(10)
+                .with_max_concurrent_segment_builds(1),
+        );
+        let names: Vec<NamespaceId> = (0..3).map(|n| NamespaceId(format!("bound-{n}"))).collect();
+        for ns in &names {
+            let docs: Vec<Document> = (0..40)
+                .map(|i| Document {
+                    id: DocumentId(format!("d{i}")),
+                    fields: vec![Field::text("title", format!("doc {i}"))],
+                })
+                .collect();
+            idx.index_documents(ns.clone(), docs).unwrap();
+        }
+        let held = idx.segment_builds.as_ref().unwrap().acquire();
+        let flushes: Vec<_> = names
+            .iter()
+            .map(|ns| {
+                let (idx, ns) = (Arc::clone(&idx), ns.clone());
+                std::thread::spawn(move || idx.flush_namespace(&ns))
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        for ns in &names {
+            assert!(
+                idx.manifest(ns).unwrap().segments.is_empty(),
+                "a segment was built while every build slot was taken"
+            );
+        }
+        drop(held);
+        for flush in flushes {
+            flush.join().unwrap().unwrap();
+        }
+        for ns in &names {
+            assert_eq!(idx.manifest(ns).unwrap().segments.len(), 4);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
