@@ -541,17 +541,43 @@ pub(crate) fn merged_properties(
     Ok(props)
 }
 
+fn index_aliases_map(index: &str, tenant: &str, state: &AppState) -> Map<String, Value> {
+    let mut out = Map::new();
+    let aliases = state
+        .controller
+        .lock()
+        .unwrap()
+        .list_aliases(tenant)
+        .unwrap_or_default();
+    for (alias, targets) in aliases {
+        if targets.iter().any(|t| t == index) {
+            out.insert(alias, json!({}));
+        }
+    }
+    out
+}
+
 pub(crate) fn get(index: &str, tenant: &str, state: &AppState) -> Done {
     let props = merged_properties(index, tenant, state)?;
+    let aliases = index_aliases_map(index, tenant, state);
     Ok((
         200,
-        json!({index: {"aliases": {}, "mappings": {"properties": props}, "settings": settings(index)}}),
+        json!({index: {"aliases": aliases, "mappings": {"properties": props}, "settings": settings(index)}}),
     ))
 }
 
 pub(crate) fn get_mapping(index: &str, tenant: &str, state: &AppState) -> Done {
     if index.is_empty() {
         return get_all_mappings(tenant, state);
+    }
+    if let Some(targets) = crate::opensearch_multi::resolve_pattern_or_alias(index, tenant, state) {
+        let mut out = Map::new();
+        for target in targets {
+            if let Ok(props) = merged_properties(&target, tenant, state) {
+                out.insert(target, json!({"mappings": {"properties": props}}));
+            }
+        }
+        return Ok((200, Value::Object(out)));
     }
     let props = merged_properties(index, tenant, state)?;
     Ok((200, json!({index: {"mappings": {"properties": props}}})))
@@ -639,6 +665,10 @@ pub(crate) fn field_caps(
     let patterns = parse_field_patterns(body, params);
     let targets: Vec<String> = if index.is_empty() {
         visible_tenant_namespaces(tenant, state)
+    } else if let Some(resolved) =
+        crate::opensearch_multi::resolve_pattern_or_alias(index, tenant, state)
+    {
+        resolved
     } else {
         // Verify index exists (404 if absent).
         schema(index, tenant, state)?;
@@ -727,6 +757,10 @@ pub(crate) fn cat_indices(
 ) -> Result<(u16, String, &'static str), OsError> {
     let targets: Vec<String> = if index.is_empty() {
         visible_tenant_namespaces(tenant, state)
+    } else if let Some(resolved) =
+        crate::opensearch_multi::resolve_pattern_or_alias(index, tenant, state)
+    {
+        resolved
     } else {
         schema(index, tenant, state)?;
         vec![index.to_string()]
@@ -809,6 +843,320 @@ pub(crate) fn cat_indices(
         ));
     }
     Ok((200, text, "text/plain; charset=UTF-8"))
+}
+
+// ── Namespace aliases (#707) ─────────────────────────────────────────────────
+
+fn validate_alias_name(alias: &str) -> Result<(), OsError> {
+    if alias.is_empty()
+        || alias.starts_with(['_', '-', '.'])
+        || alias.contains(['/', '\\', '*', '?', ',', ' '])
+        || alias.contains("..")
+    {
+        return Err(OsError {
+            status: 400,
+            kind: "invalid_alias_name_exception",
+            reason: format!("Invalid alias name [{alias}]"),
+        });
+    }
+    Ok(())
+}
+
+/// `GET /_aliases`, `GET /_alias/{alias}`, `GET /{index}/_alias[/{alias}]` (#707).
+pub(crate) fn get_aliases(
+    index_expr: &str,
+    alias_filter: &str,
+    tenant: &str,
+    state: &AppState,
+) -> Done {
+    let visible = visible_tenant_namespaces(tenant, state);
+    let aliases = state
+        .controller
+        .lock()
+        .unwrap()
+        .list_aliases(tenant)
+        .map_err(|e| OsError {
+            status: 500,
+            kind: "exception",
+            reason: e.to_string(),
+        })?;
+
+    let targets: Vec<String> = if index_expr.is_empty() {
+        visible
+    } else if kosha_core::pattern::is_pattern_expr(index_expr) || aliases.contains_key(index_expr) {
+        kosha_core::pattern::resolve_index_expression(index_expr, &visible, &aliases)
+    } else {
+        schema(index_expr, tenant, state)?;
+        vec![index_expr.to_string()]
+    };
+
+    let alias_patterns: Vec<&str> = if alias_filter.is_empty() {
+        Vec::new()
+    } else {
+        alias_filter
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    let mut out = Map::new();
+    let mut matched_any_alias = false;
+    for target in targets {
+        let mut entry_aliases = Map::new();
+        for (alias_name, mapped) in &aliases {
+            if !mapped.iter().any(|m| m == &target) {
+                continue;
+            }
+            if !alias_patterns.is_empty()
+                && !alias_patterns
+                    .iter()
+                    .any(|p| kosha_core::pattern::glob_matches(p, alias_name))
+            {
+                continue;
+            }
+            entry_aliases.insert(alias_name.clone(), json!({}));
+            matched_any_alias = true;
+        }
+        if alias_patterns.is_empty() || !entry_aliases.is_empty() {
+            out.insert(target, json!({"aliases": entry_aliases}));
+        }
+    }
+
+    if !alias_patterns.is_empty() && !matched_any_alias {
+        return Err(OsError {
+            status: 404,
+            kind: "alias_not_found_exception",
+            reason: format!("alias [{alias_filter}] missing"),
+        });
+    }
+    Ok((200, Value::Object(out)))
+}
+
+/// `HEAD /_alias/{alias}` and `HEAD /{index}/_alias/{alias}` (#707).
+pub(crate) fn head_alias(
+    index_expr: &str,
+    alias_filter: &str,
+    tenant: &str,
+    state: &AppState,
+) -> u16 {
+    match get_aliases(index_expr, alias_filter, tenant, state) {
+        Ok((_, Value::Object(m))) if !m.is_empty() => 200,
+        _ => 404,
+    }
+}
+
+/// `PUT|POST /{index}/_alias/{alias}` (#707).
+pub(crate) fn put_alias(index_expr: &str, alias: &str, tenant: &str, state: &AppState) -> Done {
+    validate_alias_name(alias)?;
+    let targets = if kosha_core::pattern::is_pattern_expr(index_expr) {
+        let resolved = crate::opensearch_multi::resolve_targets(index_expr, tenant, state);
+        if resolved.is_empty() {
+            return Err(not_found(index_expr));
+        }
+        resolved
+    } else {
+        crate::opensearch_docs::check_index(index_expr, tenant, state)?;
+        schema(index_expr, tenant, state)?;
+        vec![index_expr.to_string()]
+    };
+    let mut ctrl = state.controller.lock().unwrap();
+    for ns in &targets {
+        ctrl.add_alias(tenant, alias, ns).map_err(|e| OsError {
+            status: 500,
+            kind: "exception",
+            reason: e.to_string(),
+        })?;
+    }
+    Ok((200, json!({"acknowledged": true})))
+}
+
+/// `DELETE /{index}/_alias/{alias}` (#707).
+pub(crate) fn delete_alias(index_expr: &str, alias: &str, tenant: &str, state: &AppState) -> Done {
+    let targets = if kosha_core::pattern::is_pattern_expr(index_expr) {
+        crate::opensearch_multi::resolve_targets(index_expr, tenant, state)
+    } else {
+        crate::opensearch_docs::check_index(index_expr, tenant, state)?;
+        vec![index_expr.to_string()]
+    };
+    let mut ctrl = state.controller.lock().unwrap();
+    let mut removed = false;
+    for ns in &targets {
+        if ctrl.remove_alias(tenant, alias, ns).map_err(|e| OsError {
+            status: 500,
+            kind: "exception",
+            reason: e.to_string(),
+        })? {
+            removed = true;
+        }
+    }
+    if !removed {
+        return Err(OsError {
+            status: 404,
+            kind: "alias_not_found_exception",
+            reason: format!("aliases [{alias}] missing"),
+        });
+    }
+    Ok((200, json!({"acknowledged": true})))
+}
+
+fn string_list_field(obj: &Map<String, Value>, single: &str, plural: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in [single, plural] {
+        match obj.get(key) {
+            Some(Value::String(s)) if !s.is_empty() => out.push(s.clone()),
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `POST /_aliases` (#707): atomic `add` / `remove` / `remove_index` actions
+/// scoped strictly to the caller's tenant and authorized namespaces.
+pub(crate) fn update_aliases(body: &Map<String, Value>, tenant: &str, state: &AppState) -> Done {
+    let Some(actions) = body.get("actions").and_then(Value::as_array) else {
+        return Err(crate::opensearch_routes::bad_request(
+            "POST /_aliases requires an 'actions' array",
+        ));
+    };
+
+    enum AliasOp {
+        Add { alias: String, ns: String },
+        Remove { alias: String, ns: String },
+        RemoveIndex { ns: String },
+    }
+
+    let visible = visible_tenant_namespaces(tenant, state);
+    let existing_aliases = state
+        .controller
+        .lock()
+        .unwrap()
+        .list_aliases(tenant)
+        .unwrap_or_default();
+
+    let mut ops = Vec::new();
+    for action in actions {
+        let Some(action_obj) = action.as_object() else {
+            return Err(crate::opensearch_routes::bad_request(
+                "each action in 'actions' must be a JSON object",
+            ));
+        };
+        if action_obj.len() != 1 {
+            return Err(crate::opensearch_routes::bad_request(
+                "each action in 'actions' must have exactly one key ('add', 'remove', or 'remove_index')",
+            ));
+        }
+        let (kind, spec) = action_obj.iter().next().unwrap();
+        let Some(spec_obj) = spec.as_object() else {
+            return Err(crate::opensearch_routes::bad_request(format!(
+                "alias action '{kind}' body must be a JSON object"
+            )));
+        };
+        let raw_indices = string_list_field(spec_obj, "index", "indices");
+        if raw_indices.is_empty() {
+            return Err(crate::opensearch_routes::bad_request(format!(
+                "alias action '{kind}' requires 'index' or 'indices'"
+            )));
+        }
+        let mut resolved_indices = Vec::new();
+        for idx in &raw_indices {
+            if kosha_core::pattern::is_pattern_expr(idx) {
+                let matched =
+                    kosha_core::pattern::resolve_index_expression(idx, &visible, &existing_aliases);
+                resolved_indices.extend(matched);
+            } else {
+                crate::opensearch_docs::check_index(idx, tenant, state)?;
+                if kind == "add" {
+                    schema(idx, tenant, state)?;
+                }
+                resolved_indices.push(idx.clone());
+            }
+        }
+
+        match kind.as_str() {
+            "add" => {
+                let alias_names = string_list_field(spec_obj, "alias", "aliases");
+                if alias_names.is_empty() {
+                    return Err(crate::opensearch_routes::bad_request(
+                        "alias action 'add' requires 'alias' or 'aliases'",
+                    ));
+                }
+                for alias in &alias_names {
+                    validate_alias_name(alias)?;
+                    for ns in &resolved_indices {
+                        ops.push(AliasOp::Add {
+                            alias: alias.clone(),
+                            ns: ns.clone(),
+                        });
+                    }
+                }
+            }
+            "remove" => {
+                let alias_names = string_list_field(spec_obj, "alias", "aliases");
+                if alias_names.is_empty() {
+                    return Err(crate::opensearch_routes::bad_request(
+                        "alias action 'remove' requires 'alias' or 'aliases'",
+                    ));
+                }
+                for alias in &alias_names {
+                    for ns in &resolved_indices {
+                        ops.push(AliasOp::Remove {
+                            alias: alias.clone(),
+                            ns: ns.clone(),
+                        });
+                    }
+                }
+            }
+            "remove_index" => {
+                for ns in &resolved_indices {
+                    ops.push(AliasOp::RemoveIndex { ns: ns.clone() });
+                }
+            }
+            other => {
+                return Err(crate::opensearch_routes::bad_request(format!(
+                    "unsupported alias action '{other}'"
+                )));
+            }
+        }
+    }
+
+    // Apply all validated alias mutations under one lock for atomic visibility.
+    let mut ctrl = state.controller.lock().unwrap();
+    for op in ops {
+        match op {
+            AliasOp::Add { alias, ns } => {
+                ctrl.add_alias(tenant, &alias, &ns).map_err(|e| OsError {
+                    status: 500,
+                    kind: "exception",
+                    reason: e.to_string(),
+                })?;
+            }
+            AliasOp::Remove { alias, ns } => {
+                ctrl.remove_alias(tenant, &alias, &ns)
+                    .map_err(|e| OsError {
+                        status: 500,
+                        kind: "exception",
+                        reason: e.to_string(),
+                    })?;
+            }
+            AliasOp::RemoveIndex { ns } => {
+                ctrl.remove_aliases_for_namespace(tenant, &ns)
+                    .map_err(|e| OsError {
+                        status: 500,
+                        kind: "exception",
+                        reason: e.to_string(),
+                    })?;
+            }
+        }
+    }
+    Ok((200, json!({"acknowledged": true})))
 }
 
 pub(crate) fn get_settings(index: &str, tenant: &str, state: &AppState) -> Done {

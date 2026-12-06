@@ -42,7 +42,7 @@ const RESERVED_ROOT_SEGMENTS: &[&str] = &[
 
 /// The routes this module serves, for `authz`'s dispatch tests.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const ROUTES: [(&str, &str); 47] = [
+pub(crate) const ROUTES: [(&str, &str); 58] = [
     ("GET", "/opensearch"),
     ("GET", "/opensearch/_cluster/health"),
     ("GET", "/opensearch/docs/_search"),
@@ -92,6 +92,18 @@ pub(crate) const ROUTES: [(&str, &str); 47] = [
     ("GET", "/docs/_field_caps"),
     ("GET", "/_cat/indices"),
     ("GET", "/_cat/indices/docs"),
+    // Index patterns & aliases (#707).
+    ("GET", "/_aliases"),
+    ("POST", "/_aliases"),
+    ("GET", "/docs/_alias"),
+    ("PUT", "/docs/_alias/logs-current"),
+    ("DELETE", "/docs/_alias/logs-current"),
+    ("HEAD", "/_alias/logs-current"),
+    ("POST", "/logs-*/_search"),
+    ("POST", "/_all/_search"),
+    ("GET", "/logs-*/_mapping"),
+    ("GET", "/logs-*/_field_caps"),
+    ("GET", "/_cat/indices/logs-*"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +160,16 @@ pub(crate) enum Op {
     FieldCaps,
     /// `GET /_cat/indices[/{index}]` (#706).
     CatIndices,
+    /// `GET /_aliases`, `GET /_alias/{alias}`, `GET /{index}/_alias[/{alias}]` (#707).
+    GetAliases,
+    /// `HEAD /_alias/{alias}`, `HEAD /{index}/_alias/{alias}` (#707).
+    HeadAlias,
+    /// `POST /_aliases` (#707).
+    UpdateAliases,
+    /// `PUT|POST /{index}/_alias/{alias}` (#707).
+    PutAlias,
+    /// `DELETE /{index}/_alias/{alias}` (#707).
+    DeleteAlias,
 }
 
 impl Op {
@@ -180,6 +202,9 @@ impl Op {
                 | Op::PutSettings
                 | Op::Close
                 | Op::Open
+                | Op::UpdateAliases
+                | Op::PutAlias
+                | Op::DeleteAlias
         )
     }
 }
@@ -223,17 +248,81 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
         return (method == "GET" && !id.is_empty())
             .then(|| (Op::Task, String::new(), Some(crate::path_decode(id))));
     }
+    let valid_read_expr = |s: &str| {
+        let dec = crate::path_decode(s);
+        !dec.is_empty()
+            && !dec.contains('/')
+            && !dec.contains("..")
+            && (dec == "_all" || !dec.starts_with('_'))
+    };
+    let valid_concrete = |s: &str| {
+        !s.is_empty() && !s.starts_with('_') && !s.contains(['*', '?', ',']) && !s.starts_with('-')
+    };
     let root = |op| Some((op, String::new(), None));
     match (method, parts.as_slice()) {
         // Cluster health (#705): `/_cluster/health[/{index}]` and `/opensearch/_cluster/health[/{index}]`.
         ("GET", ["_cluster", "health"]) => return root(Op::ClusterHealth),
         ("GET", ["_cluster", "health", _index]) => return root(Op::ClusterHealth),
-        // Index discovery (#706): `/_cat/indices[/{index}]`.
+        // Index discovery (#706, #707): `/_cat/indices[/{index_pattern}]`.
         ("GET", ["_cat", "indices"]) => return root(Op::CatIndices),
-        ("GET", ["_cat", "indices", index])
-            if !index.is_empty() && !index.starts_with('_') && !index.contains(['*', ',']) =>
-        {
+        ("GET", ["_cat", "indices", index]) if valid_read_expr(index) => {
             return Some((Op::CatIndices, crate::path_decode(index), None));
+        }
+        // Namespace aliases (#707): `/_aliases`, `/_alias/{alias}`, `/{index}/_alias[/{alias}]`.
+        ("GET", ["_aliases" | "_alias"]) => return root(Op::GetAliases),
+        ("POST", ["_aliases"]) => return root(Op::UpdateAliases),
+        ("GET", ["_alias" | "_aliases", alias]) if !alias.is_empty() => {
+            return Some((
+                Op::GetAliases,
+                String::new(),
+                Some(crate::path_decode(alias)),
+            ));
+        }
+        ("HEAD", ["_alias" | "_aliases", alias]) if !alias.is_empty() => {
+            return Some((
+                Op::HeadAlias,
+                String::new(),
+                Some(crate::path_decode(alias)),
+            ));
+        }
+        ("GET", [index, "_alias" | "_aliases"]) if valid_read_expr(index) => {
+            return Some((Op::GetAliases, crate::path_decode(index), None));
+        }
+        ("GET", [index, "_alias" | "_aliases", alias])
+            if valid_read_expr(index) && !alias.is_empty() =>
+        {
+            return Some((
+                Op::GetAliases,
+                crate::path_decode(index),
+                Some(crate::path_decode(alias)),
+            ));
+        }
+        ("HEAD", [index, "_alias" | "_aliases", alias])
+            if valid_read_expr(index) && !alias.is_empty() =>
+        {
+            return Some((
+                Op::HeadAlias,
+                crate::path_decode(index),
+                Some(crate::path_decode(alias)),
+            ));
+        }
+        ("PUT" | "POST", [index, "_alias" | "_aliases", alias])
+            if valid_read_expr(index) && !alias.is_empty() =>
+        {
+            return Some((
+                Op::PutAlias,
+                crate::path_decode(index),
+                Some(crate::path_decode(alias)),
+            ));
+        }
+        ("DELETE", [index, "_alias" | "_aliases", alias])
+            if valid_read_expr(index) && !alias.is_empty() =>
+        {
+            return Some((
+                Op::DeleteAlias,
+                crate::path_decode(index),
+                Some(crate::path_decode(alias)),
+            ));
         }
         // Index / legacy / component template stubs (#705) for Logstash, Fluent Bit, Vector.
         (
@@ -300,39 +389,40 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
         [index, action, id] if !id.is_empty() => (*index, *action, Some(*id)),
         _ => return None,
     };
-    if index.starts_with('_') || index.contains(['*', ',']) || (index.is_empty() && parts.len() > 1)
-    {
+    if index.is_empty() && parts.len() > 1 {
         return None;
     }
     let root = index.is_empty();
+    let read_ok = root || valid_read_expr(index);
+    let concrete_ok = !root && valid_concrete(index);
     let op = match (method, action, id.is_some()) {
-        ("GET" | "POST", "_search", false) if !root => Op::Search,
-        ("GET" | "POST", "_count", false) if !root => Op::Count,
-        ("GET" | "POST", "_msearch", false) => Op::Msearch,
-        ("POST", "_doc", false) if !root => Op::IndexDoc,
-        ("PUT" | "POST", "_doc", true) => Op::IndexDoc,
-        ("GET", "_doc", true) => Op::GetDoc,
-        ("DELETE", "_doc", true) => Op::DeleteDoc,
-        ("PUT" | "POST", "_create", true) => Op::Create,
-        ("POST", "_update", true) => Op::Update,
-        ("GET" | "POST", "_mget", false) => Op::Mget,
-        ("PUT" | "POST", "_bulk", false) => Op::Bulk,
-        ("GET" | "POST", "_refresh", false) => Op::Refresh,
-        ("HEAD", "_doc", true) => Op::DocExists,
-        ("PUT", "", false) if !root => Op::CreateIndex,
-        ("HEAD", "", false) if !root => Op::IndexExists,
-        ("GET", "", false) if !root => Op::GetIndex,
-        ("DELETE", "", false) if !root => Op::DeleteIndex,
-        ("GET", "_mapping" | "_mappings", false) => Op::GetMapping,
-        ("PUT" | "POST", "_mapping", false) if !root => Op::PutMapping,
-        ("GET" | "POST", "_field_caps", false) => Op::FieldCaps,
-        ("GET", "_settings", false) if !root => Op::GetSettings,
-        ("PUT", "_settings", false) if !root => Op::PutSettings,
-        ("GET" | "POST", "_flush", false) => Op::Flush,
-        ("POST", "_close", false) if !root => Op::Close,
-        ("POST", "_open", false) if !root => Op::Open,
-        ("POST", "_update_by_query", false) if !root => Op::UpdateByQuery,
-        ("POST", "_delete_by_query", false) if !root => Op::DeleteByQuery,
+        ("GET" | "POST", "_search", false) if !root && read_ok => Op::Search,
+        ("GET" | "POST", "_count", false) if !root && read_ok => Op::Count,
+        ("GET" | "POST", "_msearch", false) if read_ok => Op::Msearch,
+        ("POST", "_doc", false) if concrete_ok => Op::IndexDoc,
+        ("PUT" | "POST", "_doc", true) if concrete_ok => Op::IndexDoc,
+        ("GET", "_doc", true) if concrete_ok => Op::GetDoc,
+        ("DELETE", "_doc", true) if concrete_ok => Op::DeleteDoc,
+        ("PUT" | "POST", "_create", true) if concrete_ok => Op::Create,
+        ("POST", "_update", true) if concrete_ok => Op::Update,
+        ("GET" | "POST", "_mget", false) if root || concrete_ok => Op::Mget,
+        ("PUT" | "POST", "_bulk", false) if root || concrete_ok => Op::Bulk,
+        ("GET" | "POST", "_refresh", false) if root || concrete_ok => Op::Refresh,
+        ("HEAD", "_doc", true) if concrete_ok => Op::DocExists,
+        ("PUT", "", false) if concrete_ok => Op::CreateIndex,
+        ("HEAD", "", false) if concrete_ok => Op::IndexExists,
+        ("GET", "", false) if concrete_ok => Op::GetIndex,
+        ("DELETE", "", false) if concrete_ok => Op::DeleteIndex,
+        ("GET", "_mapping" | "_mappings", false) if read_ok => Op::GetMapping,
+        ("PUT" | "POST", "_mapping", false) if concrete_ok => Op::PutMapping,
+        ("GET" | "POST", "_field_caps", false) if read_ok => Op::FieldCaps,
+        ("GET", "_settings", false) if concrete_ok => Op::GetSettings,
+        ("PUT", "_settings", false) if concrete_ok => Op::PutSettings,
+        ("GET" | "POST", "_flush", false) if root || concrete_ok => Op::Flush,
+        ("POST", "_close", false) if concrete_ok => Op::Close,
+        ("POST", "_open", false) if concrete_ok => Op::Open,
+        ("POST", "_update_by_query", false) if concrete_ok => Op::UpdateByQuery,
+        ("POST", "_delete_by_query", false) if concrete_ok => Op::DeleteByQuery,
         _ => return None,
     };
     if root && id.is_some() {
@@ -463,6 +553,13 @@ pub(crate) fn route(
             Ok((status, text, content_type)) => respond_raw(status, &text, content_type),
             Err(e) => error_response(&e),
         },
+        Op::GetAliases => done(indices::get_aliases(&index, &id, tenant, state)),
+        Op::HeadAlias => head(indices::head_alias(&index, &id, tenant, state)),
+        Op::UpdateAliases => {
+            done(body_json(body).and_then(|b| indices::update_aliases(&b, tenant, state)))
+        }
+        Op::PutAlias => done(indices::put_alias(&index, &id, tenant, state)),
+        Op::DeleteAlias => done(indices::delete_alias(&index, &id, tenant, state)),
     })
 }
 
@@ -845,7 +942,29 @@ pub(crate) fn search(
 /// [`search`]; `realtime` searches at `strong` consistency whatever the
 /// server default, so acknowledged but unflushed documents are found, as
 /// an OpenSearch document GET finds them.
+///
+/// Supports single concrete namespaces, aliases, and multi-namespace index
+/// patterns (`logs-*`, `a,b`, `logs-*,-logs-debug`, `_all`, `*`, #707).
 pub(crate) fn search_with(
+    index: &str,
+    body: &Map<String, Value>,
+    params: &Map<String, Value>,
+    realtime: bool,
+    tenant: &str,
+    state: &AppState,
+) -> Result<Value, OsError> {
+    if let Some(targets) = crate::opensearch_multi::resolve_pattern_or_alias(index, tenant, state) {
+        if targets.len() == 1 {
+            return search_single(&targets[0], body, params, realtime, tenant, state);
+        }
+        return crate::opensearch_multi::search_multi(
+            &targets, body, params, realtime, tenant, state,
+        );
+    }
+    search_single(index, body, params, realtime, tenant, state)
+}
+
+fn search_single(
     index: &str,
     body: &Map<String, Value>,
     params: &Map<String, Value>,
@@ -1041,6 +1160,9 @@ fn count(
     tenant: &str,
     state: &AppState,
 ) -> Result<Value, OsError> {
+    if let Some(targets) = crate::opensearch_multi::resolve_pattern_or_alias(index, tenant, state) {
+        return crate::opensearch_multi::count_multi(&targets, body, params, tenant, state);
+    }
     refuse_url_query(params)?;
     let rewritten = rewrite_for_mapping(index, body, tenant, state)?;
     let body = &rewritten;
@@ -1075,7 +1197,18 @@ fn msearch(index: &str, body: &[u8], tenant: &str, state: &AppState) -> Value {
             let header_index = match header.remove("index") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s),
-                Some(Value::Array(arr)) if arr.len() == 1 => arr[0].as_str().map(str::to_string),
+                Some(Value::Array(arr)) if !arr.is_empty() => {
+                    let mut parts = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Err(bad_request(format!(
+                                "_msearch header index array must hold strings, got {item}"
+                            )));
+                        };
+                        parts.push(s.to_string());
+                    }
+                    Some(parts.join(","))
+                }
                 Some(other) => {
                     return Err(bad_request(format!(
                         "_msearch header index must be a string, got {other}"
@@ -1088,7 +1221,10 @@ fn msearch(index: &str, body: &[u8], tenant: &str, state: &AppState) -> Value {
                         "_msearch requires an index in the header or URL",
                     ));
                 };
-                crate::opensearch_docs::check_index(&idx, tenant, state)?;
+                if crate::opensearch_multi::resolve_pattern_or_alias(&idx, tenant, state).is_none()
+                {
+                    crate::opensearch_docs::check_index(&idx, tenant, state)?;
+                }
                 idx
             } else {
                 match header_index {
@@ -1221,8 +1357,18 @@ mod tests {
         assert_eq!(parse("POST", "/opensearch/docs/_update"), None);
         assert_eq!(parse("POST", "/opensearch/docs/_doc/1/x"), None);
         assert_eq!(parse("DELETE", "/opensearch/docs/_search"), None);
-        assert_eq!(parse("POST", "/opensearch/a*/_search"), None);
-        assert_eq!(parse("POST", "/opensearch/_all/_search"), None);
+        // Index patterns & `_all` are allowed for read/metadata ops (#707), never writes.
+        assert_eq!(
+            parse("POST", "/opensearch/a*/_search"),
+            Some((Op::Search, "a*".into()))
+        );
+        assert_eq!(
+            parse("POST", "/opensearch/_all/_search"),
+            Some((Op::Search, "_all".into()))
+        );
+        assert_eq!(parse("POST", "/opensearch/a*/_doc"), None);
+        assert_eq!(parse("DELETE", "/opensearch/a*"), None);
+        assert_eq!(parse("POST", "/opensearch/a*/_bulk"), None);
         assert_eq!(parse("POST", "/opensearchx/docs/_search"), None);
         assert_eq!(parse("POST", "/v1/namespaces/docs/search"), None);
     }
@@ -1687,6 +1833,261 @@ mod tests {
                 .unwrap(),
             );
             assert_eq!(forbidden["responses"][0]["status"], json!(403));
+        });
+    }
+
+    #[test]
+    fn index_pattern_search_aliases_pruning_and_tenant_isolation() {
+        let state = crate::tests::test_state();
+        // Ingest across three namespaces in tenant `dev`.
+        let dev_bulk = concat!(
+            "{\"index\":{\"_index\":\"logs-2026-01\",\"_id\":\"j1\"}}\n",
+            "{\"@timestamp\":\"2026-01-15T10:00:00.000Z\",\"service\":\"api\",\"env\":\"jan\",\"latency_ms\":100,\"message\":\"jan ok\"}\n",
+            "{\"index\":{\"_index\":\"logs-2026-01\",\"_id\":\"j2\"}}\n",
+            "{\"@timestamp\":\"2026-01-20T10:00:00.000Z\",\"service\":\"web\",\"env\":\"jan\",\"latency_ms\":200,\"message\":\"jan slow\"}\n",
+            "{\"index\":{\"_index\":\"logs-2026-02\",\"_id\":\"f1\"}}\n",
+            "{\"@timestamp\":\"2026-02-10T10:00:00.000Z\",\"service\":\"api\",\"env\":\"feb\",\"latency_ms\":300,\"message\":\"feb ok\"}\n",
+            "{\"index\":{\"_index\":\"logs-2026-02\",\"_id\":\"f2\"}}\n",
+            "{\"@timestamp\":\"2026-02-15T10:00:00.000Z\",\"service\":\"worker\",\"env\":\"feb\",\"latency_ms\":400,\"message\":\"feb err\"}\n",
+            "{\"index\":{\"_index\":\"logs-debug\",\"_id\":\"d1\"}}\n",
+            "{\"@timestamp\":\"2026-02-16T10:00:00.000Z\",\"service\":\"debug\",\"env\":\"dbg\",\"latency_ms\":50,\"message\":\"debug noise\"}\n",
+        );
+        let b1 = route(
+            "POST /_bulk?refresh=true HTTP/1.1",
+            dev_bulk.as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(b1.starts_with("HTTP/1.1 200 OK"), "{b1}");
+
+        // Ingest into a SECOND tenant `other` with overlapping index name `logs-2026-01`.
+        let other_bulk = concat!(
+            "{\"index\":{\"_index\":\"logs-2026-01\",\"_id\":\"foreign-1\"}}\n",
+            "{\"@timestamp\":\"2026-02-20T10:00:00.000Z\",\"service\":\"secret\",\"env\":\"other\",\"latency_ms\":9999,\"message\":\"foreign tenant secret\"}\n",
+        );
+        let b2 = route(
+            "POST /_bulk?refresh=true HTTP/1.1",
+            other_bulk.as_bytes(),
+            "other",
+            &state,
+        )
+        .unwrap();
+        assert!(b2.starts_with("HTTP/1.1 200 OK"), "{b2}");
+
+        // 1. Glob + exclusion (`logs-*,-logs-debug`), global sort, pagination, `_index` tagging,
+        //    and lossless cross-namespace aggregation merging (stats, percentiles, cardinality, terms).
+        let search_body = json!({
+            "from": 1,
+            "size": 2,
+            "sort": [{"@timestamp": {"order": "desc"}}],
+            "aggs": {
+                "lat_stats": {"stats": {"field": "latency_ms"}},
+                "lat_pct": {"percentiles": {"field": "latency_ms", "percents": [50.0, 99.0]}},
+                "uniq_svc": {"cardinality": {"field": "service"}},
+                "by_svc": {"terms": {"field": "service", "size": 10}}
+            }
+        });
+        let resp = route(
+            "POST /logs-*,-logs-debug/_search HTTP/1.1",
+            search_body.to_string().as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let body = crate::response_body_json(&resp);
+        assert_eq!(body["hits"]["total"]["value"], json!(4), "{body}");
+        // Global order desc: f2 (Feb 15), f1 (Feb 10), j2 (Jan 20), j1 (Jan 15) -> from=1, size=2 => [f1, j2].
+        let hits = body["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{body}");
+        assert_eq!(hits[0]["_id"], json!("f1"));
+        assert_eq!(hits[0]["_index"], json!("logs-2026-02"));
+        assert_eq!(hits[1]["_id"], json!("j2"));
+        assert_eq!(hits[1]["_index"], json!("logs-2026-01"));
+        // Merged stats over {100, 200, 300, 400}: count=4, sum=1000, avg=250.
+        assert_eq!(body["aggregations"]["lat_stats"]["count"], json!(4));
+        assert_eq!(body["aggregations"]["lat_stats"]["sum"], json!(1000.0));
+        assert_eq!(body["aggregations"]["lat_stats"]["avg"], json!(250.0));
+        assert!(body["aggregations"]["lat_pct"]["values"]["50.0"].is_number());
+        // Cardinality across namespaces: {api, web, worker} = 3 (`api` appears in both Jan & Feb, counted once!).
+        assert_eq!(body["aggregations"]["uniq_svc"]["value"], json!(3));
+        let svc_buckets = body["aggregations"]["by_svc"]["buckets"]
+            .as_array()
+            .unwrap();
+        let api_bucket = svc_buckets.iter().find(|b| b["key"] == "api").unwrap();
+        assert_eq!(api_bucket["doc_count"], json!(2));
+
+        // 2. Whole-namespace pruning: filtering `env: "feb"` skips `logs-2026-01` & `logs-debug` via footer blooms.
+        let pruned_resp = route(
+            "POST /logs-*/_search HTTP/1.1",
+            json!({"query": {"term": {"env": "feb"}}})
+                .to_string()
+                .as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        let pruned = crate::response_body_json(&pruned_resp);
+        assert_eq!(pruned["hits"]["total"]["value"], json!(2), "{pruned}");
+        assert!(
+            pruned["_shards"]["skipped"].as_u64().unwrap() >= 2,
+            "expected non-matching namespaces to be pruned: {pruned}"
+        );
+
+        // 3. `_count`, `_mapping`, `_field_caps`, `_cat/indices`, `_msearch` with patterns, and empty pattern 200.
+        let cnt = crate::response_body_json(
+            &route(
+                "POST /logs-*,-logs-debug/_count HTTP/1.1",
+                b"{}",
+                "dev",
+                &state,
+            )
+            .unwrap(),
+        );
+        assert_eq!(cnt["count"], json!(4));
+        let empty_pat = route("POST /no-such-*/_search HTTP/1.1", b"{}", "dev", &state).unwrap();
+        assert!(empty_pat.starts_with("HTTP/1.1 200 OK"), "{empty_pat}");
+        assert_eq!(
+            crate::response_body_json(&empty_pat)["hits"]["total"]["value"],
+            json!(0)
+        );
+        let pat_map = crate::response_body_json(
+            &route("GET /logs-2026-*/_mapping HTTP/1.1", b"", "dev", &state).unwrap(),
+        );
+        assert!(pat_map.get("logs-2026-01").is_some());
+        assert!(pat_map.get("logs-2026-02").is_some());
+        assert!(pat_map.get("logs-debug").is_none());
+        let ms = crate::response_body_json(
+            &route(
+                "POST /_msearch HTTP/1.1",
+                b"{\"index\":\"logs-*,-logs-debug\"}\n{\"size\":0}\n{\"index\":[\"logs-2026-01\",\"logs-debug\"]}\n{\"size\":0}\n",
+                "dev",
+                &state,
+            )
+            .unwrap(),
+        );
+        assert_eq!(ms["responses"][0]["hits"]["total"]["value"], json!(4));
+        assert_eq!(ms["responses"][1]["hits"]["total"]["value"], json!(3));
+
+        // 4. Namespace Aliases lifecycle: POST /_aliases, GET /_aliases, HEAD, search via alias, atomic swap, DELETE.
+        let add_alias = route(
+            "POST /_aliases HTTP/1.1",
+            json!({
+                "actions": [
+                    {"add": {"index": "logs-2026-01", "alias": "logs-prod"}},
+                    {"add": {"index": "logs-2026-02", "alias": "logs-prod"}}
+                ]
+            })
+            .to_string()
+            .as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(add_alias.starts_with("HTTP/1.1 200 OK"), "{add_alias}");
+        assert!(route("HEAD /_alias/logs-prod HTTP/1.1", b"", "dev", &state)
+            .unwrap()
+            .starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            route("HEAD /_alias/nonexistent HTTP/1.1", b"", "dev", &state)
+                .unwrap()
+                .starts_with("HTTP/1.1 404 Not Found")
+        );
+        let via_alias = crate::response_body_json(
+            &route("POST /logs-prod/_search HTTP/1.1", b"{}", "dev", &state).unwrap(),
+        );
+        assert_eq!(via_alias["hits"]["total"]["value"], json!(4));
+        // Atomic swap: move `logs-prod` off `logs-2026-01` onto `logs-debug`.
+        let swap = route(
+            "POST /_aliases HTTP/1.1",
+            json!({
+                "actions": [
+                    {"remove": {"index": "logs-2026-01", "alias": "logs-prod"}},
+                    {"add": {"index": "logs-debug", "alias": "logs-prod"}}
+                ]
+            })
+            .to_string()
+            .as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(swap.starts_with("HTTP/1.1 200 OK"), "{swap}");
+        let after_swap = crate::response_body_json(
+            &route("POST /logs-prod/_search HTTP/1.1", b"{}", "dev", &state).unwrap(),
+        );
+        assert_eq!(after_swap["hits"]["total"]["value"], json!(3));
+        // Delete alias from `logs-debug`.
+        let del = route(
+            "DELETE /logs-debug/_alias/logs-prod HTTP/1.1",
+            b"",
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(del.starts_with("HTTP/1.1 200 OK"), "{del}");
+        let aliases_get = crate::response_body_json(
+            &route("GET /_alias/logs-prod HTTP/1.1", b"", "dev", &state).unwrap(),
+        );
+        assert!(aliases_get.get("logs-2026-02").is_some());
+        assert!(aliases_get.get("logs-debug").is_none());
+
+        // 5. Tenant & Restricted-Key Isolation (#234-style):
+        //    - Tenant `dev` searching `_all` or `*` NEVER sees `other/logs-2026-01`.
+        let all_dev = crate::response_body_json(
+            &route("POST /_all/_search HTTP/1.1", b"{}", "dev", &state).unwrap(),
+        );
+        assert_eq!(all_dev["hits"]["total"]["value"], json!(5));
+        assert!(all_dev["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["_id"] != "foreign-1"));
+        // Re-add `logs-2026-01` to `logs-prod` so `logs-prod` spans {logs-2026-01, logs-2026-02}.
+        assert!(route(
+            "PUT /logs-2026-01/_alias/logs-prod HTTP/1.1",
+            b"",
+            "dev",
+            &state,
+        )
+        .unwrap()
+        .starts_with("HTTP/1.1 200 OK"));
+        // Restricted key allowed ONLY `logs-2026-01`: searching `logs-*`, `_all`, AND alias `logs-prod`
+        // sees ONLY `logs-2026-01` (2 docs) and NEVER sees `logs-2026-02` or `logs-debug`!
+        let restricted = crate::auth::Principal {
+            tenant: "dev".into(),
+            scopes: kosha_control::Scopes::of(&[
+                kosha_control::Scope::Read,
+                kosha_control::Scope::Admin,
+            ]),
+            namespaces: Some(vec!["logs-2026-01".into()].into()),
+            expires_at: None,
+            key_id: Some("k-jan-only".into()),
+        };
+        crate::authz::with_principal(Some(restricted), || {
+            for path in [
+                "POST /logs-*/_search HTTP/1.1",
+                "POST /_all/_search HTTP/1.1",
+                "POST /logs-prod/_search HTTP/1.1",
+            ] {
+                let r = crate::response_body_json(&route(path, b"{}", "dev", &state).unwrap());
+                assert_eq!(r["hits"]["total"]["value"], json!(2), "{path}: {r}");
+                for hit in r["hits"]["hits"].as_array().unwrap() {
+                    assert_eq!(hit["_index"], json!("logs-2026-01"), "{path}: {hit}");
+                }
+            }
+            // Restricted admin key cannot attach an alias to forbidden namespace `logs-2026-02`.
+            let denied = route(
+                "POST /_aliases HTTP/1.1",
+                json!({"actions": [{"add": {"index": "logs-2026-02", "alias": "sneaky"}}]})
+                    .to_string()
+                    .as_bytes(),
+                "dev",
+                &state,
+            )
+            .unwrap();
+            assert!(denied.starts_with("HTTP/1.1 403 Forbidden"), "{denied}");
         });
     }
 }

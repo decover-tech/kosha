@@ -24,6 +24,7 @@ pub use histogram::{
 pub mod docset;
 pub mod nested;
 pub mod painless;
+pub mod pattern;
 pub mod sharding;
 pub mod split;
 pub mod tenancy;
@@ -542,6 +543,48 @@ pub trait ControlStore: Send + Sync {
         Err(KoshaError::ControlPlane(
             "this control store holds no exports".into(),
         ))
+    }
+
+    // ── Namespace aliases (#707) ──────────────────────────────────────────
+
+    /// All aliases for `tenant` as `alias_name -> sorted tenant-relative
+    /// namespace names`.
+    fn list_aliases(
+        &self,
+        _tenant: &str,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>, KoshaError> {
+        Ok(std::collections::BTreeMap::new())
+    }
+
+    /// Map `alias` to `namespace` (both tenant-relative) within `tenant`.
+    /// Idempotent if the mapping already exists.
+    fn add_alias(
+        &mut self,
+        _tenant: &str,
+        _alias: &str,
+        _namespace: &str,
+    ) -> Result<(), KoshaError> {
+        Ok(())
+    }
+
+    /// Remove the mapping `(alias, namespace)` within `tenant`. Returns `true`
+    /// if a mapping was removed.
+    fn remove_alias(
+        &mut self,
+        _tenant: &str,
+        _alias: &str,
+        _namespace: &str,
+    ) -> Result<bool, KoshaError> {
+        Ok(false)
+    }
+
+    /// Remove every alias pointing to `namespace` within `tenant`.
+    fn remove_aliases_for_namespace(
+        &mut self,
+        _tenant: &str,
+        _namespace: &str,
+    ) -> Result<(), KoshaError> {
+        Ok(())
     }
 }
 
