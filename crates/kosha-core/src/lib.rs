@@ -7946,6 +7946,24 @@ mod filter_clause_parsing {
 
 #[cfg(test)]
 mod tests {
+    /// A flush stamps its own WAL stream's checkpoint. When the manifest's
+    /// legacy `(wal_origin, wal_checkpoint)` names another stream, the new
+    /// origin's checkpoint is its own LSN, not the larger LSN of the other
+    /// stream, which stays recorded under its own origin.
+    #[test]
+    fn recording_a_checkpoint_for_a_new_origin_does_not_inherit_the_old_one() {
+        let mut manifest = super::Manifest::empty(1);
+        manifest.record_wal_checkpoint("indexer-stream", 100);
+        manifest.record_wal_checkpoint("ingest-stream", 5);
+        assert_eq!(manifest.wal_origin.as_deref(), Some("ingest-stream"));
+        assert_eq!(manifest.wal_checkpoint, 5);
+        assert_eq!(manifest.wal_checkpoint_for("ingest-stream"), 5);
+        assert_eq!(manifest.wal_checkpoint_for("indexer-stream"), 100);
+        // Same origin: monotonic.
+        manifest.record_wal_checkpoint("ingest-stream", 3);
+        assert_eq!(manifest.wal_checkpoint_for("ingest-stream"), 5);
+    }
+
     #[test]
     fn conditions_compare_large_integer_versions_exactly() {
         let lt = WriteCondition {
