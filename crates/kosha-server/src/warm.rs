@@ -662,6 +662,12 @@ pub struct WarmConfig {
     /// `KOSHA_ROLE` (default `query`): names the persisted warm set, so
     /// query and ingest pods keep their own.
     pub role: String,
+    /// `KOSHA_WARMUP_BACKGROUND_DEEP` (default on): boot readiness (`/readyz`)
+    /// gates only on `FileClass::Scoring` (`footer.json`, `doc_store.offsets`,
+    /// `inverted.prefix` / legacy `inverted.idx`), then downloads deep classes
+    /// (`Postings`, `DocStore`, `Vectors`) asynchronously after the pod is
+    /// ready. Set to `0`/`off` to run every class before `/readyz`.
+    pub background_deep: bool,
 }
 
 impl Default for WarmConfig {
@@ -673,6 +679,7 @@ impl Default for WarmConfig {
             persist_interval: Some(Duration::from_secs(60)),
             rewarm_interval: Some(Duration::from_millis(5000)),
             role: "query".into(),
+            background_deep: true,
         }
     }
 }
@@ -703,6 +710,11 @@ impl WarmConfig {
                 .ok()
                 .filter(|r| !r.trim().is_empty())
                 .unwrap_or(d.role),
+            background_deep: crate::env_flag_default_on(
+                std::env::var("KOSHA_WARMUP_BACKGROUND_DEEP")
+                    .ok()
+                    .as_deref(),
+            ),
         }
     }
 }

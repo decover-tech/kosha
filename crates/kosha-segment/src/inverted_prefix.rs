@@ -1720,4 +1720,80 @@ mod tests {
         assert!(InvertedPrefixMode::On.should_write(false));
         assert!(!InvertedPrefixMode::Off.should_write(true));
     }
+
+    #[test]
+    fn bloom_and_field_pruned_terms_skip_uncached_dict_blocks() {
+        let dir = test_dir("bloom-short-circuit");
+        write_segment(&dir, true, 96);
+
+        let inv_bytes = fs::read(dir.join("inverted.idx")).unwrap();
+        let footer = SegmentReader::read_footer(&dir).unwrap();
+        assert!(footer.term_bloom.is_some());
+        assert!(footer.field_index.is_some());
+
+        // Pick an absent term guaranteed rejected by this segment's term_bloom
+        // whose sort key falls in an uncached block (well after "banana").
+        let absent_plain = (0..1000)
+            .map(|i| format!("triage_absent_{i:04}"))
+            .find(|t| !kosha_core::fields::term_may_exist_in_footer(t, &footer))
+            .expect("bloom must reject an absent term");
+        let absent_field_key = kosha_core::fields::field_term_key("title", &absent_plain);
+        let absent_field_norms = kosha_core::fields::field_norms_key("nonexistent_field");
+        assert!(!kosha_core::fields::term_may_exist_in_footer(
+            &absent_field_key,
+            &footer
+        ));
+        assert!(!kosha_core::fields::term_may_exist_in_footer(
+            &absent_field_norms,
+            &footer
+        ));
+
+        // Remove whole `inverted.idx` and cache ONLY the single block covering "banana".
+        fs::remove_file(dir.join("inverted.idx")).unwrap();
+        let banana_spans = inverted_prefix_block_spans(&dir, &["banana".to_string()]).unwrap();
+        assert_eq!(banana_spans.len(), 1);
+        let span = banana_spans[0];
+        let start = span.offset as usize;
+        let end = (span.offset + span.len) as usize;
+        write_test_span(&dir, "inverted.idx", span.offset, &inv_bytes[start..end]);
+
+        let reader = SegmentReader::open(dir.clone()).unwrap();
+        assert!(reader.is_blocked_inverted());
+
+        // Bloom- and field-index-rejected terms must NEVER touch uncached dict
+        // blocks or set `blob_read_failure`.
+        assert!(!reader.contains_term(&absent_plain));
+        assert!(!reader.contains_term(&absent_field_key));
+        assert!(reader.postings(&absent_plain).is_none());
+        assert!(reader.read_postings(&absent_field_key).unwrap().is_none());
+        assert!(reader.posting_span_len(&absent_field_key).is_none());
+
+        let probe = vec![absent_plain.clone(), absent_field_key.clone()];
+        assert!(reader.postings_for_terms(&probe).is_empty());
+        assert!(reader.scoring_postings_for_terms(&probe).is_empty());
+        assert!(reader
+            .read_scoring_postings_for_terms(&probe)
+            .unwrap()
+            .is_empty());
+        assert_eq!(reader.doc_frequencies(&probe), Some(Vec::new()));
+        assert_eq!(reader.dict_block_spans(&probe), Some(Vec::new()));
+        assert_eq!(
+            reader.posting_term_spans(&probe).unwrap().unwrap(),
+            Vec::new()
+        );
+
+        // Absent field's norms must return zeroed lengths without reading dict blocks.
+        let lengths = reader.field_lengths("nonexistent_field").unwrap().unwrap();
+        assert_eq!(lengths.len(), reader.doc_count() as usize);
+        assert!(lengths.iter().all(|&l| l == 0));
+
+        assert!(
+            !reader.take_blob_read_failure(),
+            "bloom/field-index-pruned terms must not trip blob_read_failure"
+        );
+
+        // A genuinely present term in an uncached block ("zebra") still fails loudly.
+        assert!(!reader.contains_term("zebra"));
+        assert!(reader.take_blob_read_failure());
+    }
 }
