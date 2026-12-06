@@ -1,0 +1,23 @@
+# Sized posting shards (#849) on the segment writers only: `kosha` (ingest,
+# which flushes the WAL into segments) and `kosha-indexer` (compaction).
+# Query pods never write a segment and read both layouts, so they need no
+# setting. See docs/configuration.md, KOSHA_POSTING_SHARD_LAYOUT.
+#
+# Why: staging w1r4 load test, 2026-12-05, sized vs fixed on the same load:
+# single-namespace write refusals 12-37% -> 0, worst write 47-72 s ->
+# 0.6-4.3 s, time-to-searchable 2-13 s -> 0.9-1.8 s, S3 objects per 1k
+# chunks 270-487 -> 10-26 (a 1,000-document flush writes ~10 objects
+# instead of ~265).
+#
+# ONE-WAY DOOR for the reader: a pod running code from before #849 (merge
+# 1f725d0c) fails every search that touches a sized segment (503
+# hydration_failed, "unsupported shard count"). Staging runs `:main`, which
+# has it. Never point staging at an older image while sized segments exist:
+# roll back this setting (delete this patch), not the reader, and before any
+# older image run scripts/sized_posting_segments.py until it reports 0 sized
+# segments (k8s/README.md, "Sized posting shards").
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: KOSHA_POSTING_SHARD_LAYOUT
+    value: sized
