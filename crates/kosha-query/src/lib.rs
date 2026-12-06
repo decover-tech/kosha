@@ -758,6 +758,16 @@ impl SegmentCache {
         self.entries.lock().unwrap().contains_key(key)
     }
 
+    /// Look up a cached reader without mutating recency or tenant hit/miss
+    /// counters — used by pre-search hydration to query an already-open TOC.
+    fn peek(&self, key: &SegmentCacheKey) -> Option<Arc<TrackedSegment>> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|(r, _)| Arc::clone(r))
+    }
+
     fn insert(&self, key: SegmentCacheKey, reader: Arc<TrackedSegment>, approx_bytes: u64) {
         let old = {
             let mut entries = self.entries.lock().unwrap();
@@ -5415,6 +5425,36 @@ impl Searcher {
                     && segments.contains(key.1.as_str())
             },
         );
+    }
+
+    fn cached_segment(&self, namespace: &str, segment_id: &str) -> Option<Arc<TrackedSegment>> {
+        self.segment_cache
+            .peek(&(namespace.to_string(), segment_id.to_string(), false))
+            .or_else(|| {
+                self.segment_cache
+                    .peek(&(namespace.to_string(), segment_id.to_string(), true))
+            })
+    }
+
+    /// Whether an already-open cached segment uses split posting-blob shards,
+    /// avoiding a disk read / zstd header decode on warm pods.
+    pub fn cached_is_split_inverted(&self, namespace: &str, segment_id: &str) -> Option<bool> {
+        self.cached_segment(namespace, segment_id)
+            .map(|seg| seg.is_split_inverted())
+    }
+
+    /// TOC posting spans for `terms` from an already-open cached segment,
+    /// avoiding reading and zstd-decompressing `inverted.idx` on every new
+    /// query term. `None` on segment-cache miss; `Some(None)` if cached and
+    /// non-split.
+    pub fn cached_posting_term_spans(
+        &self,
+        namespace: &str,
+        segment_id: &str,
+        terms: &[String],
+    ) -> Option<Option<Vec<kosha_segment::TermSpan>>> {
+        self.cached_segment(namespace, segment_id)
+            .map(|seg| seg.posting_term_spans(terms))
     }
 
     /// Opens and caches every manifest segment present locally, for
@@ -17309,6 +17349,62 @@ mod tests {
             "a second warm pass should find the segment already cached"
         );
         assert_eq!(second.opened, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_posting_term_spans_hits_both_load_vector_modes() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-cached-spans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("cached-spans".into());
+        let seg_dir = dir.join(&ns.0).join("s1");
+        let mut w = SegmentWriter::new(SegmentId("s1".into()), seg_dir.clone());
+        w.add_document(
+            DocumentId("d1".into()),
+            vec![Field::text("t", "horizon inquiry agreement")],
+        );
+        w.finalize(Bm25Params::default()).unwrap();
+
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: SegmentId("s1".into()),
+                doc_count: 1,
+            }],
+            segment_footers: Default::default(),
+            footer_crc32: Default::default(),
+            wal_checkpoint: 0,
+            wal_origin: None,
+            tombstones: Default::default(),
+            deletion_vectors: Default::default(),
+            branch: None,
+            schema: None,
+            retired: Default::default(),
+            shards: None,
+        };
+        let terms = vec!["horizon".to_string(), "missing".to_string()];
+        let expected = kosha_segment::posting_term_spans(&seg_dir, &terms).unwrap();
+
+        for load_vectors in [false, true] {
+            let searcher = Searcher::new(dir.clone());
+            assert_eq!(searcher.cached_is_split_inverted(&ns.0, "s1"), None);
+            assert_eq!(
+                searcher.cached_posting_term_spans(&ns.0, "s1", &terms),
+                None
+            );
+
+            searcher
+                .warm_segments(&ns, &manifest, load_vectors)
+                .unwrap();
+
+            assert_eq!(searcher.cached_is_split_inverted(&ns.0, "s1"), Some(true));
+            assert_eq!(
+                searcher.cached_posting_term_spans(&ns.0, "s1", &terms),
+                Some(Some(expected.clone()))
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

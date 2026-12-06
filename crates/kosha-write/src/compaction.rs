@@ -10,7 +10,9 @@ use kosha_core::{Manifest, ManifestEntry, SegmentId};
 /// Knobs for size-tiered (lite) compaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionPolicy {
-    /// Segments with `doc_count >=` this are never merge inputs.
+    /// Segments with `doc_count >=` this are never merge inputs (`0` disables
+    /// the doc-count cap so tiered merges are bounded solely by
+    /// `max_merged_segment_bytes` and `max_segments_per_merge`).
     pub max_mergeable_docs: u32,
     /// Cap on how many segments one pass may merge.
     pub max_segments_per_merge: usize,
@@ -41,8 +43,10 @@ pub struct CompactionPolicy {
     pub tombstone_ratio_bp: Option<u32>,
 }
 
-/// Default `KOSHA_COMPACT_MAX_MERGEABLE_DOCS`.
-pub const DEFAULT_MAX_MERGEABLE_DOCS: u32 = 50_000;
+/// Default `KOSHA_COMPACT_MAX_MERGEABLE_DOCS`. Set well above typical ingest
+/// flush thresholds (~50K) so flushed and intermediate segments continue
+/// merging until bounded by `max_merged_segment_bytes` (5 GiB).
+pub const DEFAULT_MAX_MERGEABLE_DOCS: u32 = 500_000;
 /// Default `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE`.
 pub const DEFAULT_MAX_SEGMENTS_PER_MERGE: usize = 32;
 /// Default `KOSHA_COMPACT_MAX_SEGMENT_BYTES` (5 GiB).
@@ -51,7 +55,7 @@ pub const DEFAULT_MAX_MERGED_SEGMENT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 impl Default for CompactionPolicy {
     fn default() -> Self {
         Self {
-            max_mergeable_docs: DEFAULT_MAX_MERGEABLE_DOCS,
+            max_mergeable_docs: max_mergeable_docs_from_env(),
             max_segments_per_merge: DEFAULT_MAX_SEGMENTS_PER_MERGE,
             min_mergeable_segments: 2,
             trigger_mergeable_segments: 8,
@@ -64,7 +68,7 @@ impl Default for CompactionPolicy {
 impl CompactionPolicy {
     /// Policy seeded from process environment variables:
     /// - `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE` (default 32, >= 2)
-    /// - `KOSHA_COMPACT_MAX_MERGEABLE_DOCS` (default 50,000, > 0)
+    /// - `KOSHA_COMPACT_MAX_MERGEABLE_DOCS` (default 500,000, 0 disables)
     /// - `KOSHA_COMPACT_MAX_SEGMENT_BYTES` (default 5 GiB, 0 disables)
     /// - `KOSHA_COMPACT_TOMBSTONE_RATIO` (default off)
     pub fn from_env() -> Self {
@@ -102,9 +106,9 @@ impl CompactionPolicy {
         }
         if let Some(v) = max_mergeable_docs.map(str::trim).filter(|s| !s.is_empty()) {
             match v.parse::<u32>() {
-                Ok(n) if n > 0 => policy.max_mergeable_docs = n,
-                _ => eprintln!(
-                    "WARN: KOSHA_COMPACT_MAX_MERGEABLE_DOCS={v} must be a positive integer — \
+                Ok(n) => policy.max_mergeable_docs = n,
+                Err(_) => eprintln!(
+                    "WARN: KOSHA_COMPACT_MAX_MERGEABLE_DOCS={v} must be a non-negative u32 — \
                      using {}",
                     policy.max_mergeable_docs
                 ),
@@ -121,6 +125,45 @@ impl CompactionPolicy {
             }
         }
         policy
+    }
+}
+
+/// `KOSHA_COMPACT_MAX_MERGEABLE_DOCS`, read once: per-segment document ceiling
+/// for tiered compaction inputs. `0` disables the doc-count ceiling (leaving
+/// `max_merged_segment_bytes` as the sole size cap). Unset or invalid defaults
+/// to [`DEFAULT_MAX_MERGEABLE_DOCS`].
+pub fn max_mergeable_docs_from_env() -> u32 {
+    static MAX_DOCS: OnceLock<u32> = OnceLock::new();
+    *MAX_DOCS.get_or_init(|| {
+        let raw = std::env::var("KOSHA_COMPACT_MAX_MERGEABLE_DOCS").ok();
+        let docs = parse_max_mergeable_docs(raw.as_deref());
+        if raw.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            eprintln!(
+                "INFO: KOSHA_COMPACT_MAX_MERGEABLE_DOCS={docs}{}",
+                if docs == 0 {
+                    " (doc-count cap disabled; bounded by max_merged_segment_bytes)"
+                } else {
+                    ""
+                }
+            );
+        }
+        docs
+    })
+}
+
+fn parse_max_mergeable_docs(raw: Option<&str>) -> u32 {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_MAX_MERGEABLE_DOCS;
+    };
+    match raw.parse::<u32>() {
+        Ok(n) => n,
+        Err(_) => {
+            eprintln!(
+                "WARN: KOSHA_COMPACT_MAX_MERGEABLE_DOCS={raw} is not a non-negative u32 — \
+                 using default {DEFAULT_MAX_MERGEABLE_DOCS}"
+            );
+            DEFAULT_MAX_MERGEABLE_DOCS
+        }
     }
 }
 
@@ -328,12 +371,16 @@ impl MergePlan {
     }
 }
 
+fn mergeable_by_docs(entry: &ManifestEntry, policy: &CompactionPolicy) -> bool {
+    policy.max_mergeable_docs == 0 || entry.doc_count < policy.max_mergeable_docs
+}
+
 /// Count segments that would be eligible as tiered merge inputs.
 pub fn mergeable_segment_count(manifest: &Manifest, policy: &CompactionPolicy) -> usize {
     manifest
         .segments
         .iter()
-        .filter(|e| e.doc_count < policy.max_mergeable_docs)
+        .filter(|e| mergeable_by_docs(e, policy))
         .count()
 }
 
@@ -456,8 +503,7 @@ where
                     .then_with(|| a.segment_id.0.cmp(&b.segment_id.0))
             });
             candidates.retain(|e| {
-                e.doc_count < policy.max_mergeable_docs
-                    && !over_tombstone_ratio(manifest, policy, e)
+                mergeable_by_docs(e, policy) && !over_tombstone_ratio(manifest, policy, e)
             });
             if heavy.is_empty() && candidates.len() < policy.min_mergeable_segments {
                 return None;
@@ -648,9 +694,58 @@ mod tests {
 
     #[test]
     fn tiered_noop_when_below_min_mergeable() {
-        let m = manifest(vec![entry("a", 10), entry("huge", 80_000)]);
+        let m = manifest(vec![
+            entry("a", 10),
+            entry("huge", DEFAULT_MAX_MERGEABLE_DOCS + 30_000),
+        ]);
         let opts = CompactOptions::tiered(CompactionPolicy::default());
         assert!(select_merge_inputs(&m, &opts, |_| true, |_| Some(1)).is_none());
+    }
+
+    #[test]
+    fn parse_max_mergeable_docs_handles_default_zero_custom_and_invalid() {
+        assert_eq!(parse_max_mergeable_docs(None), DEFAULT_MAX_MERGEABLE_DOCS);
+        assert_eq!(
+            parse_max_mergeable_docs(Some("")),
+            DEFAULT_MAX_MERGEABLE_DOCS
+        );
+        assert_eq!(parse_max_mergeable_docs(Some("0")), 0);
+        assert_eq!(parse_max_mergeable_docs(Some(" 250000 ")), 250_000);
+        for bad in ["-1", "abc", "999999999999"] {
+            assert_eq!(
+                parse_max_mergeable_docs(Some(bad)),
+                DEFAULT_MAX_MERGEABLE_DOCS,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiered_merges_segments_above_50k_and_zero_disables_doc_cap() {
+        // Segments above the old 50K flush-threshold cap now merge under the
+        // default policy instead of freezing forever.
+        let m = manifest(vec![entry("s1", 80_000), entry("s2", 100_000)]);
+        let default_opts = CompactOptions::tiered(CompactionPolicy::default());
+        let plan = select_merge_inputs(&m, &default_opts, |_| true, |_| Some(1024))
+            .expect("80K + 100K segments should merge under default policy");
+        assert_eq!(ids(&plan), vec!["s1", "s2"]);
+
+        // `max_mergeable_docs = 0` disables the doc-count ceiling so merges are
+        // governed solely by `max_merged_segment_bytes`.
+        let giant = manifest(vec![
+            entry("g1", 1_000_000),
+            entry("g2", 1_500_000),
+            entry("g3", 2_000_000),
+        ]);
+        let uncapped_docs = CompactOptions::tiered(CompactionPolicy {
+            max_mergeable_docs: 0,
+            max_merged_segment_bytes: 250,
+            ..CompactionPolicy::default()
+        });
+        assert_eq!(mergeable_segment_count(&giant, &uncapped_docs.policy), 3);
+        let plan = select_merge_inputs(&giant, &uncapped_docs, |_| true, |_| Some(100))
+            .expect("byte-capped merge with max_mergeable_docs = 0");
+        assert_eq!(ids(&plan), vec!["g1", "g2"]);
     }
 
     #[test]
@@ -992,12 +1087,12 @@ mod tests {
         assert_eq!(custom.max_mergeable_docs, 200_000);
         assert_eq!(custom.max_merged_segment_bytes, 2 * 1024 * 1024 * 1024);
 
-        let uncapped = CompactionPolicy::parse_env(Some("2"), Some("1"), Some("0"));
+        let uncapped = CompactionPolicy::parse_env(Some("2"), Some("0"), Some("0"));
         assert_eq!(uncapped.max_segments_per_merge, 2);
-        assert_eq!(uncapped.max_mergeable_docs, 1);
+        assert_eq!(uncapped.max_mergeable_docs, 0);
         assert_eq!(uncapped.max_merged_segment_bytes, 0);
 
-        let bad = CompactionPolicy::parse_env(Some("1"), Some("0"), Some("nope"));
+        let bad = CompactionPolicy::parse_env(Some("1"), Some("-1"), Some("nope"));
         assert_eq!(bad.max_segments_per_merge, DEFAULT_MAX_SEGMENTS_PER_MERGE);
         assert_eq!(bad.max_mergeable_docs, DEFAULT_MAX_MERGEABLE_DOCS);
         assert_eq!(
