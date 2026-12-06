@@ -1570,6 +1570,89 @@ mod tests {
     }
 
     #[test]
+    fn bulk_direct_path_handles_sharded_append_only_and_create_conflicts() {
+        let state = crate::tests::test_state();
+        let create_ns = crate::handle_create_namespace(
+            br#"{"namespace":"sharded-logs","schema":{"dynamic_mapping":"log","fields":{"@timestamp":{"type":"FIELD_TYPE_DATE"},"status":{"type":"FIELD_TYPE_INTEGER"},"request":{"type":"FIELD_TYPE_TEXT"}}}}"#,
+            "dev",
+            &state,
+        );
+        assert!(
+            create_ns.starts_with("HTTP/1.1 200") || create_ns.starts_with("HTTP/1.1 201"),
+            "{create_ns}"
+        );
+        let shard_resp =
+            crate::handle_put_shards_with_ns("sharded-logs", "dev", br#"{"shards":4}"#, &state);
+        assert!(
+            shard_resp.starts_with("HTTP/1.1 200") || shard_resp.starts_with("HTTP/1.1 201"),
+            "{shard_resp}"
+        );
+
+        // 1. Auto-generated IDs -> append_only fast path across 4 shards, preserving root schema.
+        let mut auto_ndjson = String::new();
+        for i in 0..20 {
+            auto_ndjson.push_str("{\"index\":{\"_index\":\"sharded-logs\"}}\n");
+            auto_ndjson.push_str(&format!(
+                "{{\"@timestamp\":\"2026-12-01T00:00:{i:02}Z\",\"status\":200,\"request\":\"GET /item/{i} HTTP/1.1\"}}\n"
+            ));
+        }
+        let resp = route(
+            "POST /_bulk HTTP/1.1",
+            auto_ndjson.as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let body = crate::response_body_json(&resp);
+        assert_eq!(body["errors"], json!(false), "{body}");
+        assert_eq!(body["items"].as_array().unwrap().len(), 20);
+
+        // 2. Explicit create then duplicate create returns 409 conflict.
+        let create_ndjson = concat!(
+            "{\"create\":{\"_index\":\"sharded-logs\",\"_id\":\"dup-1\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T00:01:00Z\",\"status\":404,\"request\":\"GET /dup HTTP/1.1\"}\n",
+        );
+        let first = route(
+            "POST /_bulk HTTP/1.1",
+            create_ndjson.as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::response_body_json(&first)["items"][0]["create"]["status"],
+            json!(201)
+        );
+        let second = route(
+            "POST /_bulk HTTP/1.1",
+            create_ndjson.as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        let second_body = crate::response_body_json(&second);
+        assert_eq!(second_body["errors"], json!(true), "{second_body}");
+        assert_eq!(second_body["items"][0]["create"]["status"], json!(409));
+
+        // 3. Flush sharded namespace and verify all 21 docs & range/term query work.
+        let flush = crate::handle_flush_with_ns("sharded-logs", "dev", b"{}", &state);
+        assert!(flush.starts_with("HTTP/1.1 200"), "{flush}");
+        let search = route(
+            "POST /sharded-logs/_search HTTP/1.1",
+            br#"{"size":0,"query":{"bool":{"filter":[{"term":{"status":200}},{"range":{"@timestamp":{"gte":"2026-12-01T00:00:00Z","lte":"2026-12-01T00:00:19Z"}}}]}}}"#,
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(search.starts_with("HTTP/1.1 200 OK"), "{search}");
+        assert_eq!(
+            crate::response_body_json(&search)["hits"]["total"]["value"],
+            json!(20)
+        );
+    }
+
+    #[test]
     fn grafana_discovery_msearch_lucene_and_nested_aggs_end_to_end() {
         let state = crate::tests::test_state();
         // Ingest realistic schemaless logs into `app-logs` and a second index `secret-logs`.

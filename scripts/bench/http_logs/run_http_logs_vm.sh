@@ -14,7 +14,8 @@
 #   HTTP_LOGS_BATCH_SIZE      events per bulk/documents HTTP request (default 5000)
 #   HTTP_LOGS_CONCURRENCY     concurrent ingest HTTP workers (default 8)
 #   HTTP_LOGS_SHARDS          Lucene shard count (default 8)
-#   HTTP_LOGS_KOSHA_SHARDS    Kosha shard count (default 1)
+#   HTTP_LOGS_KOSHA_SHARDS    Kosha shard count (default 8, matching Lucene)
+#   HTTP_LOGS_KOSHA_INGEST    Kosha ingest mode: bulk (default) | native
 #   HTTP_LOGS_ENGINES         comma-separated engines (default kosha,opensearch,elasticsearch)
 #
 # Usage: run_http_logs_vm.sh <out-dir>
@@ -35,7 +36,8 @@ PROBES="${HTTP_LOGS_PROBES:-20}"
 BATCH_SIZE="${HTTP_LOGS_BATCH_SIZE:-5000}"
 CONCURRENCY="${HTTP_LOGS_CONCURRENCY:-8}"
 LUCENE_SHARDS="${HTTP_LOGS_SHARDS:-8}"
-KOSHA_SHARDS="${HTTP_LOGS_KOSHA_SHARDS:-1}"
+KOSHA_SHARDS="${HTTP_LOGS_KOSHA_SHARDS:-8}"
+KOSHA_INGEST="${HTTP_LOGS_KOSHA_INGEST:-bulk}"
 ENGINES_CSV="${HTTP_LOGS_ENGINES:-kosha,opensearch,elasticsearch}"
 S3_BUCKET="${KOSHA_S3_BUCKET:-decoverai-bench-kosha-segments}"
 S3_PREFIX="${KOSHA_S3_PREFIX:-segments/}"
@@ -45,7 +47,7 @@ BASE_URL="https://dbyiw3u3rf9yr.cloudfront.net/corpora/http_logs"
 sudo mkdir -p "$OUT/server"
 sudo chown -R "$(id -u):$(id -g)" "$OUT"
 
-echo "=== http_logs config: corpus=$CORPUS docs=$DOCS iters=$ITERATIONS cold_iters=$COLD_ITERATIONS probes=$PROBES batch=$BATCH_SIZE conc=$CONCURRENCY engines=$ENGINES_CSV ==="
+echo "=== http_logs config: corpus=$CORPUS docs=$DOCS iters=$ITERATIONS cold_iters=$COLD_ITERATIONS probes=$PROBES batch=$BATCH_SIZE conc=$CONCURRENCY shards=$LUCENE_SHARDS kosha_shards=$KOSHA_SHARDS kosha_ingest=$KOSHA_INGEST engines=$ENGINES_CSV ==="
 
 # Prepare corpus directory (download & decompress real OpenSearch Benchmark http_logs files).
 CORPUS_ARGS=()
@@ -152,7 +154,7 @@ PARITY_REPORTS=()
 # 1. Kosha (already running on :8080 from workflow setup step, HPA off,
 #    KOSHA_FLUSH_MAX_AGE_MS=0, KOSHA_WARMUP_USAGE=off).
 if engine_enabled kosha; then
-  echo "=== http_logs: Kosha (corpus=$CORPUS docs=$DOCS shards=$KOSHA_SHARDS) ==="
+  echo "=== http_logs: Kosha (corpus=$CORPUS docs=$DOCS shards=$KOSHA_SHARDS ingest=$KOSHA_INGEST) ==="
   # Delete any leftover http-logs namespace + S3 objects from a prior run on a kept VM
   # so S3 storage accounting only reflects this run.
   curl -sf -X DELETE -H "Authorization: Bearer ${KOSHA_API_KEY:-sk-bench}" \
@@ -172,6 +174,7 @@ if engine_enabled kosha; then
     --namespace http-logs \
     --docs "$DOCS" --days "$DAYS" \
     --shards "$KOSHA_SHARDS" \
+    --kosha-ingest "$KOSHA_INGEST" \
     --batch-size "$BATCH_SIZE" --concurrency "$CONCURRENCY" \
     --cold-iterations "$COLD_ITERATIONS" --warmup-iterations "$WARMUP_ITERS" \
     --iterations "$ITERATIONS" --probes "$PROBES" \

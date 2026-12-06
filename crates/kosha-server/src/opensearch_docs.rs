@@ -110,20 +110,41 @@ pub(crate) fn source_to_fields(source: &Map<String, Value>) -> Vec<Value> {
     source_to_fields_for_schema(source, None)
 }
 
-pub(crate) fn source_to_fields_for_schema(
+fn field_type_from_name(name: &str) -> kosha_core::FieldType {
+    match name {
+        "Keyword" => kosha_core::FieldType::Keyword,
+        "Integer" => kosha_core::FieldType::Integer,
+        "Float" => kosha_core::FieldType::Float,
+        "Date" => kosha_core::FieldType::Date,
+        "Boolean" => kosha_core::FieldType::Boolean,
+        "Vector" => kosha_core::FieldType::Vector,
+        "GeoPoint" => kosha_core::FieldType::GeoPoint,
+        _ => kosha_core::FieldType::Text,
+    }
+}
+
+/// Convert an OpenSearch `_source` map directly into typed `kosha_core::Field`s
+/// without allocating intermediate `serde_json::Value` field objects or
+/// re-serializing JSON on `_bulk` writes (#701/#703).
+pub(crate) fn source_to_kosha_fields(
     source: &Map<String, Value>,
     schema: Option<&kosha_core::NamespaceSchema>,
-) -> Vec<Value> {
-    use kosha_core::DynamicMappingMode;
+) -> Vec<kosha_core::Field> {
+    use kosha_core::{DynamicMappingMode, Field, FieldType};
     let mode = schema.and_then(|s| s.dynamic_mapping).unwrap_or_default();
+    let has_declared = source.keys().any(|k| k.starts_with("__type__"));
     let mut out = Vec::with_capacity(source.len());
     for (name, value) in source {
         if name.starts_with("__type__") {
             continue;
         }
-        let declared = source
-            .get(&format!("__type__{name}"))
-            .and_then(Value::as_str);
+        let declared = if has_declared {
+            source
+                .get(&format!("__type__{name}"))
+                .and_then(Value::as_str)
+        } else {
+            None
+        };
         let schema_type = schema.and_then(|s| schema_field_type(s, name));
         let (field_type, text) = match value {
             Value::Null => continue,
@@ -134,57 +155,74 @@ pub(crate) fn source_to_fields_for_schema(
                         schema_type
                             .filter(|t| matches!(*t, "Text" | "Keyword" | "Date" | "GeoPoint"))
                     })
+                    .map(field_type_from_name)
                     .unwrap_or_else(|| match mode {
-                        DynamicMappingMode::Default => "Text",
+                        DynamicMappingMode::Default => FieldType::Text,
                         DynamicMappingMode::Log => {
                             if is_iso8601_timestamp(s) {
-                                "Date"
+                                FieldType::Date
                             } else if s.chars().count() <= LOG_KEYWORD_MAX_CHARS {
-                                "Keyword"
+                                FieldType::Keyword
                             } else {
-                                "Text"
+                                FieldType::Text
                             }
                         }
                         DynamicMappingMode::LogTextAndKeyword => {
                             if is_iso8601_timestamp(s) {
-                                "Date"
+                                FieldType::Date
                             } else {
-                                "Text"
+                                FieldType::Text
                             }
                         }
                     });
                 (kind, s.clone())
             }
-            Value::Bool(b) => ("Boolean", b.to_string()),
+            Value::Bool(b) => (FieldType::Boolean, b.to_string()),
             Value::Number(n) => {
                 let kind = schema_type
                     .filter(|t| matches!(*t, "Integer" | "Float"))
+                    .map(field_type_from_name)
                     .unwrap_or_else(|| match mode {
-                        DynamicMappingMode::Default => "Float",
+                        DynamicMappingMode::Default => FieldType::Float,
                         DynamicMappingMode::Log | DynamicMappingMode::LogTextAndKeyword => {
                             if n.is_i64() {
-                                "Integer"
+                                FieldType::Integer
                             } else {
-                                "Float"
+                                FieldType::Float
                             }
                         }
                     });
                 (kind, n.to_string())
             }
-            Value::Array(_) if is_vector(value) => ("Vector", value.to_string()),
+            Value::Array(_) if is_vector(value) => (FieldType::Vector, value.to_string()),
             Value::Array(items) if is_token_bag(items) => (
                 if declared == Some("Keyword") {
-                    "Keyword"
+                    FieldType::Keyword
                 } else {
-                    "Vector"
+                    FieldType::Vector
                 },
                 value.to_string(),
             ),
-            Value::Array(_) | Value::Object(_) => ("Keyword", value.to_string()),
+            Value::Array(_) | Value::Object(_) => (FieldType::Keyword, value.to_string()),
         };
-        out.push(json!({"name": name, "field_type": field_type, "value": text}));
+        out.push(Field {
+            name: name.clone(),
+            field_type,
+            value: text,
+        });
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn source_to_fields_for_schema(
+    source: &Map<String, Value>,
+    schema: Option<&kosha_core::NamespaceSchema>,
+) -> Vec<Value> {
+    source_to_kosha_fields(source, schema)
+        .into_iter()
+        .map(|f| json!({"name": f.name, "field_type": f.field_type, "value": f.value}))
+        .collect()
 }
 
 /// A 20-character id, as OpenSearch generates for `POST {index}/_doc`.
@@ -347,28 +385,36 @@ fn write_docs(
         .manifest_shared(&ns)
         .and_then(|m| m.schema.clone());
     let all_generated = !create && !docs.is_empty() && docs.iter().all(|(_, gen, _)| *gen);
-    let documents: Vec<Value> = docs
+    let documents: Vec<kosha_core::Document> = docs
         .iter()
-        .map(|(id, _, source)| {
-            json!({"id": id, "fields": source_to_fields_for_schema(source, schema.as_ref())})
+        .map(|(id, _, source)| kosha_core::Document {
+            id: kosha_core::DocumentId(id.clone()),
+            fields: source_to_kosha_fields(source, schema.as_ref()),
         })
         .collect();
-    let mut body = json!({"documents": documents});
-    if create {
-        body["condition"] = json!({"not_exists": true});
-    }
-    let raw_response = if all_generated {
-        crate::handle_index_with_ns_append_only(index, tenant, body.to_string().as_bytes(), state)
-    } else {
-        crate::handle_index_with_ns(index, tenant, body.to_string().as_bytes(), state)
-    };
-    let response = native(&raw_response)?;
-    let skipped: HashSet<&str> = response["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| r["status"] == "skipped")
-        .filter_map(|r| r["id"].as_str())
+    let condition = create.then_some(kosha_core::WriteCondition {
+        field: None,
+        op: None,
+        reference: None,
+        not_exists: true,
+    });
+    let response =
+        crate::index_documents_direct(ns, documents, condition, false, all_generated, state)
+            .map_err(|raw_err| match native(&raw_err) {
+                Err(e) => e,
+                Ok(_) => OsError {
+                    status: 500,
+                    kind: "internal_error",
+                    reason: "indexing failed".into(),
+                },
+            })?;
+    let skipped: HashSet<&str> = response
+        .results
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.status == "skipped")
+        .map(|r| r.id.as_str())
         .collect();
     Ok(docs
         .iter()

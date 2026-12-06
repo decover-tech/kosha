@@ -210,6 +210,32 @@ class HttpLogsSpecTests(unittest.TestCase):
         self.assertIn("pruned=29", md)
         self.assertIn("Slowest queries", md)
 
+    def test_post_batch_supports_kosha_bulk_and_native_append_only(self) -> None:
+        from unittest import mock
+        import run_http_logs as runner
+
+        ev = list(spec.generate_synthetic_events(docs=2, days=1))
+        fake_resp = mock.MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.json.return_value = {"errors": False, "items": [{"index": {"status": 201}}]}
+        fake_session = mock.MagicMock()
+        fake_session.post.return_value = fake_resp
+
+        with mock.patch.object(runner, "_thread_session", return_value=fake_session):
+            runner.post_batch("kosha", "http://127.0.0.1:8080", "http-logs", "sk-test", ev, 30.0, kosha_ingest="bulk")
+            call_bulk = fake_session.post.call_args
+            self.assertEqual(call_bulk.args[0], "http://127.0.0.1:8080/_bulk")
+            self.assertEqual(call_bulk.kwargs["headers"]["Authorization"], "Bearer sk-test")
+            self.assertEqual(call_bulk.kwargs["headers"]["Content-Type"], "application/x-ndjson")
+            self.assertNotIn("_id", call_bulk.kwargs["data"].decode("utf-8"))
+
+            runner.post_batch("kosha", "http://127.0.0.1:8080", "http-logs", "sk-test", ev, 30.0, kosha_ingest="native")
+            call_native = fake_session.post.call_args
+            self.assertEqual(call_native.args[0], "http://127.0.0.1:8080/v1/namespaces/http-logs/documents")
+            body = json.loads(call_native.kwargs["data"].decode("utf-8"))
+            self.assertTrue(body["append_only"])
+            self.assertEqual(len(body["documents"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
