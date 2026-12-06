@@ -6,6 +6,36 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.6.4] - 2026-12-05
+
+Hotfix on the 0.6.3 line (branch `release/0.6.x`): SPFresh rebalance thrash fix and compaction throughput / disk-safety fixes only.
+
+### Fixed
+
+- SPFresh: prevent `ClusterIndex::rebalance()` thrashing when a segment mixes identical
+  placeholder vectors with undersized real-vector clusters, and eliminate O(N^2) work in split
+  and reassign (#893).
+- Compaction: cache immutable S3 segment sizes across groups of a `full` pass and across passes
+  (resolving <=64 new segments via parallel `ListObjectsV2`) instead of re-paginating the full
+  namespace prefix on every pass; parallelize per-segment S3 listing in `ensure_segments_local`.
+- Compaction: acquire and release the per-namespace compaction lease (`__compact__/{ns}`) in
+  `POST /v1/admin/compact-namespace` (returning `409` when another pod holds it) via an RAII
+  guard so manual `full` passes cannot race background indexers.
+- Compaction: evict freshly published merged output segments from local scratch disk on
+  `Role::Indexer` pods immediately after S3 publish succeeds, preventing multi-group `full`
+  passes from filling the 100 GiB EBS cache volume (`ENOSPC`).
+- Compaction: wake the background scheduler immediately via `Condvar` after a merged pass while
+  backlog remains, and make tiered merge caps configurable via
+  `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE` (plus per-request `max_segments_per_merge`) and
+  `KOSHA_COMPACT_MAX_MERGEABLE_DOCS`.
+
+### Operations
+
+- Prod indexer (`k8s/prod/deployment-indexer-patch.yaml`): set `KOSHA_COMPACTION_MAX_CONCURRENT=2`,
+  `KOSHA_COMPACTION_INTERVAL_MS=10000`, `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE=128`,
+  `KOSHA_HYDRATE_CONCURRENCY=64`, `KOSHA_UPLOAD_CONCURRENCY=64`, and
+  `KOSHA_CACHE_MAX_BYTES=20000000000`.
+
 ## [0.6.3] - 2026-12-04
 
 Hotfix on the 0.6.2 line (branch `release/0.6.x`): only the change below.
