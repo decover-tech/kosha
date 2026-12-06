@@ -27,7 +27,7 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import requests
@@ -61,18 +61,67 @@ def _kosha_headers(api_key: str | None) -> dict[str, str]:
 
 
 class ProcessSampler:
-    """Samples instantaneous CPU% and RSS/HWM bytes for a local server PID.
+    """Samples instantaneous CPU% and RSS/HWM bytes for a container/process tree.
 
-    On Linux reads `/proc/<pid>/stat` (utime+stime tick delta across all cores)
-    and `/proc/<pid>/status` (`VmRSS`, `VmHWM`). Falls back to `ps` on macOS.
+    On Linux resolves the container's cgroup (`cgroup.procs`) — or falls back to
+    recursively walking `/proc/<pid>/task/*/children` — so containers whose PID 1
+    is a wrapper like `/bin/tini` (Elasticsearch 9.5.7) still report the true CPU
+    and RSS of their child JVM/worker processes. Falls back to `ps` on macOS.
     """
 
     def __init__(self, pid: int | None) -> None:
         self.pid = pid
-        self._prev_ticks: int | None = None
+        self._prev_ticks: dict[int, int] = {}
         self._prev_time: float | None = None
         self._clk_tck = float(os.sysconf("SC_CLK_TCK")) if hasattr(os, "sysconf") else 100.0
         self._use_proc = bool(pid and Path(f"/proc/{pid}/stat").exists())
+        self._cgroup_procs_path = self._find_cgroup_procs(pid) if self._use_proc else None
+
+    @staticmethod
+    def _find_cgroup_procs(pid: int | None) -> Path | None:
+        if not pid:
+            return None
+        try:
+            for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+                parts = line.split(":", 2)
+                if len(parts) == 3 and parts[0] == "0":
+                    rel = parts[2].lstrip("/")
+                    cand = Path("/sys/fs/cgroup") / rel / "cgroup.procs"
+                    if cand.exists():
+                        return cand
+        except OSError:
+            pass
+        return None
+
+    def _target_pids(self) -> list[int]:
+        if not self.pid:
+            return []
+        if self._cgroup_procs_path is not None:
+            try:
+                pids = [int(x) for x in self._cgroup_procs_path.read_text().split() if x.isdigit()]
+                if pids:
+                    return pids
+            except OSError:
+                pass
+        # Fallback: BFS over /proc/<pid>/task/*/children
+        seen: set[int] = set()
+        stack = [self.pid]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            task_dir = Path(f"/proc/{cur}/task")
+            try:
+                for tid in task_dir.iterdir():
+                    cfile = tid / "children"
+                    if cfile.exists():
+                        for tok in cfile.read_text().split():
+                            if tok.isdigit():
+                                stack.append(int(tok))
+            except OSError:
+                pass
+        return sorted(seen)
 
     def sample(self) -> dict[str, float | int | None]:
         if not self.pid:
@@ -82,31 +131,46 @@ class ProcessSampler:
         return self._sample_ps()
 
     def _sample_proc(self) -> dict[str, float | int | None]:
+        now = time.monotonic()
+        pids = self._target_pids()
+        cur_ticks: dict[int, int] = {}
+        rss_total = 0
+        hwm_total = 0
+        got_rss = False
+        for p in pids:
+            try:
+                stat_text = Path(f"/proc/{p}/stat").read_text()
+                fields = stat_text.rsplit(")", 1)[1].split()
+                cur_ticks[p] = int(fields[11]) + int(fields[12])
+            except (OSError, ValueError, IndexError):
+                pass
+            try:
+                for line in Path(f"/proc/{p}/status").read_text().splitlines():
+                    if line.startswith("VmRSS:"):
+                        rss_total += int(line.split()[1]) * 1024
+                        got_rss = True
+                    elif line.startswith("VmHWM:"):
+                        hwm_total += int(line.split()[1]) * 1024
+            except (OSError, ValueError, IndexError):
+                pass
+
         cpu_pct: float | None = None
-        rss_bytes: int | None = None
-        hwm_bytes: int | None = None
-        try:
-            now = time.monotonic()
-            stat_text = Path(f"/proc/{self.pid}/stat").read_text()
-            fields = stat_text.rsplit(")", 1)[1].split()
-            ticks = int(fields[11]) + int(fields[12])  # utime + stime
-            if self._prev_ticks is not None and self._prev_time is not None:
-                dt_s = now - self._prev_time
-                if dt_s > 0:
-                    cpu_pct = 100.0 * (ticks - self._prev_ticks) / (self._clk_tck * dt_s)
-            self._prev_ticks = ticks
-            self._prev_time = now
-        except (OSError, ValueError, IndexError):
-            pass
-        try:
-            for line in Path(f"/proc/{self.pid}/status").read_text().splitlines():
-                if line.startswith("VmRSS:"):
-                    rss_bytes = int(line.split()[1]) * 1024
-                elif line.startswith("VmHWM:"):
-                    hwm_bytes = int(line.split()[1]) * 1024
-        except (OSError, ValueError, IndexError):
-            pass
-        return {"cpu_pct": cpu_pct, "rss_bytes": rss_bytes, "hwm_bytes": hwm_bytes}
+        if self._prev_time is not None and cur_ticks:
+            dt_s = now - self._prev_time
+            if dt_s > 0:
+                delta_ticks = 0
+                for p, ticks in cur_ticks.items():
+                    prev = self._prev_ticks.get(p)
+                    if prev is not None and ticks >= prev:
+                        delta_ticks += ticks - prev
+                cpu_pct = 100.0 * delta_ticks / (self._clk_tck * dt_s)
+        self._prev_ticks = cur_ticks
+        self._prev_time = now
+        return {
+            "cpu_pct": cpu_pct,
+            "rss_bytes": rss_total if got_rss else None,
+            "hwm_bytes": hwm_total if hwm_total > 0 else (rss_total if got_rss else None),
+        }
 
     def _sample_ps(self) -> dict[str, float | int | None]:
         try:
@@ -262,6 +326,20 @@ def _normalize_raw_batch(raw_batch: list[tuple[int, str]]) -> list[dict]:
     return [spec.normalize_http_log_record(json.loads(line), seq) for seq, line in raw_batch]
 
 
+def _worker_send_batch(
+    args: tuple[str, str, str, str | None, list, bool, float],
+) -> tuple[float, int, int, int, int]:
+    """Top-level picklable worker for ProcessPoolExecutor (eliminates Python GIL bottleneck)."""
+    engine, host, namespace, api_key, batch_item, raw_lines, timeout = args
+    events = _normalize_raw_batch(batch_item) if raw_lines else batch_item
+    if not events:
+        return 0.0, 0, 0, 0, 0
+    b_max = max(ev["_ts_ms"] for ev in events)
+    b_min = min(ev["_ts_ms"] for ev in events)
+    lat_ms, retries_429 = post_batch(engine, host, namespace, api_key, events, timeout)
+    return lat_ms, len(events), b_min, b_max, retries_429
+
+
 def run_ingest(
     engine: str,
     host: str,
@@ -281,7 +359,6 @@ def run_ingest(
     total_429 = 0
     max_ts_ms = 0
     min_ts_ms: int | None = None
-    lock = threading.Lock()
     stop_sampler = threading.Event()
 
     sampler_obj = ProcessSampler(server_pid)
@@ -302,43 +379,46 @@ def run_ingest(
     if server_pid:
         sampler_thread.start()
 
-    last_log = [time.perf_counter()]
+    last_log = time.perf_counter()
 
-    def send(batch_item) -> None:
-        nonlocal docs_ingested, max_ts_ms, min_ts_ms, total_429
-        events = _normalize_raw_batch(batch_item) if raw_lines else batch_item
-        if not events:
+    def record_result(res: tuple[float, int, int, int, int]) -> None:
+        nonlocal docs_ingested, max_ts_ms, min_ts_ms, total_429, last_log
+        lat_ms, count, b_min, b_max, retries_429 = res
+        if count <= 0:
             return
-        b_max = max(ev["_ts_ms"] for ev in events)
-        b_min = min(ev["_ts_ms"] for ev in events)
-        lat_ms, retries_429 = post_batch(engine, host, namespace, api_key, events, timeout)
-        with lock:
-            batch_latencies_ms.append(lat_ms)
-            docs_ingested += len(events)
-            total_429 += retries_429
-            if b_max > max_ts_ms:
-                max_ts_ms = b_max
-            if min_ts_ms is None or b_min < min_ts_ms:
-                min_ts_ms = b_min
-            now = time.perf_counter()
-            if now - last_log[0] >= 15.0:
-                elapsed = now - t_start
-                print(
-                    f"  [{engine}] ingested {docs_ingested:,} docs in {elapsed:.1f}s "
-                    f"({docs_ingested / elapsed:,.0f} ev/s, 429s={total_429})",
-                    flush=True,
-                )
-                last_log[0] = now
+        batch_latencies_ms.append(lat_ms)
+        docs_ingested += count
+        total_429 += retries_429
+        if b_max > max_ts_ms:
+            max_ts_ms = b_max
+        if min_ts_ms is None or b_min < min_ts_ms:
+            min_ts_ms = b_min
+        now = time.perf_counter()
+        if now - last_log >= 15.0:
+            elapsed = now - t_start
+            print(
+                f"  [{engine}] ingested {docs_ingested:,} docs in {elapsed:.1f}s "
+                f"({docs_ingested / elapsed:,.0f} ev/s, 429s={total_429})",
+                flush=True,
+            )
+            last_log = now
 
     t_start = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+    # Use ProcessPoolExecutor so JSON parsing + payload encoding scale linearly
+    # across cores without hitting Python's single-core GIL (~100k docs/sec cap).
+    with ProcessPoolExecutor(max_workers=concurrency) as pool:
         futures = []
         for batch in batch_iter:
-            futures.append(pool.submit(send, batch))
+            futures.append(
+                pool.submit(
+                    _worker_send_batch,
+                    (engine, host, namespace, api_key, batch, raw_lines, timeout),
+                )
+            )
             if len(futures) >= concurrency * 3:
-                futures.pop(0).result()
+                record_result(futures.pop(0).result())
         for fut in futures:
-            fut.result()
+            record_result(fut.result())
 
     ingest_secs = time.perf_counter() - t_start
     # Grab one final sample right at the end of ingest.
@@ -351,7 +431,8 @@ def run_ingest(
         if final_m["hwm_bytes"] is not None:
             hwm_samples.append(int(final_m["hwm_bytes"]))
 
-    # Flush / refresh so subsequent query phases see 100% of ingested events.
+    # Flush / refresh so subsequent query phases see 100% of ingested events and
+    # Lucene checkpoints its translog before storage & cold-disk measurement.
     with requests.Session() as session:
         t_flush = time.perf_counter()
         if engine == "kosha":
@@ -363,6 +444,7 @@ def run_ingest(
             ).raise_for_status()
         else:
             session.post(f"{host}/{namespace}/_refresh", timeout=600).raise_for_status()
+            session.post(f"{host}/{namespace}/_flush", timeout=600).raise_for_status()
         flush_s = time.perf_counter() - t_flush
 
     total_secs = ingest_secs + flush_s
@@ -658,8 +740,28 @@ def dir_size_bytes(path: Path) -> int:
     return total
 
 
-def measure_s3_prefix_bytes(bucket: str, prefix: str) -> tuple[int, int]:
-    """Return `(total_bytes, total_objects)` under `s3://{bucket}/{prefix}`."""
+def _s3_file_category(basename: str) -> str:
+    if basename.startswith("postings-") and basename.endswith(".bin"):
+        return "postings-*.bin"
+    if basename.startswith("filters-") and basename.endswith(".col"):
+        return "filters-*.col"
+    if basename in (
+        "doc_store.bin",
+        "doc_store.offsets",
+        "doc_ids.bin",
+        "inverted.idx",
+        "filters.toc",
+        "filters.pack",
+        "filters.bin",
+        "footer.json",
+        "_COMMIT",
+    ):
+        return basename
+    return "other"
+
+
+def measure_s3_prefix_bytes(bucket: str, prefix: str) -> tuple[int, int, dict[str, int]]:
+    """Return `(total_bytes, total_objects, bytes_by_category)` under `s3://{bucket}/{prefix}`."""
     uri = f"s3://{bucket}/{prefix.lstrip('/')}"
     res = subprocess.run(
         ["aws", "s3", "ls", uri, "--recursive", "--summarize"],
@@ -668,12 +770,20 @@ def measure_s3_prefix_bytes(bucket: str, prefix: str) -> tuple[int, int]:
         check=False,
     )
     if res.returncode != 0:
-        return 0, 0
+        return 0, 0, {}
+    by_cat: dict[str, int] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4 and parts[2].isdigit():
+            sz = int(parts[2])
+            cat = _s3_file_category(parts[3].rsplit("/", 1)[-1])
+            by_cat[cat] = by_cat.get(cat, 0) + sz
     m_size = re.search(r"Total Size:\s+(\d+)", res.stdout)
     m_objs = re.search(r"Total Objects:\s+(\d+)", res.stdout)
     return (
         int(m_size.group(1)) if m_size else 0,
         int(m_objs.group(1)) if m_objs else 0,
+        by_cat,
     )
 
 
@@ -699,13 +809,14 @@ def fetch_storage_stats(
 
             s3_bytes = 0
             s3_objects = 0
+            s3_by_file: dict[str, int] = {}
             if s3_bucket:
                 # Check tenant-scoped prefix first, then bare namespace, then whole prefix.
                 base = s3_prefix.rstrip("/")
                 for cand in (f"{base}/default/{namespace}/", f"{base}/{namespace}/", f"{base}/"):
-                    b, objs = measure_s3_prefix_bytes(s3_bucket, cand)
+                    b, objs, cats = measure_s3_prefix_bytes(s3_bucket, cand)
                     if b > 0:
-                        s3_bytes, s3_objects = b, objs
+                        s3_bytes, s3_objects, s3_by_file = b, objs, cats
                         break
 
             local_bytes = 0
@@ -727,6 +838,7 @@ def fetch_storage_stats(
                 "bytes": stored_bytes,
                 "s3_bytes": s3_bytes if s3_bucket else None,
                 "s3_objects": s3_objects if s3_bucket else None,
+                "s3_by_file": s3_by_file if s3_by_file else None,
                 "local_bytes": local_bytes if data_dir is not None else None,
                 "segments": data.get("segments"),
                 "docs": data.get("documents"),
