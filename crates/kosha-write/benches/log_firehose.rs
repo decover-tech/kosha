@@ -93,6 +93,9 @@ fn main() {
     let flush_interval_ms = env_usize("KOSHA_BENCH_FLUSH_INTERVAL_MS", 1000);
     let max_unindexed_docs = env_usize("KOSHA_BENCH_MAX_UNINDEXED_DOCS", 100_000);
     let wal_enabled = env_bool("KOSHA_BENCH_WAL_ENABLED", true);
+    let adaptive_flush = env_bool("KOSHA_BENCH_ADAPTIVE_FLUSH", false);
+    let append_only = env_bool("KOSHA_BENCH_APPEND_ONLY", false);
+    let compact_enabled = env_bool("KOSHA_BENCH_COMPACT", false);
     // The server's `Retry-After` on a backpressure 429 is 1s; a shipper
     // usually retries sooner with jittered backoff.
     let backoff_ms = env_usize("KOSHA_BENCH_BACKOFF_MS", 50);
@@ -100,7 +103,9 @@ fn main() {
     let root: PathBuf =
         std::env::temp_dir().join(format!("kosha-bench-log-firehose-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let mut indexer = Indexer::new(root.clone()).with_wal(wal_enabled);
+    let mut indexer = Indexer::new(root.clone())
+        .with_wal(wal_enabled)
+        .with_adaptive_flush(adaptive_flush, 50_000);
     if let Ok(threshold) = std::env::var("KOSHA_BENCH_FLUSH_THRESHOLD") {
         indexer =
             indexer.with_flush_threshold(threshold.parse().expect("KOSHA_BENCH_FLUSH_THRESHOLD"));
@@ -111,7 +116,8 @@ fn main() {
     eprintln!(
         "log firehose: {threads} threads x {duration_secs}s, batch_size={batch_size}, \
          flush_interval={flush_interval_ms}ms, max_unindexed_docs={max_unindexed_docs}, \
-         wal_enabled={wal_enabled}"
+         wal_enabled={wal_enabled}, adaptive_flush={adaptive_flush}, append_only={append_only}, \
+         compact={compact_enabled}"
     );
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -147,7 +153,12 @@ fn main() {
                         .map(|i| log_event(thread_id, seq + i as u64))
                         .collect();
                     seq += batch_size as u64;
-                    match idx.index_documents(ns.clone(), batch) {
+                    let res = if append_only {
+                        idx.index_documents_append_only(ns.clone(), batch)
+                    } else {
+                        idx.index_documents(ns.clone(), batch)
+                    };
+                    match res {
                         Ok(_) => {
                             accepted.fetch_add(batch_size as u64, Ordering::Relaxed);
                         }
@@ -177,6 +188,22 @@ fn main() {
         })
     };
 
+    let compactor = compact_enabled.then(|| {
+        let (idx, ns, stop) = (idx.clone(), ns.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut cycles = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                if let Ok(res) = idx.compact_namespace(&ns) {
+                    if res.merged {
+                        cycles += 1;
+                    }
+                }
+            }
+            cycles
+        })
+    });
+
     *t_start.lock().unwrap() = Some(Instant::now());
     barrier.wait();
     let started = t_start.lock().unwrap().unwrap();
@@ -198,9 +225,20 @@ fn main() {
     }
     let wall = started.elapsed().as_secs_f64();
     let (flushes, mut flush_ms) = flusher.join().unwrap();
+    let compactions = compactor.map_or(0, |h| h.join().unwrap());
     let t_drain = Instant::now();
     idx.flush_namespace(&ns).ok();
     let drain_ms = t_drain.elapsed().as_secs_f64() * 1e3;
+    let wal_bytes: u64 = std::fs::read_dir(root.join("_wal"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| e.metadata().ok())
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .sum()
+        })
+        .unwrap_or(0);
 
     let accepted = accepted.load(Ordering::Relaxed);
     let rejected = rejected.load(Ordering::Relaxed);
@@ -244,7 +282,16 @@ fn main() {
         pct(99.0),
         flush_ms.last().copied().unwrap_or(0.0)
     );
-    println!("segments:       {segments}  ({manifest_docs} docs)");
+    println!("segments:       {segments}  ({manifest_docs} docs, compactions={compactions})");
+    println!(
+        "wal on disk:    {:.2} MB ({:.1} B/event)",
+        wal_bytes as f64 / (1024.0 * 1024.0),
+        if accepted > 0 {
+            wal_bytes as f64 / accepted as f64
+        } else {
+            0.0
+        }
+    );
 
     if let Ok(path) = std::env::var("KOSHA_BENCH_JSON") {
         let report = serde_json::json!({

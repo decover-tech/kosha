@@ -1818,6 +1818,9 @@ pub(crate) struct WriteMode {
     /// own landed document, the condition fails, and the write is
     /// reported `skipped`).
     pub(crate) replay_safe: bool,
+    /// Caller guarantees every document id in this batch is globally fresh
+    /// (e.g. auto-generated `_bulk` log ids, #703): skips `IdIndex` lookups.
+    pub(crate) append_only: bool,
 }
 
 impl WriteMode {
@@ -1825,6 +1828,7 @@ impl WriteMode {
     pub(crate) const PLAIN: Self = Self {
         skip_backpressure: false,
         replay_safe: true,
+        append_only: false,
     };
 }
 
@@ -1869,6 +1873,7 @@ fn write_mode(
         skip_backpressure,
         replay_safe: !condition
             .is_some_and(|c| c.not_exists || c.op == Some(kosha_core::ConditionOp::Lt)),
+        append_only: false,
     }
 }
 
@@ -11631,6 +11636,10 @@ fn normalize_base64_vectors(documents: &mut [kosha_core::Document]) -> Result<()
 }
 
 fn handle_index(body: &[u8], state: &AppState) -> String {
+    handle_index_with_mode(body, state, false)
+}
+
+fn handle_index_with_mode(body: &[u8], state: &AppState, append_only: bool) -> String {
     let mut request: IndexRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
@@ -11645,7 +11654,10 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
 
     let ns = request.namespace;
     let mut documents = request.documents;
-    let mode = write_mode(skip_backpressure, request.condition.as_ref());
+    let mut mode = write_mode(skip_backpressure, request.condition.as_ref());
+    if append_only && request.condition.is_none() {
+        mode.append_only = true;
+    }
     if let (Some(ref condition), Some(shards)) =
         (&request.condition, state.indexer.shard_count(&ns))
     {
@@ -12208,7 +12220,7 @@ fn index_into_with(
     // the fallback for what still needs it (a WAL recovery that has to
     // tombstone flushed copies, a footer that stayed unreadable).
     #[cfg(feature = "s3")]
-    if !state.indexer.append_ready(&ns) && !prepare_append(state, &ns)? {
+    if !mode.append_only && !state.indexer.append_ready(&ns) && !prepare_append(state, &ns)? {
         let manifest = {
             let indexer = &state.indexer;
             indexer.manifest_cloned(&ns)
@@ -12236,7 +12248,12 @@ fn index_into_with(
     let (count, manifest_changed, flushed_here) = {
         let indexer = &state.indexer;
         let mut flushed_here = false;
-        let (count, needs_flush) = match indexer.index_documents_deferred(ns.clone(), documents) {
+        let index_res = if mode.append_only {
+            indexer.index_documents_deferred_append_only(ns.clone(), documents)
+        } else {
+            indexer.index_documents_deferred(ns.clone(), documents)
+        };
+        let (count, needs_flush) = match index_res {
             Ok(outcome) => outcome,
             // A rejected document (e.g. a vector of the wrong dimension
             // for its field, #204) is the client's error.
@@ -12259,7 +12276,7 @@ fn index_into_with(
         // manifest: detect that via the version.
         if needs_flush {
             let (docs, bytes) = indexer.unindexed_usage(&ns);
-            let behind = bg_flush::over_backlog(docs, bytes, indexer.flush_triggers());
+            let behind = bg_flush::over_backlog(docs, bytes, indexer.effective_flush_triggers(&ns));
             if state.flush_queue.active() && !behind {
                 state.flush_queue.push(&ns);
             } else {
@@ -13460,7 +13477,12 @@ fn search_post_in(
     let view: &unindexed::SearchView = match pinned {
         Some(view) => view,
         None => {
-            owned_view = match state.search_view(&ns, consistency, max_staleness) {
+            owned_view = match state.search_view_for_query(
+                &ns,
+                consistency,
+                max_staleness,
+                Some(search_query),
+            ) {
                 Ok(Some(view)) => view,
                 Ok(None) => return namespace_not_found(&ns.0),
                 Err(response) => return response,
@@ -13757,10 +13779,24 @@ fn search_post_in(
     #[cfg(not(feature = "s3"))]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
+    let inline_tail = view.has_inline_docs();
+    let orig_from = search_query.from;
+    let orig_limit = search_query.max_results;
+    let adjusted_query;
+    let effective_query = if inline_tail && orig_from > 0 {
+        let mut q = search_query.clone();
+        q.from = 0;
+        q.max_results = orig_from.saturating_add(orig_limit);
+        adjusted_query = q;
+        &adjusted_query
+    } else {
+        search_query
+    };
+
     match state.searcher.search_with_hydrators_and_pruning(
         &ns,
         searched,
-        search_query,
+        effective_query,
         tombstones,
         doc_store_hydrator,
         vector_fetch,
@@ -13770,6 +13806,18 @@ fn search_post_in(
             // Scoring is done; a reranker round trip must not hold a
             // scoring slot.
             drop(slot);
+            if inline_tail {
+                let tail_docs = view.inline_docs();
+                if let Err(e) = unindexed::merge_inline_tail(
+                    &mut result,
+                    &tail_docs,
+                    search_query,
+                    orig_from,
+                    orig_limit,
+                ) {
+                    return search_error_response(&e);
+                }
+            }
             result.exhaustive_search_count = view.exhaustive_search_count();
             result.consistency_fallback = view.fallback.clone();
             #[cfg(feature = "s3")]
@@ -14726,6 +14774,25 @@ fn scope_body_to_namespace(
 }
 
 fn handle_index_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
+    handle_index_with_ns_mode(namespace, tenant, body, state, false)
+}
+
+pub(crate) fn handle_index_with_ns_append_only(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    state: &AppState,
+) -> String {
+    handle_index_with_ns_mode(namespace, tenant, body, state, true)
+}
+
+fn handle_index_with_ns_mode(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    state: &AppState,
+    append_only: bool,
+) -> String {
     let scoped_ns = tenant_namespace(tenant, namespace);
     let body_val: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -14739,7 +14806,7 @@ fn handle_index_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppS
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    handle_index(&modified_body, state)
+    handle_index_with_mode(&modified_body, state, append_only)
 }
 
 /// Column-oriented upserts (G04, #811): `{"columns": {"id": [..], "f":
