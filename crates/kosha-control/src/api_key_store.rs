@@ -117,9 +117,7 @@ fn record(row: Row) -> ApiKeyRecord {
     }
 }
 
-fn db_error(e: sqlx::Error) -> KoshaError {
-    KoshaError::ControlPlane(e.to_string())
-}
+use crate::postgres::control_plane_error as db_error;
 
 /// A key issued by [`PgStore::create_api_key`] or
 /// [`PgStore::rotate_api_key`]. `api_key` is the only copy of the key: the
@@ -440,9 +438,10 @@ impl PgStore {
         actor: &str,
     ) -> Result<IssuedApiKey, KoshaError> {
         if crate::api_keys::is_operator_tenant_id(&new.tenant_id) {
-            return Err(KoshaError::ControlPlane(
-                "an operator credential is not a tenant key".into(),
-            ));
+            return Err(KoshaError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "an operator credential is not a tenant key",
+            )));
         }
         let (pool, rt) = self.pool_and_runtime();
         rt.block_on(async {
@@ -632,8 +631,9 @@ impl PgStore {
         actor: &str,
     ) -> Result<Option<IssuedApiKey>, KoshaError> {
         if !valid_operator_name(name) {
-            return Err(KoshaError::ControlPlane(format!(
-                "invalid operator name '{name}'"
+            return Err(KoshaError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid operator name '{name}'"),
             )));
         }
         let tenant_id = operator_tenant_id(name);

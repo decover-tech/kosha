@@ -227,9 +227,7 @@ mod pg {
         i64,
     );
 
-    fn io_error(e: sqlx::Error) -> KoshaError {
-        KoshaError::ControlPlane(e.to_string())
-    }
+    use crate::postgres::control_plane_error as io_error;
 
     fn decode(row: Row) -> Result<DeletionRecord, KoshaError> {
         let (
@@ -250,7 +248,7 @@ mod pg {
             exports_deleted,
         ) = row;
         let bad = |what: &str, value: &str| {
-            KoshaError::ControlPlane(format!("deletion record {id}: unknown {what} '{value}'"))
+            crate::postgres::corrupt_row(format!("deletion record {id}: unknown {what} '{value}'"))
         };
         Ok(DeletionRecord {
             scope: DeletionScope::parse(&scope).ok_or_else(|| bad("scope", &scope))?,
