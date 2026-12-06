@@ -1152,12 +1152,15 @@ impl S3Storage {
     /// files has succeeded, so the marker's meaning is unchanged, and
     /// `committed(i)` runs as soon as `logical_dirs[i]` is durable.
     ///
-    /// Memory: each in-flight upload reads its whole file, as before. At
-    /// most `KOSHA_UPLOAD_CONCURRENCY` files are in flight, and their sizes
-    /// together never exceed the largest segment of the batch listed so
-    /// far, the bound one-segment-at-a-time uploading already had for that
-    /// segment. Directories are listed as the window reaches them, not up
-    /// front.
+    /// Memory: files up to [`MULTIPART_THRESHOLD`] (5 MiB) are read whole and
+    /// bounded by the per-batch small-file byte semaphore; larger files stream
+    /// from disk in multipart chunks sharing one [`multipart_part_concurrency`]
+    /// permit pool (at most 32 parts in flight across the batch, ~512 MiB peak)
+    /// while computing their `_COMMIT` CRC32 incrementally. Within each segment,
+    /// files are dispatched largest-first so big files (`vectors.bin`,
+    /// `doc_store.bin`) start streaming immediately instead of trailing small
+    /// postings files. Directories are listed as the window reaches them, not
+    /// up front.
     ///
     /// Every segment is attempted; the first error is returned.
     pub fn sync_segment_dirs(
@@ -1166,19 +1169,27 @@ impl S3Storage {
         mut committed: impl FnMut(usize),
     ) -> Result<(), KoshaError> {
         let count = Arc::new(tokio::sync::Semaphore::new(upload_concurrency()));
+        let part_slots = Arc::new(tokio::sync::Semaphore::new(multipart_part_concurrency()));
         let bytes = Arc::new(tokio::sync::Semaphore::new(0));
         let mut budget_kib: u64 = 0;
         let mut batch = UploadBatch::default();
         self.rt.block_on(async {
             for (i, logical_dir) in logical_dirs.iter().enumerate() {
-                let (files, commit_path, sse) = match self.list_segment_files(logical_dir) {
+                let (mut files, commit_path, sse) = match self.list_segment_files(logical_dir) {
                     Ok(listed) => listed,
                     Err(e) => {
                         batch.first_error.get_or_insert(e);
                         continue;
                     }
                 };
-                let segment_kib: u64 = files.iter().map(|f| u64::from(upload_kib(f.2))).sum();
+                // Longest-processing-time-first: start multi-GB files
+                // (`vectors.bin`, `doc_store.bin`) immediately while tiny
+                // postings files drain alongside them.
+                files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+                let segment_kib: u64 = files
+                    .iter()
+                    .map(|f| u64::from(upload_kib(f.2.min(MULTIPART_THRESHOLD))))
+                    .sum();
                 if segment_kib > budget_kib {
                     bytes.add_permits(usize::try_from(segment_kib - budget_kib).unwrap_or(0));
                     budget_kib = segment_kib;
@@ -1206,19 +1217,26 @@ impl S3Storage {
                         .await
                         .expect("upload semaphore is never closed");
                     let room = Arc::clone(&bytes)
-                        .acquire_many_owned(upload_kib(size))
+                        .acquire_many_owned(upload_kib(size.min(MULTIPART_THRESHOLD)))
                         .await
                         .expect("upload semaphore is never closed");
                     let key = self.s3_key(&logical_dir.join(&name).to_string_lossy());
-                    let (client, bucket, sse) =
-                        (self.client.clone(), self.bucket.clone(), sse.clone());
+                    let (client, bucket, sse, part_slots) = (
+                        self.client.clone(),
+                        self.bucket.clone(),
+                        sse.clone(),
+                        Arc::clone(&part_slots),
+                    );
                     batch.tasks.spawn(async move {
                         let _permits = (slot, room);
                         let result = async {
-                            let data = tokio::fs::read(&path).await.map_err(KoshaError::Io)?;
-                            let entry = segment_commit::SegmentCommit::entry(&name, &data);
-                            put_bytes(client, bucket, key, data, sse).await?;
-                            Ok(entry)
+                            let (uploaded_size, crc32) =
+                                put_local_file(client, bucket, key, path, sse, part_slots).await?;
+                            Ok(segment_commit::CommitFile {
+                                name,
+                                size: uploaded_size,
+                                crc32,
+                            })
                         }
                         .await;
                         UploadDone::File(i, result)
@@ -1369,6 +1387,7 @@ impl S3Storage {
         mut uploaded: impl FnMut(usize),
     ) -> Result<(), KoshaError> {
         let count = Arc::new(tokio::sync::Semaphore::new(upload_concurrency()));
+        let part_slots = Arc::new(tokio::sync::Semaphore::new(multipart_part_concurrency()));
         let mut first_error = None;
         self.rt.block_on(async {
             let mut tasks = tokio::task::JoinSet::new();
@@ -1399,14 +1418,16 @@ impl S3Storage {
                     .expect("upload semaphore is never closed");
                 let path = Path::new(&self.local.root).join(logical_path);
                 let key = self.s3_key(logical_path);
-                let (client, bucket) = (self.client.clone(), self.bucket.clone());
+                let (client, bucket, part_slots) = (
+                    self.client.clone(),
+                    self.bucket.clone(),
+                    Arc::clone(&part_slots),
+                );
                 tasks.spawn(async move {
                     let _slot = slot;
-                    let result = async {
-                        let data = tokio::fs::read(&path).await.map_err(KoshaError::Io)?;
-                        put_bytes(client, bucket, key, data, sse).await
-                    }
-                    .await;
+                    let result = put_local_file(client, bucket, key, path, sse, part_slots)
+                        .await
+                        .map(|_| ());
                     (i, result)
                 });
             }
@@ -1420,10 +1441,20 @@ impl S3Storage {
         }
     }
 
-    /// Upload a local file to S3 at `logical_path`. See `upload_bytes`.
+    /// Upload a local file to S3 at `logical_path`, streaming multipart chunks
+    /// in parallel when larger than [`MULTIPART_THRESHOLD`].
     fn upload_to_s3(&self, local_path: &Path, logical_path: &str) -> Result<(), KoshaError> {
-        let data = std::fs::read(local_path).map_err(KoshaError::Io)?;
-        self.upload_bytes(data, logical_path)
+        let sse = self.sse_for_path(logical_path)?;
+        let client = self.client.clone();
+        let bucket = self.bucket.clone();
+        let key = self.s3_key(logical_path);
+        let path = local_path.to_path_buf();
+        let part_slots = Arc::new(tokio::sync::Semaphore::new(multipart_part_concurrency()));
+        self.rt.block_on(async move {
+            put_local_file(client, bucket, key, path, sse, part_slots)
+                .await
+                .map(|_| ())
+        })
     }
 
     /// Upload bytes to S3 at `logical_path` (unprefixed), with its SSE
@@ -3497,84 +3528,134 @@ fn upload_concurrency() -> usize {
         .unwrap_or(16)
 }
 
-/// Upload bytes to one S3 key with the given SSE headers (#343): on the
-/// `PutObject`, or on the `CreateMultipartUpload` for payloads > 5MB (the
-/// parts inherit it).
-async fn put_bytes(
+/// Payloads strictly larger than this use S3 multipart upload (matches S3's
+/// 5 MiB minimum non-final part size).
+const MULTIPART_THRESHOLD: u64 = 5 * 1024 * 1024;
+/// S3 hard ceiling on parts per multipart upload.
+const MULTIPART_MAX_PARTS: u64 = 10_000;
+/// S3 hard ceiling on a single part's size (5 GiB).
+const MULTIPART_MAX_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Part size for medium multipart uploads (`<= 128 MiB`).
+const MULTIPART_PART_BYTES_SMALL: u64 = 8 * 1024 * 1024;
+/// Part size for large multipart uploads (`> 128 MiB`, e.g. compacted
+/// `vectors.bin` and `doc_store.bin`).
+const MULTIPART_PART_BYTES_LARGE: u64 = 16 * 1024 * 1024;
+const MULTIPART_LARGE_FILE_THRESHOLD: u64 = 128 * 1024 * 1024;
+/// Cap on concurrent in-flight multipart upload parts across one batch so
+/// peak part-buffer RAM stays bounded (`<= 32 * 16 MiB = 512 MiB`) even when
+/// `KOSHA_UPLOAD_CONCURRENCY` is raised (e.g. 64) for tiny postings files.
+const MULTIPART_MAX_CONCURRENCY: usize = 32;
+
+#[derive(Clone, Copy)]
+struct MultipartOptions {
+    threshold: u64,
+    part_size_override: Option<usize>,
+}
+
+impl MultipartOptions {
+    const DEFAULT: Self = Self {
+        threshold: MULTIPART_THRESHOLD,
+        part_size_override: None,
+    };
+
+    fn part_size(&self, total_bytes: u64) -> usize {
+        self.part_size_override
+            .unwrap_or_else(|| multipart_part_size(total_bytes))
+            .max(1)
+    }
+}
+
+/// Choose an S3 multipart part size for `total_bytes`: 8 MiB up to 128 MiB,
+/// 16 MiB above that, scaling up automatically if needed to stay within S3's
+/// 10,000-part limit.
+fn multipart_part_size(total_bytes: u64) -> usize {
+    let base = if total_bytes > MULTIPART_LARGE_FILE_THRESHOLD {
+        MULTIPART_PART_BYTES_LARGE
+    } else {
+        MULTIPART_PART_BYTES_SMALL
+    };
+    let min_for_limit = total_bytes.div_ceil(MULTIPART_MAX_PARTS);
+    let part = base
+        .max(min_for_limit)
+        .clamp(MULTIPART_THRESHOLD, MULTIPART_MAX_PART_BYTES);
+    usize::try_from(part).unwrap_or(MULTIPART_PART_BYTES_LARGE as usize)
+}
+
+fn multipart_part_concurrency() -> usize {
+    upload_concurrency().clamp(1, MULTIPART_MAX_CONCURRENCY)
+}
+
+async fn put_single_object(
     client: aws_sdk_s3::Client,
     bucket: String,
     key: String,
     data: Vec<u8>,
     sse: Option<ObjectSse>,
 ) -> Result<(), KoshaError> {
-    let size = data.len();
+    client
+        .put_object()
+        .bucket(&bucket)
+        .key(&key)
+        .apply_sse(sse.as_ref())
+        .body(aws_sdk_s3::primitives::ByteStream::from(data))
+        .send()
+        .await
+        .map_err(|e| {
+            s3_error(
+                &e,
+                format!("S3 put_object: {}", log_s3_error("put_object", &key, &e)),
+            )
+        })?;
+    Ok(())
+}
 
-    if size > 5 * 1024 * 1024 {
-        let mpu = client
-            .create_multipart_upload()
-            .bucket(&bucket)
-            .key(&key)
-            .apply_sse(sse.as_ref())
+struct MultipartUploadTarget {
+    client: aws_sdk_s3::Client,
+    bucket: String,
+    key: String,
+    upload_id: String,
+}
+
+impl MultipartUploadTarget {
+    async fn abort_best_effort(&self) {
+        if self.upload_id.is_empty() {
+            return;
+        }
+        if let Err(e) = self
+            .client
+            .abort_multipart_upload()
+            .bucket(&self.bucket)
+            .key(&self.key)
+            .upload_id(&self.upload_id)
             .send()
             .await
-            .map_err(|e| {
-                s3_error(
-                    &e,
-                    format!(
-                        "S3 create_multipart_upload: {}",
-                        log_s3_error("create_multipart_upload", &key, &e)
-                    ),
-                )
-            })?;
+        {
+            let _ = log_s3_error("abort_multipart_upload", &self.key, &e);
+        }
+    }
 
-        let upload_id = mpu.upload_id().unwrap_or_default();
-        let mut parts: Vec<aws_sdk_s3::types::CompletedPart> = Vec::new();
-        let part_size = 5 * 1024 * 1024;
-        let mut offset = 0;
-        let mut part_number = 1;
-
-        while offset < size {
-            let end = std::cmp::min(offset + part_size, size);
-            let part_data = &data[offset..end];
-
-            let upload_part_res = client
-                .upload_part()
-                .bucket(&bucket)
-                .key(&key)
-                .upload_id(upload_id)
-                .part_number(part_number)
-                .body(aws_sdk_s3::primitives::ByteStream::from(Vec::from(
-                    part_data,
-                )))
-                .send()
-                .await
-                .map_err(|e| {
-                    s3_error(
-                        &e,
-                        format!("S3 upload_part: {}", log_s3_error("upload_part", &key, &e)),
-                    )
-                })?;
-
-            let etag = upload_part_res.e_tag().unwrap_or_default().to_string();
-            parts.push(
+    async fn complete(&self, mut parts: Vec<(i32, String)>) -> Result<(), KoshaError> {
+        // S3 requires parts in ascending part_number order; parallel tasks
+        // finish out of order.
+        parts.sort_unstable_by_key(|(num, _)| *num);
+        let completed_parts: Vec<aws_sdk_s3::types::CompletedPart> = parts
+            .into_iter()
+            .map(|(num, etag)| {
                 aws_sdk_s3::types::CompletedPart::builder()
                     .e_tag(etag)
-                    .part_number(part_number)
-                    .build(),
-            );
-
-            offset = end;
-            part_number += 1;
-        }
-
-        client
+                    .part_number(num)
+                    .build()
+            })
+            .collect();
+        let res = self
+            .client
             .complete_multipart_upload()
-            .bucket(&bucket)
-            .key(&key)
-            .upload_id(upload_id)
+            .bucket(&self.bucket)
+            .key(&self.key)
+            .upload_id(&self.upload_id)
             .multipart_upload(
                 aws_sdk_s3::types::CompletedMultipartUpload::builder()
-                    .set_parts(Some(parts))
+                    .set_parts(Some(completed_parts))
                     .build(),
             )
             .send()
@@ -3584,27 +3665,378 @@ async fn put_bytes(
                     &e,
                     format!(
                         "S3 complete_multipart_upload: {}",
-                        log_s3_error("complete_multipart_upload", &key, &e)
+                        log_s3_error("complete_multipart_upload", &self.key, &e)
                     ),
                 )
-            })?;
-    } else {
-        client
-            .put_object()
-            .bucket(&bucket)
-            .key(&key)
-            .apply_sse(sse.as_ref())
-            .body(aws_sdk_s3::primitives::ByteStream::from(data))
-            .send()
-            .await
-            .map_err(|e| {
-                s3_error(
-                    &e,
-                    format!("S3 put_object: {}", log_s3_error("put_object", &key, &e)),
-                )
-            })?;
+            });
+        if res.is_err() {
+            self.abort_best_effort().await;
+        }
+        res.map(|_| ())
     }
-    Ok::<_, KoshaError>(())
+
+    fn spawn_part(
+        &self,
+        tasks: &mut tokio::task::JoinSet<Result<(i32, String), KoshaError>>,
+        part_number: i32,
+        chunk: Vec<u8>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let (client, bucket, key, upload_id) = (
+            self.client.clone(),
+            self.bucket.clone(),
+            self.key.clone(),
+            self.upload_id.clone(),
+        );
+        tasks.spawn(async move {
+            let _permit = permit;
+            let res = client
+                .upload_part()
+                .bucket(&bucket)
+                .key(&key)
+                .upload_id(&upload_id)
+                .part_number(part_number)
+                .body(aws_sdk_s3::primitives::ByteStream::from(chunk))
+                .send()
+                .await
+                .map_err(|e| {
+                    s3_error(
+                        &e,
+                        format!("S3 upload_part: {}", log_s3_error("upload_part", &key, &e)),
+                    )
+                })?;
+            let etag = res.e_tag().unwrap_or_default().to_string();
+            Ok((part_number, etag))
+        });
+    }
+}
+
+fn collect_part_done(
+    done: Result<Result<(i32, String), KoshaError>, tokio::task::JoinError>,
+    completed: &mut Vec<(i32, String)>,
+) -> Result<(), KoshaError> {
+    match done {
+        Ok(Ok(part)) => {
+            completed.push(part);
+            Ok(())
+        }
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(KoshaError::NotFound(format!(
+            "S3 upload_part task failed: {e}"
+        ))),
+    }
+}
+
+async fn read_chunk(
+    file: &mut tokio::fs::File,
+    max_bytes: usize,
+    seed: Option<u8>,
+) -> Result<(Vec<u8>, bool), KoshaError> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = vec![0u8; max_bytes];
+    let mut filled = 0;
+    if let Some(first) = seed {
+        buf[0] = first;
+        filled = 1;
+    }
+    let mut eof = false;
+    while filled < max_bytes {
+        let n = file
+            .read(&mut buf[filled..])
+            .await
+            .map_err(KoshaError::Io)?;
+        if n == 0 {
+            eof = true;
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    if filled < max_bytes / 2 {
+        buf.shrink_to_fit();
+    }
+    Ok((buf, eof))
+}
+
+/// Upload a local file to S3, returning `(bytes_uploaded, crc32)`. Files
+/// `<= 5 MiB` use a single `PutObject`; larger files stream from disk in
+/// parallel multipart chunks bounded by `part_slots` while computing CRC32
+/// incrementally so multi-GB segment files never materialize whole in RAM.
+async fn put_local_file(
+    client: aws_sdk_s3::Client,
+    bucket: String,
+    key: String,
+    path: PathBuf,
+    sse: Option<ObjectSse>,
+    part_slots: Arc<tokio::sync::Semaphore>,
+) -> Result<(u64, u32), KoshaError> {
+    put_local_file_with_options(
+        client,
+        bucket,
+        key,
+        path,
+        sse,
+        part_slots,
+        MultipartOptions::DEFAULT,
+    )
+    .await
+}
+
+async fn put_local_file_with_options(
+    client: aws_sdk_s3::Client,
+    bucket: String,
+    key: String,
+    path: PathBuf,
+    sse: Option<ObjectSse>,
+    part_slots: Arc<tokio::sync::Semaphore>,
+    opts: MultipartOptions,
+) -> Result<(u64, u32), KoshaError> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(&path).await.map_err(KoshaError::Io)?;
+    let meta_len = file.metadata().await.map_err(KoshaError::Io)?.len();
+
+    if meta_len <= opts.threshold {
+        let mut data = Vec::with_capacity(meta_len as usize);
+        file.read_to_end(&mut data).await.map_err(KoshaError::Io)?;
+        let size = data.len() as u64;
+        let crc32 = crc32fast::hash(&data);
+        if size <= opts.threshold {
+            put_single_object(client, bucket, key, data, sse).await?;
+        } else {
+            put_bytes_with_options(client, bucket, key, data, sse, part_slots, opts).await?;
+        }
+        return Ok((size, crc32));
+    }
+
+    let part_size = opts.part_size(meta_len);
+    let mpu = client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key(&key)
+        .apply_sse(sse.as_ref())
+        .send()
+        .await
+        .map_err(|e| {
+            s3_error(
+                &e,
+                format!(
+                    "S3 create_multipart_upload: {}",
+                    log_s3_error("create_multipart_upload", &key, &e)
+                ),
+            )
+        })?;
+    let target = MultipartUploadTarget {
+        client,
+        bucket,
+        key,
+        upload_id: mpu.upload_id().unwrap_or_default().to_string(),
+    };
+
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut completed: Vec<(i32, String)> = Vec::new();
+    let mut hasher = crc32fast::Hasher::new();
+    let mut total_bytes: u64 = 0;
+    let mut part_number: i32 = 0;
+    let mut first_error: Option<KoshaError> = None;
+
+    loop {
+        while let Some(done) = tasks.try_join_next() {
+            if let Err(e) = collect_part_done(done, &mut completed) {
+                first_error = Some(e);
+                break;
+            }
+        }
+        if first_error.is_some() {
+            break;
+        }
+
+        let remaining_hint = meta_len.saturating_sub(total_bytes);
+        // Once we have read `meta_len` bytes, probe 1 byte before acquiring a
+        // permit or allocating a full `part_size` buffer just to hit EOF.
+        let seed = if remaining_hint == 0 {
+            let mut one = [0u8; 1];
+            match file.read(&mut one).await.map_err(KoshaError::Io) {
+                Ok(0) => break,
+                Ok(_) => Some(one[0]),
+                Err(e) => {
+                    first_error = Some(e);
+                    break;
+                }
+            }
+        } else {
+            None
+        };
+
+        let permit = Arc::clone(&part_slots)
+            .acquire_owned()
+            .await
+            .expect("upload part semaphore is never closed");
+        let chunk_cap = if remaining_hint > 0 {
+            usize::try_from(remaining_hint.min(part_size as u64)).unwrap_or(part_size)
+        } else {
+            part_size
+        };
+        let (chunk, hit_eof) = match read_chunk(&mut file, chunk_cap, seed).await {
+            Ok(res) => res,
+            Err(e) => {
+                drop(permit);
+                first_error = Some(e);
+                break;
+            }
+        };
+        if chunk.is_empty() {
+            drop(permit);
+            break;
+        }
+        total_bytes += chunk.len() as u64;
+        hasher.update(&chunk);
+        part_number += 1;
+        target.spawn_part(&mut tasks, part_number, chunk, permit);
+        if hit_eof {
+            break;
+        }
+    }
+
+    if first_error.is_some() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    } else {
+        while let Some(done) = tasks.join_next().await {
+            if let Err(e) = collect_part_done(done, &mut completed) {
+                first_error = Some(e);
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                break;
+            }
+        }
+    }
+
+    if let Some(err) = first_error {
+        target.abort_best_effort().await;
+        return Err(err);
+    }
+
+    if completed.is_empty() {
+        // File was truncated to empty between metadata() and first read.
+        target.abort_best_effort().await;
+        put_single_object(target.client, target.bucket, target.key, Vec::new(), sse).await?;
+        return Ok((0, hasher.finalize()));
+    }
+
+    target.complete(completed).await?;
+    Ok((total_bytes, hasher.finalize()))
+}
+
+/// Upload bytes to one S3 key with the given SSE headers (#343): on the
+/// `PutObject`, or on the `CreateMultipartUpload` for payloads > 5MB (the
+/// parts inherit it). Parts upload in parallel up to
+/// [`multipart_part_concurrency`].
+async fn put_bytes(
+    client: aws_sdk_s3::Client,
+    bucket: String,
+    key: String,
+    data: Vec<u8>,
+    sse: Option<ObjectSse>,
+) -> Result<(), KoshaError> {
+    let part_slots = Arc::new(tokio::sync::Semaphore::new(multipart_part_concurrency()));
+    put_bytes_with_options(
+        client,
+        bucket,
+        key,
+        data,
+        sse,
+        part_slots,
+        MultipartOptions::DEFAULT,
+    )
+    .await
+}
+
+async fn put_bytes_with_options(
+    client: aws_sdk_s3::Client,
+    bucket: String,
+    key: String,
+    data: Vec<u8>,
+    sse: Option<ObjectSse>,
+    part_slots: Arc<tokio::sync::Semaphore>,
+    opts: MultipartOptions,
+) -> Result<(), KoshaError> {
+    let size = data.len();
+
+    if (size as u64) <= opts.threshold {
+        return put_single_object(client, bucket, key, data, sse).await;
+    }
+
+    let part_size = opts.part_size(size as u64);
+    let mpu = client
+        .create_multipart_upload()
+        .bucket(&bucket)
+        .key(&key)
+        .apply_sse(sse.as_ref())
+        .send()
+        .await
+        .map_err(|e| {
+            s3_error(
+                &e,
+                format!(
+                    "S3 create_multipart_upload: {}",
+                    log_s3_error("create_multipart_upload", &key, &e)
+                ),
+            )
+        })?;
+    let target = MultipartUploadTarget {
+        client,
+        bucket,
+        key,
+        upload_id: mpu.upload_id().unwrap_or_default().to_string(),
+    };
+
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut completed: Vec<(i32, String)> = Vec::new();
+    let mut offset = 0;
+    let mut part_number: i32 = 0;
+    let mut first_error: Option<KoshaError> = None;
+
+    while offset < size {
+        while let Some(done) = tasks.try_join_next() {
+            if let Err(e) = collect_part_done(done, &mut completed) {
+                first_error = Some(e);
+                break;
+            }
+        }
+        if first_error.is_some() {
+            break;
+        }
+        let permit = Arc::clone(&part_slots)
+            .acquire_owned()
+            .await
+            .expect("upload part semaphore is never closed");
+        let end = std::cmp::min(offset + part_size, size);
+        let chunk = data[offset..end].to_vec();
+        offset = end;
+        part_number += 1;
+        target.spawn_part(&mut tasks, part_number, chunk, permit);
+    }
+
+    if first_error.is_some() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    } else {
+        while let Some(done) = tasks.join_next().await {
+            if let Err(e) = collect_part_done(done, &mut completed) {
+                first_error = Some(e);
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                break;
+            }
+        }
+    }
+
+    if let Some(err) = first_error {
+        target.abort_best_effort().await;
+        return Err(err);
+    }
+
+    target.complete(completed).await
 }
 
 impl StorageBackend for S3Storage {
@@ -5539,6 +5971,415 @@ mod error_path_tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["doc_store.bin".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod parallel_multipart_tests {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use aws_sdk_s3::config::retry::RetryConfig;
+    use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+
+    use super::*;
+
+    struct MockMultipartState {
+        parts: Mutex<BTreeMap<i32, Vec<u8>>>,
+        put_objects: Mutex<Vec<(String, Vec<u8>)>>,
+        completed_part_order: Mutex<Vec<i32>>,
+        aborted_upload_ids: Mutex<Vec<String>>,
+        inflight: AtomicUsize,
+        peak_inflight: AtomicUsize,
+        fail_part: Option<i32>,
+        reverse_delay_ms: u64,
+    }
+
+    impl MockMultipartState {
+        fn new(fail_part: Option<i32>, reverse_delay_ms: u64) -> Arc<Self> {
+            Arc::new(Self {
+                parts: Mutex::new(BTreeMap::new()),
+                put_objects: Mutex::new(Vec::new()),
+                completed_part_order: Mutex::new(Vec::new()),
+                aborted_upload_ids: Mutex::new(Vec::new()),
+                inflight: AtomicUsize::new(0),
+                peak_inflight: AtomicUsize::new(0),
+                fail_part,
+                reverse_delay_ms,
+            })
+        }
+
+        fn reassembled(&self) -> Vec<u8> {
+            let parts = self.parts.lock().unwrap();
+            let mut out = Vec::new();
+            for chunk in parts.values() {
+                out.extend_from_slice(chunk);
+            }
+            out
+        }
+    }
+
+    fn query_param<'a>(uri: &'a str, name: &str) -> Option<&'a str> {
+        let (_, query) = uri.split_once('?')?;
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == name {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_xml_part_numbers(xml: &str) -> Vec<i32> {
+        let mut out = Vec::new();
+        let mut rest = xml;
+        while let Some((_, after)) = rest.split_once("<PartNumber>") {
+            let Some((num, tail)) = after.split_once("</PartNumber>") else {
+                break;
+            };
+            out.push(num.trim().parse::<i32>().unwrap());
+            rest = tail;
+        }
+        out
+    }
+
+    /// Concurrent local HTTP S3 mock (one thread per accepted connection) so
+    /// parallel `upload_part` requests overlap genuinely.
+    fn serve_concurrent_s3(state: Arc<MockMultipartState>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let state = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => return,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head).into_owned();
+                    let len = text
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; len];
+                    if len > 0 && stream.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let req_line = text.lines().next().unwrap_or("");
+                    let mut split = req_line.split_whitespace();
+                    let method = split.next().unwrap_or("");
+                    let uri = split.next().unwrap_or("");
+
+                    let (status, extra_headers, resp_body): (&str, String, String) = if method
+                        == "POST"
+                        && uri.contains("uploads")
+                    {
+                        (
+                                "200 OK",
+                                String::new(),
+                                "<InitiateMultipartUploadResult><UploadId>u-test</UploadId></InitiateMultipartUploadResult>".into(),
+                            )
+                    } else if method == "PUT" && query_param(uri, "partNumber").is_some() {
+                        let part_num: i32 =
+                            query_param(uri, "partNumber").unwrap().parse().unwrap();
+                        let cur = state.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                        state.peak_inflight.fetch_max(cur, Ordering::SeqCst);
+                        if state.reverse_delay_ms > 0 {
+                            // Earlier part numbers sleep longer so parallel parts finish out of order.
+                            let delay = state
+                                .reverse_delay_ms
+                                .saturating_mul(6u64.saturating_sub(part_num as u64).max(1));
+                            std::thread::sleep(Duration::from_millis(delay));
+                        }
+                        let fail = state.fail_part == Some(part_num);
+                        if !fail {
+                            state.parts.lock().unwrap().insert(part_num, body);
+                        }
+                        state.inflight.fetch_sub(1, Ordering::SeqCst);
+                        if fail {
+                            (
+                                    "500 Internal Server Error",
+                                    String::new(),
+                                    "<Error><Code>InternalError</Code><Message>injected</Message></Error>".into(),
+                                )
+                        } else {
+                            (
+                                "200 OK",
+                                format!("ETag: \"etag-{part_num}\"\r\n"),
+                                String::new(),
+                            )
+                        }
+                    } else if method == "POST" && query_param(uri, "uploadId").is_some() {
+                        let xml = String::from_utf8_lossy(&body);
+                        *state.completed_part_order.lock().unwrap() = parse_xml_part_numbers(&xml);
+                        (
+                                "200 OK",
+                                String::new(),
+                                "<CompleteMultipartUploadResult><ETag>\"final\"</ETag></CompleteMultipartUploadResult>".into(),
+                            )
+                    } else if method == "DELETE" && query_param(uri, "uploadId").is_some() {
+                        let uid = query_param(uri, "uploadId").unwrap().to_string();
+                        state.aborted_upload_ids.lock().unwrap().push(uid);
+                        ("204 No Content", String::new(), String::new())
+                    } else if method == "PUT" {
+                        let path = uri.split('?').next().unwrap_or(uri).to_string();
+                        state.put_objects.lock().unwrap().push((path, body));
+                        ("200 OK", "ETag: \"single\"\r\n".into(), String::new())
+                    } else {
+                        (
+                            "404 Not Found",
+                            String::new(),
+                            "<Error><Code>NoSuchKey</Code></Error>".into(),
+                        )
+                    };
+
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\n{extra_headers}content-type: application/xml\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn test_client(endpoint: &str) -> aws_sdk_s3::Client {
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("test", "test", None, None, "test"))
+            .endpoint_url(endpoint)
+            .force_path_style(true)
+            .retry_config(RetryConfig::disabled())
+            .build();
+        aws_sdk_s3::Client::from_conf(config)
+    }
+
+    #[test]
+    fn multipart_part_size_scales_within_s3_bounds() {
+        assert_eq!(multipart_part_size(5 * 1024 * 1024 + 1), 8 * 1024 * 1024);
+        assert_eq!(multipart_part_size(128 * 1024 * 1024), 8 * 1024 * 1024);
+        assert_eq!(multipart_part_size(128 * 1024 * 1024 + 1), 16 * 1024 * 1024);
+        assert_eq!(
+            multipart_part_size(3_500_000_000),
+            16 * 1024 * 1024,
+            "3.5 GB vector file uses 16 MiB parts"
+        );
+        // Very large objects scale up to stay <= 10,000 parts and <= 5 GiB/part.
+        for huge in [200u64 << 30, 1024u64 << 30] {
+            let part = multipart_part_size(huge) as u64;
+            assert!((MULTIPART_THRESHOLD..=MULTIPART_MAX_PART_BYTES).contains(&part));
+            assert!(huge.div_ceil(part) <= MULTIPART_MAX_PARTS);
+        }
+    }
+
+    #[test]
+    fn put_local_file_streams_multipart_in_parallel_sorts_parts_and_matches_crc32() {
+        let state = MockMultipartState::new(None, 25);
+        let endpoint = serve_concurrent_s3(Arc::clone(&state));
+        let client = test_client(&endpoint);
+        let dir = std::env::temp_dir().join(format!("kosha-mpu-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("vectors.bin");
+
+        // 4 full 32 KiB parts + 1 partial 5 KiB tail = 5 parts total.
+        let payload: Vec<u8> = (0..(4 * 32 * 1024 + 5 * 1024))
+            .map(|i| ((i * 31 + 17) & 0xff) as u8)
+            .collect();
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let opts = MultipartOptions {
+            threshold: 32 * 1024,
+            part_size_override: Some(32 * 1024),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (size, crc) = rt
+            .block_on(put_local_file_with_options(
+                client,
+                "bucket".into(),
+                "p/acme/ns/seg/vectors.bin".into(),
+                file_path,
+                None,
+                Arc::new(tokio::sync::Semaphore::new(4)),
+                opts,
+            ))
+            .unwrap();
+
+        assert_eq!(size, payload.len() as u64);
+        assert_eq!(crc, crc32fast::hash(&payload));
+        assert_eq!(state.reassembled(), payload);
+        assert_eq!(
+            *state.completed_part_order.lock().unwrap(),
+            vec![1, 2, 3, 4, 5]
+        );
+        let peak = state.peak_inflight.load(Ordering::SeqCst);
+        assert!(
+            peak >= 2,
+            "expected parallel upload_part calls, peak={peak}"
+        );
+        assert!(peak <= 4, "exceeded part_slots semaphore, peak={peak}");
+        assert!(state.aborted_upload_ids.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_local_file_aborts_multipart_upload_on_part_failure() {
+        let state = MockMultipartState::new(Some(3), 10);
+        let endpoint = serve_concurrent_s3(Arc::clone(&state));
+        let client = test_client(&endpoint);
+        let dir = std::env::temp_dir().join(format!("kosha-mpu-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("doc_store.bin");
+        std::fs::write(&file_path, vec![0xABu8; 5 * 32 * 1024]).unwrap();
+
+        let opts = MultipartOptions {
+            threshold: 32 * 1024,
+            part_size_override: Some(32 * 1024),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(put_local_file_with_options(
+                client,
+                "bucket".into(),
+                "p/acme/ns/seg/doc_store.bin".into(),
+                file_path,
+                None,
+                Arc::new(tokio::sync::Semaphore::new(4)),
+                opts,
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("S3 upload_part"), "{err}");
+        assert!(state.completed_part_order.lock().unwrap().is_empty());
+        assert_eq!(
+            *state.aborted_upload_ids.lock().unwrap(),
+            vec!["u-test".to_string()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_bytes_uploads_multipart_in_parallel_and_aborts_on_failure() {
+        // Happy path: out-of-order completion sorted and reassembled byte-exact.
+        let state = MockMultipartState::new(None, 20);
+        let endpoint = serve_concurrent_s3(Arc::clone(&state));
+        let client = test_client(&endpoint);
+        let payload: Vec<u8> = (0..(4 * 32 * 1024 + 123))
+            .map(|i| ((i * 13 + 7) & 0xff) as u8)
+            .collect();
+        let opts = MultipartOptions {
+            threshold: 32 * 1024,
+            part_size_override: Some(32 * 1024),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(put_bytes_with_options(
+            client,
+            "bucket".into(),
+            "p/acme/ns/seg/big.bin".into(),
+            payload.clone(),
+            None,
+            Arc::new(tokio::sync::Semaphore::new(4)),
+            opts,
+        ))
+        .unwrap();
+        assert_eq!(state.reassembled(), payload);
+        assert_eq!(
+            *state.completed_part_order.lock().unwrap(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert!(state.peak_inflight.load(Ordering::SeqCst) >= 2);
+
+        // Failure path: aborts unfinished multipart upload.
+        let fail_state = MockMultipartState::new(Some(2), 5);
+        let fail_endpoint = serve_concurrent_s3(Arc::clone(&fail_state));
+        let fail_client = test_client(&fail_endpoint);
+        let err = rt
+            .block_on(put_bytes_with_options(
+                fail_client,
+                "bucket".into(),
+                "p/acme/ns/seg/big.bin".into(),
+                payload,
+                None,
+                Arc::new(tokio::sync::Semaphore::new(4)),
+                opts,
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("S3 upload_part"), "{err}");
+        assert_eq!(
+            *fail_state.aborted_upload_ids.lock().unwrap(),
+            vec!["u-test".to_string()]
+        );
+    }
+
+    #[test]
+    fn sync_segment_dir_writes_commit_matching_streaming_files() {
+        let state = MockMultipartState::new(None, 0);
+        let endpoint = serve_concurrent_s3(Arc::clone(&state));
+        let root = std::env::temp_dir().join(format!("kosha-mpu-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let seg = Path::new("acme/docs/docs-000001");
+        std::fs::create_dir_all(root.join(seg)).unwrap();
+
+        let small = b"small-footer".to_vec();
+        let med = vec![0x5Au8; 64 * 1024];
+        // Exceeds MULTIPART_THRESHOLD (5 MiB) so sync_segment_dir exercises
+        // real streaming multipart upload + incremental CRC32 end-to-end.
+        let large: Vec<u8> = (0..(5 * 1024 * 1024 + 137))
+            .map(|i| ((i * 29 + 3) & 0xff) as u8)
+            .collect();
+        std::fs::write(root.join(seg).join("footer.json"), &small).unwrap();
+        std::fs::write(root.join(seg).join("inverted.idx"), &med).unwrap();
+        std::fs::write(root.join(seg).join("vectors.bin"), &large).unwrap();
+
+        let storage = S3Storage {
+            gcs: false,
+            local: LocalStorage::new(root.clone()),
+            bucket: "bucket".into(),
+            prefix: "p".into(),
+            rt: tokio::runtime::Runtime::new().unwrap(),
+            client: test_client(&endpoint),
+            custom_endpoint: false,
+            sse: SseConfig::default(),
+            tenant_kms_key_lookup: None,
+        };
+        storage.sync_segment_dir(seg).unwrap();
+
+        // Large file streamed via multipart and reassembled byte-exact.
+        assert_eq!(state.reassembled(), large);
+        // `_COMMIT` landed last via PutObject and records exact sizes + CRC32s.
+        let puts = state.put_objects.lock().unwrap();
+        let (last_path, commit_bytes) = puts.last().expect("commit uploaded");
+        assert!(last_path.ends_with("/_COMMIT"), "{last_path}");
+        let commit = segment_commit::SegmentCommit::from_bytes(commit_bytes).unwrap();
+        assert_eq!(commit.files.len(), 3);
+        for (name, bytes) in [
+            ("footer.json", &small),
+            ("inverted.idx", &med),
+            ("vectors.bin", &large),
+        ] {
+            let entry = commit.get(name).expect(name);
+            assert_eq!(entry.size, bytes.len() as u64, "{name}");
+            assert_eq!(entry.crc32, crc32fast::hash(bytes), "{name}");
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
