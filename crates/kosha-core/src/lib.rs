@@ -4123,6 +4123,12 @@ pub enum VectorQuantization {
     /// embedding dimensions.
     #[serde(rename = "rabitq")]
     RaBitQ,
+    /// IEEE binary16 entries (the unit vector rounded to nearest even):
+    /// half the bytes of `f32`, scored without rescoring. Rounding moves
+    /// each component by at most 2^-11 of itself, so a cosine against a
+    /// unit query moves by at most 2^-11 (~4.9e-4, Cauchy-Schwarz) and in
+    /// practice by ~1e-5; `doc_vectors.bin` keeps the exact `f32` values.
+    F16,
 }
 
 impl VectorQuantization {
@@ -4130,13 +4136,21 @@ impl VectorQuantization {
         *self == VectorQuantization::F32
     }
 
-    /// Parses `f32` / `i8` / `rabitq` (case-insensitive); `None` for
+    /// Whether a probe's scores on this column are estimates that it
+    /// rescores from `doc_vectors.bin` (i8, RaBitQ). `f32` and `f16`
+    /// entries score directly.
+    pub fn rescores(&self) -> bool {
+        matches!(self, VectorQuantization::I8 | VectorQuantization::RaBitQ)
+    }
+
+    /// Parses `f32` / `i8` / `rabitq` / `f16` (case-insensitive); `None` for
     /// anything else.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "f32" => Some(Self::F32),
             "i8" | "int8" => Some(Self::I8),
             "rabitq" => Some(Self::RaBitQ),
+            "f16" => Some(Self::F16),
             _ => None,
         }
     }
@@ -4146,6 +4160,7 @@ impl VectorQuantization {
             Self::F32 => "f32",
             Self::I8 => "i8",
             Self::RaBitQ => "rabitq",
+            Self::F16 => "f16",
         }
     }
 }
