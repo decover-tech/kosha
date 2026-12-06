@@ -6504,6 +6504,63 @@ mod parallel_multipart_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #885 x #914: every parallel `UploadPart` of a multipart upload goes
+    /// through the counted client, so `kosha_s3_*` sees each part, the
+    /// create and the complete, and the part bytes add up to the file.
+    #[test]
+    fn parallel_multipart_parts_are_each_counted_with_their_bytes() {
+        use crate::s3_metrics::{Component, Op, Outcome, RequestCounter, S3RequestCounts};
+        let state = MockMultipartState::new(None, 25);
+        let endpoint = serve_concurrent_s3(Arc::clone(&state));
+        let counts: &'static S3RequestCounts = Box::leak(Box::new(S3RequestCounts::new()));
+        let client = test_client(&endpoint);
+        let client = aws_sdk_s3::Client::from_conf(
+            client
+                .config()
+                .to_builder()
+                .interceptor(RequestCounter::new(counts, "bucket", "p"))
+                .build(),
+        );
+        let dir = std::env::temp_dir().join(format!("kosha-mpu-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("vectors.bin");
+        // 4 full 32 KiB parts + a 5 KiB tail.
+        let payload: Vec<u8> = (0..(4 * 32 * 1024 + 5 * 1024))
+            .map(|i| ((i * 31 + 17) & 0xff) as u8)
+            .collect();
+        std::fs::write(&file_path, &payload).unwrap();
+        let opts = MultipartOptions {
+            threshold: 32 * 1024,
+            part_size_override: Some(32 * 1024),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(put_local_file_with_options(
+            client,
+            "bucket".into(),
+            "p/acme/ns/seg/vectors.bin".into(),
+            file_path,
+            None,
+            Arc::new(tokio::sync::Semaphore::new(4)),
+            opts,
+        ))
+        .unwrap();
+        assert!(
+            state.peak_inflight.load(Ordering::SeqCst) >= 2,
+            "parts ran in parallel"
+        );
+
+        let seg = Component::Segment;
+        assert_eq!(counts.requests(Op::MultipartCreate, seg, Outcome::Ok), 1);
+        assert_eq!(
+            counts.requests(Op::MultipartUploadPart, seg, Outcome::Ok),
+            5
+        );
+        assert_eq!(counts.requests(Op::MultipartComplete, seg, Outcome::Ok), 1);
+        assert_eq!(counts.bytes("put", seg), payload.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn put_local_file_aborts_multipart_upload_on_part_failure() {
         let state = MockMultipartState::new(Some(3), 10);
