@@ -5501,12 +5501,13 @@ impl Indexer {
         let mut state = handle.state.lock().unwrap();
         let mut replaced = 0;
         for (footer, crc32) in footers {
-            let referenced = state
+            if let Some(entry) = state
                 .manifest
                 .segments
-                .iter()
-                .any(|entry| entry.segment_id == footer.segment_id);
-            if referenced {
+                .iter_mut()
+                .find(|entry| entry.segment_id == footer.segment_id)
+            {
+                entry.inverted_prefix_index = footer.inverted_prefix_index;
                 state
                     .manifest
                     .footer_crc32
