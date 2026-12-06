@@ -401,11 +401,63 @@ pub fn mergeable_segment_count(manifest: &Manifest, policy: &CompactionPolicy) -
         .count()
 }
 
+/// Time-window partitioning config on `manifest`, when enabled (#709).
+fn twcs_config(manifest: &Manifest) -> Option<&kosha_core::TimePartitionConfig> {
+    manifest
+        .schema
+        .as_ref()
+        .and_then(|s| s.time_partition.as_ref())
+}
+
+/// Bucket index of `entry` under time-window compaction (`max_ms / window_ms`,
+/// matching Cassandra/ScyllaDB TWCS). Returns `None` for untimed segments.
+pub fn segment_time_bucket(
+    entry: &ManifestEntry,
+    tp: &kosha_core::TimePartitionConfig,
+) -> Option<i64> {
+    entry.time_bounds.map(|[_, max_ms]| tp.bucket_of(max_ms))
+}
+
 /// Whether a scheduler should consider running a tiered pass.
 pub fn needs_compaction(manifest: &Manifest, policy: &CompactionPolicy) -> bool {
-    mergeable_segment_count(manifest, policy) >= policy.trigger_mergeable_segments
-        || !tombstone_heavy_segments(manifest, policy).is_empty()
+    if !tombstone_heavy_segments(manifest, policy).is_empty()
         || manifest.segments.iter().any(|e| fully_deleted(manifest, e))
+    {
+        return true;
+    }
+    if let Some(tp) = twcs_config(manifest) {
+        let mut by_bucket: std::collections::BTreeMap<Option<i64>, Vec<&ManifestEntry>> =
+            std::collections::BTreeMap::new();
+        for entry in &manifest.segments {
+            by_bucket
+                .entry(segment_time_bucket(entry, tp))
+                .or_default()
+                .push(entry);
+        }
+        let newest = by_bucket.keys().copied().flatten().max();
+        for (bucket, entries) in by_bucket {
+            match bucket {
+                // Any sealed past window with >= 2 segments needs sealing down to 1.
+                Some(b) if Some(b) < newest => {
+                    if entries.len() >= 2 {
+                        return true;
+                    }
+                }
+                // Active (newest) window or untimed bucket uses tiered trigger count.
+                _ => {
+                    let mergeable = entries
+                        .iter()
+                        .filter(|e| e.doc_count < policy.max_mergeable_docs)
+                        .count();
+                    if mergeable >= policy.trigger_mergeable_segments {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    mergeable_segment_count(manifest, policy) >= policy.trigger_mergeable_segments
 }
 
 /// Select merge inputs under `opts`.
@@ -458,8 +510,121 @@ where
 fn select_live_inputs<G>(
     manifest: &Manifest,
     opts: &CompactOptions,
-    mut candidates: Vec<ManifestEntry>,
+    candidates: Vec<ManifestEntry>,
     mut segment_bytes: G,
+) -> Option<MergePlan>
+where
+    G: FnMut(&SegmentId) -> Option<u64>,
+{
+    if let Some(tp) = twcs_config(manifest) {
+        return select_twcs_inputs(manifest, opts, tp, candidates, &mut segment_bytes);
+    }
+    select_unbucketed_inputs(manifest, opts, candidates, &mut segment_bytes)
+}
+
+/// Time-window compaction strategy (#709): groups inputs by `max_ms / window_ms`
+/// and NEVER merges across time-window boundaries. Sealed past windows compact
+/// down to 1 segment (respecting `max_merged_segment_bytes`) and are then left
+/// untouched; the newest (open) window compacts under the normal tiered/full
+/// policy.
+fn select_twcs_inputs<G>(
+    manifest: &Manifest,
+    opts: &CompactOptions,
+    tp: &kosha_core::TimePartitionConfig,
+    candidates: Vec<ManifestEntry>,
+    segment_bytes: &mut G,
+) -> Option<MergePlan>
+where
+    G: FnMut(&SegmentId) -> Option<u64>,
+{
+    let mut by_bucket: std::collections::BTreeMap<Option<i64>, Vec<ManifestEntry>> =
+        std::collections::BTreeMap::new();
+    for entry in candidates {
+        by_bucket
+            .entry(segment_time_bucket(&entry, tp))
+            .or_default()
+            .push(entry);
+    }
+    let newest = manifest
+        .segments
+        .iter()
+        .filter_map(|e| segment_time_bucket(e, tp))
+        .max();
+
+    // Priority 1: tombstone-heavy segments within their own bucket only.
+    if opts.mode == CompactMode::Tiered {
+        for entries in by_bucket.values() {
+            if entries
+                .iter()
+                .any(|e| over_tombstone_ratio(manifest, &opts.policy, e))
+            {
+                if let Some(plan) =
+                    select_unbucketed_inputs(manifest, opts, entries.clone(), segment_bytes)
+                {
+                    return Some(plan);
+                }
+            }
+        }
+    }
+
+    // Priority 2: sealed past windows (`Some(b) < newest`) with >= 2 segments.
+    // Compact each sealed window down to 1 segment (or ceil(bytes / cap)).
+    let cap = opts.policy.max_merged_segment_bytes;
+    for (&bucket, entries) in &by_bucket {
+        let Some(b) = bucket else {
+            continue;
+        };
+        if Some(b) >= newest || entries.len() < 2 {
+            continue;
+        }
+        let mut sized: Vec<(u64, ManifestEntry)> = entries
+            .iter()
+            .cloned()
+            .map(|e| (segment_bytes(&e.segment_id).unwrap_or(u64::MAX), e))
+            .collect();
+        sized.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.segment_id.0.cmp(&b.1.segment_id.0))
+        });
+        let mut total = 0u64;
+        let mut inputs = Vec::new();
+        for (bytes, entry) in sized {
+            if inputs.len() >= opts.policy.max_segments_per_merge {
+                break;
+            }
+            if cap > 0 && total.saturating_add(bytes) > cap {
+                break;
+            }
+            total = total.saturating_add(bytes);
+            inputs.push(entry);
+        }
+        if inputs.len() >= 2 {
+            return Some(MergePlan { inputs });
+        }
+    }
+
+    // Priority 3: active (newest) open window, strictly within its own bucket.
+    if let Some(newest_bucket) = newest {
+        if let Some(active) = by_bucket.remove(&Some(newest_bucket)) {
+            if let Some(plan) = select_unbucketed_inputs(manifest, opts, active, segment_bytes) {
+                return Some(plan);
+            }
+        }
+    }
+
+    // Priority 4: untimed segments (`None` bucket) merge only with each other.
+    if let Some(untimed) = by_bucket.remove(&None) {
+        return select_unbucketed_inputs(manifest, opts, untimed, segment_bytes);
+    }
+
+    None
+}
+
+fn select_unbucketed_inputs<G>(
+    manifest: &Manifest,
+    opts: &CompactOptions,
+    mut candidates: Vec<ManifestEntry>,
+    segment_bytes: &mut G,
 ) -> Option<MergePlan>
 where
     G: FnMut(&SegmentId) -> Option<u64>,
@@ -594,6 +759,7 @@ mod tests {
         ManifestEntry {
             segment_id: SegmentId(id.into()),
             doc_count: docs,
+            time_bounds: None,
         }
     }
 
@@ -1118,5 +1284,69 @@ mod tests {
             bad.max_merged_segment_bytes,
             DEFAULT_MAX_MERGED_SEGMENT_BYTES
         );
+    }
+
+    #[test]
+    fn twcs_never_merges_across_time_windows_and_seals_past_windows() {
+        let hour = 3_600_000i64;
+        let base = 1_764_547_200_000i64; // aligned to hour
+        let timed = |id: &str, h: i64, docs: u32| ManifestEntry {
+            segment_id: SegmentId(id.into()),
+            doc_count: docs,
+            time_bounds: Some([base + h * hour, base + h * hour + 60_000]),
+        };
+        let mut m = manifest(vec![
+            timed("h0-a", 0, 100),
+            timed("h0-b", 0, 150),
+            timed("h1-only", 1, 200),
+            timed("h2-a", 2, 100),
+            timed("h2-b", 2, 100),
+        ]);
+        m.schema = Some(kosha_core::NamespaceSchema {
+            time_partition: Some(kosha_core::TimePartitionConfig {
+                field: None,
+                window_secs: 3600,
+                sort_within_segment: true,
+                split_late_events: true,
+                max_windows_per_flush: 8,
+            }),
+            ..Default::default()
+        });
+        let pol = CompactionPolicy::default();
+        // Sealed bucket h0 has 2 segments -> needs compaction.
+        assert!(needs_compaction(&m, &pol));
+        let plan = select_merge_inputs(
+            &m,
+            &CompactOptions::tiered(pol.clone()),
+            |_| true,
+            |_| Some(1024),
+        )
+        .expect("should compact sealed bucket h0");
+        assert_eq!(ids(&plan), vec!["h0-a", "h0-b"]);
+
+        // Full compaction also respects window boundaries and never merges h0 with h1 or h2.
+        let full_plan = select_merge_inputs(&m, &CompactOptions::full(), |_| true, |_| Some(1024))
+            .expect("full plan");
+        assert_eq!(ids(&full_plan), vec!["h0-a", "h0-b"]);
+
+        // Once h0 is sealed into 1 segment, h1 has 1 segment, and active h2 has only 2 (< trigger 8),
+        // compaction stops touching sealed windows.
+        let mut sealed = manifest(vec![
+            timed("h0-sealed", 0, 250),
+            timed("h1-only", 1, 200),
+            timed("h2-a", 2, 100),
+            timed("h2-b", 2, 100),
+        ]);
+        sealed.schema = m.schema.clone();
+        assert!(!needs_compaction(&sealed, &pol));
+        // Even if forced, tiered only merges inside active window h2, never touching h0/h1.
+        let active_plan = select_merge_inputs(
+            &sealed,
+            &CompactOptions::tiered(pol),
+            |_| true,
+            |_| Some(1024),
+        )
+        .expect("active bucket plan");
+        assert_eq!(ids(&active_plan), vec!["h2-a", "h2-b"]);
     }
 }

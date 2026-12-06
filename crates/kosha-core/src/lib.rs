@@ -24,12 +24,14 @@ pub use histogram::{
 pub mod docset;
 pub mod nested;
 pub mod painless;
+pub mod pattern;
 pub mod sharding;
 pub mod split;
 pub mod tenancy;
 pub use analysis::{
     AnalysisConfig, AnalyzerSpec, DynamicMappingMode, EmbeddingSpec, FieldSchema, NamespaceSchema,
-    Pinning, SegmentAnalysis, TokenFilterSpec, TokenizerKind, MAX_PINNED_REPLICAS,
+    Pinning, RetentionPolicy, SegmentAnalysis, TimePartitionConfig, TokenFilterSpec, TokenizerKind,
+    MAX_PINNED_REPLICAS,
 };
 pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
@@ -542,6 +544,48 @@ pub trait ControlStore: Send + Sync {
         Err(KoshaError::ControlPlane(
             "this control store holds no exports".into(),
         ))
+    }
+
+    // ── Namespace aliases (#707) ──────────────────────────────────────────
+
+    /// All aliases for `tenant` as `alias_name -> sorted tenant-relative
+    /// namespace names`.
+    fn list_aliases(
+        &self,
+        _tenant: &str,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>, KoshaError> {
+        Ok(std::collections::BTreeMap::new())
+    }
+
+    /// Map `alias` to `namespace` (both tenant-relative) within `tenant`.
+    /// Idempotent if the mapping already exists.
+    fn add_alias(
+        &mut self,
+        _tenant: &str,
+        _alias: &str,
+        _namespace: &str,
+    ) -> Result<(), KoshaError> {
+        Ok(())
+    }
+
+    /// Remove the mapping `(alias, namespace)` within `tenant`. Returns `true`
+    /// if a mapping was removed.
+    fn remove_alias(
+        &mut self,
+        _tenant: &str,
+        _alias: &str,
+        _namespace: &str,
+    ) -> Result<bool, KoshaError> {
+        Ok(false)
+    }
+
+    /// Remove every alias pointing to `namespace` within `tenant`.
+    fn remove_aliases_for_namespace(
+        &mut self,
+        _tenant: &str,
+        _namespace: &str,
+    ) -> Result<(), KoshaError> {
+        Ok(())
     }
 }
 
@@ -2649,6 +2693,21 @@ pub enum Aggregation {
     Percentiles {
         percentiles: AggPercentiles,
     },
+    /// Summary statistics (`count`, `min`, `max`, `avg`, `sum`) (#706).
+    Stats {
+        stats: AggMetric,
+    },
+    /// Extended summary statistics (includes `sum_of_squares`, `variance`,
+    /// `std_deviation`, and `std_deviation_bounds`) (#706).
+    ExtendedStats {
+        extended_stats: AggExtendedStats,
+    },
+    /// Multi-bucket aggregation where each bucket corresponds to a filter (#706).
+    Filters {
+        filters: AggFilters,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        aggs: Option<std::collections::HashMap<String, Aggregation>>,
+    },
     /// Fixed-width numeric buckets (issue #219).
     Histogram {
         histogram: AggHistogram,
@@ -2700,6 +2759,8 @@ pub enum MetricKind {
     Avg,
     ValueCount,
     Percentiles,
+    Stats,
+    ExtendedStats,
 }
 
 impl MetricKind {
@@ -2712,16 +2773,46 @@ impl MetricKind {
             MetricKind::Avg => "avg",
             MetricKind::ValueCount => "value_count",
             MetricKind::Percentiles => "percentiles",
+            MetricKind::Stats => "stats",
+            MetricKind::ExtendedStats => "extended_stats",
         }
     }
 }
 
 /// Body of a metric aggregation (`min`, `max`, `sum`, `avg`,
-/// `value_count`).
+/// `value_count`, `stats`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AggMetric {
     pub field: String,
+}
+
+/// Body of an `extended_stats` aggregation (#706).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggExtendedStats {
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigma: Option<f64>,
+}
+
+/// Filters map or list inside a `filters` bucket aggregation (#706).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AggFiltersSpec {
+    Keyed(std::collections::BTreeMap<String, FilterClause>),
+    Anonymous(Vec<FilterClause>),
+}
+
+/// Body of a `filters` bucket aggregation (#706).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggFilters {
+    pub filters: AggFiltersSpec,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_bucket: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_bucket_key: Option<String>,
 }
 
 /// Body of a `percentiles` aggregation.
@@ -2801,8 +2892,11 @@ fn reject_unsupported_percentiles_options(body: &serde_json::Value) -> Result<()
     Ok(())
 }
 
+/// Maximum nesting depth of bucket sub-aggregations (#706).
+pub const MAX_AGG_DEPTH: usize = 4;
+
 /// Aggregation type keys `Aggregation` accepts, as reported in parse errors.
-const AGGREGATION_KEYS: [&str; 13] = [
+const AGGREGATION_KEYS: [&str; 16] = [
     "terms",
     "nested",
     "reverse_nested",
@@ -2810,12 +2904,15 @@ const AGGREGATION_KEYS: [&str; 13] = [
     "composite",
     "histogram",
     "date_histogram",
+    "filters",
     "min",
     "max",
     "sum",
     "avg",
     "value_count",
     "percentiles",
+    "stats",
+    "extended_stats",
 ];
 
 impl Aggregation {
@@ -2832,8 +2929,25 @@ impl Aggregation {
             Aggregation::Percentiles { percentiles } => {
                 Some((MetricKind::Percentiles, &percentiles.field))
             }
+            Aggregation::Stats { stats } => Some((MetricKind::Stats, &stats.field)),
+            Aggregation::ExtendedStats { extended_stats } => {
+                Some((MetricKind::ExtendedStats, &extended_stats.field))
+            }
             _ => None,
         }
+    }
+
+    /// Whether this aggregation produces buckets and can sit under another
+    /// bucket aggregation (#706).
+    pub fn is_bucket(&self) -> bool {
+        matches!(
+            self,
+            Aggregation::Terms { .. }
+                | Aggregation::Histogram { .. }
+                | Aggregation::DateHistogram { .. }
+                | Aggregation::Filters { .. }
+                | Aggregation::Composite { .. }
+        )
     }
 
     /// The type key this aggregation is written under.
@@ -2844,6 +2958,7 @@ impl Aggregation {
             Aggregation::Composite { .. } => "composite",
             Aggregation::Histogram { .. } => "histogram",
             Aggregation::DateHistogram { .. } => "date_histogram",
+            Aggregation::Filters { .. } => "filters",
             Aggregation::Nested { .. } => "nested",
             Aggregation::ReverseNested { .. } => "reverse_nested",
             other => other.metric().map(|(kind, _)| kind.name()).unwrap_or(""),
@@ -2857,30 +2972,36 @@ impl Aggregation {
             | Aggregation::Composite { aggs, .. }
             | Aggregation::Histogram { aggs, .. }
             | Aggregation::DateHistogram { aggs, .. }
+            | Aggregation::Filters { aggs, .. }
             | Aggregation::Nested { aggs, .. } => aggs.as_ref(),
             _ => None,
         }
     }
 
-    /// Checks the parser enforces, repeated for values built in code: only
-    /// metric aggregations may be nested, and only under a bucket
-    /// aggregation.
+    /// Checks the parser enforces, repeated for values built in code.
     pub fn validate(&self, name: &str) -> Result<(), String> {
-        self.validate_in(name, false)
+        self.validate_in(name, false, 1)
     }
 
-    /// Whether `sub` may sit directly under this aggregation: anything
-    /// under `nested`; a metric, `cardinality` or (inside a `nested`)
-    /// `reverse_nested` under a bucket aggregation.
+    /// Whether `sub` may sit directly under this aggregation (#706): anything
+    /// under `nested`; metrics, `cardinality`, nested bucket aggs (`terms`,
+    /// `histogram`, `date_histogram`, `filters`, `composite`) up to
+    /// [`MAX_AGG_DEPTH`], or (inside `nested`) `reverse_nested`.
     fn allows_sub(&self, sub: &Aggregation, in_nested: bool) -> bool {
         matches!(self, Aggregation::Nested { .. })
             || sub.metric().is_some()
+            || sub.is_bucket()
             || matches!(sub, Aggregation::Cardinality { .. })
             || (in_nested && matches!(sub, Aggregation::ReverseNested { .. }))
     }
 
-    fn validate_in(&self, name: &str, in_nested: bool) -> Result<(), String> {
+    fn validate_in(&self, name: &str, in_nested: bool, depth: usize) -> Result<(), String> {
         let in_agg = |e: String| format!("in aggregation `{name}`: {e}");
+        if depth > MAX_AGG_DEPTH {
+            return Err(in_agg(format!(
+                "aggregation nesting depth exceeds maximum of {MAX_AGG_DEPTH}"
+            )));
+        }
         if matches!(self, Aggregation::ReverseNested { .. }) && !in_nested {
             return Err(format!(
                 "`reverse_nested` aggregation `{name}` can only be used inside a `nested` \
@@ -2899,6 +3020,15 @@ impl Aggregation {
                 date_histogram.validate().map_err(in_agg)?
             }
             Aggregation::Percentiles { percentiles } => percentiles.validate().map_err(in_agg)?,
+            Aggregation::ExtendedStats { extended_stats } => {
+                if let Some(sigma) = extended_stats.sigma {
+                    if !sigma.is_finite() || sigma < 0.0 {
+                        return Err(in_agg(
+                            "`sigma` must be a non-negative finite number".into(),
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
         if let Some(subs) = self.sub_aggregations() {
@@ -2906,7 +3036,7 @@ impl Aggregation {
                 if !self.allows_sub(sub, in_nested) {
                     return Err(nested_bucket_error(name, sub_name, sub.type_name()));
                 }
-                sub.validate_in(sub_name, in_nested)?;
+                sub.validate_in(sub_name, in_nested, depth + 1)?;
             }
         }
         Ok(())
@@ -2914,11 +3044,12 @@ impl Aggregation {
 }
 
 /// Aggregation types that produce buckets and so may carry `aggs`.
-const BUCKET_AGGREGATION_KEYS: [&str; 5] = [
+const BUCKET_AGGREGATION_KEYS: [&str; 6] = [
     "terms",
     "composite",
     "histogram",
     "date_histogram",
+    "filters",
     "nested",
 ];
 
@@ -2947,22 +3078,13 @@ fn reject_unsupported_histogram_options(
             "in `histogram` aggregation: `time_zone` applies only to `date_histogram`".into(),
         );
     }
-    if kind == "date_histogram" && obj.contains_key("interval") {
-        return Err(
-            "in `date_histogram` aggregation: `interval` is deprecated in Elasticsearch and not \
-             accepted; use `fixed_interval` (e.g. \"1h\", \"7d\")"
-                .into(),
-        );
-    }
     Ok(())
 }
 
 fn nested_bucket_error(parent: &str, name: &str, kind: &str) -> String {
     format!(
-        "sub-aggregation `{name}` of `{parent}` is a `{kind}` aggregation; only metric \
-         aggregations (min, max, sum, avg, value_count, percentiles, cardinality), and \
-         `reverse_nested` inside a `nested` aggregation, can be nested under a bucket \
-         aggregation; any aggregation can be nested under `nested`"
+        "sub-aggregation `{name}` of `{parent}` is a `{kind}` aggregation, which cannot be \
+         nested directly under `{parent}`"
     )
 }
 
@@ -3043,6 +3165,7 @@ impl<'de> Deserialize<'de> for Aggregation {
                 for (name, sub) in &map {
                     let allowed = key == "nested"
                         || sub.metric().is_some()
+                        || sub.is_bucket()
                         || matches!(
                             sub,
                             Aggregation::Cardinality { .. } | Aggregation::ReverseNested { .. }
@@ -3119,6 +3242,24 @@ impl<'de> Deserialize<'de> for Aggregation {
                     .map_err(|e| D::Error::custom(format!("in `percentiles` aggregation: {e}")))?;
                 Ok(Aggregation::Percentiles { percentiles })
             }
+            "stats" => Ok(Aggregation::Stats {
+                stats: body(&key, inner)?,
+            }),
+            "extended_stats" => {
+                let extended_stats: AggExtendedStats = body(&key, inner)?;
+                if let Some(sigma) = extended_stats.sigma {
+                    if !sigma.is_finite() || sigma < 0.0 {
+                        return Err(D::Error::custom(
+                            "in `extended_stats` aggregation: `sigma` must be a non-negative finite number",
+                        ));
+                    }
+                }
+                Ok(Aggregation::ExtendedStats { extended_stats })
+            }
+            "filters" => Ok(Aggregation::Filters {
+                filters: body(&key, inner)?,
+                aggs: subs,
+            }),
             "histogram" => {
                 reject_unsupported_histogram_options(&key, &inner).map_err(D::Error::custom)?;
                 let histogram: AggHistogram = body(&key, inner)?;
@@ -3143,15 +3284,12 @@ impl<'de> Deserialize<'de> for Aggregation {
             }
             other => {
                 let hint = match other {
-                    "stats"
-                    | "extended_stats"
-                    | "percentile_ranks"
+                    "percentile_ranks"
                     | "auto_date_histogram"
                     | "variable_width_histogram"
                     | "range"
                     | "top_hits"
-                    | "filter"
-                    | "filters" => " (not supported yet)",
+                    | "filter" => " (not supported yet)",
                     "count" => " — use `value_count`, or `total_hits` for the number of matches",
                     "average" | "mean" => " — did you mean `avg`?",
                     "minimum" => " — did you mean `min`?",
@@ -3172,6 +3310,16 @@ pub struct AggTerms {
     pub field: String,
     #[serde(default = "default_agg_size")]
     pub size: usize,
+    /// Minimum document count for a bucket to be returned (#706).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_doc_count: Option<usize>,
+    /// Bucket key for documents missing the field (#706).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    /// Sort order override, e.g. `{"_count": "asc"}`, `{"_key": "desc"}`, or
+    /// `{"avg_latency": "desc"}` (#706).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<serde_json::Value>,
 }
 fn default_agg_size() -> usize {
     10
@@ -3694,6 +3842,20 @@ pub struct Footer {
     /// with `KOSHA_DOC_STORE_COMPRESSION=none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_store_compression: Option<DocStoreCompression>,
+    /// Chronological epoch-millisecond bounds for the namespace's designated
+    /// time field (default `@timestamp`), recorded for both row-format and
+    /// columnar segments (#702) so time-range pruning works even before
+    /// columnar filters are enabled and populates `ManifestEntry::time_bounds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_bounds: Option<SegmentTimeBounds>,
+}
+
+/// Per-segment chronological bounds for one time field (#702).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentTimeBounds {
+    pub field: String,
+    pub min_ms: i64,
+    pub max_ms: i64,
 }
 
 /// `Footer::doc_store_compression` (research #388).
@@ -3764,6 +3926,14 @@ pub struct FilterColumnStats {
     /// `min`/`max` do not describe.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub non_finite: bool,
+    /// Chronological epoch-millisecond bounds when every non-empty value in a
+    /// string column parsed as an ISO-8601/RFC 3339 date (#702). Enables exact
+    /// chronological range pruning across mixed timezone offsets, variable
+    /// fractional-second precision, and numeric `epoch_millis` bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_epoch_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_epoch_ms: Option<i64>,
 }
 
 /// Longest string min/max kept in [`FilterColumnStats`].
@@ -4403,6 +4573,11 @@ pub fn footer_may_match(filter: &FilterClause, footer: &Footer) -> bool {
     if columns.is_some_and(|columns| has_numeric_pattern(filter, columns)) {
         return true;
     }
+    if let Some(tb) = footer.time_bounds.as_ref() {
+        if !manifest_entry_may_match_range(filter, &tb.field, [tb.min_ms, tb.max_ms]) {
+            return false;
+        }
+    }
     segment_filter_may_match(filter, footer.filter_blooms.as_ref(), columns)
 }
 
@@ -4411,8 +4586,14 @@ pub fn footer_may_match(filter: &FilterClause, footer: &Footer) -> bool {
 /// elements, or a row-format one whose `filters.bin` would reject a
 /// numeric `prefix`/`glob`, must still be opened so a delete neither
 /// misses documents nor commits past a 400. Row-format segments (no
-/// `filter_columns`) are never pruned.
+/// `filter_columns`) are pruned only when `Footer::time_bounds` rules out a
+/// pure time-range filter (with no pattern clauses).
 pub fn footer_stats_may_match(filter: &FilterClause, footer: &Footer) -> bool {
+    if let Some(tb) = footer.time_bounds.as_ref() {
+        if !manifest_entry_may_match_range(filter, &tb.field, [tb.min_ms, tb.max_ms]) {
+            return false;
+        }
+    }
     let Some(columns) = footer.filter_columns.as_deref() else {
         return true;
     };
@@ -4614,7 +4795,210 @@ fn float_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool 
         || parse(&bound.lt).is_some_and(|b| min >= b))
 }
 
+/// Apply a namespace's [`RetentionPolicy`] cutoff to `query` at search time
+/// (#708) so documents inside segments straddling `now_ms - max_age` are
+/// immediately filtered out even before the whole segment expires and is
+/// dropped from the manifest.
+///
+/// Returns `true` when a retention filter was injected (meaning any straddling
+/// or untimed segment exists that could contain expired documents).
+pub fn apply_retention_cutoff(query: &mut SearchQuery, manifest: &Manifest, now_ms: i64) -> bool {
+    let Some(policy) = manifest.schema.as_ref().and_then(|s| s.retention.as_ref()) else {
+        return false;
+    };
+    let cutoff_ms = policy.cutoff_epoch_ms(now_ms);
+    let field = policy
+        .effective_field(manifest.effective_time_field())
+        .to_string();
+    // Skip injecting a cutoff filter if every segment is provably newer than cutoff.
+    let needs_cutoff = manifest
+        .segments
+        .iter()
+        .any(|entry| match entry.time_bounds {
+            Some([min_ms, _]) if field == manifest.effective_time_field() => min_ms < cutoff_ms,
+            _ => true,
+        });
+    if !needs_cutoff {
+        return false;
+    }
+    let cutoff_iso = datetime::format_epoch_millis(cutoff_ms);
+    let cutoff_clause = FilterClause::Range {
+        range: HashMap::from([(
+            field,
+            RangeBound {
+                gte: Some(cutoff_iso),
+                gt: None,
+                lte: None,
+                lt: None,
+            },
+        )]),
+    };
+    query.filter = Some(match query.filter.take() {
+        None => cutoff_clause.clone(),
+        Some(existing) => FilterClause::Bool {
+            bool: BoolFilter {
+                must: vec![existing, cutoff_clause.clone()],
+                must_not: Vec::new(),
+                should: Vec::new(),
+                minimum_should_match: 0,
+            },
+        },
+    });
+    if query.is_pure_knn() {
+        if let Some(knn) = query.knn.as_mut() {
+            knn.filter = Some(match knn.filter.take() {
+                None => cutoff_clause,
+                Some(existing) => FilterClause::Bool {
+                    bool: BoolFilter {
+                        must: vec![existing, cutoff_clause],
+                        must_not: Vec::new(),
+                        should: Vec::new(),
+                        minimum_should_match: 0,
+                    },
+                },
+            });
+        }
+    }
+    true
+}
+
+/// Extract the chronological epoch-millisecond timestamp for `time_field` from
+/// a document's fields (used by time-window flush splitting, intra-segment
+/// timestamp sorting, and streaming k-way compaction merge, #709).
+pub fn extract_doc_epoch_ms(fields: &[Field], time_field: &str) -> Option<i64> {
+    fields.iter().find_map(|field| {
+        if field.name != time_field {
+            return None;
+        }
+        match field.field_type {
+            FieldType::Integer => field.value.trim().parse::<i64>().ok(),
+            FieldType::Date | FieldType::Keyword | FieldType::Text => {
+                datetime::parse_epoch_millis(&field.value)
+                    .or_else(|| field.value.trim().parse::<i64>().ok())
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Parse a range bound string as epoch milliseconds: accepts ISO-8601 / RFC
+/// 3339 timestamps (via [`datetime::parse_epoch_millis`]) or a signed integer
+/// epoch-ms literal (as Grafana sends with `format: "epoch_millis"`).
+fn parse_bound_epoch_ms(raw: &str) -> Option<i64> {
+    datetime::parse_epoch_millis(raw).or_else(|| raw.trim().parse::<i64>().ok())
+}
+
+/// Chronological range overlap check against `[min_ms, max_ms]`.
+/// Bounds that do not parse as ISO-8601 or epoch-ms are ignored (never
+/// false-pruning).
+pub fn epoch_ms_range_may_match(min_ms: i64, max_ms: i64, bound: &RangeBound) -> bool {
+    let mut lo = i64::MIN;
+    let mut hi = i64::MAX;
+    if let Some(b) = bound.gte.as_deref().and_then(parse_bound_epoch_ms) {
+        lo = lo.max(b);
+    }
+    if let Some(b) = bound.gt.as_deref().and_then(parse_bound_epoch_ms) {
+        match b.checked_add(1) {
+            Some(b) => lo = lo.max(b),
+            None => return false,
+        }
+    }
+    if let Some(b) = bound.lte.as_deref().and_then(parse_bound_epoch_ms) {
+        hi = hi.min(b);
+    }
+    if let Some(b) = bound.lt.as_deref().and_then(parse_bound_epoch_ms) {
+        match b.checked_sub(1) {
+            Some(b) => hi = hi.min(b),
+            None => return false,
+        }
+    }
+    lo <= hi && max_ms >= lo && min_ms <= hi
+}
+
+fn contains_pattern_clause(filter: &FilterClause) -> bool {
+    match filter {
+        FilterClause::Prefix { .. } | FilterClause::Glob { .. } | FilterClause::Regex { .. } => {
+            true
+        }
+        FilterClause::Bool { bool: b } => b
+            .must
+            .iter()
+            .chain(&b.must_not)
+            .chain(&b.should)
+            .any(contains_pattern_clause),
+        _ => false,
+    }
+}
+
+/// Pre-footer range pruning against a segment's manifest-level `[min_ms, max_ms]`
+/// bounds on `time_field` (#702). Returns `false` only when `filter` proves
+/// that no document inside `[min_ms, max_ms]` can match. Conservative when
+/// `filter` contains a pattern clause (`prefix`/`glob`/`regex`) so numeric
+/// pattern HTTP 400 validation is never masked.
+pub fn manifest_entry_may_match_range(
+    filter: &FilterClause,
+    time_field: &str,
+    bounds: [i64; 2],
+) -> bool {
+    if contains_pattern_clause(filter) {
+        return true;
+    }
+    manifest_range_may_match_inner(filter, time_field, bounds)
+}
+
+fn manifest_range_may_match_inner(
+    filter: &FilterClause,
+    time_field: &str,
+    bounds: [i64; 2],
+) -> bool {
+    match filter {
+        FilterClause::Range { range } => {
+            if range.is_empty() {
+                return true;
+            }
+            // Fields inside a single Range map are OR'd by the evaluator.
+            range.iter().any(|(field, bound)| {
+                if field == time_field || base_field_name(field) == time_field {
+                    epoch_ms_range_may_match(bounds[0], bounds[1], bound)
+                } else {
+                    true
+                }
+            })
+        }
+        FilterClause::Bool { bool: b } => {
+            for child in &b.must {
+                if !manifest_range_may_match_inner(child, time_field, bounds) {
+                    return false;
+                }
+            }
+            if !b.should.is_empty() && b.minimum_should_match > 0 {
+                let matching = b
+                    .should
+                    .iter()
+                    .filter(|c| manifest_range_may_match_inner(c, time_field, bounds))
+                    .count();
+                if matching < b.minimum_should_match {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
 fn string_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool {
+    // Chronological date pruning when every value in the column parsed as a
+    // date and every supplied range bound parses as a date or epoch-ms (#702).
+    if let (Some(min_ms), Some(max_ms)) = (stats.min_epoch_ms, stats.max_epoch_ms) {
+        let all_bounds_chrono = [&bound.gte, &bound.gt, &bound.lte, &bound.lt]
+            .into_iter()
+            .flatten()
+            .all(|s| parse_bound_epoch_ms(s).is_some());
+        if all_bounds_chrono {
+            return epoch_ms_range_may_match(min_ms, max_ms, bound);
+        }
+    }
     let (Some(FilterStatValue::String(min)), Some(FilterStatValue::String(max))) =
         (&stats.min, &stats.max)
     else {
@@ -4650,6 +5034,37 @@ fn string_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool
 pub struct ManifestEntry {
     pub segment_id: SegmentId,
     pub doc_count: u32,
+    /// Compact persisted `[min_epoch_ms, max_epoch_ms]` for the namespace's
+    /// designated time field (`Manifest::effective_time_field`, #702).
+    /// Omitted on non-time-series segments (0 B); ~34 B/seg when populated.
+    #[serde(default, rename = "tb", skip_serializing_if = "Option::is_none")]
+    pub time_bounds: Option<[i64; 2]>,
+}
+
+impl ManifestEntry {
+    pub fn new(segment_id: SegmentId, doc_count: u32) -> Self {
+        Self {
+            segment_id,
+            doc_count,
+            time_bounds: None,
+        }
+    }
+
+    /// Build a manifest entry from a freshly finalized segment footer,
+    /// carrying `[min_ms, max_ms]` when the footer recorded bounds for
+    /// `time_field`.
+    pub fn from_footer(footer: &Footer, time_field: &str) -> Self {
+        let time_bounds = footer
+            .time_bounds
+            .as_ref()
+            .filter(|tb| tb.field == time_field)
+            .map(|tb| [tb.min_ms, tb.max_ms]);
+        Self {
+            segment_id: footer.segment_id.clone(),
+            doc_count: footer.doc_count,
+            time_bounds,
+        }
+    }
 }
 /// Highest `Manifest::min_reader_version` this binary understands (sharding v2
 /// P1-6). Any manifest whose `min_reader_version` exceeds this constant is
@@ -4928,6 +5343,18 @@ impl Manifest {
             shard_manifest_versions: Default::default(),
             tombstone_bitmaps: Default::default(),
         }
+    }
+
+    /// Designated timestamp field tracked in [`ManifestEntry::time_bounds`] (#702).
+    pub fn effective_time_field(&self) -> &str {
+        self.schema
+            .as_ref()
+            .map_or(analysis::DEFAULT_TIME_FIELD, |s| s.effective_time_field())
+    }
+
+    /// True if any segment in this manifest carries persisted `time_bounds`.
+    pub fn has_time_bounds(&self) -> bool {
+        self.segments.iter().any(|e| e.time_bounds.is_some())
     }
 
     /// Verify that this binary supports reading `self.min_reader_version`.
@@ -6424,6 +6851,21 @@ impl SearchQuery {
             })
     }
 
+    /// Whether a manifest entry's persisted `time_bounds` allows this query's
+    /// range filters to match, without opening or fetching `footer.json` (#702).
+    pub fn manifest_entry_may_match_range(&self, time_field: &str, entry: &ManifestEntry) -> bool {
+        let Some(bounds) = entry.time_bounds else {
+            return true;
+        };
+        self.filters_may_match(|filter| manifest_entry_may_match_range(filter, time_field, bounds))
+    }
+
+    /// True when `entry` is definitely ruled out by its manifest `time_bounds`
+    /// before fetching or reading `footer.json` (#702).
+    pub fn manifest_entry_pruned_by_range(&self, time_field: &str, entry: &ManifestEntry) -> bool {
+        !self.manifest_entry_may_match_range(time_field, entry)
+    }
+
     fn filters_may_match(&self, may_match: impl Fn(&FilterClause) -> bool) -> bool {
         if let Some(ref filter) = self.filter {
             if !may_match(filter) {
@@ -6520,14 +6962,8 @@ impl SearchQuery {
                 }
             }
         }
-        // Metric aggregations, and metric sub-aggregations under a bucket
-        // aggregation, read their fields from the filter columns too.
-        let subs = self
-            .aggs
-            .values()
-            .filter_map(Aggregation::sub_aggregations)
-            .flat_map(|subs| subs.values());
-        for agg in self.aggs.values().chain(subs) {
+        // Walk aggregations and arbitrarily nested sub-aggregations recursively (#706).
+        fn collect_agg_fields(agg: &Aggregation, add: &mut impl FnMut(&str)) {
             match agg {
                 Aggregation::Terms { terms, .. } => add(&terms.field),
                 Aggregation::Cardinality { cardinality } => add(&cardinality.field),
@@ -6540,12 +6976,24 @@ impl SearchQuery {
                 }
                 Aggregation::Histogram { histogram, .. } => add(&histogram.field),
                 Aggregation::DateHistogram { date_histogram, .. } => add(&date_histogram.field),
-                // The containers the elements are read from; the
-                // sub-aggregations read the elements, not columns.
+                Aggregation::Filters { filters, .. } => match &filters.filters {
+                    AggFiltersSpec::Keyed(map) => {
+                        for clause in map.values() {
+                            clause.for_each_field(add);
+                        }
+                    }
+                    AggFiltersSpec::Anonymous(list) => {
+                        for clause in list {
+                            clause.for_each_field(add);
+                        }
+                    }
+                },
                 Aggregation::Nested { nested, .. } => {
                     for (container, _) in nested::container_splits(&nested.path) {
                         add(container);
                     }
+                    // Nested sub-aggs read elements inside the container, not top-level columns.
+                    return;
                 }
                 _ => {
                     if let Some((_, field)) = agg.metric() {
@@ -6553,6 +7001,14 @@ impl SearchQuery {
                     }
                 }
             }
+            if let Some(subs) = agg.sub_aggregations() {
+                for sub in subs.values() {
+                    collect_agg_fields(sub, add);
+                }
+            }
+        }
+        for agg in self.aggs.values() {
+            collect_agg_fields(agg, &mut add);
         }
         out
     }
@@ -7690,6 +8146,7 @@ mod tests {
             vector_fields: None,
             multi_vectors: Vec::new(),
             doc_store_compression: None,
+            time_bounds: None,
         }
     }
 
@@ -7701,6 +8158,7 @@ mod tests {
                 .map(|id| ManifestEntry {
                     segment_id: SegmentId(id.to_string()),
                     doc_count: 1_000,
+                    time_bounds: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -7785,6 +8243,79 @@ mod tests {
             "~{} B per segment row, want < 100",
             bytes / 1_500
         );
+    }
+
+    /// Persisted `time_bounds` on 1,500 segments still stays slim (< 200 KB, < 100 B/seg).
+    #[test]
+    fn fifteen_hundred_segment_manifest_with_time_bounds_stays_slim() {
+        let ids: Vec<String> = (0..1_500).map(|i| format!("logs-{i:06x}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut m = manifest_with(&refs);
+        for (i, entry) in m.segments.iter_mut().enumerate() {
+            let start = 1_764_547_200_000i64 + (i as i64) * 3_600_000;
+            entry.time_bounds = Some([start, start + 3_599_999]);
+        }
+        let bytes = serde_json::to_vec(&m).unwrap().len();
+        assert!(bytes < 200 * 1024, "manifest row is {bytes} bytes");
+        assert!(
+            bytes / 1_500 < 100,
+            "~{} B per segment row with time_bounds, want < 100",
+            bytes / 1_500
+        );
+    }
+
+    #[test]
+    fn chronological_date_and_manifest_time_bounds_pruning() {
+        let day1_start = datetime::parse_epoch_millis("2026-12-01T00:00:00Z").unwrap();
+        let day1_end = datetime::parse_epoch_millis("2026-12-01T23:59:59.999Z").unwrap();
+        let bounds = [day1_start, day1_end];
+
+        // Mixed timezone offset: 2026-12-01T20:00:00-08:00 == 2026-12-02T04:00:00Z (after day 1).
+        let after_offset: FilterClause = serde_json::from_value(serde_json::json!({
+            "range": {"@timestamp": {"gte": "2026-12-01T20:00:00-08:00"}}
+        }))
+        .unwrap();
+        assert!(!manifest_entry_may_match_range(
+            &after_offset,
+            "@timestamp",
+            bounds
+        ));
+
+        // Grafana epoch_millis integer bounds inside day 1 match; outside day 1 prune.
+        let inside_epoch: FilterClause = serde_json::from_value(serde_json::json!({
+            "range": {"@timestamp": {"gte": (day1_start + 1000).to_string(), "lte": day1_end.to_string()}}
+        }))
+        .unwrap();
+        assert!(manifest_entry_may_match_range(
+            &inside_epoch,
+            "@timestamp",
+            bounds
+        ));
+        let before_epoch: FilterClause = serde_json::from_value(serde_json::json!({
+            "range": {"@timestamp": {"lt": day1_start.to_string()}}
+        }))
+        .unwrap();
+        assert!(!manifest_entry_may_match_range(
+            &before_epoch,
+            "@timestamp",
+            bounds
+        ));
+
+        // String column stats with min_epoch_ms/max_epoch_ms also prune chronologically.
+        let stats = FilterColumnStats {
+            values: 10,
+            docs: 10,
+            distinct: 10,
+            min: Some(FilterStatValue::String("2026-12-01T00:00:00Z".into())),
+            max: Some(FilterStatValue::String("2026-12-01T23:59:59Z".into())),
+            non_finite: false,
+            min_epoch_ms: Some(day1_start),
+            max_epoch_ms: Some(day1_end),
+        };
+        let bound: RangeBound =
+            serde_json::from_value(serde_json::json!({"gte": "2026-12-01T20:00:00-08:00"}))
+                .unwrap();
+        assert!(!string_range_may_match(&stats, &bound));
     }
 
     /// Manifests written before #241 inline footers; they must still load,
@@ -7936,6 +8467,8 @@ mod tests {
             min: Some(min),
             max: Some(max),
             non_finite: false,
+            min_epoch_ms: None,
+            max_epoch_ms: None,
         }
     }
 
@@ -8629,6 +9162,9 @@ mod aggregation_parsing {
             terms: AggTerms {
                 field: "c".into(),
                 size: 10,
+                min_doc_count: None,
+                missing: None,
+                order: None,
             },
             aggs: Some(
                 [(
@@ -8662,8 +9198,8 @@ mod aggregation_parsing {
     fn unknown_or_misspelled_types_are_rejected_with_the_valid_list() {
         for (json, needle) in [
             (
-                r#"{"stats":{"field":"price"}}"#,
-                "unknown aggregation type `stats`",
+                r#"{"percentile_ranks":{"field":"price","values":[50]}}"#,
+                "unknown aggregation type `percentile_ranks`",
             ),
             (r#"{"average":{"field":"price"}}"#, "did you mean `avg`"),
             (
@@ -8708,11 +9244,15 @@ mod aggregation_parsing {
     }
 
     #[test]
-    fn nested_bucket_aggregations_and_misplaced_aggs_are_rejected() {
-        let err = parse(r#"{"terms":{"field":"a"},"aggs":{"inner":{"terms":{"field":"b"}}}}"#)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("only metric aggregations"), "{err}");
+    fn nested_bucket_aggregations_parse_and_misplaced_aggs_are_rejected() {
+        // Nested bucket sub-aggregations (`date_histogram` -> `terms`, etc.) are supported (#706).
+        let nested =
+            parse(r#"{"date_histogram":{"field":"@timestamp","interval":"1m"},"aggs":{"by_level":{"terms":{"field":"level"}}}}"#)
+                .unwrap();
+        assert!(nested.validate("over_time").is_ok());
+        assert!(parse(r#"{"stats":{"field":"latency"}}"#).is_ok());
+        assert!(parse(r#"{"extended_stats":{"field":"latency","sigma":3}}"#).is_ok());
+        assert!(parse(r#"{"filters":{"filters":{"errs":{"term":{"level":"ERROR"}}}}}"#).is_ok());
         let err = parse(r#"{"min":{"field":"a"},"aggs":{"x":{"max":{"field":"b"}}}}"#)
             .unwrap_err()
             .to_string();
@@ -8728,28 +9268,32 @@ mod aggregation_parsing {
     }
 
     #[test]
-    fn search_query_validate_rejects_nested_buckets_built_in_code() {
+    fn search_query_validate_rejects_excessive_bucket_nesting_depth() {
         let mut query: SearchQuery = serde_json::from_str(r#"{"query_text":""}"#).unwrap();
-        query.aggs.insert(
-            "outer".into(),
-            Aggregation::Terms {
-                terms: AggTerms {
-                    field: "a".into(),
-                    size: 10,
-                },
-                aggs: Some(HashMap::from([(
-                    "inner".into(),
-                    Aggregation::Terms {
-                        terms: AggTerms {
-                            field: "b".into(),
-                            size: 10,
-                        },
-                        aggs: None,
-                    },
-                )])),
+        let make_terms = |field: &str, child: Option<Aggregation>| Aggregation::Terms {
+            terms: AggTerms {
+                field: field.into(),
+                size: 10,
+                min_doc_count: None,
+                missing: None,
+                order: None,
             },
+            aggs: child.map(|c| HashMap::from([("sub".into(), c)])),
+        };
+        // Depth 5 exceeds MAX_AGG_DEPTH (4).
+        let deep = make_terms(
+            "l1",
+            Some(make_terms(
+                "l2",
+                Some(make_terms(
+                    "l3",
+                    Some(make_terms("l4", Some(make_terms("l5", None)))),
+                )),
+            )),
         );
-        assert!(query.validate().is_err());
+        query.aggs.insert("outer".into(), deep);
+        let err = query.validate().unwrap_err().to_string();
+        assert!(err.contains("nesting depth"), "{err}");
     }
 
     #[test]
@@ -8779,12 +9323,16 @@ mod aggregation_parsing {
         .unwrap();
         assert_eq!(agg.type_name(), "date_histogram");
         assert!(agg.sub_aggregations().unwrap().contains_key("total"));
-        let err = parse(
+        let nested = parse(
             r#"{"histogram":{"field":"b","interval":1},"aggs":{"x":{"histogram":{"field":"b","interval":1}}}}"#,
         )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("only metric aggregations"), "{err}");
+        .unwrap();
+        assert_eq!(nested.type_name(), "histogram");
+        assert!(nested.sub_aggregations().unwrap().contains_key("x"));
+        let err = parse(r#"{"sum":{"field":"b"},"aggs":{"x":{"sum":{"field":"b"}}}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bucket aggregations"), "{err}");
     }
 
     #[test]
@@ -8856,8 +9404,8 @@ mod aggregation_parsing {
                 "needs `fixed_interval`",
             ),
             (
-                r#"{"date_histogram":{"field":"t","interval":"1h"}}"#,
-                "use `fixed_interval`",
+                r#"{"date_histogram":{"field":"t","interval":"1 banana"}}"#,
+                "invalid `fixed_interval` \"1 banana\"",
             ),
             (
                 r#"{"date_histogram":{"field":"t","fixed_interval":"1h","time_zone":"Europe/Atlantis"}}"#,

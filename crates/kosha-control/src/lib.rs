@@ -5,7 +5,7 @@
 //! In-memory (`Controller`) is the default; Postgres (`PgStore`) is used in
 //! production via the `postgres` feature and a `DATABASE_URL` env var.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use kosha_core::deletion::{
@@ -91,6 +91,9 @@ pub struct Controller {
     deletions: deletion::DeletionLog,
     /// Export jobs (#347), the in-memory twin of `kosha.exports`.
     exports: export::ExportLog,
+    /// Tenant-scoped namespace aliases (#707), the in-memory twin of
+    /// `kosha.namespace_aliases`: `(tenant, alias) -> {tenant-relative ns}`.
+    aliases: HashMap<(String, String), BTreeSet<String>>,
 }
 
 /// One namespace's writer lease.
@@ -116,6 +119,7 @@ impl Controller {
             ingest_members: HashMap::new(),
             deletions: deletion::DeletionLog::default(),
             exports: export::ExportLog::default(),
+            aliases: HashMap::new(),
         }
     }
 
@@ -142,6 +146,50 @@ impl Controller {
         }
     }
 
+    pub fn list_aliases(&self, tenant: &str) -> BTreeMap<String, Vec<String>> {
+        let mut out = BTreeMap::new();
+        for ((t, alias), targets) in &self.aliases {
+            if t == tenant && !targets.is_empty() {
+                out.insert(alias.clone(), targets.iter().cloned().collect());
+            }
+        }
+        out
+    }
+
+    pub fn add_alias(&mut self, tenant: &str, alias: &str, namespace: &str) {
+        self.aliases
+            .entry((tenant.to_string(), alias.to_string()))
+            .or_default()
+            .insert(namespace.to_string());
+    }
+
+    pub fn remove_alias(&mut self, tenant: &str, alias: &str, namespace: &str) -> bool {
+        let key = (tenant.to_string(), alias.to_string());
+        let removed = self
+            .aliases
+            .get_mut(&key)
+            .is_some_and(|targets| targets.remove(namespace));
+        if self.aliases.get(&key).is_some_and(BTreeSet::is_empty) {
+            self.aliases.remove(&key);
+        }
+        removed
+    }
+
+    pub fn remove_aliases_for_namespace(&mut self, tenant: &str, namespace: &str) {
+        let mut empty_keys = Vec::new();
+        for ((t, alias), targets) in &mut self.aliases {
+            if t == tenant {
+                targets.remove(namespace);
+                if targets.is_empty() {
+                    empty_keys.push((t.clone(), alias.clone()));
+                }
+            }
+        }
+        for key in empty_keys {
+            self.aliases.remove(&key);
+        }
+    }
+
     /// Delete a namespace, keeping its retired version. See
     /// [`ControlStore::delete_namespace`].
     pub fn delete_namespace(
@@ -153,6 +201,9 @@ impl Controller {
             return Err(KoshaError::NamespaceNotFound(id.clone()));
         };
         self.namespaces.remove(at);
+        if let Some((tenant, ns)) = id.0.split_once('/') {
+            self.remove_aliases_for_namespace(tenant, ns);
+        }
         let manifest = self
             .manifests
             .remove(id)
@@ -669,6 +720,29 @@ impl ControlStore for Controller {
     fn delete_exports(&mut self, export_ids: &[String]) -> Result<u64, KoshaError> {
         Ok(self.exports.delete(export_ids))
     }
+    fn list_aliases(&self, tenant: &str) -> Result<BTreeMap<String, Vec<String>>, KoshaError> {
+        Ok(self.list_aliases(tenant))
+    }
+    fn add_alias(&mut self, tenant: &str, alias: &str, namespace: &str) -> Result<(), KoshaError> {
+        self.add_alias(tenant, alias, namespace);
+        Ok(())
+    }
+    fn remove_alias(
+        &mut self,
+        tenant: &str,
+        alias: &str,
+        namespace: &str,
+    ) -> Result<bool, KoshaError> {
+        Ok(self.remove_alias(tenant, alias, namespace))
+    }
+    fn remove_aliases_for_namespace(
+        &mut self,
+        tenant: &str,
+        namespace: &str,
+    ) -> Result<(), KoshaError> {
+        self.remove_aliases_for_namespace(tenant, namespace);
+        Ok(())
+    }
     fn acquire_writer_lease(
         &mut self,
         id: &NamespaceId,
@@ -752,6 +826,7 @@ mod tests {
         manifest.segments.push(ManifestEntry {
             segment_id: kosha_core::SegmentId(segment.into()),
             doc_count: 1,
+            time_bounds: None,
         });
         manifest
     }
@@ -1150,6 +1225,7 @@ mod tests {
                 segments: vec![ManifestEntry {
                     segment_id: kosha_core::SegmentId("tenant_idx-000000".into()),
                     doc_count: 7,
+                    time_bounds: None,
                 }],
                 segment_footers: Default::default(),
                 footer_crc32: Default::default(),
@@ -1209,6 +1285,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: kosha_core::SegmentId("seg-001".into()),
                 doc_count: 10,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),

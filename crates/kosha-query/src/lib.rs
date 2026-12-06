@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
+mod hll;
 mod quantile;
 pub mod rerank;
 /// Offline head/tail analysis (research #387); not on the query path.
@@ -1549,6 +1550,24 @@ pub fn namespace_stats_terms<'a>(
 ) -> Option<Vec<String>> {
     (uses_namespace_stats(query) && query.fuzzy.is_none())
         .then(|| QueryAnalysis::new(query).union_terms(analyses))
+}
+
+/// Whether a lexical query that prunes segments by time/column range skips
+/// hydrating and opening those pruned segments purely for namespace-wide BM25
+/// `df` statistics (#702). Enabled by default so a time-bounded log search
+/// (e.g. `query_text: "error"` + last-15m `@timestamp` range) touches only the
+/// segments overlapping the window. Set `KOSHA_RANGE_PRUNE_SKIPS_BM25_STATS=0`
+/// to restore cross-history `df` over range-pruned segments.
+pub fn range_prune_skips_bm25_stats() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("KOSHA_RANGE_PRUNE_SKIPS_BM25_STATS")
+                .ok()
+                .as_deref(),
+            Some("0" | "false" | "FALSE" | "off" | "OFF")
+        )
+    })
 }
 
 /// Whether `query` scores with namespace-level BM25 statistics; see
@@ -7095,6 +7114,18 @@ impl Searcher {
         let mut manifest_footer = manifest.segment_footer_arc(&entry.segment_id);
         let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
 
+        // Pre-footer pruning on persisted manifest time bounds (#702): skips
+        // both `footer.json` reads and segment opens when the query's time
+        // range does not overlap this segment's window.
+        if query.has_prunable_filter()
+            && query.manifest_entry_pruned_by_range(manifest.effective_time_field(), entry)
+        {
+            open_stats
+                .segments_pruned_by_range
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+
         // Prune via footer blooms before opening inverted/filters/vectors.
         // A pruned segment needs nothing local: a query node never
         // hydrates it.
@@ -9503,8 +9534,37 @@ impl Searcher {
             &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
     ) -> Result<SearchResult, KoshaError> {
-        self.search_inner(namespace, manifest, query, tombstones, None, None, None)
-            .map(|(result, _stats)| result)
+        self.search_inner(
+            namespace, manifest, query, tombstones, None, None, None, None,
+        )
+        .map(|(result, _stats)| result)
+    }
+
+    /// Like [`Searcher::search`], returning raw unfinalized [`AggregationState`]
+    /// partials alongside the page hits so cross-namespace searches (#707) can
+    /// merge sketches (DDSketch percentiles, HLL++ cardinality), histograms,
+    /// stats, and nested buckets losslessly before finalizing once.
+    pub fn search_partial(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<
+            &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
+        >,
+    ) -> Result<(SearchResult, HashMap<String, AggregationState>), KoshaError> {
+        let mut aggs = HashMap::new();
+        let (result, _stats) = self.search_inner(
+            namespace,
+            manifest,
+            query,
+            tombstones,
+            None,
+            None,
+            None,
+            Some(&mut aggs),
+        )?;
+        Ok((result, aggs))
     }
 
     /// Like [`Searcher::search`], additionally returning per-phase timings
@@ -9519,7 +9579,9 @@ impl Searcher {
             &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
-        self.search_inner(namespace, manifest, query, tombstones, None, None, None)
+        self.search_inner(
+            namespace, manifest, query, tombstones, None, None, None, None,
+        )
     }
 
     /// Like [`Searcher::search_with_stats`], but with an optional callback
@@ -9545,7 +9607,9 @@ impl Searcher {
         >,
         hydrator: DocStoreHydrator<'_>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
-        self.search_inner(namespace, manifest, query, tombstones, hydrator, None, None)
+        self.search_inner(
+            namespace, manifest, query, tombstones, hydrator, None, None, None,
+        )
     }
 
     /// [`Searcher::search_with_doc_store_hydrator`] plus `vector_fetch`,
@@ -9603,6 +9667,7 @@ impl Searcher {
             hydrator,
             vector_fetch,
             pruned,
+            None,
         )
     }
 
@@ -9623,8 +9688,9 @@ impl Searcher {
         let first = query.first_stage_query().ok_or_else(|| {
             KoshaError::InvalidQuery("search_reranked needs a request with rerank".into())
         })?;
-        let (result, _) =
-            self.search_inner(namespace, manifest, &first, tombstones, None, None, None)?;
+        let (result, _) = self.search_inner(
+            namespace, manifest, &first, tombstones, None, None, None, None,
+        )?;
         Ok(rerank::apply(query, result, provider))
     }
 
@@ -9640,6 +9706,7 @@ impl Searcher {
         doc_store_hydrator: DocStoreHydrator<'_>,
         vector_fetch: Option<VectorSpanFetch<'_>>,
         pruned: Option<&KnnPrunedSegments>,
+        out_aggs: Option<&mut HashMap<String, AggregationState>>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
         // Out-of-range BM25 parameters are a client error, not something
         // to clamp: every entry point funnels through here.
@@ -9715,7 +9782,7 @@ impl Searcher {
                 },
                 None => &[query_reads_vector_columns(query)],
             };
-            let mut permit = self.admit_search(namespace, manifest, load_modes, pruned)?;
+            let mut permit = self.admit_search(namespace, manifest, query, load_modes, pruned)?;
             permit.deadline = self.search_deadline.map(|limit| (t_admit, limit));
             Some(permit)
         };
@@ -9731,6 +9798,7 @@ impl Searcher {
             None,
             permit.as_ref(),
             pruned,
+            out_aggs,
         )?;
         stats.admit_wall_ms = admit_wall_ms;
         let started = Instant::now();
@@ -9743,16 +9811,30 @@ impl Searcher {
         &self,
         namespace: &NamespaceId,
         manifest: &Manifest,
+        query: &SearchQuery,
         load_modes: &[bool],
         pruned: Option<&KnnPrunedSegments>,
     ) -> Result<AdmissionPermit, KoshaError> {
         self.segment_cache.enforce_budget();
+        let time_field = manifest.effective_time_field();
+        let has_prunable_filter = query.has_prunable_filter();
         // Reserve for the union of reader cache keys so fusion never
         // waits on a permit held by one of its own retrievers.
         let estimate = manifest
             .segments
             .iter()
             .filter(|entry| pruned.is_none_or(|pruned| !pruned.contains(&entry.segment_id)))
+            .filter(|entry| {
+                if !has_prunable_filter {
+                    return true;
+                }
+                if query.manifest_entry_pruned_by_range(time_field, entry) {
+                    return false;
+                }
+                manifest
+                    .segment_footer(&entry.segment_id)
+                    .is_none_or(|footer| !query.segment_pruned_by_range(footer))
+            })
             .map(|entry| {
                 let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
                 if !seg_dir.exists() {
@@ -9792,6 +9874,7 @@ impl Searcher {
         fused_shortlist: Option<ShortlistHydrationLimit>,
         permit: Option<&AdmissionPermit>,
         pruned: Option<&KnnPrunedSegments>,
+        out_aggs: Option<&mut HashMap<String, AggregationState>>,
     ) -> Result<(Vec<HitCandidate>, SearchResult, SearchPhaseStats), KoshaError> {
         if let Some(subqueries) = query.rrf_subqueries() {
             let rrf = query
@@ -9821,6 +9904,7 @@ impl Searcher {
                     vector_fetch,
                     Some(shortlist_limit),
                     permit,
+                    None,
                     None,
                 )?;
                 let weight = rrf.weights.as_ref().map_or(1.0, |weights| weights[i]);
@@ -10123,28 +10207,41 @@ impl Searcher {
         // Opens done by the `df` pass, kept apart so a segment it opens cold
         // and the scoring pass then finds cached is reported once, as cold.
         let stats_open_stats = OpenStatsCollector::default();
-        let corpus: Option<Arc<CorpusStats>> = match uses_namespace_stats(query) {
-            false => {
-                phase_stats.bm25_stats = Bm25StatsUsed::Segment;
-                None
-            }
-            true => {
-                let corpus = self.namespace_corpus_stats(
-                    namespace,
-                    manifest,
-                    query,
-                    &query_analysis,
-                    permit,
-                    &stats_open_stats,
-                );
-                phase_stats.bm25_stats = if corpus.is_some() {
-                    Bm25StatsUsed::Namespace
-                } else {
-                    Bm25StatsUsed::SegmentFallback
-                };
-                corpus
-            }
-        };
+        // When a range filter prunes historical segments (e.g. a 15m log query
+        // with full-text `match` over 30 days of segments), avoid opening every
+        // pruned segment solely for namespace-wide BM25 `df` (#702).
+        let time_field = manifest.effective_time_field();
+        let any_range_pruned = query.has_prunable_filter()
+            && manifest.segments.iter().any(|entry| {
+                query.manifest_entry_pruned_by_range(time_field, entry)
+                    || manifest
+                        .segment_footer(&entry.segment_id)
+                        .is_some_and(|footer| query.segment_pruned_by_range(footer))
+            });
+        let skip_ns_stats_for_range = any_range_pruned && range_prune_skips_bm25_stats();
+        let corpus: Option<Arc<CorpusStats>> =
+            match uses_namespace_stats(query) && !skip_ns_stats_for_range {
+                false => {
+                    phase_stats.bm25_stats = Bm25StatsUsed::Segment;
+                    None
+                }
+                true => {
+                    let corpus = self.namespace_corpus_stats(
+                        namespace,
+                        manifest,
+                        query,
+                        &query_analysis,
+                        permit,
+                        &stats_open_stats,
+                    );
+                    phase_stats.bm25_stats = if corpus.is_some() {
+                        Bm25StatsUsed::Namespace
+                    } else {
+                        Bm25StatsUsed::SegmentFallback
+                    };
+                    corpus
+                }
+            };
         phase_stats.bm25_stats_ms = t_stats.elapsed().as_secs_f64() * 1e3;
 
         let t_score = Instant::now();
@@ -10472,7 +10569,12 @@ impl Searcher {
             }
         }
 
-        let merged_aggs = finish_aggregations(query, all_aggs)?;
+        let merged_aggs = if let Some(slot) = out_aggs {
+            *slot = all_aggs;
+            None
+        } else {
+            finish_aggregations(query, all_aggs)?
+        };
         phase_stats.materialize_wall_ms = t_materialize.elapsed().as_secs_f64() * 1e3;
         candidates.truncate(to);
         candidates.drain(..from);
@@ -12392,20 +12494,27 @@ impl FilterKeys {
 /// hold different numbers of values, so `avg` divides only in
 /// [`finish_aggregations`].
 #[derive(Default)]
-struct AggregationState {
-    /// Bucket aggregations (`terms`, `composite`) and `cardinality`.
+pub struct AggregationState {
+    /// Bucket aggregations (`terms`, `composite`, `filters`).
     buckets: std::collections::BTreeMap<Vec<String>, usize>,
-    /// Metric aggregations (`min`, `max`, `sum`, `avg`, `value_count`).
+    /// Bounded-memory exact/HLL++ state for top-level `cardinality` (#706).
+    cardinality: Option<hll::CardinalityState>,
+    /// Metric aggregations (`min`, `max`, `sum`, `avg`, `value_count`, `stats`, `extended_stats`).
     metric: MetricPartial,
     /// Metric sub-aggregations of a bucket aggregation: bucket key →
     /// sub-aggregation name → partial.
     sub: std::collections::BTreeMap<Vec<String>, HashMap<String, MetricPartial>>,
+    /// Nested bucket sub-aggregations (`terms`, `histogram`, `date_histogram`,
+    /// `filters`, `composite`) under `terms` / `composite` / `filters` (#706).
+    sub_aggs: std::collections::BTreeMap<Vec<String>, HashMap<String, AggregationState>>,
     /// `histogram` / `date_histogram`: bucket index (see
     /// `kosha_core::histogram`) → documents in the bucket.
     histogram: std::collections::BTreeMap<i64, usize>,
     /// Metric sub-aggregations of a histogram: bucket index → name →
     /// partial.
     histogram_sub: std::collections::BTreeMap<i64, HashMap<String, MetricPartial>>,
+    /// Nested bucket sub-aggregations under `histogram` / `date_histogram` (#706).
+    histogram_sub_aggs: std::collections::BTreeMap<i64, HashMap<String, AggregationState>>,
     /// The bucketing the indices above were computed with, so a merge can
     /// check that every segment bucketed alike.
     histogram_params: Option<HistogramParams>,
@@ -12420,15 +12529,27 @@ struct NestedPartial {
 }
 
 impl AggregationState {
-    fn merge(&mut self, other: Self) {
+    pub fn merge(&mut self, other: Self) {
         for (key, count) in other.buckets {
             *self.buckets.entry(key).or_default() += count;
+        }
+        if let Some(theirs) = other.cardinality {
+            match &mut self.cardinality {
+                Some(mine) => mine.merge(&theirs),
+                None => self.cardinality = Some(theirs),
+            }
         }
         self.metric.merge(&other.metric);
         for (key, subs) in other.sub {
             let mine = self.sub.entry(key).or_default();
             for (name, partial) in subs {
                 mine.entry(name).or_default().merge(&partial);
+            }
+        }
+        for (key, subs) in other.sub_aggs {
+            let mine = self.sub_aggs.entry(key).or_default();
+            for (name, st) in subs {
+                mine.entry(name).or_default().merge(st);
             }
         }
         // Histogram bucket indices only mean the same bucket when every
@@ -12450,6 +12571,12 @@ impl AggregationState {
             let mine = self.histogram_sub.entry(index).or_default();
             for (name, partial) in subs {
                 mine.entry(name).or_default().merge(&partial);
+            }
+        }
+        for (index, subs) in other.histogram_sub_aggs {
+            let mine = self.histogram_sub_aggs.entry(index).or_default();
+            for (name, st) in subs {
+                mine.entry(name).or_default().merge(st);
             }
         }
         if let Some(theirs) = other.nested {
@@ -12633,10 +12760,11 @@ fn finish_histogram(
             "doc_count".into(),
             state.histogram.get(&index).copied().unwrap_or(0).into(),
         );
-        bucket.extend(render_sub_aggregations(
+        bucket.extend(render_sub_aggregations_full(
             agg,
             state.histogram_sub.get(&index),
-        ));
+            state.histogram_sub_aggs.get(&index),
+        )?);
         buckets.push((sort_key, serde_json::Value::Object(bucket)));
     }
     // Keys follow indices except across a DST fall-back, where the second
@@ -12649,10 +12777,11 @@ fn finish_histogram(
 /// Mergeable partial of a metric over some set of values.
 #[derive(Debug, Clone)]
 struct MetricPartial {
-    /// Values seen: numeric values for `min`/`max`/`sum`/`avg`, values of
-    /// any type for `value_count`.
+    /// Values seen: numeric values for `min`/`max`/`sum`/`avg`/`stats`/`extended_stats`,
+    /// values of any type for `value_count`.
     count: u64,
     sum: f64,
+    sum_of_squares: f64,
     min: f64,
     max: f64,
     /// How many of the `count` values were dates (epoch milliseconds
@@ -12662,7 +12791,9 @@ struct MetricPartial {
     /// The values themselves, kept only for `percentiles` (see
     /// [`MetricPartial::observe`]); `None` for every other metric.
     quantiles: Option<Box<quantile::QuantileState>>,
-    /// The distinct values, kept only for a `cardinality` sub-aggregation.
+    /// Exact/HLL++ distinct counter for `cardinality` sub-aggregations (#706).
+    cardinality: Option<hll::CardinalityState>,
+    /// The distinct root docs kept for `reverse_nested`.
     distinct: Option<std::collections::BTreeSet<String>>,
 }
 
@@ -12671,10 +12802,12 @@ impl Default for MetricPartial {
         Self {
             count: 0,
             sum: 0.0,
+            sum_of_squares: 0.0,
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
             dates: 0,
             quantiles: None,
+            cardinality: None,
             distinct: None,
         }
     }
@@ -12704,6 +12837,7 @@ impl MetricPartial {
             MetricSample::Number(v, is_date) => {
                 self.count += 1;
                 self.sum += v;
+                self.sum_of_squares += v * v;
                 self.min = self.min.min(v);
                 self.max = self.max.max(v);
                 self.dates += u64::from(is_date);
@@ -12715,6 +12849,7 @@ impl MetricPartial {
     fn merge(&mut self, other: &Self) {
         self.count += other.count;
         self.sum += other.sum;
+        self.sum_of_squares += other.sum_of_squares;
         self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
         self.dates += other.dates;
@@ -12722,6 +12857,12 @@ impl MetricPartial {
             self.quantiles
                 .get_or_insert_with(Default::default)
                 .merge(theirs);
+        }
+        if let Some(theirs) = &other.cardinality {
+            match &mut self.cardinality {
+                Some(mine) => mine.merge(theirs),
+                None => self.cardinality = Some(theirs.clone()),
+            }
         }
         if let Some(theirs) = &other.distinct {
             self.distinct
@@ -12774,12 +12915,104 @@ impl MetricPartial {
         }
     }
 
+    /// Render `stats` (`count`, `min`, `max`, `avg`, `sum`, #706).
+    fn render_stats(&self) -> serde_json::Value {
+        if self.count == 0 {
+            return serde_json::json!({
+                "count": 0,
+                "min": null,
+                "max": null,
+                "avg": null,
+                "sum": 0.0,
+            });
+        }
+        serde_json::json!({
+            "count": self.count,
+            "min": self.min,
+            "max": self.max,
+            "avg": self.sum / self.count as f64,
+            "sum": self.sum,
+        })
+    }
+
+    /// Render `extended_stats` (`stats` + `sum_of_squares`, `variance`,
+    /// `std_deviation`, and `std_deviation_bounds`, #706).
+    fn render_extended_stats(&self, sigma: f64) -> serde_json::Value {
+        if self.count == 0 {
+            return serde_json::json!({
+                "count": 0,
+                "min": null,
+                "max": null,
+                "avg": null,
+                "sum": 0.0,
+                "sum_of_squares": null,
+                "variance": null,
+                "variance_population": null,
+                "variance_sampling": null,
+                "std_deviation": null,
+                "std_deviation_population": null,
+                "std_deviation_sampling": null,
+                "std_deviation_bounds": {
+                    "upper": null,
+                    "lower": null,
+                    "upper_population": null,
+                    "lower_population": null,
+                    "upper_sampling": null,
+                    "lower_sampling": null,
+                }
+            });
+        }
+        let n = self.count as f64;
+        let mean = self.sum / n;
+        let var_pop = ((self.sum_of_squares / n) - mean * mean).max(0.0);
+        let std_pop = var_pop.sqrt();
+        let var_sample = if self.count > 1 {
+            Some(((self.sum_of_squares - self.sum * self.sum / n) / (n - 1.0)).max(0.0))
+        } else {
+            None
+        };
+        let std_sample = var_sample.map(f64::sqrt);
+        let upper_pop = mean + sigma * std_pop;
+        let lower_pop = mean - sigma * std_pop;
+        let upper_sample = std_sample.map(|s| mean + sigma * s);
+        let lower_sample = std_sample.map(|s| mean - sigma * s);
+        serde_json::json!({
+            "count": self.count,
+            "min": self.min,
+            "max": self.max,
+            "avg": mean,
+            "sum": self.sum,
+            "sum_of_squares": self.sum_of_squares,
+            "variance": var_pop,
+            "variance_population": var_pop,
+            "variance_sampling": var_sample,
+            "std_deviation": std_pop,
+            "std_deviation_population": std_pop,
+            "std_deviation_sampling": std_sample,
+            "std_deviation_bounds": {
+                "upper": upper_pop,
+                "lower": lower_pop,
+                "upper_population": upper_pop,
+                "lower_population": lower_pop,
+                "upper_sampling": upper_sample,
+                "lower_sampling": lower_sample,
+            }
+        })
+    }
+
     /// The result of metric aggregation `agg` over this partial.
     fn render_for(&self, agg: &Aggregation) -> Option<serde_json::Value> {
         match agg {
             Aggregation::Percentiles { percentiles } => Some(self.render_percentiles(percentiles)),
+            Aggregation::Stats { .. } => Some(self.render_stats()),
+            Aggregation::ExtendedStats { extended_stats } => {
+                Some(self.render_extended_stats(extended_stats.sigma.unwrap_or(2.0)))
+            }
             Aggregation::Cardinality { .. } => Some(serde_json::json!({
-                "value": self.distinct.as_ref().map_or(0, |d| d.len())
+                "value": self
+                    .cardinality
+                    .as_ref()
+                    .map_or_else(|| self.distinct.as_ref().map_or(0, |d| d.len()), |c| c.count())
             })),
             Aggregation::ReverseNested { .. } => Some(serde_json::json!({
                 "doc_count": self.distinct.as_ref().map_or(0, |d| d.len())
@@ -12795,8 +13028,8 @@ impl MetricPartial {
         let value = match kind {
             MetricKind::ValueCount => return serde_json::json!({ "value": self.count }),
             MetricKind::Sum => Some(self.sum),
-            // `percentiles` has its own shape: see `render_percentiles`.
-            MetricKind::Percentiles => None,
+            // `percentiles`/`stats`/`extended_stats` have their own shapes.
+            MetricKind::Percentiles | MetricKind::Stats | MetricKind::ExtendedStats => None,
             _ if self.count == 0 => None,
             MetricKind::Min => Some(self.min),
             MetricKind::Max => Some(self.max),
@@ -12857,8 +13090,11 @@ fn aggregation_sources(agg: &Aggregation) -> Vec<(String, String)> {
         | Aggregation::Avg { .. }
         | Aggregation::ValueCount { .. }
         | Aggregation::Percentiles { .. }
+        | Aggregation::Stats { .. }
+        | Aggregation::ExtendedStats { .. }
         | Aggregation::Histogram { .. }
         | Aggregation::DateHistogram { .. }
+        | Aggregation::Filters { .. }
         | Aggregation::Nested { .. }
         | Aggregation::ReverseNested { .. } => Vec::new(),
     }
@@ -13131,6 +13367,23 @@ fn aggregate_matches(
         }
         // Only under `nested`: see `aggregate_nested`.
         Aggregation::ReverseNested { .. } => return Ok(state),
+        Aggregation::Cardinality { cardinality } => {
+            let values = source_values(src, &cardinality.field, wanted)?;
+            let mut card = hll::CardinalityState::with_threshold(cardinality.precision_threshold);
+            let mut seen_ids = vec![false; values.names.len()];
+            for &(_, id) in &values.pairs {
+                let slot = &mut seen_ids[id as usize];
+                if !*slot {
+                    *slot = true;
+                    card.insert(values.names[id as usize].clone());
+                }
+            }
+            state.cardinality = Some(card);
+            return Ok(state);
+        }
+        Aggregation::Filters { filters, .. } => {
+            return aggregate_filters(src, wanted, agg, filters, roots);
+        }
         _ => {}
     }
     if let Some((kind, field)) = agg.metric() {
@@ -13141,10 +13394,10 @@ fn aggregate_matches(
     }
     match (HistogramParams::of(agg), agg) {
         (Some(Ok((params, _))), Aggregation::Histogram { histogram, .. }) => {
-            return aggregate_histogram(src, wanted, agg, params, &histogram.field)
+            return aggregate_histogram(src, wanted, agg, params, &histogram.field, roots)
         }
         (Some(Ok((params, _))), Aggregation::DateHistogram { date_histogram, .. }) => {
-            return aggregate_histogram(src, wanted, agg, params, &date_histogram.field)
+            return aggregate_histogram(src, wanted, agg, params, &date_histogram.field, roots)
         }
         // Invalid parameters: reported by `finish_histogram`.
         (Some(_), _) => return Ok(state),
@@ -13161,8 +13414,23 @@ fn aggregate_matches(
     // Per-candidate partials of each metric sub-aggregation (indexed like
     // `wanted`), folded into every bucket the document lands in below.
     let subs = metric_sub_partials(src, wanted, agg)?;
-    if let ([only], true) = (values.as_mut_slice(), subs.is_empty()) {
-        // One source (`terms`, `cardinality`, a one-source `composite`):
+    let bucket_subs: Vec<(&String, &Aggregation)> = agg
+        .sub_aggregations()
+        .into_iter()
+        .flatten()
+        .filter(|(_, sub)| sub.is_bucket())
+        .collect();
+    let missing_key = match agg {
+        Aggregation::Terms { terms, .. } => terms.missing.as_deref(),
+        _ => None,
+    };
+    if let ([only], true, true, None) = (
+        values.as_mut_slice(),
+        subs.is_empty(),
+        bucket_subs.is_empty(),
+        missing_key,
+    ) {
+        // One source (`terms`, a one-source `composite`) with no sub-aggs or missing key:
         // count per key id, and make each key's text once.
         let mut counts = vec![0usize; only.names.len()];
         for (_, id) in &only.pairs {
@@ -13177,14 +13445,20 @@ fn aggregate_matches(
         return Ok(state);
     }
     let by_doc: Vec<Vec<&[(u32, u32)]>> = values.iter().map(|v| v.by_doc(wanted.len())).collect();
+    let mut bucket_docs: std::collections::BTreeMap<Vec<String>, Vec<u32>> =
+        std::collections::BTreeMap::new();
     for wi in 0..wanted.len() {
         // Every combination of the document's values across the sources;
-        // a source with no value leaves the document out.
+        // a source with no value leaves the document out unless `missing` is set.
         let mut keys: Vec<Vec<String>> = vec![Vec::new()];
         for (source, by_doc) in values.iter().zip(&by_doc) {
             let ids = by_doc[wi];
             if ids.is_empty() {
-                keys.clear();
+                if let Some(missing) = missing_key {
+                    keys = vec![vec![missing.to_string()]];
+                } else {
+                    keys.clear();
+                }
                 break;
             }
             keys = keys
@@ -13208,7 +13482,137 @@ fn aggregate_matches(
                     }
                 }
             }
+            if !bucket_subs.is_empty() {
+                bucket_docs.entry(key.clone()).or_default().push(wanted[wi]);
+            }
             *state.buckets.entry(key).or_default() += 1;
+        }
+    }
+    if !bucket_subs.is_empty() {
+        for (key, mut docs) in bucket_docs {
+            docs.sort_unstable();
+            docs.dedup();
+            let entry = state.sub_aggs.entry(key).or_default();
+            for (sub_name, sub_agg) in &bucket_subs {
+                let sub_state = aggregate_matches(src, &docs, sub_agg, roots)?;
+                entry
+                    .entry((*sub_name).clone())
+                    .or_default()
+                    .merge(sub_state);
+            }
+        }
+    }
+    Ok(state)
+}
+
+/// Evaluate a `filters` bucket aggregation (#706) over `wanted`.
+fn aggregate_filters(
+    src: AggSource<'_>,
+    wanted: &[u32],
+    agg: &Aggregation,
+    spec: &kosha_core::AggFilters,
+    roots: Option<&SegmentReader>,
+) -> Result<AggregationState, KoshaError> {
+    let mut state = AggregationState::default();
+    let entries: Vec<(String, &FilterClause)> = match &spec.filters {
+        kosha_core::AggFiltersSpec::Keyed(map) => map.iter().map(|(k, c)| (k.clone(), c)).collect(),
+        kosha_core::AggFiltersSpec::Anonymous(list) => list
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i.to_string(), c))
+            .collect(),
+    };
+    let doc_count = match src {
+        AggSource::Columns(reader) => reader.doc_count(),
+        AggSource::Rows(_) => wanted.last().map_or(0, |&d| d.saturating_add(1)),
+    };
+    let subs = metric_sub_partials(src, wanted, agg)?;
+    let bucket_subs: Vec<(&String, &Aggregation)> = agg
+        .sub_aggregations()
+        .into_iter()
+        .flatten()
+        .filter(|(_, sub)| sub.is_bucket())
+        .collect();
+    let mut matched_any = vec![false; wanted.len()];
+    for (bucket_key, clause) in entries {
+        let doc_set = if let Some(reader) = roots {
+            reader.evaluate_filter(clause)?
+        } else {
+            match src {
+                AggSource::Columns(reader) => reader.evaluate_filter(clause)?,
+                AggSource::Rows(store) => {
+                    kosha_core::check_filter(clause, store).map_err(KoshaError::InvalidQuery)?;
+                    kosha_core::evaluate_filter(clause, store, doc_count)
+                }
+            }
+        };
+        let mut matched_docs = Vec::new();
+        let mut count = 0usize;
+        let key_vec = vec![bucket_key];
+        for (wi, &doc_seq) in wanted.iter().enumerate() {
+            if doc_set.contains(doc_seq) {
+                matched_any[wi] = true;
+                count += 1;
+                if !subs.is_empty() {
+                    let bucket = state.sub.entry(key_vec.clone()).or_default();
+                    for (name, per_doc) in &subs {
+                        let partial = bucket.entry((*name).clone()).or_default();
+                        if let Some(doc_partial) = per_doc.get(&wi) {
+                            partial.merge(doc_partial);
+                        }
+                    }
+                }
+                if !bucket_subs.is_empty() {
+                    matched_docs.push(doc_seq);
+                }
+            }
+        }
+        *state.buckets.entry(key_vec.clone()).or_default() += count;
+        if !bucket_subs.is_empty() && !matched_docs.is_empty() {
+            let entry = state.sub_aggs.entry(key_vec).or_default();
+            for (sub_name, sub_agg) in &bucket_subs {
+                let sub_state = aggregate_matches(src, &matched_docs, sub_agg, roots)?;
+                entry
+                    .entry((*sub_name).clone())
+                    .or_default()
+                    .merge(sub_state);
+            }
+        }
+    }
+    if spec.other_bucket {
+        let other_key = vec![spec
+            .other_bucket_key
+            .clone()
+            .unwrap_or_else(|| "_other_".to_string())];
+        let mut other_docs = Vec::new();
+        let mut count = 0usize;
+        for (wi, &doc_seq) in wanted.iter().enumerate() {
+            if !matched_any[wi] {
+                count += 1;
+                if !subs.is_empty() {
+                    let bucket = state.sub.entry(other_key.clone()).or_default();
+                    for (name, per_doc) in &subs {
+                        let partial = bucket.entry((*name).clone()).or_default();
+                        if let Some(doc_partial) = per_doc.get(&wi) {
+                            partial.merge(doc_partial);
+                        }
+                    }
+                }
+                if !bucket_subs.is_empty() {
+                    other_docs.push(doc_seq);
+                }
+            }
+        }
+        *state.buckets.entry(other_key.clone()).or_default() += count;
+        if !bucket_subs.is_empty() && !other_docs.is_empty() {
+            let entry = state.sub_aggs.entry(other_key).or_default();
+            for (sub_name, sub_agg) in &bucket_subs {
+                let sub_state = aggregate_matches(src, &other_docs, sub_agg, roots)?;
+                entry
+                    .entry((*sub_name).clone())
+                    .or_default()
+                    .merge(sub_state);
+            }
         }
     }
     Ok(state)
@@ -13341,16 +13745,24 @@ fn metric_sub_partials<'a>(
 ) -> Result<SubPartials<'a>, KoshaError> {
     let mut subs = Vec::new();
     for (name, sub) in agg.sub_aggregations().into_iter().flatten() {
-        let distinct = match sub {
-            Aggregation::Cardinality { cardinality } => Some(cardinality.field.as_str()),
-            // The distinct root documents of the bucket's elements.
-            Aggregation::ReverseNested { .. } => Some(NESTED_ROOT),
-            _ => None,
-        };
-        if let Some(field) = distinct {
-            // Exact, like the top-level `cardinality`: the distinct values
-            // per bucket, unioned across documents and segments.
-            let values = source_values(src, field, wanted)?;
+        if let Aggregation::Cardinality { cardinality } = sub {
+            let values = source_values(src, &cardinality.field, wanted)?;
+            let mut per_doc: HashMap<usize, MetricPartial> = HashMap::new();
+            for (wi, id) in &values.pairs {
+                per_doc
+                    .entry(*wi as usize)
+                    .or_default()
+                    .cardinality
+                    .get_or_insert_with(|| {
+                        hll::CardinalityState::with_threshold(cardinality.precision_threshold)
+                    })
+                    .insert(values.names[*id as usize].clone());
+            }
+            subs.push((name, per_doc));
+            continue;
+        }
+        if matches!(sub, Aggregation::ReverseNested { .. }) {
+            let values = source_values(src, NESTED_ROOT, wanted)?;
             let mut per_doc: HashMap<usize, MetricPartial> = HashMap::new();
             for (wi, id) in &values.pairs {
                 per_doc
@@ -13384,6 +13796,7 @@ fn aggregate_histogram(
     agg: &Aggregation,
     params: HistogramParams,
     field: &str,
+    roots: Option<&SegmentReader>,
 ) -> Result<AggregationState, KoshaError> {
     // `(index into wanted, bucket index)` per value.
     let mut hits: Vec<(u32, i64)> = Vec::new();
@@ -13406,10 +13819,18 @@ fn aggregate_histogram(
     }
     sort_dedup(&mut hits);
     let subs = metric_sub_partials(src, wanted, agg)?;
+    let bucket_subs: Vec<(&String, &Aggregation)> = agg
+        .sub_aggregations()
+        .into_iter()
+        .flatten()
+        .filter(|(_, sub)| sub.is_bucket())
+        .collect();
     let mut state = AggregationState {
         histogram_params: Some(params),
         ..Default::default()
     };
+    let mut bucket_docs: std::collections::BTreeMap<i64, Vec<u32>> =
+        std::collections::BTreeMap::new();
     for (wi, index) in hits {
         *state.histogram.entry(index).or_default() += 1;
         if !subs.is_empty() {
@@ -13419,6 +13840,26 @@ fn aggregate_histogram(
                 if let Some(doc_partial) = partials.get(&(wi as usize)) {
                     partial.merge(doc_partial);
                 }
+            }
+        }
+        if !bucket_subs.is_empty() {
+            bucket_docs
+                .entry(index)
+                .or_default()
+                .push(wanted[wi as usize]);
+        }
+    }
+    if !bucket_subs.is_empty() {
+        for (index, mut docs) in bucket_docs {
+            docs.sort_unstable();
+            docs.dedup();
+            let entry = state.histogram_sub_aggs.entry(index).or_default();
+            for (sub_name, sub_agg) in &bucket_subs {
+                let sub_state = aggregate_matches(src, &docs, sub_agg, roots)?;
+                entry
+                    .entry((*sub_name).clone())
+                    .or_default()
+                    .merge(sub_state);
             }
         }
     }
@@ -13747,57 +14188,152 @@ fn build_sort_value_maps_columnar(
     Ok(out)
 }
 
-/// Render a bucket's metric sub-aggregations from their merged partials.
-fn render_sub_aggregations(
+/// Render a bucket's metric AND nested bucket sub-aggregations (#706).
+fn render_sub_aggregations_full(
     agg: &Aggregation,
     partials: Option<&HashMap<String, MetricPartial>>,
-) -> std::collections::BTreeMap<String, serde_json::Value> {
-    agg.sub_aggregations()
-        .into_iter()
-        .flatten()
-        .filter_map(|(name, sub)| {
+    bucket_states: Option<&HashMap<String, AggregationState>>,
+) -> Result<std::collections::BTreeMap<String, serde_json::Value>, KoshaError> {
+    let mut out = std::collections::BTreeMap::new();
+    for (name, sub) in agg.sub_aggregations().into_iter().flatten() {
+        if sub.is_bucket() {
+            let sub_state = bucket_states
+                .and_then(|m| m.get(name))
+                .map(|s| {
+                    // Clone-free via empty default when bucket had 0 docs;
+                    // for populated buckets we render via reference helper.
+                    finish_aggregation_ref(name, sub, s)
+                })
+                .transpose()?;
+            let rendered = match sub_state {
+                Some(v) => v,
+                None => finish_aggregation(name, sub, AggregationState::default())?,
+            };
+            out.insert(name.clone(), rendered);
+        } else {
             let empty = MetricPartial::default();
             let partial = partials.and_then(|p| p.get(name)).unwrap_or(&empty);
-            Some((name.clone(), partial.render_for(sub)?))
-        })
-        .collect()
+            if let Some(v) = partial.render_for(sub) {
+                out.insert(name.clone(), v);
+            }
+        }
+    }
+    Ok(out)
 }
 
-/// The response of aggregation `name` from its merged partial.
-fn finish_aggregation(
+/// Extract the numeric sort value from a rendered sub-aggregation for `terms.order`.
+fn sub_agg_sort_value(bucket: &AggBucket, key: &str) -> Option<f64> {
+    let (agg_name, prop) = key.split_once('.').unwrap_or((key, "value"));
+    let v = bucket.sub_aggregations.get(agg_name)?;
+    v.get(prop).and_then(serde_json::Value::as_f64)
+}
+
+fn sort_terms_buckets(buckets: &mut [AggBucket], order: Option<&serde_json::Value>) {
+    // Parse single-entry order object `{"_count": "asc"}`, `{"_key": "desc"}`,
+    // `{"avg_latency": "desc"}`, or array of them (uses first entry).
+    let spec = order.and_then(|o| match o {
+        serde_json::Value::Object(m) => m.iter().next(),
+        serde_json::Value::Array(a) => a
+            .first()
+            .and_then(|v| v.as_object())
+            .and_then(|m| m.iter().next()),
+        _ => None,
+    });
+    let Some((field, dir)) = spec else {
+        buckets.sort_by(|a, b| {
+            b.doc_count
+                .cmp(&a.doc_count)
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        return;
+    };
+    let desc = dir.as_str().is_none_or(|d| !d.eq_ignore_ascii_case("asc"));
+    buckets.sort_by(|a, b| {
+        let ord = match field.as_str() {
+            "_count" => {
+                let c = a.doc_count.cmp(&b.doc_count);
+                if desc {
+                    c.reverse()
+                } else {
+                    c
+                }
+            }
+            "_key" => {
+                let c = a.key.cmp(&b.key);
+                if desc {
+                    c.reverse()
+                } else {
+                    c
+                }
+            }
+            metric_path => {
+                let va = sub_agg_sort_value(a, metric_path);
+                let vb = sub_agg_sort_value(b, metric_path);
+                match (va, vb) {
+                    (Some(x), Some(y)) => {
+                        let c = x.total_cmp(&y);
+                        if desc {
+                            c.reverse()
+                        } else {
+                            c
+                        }
+                    }
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
+            }
+        };
+        ord.then_with(|| a.key.cmp(&b.key))
+    });
+}
+
+/// Read-only finish helper used for nested bucket sub-aggregations (#706).
+fn finish_aggregation_ref(
     name: &str,
     agg: &Aggregation,
-    state: AggregationState,
+    state: &AggregationState,
 ) -> Result<serde_json::Value, KoshaError> {
     let value = match agg {
         Aggregation::Terms { terms, .. } => {
+            let min_doc = terms.min_doc_count.unwrap_or(1);
             let mut buckets: Vec<AggBucket> = state
                 .buckets
-                .into_iter()
-                .map(|(key, doc_count)| AggBucket {
-                    sub_aggregations: render_sub_aggregations(agg, state.sub.get(&key)),
-                    key: key[0].clone(),
-                    doc_count,
+                .iter()
+                .filter(|(_, &doc_count)| doc_count >= min_doc)
+                .map(|(key, &doc_count)| {
+                    Ok(AggBucket {
+                        sub_aggregations: render_sub_aggregations_full(
+                            agg,
+                            state.sub.get(key),
+                            state.sub_aggs.get(key),
+                        )?,
+                        key: key[0].clone(),
+                        doc_count,
+                    })
                 })
-                .collect();
-            buckets.sort_by(|a, b| {
-                b.doc_count
-                    .cmp(&a.doc_count)
-                    .then_with(|| a.key.cmp(&b.key))
-            });
+                .collect::<Result<Vec<_>, KoshaError>>()?;
+            sort_terms_buckets(&mut buckets, terms.order.as_ref());
             buckets.truncate(terms.size);
             serde_json::to_value(AggBucketResult { buckets }).unwrap()
         }
-        Aggregation::Cardinality { .. } => serde_json::json!({"value": state.buckets.len()}),
+        Aggregation::Cardinality { .. } => serde_json::json!({
+            "value": state.cardinality.as_ref().map_or(0, |c| c.count())
+        }),
         Aggregation::Min { .. }
         | Aggregation::Max { .. }
         | Aggregation::Sum { .. }
         | Aggregation::Avg { .. }
         | Aggregation::ValueCount { .. }
-        | Aggregation::Percentiles { .. } => state.metric.render_for(agg).expect("metric variant"),
-        Aggregation::Histogram { .. } | Aggregation::DateHistogram { .. } => {
-            finish_histogram(name, agg, &state)?
+        | Aggregation::Percentiles { .. }
+        | Aggregation::Stats { .. }
+        | Aggregation::ExtendedStats { .. } => {
+            state.metric.render_for(agg).expect("metric variant")
         }
+        Aggregation::Histogram { .. } | Aggregation::DateHistogram { .. } => {
+            finish_histogram(name, agg, state)?
+        }
+        Aggregation::Filters { filters, .. } => finish_filters(agg, filters, state)?,
         Aggregation::Composite { composite, .. } => {
             let sources = aggregation_sources(agg);
             let after: Option<Vec<String>> = composite.after.as_ref().map(|cursor| {
@@ -13808,32 +14344,38 @@ fn finish_aggregation(
             });
             let buckets: Vec<AggCompositeBucket> = state
                 .buckets
-                .into_iter()
-                .filter(|(key, _)| after.as_ref().is_none_or(|after| key > after))
+                .iter()
+                .filter(|(key, _)| after.as_ref().is_none_or(|after| *key > after))
                 .take(composite.size)
-                .map(|(key, doc_count)| AggCompositeBucket {
-                    sub_aggregations: render_sub_aggregations(agg, state.sub.get(&key)),
-                    key: sources
-                        .iter()
-                        .map(|(name, _)| name.clone())
-                        .zip(key)
-                        .collect(),
-                    doc_count,
+                .map(|(key, &doc_count)| {
+                    Ok(AggCompositeBucket {
+                        sub_aggregations: render_sub_aggregations_full(
+                            agg,
+                            state.sub.get(key),
+                            state.sub_aggs.get(key),
+                        )?,
+                        key: sources
+                            .iter()
+                            .map(|(name, _)| name.clone())
+                            .zip(key.iter().cloned())
+                            .collect(),
+                        doc_count,
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, KoshaError>>()?;
             let after_key = buckets.last().map(|b| b.key.clone());
             serde_json::to_value(AggCompositeResult { buckets, after_key }).unwrap()
         }
         Aggregation::Nested { aggs, .. } => {
-            let mut partial = state.nested.map(|b| *b).unwrap_or_default();
             let mut out = serde_json::Map::new();
-            out.insert("doc_count".into(), serde_json::json!(partial.doc_count));
+            let doc_count = state.nested.as_ref().map_or(0, |n| n.doc_count);
+            out.insert("doc_count".into(), serde_json::json!(doc_count));
             for (sub_name, sub) in aggs.iter().flatten() {
-                let sub_state = partial.subs.remove(sub_name).unwrap_or_default();
-                out.insert(
-                    sub_name.clone(),
-                    finish_aggregation(sub_name, sub, sub_state)?,
-                );
+                let rendered = match state.nested.as_ref().and_then(|n| n.subs.get(sub_name)) {
+                    Some(sub_state) => finish_aggregation_ref(sub_name, sub, sub_state)?,
+                    None => finish_aggregation(sub_name, sub, AggregationState::default())?,
+                };
+                out.insert(sub_name.clone(), rendered);
             }
             serde_json::Value::Object(out)
         }
@@ -13844,7 +14386,97 @@ fn finish_aggregation(
     Ok(value)
 }
 
-fn finish_aggregations(
+fn finish_filters(
+    agg: &Aggregation,
+    spec: &kosha_core::AggFilters,
+    state: &AggregationState,
+) -> Result<serde_json::Value, KoshaError> {
+    match &spec.filters {
+        kosha_core::AggFiltersSpec::Keyed(map) => {
+            let mut buckets = serde_json::Map::new();
+            for key in map.keys() {
+                let kvec = vec![key.clone()];
+                let mut entry = serde_json::Map::new();
+                entry.insert(
+                    "doc_count".into(),
+                    serde_json::json!(state.buckets.get(&kvec).copied().unwrap_or(0)),
+                );
+                entry.extend(render_sub_aggregations_full(
+                    agg,
+                    state.sub.get(&kvec),
+                    state.sub_aggs.get(&kvec),
+                )?);
+                buckets.insert(key.clone(), serde_json::Value::Object(entry));
+            }
+            if spec.other_bucket {
+                let other_key = spec
+                    .other_bucket_key
+                    .clone()
+                    .unwrap_or_else(|| "_other_".to_string());
+                let kvec = vec![other_key.clone()];
+                let mut entry = serde_json::Map::new();
+                entry.insert(
+                    "doc_count".into(),
+                    serde_json::json!(state.buckets.get(&kvec).copied().unwrap_or(0)),
+                );
+                entry.extend(render_sub_aggregations_full(
+                    agg,
+                    state.sub.get(&kvec),
+                    state.sub_aggs.get(&kvec),
+                )?);
+                buckets.insert(other_key, serde_json::Value::Object(entry));
+            }
+            Ok(serde_json::json!({ "buckets": buckets }))
+        }
+        kosha_core::AggFiltersSpec::Anonymous(list) => {
+            let mut buckets = Vec::with_capacity(list.len() + usize::from(spec.other_bucket));
+            for i in 0..list.len() {
+                let kvec = vec![i.to_string()];
+                let mut entry = serde_json::Map::new();
+                entry.insert(
+                    "doc_count".into(),
+                    serde_json::json!(state.buckets.get(&kvec).copied().unwrap_or(0)),
+                );
+                entry.extend(render_sub_aggregations_full(
+                    agg,
+                    state.sub.get(&kvec),
+                    state.sub_aggs.get(&kvec),
+                )?);
+                buckets.push(serde_json::Value::Object(entry));
+            }
+            if spec.other_bucket {
+                let other_key = spec
+                    .other_bucket_key
+                    .clone()
+                    .unwrap_or_else(|| "_other_".to_string());
+                let kvec = vec![other_key];
+                let mut entry = serde_json::Map::new();
+                entry.insert(
+                    "doc_count".into(),
+                    serde_json::json!(state.buckets.get(&kvec).copied().unwrap_or(0)),
+                );
+                entry.extend(render_sub_aggregations_full(
+                    agg,
+                    state.sub.get(&kvec),
+                    state.sub_aggs.get(&kvec),
+                )?);
+                buckets.push(serde_json::Value::Object(entry));
+            }
+            Ok(serde_json::json!({ "buckets": buckets }))
+        }
+    }
+}
+
+/// The response of aggregation `name` from its merged partial.
+fn finish_aggregation(
+    name: &str,
+    agg: &Aggregation,
+    state: AggregationState,
+) -> Result<serde_json::Value, KoshaError> {
+    finish_aggregation_ref(name, agg, &state)
+}
+
+pub fn finish_aggregations(
     query: &SearchQuery,
     mut states: HashMap<String, AggregationState>,
 ) -> Result<Option<AggregationResults>, KoshaError> {
@@ -14309,6 +14941,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: footer.doc_count,
+                time_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -14345,6 +14978,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: footer.doc_count,
+                time_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -14641,6 +15275,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 600,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -14748,6 +15383,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 600,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -14869,6 +15505,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -14965,6 +15602,7 @@ mod tests {
                 .map(|(i, _)| ManifestEntry {
                     segment_id: SegmentId(format!("s{}", i + 1)),
                     doc_count: 8,
+                    time_bounds: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -15213,6 +15851,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: per_seg as u32,
+                time_bounds: None,
             });
         }
         (
@@ -15423,6 +16062,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id,
                 doc_count: footer.doc_count,
+                time_bounds: None,
             });
         }
         let query = serde_json::from_value(serde_json::json!({
@@ -15469,6 +16109,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id,
                 doc_count: 24,
+                time_bounds: None,
             });
         }
         let mut query = mk_query("", 10);
@@ -15820,6 +16461,7 @@ mod tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 40,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -15988,6 +16630,7 @@ mod tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -16779,6 +17422,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -16835,10 +17479,12 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -16914,6 +17560,7 @@ mod tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -17011,10 +17658,12 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -17100,6 +17749,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg.into()),
                 doc_count: count,
+                time_bounds: None,
             });
         }
         (
@@ -17596,6 +18246,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -17656,6 +18307,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -17876,10 +18528,12 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -18008,6 +18662,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             ..Default::default()
         };
@@ -18063,6 +18718,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18141,6 +18797,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18207,6 +18864,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18304,6 +18962,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 40,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18440,6 +19099,7 @@ mod tests {
         entries.push(ManifestEntry {
             segment_id: SegmentId("target".into()),
             doc_count: 2,
+            time_bounds: None,
         });
 
         // Verify the dilution math holds before trusting the rest of the
@@ -18480,6 +19140,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
+                time_bounds: None,
             });
         }
 
@@ -18595,6 +19256,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 300,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -19192,6 +19854,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 300,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -19315,6 +19978,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 300,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -19423,6 +20087,7 @@ mod tests {
         entries.push(ManifestEntry {
             segment_id: SegmentId("target".into()),
             doc_count: 2,
+            time_bounds: None,
         });
 
         const DECOYS: usize = 50;
@@ -19439,6 +20104,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
+                time_bounds: None,
             });
         }
 
@@ -19539,6 +20205,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -19622,6 +20289,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -19713,6 +20381,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 40,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -19843,6 +20512,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -19914,6 +20584,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20004,6 +20675,7 @@ mod tests {
                 .map(|id| ManifestEntry {
                     segment_id: SegmentId(id.into()),
                     doc_count: 1,
+                    time_bounds: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -20159,6 +20831,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 200,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20248,6 +20921,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20305,6 +20979,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20370,6 +21045,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20469,10 +21145,12 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s-match".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s-miss".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -20525,6 +21203,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20591,6 +21270,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20650,6 +21330,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20701,6 +21382,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: count,
+                time_bounds: None,
             });
         }
         manifest
@@ -20948,6 +21630,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21086,6 +21769,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 10,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21263,6 +21947,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 50,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21429,6 +22114,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 150,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21541,6 +22227,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 150,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21601,6 +22288,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21747,6 +22435,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21817,6 +22506,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 300,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22007,6 +22697,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22063,6 +22754,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22183,6 +22875,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22277,6 +22970,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 5,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22422,6 +23116,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22499,6 +23194,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22559,6 +23255,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22633,14 +23330,17 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s3".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -22743,6 +23443,7 @@ mod tests {
             manifest_segments.push(ManifestEntry {
                 segment_id: SegmentId(seg_name),
                 doc_count: 1,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -22839,6 +23540,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22924,6 +23626,7 @@ mod columnar_filter_tests {
             entries.push(ManifestEntry {
                 segment_id: id,
                 doc_count: 300,
+                time_bounds: None,
             });
         }
         Manifest {
@@ -23117,6 +23820,7 @@ mod columnar_eval_differential_tests {
             entries.push(ManifestEntry {
                 segment_id: id,
                 doc_count: DOCS,
+                time_bounds: None,
             });
         }
         Manifest {
@@ -23448,6 +24152,7 @@ mod columnar_eval_differential_tests {
             entries.push(ManifestEntry {
                 segment_id: id,
                 doc_count: 10,
+                time_bounds: None,
             });
         }
         let mut m = Manifest {
@@ -23506,6 +24211,115 @@ mod columnar_eval_differential_tests {
             .results
             .iter()
             .all(|r| r.doc_id.0.starts_with(&format!("s{target}-"))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #702 end-to-end zero-footer, zero-hydration verification:
+    /// 100 daily segments with `ManifestEntry::time_bounds` persisted and ZERO
+    /// cached footers; 99 segment directories are removed from disk completely
+    /// (no `footer.json`, no segment files). Filter-only search, full-text
+    /// lexical+range search, count, and aggregations must all succeed while
+    /// hydrating/opening only the 1 matching segment and reporting 99 pruned.
+    #[test]
+    fn manifest_time_bounds_prunes_100_segments_without_footers_or_hydration() {
+        let root = std::env::temp_dir().join(format!(
+            "kosha-q-702-manifest-bounds-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ns = NamespaceId("logs".into());
+        let base_ms = kosha_core::datetime::parse_epoch_millis("2026-01-01T00:00:00.000Z").unwrap();
+        let day_ms = 86_400_000i64;
+        let mut entries = Vec::new();
+        for s in 0..100i64 {
+            let id = SegmentId(format!("day-{s:03}"));
+            // v1 row-format segment (default): proves pruning works without even v2 columns!
+            let mut w = SegmentWriter::new(id.clone(), root.join("logs").join(&id.0))
+                .with_filters_write_version(1);
+            for d in 0..10i64 {
+                let ts =
+                    kosha_core::datetime::format_epoch_millis(base_ms + s * day_ms + d * 3_600_000);
+                w.add_document(
+                    DocumentId(format!("d{s}-{d}")),
+                    vec![
+                        Field::text(
+                            "message",
+                            if d % 2 == 0 {
+                                "upstream timeout error"
+                            } else {
+                                "request ok"
+                            },
+                        ),
+                        Field::date_val("@timestamp", ts),
+                        Field::integer("status", if d % 2 == 0 { 500 } else { 200 }),
+                    ],
+                );
+            }
+            let footer = w.finalize(Bm25Params::default()).unwrap();
+            entries.push(ManifestEntry::from_footer(&footer, "@timestamp"));
+        }
+        // Empty `segment_footers`: simulates a cold query node that has NEVER
+        // fetched `footer.json` for any segment.
+        let m = Manifest {
+            version: 1,
+            segments: entries,
+            ..Default::default()
+        };
+        let target = 73i64;
+        let target_id = format!("day-{target:03}");
+        let start_iso = kosha_core::datetime::format_epoch_millis(base_ms + target * day_ms);
+        let end_iso = kosha_core::datetime::format_epoch_millis(base_ms + (target + 1) * day_ms);
+
+        // Delete the other 99 segments completely (including their footer.json).
+        for entry in &m.segments {
+            if entry.segment_id.0 != target_id {
+                std::fs::remove_dir_all(root.join("logs").join(&entry.segment_id.0)).unwrap();
+            }
+        }
+
+        let searcher = Searcher::new(root.clone());
+
+        // 1. Filter-only + sort + agg
+        let filter_q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "", "max_results": 50, "exact_total_hits": true,
+            "sort": [{"@timestamp": {"order": "desc"}}],
+            "filter": {"bool": {"must": [
+                {"range": {"@timestamp": {"gte": start_iso, "lt": end_iso}}},
+                {"term": {"status": "500"}}
+            ]}},
+            "aggs": {"err_count": {"value_count": {"field": "status"}}}
+        }))
+        .unwrap();
+        let (res, stats) = searcher
+            .search_with_stats(&ns, &m, &filter_q, None)
+            .unwrap();
+        assert_eq!(res.total_hits, 5);
+        assert_eq!(stats.segments_pruned_by_range, 99);
+
+        // 2. Full-text lexical + range query: must NOT open any of the 99 deleted
+        //    segments for namespace BM25 df stats!
+        let lexical_q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "timeout", "max_results": 50, "exact_total_hits": true,
+            "filter": {"range": {"@timestamp": {"gte": start_iso, "lt": end_iso}}}
+        }))
+        .unwrap();
+        let (lex_res, lex_stats) = searcher
+            .search_with_stats(&ns, &m, &lexical_q, None)
+            .unwrap();
+        assert_eq!(lex_res.total_hits, 5);
+        assert_eq!(lex_stats.segments_pruned_by_range, 99);
+        assert_eq!(lex_stats.bm25_stats, Bm25StatsUsed::Segment);
+
+        // 3. Count query (`max_results: 0`)
+        let count_q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "", "max_results": 0, "exact_total_hits": true,
+            "filter": {"range": {"@timestamp": {"gte": start_iso, "lt": end_iso}}}
+        }))
+        .unwrap();
+        let (cnt_res, cnt_stats) = searcher.search_with_stats(&ns, &m, &count_q, None).unwrap();
+        assert_eq!(cnt_res.total_hits, 10);
+        assert_eq!(cnt_stats.segments_pruned_by_range, 99);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -23635,6 +24449,7 @@ mod corpus_stats_tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -23664,6 +24479,7 @@ mod corpus_stats_tests {
                     kosha_core::TAIL_SEGMENT_PREFIX
                 )),
                 doc_count: 1,
+                time_bounds: None,
             });
             let key = corpus_key(&ns, &with_tail);
             assert!(key.3);
@@ -23778,6 +24594,7 @@ mod corpus_stats_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: docs.len() as u32,
+                time_bounds: None,
             });
         }
         (manifest, locations)
@@ -25439,6 +26256,7 @@ mod rrf_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: docs.len() as u32,
+                time_bounds: None,
             });
         }
         (manifest, locations)
@@ -26073,6 +26891,7 @@ mod rrf_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: docs.len() as u32,
+                time_bounds: None,
             });
         }
         let searcher = Searcher::new(dir.clone());
@@ -26364,6 +27183,7 @@ mod analyzer_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: footer.doc_count,
+            time_bounds: None,
         });
     }
 
@@ -26412,6 +27232,7 @@ mod analyzer_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: SegmentId("legacy-seg".into()),
             doc_count: 3,
+            time_bounds: None,
         });
         let unicode = schema(&["standard@2"], &[]).resolve().unwrap();
         add_segment(
@@ -26802,6 +27623,7 @@ mod field_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: footer.doc_count,
+            time_bounds: None,
         });
     }
 
@@ -27123,6 +27945,7 @@ mod field_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: SegmentId("legacy-seg".into()),
             doc_count: 3,
+            time_bounds: None,
         });
         // A segment written with the field index switched off.
         add_segment(
@@ -27639,6 +28462,7 @@ mod limit_per_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: count,
+                time_bounds: None,
             });
         }
         (manifest, locations)
@@ -28153,6 +28977,7 @@ mod rank_by_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: count,
+                time_bounds: None,
             });
         }
         (manifest, locations)
@@ -28880,6 +29705,7 @@ mod fuzzy_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: footer.doc_count,
+            time_bounds: None,
         });
     }
 
@@ -29452,6 +30278,7 @@ mod nested_attribute_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: footer.doc_count,
+                time_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -29869,6 +30696,7 @@ mod prefix_filter_tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(seg.into()),
                 doc_count: count,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -30283,6 +31111,7 @@ mod metric_aggregation_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: footer.doc_count,
+                time_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -32091,6 +32920,7 @@ mod vector_column_tests {
                 .map(|(id, docs)| ManifestEntry {
                     segment_id: SegmentId((*id).into()),
                     doc_count: *docs,
+                    time_bounds: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -32619,6 +33449,7 @@ mod filtered_knn_tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(id),
                 doc_count: per_segment as u32,
+                time_bounds: None,
             });
         }
         Corpus {
@@ -33293,6 +34124,7 @@ mod sort_keys_tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(id),
                 doc_count: n as u32,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -33639,6 +34471,7 @@ mod knn_rabitq_depth_tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(id),
                 doc_count: segment.len() as u32,
+                time_bounds: None,
             });
             docs.extend(segment);
         }
@@ -34206,6 +35039,7 @@ mod aggregation_identity_tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(id),
                 doc_count: n,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {

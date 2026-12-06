@@ -155,6 +155,7 @@ fn build_corpus(
         entries.push(ManifestEntry {
             segment_id: seg_id,
             doc_count: docs as u32,
+            time_bounds: None,
         });
     }
     Manifest {

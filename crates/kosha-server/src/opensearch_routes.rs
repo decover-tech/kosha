@@ -8,7 +8,9 @@ use serde_json::{json, Map, Value};
 use crate::AppState;
 use crate::{handle_search_post_with_ns, response_body_json};
 use kosha_opensearch::mapping::{mapping_rules, rewrite_fields};
-use kosha_opensearch::search::{translate_search, Context, TopHits};
+use kosha_opensearch::search::{
+    translate_search, Context, TopHits, TopHitsParentKind, TOP_HITS_FETCH_BUDGET,
+};
 use kosha_opensearch::{response::build_search_response, Unsupported};
 
 /// Path prefix of the OpenSearch-shaped API. Root-level ES/OS paths (without
@@ -40,7 +42,7 @@ const RESERVED_ROOT_SEGMENTS: &[&str] = &[
 
 /// The routes this module serves, for `authz`'s dispatch tests.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const ROUTES: [(&str, &str); 35] = [
+pub(crate) const ROUTES: [(&str, &str); 58] = [
     ("GET", "/opensearch"),
     ("GET", "/opensearch/_cluster/health"),
     ("GET", "/opensearch/docs/_search"),
@@ -49,6 +51,8 @@ pub(crate) const ROUTES: [(&str, &str); 35] = [
     ("POST", "/opensearch/docs/_count"),
     ("POST", "/opensearch/docs/_msearch"),
     ("GET", "/opensearch/docs/_msearch"),
+    ("POST", "/opensearch/_msearch"),
+    ("GET", "/opensearch/_msearch"),
     ("POST", "/opensearch/docs/_doc"),
     ("PUT", "/opensearch/docs/_doc/d1"),
     ("POST", "/opensearch/docs/_doc/d1"),
@@ -77,6 +81,29 @@ pub(crate) const ROUTES: [(&str, &str); 35] = [
     ("GET", "/_index_template/logs"),
     ("HEAD", "/_index_template/logs"),
     ("DELETE", "/_index_template/logs"),
+    // Grafana discovery & multi-search routes (#706).
+    ("POST", "/_msearch"),
+    ("GET", "/_msearch"),
+    ("GET", "/_mapping"),
+    ("GET", "/_mappings"),
+    ("GET", "/docs/_mappings"),
+    ("GET", "/_field_caps"),
+    ("POST", "/_field_caps"),
+    ("GET", "/docs/_field_caps"),
+    ("GET", "/_cat/indices"),
+    ("GET", "/_cat/indices/docs"),
+    // Index patterns & aliases (#707).
+    ("GET", "/_aliases"),
+    ("POST", "/_aliases"),
+    ("GET", "/docs/_alias"),
+    ("PUT", "/docs/_alias/logs-current"),
+    ("DELETE", "/docs/_alias/logs-current"),
+    ("HEAD", "/_alias/logs-current"),
+    ("POST", "/logs-*/_search"),
+    ("POST", "/_all/_search"),
+    ("GET", "/logs-*/_mapping"),
+    ("GET", "/logs-*/_field_caps"),
+    ("GET", "/_cat/indices/logs-*"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +156,20 @@ pub(crate) enum Op {
     HeadTemplate,
     /// `DELETE /_index_template/{name}`, `/_template/{name}`, `/_component_template/{name}`.
     DeleteTemplate,
+    /// `GET|POST /_field_caps` and `GET|POST /{index}/_field_caps` (#706).
+    FieldCaps,
+    /// `GET /_cat/indices[/{index}]` (#706).
+    CatIndices,
+    /// `GET /_aliases`, `GET /_alias/{alias}`, `GET /{index}/_alias[/{alias}]` (#707).
+    GetAliases,
+    /// `HEAD /_alias/{alias}`, `HEAD /{index}/_alias/{alias}` (#707).
+    HeadAlias,
+    /// `POST /_aliases` (#707).
+    UpdateAliases,
+    /// `PUT|POST /{index}/_alias/{alias}` (#707).
+    PutAlias,
+    /// `DELETE /{index}/_alias/{alias}` (#707).
+    DeleteAlias,
 }
 
 impl Op {
@@ -161,6 +202,9 @@ impl Op {
                 | Op::PutSettings
                 | Op::Close
                 | Op::Open
+                | Op::UpdateAliases
+                | Op::PutAlias
+                | Op::DeleteAlias
         )
     }
 }
@@ -204,11 +248,82 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
         return (method == "GET" && !id.is_empty())
             .then(|| (Op::Task, String::new(), Some(crate::path_decode(id))));
     }
+    let valid_read_expr = |s: &str| {
+        let dec = crate::path_decode(s);
+        !dec.is_empty()
+            && !dec.contains('/')
+            && !dec.contains("..")
+            && (dec == "_all" || !dec.starts_with('_'))
+    };
+    let valid_concrete = |s: &str| {
+        !s.is_empty() && !s.starts_with('_') && !s.contains(['*', '?', ',']) && !s.starts_with('-')
+    };
     let root = |op| Some((op, String::new(), None));
     match (method, parts.as_slice()) {
         // Cluster health (#705): `/_cluster/health[/{index}]` and `/opensearch/_cluster/health[/{index}]`.
         ("GET", ["_cluster", "health"]) => return root(Op::ClusterHealth),
         ("GET", ["_cluster", "health", _index]) => return root(Op::ClusterHealth),
+        // Index discovery (#706, #707): `/_cat/indices[/{index_pattern}]`.
+        ("GET", ["_cat", "indices"]) => return root(Op::CatIndices),
+        ("GET", ["_cat", "indices", index]) if valid_read_expr(index) => {
+            return Some((Op::CatIndices, crate::path_decode(index), None));
+        }
+        // Namespace aliases (#707): `/_aliases`, `/_alias/{alias}`, `/{index}/_alias[/{alias}]`.
+        ("GET", ["_aliases" | "_alias"]) => return root(Op::GetAliases),
+        ("POST", ["_aliases"]) => return root(Op::UpdateAliases),
+        ("GET", ["_alias" | "_aliases", alias]) if !alias.is_empty() => {
+            return Some((
+                Op::GetAliases,
+                String::new(),
+                Some(crate::path_decode(alias)),
+            ));
+        }
+        ("HEAD", ["_alias" | "_aliases", alias]) if !alias.is_empty() => {
+            return Some((
+                Op::HeadAlias,
+                String::new(),
+                Some(crate::path_decode(alias)),
+            ));
+        }
+        ("GET", [index, "_alias" | "_aliases"]) if valid_read_expr(index) => {
+            return Some((Op::GetAliases, crate::path_decode(index), None));
+        }
+        ("GET", [index, "_alias" | "_aliases", alias])
+            if valid_read_expr(index) && !alias.is_empty() =>
+        {
+            return Some((
+                Op::GetAliases,
+                crate::path_decode(index),
+                Some(crate::path_decode(alias)),
+            ));
+        }
+        ("HEAD", [index, "_alias" | "_aliases", alias])
+            if valid_read_expr(index) && !alias.is_empty() =>
+        {
+            return Some((
+                Op::HeadAlias,
+                crate::path_decode(index),
+                Some(crate::path_decode(alias)),
+            ));
+        }
+        ("PUT" | "POST", [index, "_alias" | "_aliases", alias])
+            if valid_read_expr(index) && !alias.is_empty() =>
+        {
+            return Some((
+                Op::PutAlias,
+                crate::path_decode(index),
+                Some(crate::path_decode(alias)),
+            ));
+        }
+        ("DELETE", [index, "_alias" | "_aliases", alias])
+            if valid_read_expr(index) && !alias.is_empty() =>
+        {
+            return Some((
+                Op::DeleteAlias,
+                crate::path_decode(index),
+                Some(crate::path_decode(alias)),
+            ));
+        }
         // Index / legacy / component template stubs (#705) for Logstash, Fluent Bit, Vector.
         (
             "PUT" | "POST",
@@ -274,38 +389,40 @@ pub(crate) fn parse_full(method: &str, path: &str) -> Option<(Op, String, Option
         [index, action, id] if !id.is_empty() => (*index, *action, Some(*id)),
         _ => return None,
     };
-    if index.starts_with('_') || index.contains(['*', ',']) || (index.is_empty() && parts.len() > 1)
-    {
+    if index.is_empty() && parts.len() > 1 {
         return None;
     }
     let root = index.is_empty();
+    let read_ok = root || valid_read_expr(index);
+    let concrete_ok = !root && valid_concrete(index);
     let op = match (method, action, id.is_some()) {
-        ("GET" | "POST", "_search", false) if !root => Op::Search,
-        ("GET" | "POST", "_count", false) if !root => Op::Count,
-        ("GET" | "POST", "_msearch", false) if !root => Op::Msearch,
-        ("POST", "_doc", false) if !root => Op::IndexDoc,
-        ("PUT" | "POST", "_doc", true) => Op::IndexDoc,
-        ("GET", "_doc", true) => Op::GetDoc,
-        ("DELETE", "_doc", true) => Op::DeleteDoc,
-        ("PUT" | "POST", "_create", true) => Op::Create,
-        ("POST", "_update", true) => Op::Update,
-        ("GET" | "POST", "_mget", false) => Op::Mget,
-        ("PUT" | "POST", "_bulk", false) => Op::Bulk,
-        ("GET" | "POST", "_refresh", false) => Op::Refresh,
-        ("HEAD", "_doc", true) => Op::DocExists,
-        ("PUT", "", false) if !root => Op::CreateIndex,
-        ("HEAD", "", false) if !root => Op::IndexExists,
-        ("GET", "", false) if !root => Op::GetIndex,
-        ("DELETE", "", false) if !root => Op::DeleteIndex,
-        ("GET", "_mapping", false) if !root => Op::GetMapping,
-        ("PUT" | "POST", "_mapping", false) if !root => Op::PutMapping,
-        ("GET", "_settings", false) if !root => Op::GetSettings,
-        ("PUT", "_settings", false) if !root => Op::PutSettings,
-        ("GET" | "POST", "_flush", false) => Op::Flush,
-        ("POST", "_close", false) if !root => Op::Close,
-        ("POST", "_open", false) if !root => Op::Open,
-        ("POST", "_update_by_query", false) if !root => Op::UpdateByQuery,
-        ("POST", "_delete_by_query", false) if !root => Op::DeleteByQuery,
+        ("GET" | "POST", "_search", false) if !root && read_ok => Op::Search,
+        ("GET" | "POST", "_count", false) if !root && read_ok => Op::Count,
+        ("GET" | "POST", "_msearch", false) if read_ok => Op::Msearch,
+        ("POST", "_doc", false) if concrete_ok => Op::IndexDoc,
+        ("PUT" | "POST", "_doc", true) if concrete_ok => Op::IndexDoc,
+        ("GET", "_doc", true) if concrete_ok => Op::GetDoc,
+        ("DELETE", "_doc", true) if concrete_ok => Op::DeleteDoc,
+        ("PUT" | "POST", "_create", true) if concrete_ok => Op::Create,
+        ("POST", "_update", true) if concrete_ok => Op::Update,
+        ("GET" | "POST", "_mget", false) if root || concrete_ok => Op::Mget,
+        ("PUT" | "POST", "_bulk", false) if root || concrete_ok => Op::Bulk,
+        ("GET" | "POST", "_refresh", false) if root || concrete_ok => Op::Refresh,
+        ("HEAD", "_doc", true) if concrete_ok => Op::DocExists,
+        ("PUT", "", false) if concrete_ok => Op::CreateIndex,
+        ("HEAD", "", false) if concrete_ok => Op::IndexExists,
+        ("GET", "", false) if concrete_ok => Op::GetIndex,
+        ("DELETE", "", false) if concrete_ok => Op::DeleteIndex,
+        ("GET", "_mapping" | "_mappings", false) if read_ok => Op::GetMapping,
+        ("PUT" | "POST", "_mapping", false) if concrete_ok => Op::PutMapping,
+        ("GET" | "POST", "_field_caps", false) if read_ok => Op::FieldCaps,
+        ("GET", "_settings", false) if concrete_ok => Op::GetSettings,
+        ("PUT", "_settings", false) if concrete_ok => Op::PutSettings,
+        ("GET" | "POST", "_flush", false) if root || concrete_ok => Op::Flush,
+        ("POST", "_close", false) if concrete_ok => Op::Close,
+        ("POST", "_open", false) if concrete_ok => Op::Open,
+        ("POST", "_update_by_query", false) if concrete_ok => Op::UpdateByQuery,
+        ("POST", "_delete_by_query", false) if concrete_ok => Op::DeleteByQuery,
         _ => return None,
     };
     if root && id.is_some() {
@@ -429,6 +546,20 @@ pub(crate) fn route(
             404
         }),
         Op::DeleteTemplate => done(delete_template(tenant, &id)),
+        Op::FieldCaps => done(
+            body_json(body).and_then(|b| indices::field_caps(&index, &b, &params, tenant, state)),
+        ),
+        Op::CatIndices => match indices::cat_indices(&index, &params, tenant, state) {
+            Ok((status, text, content_type)) => respond_raw(status, &text, content_type),
+            Err(e) => error_response(&e),
+        },
+        Op::GetAliases => done(indices::get_aliases(&index, &id, tenant, state)),
+        Op::HeadAlias => head(indices::head_alias(&index, &id, tenant, state)),
+        Op::UpdateAliases => {
+            done(body_json(body).and_then(|b| indices::update_aliases(&b, tenant, state)))
+        }
+        Op::PutAlias => done(indices::put_alias(&index, &id, tenant, state)),
+        Op::DeleteAlias => done(indices::delete_alias(&index, &id, tenant, state)),
     })
 }
 
@@ -605,7 +736,10 @@ fn head(status: u16) -> String {
 }
 
 fn respond(status: u16, body: &Value) -> String {
-    let text = body.to_string();
+    respond_raw(status, &body.to_string(), "application/json")
+}
+
+fn respond_raw(status: u16, text: &str, content_type: &str) -> String {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -618,7 +752,7 @@ fn respond(status: u16, body: &Value) -> String {
         _ => "Error",
     };
     format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\ncontent-type: application/json\r\n\r\n{text}",
+        "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\ncontent-type: {content_type}\r\n\r\n{text}",
         text.len()
     )
 }
@@ -808,7 +942,29 @@ pub(crate) fn search(
 /// [`search`]; `realtime` searches at `strong` consistency whatever the
 /// server default, so acknowledged but unflushed documents are found, as
 /// an OpenSearch document GET finds them.
+///
+/// Supports single concrete namespaces, aliases, and multi-namespace index
+/// patterns (`logs-*`, `a,b`, `logs-*,-logs-debug`, `_all`, `*`, #707).
 pub(crate) fn search_with(
+    index: &str,
+    body: &Map<String, Value>,
+    params: &Map<String, Value>,
+    realtime: bool,
+    tenant: &str,
+    state: &AppState,
+) -> Result<Value, OsError> {
+    if let Some(targets) = crate::opensearch_multi::resolve_pattern_or_alias(index, tenant, state) {
+        if targets.len() == 1 {
+            return search_single(&targets[0], body, params, realtime, tenant, state);
+        }
+        return crate::opensearch_multi::search_multi(
+            &targets, body, params, realtime, tenant, state,
+        );
+    }
+    search_single(index, body, params, realtime, tenant, state)
+}
+
+fn search_single(
     index: &str,
     body: &Map<String, Value>,
     params: &Map<String, Value>,
@@ -878,16 +1034,84 @@ fn run_top_hits(
                 let hits = one_top_hits(index, base, &th.spec, None, matching, tenant, state)?;
                 response["aggregations"][&th.name] = hits;
             }
-            Some((parent, field)) => {
-                let keys: Vec<Value> = response["aggregations"][parent]["buckets"]
+            Some(parent) => {
+                let buckets: Vec<Value> = response["aggregations"][&parent.name]["buckets"]
                     .as_array()
-                    .map(|b| b.iter().map(|b| b["key"].clone()).collect())
+                    .cloned()
                     .unwrap_or_default();
-                for (i, key) in keys.into_iter().enumerate() {
-                    let term = json!({"term": {field.clone(): key}});
-                    let hits =
-                        one_top_hits(index, base, &th.spec, Some(term), matching, tenant, state)?;
-                    response["aggregations"][parent]["buckets"][i][&th.name] = hits;
+                let from = th.spec.get("from").and_then(Value::as_i64).unwrap_or(0);
+                let size = th.spec.get("size").and_then(Value::as_i64).unwrap_or(3);
+                let docs = (buckets.len() as i64).saturating_mul(from.saturating_add(size));
+                if docs > TOP_HITS_FETCH_BUDGET {
+                    return Err(Unsupported::new(format!(
+                        "top_hits '{}' under '{}': {docs} documents exceeds the fetch budget of {TOP_HITS_FETCH_BUDGET}",
+                        th.name, parent.name
+                    ))
+                    .into());
+                }
+                let date_plan = match &parent.kind {
+                    TopHitsParentKind::DateHistogram { spec } => {
+                        serde_json::from_value::<kosha_core::histogram::AggDateHistogram>(
+                            Value::Object(spec.clone()),
+                        )
+                        .ok()
+                        .and_then(|dh| dh.plan().ok())
+                    }
+                    _ => None,
+                };
+                for (i, bucket) in buckets.iter().enumerate() {
+                    let key = &bucket["key"];
+                    let narrowed = match &parent.kind {
+                        TopHitsParentKind::Terms => json!({"term": {parent.field.clone(): key}}),
+                        TopHitsParentKind::Histogram { interval } => {
+                            let Some(start) = key.as_f64() else {
+                                continue;
+                            };
+                            json!({"range": {parent.field.clone(): {
+                                "gte": start.to_string(),
+                                "lt": (start + interval).to_string(),
+                            }}})
+                        }
+                        TopHitsParentKind::DateHistogram { .. } => {
+                            let Some(start_ms) = key.as_i64() else {
+                                continue;
+                            };
+                            let next_ms = date_plan
+                                .as_ref()
+                                .and_then(|plan| {
+                                    let idx = plan.bucket(start_ms)?;
+                                    let stride = plan.index_stride() as i64;
+                                    // Step until we find the next bucket key strictly after start_ms.
+                                    (1..=4).find_map(|step| {
+                                        let k = plan.key(idx + step * stride)?;
+                                        (k > start_ms).then_some(k)
+                                    })
+                                })
+                                .or_else(|| buckets.get(i + 1).and_then(|b| b["key"].as_i64()));
+                            let start_str = kosha_core::datetime::format_epoch_millis(start_ms);
+                            let mut range = Map::new();
+                            range.insert("gte".into(), Value::String(start_str));
+                            if let Some(end_ms) = next_ms {
+                                range.insert(
+                                    "lt".into(),
+                                    Value::String(kosha_core::datetime::format_epoch_millis(
+                                        end_ms,
+                                    )),
+                                );
+                            }
+                            json!({"range": {parent.field.clone(): Value::Object(range)}})
+                        }
+                    };
+                    let hits = one_top_hits(
+                        index,
+                        base,
+                        &th.spec,
+                        Some(narrowed),
+                        matching,
+                        tenant,
+                        state,
+                    )?;
+                    response["aggregations"][&parent.name]["buckets"][i][&th.name] = hits;
                 }
             }
         }
@@ -936,6 +1160,9 @@ fn count(
     tenant: &str,
     state: &AppState,
 ) -> Result<Value, OsError> {
+    if let Some(targets) = crate::opensearch_multi::resolve_pattern_or_alias(index, tenant, state) {
+        return crate::opensearch_multi::count_multi(&targets, body, params, tenant, state);
+    }
     refuse_url_query(params)?;
     let rewritten = rewrite_for_mapping(index, body, tenant, state)?;
     let body = &rewritten;
@@ -955,6 +1182,9 @@ fn count(
 
 /// `_msearch`: NDJSON header / body pairs, answered in order; a failing
 /// search is an error item, not a failed request.
+///
+/// Supports both index-scoped `/{index}/_msearch` and cluster-level
+/// `/_msearch` (as Grafana sends, naming `"index"` per NDJSON header, #706).
 fn msearch(index: &str, body: &[u8], tenant: &str, state: &AppState) -> Value {
     let started = std::time::Instant::now();
     let text = String::from_utf8_lossy(body);
@@ -962,17 +1192,67 @@ fn msearch(index: &str, body: &[u8], tenant: &str, state: &AppState) -> Value {
     let mut responses = Vec::new();
     for pair in lines.chunks(2) {
         let item = (|| -> Result<Value, OsError> {
-            let header = body_json(pair[0].as_bytes())?;
+            let mut header = body_json(pair[0].as_bytes())?;
             let search_body = body_json(pair.get(1).copied().unwrap_or("{}").as_bytes())?;
-            let target = match header.get("index") {
-                None => index.to_string(),
-                Some(Value::String(i)) if i == index => i.clone(),
+            let header_index = match header.remove("index") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s),
+                Some(Value::Array(arr)) if !arr.is_empty() => {
+                    let mut parts = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Err(bad_request(format!(
+                                "_msearch header index array must hold strings, got {item}"
+                            )));
+                        };
+                        parts.push(s.to_string());
+                    }
+                    Some(parts.join(","))
+                }
                 Some(other) => {
                     return Err(bad_request(format!(
-                        "_msearch on /{index} cannot search index {other}"
+                        "_msearch header index must be a string, got {other}"
                     )))
                 }
             };
+            let target = if index.is_empty() {
+                let Some(idx) = header_index else {
+                    return Err(bad_request(
+                        "_msearch requires an index in the header or URL",
+                    ));
+                };
+                if crate::opensearch_multi::resolve_pattern_or_alias(&idx, tenant, state).is_none()
+                {
+                    crate::opensearch_docs::check_index(&idx, tenant, state)?;
+                }
+                idx
+            } else {
+                match header_index {
+                    None => index.to_string(),
+                    Some(i) if i == index => i,
+                    Some(other) => {
+                        return Err(bad_request(format!(
+                            "_msearch on /{index} cannot search index \"{other}\""
+                        )))
+                    }
+                }
+            };
+            // Drop benign ES/Grafana per-item header directives before passing
+            // remaining params into `search()`.
+            for ignored in [
+                "ignore_unavailable",
+                "allow_no_indices",
+                "expand_wildcards",
+                "search_type",
+                "preference",
+                "routing",
+                "ccs_minimize_roundtrips",
+                "max_concurrent_shard_requests",
+                "rest_total_hits_as_int",
+                "typed_keys",
+            ] {
+                header.remove(ignored);
+            }
             let mut v = search(&target, &search_body, &header, tenant, state)?;
             v["status"] = json!(200);
             Ok(v)
@@ -1077,8 +1357,18 @@ mod tests {
         assert_eq!(parse("POST", "/opensearch/docs/_update"), None);
         assert_eq!(parse("POST", "/opensearch/docs/_doc/1/x"), None);
         assert_eq!(parse("DELETE", "/opensearch/docs/_search"), None);
-        assert_eq!(parse("POST", "/opensearch/a*/_search"), None);
-        assert_eq!(parse("POST", "/opensearch/_all/_search"), None);
+        // Index patterns & `_all` are allowed for read/metadata ops (#707), never writes.
+        assert_eq!(
+            parse("POST", "/opensearch/a*/_search"),
+            Some((Op::Search, "a*".into()))
+        );
+        assert_eq!(
+            parse("POST", "/opensearch/_all/_search"),
+            Some((Op::Search, "_all".into()))
+        );
+        assert_eq!(parse("POST", "/opensearch/a*/_doc"), None);
+        assert_eq!(parse("DELETE", "/opensearch/a*"), None);
+        assert_eq!(parse("POST", "/opensearch/a*/_bulk"), None);
         assert_eq!(parse("POST", "/opensearchx/docs/_search"), None);
         assert_eq!(parse("POST", "/v1/namespaces/docs/search"), None);
     }
@@ -1277,5 +1567,527 @@ mod tests {
         )
         .unwrap()
         .starts_with("HTTP/1.1 404 Not Found"));
+    }
+
+    #[test]
+    fn grafana_discovery_msearch_lucene_and_nested_aggs_end_to_end() {
+        let state = crate::tests::test_state();
+        // Ingest realistic schemaless logs into `app-logs` and a second index `secret-logs`.
+        let ndjson = concat!(
+            "{\"index\":{\"_index\":\"app-logs\",\"_id\":\"1\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T10:00:10.000Z\",\"service\":\"api\",\"level\":\"error\",\"status\":500,\"latency_ms\":400,\"message\":\"db connection timeout\",\"trace_id\":\"t1\"}\n",
+            "{\"index\":{\"_index\":\"app-logs\",\"_id\":\"2\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T10:00:40.000Z\",\"service\":\"api\",\"level\":\"error\",\"status\":503,\"latency_ms\":600,\"message\":\"upstream unavailable\",\"trace_id\":\"t2\"}\n",
+            "{\"index\":{\"_index\":\"app-logs\",\"_id\":\"3\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T10:00:50.000Z\",\"service\":\"web\",\"level\":\"info\",\"status\":200,\"latency_ms\":20,\"message\":\"ok request\"}\n",
+            "{\"index\":{\"_index\":\"app-logs\",\"_id\":\"4\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T10:01:15.000Z\",\"service\":\"web\",\"level\":\"warn\",\"status\":429,\"latency_ms\":100,\"message\":\"rate limited\",\"trace_id\":\"t3\"}\n",
+            "{\"index\":{\"_index\":\"app-logs\",\"_id\":\"5\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T10:01:45.000Z\",\"service\":\"api\",\"level\":\"info\",\"status\":200,\"latency_ms\":30,\"message\":\"ok health\"}\n",
+            "{\"index\":{\"_index\":\"secret-logs\",\"_id\":\"s1\"}}\n",
+            "{\"@timestamp\":\"2026-12-01T10:00:10.000Z\",\"service\":\"vault\",\"level\":\"info\",\"status\":200,\"message\":\"classified\"}\n",
+        );
+        let bulk = route(
+            "POST /_bulk?refresh=true HTTP/1.1",
+            ndjson.as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(bulk.starts_with("HTTP/1.1 200 OK"), "{bulk}");
+        assert_eq!(crate::response_body_json(&bulk)["errors"], json!(false));
+
+        // 1. Inferred `_mapping` & `_mappings` expose `@timestamp` as `date` even without explicit schema.
+        let mapping_resp = route("GET /app-logs/_mapping HTTP/1.1", b"", "dev", &state).unwrap();
+        assert!(
+            mapping_resp.starts_with("HTTP/1.1 200 OK"),
+            "{mapping_resp}"
+        );
+        let props = &crate::response_body_json(&mapping_resp)["app-logs"]["mappings"]["properties"];
+        assert_eq!(props["@timestamp"]["type"], json!("date"), "{props}");
+        assert_eq!(props["status"]["type"], json!("double"), "{props}");
+        assert_eq!(props["latency_ms"]["type"], json!("double"), "{props}");
+        assert!(props.get("service").is_some(), "{props}");
+
+        // 2. `_field_caps` filters by glob pattern and reports searchable/aggregatable flags.
+        let caps_resp = route(
+            "GET /app-logs/_field_caps?fields=@timestamp,lat*,service HTTP/1.1",
+            b"",
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(caps_resp.starts_with("HTTP/1.1 200 OK"), "{caps_resp}");
+        let caps = crate::response_body_json(&caps_resp);
+        assert_eq!(caps["indices"], json!(["app-logs"]));
+        assert_eq!(
+            caps["fields"]["@timestamp"]["date"]["aggregatable"],
+            json!(true)
+        );
+        assert_eq!(
+            caps["fields"]["latency_ms"]["double"]["aggregatable"],
+            json!(true)
+        );
+        assert!(caps["fields"].get("status").is_none());
+
+        // 3. `_cat/indices` returns JSON array and aligned plain text.
+        let cat_json = route("GET /_cat/indices?format=json HTTP/1.1", b"", "dev", &state).unwrap();
+        assert!(cat_json.starts_with("HTTP/1.1 200 OK"), "{cat_json}");
+        let rows = crate::response_body_json(&cat_json);
+        let arr = rows.as_array().unwrap();
+        let app_row = arr.iter().find(|r| r["index"] == "app-logs").unwrap();
+        assert_eq!(app_row["docs.count"], json!("5"));
+        let cat_text = route("GET /_cat/indices?v HTTP/1.1", b"", "dev", &state).unwrap();
+        assert!(cat_text.contains("content-type: text/plain"), "{cat_text}");
+        assert!(cat_text.contains("app-logs"), "{cat_text}");
+
+        // 4. Grafana cluster-level `POST /_msearch` combining:
+        //    - Panel 1: Logs panel (`epoch_millis` range + Lucene `query_string` + `adjust_pure_negative` + `docvalue_fields`)
+        //    - Panel 2: Logs Volume (`date_histogram` with legacy `interval: "1m"` -> nested `terms` on `level` -> nested `avg` on `latency_ms`)
+        //    - Panel 3: Metrics (`stats`, `extended_stats`, `cardinality`, `filters`, `terms` with `missing`/`min_doc_count`/`order`, `date_histogram` -> `top_hits`)
+        let t_start = kosha_core::datetime::parse_epoch_millis("2026-12-01T10:00:00.000Z").unwrap();
+        let t_end = kosha_core::datetime::parse_epoch_millis("2026-12-01T10:02:00.000Z").unwrap();
+        let q1 = json!({
+            "size": 10,
+            "query": {
+                "bool": {
+                    "adjust_pure_negative": true,
+                    "filter": [
+                        {"range": {"@timestamp": {"gte": t_start, "lte": t_end, "format": "epoch_millis"}}},
+                        {"query_string": {"analyze_wildcard": true, "query": "level:error AND status:[500 TO 599]"}}
+                    ]
+                }
+            },
+            "docvalue_fields": [{"field": "@timestamp", "format": "date_time"}],
+            "sort": [{"@timestamp": {"order": "desc"}}]
+        });
+        let q2 = json!({
+            "size": 0,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"range": {"@timestamp": {"gte": t_start, "lte": t_end, "format": "epoch_millis"}}},
+                        {"query_string": {"analyze_wildcard": true, "query": "*"}}
+                    ]
+                }
+            },
+            "aggs": {
+                "logs_volume": {
+                    "date_histogram": {"field": "@timestamp", "interval": "1m", "min_doc_count": 1},
+                    "aggs": {
+                        "by_level": {
+                            "terms": {"field": "level", "size": 10},
+                            "aggs": {
+                                "avg_lat": {"avg": {"field": "latency_ms"}}
+                            }
+                        },
+                        "sample": {
+                            "top_hits": {"size": 1, "sort": [{"latency_ms": {"order": "desc"}}]}
+                        }
+                    }
+                }
+            }
+        });
+        let q3 = json!({
+            "size": 0,
+            "aggs": {
+                "lat_stats": {"stats": {"field": "latency_ms"}},
+                "lat_ext": {"extended_stats": {"field": "latency_ms", "sigma": 2.0}},
+                "uniq_svc": {"cardinality": {"field": "service"}},
+                "by_sev": {
+                    "filters": {
+                        "other_bucket": true,
+                        "other_bucket_key": "other",
+                        "filters": {
+                            "errors": {"query_string": {"query": "level:error"}},
+                            "slow": {"range": {"latency_ms": {"gte": 100}}}
+                        }
+                    }
+                },
+                "by_svc": {
+                    "terms": {
+                        "field": "service",
+                        "size": 10,
+                        "min_doc_count": 2,
+                        "order": {"avg_lat": "desc"}
+                    },
+                    "aggs": {
+                        "avg_lat": {"avg": {"field": "latency_ms"}}
+                    }
+                },
+                "traces": {
+                    "terms": {"field": "trace_id", "missing": "no-trace", "size": 10}
+                }
+            }
+        });
+        let msearch_body = format!(
+            "{{\"index\":\"app-logs\",\"ignore_unavailable\":true,\"search_type\":\"query_then_fetch\"}}\n{q1}\n\
+             {{\"index\":\"app-logs\"}}\n{q2}\n\
+             {{\"index\":\"app-logs\"}}\n{q3}\n"
+        );
+        let ms_resp = route(
+            "POST /_msearch HTTP/1.1",
+            msearch_body.as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(ms_resp.starts_with("HTTP/1.1 200 OK"), "{ms_resp}");
+        let ms = crate::response_body_json(&ms_resp);
+        let responses = ms["responses"].as_array().unwrap();
+        assert_eq!(responses.len(), 3, "{ms}");
+
+        // Panel 1 assertions: only the two 5xx error logs match, newest first.
+        assert_eq!(responses[0]["status"], json!(200), "{}", responses[0]);
+        let hits = responses[0]["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{}", responses[0]);
+        assert_eq!(hits[0]["_id"], json!("2"));
+        assert_eq!(hits[1]["_id"], json!("1"));
+
+        // Panel 2 assertions: 2 one-minute buckets, nested `by_level` + `avg_lat`, plus `top_hits` sample.
+        assert_eq!(responses[1]["status"], json!(200), "{}", responses[1]);
+        let vol_buckets = responses[1]["aggregations"]["logs_volume"]["buckets"]
+            .as_array()
+            .unwrap();
+        assert_eq!(vol_buckets.len(), 2, "{}", responses[1]);
+        assert_eq!(vol_buckets[0]["doc_count"], json!(3));
+        assert_eq!(vol_buckets[1]["doc_count"], json!(2));
+        let min0_levels = vol_buckets[0]["by_level"]["buckets"].as_array().unwrap();
+        let err_bucket = min0_levels.iter().find(|b| b["key"] == "error").unwrap();
+        assert_eq!(err_bucket["doc_count"], json!(2));
+        assert_eq!(err_bucket["avg_lat"]["value"], json!(500.0));
+        // `top_hits` under `date_histogram` picked doc 2 (latency 600) in minute 0 and doc 4 (latency 100) in minute 1.
+        assert_eq!(
+            vol_buckets[0]["sample"]["hits"]["hits"][0]["_id"],
+            json!("2"),
+            "{}",
+            vol_buckets[0]
+        );
+        assert_eq!(
+            vol_buckets[1]["sample"]["hits"]["hits"][0]["_id"],
+            json!("4"),
+            "{}",
+            vol_buckets[1]
+        );
+
+        // Panel 3 assertions: stats, extended_stats, cardinality, filters, terms(order/min_doc_count/missing).
+        assert_eq!(responses[2]["status"], json!(200), "{}", responses[2]);
+        let aggs = &responses[2]["aggregations"];
+        assert_eq!(aggs["lat_stats"]["count"], json!(5));
+        assert_eq!(aggs["lat_stats"]["min"], json!(20.0));
+        assert_eq!(aggs["lat_stats"]["max"], json!(600.0));
+        assert_eq!(aggs["lat_stats"]["sum"], json!(1150.0));
+        assert_eq!(aggs["lat_stats"]["avg"], json!(230.0));
+        assert_eq!(aggs["lat_ext"]["count"], json!(5));
+        assert!(aggs["lat_ext"]["std_deviation"].as_f64().unwrap() > 200.0);
+        assert!(aggs["lat_ext"]["std_deviation_bounds"]["upper"].is_number());
+        assert_eq!(aggs["uniq_svc"]["value"], json!(2));
+        assert_eq!(aggs["by_sev"]["buckets"]["errors"]["doc_count"], json!(2));
+        assert_eq!(aggs["by_sev"]["buckets"]["slow"]["doc_count"], json!(3));
+        assert_eq!(aggs["by_sev"]["buckets"]["other"]["doc_count"], json!(2));
+        // `by_svc` ordered by `avg_lat desc`: api (avg 343.33) before web (avg 60).
+        let svc_buckets = aggs["by_svc"]["buckets"].as_array().unwrap();
+        assert_eq!(svc_buckets[0]["key"], json!("api"));
+        assert_eq!(svc_buckets[1]["key"], json!("web"));
+        // `traces` fills missing `trace_id` (docs 3 & 5) into `"no-trace"` bucket.
+        let trace_buckets = aggs["traces"]["buckets"].as_array().unwrap();
+        let missing_bucket = trace_buckets
+            .iter()
+            .find(|b| b["key"] == "no-trace")
+            .unwrap();
+        assert_eq!(missing_bucket["doc_count"], json!(2));
+
+        // 5. Namespace-restricted key cannot access `secret-logs` through `/_msearch`, `/_mapping`, `/_field_caps`, or `/_cat/indices`.
+        let restricted = crate::auth::Principal {
+            tenant: "dev".into(),
+            scopes: kosha_control::Scopes::of(&[kosha_control::Scope::Read]),
+            namespaces: Some(vec!["app-logs".into()].into()),
+            expires_at: None,
+            key_id: Some("k-grafana".into()),
+        };
+        crate::authz::with_principal(Some(restricted), || {
+            let m = crate::response_body_json(
+                &route("GET /_mapping HTTP/1.1", b"", "dev", &state).unwrap(),
+            );
+            assert!(m.get("app-logs").is_some());
+            assert!(m.get("secret-logs").is_none());
+
+            let c = crate::response_body_json(
+                &route("GET /_cat/indices?format=json HTTP/1.1", b"", "dev", &state).unwrap(),
+            );
+            assert_eq!(c.as_array().unwrap().len(), 1);
+            assert_eq!(c[0]["index"], json!("app-logs"));
+
+            let fc = crate::response_body_json(
+                &route("GET /_field_caps?fields=* HTTP/1.1", b"", "dev", &state).unwrap(),
+            );
+            assert_eq!(fc["indices"], json!(["app-logs"]));
+
+            let forbidden = crate::response_body_json(
+                &route(
+                    "POST /_msearch HTTP/1.1",
+                    b"{\"index\":\"secret-logs\"}\n{}\n",
+                    "dev",
+                    &state,
+                )
+                .unwrap(),
+            );
+            assert_eq!(forbidden["responses"][0]["status"], json!(403));
+        });
+    }
+
+    #[test]
+    fn index_pattern_search_aliases_pruning_and_tenant_isolation() {
+        let state = crate::tests::test_state();
+        // Ingest across three namespaces in tenant `dev`.
+        let dev_bulk = concat!(
+            "{\"index\":{\"_index\":\"logs-2026-01\",\"_id\":\"j1\"}}\n",
+            "{\"@timestamp\":\"2026-01-15T10:00:00.000Z\",\"service\":\"api\",\"env\":\"jan\",\"latency_ms\":100,\"message\":\"jan ok\"}\n",
+            "{\"index\":{\"_index\":\"logs-2026-01\",\"_id\":\"j2\"}}\n",
+            "{\"@timestamp\":\"2026-01-20T10:00:00.000Z\",\"service\":\"web\",\"env\":\"jan\",\"latency_ms\":200,\"message\":\"jan slow\"}\n",
+            "{\"index\":{\"_index\":\"logs-2026-02\",\"_id\":\"f1\"}}\n",
+            "{\"@timestamp\":\"2026-02-10T10:00:00.000Z\",\"service\":\"api\",\"env\":\"feb\",\"latency_ms\":300,\"message\":\"feb ok\"}\n",
+            "{\"index\":{\"_index\":\"logs-2026-02\",\"_id\":\"f2\"}}\n",
+            "{\"@timestamp\":\"2026-02-15T10:00:00.000Z\",\"service\":\"worker\",\"env\":\"feb\",\"latency_ms\":400,\"message\":\"feb err\"}\n",
+            "{\"index\":{\"_index\":\"logs-debug\",\"_id\":\"d1\"}}\n",
+            "{\"@timestamp\":\"2026-02-16T10:00:00.000Z\",\"service\":\"debug\",\"env\":\"dbg\",\"latency_ms\":50,\"message\":\"debug noise\"}\n",
+        );
+        let b1 = route(
+            "POST /_bulk?refresh=true HTTP/1.1",
+            dev_bulk.as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(b1.starts_with("HTTP/1.1 200 OK"), "{b1}");
+
+        // Ingest into a SECOND tenant `other` with overlapping index name `logs-2026-01`.
+        let other_bulk = concat!(
+            "{\"index\":{\"_index\":\"logs-2026-01\",\"_id\":\"foreign-1\"}}\n",
+            "{\"@timestamp\":\"2026-02-20T10:00:00.000Z\",\"service\":\"secret\",\"env\":\"other\",\"latency_ms\":9999,\"message\":\"foreign tenant secret\"}\n",
+        );
+        let b2 = route(
+            "POST /_bulk?refresh=true HTTP/1.1",
+            other_bulk.as_bytes(),
+            "other",
+            &state,
+        )
+        .unwrap();
+        assert!(b2.starts_with("HTTP/1.1 200 OK"), "{b2}");
+
+        // 1. Glob + exclusion (`logs-*,-logs-debug`), global sort, pagination, `_index` tagging,
+        //    and lossless cross-namespace aggregation merging (stats, percentiles, cardinality, terms).
+        let search_body = json!({
+            "from": 1,
+            "size": 2,
+            "sort": [{"@timestamp": {"order": "desc"}}],
+            "aggs": {
+                "lat_stats": {"stats": {"field": "latency_ms"}},
+                "lat_pct": {"percentiles": {"field": "latency_ms", "percents": [50.0, 99.0]}},
+                "uniq_svc": {"cardinality": {"field": "service"}},
+                "by_svc": {"terms": {"field": "service", "size": 10}}
+            }
+        });
+        let resp = route(
+            "POST /logs-*,-logs-debug/_search HTTP/1.1",
+            search_body.to_string().as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let body = crate::response_body_json(&resp);
+        assert_eq!(body["hits"]["total"]["value"], json!(4), "{body}");
+        // Global order desc: f2 (Feb 15), f1 (Feb 10), j2 (Jan 20), j1 (Jan 15) -> from=1, size=2 => [f1, j2].
+        let hits = body["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 2, "{body}");
+        assert_eq!(hits[0]["_id"], json!("f1"));
+        assert_eq!(hits[0]["_index"], json!("logs-2026-02"));
+        assert_eq!(hits[1]["_id"], json!("j2"));
+        assert_eq!(hits[1]["_index"], json!("logs-2026-01"));
+        // Merged stats over {100, 200, 300, 400}: count=4, sum=1000, avg=250.
+        assert_eq!(body["aggregations"]["lat_stats"]["count"], json!(4));
+        assert_eq!(body["aggregations"]["lat_stats"]["sum"], json!(1000.0));
+        assert_eq!(body["aggregations"]["lat_stats"]["avg"], json!(250.0));
+        assert!(body["aggregations"]["lat_pct"]["values"]["50.0"].is_number());
+        // Cardinality across namespaces: {api, web, worker} = 3 (`api` appears in both Jan & Feb, counted once!).
+        assert_eq!(body["aggregations"]["uniq_svc"]["value"], json!(3));
+        let svc_buckets = body["aggregations"]["by_svc"]["buckets"]
+            .as_array()
+            .unwrap();
+        let api_bucket = svc_buckets.iter().find(|b| b["key"] == "api").unwrap();
+        assert_eq!(api_bucket["doc_count"], json!(2));
+
+        // 2. Whole-namespace pruning: filtering `env: "feb"` skips `logs-2026-01` & `logs-debug` via footer blooms.
+        let pruned_resp = route(
+            "POST /logs-*/_search HTTP/1.1",
+            json!({"query": {"term": {"env": "feb"}}})
+                .to_string()
+                .as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        let pruned = crate::response_body_json(&pruned_resp);
+        assert_eq!(pruned["hits"]["total"]["value"], json!(2), "{pruned}");
+        assert!(
+            pruned["_shards"]["skipped"].as_u64().unwrap() >= 2,
+            "expected non-matching namespaces to be pruned: {pruned}"
+        );
+
+        // 3. `_count`, `_mapping`, `_field_caps`, `_cat/indices`, `_msearch` with patterns, and empty pattern 200.
+        let cnt = crate::response_body_json(
+            &route(
+                "POST /logs-*,-logs-debug/_count HTTP/1.1",
+                b"{}",
+                "dev",
+                &state,
+            )
+            .unwrap(),
+        );
+        assert_eq!(cnt["count"], json!(4));
+        let empty_pat = route("POST /no-such-*/_search HTTP/1.1", b"{}", "dev", &state).unwrap();
+        assert!(empty_pat.starts_with("HTTP/1.1 200 OK"), "{empty_pat}");
+        assert_eq!(
+            crate::response_body_json(&empty_pat)["hits"]["total"]["value"],
+            json!(0)
+        );
+        let pat_map = crate::response_body_json(
+            &route("GET /logs-2026-*/_mapping HTTP/1.1", b"", "dev", &state).unwrap(),
+        );
+        assert!(pat_map.get("logs-2026-01").is_some());
+        assert!(pat_map.get("logs-2026-02").is_some());
+        assert!(pat_map.get("logs-debug").is_none());
+        let ms = crate::response_body_json(
+            &route(
+                "POST /_msearch HTTP/1.1",
+                b"{\"index\":\"logs-*,-logs-debug\"}\n{\"size\":0}\n{\"index\":[\"logs-2026-01\",\"logs-debug\"]}\n{\"size\":0}\n",
+                "dev",
+                &state,
+            )
+            .unwrap(),
+        );
+        assert_eq!(ms["responses"][0]["hits"]["total"]["value"], json!(4));
+        assert_eq!(ms["responses"][1]["hits"]["total"]["value"], json!(3));
+
+        // 4. Namespace Aliases lifecycle: POST /_aliases, GET /_aliases, HEAD, search via alias, atomic swap, DELETE.
+        let add_alias = route(
+            "POST /_aliases HTTP/1.1",
+            json!({
+                "actions": [
+                    {"add": {"index": "logs-2026-01", "alias": "logs-prod"}},
+                    {"add": {"index": "logs-2026-02", "alias": "logs-prod"}}
+                ]
+            })
+            .to_string()
+            .as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(add_alias.starts_with("HTTP/1.1 200 OK"), "{add_alias}");
+        assert!(route("HEAD /_alias/logs-prod HTTP/1.1", b"", "dev", &state)
+            .unwrap()
+            .starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            route("HEAD /_alias/nonexistent HTTP/1.1", b"", "dev", &state)
+                .unwrap()
+                .starts_with("HTTP/1.1 404 Not Found")
+        );
+        let via_alias = crate::response_body_json(
+            &route("POST /logs-prod/_search HTTP/1.1", b"{}", "dev", &state).unwrap(),
+        );
+        assert_eq!(via_alias["hits"]["total"]["value"], json!(4));
+        // Atomic swap: move `logs-prod` off `logs-2026-01` onto `logs-debug`.
+        let swap = route(
+            "POST /_aliases HTTP/1.1",
+            json!({
+                "actions": [
+                    {"remove": {"index": "logs-2026-01", "alias": "logs-prod"}},
+                    {"add": {"index": "logs-debug", "alias": "logs-prod"}}
+                ]
+            })
+            .to_string()
+            .as_bytes(),
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(swap.starts_with("HTTP/1.1 200 OK"), "{swap}");
+        let after_swap = crate::response_body_json(
+            &route("POST /logs-prod/_search HTTP/1.1", b"{}", "dev", &state).unwrap(),
+        );
+        assert_eq!(after_swap["hits"]["total"]["value"], json!(3));
+        // Delete alias from `logs-debug`.
+        let del = route(
+            "DELETE /logs-debug/_alias/logs-prod HTTP/1.1",
+            b"",
+            "dev",
+            &state,
+        )
+        .unwrap();
+        assert!(del.starts_with("HTTP/1.1 200 OK"), "{del}");
+        let aliases_get = crate::response_body_json(
+            &route("GET /_alias/logs-prod HTTP/1.1", b"", "dev", &state).unwrap(),
+        );
+        assert!(aliases_get.get("logs-2026-02").is_some());
+        assert!(aliases_get.get("logs-debug").is_none());
+
+        // 5. Tenant & Restricted-Key Isolation (#234-style):
+        //    - Tenant `dev` searching `_all` or `*` NEVER sees `other/logs-2026-01`.
+        let all_dev = crate::response_body_json(
+            &route("POST /_all/_search HTTP/1.1", b"{}", "dev", &state).unwrap(),
+        );
+        assert_eq!(all_dev["hits"]["total"]["value"], json!(5));
+        assert!(all_dev["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["_id"] != "foreign-1"));
+        // Re-add `logs-2026-01` to `logs-prod` so `logs-prod` spans {logs-2026-01, logs-2026-02}.
+        assert!(route(
+            "PUT /logs-2026-01/_alias/logs-prod HTTP/1.1",
+            b"",
+            "dev",
+            &state,
+        )
+        .unwrap()
+        .starts_with("HTTP/1.1 200 OK"));
+        // Restricted key allowed ONLY `logs-2026-01`: searching `logs-*`, `_all`, AND alias `logs-prod`
+        // sees ONLY `logs-2026-01` (2 docs) and NEVER sees `logs-2026-02` or `logs-debug`!
+        let restricted = crate::auth::Principal {
+            tenant: "dev".into(),
+            scopes: kosha_control::Scopes::of(&[
+                kosha_control::Scope::Read,
+                kosha_control::Scope::Admin,
+            ]),
+            namespaces: Some(vec!["logs-2026-01".into()].into()),
+            expires_at: None,
+            key_id: Some("k-jan-only".into()),
+        };
+        crate::authz::with_principal(Some(restricted), || {
+            for path in [
+                "POST /logs-*/_search HTTP/1.1",
+                "POST /_all/_search HTTP/1.1",
+                "POST /logs-prod/_search HTTP/1.1",
+            ] {
+                let r = crate::response_body_json(&route(path, b"{}", "dev", &state).unwrap());
+                assert_eq!(r["hits"]["total"]["value"], json!(2), "{path}: {r}");
+                for hit in r["hits"]["hits"].as_array().unwrap() {
+                    assert_eq!(hit["_index"], json!("logs-2026-01"), "{path}: {hit}");
+                }
+            }
+            // Restricted admin key cannot attach an alias to forbidden namespace `logs-2026-02`.
+            let denied = route(
+                "POST /_aliases HTTP/1.1",
+                json!({"actions": [{"add": {"index": "logs-2026-02", "alias": "sneaky"}}]})
+                    .to_string()
+                    .as_bytes(),
+                "dev",
+                &state,
+            )
+            .unwrap();
+            assert!(denied.starts_with("HTTP/1.1 403 Forbidden"), "{denied}");
+        });
     }
 }

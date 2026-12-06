@@ -171,16 +171,451 @@ impl UnindexedCap {
 pub type TailFetcher =
     Box<dyn Fn(&NamespaceId, u64, Option<&str>) -> Result<UnindexedTail, KoshaError> + Send + Sync>;
 
+/// `KOSHA_INLINE_TAIL_SCAN_MAX_DOCS` default (#703): max unindexed tail size
+/// eligible for zero-disk inline in-memory scanning on filter-only / `match_all`
+/// / `ids` / `sort` strong queries. `0` disables inline scanning and always
+/// builds a transient segment.
+pub const DEFAULT_INLINE_TAIL_SCAN_MAX_DOCS: usize = 50_000;
+
+pub fn inline_tail_scan_max_docs() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("KOSHA_INLINE_TAIL_SCAN_MAX_DOCS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_INLINE_TAIL_SCAN_MAX_DOCS)
+    })
+}
+
+/// Whether `clause` can be evaluated directly over an in-memory `FilterStore` +
+/// document slice without building a transient inverted index (#703).
+fn filter_can_inline(clause: &kosha_core::FilterClause) -> bool {
+    use kosha_core::FilterClause;
+    match clause {
+        FilterClause::Term { .. }
+        | FilterClause::Terms { .. }
+        | FilterClause::Range { .. }
+        | FilterClause::MatchAll { .. }
+        | FilterClause::Ids { .. }
+        | FilterClause::Exists { .. }
+        | FilterClause::GeoDistance { .. }
+        | FilterClause::Prefix { .. }
+        | FilterClause::Glob { .. }
+        | FilterClause::Regex { .. } => true,
+        FilterClause::Bool { bool } => {
+            bool.must.iter().all(filter_can_inline)
+                && bool.must_not.iter().all(filter_can_inline)
+                && bool.should.iter().all(filter_can_inline)
+        }
+        FilterClause::ContainsTokens { .. }
+        | FilterClause::ContainsTokenSequence { .. }
+        | FilterClause::Spans { .. }
+        | FilterClause::Nested { .. } => false,
+    }
+}
+
+/// Whether `query` can scan the unindexed tail in memory without writing a
+/// transient segment to disk (#703). Covers filter-only, `match_all`, `ids`,
+/// and sorted log queries (e.g. Grafana Logs panels, `_mget`, `_doc`).
+pub fn query_can_inline_tail(query: &kosha_core::SearchQuery) -> bool {
+    // If sorting is requested alongside explicit `_source` field filtering,
+    // verify every sort field stays present on the materialized hits so
+    // `merge_inline_tail` can compare flushed and tail hits accurately.
+    let sort_fields_available = query.sort.iter().all(|spec| {
+        spec.fields.keys().all(|f| {
+            if f == "_score" || f == "_id" {
+                return true;
+            }
+            let base = kosha_core::base_field_name(f);
+            let inc = query
+                .source_includes
+                .as_deref()
+                .is_none_or(|list| list.iter().any(|p| p == f || p == base));
+            let exc = query
+                .source_excludes
+                .as_deref()
+                .is_some_and(|list| list.iter().any(|p| p == f || p == base));
+            inc && !exc
+        })
+    });
+    sort_fields_available
+        && query.query_text.trim().is_empty()
+        && query.wildcard.is_none()
+        && query.fuzzy.is_none()
+        && query.match_phrase.is_none()
+        && query.knn.is_none()
+        && query.sparse_knn.is_none()
+        && query.aggs.is_empty()
+        && query.highlight.is_none()
+        && query.rank_by.is_none()
+        && query.collapse.is_none()
+        && query.limit_per.is_none()
+        && query.search_after.is_none()
+        && query.rerank.is_none()
+        && query.filter.as_ref().is_none_or(filter_can_inline)
+}
+
+/// Build an in-memory `FilterStore` over `docs`, populating only fields referenced
+/// by `needed` (or all filterable fields when `needed` is empty / `None`).
+fn build_inline_filter_store(
+    docs: &[kosha_core::Document],
+    needed: Option<&std::collections::BTreeSet<String>>,
+) -> kosha_core::FilterStore {
+    use kosha_core::FieldType;
+    let mut store = kosha_core::FilterStore::default();
+    let ignore_above = kosha_segment::text_filter_ignore_above();
+    for (idx, doc) in docs.iter().enumerate() {
+        let doc_seq = idx as u32;
+        for field in &doc.fields {
+            if let Some(fields) = needed {
+                let base = kosha_core::base_field_name(&field.name);
+                if !fields.contains(&field.name) && !fields.contains(base) {
+                    continue;
+                }
+            }
+            match field.field_type {
+                FieldType::Keyword | FieldType::Uuid | FieldType::Boolean | FieldType::Date => {
+                    store
+                        .string_fields
+                        .entry(field.name.clone())
+                        .or_default()
+                        .push((doc_seq, field.value.clone()));
+                }
+                FieldType::GeoPoint => {
+                    if let Some((lat, lon)) = kosha_core::rank::parse_geo_str(&field.value) {
+                        store
+                            .string_fields
+                            .entry(field.name.clone())
+                            .or_default()
+                            .push((doc_seq, kosha_core::rank::canonical_geo(lat, lon)));
+                    }
+                }
+                FieldType::Integer => {
+                    if let Ok(v) = field.value.parse::<i64>() {
+                        store
+                            .integer_fields
+                            .entry(field.name.clone())
+                            .or_default()
+                            .push((doc_seq, v));
+                    }
+                }
+                FieldType::Float => {
+                    if let Ok(v) = field.value.parse::<f64>() {
+                        store
+                            .float_fields
+                            .entry(field.name.clone())
+                            .or_default()
+                            .push((doc_seq, v));
+                    }
+                }
+                FieldType::Text => {
+                    let within =
+                        ignore_above.is_none_or(|cap| field.value.chars().count() <= cap as usize);
+                    if within {
+                        store
+                            .string_fields
+                            .entry(field.name.clone())
+                            .or_default()
+                            .push((doc_seq, field.value.clone()));
+                    }
+                }
+                FieldType::Vector | FieldType::SparseVector => {}
+            }
+        }
+    }
+    store
+}
+
+fn check_inline_filter(
+    clause: &kosha_core::FilterClause,
+    store: &kosha_core::FilterStore,
+) -> Result<(), KoshaError> {
+    use kosha_core::FilterClause;
+    match clause {
+        FilterClause::Ids { .. } => Ok(()),
+        FilterClause::Bool { bool } => {
+            for c in &bool.must {
+                check_inline_filter(c, store)?;
+            }
+            for c in &bool.must_not {
+                check_inline_filter(c, store)?;
+            }
+            for c in &bool.should {
+                check_inline_filter(c, store)?;
+            }
+            Ok(())
+        }
+        other => kosha_core::check_filter(other, store).map_err(KoshaError::InvalidQuery),
+    }
+}
+
+fn evaluate_inline_filter(
+    clause: &kosha_core::FilterClause,
+    docs: &[kosha_core::Document],
+    store: &kosha_core::FilterStore,
+) -> kosha_core::DocSet {
+    use kosha_core::{DocSet, FilterClause};
+    let doc_count = docs.len() as u32;
+    match clause {
+        FilterClause::Ids { ids } => {
+            let wanted: std::collections::HashSet<&str> =
+                ids.values.iter().map(String::as_str).collect();
+            let mut set = DocSet::empty(doc_count);
+            for (idx, doc) in docs.iter().enumerate() {
+                if wanted.contains(doc.id.0.as_str()) {
+                    set.insert(idx as u32);
+                }
+            }
+            set
+        }
+        FilterClause::Bool { bool } => {
+            let mut set = DocSet::full(doc_count);
+            for c in &bool.must {
+                set.intersect_with(&evaluate_inline_filter(c, docs, store));
+            }
+            for c in &bool.must_not {
+                set.subtract(&evaluate_inline_filter(c, docs, store));
+            }
+            if !bool.should.is_empty() {
+                let min_match = bool.minimum_should_match.max(1);
+                if min_match == 1 {
+                    let mut any = DocSet::empty(doc_count);
+                    for c in &bool.should {
+                        any.union_with(&evaluate_inline_filter(c, docs, store));
+                    }
+                    set.intersect_with(&any);
+                } else {
+                    let mut counts: HashMap<u32, usize> = HashMap::new();
+                    for c in &bool.should {
+                        for d in evaluate_inline_filter(c, docs, store).iter() {
+                            *counts.entry(d).or_insert(0) += 1;
+                        }
+                    }
+                    let mut matched = DocSet::empty(doc_count);
+                    for (d, cnt) in counts {
+                        if cnt >= min_match {
+                            matched.insert(d);
+                        }
+                    }
+                    set.intersect_with(&matched);
+                }
+            }
+            set
+        }
+        other => kosha_core::evaluate_filter(other, store, doc_count),
+    }
+}
+
+fn filter_fields_for_source(
+    fields: &[kosha_core::Field],
+    includes: Option<&[String]>,
+    excludes: Option<&[String]>,
+) -> Vec<kosha_core::Field> {
+    fields
+        .iter()
+        .filter(|f| {
+            let inc = includes.is_none_or(|list| list.iter().any(|p| p == &f.name));
+            let exc = excludes.is_some_and(|list| list.iter().any(|p| p == &f.name));
+            inc && !exc
+        })
+        .cloned()
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+enum InlineSortVal {
+    Missing,
+    Num(f64),
+    Str(String),
+}
+
+fn inline_sort_val(hit: &kosha_core::ScoredDocument, field: &str) -> InlineSortVal {
+    if field == "_score" {
+        return InlineSortVal::Num(hit.score);
+    }
+    if field == "_id" {
+        return InlineSortVal::Str(hit.doc_id.0.clone());
+    }
+    let base = kosha_core::base_field_name(field);
+    let found = hit
+        .fields
+        .iter()
+        .rev()
+        .find(|f| f.name == field || f.name == base);
+    let Some(f) = found else {
+        return InlineSortVal::Missing;
+    };
+    match f.field_type {
+        kosha_core::FieldType::Integer | kosha_core::FieldType::Float => f
+            .value
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(InlineSortVal::Num)
+            .unwrap_or_else(|| InlineSortVal::Str(f.value.clone())),
+        _ => InlineSortVal::Str(f.value.clone()),
+    }
+}
+
+fn cmp_inline_hits(
+    a: &kosha_core::ScoredDocument,
+    b: &kosha_core::ScoredDocument,
+    sort: &[kosha_core::SortSpec],
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering as Ord;
+    for spec in sort {
+        for (field, order) in &spec.fields {
+            let desc = order.order.eq_ignore_ascii_case("desc");
+            let missing_first = order.missing_first().unwrap_or(!desc);
+            let va = inline_sort_val(a, field);
+            let vb = inline_sort_val(b, field);
+            let ord = match (&va, &vb) {
+                (InlineSortVal::Missing, InlineSortVal::Missing) => Ord::Equal,
+                (InlineSortVal::Missing, _) => {
+                    if missing_first {
+                        Ord::Less
+                    } else {
+                        Ord::Greater
+                    }
+                }
+                (_, InlineSortVal::Missing) => {
+                    if missing_first {
+                        Ord::Greater
+                    } else {
+                        Ord::Less
+                    }
+                }
+                (InlineSortVal::Num(x), InlineSortVal::Num(y)) => {
+                    let c = x.total_cmp(y);
+                    if desc {
+                        c.reverse()
+                    } else {
+                        c
+                    }
+                }
+                (InlineSortVal::Str(x), InlineSortVal::Str(y)) => {
+                    let c = x.cmp(y);
+                    if desc {
+                        c.reverse()
+                    } else {
+                        c
+                    }
+                }
+                (InlineSortVal::Num(x), InlineSortVal::Str(y)) => {
+                    let c = x.to_string().cmp(y);
+                    if desc {
+                        c.reverse()
+                    } else {
+                        c
+                    }
+                }
+                (InlineSortVal::Str(x), InlineSortVal::Num(y)) => {
+                    let c = x.cmp(&y.to_string());
+                    if desc {
+                        c.reverse()
+                    } else {
+                        c
+                    }
+                }
+            };
+            if ord != Ord::Equal {
+                return ord;
+            }
+        }
+    }
+    // Default tie-break: score descending, then doc_id ascending.
+    b.score
+        .total_cmp(&a.score)
+        .then_with(|| a.doc_id.0.cmp(&b.doc_id.0))
+}
+
+/// Evaluate `query` over in-memory `tail_docs` and merge into `result` (#703).
+/// Assumes `result` was fetched with `from = 0, max_results = orig_from + orig_limit`
+/// when `orig_from > 0` so cross-boundary pagination is exact.
+pub fn merge_inline_tail(
+    result: &mut kosha_core::SearchResult,
+    tail_docs: &[Arc<Vec<kosha_core::Document>>],
+    query: &kosha_core::SearchQuery,
+    orig_from: usize,
+    orig_limit: usize,
+) -> Result<(), KoshaError> {
+    let needed = query.filter_column_fields();
+    let needed_opt = (!needed.is_empty()).then_some(&needed);
+    let mut tail_matched = 0usize;
+    let mut tail_hits: Vec<kosha_core::ScoredDocument> = Vec::new();
+    for docs in tail_docs {
+        if docs.is_empty() {
+            continue;
+        }
+        let matching = match &query.filter {
+            None => kosha_core::DocSet::full(docs.len() as u32),
+            Some(clause) => {
+                let store = build_inline_filter_store(docs, needed_opt);
+                check_inline_filter(clause, &store)?;
+                evaluate_inline_filter(clause, docs, &store)
+            }
+        };
+        let count = matching.count();
+        tail_matched += count;
+        if orig_limit == 0 || count == 0 {
+            continue;
+        }
+        for doc_seq in matching.iter() {
+            let doc = &docs[doc_seq as usize];
+            let fields = filter_fields_for_source(
+                &doc.fields,
+                query.source_includes.as_deref(),
+                query.source_excludes.as_deref(),
+            );
+            tail_hits.push(kosha_core::ScoredDocument {
+                doc_id: doc.id.clone(),
+                score: 1.0,
+                fields,
+                highlights: None,
+                highlight: None,
+                rank_details: None,
+                fused_score: None,
+                rerank_score: None,
+            });
+        }
+    }
+    result.total_hits = result.total_hits.saturating_add(tail_matched);
+    if orig_limit == 0 {
+        result.results.clear();
+        return Ok(());
+    }
+    if !tail_hits.is_empty() {
+        result.results.extend(tail_hits);
+        if !query.sort.is_empty() {
+            result
+                .results
+                .sort_by(|a, b| cmp_inline_hits(a, b, &query.sort));
+        }
+    }
+    if orig_from > 0 {
+        if orig_from >= result.results.len() {
+            result.results.clear();
+        } else {
+            result.results.drain(..orig_from);
+        }
+    }
+    result.results.truncate(orig_limit);
+    Ok(())
+}
+
 /// A namespace's unindexed tail, built for searching: the transient
-/// segment (if the tail has documents) and the masks. Its directory is
-/// removed when the last search holding it finishes.
+/// segment (if materialized), or raw in-memory documents (`inline_docs`) for
+/// zero-disk inline filter/sort scans (#703), plus the masks. Its directory
+/// (when materialized) is removed when the last search holding it finishes.
 pub struct TailSegment {
     pub fingerprint: String,
     /// The manifest version the tail is relative to.
     pub base_version: u64,
-    /// Documents in the transient segment: `exhaustive_search_count`.
+    /// Documents in the tail: `exhaustive_search_count`.
     pub docs: u64,
     segment: Option<(SegmentId, Arc<kosha_core::Footer>)>,
+    /// Unindexed documents kept directly in memory when scanning inline (#703).
+    inline_docs: Option<Arc<Vec<kosha_core::Document>>>,
     masked: HashMap<SegmentId, Vec<u32>>,
     dir: Option<PathBuf>,
     /// The last manifest built from this tail, with the base snapshot it
@@ -241,10 +676,9 @@ impl TailSegment {
             }
         }
         if let Some((segment_id, footer)) = &self.segment {
-            manifest.segments.push(ManifestEntry {
-                segment_id: segment_id.clone(),
-                doc_count: footer.doc_count,
-            });
+            let mut entry = ManifestEntry::from_footer(footer, manifest.effective_time_field());
+            entry.segment_id = segment_id.clone();
+            manifest.segments.push(entry);
             manifest.remember_segment_footer(Arc::clone(footer));
         }
         let manifest = Arc::new(manifest);
@@ -277,6 +711,20 @@ impl SearchView {
     pub fn is_plain(&self) -> bool {
         self.tails.is_empty()
     }
+
+    /// Whether any tail in this view holds raw in-memory documents to be
+    /// merged inline rather than via a materialized transient segment (#703).
+    pub fn has_inline_docs(&self) -> bool {
+        self.tails.iter().any(|t| t.inline_docs.is_some())
+    }
+
+    /// Collect all inline document buffers attached to this view (#703).
+    pub fn inline_docs(&self) -> Vec<Arc<Vec<kosha_core::Document>>> {
+        self.tails
+            .iter()
+            .filter_map(|t| t.inline_docs.as_ref().map(Arc::clone))
+            .collect()
+    }
 }
 
 /// Per-process state of the strong-consistency path.
@@ -284,11 +732,14 @@ pub struct UnindexedState {
     /// Process-unique part of transient segment ids.
     instance: String,
     next_segment: AtomicU64,
-    /// The last tail built per namespace.
+    /// The last materialized tail segment built per namespace.
     tails: Mutex<HashMap<NamespaceId, Arc<TailSegment>>>,
-    /// One tail build at a time: concurrent strong searches over a new tail
-    /// wait for the first build instead of each building their own.
-    build: Mutex<()>,
+    /// The last zero-disk inline tail snapshot per namespace (#703).
+    inline_tails: Mutex<HashMap<NamespaceId, Arc<TailSegment>>>,
+    /// Per-namespace tail build lock (#703): concurrent strong searches on
+    /// different namespaces never block each other, while concurrent searches
+    /// on the same namespace share one build.
+    builds: Mutex<HashMap<NamespaceId, Arc<Mutex<()>>>>,
     /// HTTP client for the ingest pod's tail route (query pods only).
     http: Option<reqwest::blocking::Client>,
     /// Replaces the HTTP fetch in tests.
@@ -320,10 +771,20 @@ impl UnindexedState {
             instance: format!("{:x}{:x}", std::process::id(), nanos & 0xffff_ffff_ffff),
             next_segment: AtomicU64::new(0),
             tails: Mutex::new(HashMap::new()),
-            build: Mutex::new(()),
+            inline_tails: Mutex::new(HashMap::new()),
+            builds: Mutex::new(HashMap::new()),
             http,
             fetcher: None,
         }
+    }
+
+    fn build_lock(&self, namespace: &NamespaceId) -> Arc<Mutex<()>> {
+        self.builds
+            .lock()
+            .unwrap()
+            .entry(namespace.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 }
 
@@ -538,13 +999,29 @@ impl AppState {
         consistency: Consistency,
         max_staleness: Option<Duration>,
     ) -> Result<Option<SearchView>, String> {
+        self.search_view_for_query(namespace, consistency, max_staleness, None)
+    }
+
+    /// Like [`Self::search_view`], but when `query` is eligible for zero-disk
+    /// inline tail scanning (#703) and the tail is within
+    /// `KOSHA_INLINE_TAIL_SCAN_MAX_DOCS`, keeps tail documents in memory
+    /// instead of building a transient segment on disk.
+    pub fn search_view_for_query(
+        &self,
+        namespace: &NamespaceId,
+        consistency: Consistency,
+        max_staleness: Option<Duration>,
+        query: Option<&kosha_core::SearchQuery>,
+    ) -> Result<Option<SearchView>, String> {
+        let allow_inline =
+            inline_tail_scan_max_docs() > 0 && query.is_some_and(query_can_inline_tail);
         self.ensure_query_manifest_fresh(namespace, max_staleness)
             .map_err(|e| crate::search_error_response(&e))?;
         let Some(root) = self.indexer.manifest_shared(namespace) else {
             return Ok(None);
         };
         let Some(shards) = root.shards.filter(|&n| n > 1) else {
-            return self.namespace_view(namespace, consistency);
+            return self.namespace_view(namespace, consistency, allow_inline);
         };
         let shard_ids = kosha_core::sharding::shard_namespaces(namespace, shards);
         for shard in &shard_ids {
@@ -568,7 +1045,7 @@ impl AppState {
         let mut tails = Vec::new();
         let mut fallback = None;
         for shard in &shard_ids {
-            match self.namespace_view(shard, consistency)? {
+            match self.namespace_view(shard, consistency, allow_inline)? {
                 Some(view) => {
                     bases.push(Some(view.base));
                     searched.push(Some(view.search));
@@ -609,6 +1086,7 @@ impl AppState {
         &self,
         namespace: &NamespaceId,
         consistency: Consistency,
+        allow_inline: bool,
     ) -> Result<Option<SearchView>, String> {
         let plain = |base: Arc<Manifest>| SearchView {
             search: Arc::clone(&base),
@@ -634,14 +1112,32 @@ impl AppState {
             let Some(base) = self.indexer.manifest_shared(namespace) else {
                 return Ok(None);
             };
-            let cached = self
-                .unindexed
-                .tails
-                .lock()
-                .unwrap()
-                .get(namespace)
-                .filter(|tail| tail.base_version == base.version)
-                .cloned();
+            let cached = if allow_inline {
+                self.unindexed
+                    .inline_tails
+                    .lock()
+                    .unwrap()
+                    .get(namespace)
+                    .filter(|tail| tail.base_version == base.version)
+                    .cloned()
+                    .or_else(|| {
+                        self.unindexed
+                            .tails
+                            .lock()
+                            .unwrap()
+                            .get(namespace)
+                            .filter(|tail| tail.base_version == base.version)
+                            .cloned()
+                    })
+            } else {
+                self.unindexed
+                    .tails
+                    .lock()
+                    .unwrap()
+                    .get(namespace)
+                    .filter(|tail| tail.base_version == base.version)
+                    .cloned()
+            };
             let known = cached.as_ref().map(|tail| tail.fingerprint.as_str());
             let tail = self
                 .fetch_unindexed_tail(namespace, base.version, known)
@@ -679,6 +1175,10 @@ impl AppState {
             if tail.is_empty() {
                 self.drop_cached_tail(namespace);
                 return Ok(Some(plain(base)));
+            }
+            if allow_inline && tail.documents.len() <= inline_tail_scan_max_docs() {
+                let inline = self.install_inline_tail(namespace, tail);
+                return self.view_with_tail(namespace, base, inline).map(Some);
             }
             let built = self.install_tail(namespace, &base, tail).map_err(|e| {
                 crate::server_error(
@@ -823,15 +1323,42 @@ impl AppState {
         serde_json::from_str(&body).map_err(|e| format!("malformed tail from the ingest pod: {e}"))
     }
 
-    /// Build `tail` into a transient segment and make it the namespace's
-    /// cached tail (replacing, and forgetting, the previous one).
+    /// Cache `tail` directly in memory for zero-disk inline scanning (#703).
+    fn install_inline_tail(
+        &self,
+        namespace: &NamespaceId,
+        tail: UnindexedTail,
+    ) -> Arc<TailSegment> {
+        let docs = tail.documents.len() as u64;
+        let inline_docs = (!tail.documents.is_empty()).then(|| Arc::new(tail.documents));
+        let built = Arc::new(TailSegment {
+            fingerprint: tail.fingerprint,
+            base_version: tail.manifest_version,
+            docs,
+            segment: None,
+            inline_docs,
+            masked: tail.masked,
+            dir: None,
+            augmented: Mutex::new(None),
+        });
+        self.unindexed
+            .inline_tails
+            .lock()
+            .unwrap()
+            .insert(namespace.clone(), Arc::clone(&built));
+        built
+    }
+
+    /// Build `tail` into a transient single-shard segment and make it the
+    /// namespace's cached tail (replacing, and forgetting, the previous one).
     fn install_tail(
         &self,
         namespace: &NamespaceId,
         base: &Manifest,
         tail: UnindexedTail,
     ) -> Result<Arc<TailSegment>, KoshaError> {
-        let _build = self.unindexed.build.lock().unwrap();
+        let build_lock = self.unindexed.build_lock(namespace);
+        let _build = build_lock.lock().unwrap();
         if let Some(existing) = self.unindexed.tails.lock().unwrap().get(namespace) {
             if existing.fingerprint == tail.fingerprint {
                 return Ok(Arc::clone(existing));
@@ -848,8 +1375,14 @@ impl AppState {
             ));
             let dir = self.data_dir.join(&namespace.0).join(&id.0);
             let _ = std::fs::remove_dir_all(&dir);
+            // Transient tail segments live briefly on local disk only: force a
+            // single posting shard + single `filters.bin` (6 files instead of
+            // 265+) so continuous writes don't thrash directory creation (#703).
             let mut writer = kosha_segment::SegmentWriter::new(id.clone(), dir.clone())
-                .with_analysis(&base.analysis_config());
+                .with_analysis(&base.analysis_config())
+                .with_time_field(base.effective_time_field())
+                .with_single_posting_shard()
+                .with_filters_write_version(1);
             for doc in tail.documents {
                 writer.add_document(doc.id, doc.fields);
             }
@@ -867,6 +1400,7 @@ impl AppState {
             base_version: tail.manifest_version,
             docs,
             segment,
+            inline_docs: None,
             masked: tail.masked,
             dir,
             augmented: Mutex::new(None),
@@ -884,6 +1418,11 @@ impl AppState {
     }
 
     pub(crate) fn drop_cached_tail(&self, namespace: &NamespaceId) {
+        self.unindexed
+            .inline_tails
+            .lock()
+            .unwrap()
+            .remove(namespace);
         let previous = self.unindexed.tails.lock().unwrap().remove(namespace);
         if let Some(previous) = previous {
             self.forget_tail(namespace, &previous);
@@ -1003,5 +1542,132 @@ mod tests {
             crate::path_decode(&encode_path_segment("c++ café")),
             "c++ café"
         );
+    }
+
+    #[test]
+    fn inline_tail_merges_filter_ids_sort_and_pagination() {
+        use kosha_core::{
+            Document, DocumentId, Field, FilterClause, ScoredDocument, SearchQuery, SearchResult,
+            SortOrder, SortSpec, TotalHitsRelation,
+        };
+        let mut q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "filter": {
+                "bool": {
+                    "must": [
+                        {"term": {"service": "api"}},
+                        {"range": {"@timestamp": {"gte": "2026-12-01T00:00:02Z"}}}
+                    ]
+                }
+            },
+            "sort": [{"@timestamp": {"order": "desc"}}],
+            "from": 1,
+            "max_results": 2
+        }))
+        .unwrap();
+        assert!(query_can_inline_tail(&q));
+
+        // Base flushed result (fetched from=0, limit=from+max_results=3).
+        let mut base = SearchResult {
+            results: vec![ScoredDocument {
+                doc_id: DocumentId("flushed-1".into()),
+                score: 1.0,
+                fields: vec![
+                    Field::date_val("@timestamp", "2026-12-01T00:00:03Z"),
+                    Field::keyword("service", "api"),
+                ],
+                highlights: None,
+                highlight: None,
+                rank_details: None,
+                fused_score: None,
+                rerank_score: None,
+            }],
+            total_hits: 1,
+            total_hits_relation: TotalHitsRelation::Eq,
+            aggregations: None,
+            knn_degraded_segments: None,
+            rerank_degraded: None,
+            rerank_degraded_reason: None,
+            knn_mode: None,
+            knn_filtered_candidates: None,
+            exhaustive_search_count: 0,
+            consistency_fallback: None,
+        };
+
+        let tail = Arc::new(vec![
+            Document {
+                id: DocumentId("tail-old".into()),
+                fields: vec![
+                    Field::date_val("@timestamp", "2026-12-01T00:00:01Z"),
+                    Field::keyword("service", "api"),
+                ],
+            },
+            Document {
+                id: DocumentId("tail-mid".into()),
+                fields: vec![
+                    Field::date_val("@timestamp", "2026-12-01T00:00:02Z"),
+                    Field::keyword("service", "api"),
+                ],
+            },
+            Document {
+                id: DocumentId("tail-new".into()),
+                fields: vec![
+                    Field::date_val("@timestamp", "2026-12-01T00:00:05Z"),
+                    Field::keyword("service", "api"),
+                ],
+            },
+            Document {
+                id: DocumentId("tail-other-svc".into()),
+                fields: vec![
+                    Field::date_val("@timestamp", "2026-12-01T00:00:06Z"),
+                    Field::keyword("service", "billing"),
+                ],
+            },
+        ]);
+
+        merge_inline_tail(&mut base, &[Arc::clone(&tail)], &q, 1, 2).unwrap();
+        // Matching docs in desc order: tail-new (05Z), flushed-1 (03Z), tail-mid (02Z).
+        // Total = 3; page from=1, limit=2 => [flushed-1, tail-mid].
+        assert_eq!(base.total_hits, 3);
+        let ids: Vec<&str> = base.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+        assert_eq!(ids, vec!["flushed-1", "tail-mid"]);
+
+        // Ids filter also evaluates inline without building a segment.
+        q.filter = Some(FilterClause::Ids {
+            ids: kosha_core::IdsFilter {
+                values: vec!["tail-old".into(), "tail-new".into()],
+            },
+        });
+        q.sort = vec![SortSpec {
+            fields: HashMap::from([(
+                "_id".into(),
+                SortOrder {
+                    order: "asc".into(),
+                    missing: None,
+                },
+            )]),
+        }];
+        assert!(query_can_inline_tail(&q));
+        let mut empty = SearchResult {
+            results: Vec::new(),
+            total_hits: 0,
+            total_hits_relation: TotalHitsRelation::Eq,
+            aggregations: None,
+            knn_degraded_segments: None,
+            rerank_degraded: None,
+            rerank_degraded_reason: None,
+            knn_mode: None,
+            knn_filtered_candidates: None,
+            exhaustive_search_count: 0,
+            consistency_fallback: None,
+        };
+        merge_inline_tail(&mut empty, &[tail], &q, 0, 10).unwrap();
+        assert_eq!(empty.total_hits, 2);
+        let ids: Vec<&str> = empty.results.iter().map(|h| h.doc_id.0.as_str()).collect();
+        assert_eq!(ids, vec!["tail-new", "tail-old"]);
+
+        // Lexical query falls back to transient segment build.
+        q.query_text = "timeout".into();
+        assert!(!query_can_inline_tail(&q));
     }
 }

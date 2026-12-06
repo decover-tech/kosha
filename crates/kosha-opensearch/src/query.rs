@@ -5,7 +5,8 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::dates::date_bound;
+use crate::dates::date_bound_with_format;
+use crate::lucene::{translate_query_string, translate_simple_query_string};
 use crate::scoring::{function_score, knn, script_score_knn};
 use crate::util::{
     as_list, fmt_g, obj, one, py_float, py_int, py_str, repr, scalar, truthy, unknown_keys,
@@ -15,6 +16,7 @@ use crate::util::{
 /// Clauses [`to_filter`] translates, in filter or query context.
 pub const FILTER_KINDS: &[&str] = &[
     "match_all",
+    "match_none",
     "term",
     "terms",
     "range",
@@ -23,6 +25,8 @@ pub const FILTER_KINDS: &[&str] = &[
     "bool",
     "ids",
     "nested",
+    "query_string",
+    "simple_query_string",
 ];
 /// Full-text leaves [`text_leaf`] translates.
 pub const TEXT_QUERY_KINDS: &[&str] = &["match", "multi_match", "match_phrase", "wildcard"];
@@ -46,6 +50,7 @@ const BOOL_KEYS: &[&str] = &[
     "should",
     "minimum_should_match",
     "boost",
+    "adjust_pure_negative",
 ];
 
 fn match_all() -> Value {
@@ -77,6 +82,9 @@ pub fn to_filter(clause: &Value) -> Res<Value> {
     let spec_map = obj(spec);
     match kind {
         "match_all" => Ok(match_all()),
+        "match_none" => Ok(json!({"bool": {"must_not": [{"match_all": {}}]}})),
+        "query_string" => tree_filter(&translate_query_string(spec)?),
+        "simple_query_string" => tree_filter(&translate_simple_query_string(spec)?),
         "ids" => {
             let values = as_list(spec_map.get("values"))
                 .iter()
@@ -185,10 +193,15 @@ pub fn to_filter(clause: &Value) -> Res<Value> {
                     return unsupported(format!("range option(s) {extra}"));
                 }
                 let zone = bounds.get("time_zone").and_then(Value::as_str);
+                let format = bounds.get("format").and_then(Value::as_str);
+                let field_is_ts = matches!(field.as_str(), "@timestamp" | "timestamp");
                 let mut b = Map::new();
                 for (k, v) in bounds {
                     if BOUND_KEYS.contains(&k.as_str()) && !v.is_null() {
-                        b.insert(k.clone(), Value::String(date_bound(v, k, zone)?));
+                        b.insert(
+                            k.clone(),
+                            Value::String(date_bound_with_format(v, k, zone, format, field_is_ts)?),
+                        );
                     }
                 }
                 out.insert(field.clone(), Value::Object(b));
@@ -906,6 +919,9 @@ pub fn tree_filter(clause: &Value) -> Res<Value> {
     };
     match kind.as_str() {
         "match_all" => return Ok(match_all()),
+        "match_none" => return Ok(json!({"bool": {"must_not": [{"match_all": {}}]}})),
+        "query_string" => return tree_filter(&translate_query_string(spec)?),
+        "simple_query_string" => return tree_filter(&translate_simple_query_string(spec)?),
         "function_score" => {
             let spec = obj(spec);
             if function_score(&spec)?.is_some() {
@@ -1057,6 +1073,12 @@ pub fn rank_clauses(clause: &Value, weight: f64, out: &mut Vec<Value>) -> Res<()
         return Ok(());
     }
     let kind = kind.as_str();
+    if kind == "query_string" {
+        return rank_clauses(&translate_query_string(spec)?, weight, out);
+    }
+    if kind == "simple_query_string" {
+        return rank_clauses(&translate_simple_query_string(spec)?, weight, out);
+    }
     if kind == "function_score" {
         return rank_clauses(obj(spec).get("query").unwrap_or(&Value::Null), weight, out);
     }
@@ -1151,6 +1173,14 @@ fn absorb(clause: &Value, plan: &mut Plan, required: bool) -> Res<()> {
         return unsupported(format!("query clause {}", repr(clause)));
     };
     match kind.as_str() {
+        "match_none" => {
+            plan.match_none = true;
+            return Ok(());
+        }
+        "query_string" => return absorb(&translate_query_string(spec)?, plan, required),
+        "simple_query_string" => {
+            return absorb(&translate_simple_query_string(spec)?, plan, required)
+        }
         "function_score" => {
             let spec = obj(spec);
             if let Some(rank_by) = function_score(&spec)? {

@@ -57,6 +57,7 @@ mod compaction_sched;
 mod opensearch_byquery;
 mod opensearch_docs;
 mod opensearch_indices;
+mod opensearch_multi;
 mod opensearch_routes;
 mod opensearch_scroll;
 mod placement;
@@ -115,6 +116,7 @@ mod publish_lag;
 mod query_pool;
 mod registered;
 mod rerank;
+mod retention_sched;
 mod role;
 mod routes;
 #[cfg(feature = "s3")]
@@ -1817,6 +1819,9 @@ pub(crate) struct WriteMode {
     /// own landed document, the condition fails, and the write is
     /// reported `skipped`).
     pub(crate) replay_safe: bool,
+    /// Caller guarantees every document id in this batch is globally fresh
+    /// (e.g. auto-generated `_bulk` log ids, #703): skips `IdIndex` lookups.
+    pub(crate) append_only: bool,
 }
 
 impl WriteMode {
@@ -1824,6 +1829,7 @@ impl WriteMode {
     pub(crate) const PLAIN: Self = Self {
         skip_backpressure: false,
         replay_safe: true,
+        append_only: false,
     };
 }
 
@@ -1868,6 +1874,7 @@ fn write_mode(
         skip_backpressure,
         replay_safe: !condition
             .is_some_and(|c| c.not_exists || c.op == Some(kosha_core::ConditionOp::Lt)),
+        append_only: false,
     }
 }
 
@@ -6844,9 +6851,10 @@ impl AppState {
     }
 
     /// The footer phase's fetch: `footer.json` for every `manifest`
-    /// segment the manifest carries no footer for. A local copy that does
-    /// not match the CRC the manifest records for a rewritten footer (bloom
-    /// rebuild) is the old one and is removed first, so it is fetched
+    /// segment the manifest carries no footer for and that is not already
+    /// ruled out by `ManifestEntry::time_bounds` (#702). A local copy that
+    /// does not match the CRC the manifest records for a rewritten footer
+    /// (bloom rebuild) is the old one and is removed first, so it is fetched
     /// again. Returns the files and bytes downloaded.
     /// Remove any local `footer.json` whose CRC disagrees with the manifest's
     /// recorded rewritten footer (`manifest.footer_crc32`), so the subsequent
@@ -6875,11 +6883,18 @@ impl AppState {
         &self,
         ns: &NamespaceId,
         manifest: &kosha_core::Manifest,
+        query: Option<&SearchQuery>,
         request: &Arc<RequestHydration>,
     ) -> (usize, u64) {
         self.prune_stale_local_footers(ns, manifest);
+        let time_field = manifest.effective_time_field();
         let mut missing = Vec::new();
         for entry in &manifest.segments {
+            if query.is_some_and(|q| {
+                q.has_prunable_filter() && q.manifest_entry_pruned_by_range(time_field, entry)
+            }) {
+                continue;
+            }
             if manifest.segment_footer(&entry.segment_id).is_some() {
                 continue;
             }
@@ -6992,17 +7007,27 @@ impl AppState {
             .collect();
 
         // Persisted manifests no longer carry footers (#241). When a query
-        // cannot prune any segment via footers and needs neither kNN vector
-        // columns nor filter columns (e.g. unfiltered composite BM25 `rank_by`
-        // or warmup probes), collapse the separate Round-1 `footer.json` fetch
-        // into the scoring-set round so `footer.json`, `inverted.idx`, and
-        // `doc_store.offsets` hydrate together in one S3 round trip.
-        let defer_footers = !needs_bloom_check && knn_field.is_none() && filter_fields.is_none();
+        // cannot prune any segment via manifest time_bounds or footers and
+        // needs neither kNN vector columns nor filter columns (e.g. unfiltered
+        // composite BM25 `rank_by` or warmup probes), collapse the separate
+        // Round-1 `footer.json` fetch into the scoring-set round so
+        // `footer.json`, `inverted.idx`, and `doc_store.offsets` hydrate
+        // together in one S3 round trip.
+        let time_field = manifest.effective_time_field();
+        let any_manifest_range_pruned = query.has_prunable_filter()
+            && manifest
+                .segments
+                .iter()
+                .any(|entry| query.manifest_entry_pruned_by_range(time_field, entry));
+        let defer_footers = !needs_bloom_check
+            && !any_manifest_range_pruned
+            && knn_field.is_none()
+            && filter_fields.is_none();
         let (footer_files, footer_bytes) = if defer_footers {
             self.prune_stale_local_footers(ns, manifest);
             (0, 0)
         } else {
-            self.fetch_missing_footers(ns, manifest, request)
+            self.fetch_missing_footers(ns, manifest, Some(query), request)
         };
         let mut fetched_footers = self.remember_local_footers(ns, manifest);
 
@@ -7076,8 +7101,13 @@ impl AppState {
                 .iter()
                 .map(|entry| segment_footer(entry).and_then(|f| f.analysis.as_ref()))
                 .collect();
-            let stats_terms = kosha_query::namespace_stats_terms(query, analyses.iter().copied())
-                .filter(|t| !t.is_empty());
+            let skip_stats_for_range = kosha_query::range_prune_skips_bm25_stats();
+            let stats_terms = if any_manifest_range_pruned && skip_stats_for_range {
+                None
+            } else {
+                kosha_query::namespace_stats_terms(query, analyses.iter().copied())
+                    .filter(|t| !t.is_empty())
+            };
             // Footers borrowed, never cloned: they hold every bloom. A segment
             // with no cached footer was already read (once) into
             // `fetched_footers` above.
@@ -7089,6 +7119,10 @@ impl AppState {
                     .iter()
                     .cloned()
                     .zip(&manifest.segments)
+                    .filter(|(_, entry)| {
+                        !(query.has_prunable_filter()
+                            && query.manifest_entry_pruned_by_range(time_field, entry))
+                    })
                     .filter(|(_, entry)| {
                         knn_pruned
                             .as_ref()
@@ -7164,6 +7198,7 @@ impl AppState {
             posting_blob_files_for_query(query, &query_analysis, analyses.iter().copied());
         let posting_terms =
             posting_terms_for_query(query, &query_analysis, analyses.iter().copied());
+
         let postings_outcome = self.ensure_query_postings(
             ns,
             manifest,
@@ -7955,8 +7990,17 @@ impl AppState {
         request: &Arc<RequestHydration>,
         pins: &mut SegmentPins<'_>,
     ) -> HydrationOutcome {
-        let seg_paths: Vec<PathBuf> = manifest
+        let time_field = manifest.effective_time_field();
+        let candidate_entries: Vec<&kosha_core::ManifestEntry> = manifest
             .segments
+            .iter()
+            .filter(|entry| {
+                !(query.has_prunable_filter()
+                    && query.manifest_entry_pruned_by_range(time_field, entry))
+            })
+            .collect();
+        let any_manifest_range_pruned = candidate_entries.len() < manifest.segments.len();
+        let seg_paths: Vec<PathBuf> = candidate_entries
             .iter()
             .map(|entry| manifest.segment_dir(&self.data_dir, ns, &entry.segment_id))
             .collect();
@@ -7964,8 +8008,7 @@ impl AppState {
         // means every segment's scoring set is present). Held together for
         // this call, as `hydrate_segments_for_search` holds the ones it
         // reads: usually borrowed from the manifest, which caches them.
-        let footers: Vec<Option<std::borrow::Cow<'_, kosha_core::Footer>>> = manifest
-            .segments
+        let footers: Vec<Option<std::borrow::Cow<'_, kosha_core::Footer>>> = candidate_entries
             .iter()
             .zip(&seg_paths)
             .map(|(entry, dir)| {
@@ -7979,8 +8022,13 @@ impl AppState {
             .map(|footer| footer.as_deref().and_then(|f| f.analysis.as_ref()))
             .collect();
         let query_analysis = kosha_query::QueryAnalysis::new(query);
-        let stats_terms = kosha_query::namespace_stats_terms(query, analyses.iter().copied())
-            .filter(|t| !t.is_empty());
+        let stats_terms =
+            if any_manifest_range_pruned && kosha_query::range_prune_skips_bm25_stats() {
+                None
+            } else {
+                kosha_query::namespace_stats_terms(query, analyses.iter().copied())
+                    .filter(|t| !t.is_empty())
+            };
         let (scoring, stats_only) = search_segment_sets(
             query,
             &query_analysis,
@@ -9306,6 +9354,7 @@ fn main() {
     #[cfg(feature = "s3")]
     state.spawn_background_durability_sweep();
     state.spawn_local_gc();
+    state.spawn_retention_scheduler();
     state.spawn_cache_evictor();
     state.spawn_deletion_purge(deletion_purge_settings);
     state.spawn_exports(export_settings);
@@ -11588,6 +11637,10 @@ fn normalize_base64_vectors(documents: &mut [kosha_core::Document]) -> Result<()
 }
 
 fn handle_index(body: &[u8], state: &AppState) -> String {
+    handle_index_with_mode(body, state, false)
+}
+
+fn handle_index_with_mode(body: &[u8], state: &AppState, append_only: bool) -> String {
     let mut request: IndexRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
@@ -11602,7 +11655,10 @@ fn handle_index(body: &[u8], state: &AppState) -> String {
 
     let ns = request.namespace;
     let mut documents = request.documents;
-    let mode = write_mode(skip_backpressure, request.condition.as_ref());
+    let mut mode = write_mode(skip_backpressure, request.condition.as_ref());
+    if append_only && request.condition.is_none() {
+        mode.append_only = true;
+    }
     if let (Some(ref condition), Some(shards)) =
         (&request.condition, state.indexer.shard_count(&ns))
     {
@@ -12165,7 +12221,7 @@ fn index_into_with(
     // the fallback for what still needs it (a WAL recovery that has to
     // tombstone flushed copies, a footer that stayed unreadable).
     #[cfg(feature = "s3")]
-    if !state.indexer.append_ready(&ns) && !prepare_append(state, &ns)? {
+    if !mode.append_only && !state.indexer.append_ready(&ns) && !prepare_append(state, &ns)? {
         let manifest = {
             let indexer = &state.indexer;
             indexer.manifest_cloned(&ns)
@@ -12193,7 +12249,12 @@ fn index_into_with(
     let (count, manifest_changed, flushed_here) = {
         let indexer = &state.indexer;
         let mut flushed_here = false;
-        let (count, needs_flush) = match indexer.index_documents_deferred(ns.clone(), documents) {
+        let index_res = if mode.append_only {
+            indexer.index_documents_deferred_append_only(ns.clone(), documents)
+        } else {
+            indexer.index_documents_deferred(ns.clone(), documents)
+        };
+        let (count, needs_flush) = match index_res {
             Ok(outcome) => outcome,
             // A rejected document (e.g. a vector of the wrong dimension
             // for its field, #204) is the client's error.
@@ -12216,7 +12277,7 @@ fn index_into_with(
         // manifest: detect that via the version.
         if needs_flush {
             let (docs, bytes) = indexer.unindexed_usage(&ns);
-            let behind = bg_flush::over_backlog(docs, bytes, indexer.flush_triggers());
+            let behind = bg_flush::over_backlog(docs, bytes, indexer.effective_flush_triggers(&ns));
             if state.flush_queue.active() && !behind {
                 state.flush_queue.push(&ns);
             } else {
@@ -13106,14 +13167,28 @@ fn delete_in(
     state.ensure_writable(ns)?;
     #[cfg(feature = "s3")]
     if let Some(manifest) = state.indexer.manifest_cloned(ns) {
+        let time_field = manifest.effective_time_field();
         let paths: Vec<PathBuf> = manifest
             .segments
             .iter()
+            .filter(|e| {
+                // Prune segments whose manifest time bounds or cached footer
+                // column stats cannot overlap the delete filter (#702).
+                let bounds_ok = e.time_bounds.is_none_or(|b| {
+                    kosha_core::manifest_entry_may_match_range(filter, time_field, b)
+                });
+                let footer_ok = manifest
+                    .segment_footer(&e.segment_id)
+                    .is_none_or(|f| kosha_core::footer_stats_may_match(filter, f));
+                bounds_ok && footer_ok
+            })
             .map(|e| manifest.segment_dir(&state.data_dir, ns, &e.segment_id))
             .collect();
-        let outcome = state.ensure_segments_local(&paths, false);
-        if let Some(error) = hydration_error_response(&outcome) {
-            return Err(error);
+        if !paths.is_empty() {
+            let outcome = state.ensure_segments_local(&paths, false);
+            if let Some(error) = hydration_error_response(&outcome) {
+                return Err(error);
+            }
         }
     }
 
@@ -13389,10 +13464,9 @@ fn search_post_in(
         },
         None => None,
     };
-    let first_stage = query.first_stage_query();
     // What hydration and the searcher see. The cache key below uses the
     // full request, so rerank parameters are part of it.
-    let search_query = first_stage.as_ref().unwrap_or(&query);
+    let first_stage = query.first_stage_query();
 
     // Shared, not copied: see `Indexer::manifest_shared`. A sharded
     // namespace (#207) is searched through one merged view of its shards.
@@ -13404,7 +13478,12 @@ fn search_post_in(
     let view: &unindexed::SearchView = match pinned {
         Some(view) => view,
         None => {
-            owned_view = match state.search_view(&ns, consistency, max_staleness) {
+            owned_view = match state.search_view_for_query(
+                &ns,
+                consistency,
+                max_staleness,
+                Some(first_stage.as_ref().unwrap_or(&query)),
+            ) {
                 Ok(Some(view)) => view,
                 Ok(None) => return namespace_not_found(&ns.0),
                 Err(response) => return response,
@@ -13416,22 +13495,22 @@ fn search_post_in(
     let searched: &kosha_core::Manifest = &view.search;
     let tombstones = Some(&searched.tombstones);
 
-    // ── Whole-response result cache ─────────────────────────────────────
-    // Real query traffic is Zipfian in queries too; identical requests
-    // against an unchanged namespace re-pay the full scoring pass today.
-    // Keyed by (namespace, manifest_version, canonical query): a publish
-    // bumps the version and orphans stale entries, the same free
-    // invalidation the hydration-verdict and blob-presence caches use.
-    // kNN queries are cacheable too — ANN probing is deterministic for a
-    // fixed manifest — but their embedding is digested rather than
-    // inlined (see `canonical_query_for_cache`): a 1024-dim vector is
-    // ~14KB of JSON. Deletions are part of a versioned snapshot; immutable
-    // generation references also participate in cache identity.
-    // A `rank_by` decaying from `"now"` (#212) answers differently a moment
-    // later on an unchanged manifest, so it is never cached.
-    let time_dependent = query
-        .score_modifiers()
-        .is_some_and(|rank_by| rank_by.is_time_dependent());
+    // #708: inject query-time cutoff filter for segments straddling a
+    // namespace's retention policy so expired docs disappear immediately.
+    let mut query = query;
+    let retention_straddling =
+        kosha_core::apply_retention_cutoff(&mut query, searched, unix_millis() as i64);
+    let first_stage = if retention_straddling {
+        query.first_stage_query()
+    } else {
+        first_stage
+    };
+    let search_query = first_stage.as_ref().unwrap_or(&query);
+
+    let time_dependent = retention_straddling
+        || query
+            .score_modifiers()
+            .is_some_and(|rank_by| rank_by.is_time_dependent());
     // A search that included unindexed writes (#255) answers for more than
     // `manifest.version`, so it neither reads nor fills the cache.
     let cache_key = if result_cache_budget() > 0
@@ -13701,10 +13780,24 @@ fn search_post_in(
     #[cfg(not(feature = "s3"))]
     let vector_fetch: Option<kosha_query::VectorSpanFetch<'_>> = None;
 
+    let inline_tail = view.has_inline_docs();
+    let orig_from = search_query.from;
+    let orig_limit = search_query.max_results;
+    let adjusted_query;
+    let effective_query = if inline_tail && orig_from > 0 {
+        let mut q = search_query.clone();
+        q.from = 0;
+        q.max_results = orig_from.saturating_add(orig_limit);
+        adjusted_query = q;
+        &adjusted_query
+    } else {
+        search_query
+    };
+
     match state.searcher.search_with_hydrators_and_pruning(
         &ns,
         searched,
-        search_query,
+        effective_query,
         tombstones,
         doc_store_hydrator,
         vector_fetch,
@@ -13714,6 +13807,18 @@ fn search_post_in(
             // Scoring is done; a reranker round trip must not hold a
             // scoring slot.
             drop(slot);
+            if inline_tail {
+                let tail_docs = view.inline_docs();
+                if let Err(e) = unindexed::merge_inline_tail(
+                    &mut result,
+                    &tail_docs,
+                    search_query,
+                    orig_from,
+                    orig_limit,
+                ) {
+                    return search_error_response(&e);
+                }
+            }
             result.exhaustive_search_count = view.exhaustive_search_count();
             result.consistency_fallback = view.fallback.clone();
             #[cfg(feature = "s3")]
@@ -14670,6 +14775,25 @@ fn scope_body_to_namespace(
 }
 
 fn handle_index_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppState) -> String {
+    handle_index_with_ns_mode(namespace, tenant, body, state, false)
+}
+
+pub(crate) fn handle_index_with_ns_append_only(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    state: &AppState,
+) -> String {
+    handle_index_with_ns_mode(namespace, tenant, body, state, true)
+}
+
+fn handle_index_with_ns_mode(
+    namespace: &str,
+    tenant: &str,
+    body: &[u8],
+    state: &AppState,
+    append_only: bool,
+) -> String {
     let scoped_ns = tenant_namespace(tenant, namespace);
     let body_val: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -14683,7 +14807,7 @@ fn handle_index_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppS
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    handle_index(&modified_body, state)
+    handle_index_with_mode(&modified_body, state, append_only)
 }
 
 /// Column-oriented upserts (G04, #811): `{"columns": {"id": [..], "f":
@@ -17207,6 +17331,7 @@ fn manifest_from_footers(footers: Vec<kosha_core::Footer>) -> kosha_core::Manife
         segments.push(kosha_core::ManifestEntry {
             segment_id: footer.segment_id.clone(),
             doc_count: footer.doc_count,
+            time_bounds: None,
         });
         segment_footers.insert(footer.segment_id.clone(), std::sync::Arc::new(footer));
     }
@@ -17410,6 +17535,8 @@ fn segment_search_hydration(
         });
     if admitted {
         SegmentHydration::Scoring
+    } else if query.segment_pruned_by_range(footer) && kosha_query::range_prune_skips_bm25_stats() {
+        SegmentHydration::Skip
     } else if stats_terms.is_some_and(|terms| {
         segment_may_contain_terms(terms, TermBloomMode::Or, footer.term_bloom.as_ref())
     }) {
@@ -20705,6 +20832,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId(segment.into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22641,6 +22769,7 @@ mod tests {
             vector_fields: None,
             multi_vectors: Vec::new(),
             doc_store_compression: None,
+            time_bounds: None,
         };
         let mut query: SearchQuery = serde_json::from_str(
             r#"{"query_text": "contract breach", "filter": {"term": {"matter": "m1"}}}"#,
@@ -24278,14 +24407,17 @@ mod tests {
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-1".into()),
                     doc_count: 10,
+                    time_bounds: None,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-2".into()),
                     doc_count: 10,
+                    time_bounds: None,
                 },
                 kosha_core::ManifestEntry {
                     segment_id: kosha_core::SegmentId("seg-3".into()),
                     doc_count: 10,
+                    time_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -25012,6 +25144,7 @@ mod tests {
             vector_fields: Default::default(),
             multi_vectors: Default::default(),
             doc_store_compression: None,
+            time_bounds: None,
         }
     }
 
@@ -26965,6 +27098,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId("seg-1".into()),
                 doc_count: 10,
+                time_bounds: None,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -27250,6 +27384,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId("seg".into()),
                 doc_count: 2000,
+                time_bounds: None,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -27309,6 +27444,7 @@ mod tests {
             segments: vec![kosha_core::ManifestEntry {
                 segment_id: kosha_core::SegmentId("seg-1".into()),
                 doc_count: 10,
+                time_bounds: None,
             }],
             segment_footers: HashMap::new(),
             footer_crc32: Default::default(),
@@ -30754,6 +30890,7 @@ mod tests {
             vector_fields: None,
             multi_vectors: Vec::new(),
             doc_store_compression: None,
+            time_bounds: None,
         };
         // Deliberately unsorted input: S3 listing order must not leak into
         // the rebuilt manifest.

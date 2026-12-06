@@ -712,7 +712,22 @@ pub(crate) fn documents_vector_dimensions(documents: &[kosha_core::Document]) ->
 /// manifest is not loaded or the listing failed: no snapshot is better
 /// than a wrong one.
 pub(crate) fn namespace_stored_bytes(state: &AppState, ns: &NamespaceId) -> Option<u64> {
-    let manifest = state.indexer.manifest_shared(ns)?;
+    // Prefer the committed manifest from the control store when newer than the
+    // pod's in-memory copy, so whole-segment retention drops (#708) or
+    // compactions committed by Role::Indexer stop billing expired bytes
+    // immediately without waiting for an ingest rebase (#348).
+    let local = state.indexer.manifest_shared(ns);
+    let committed = state
+        .controller
+        .lock()
+        .ok()
+        .and_then(|ctrl| ctrl.manifest(ns).cloned());
+    let manifest = match (committed, local) {
+        (Some(c), Some(l)) if c.version >= l.version => std::sync::Arc::new(c),
+        (Some(c), None) => std::sync::Arc::new(c),
+        (_, Some(l)) => l,
+        (None, None) => return None,
+    };
     owned_segment_bytes(state, ns, &manifest, false)
 }
 
