@@ -6,6 +6,36 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.7.1] - 2026-12-06
+
+Hotfix on the `0.7.0` line carrying only PR #923 (v9 blocked inverted
+dictionary + `inverted.prefix` sparse prefix index):
+
+- **Blocked inverted dictionary + `inverted.prefix` sidecar (#923)**:
+  adds v9 blocked `inverted.idx` (independently zstd-compressed ~32 KiB
+  front-coded sorted dictionary blocks + trailing prefix index) and a tiny
+  standalone `inverted.prefix` sidecar (~10–40 KiB per 30 MiB dictionary,
+  including a 256-bit posting-shard inventory bitmap), plus ranged
+  dictionary-block hydration (`DictSpanHydrator`, `inverted.idx.spans/`,
+  `kosha-dict-promote`) across both cold and cached-verdict search paths.
+  Cold point-lookup BM25 queries across large multi-segment namespaces
+  fetch only `inverted.prefix` + covering dictionary blocks instead of
+  whole ~30 MiB `inverted.idx` files, preventing `search_hydration_limit`
+  429s while keeping wildcard/fuzzy/prefix queries falling back cleanly to
+  whole `inverted.idx`.
+- **Online in-place backfill (`POST /v1/admin/backfill-inverted-prefix`)**:
+  converts existing compacted v6 segments in place across both unsharded
+  and sharded namespaces without re-indexing (`concurrency` parallel
+  workers, downloading only `footer.json` + `inverted.idx`, uploading
+  `inverted.idx` → `inverted.prefix` → `footer.json` + `_COMMIT` in safe
+  reader order, and publishing updated manifests with `ipx: true`).
+- **Rolling-upgrade safe**: `KOSHA_INVERTED_PREFIX_INDEX` defaults to
+  `auto` (fresh flushes keep monolithic v6 while compaction preserves v9);
+  flip `KOSHA_INVERTED_PREFIX_INDEX=on` once every pod runs `0.7.1+`.
+  Also adds `KOSHA_DICT_BLOCK_CACHE_MAX_BYTES`,
+  `KOSHA_INVERTED_DICT_READ_MODE`, and
+  `KOSHA_DICT_SPAN_{COALESCE_GAP_BYTES,PROMOTE_GETS,PROMOTE_BYTES}`.
+
 ## [0.7.0] - 2026-12-06
 
 Everything merged to `main` since 0.6.1 apart from the two changes that
