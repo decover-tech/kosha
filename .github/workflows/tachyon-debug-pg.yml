@@ -10,6 +10,22 @@ jobs:
     runs-on: tachyon-ubuntu-24.04-4x
     timeout-minutes: 10
     steps:
+      - name: netfilter in the VM
+        continue-on-error: true
+        run: |
+          set +e -x
+          uname -a; cat /proc/cmdline
+          update-alternatives --display iptables | head -5
+          sudo iptables --version; sudo iptables -t nat -L -n 2>&1 | head -5
+          sudo iptables-legacy -t nat -L -n 2>&1 | head -5
+          sudo nft list tables 2>&1 | head
+          ls /proc/net/ | tr '\n' ' '; echo
+          ls /proc/net/netfilter 2>&1; cat /proc/net/ip_tables_names 2>&1
+          (zcat /proc/config.gz 2>/dev/null || cat /boot/config-$(uname -r) 2>/dev/null) | grep -E 'NF_TABLES|IP_NF_IPTABLES|NETFILTER_XTABLES|NF_NAT=' 
+          ls /lib/modules 2>&1; lsmod 2>&1 | head
+          sudo ls -la /proc/1/root/lib/modules 2>&1 | head
+          ip -br link; ip netns 2>&1
+          sudo readlink /proc/1/ns/net /proc/self/ns/net
       - name: dockerd started as the agent starts it (F35)
         continue-on-error: true
         run: |
