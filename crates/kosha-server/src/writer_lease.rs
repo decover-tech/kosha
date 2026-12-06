@@ -195,8 +195,21 @@ impl WriterLeases {
         }
     }
 
-    pub(crate) fn ttl(&self) -> Duration {
-        self.ttl
+    /// How often the renewer renews every held lease: TTL/3 (10 s at the
+    /// default 30 s), at least 100 ms.
+    ///
+    /// Also the bound past which a manifest CAS is slow enough to log
+    /// (`AppState::publish_locked`). A fenced CAS holds the lease row
+    /// `FOR SHARE` for its whole transaction, including any wait for the
+    /// manifest row, and a renewal of that lease waits for it. A CAS that
+    /// lasts a full renewal interval has therefore certainly held up a
+    /// renewal, and the lease is then within one more interval of
+    /// lapsing: the renewal is sent TTL/3 after the last one and this pod
+    /// treats the lease as lapsed TTL less TTL/10 after it (see `live`),
+    /// so a renewal blocked for more than about 0.57 TTL (17 s by
+    /// default) fences the namespace and every write gets a 503.
+    pub(crate) fn renew_interval(&self) -> Duration {
+        (self.ttl / 3).max(Duration::from_millis(100))
     }
 
     pub(crate) fn holder(&self) -> &str {
