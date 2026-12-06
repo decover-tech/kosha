@@ -36,11 +36,19 @@
 //! process behind lease contention, which would be a worse regression than
 //! the S3 storm this is meant to fix.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 const LEASE_OPERATION_TIMEOUT: Duration = Duration::from_millis(100);
+const LEASE_BATCH_OPERATION_TIMEOUT: Duration = Duration::from_millis(250);
+/// Maximum number of segment keys per batched `try_claim_many` / `release_many`
+/// SQL statement. Keeps round trips O(files / 500) instead of O(files) while
+/// bounding per-statement parameter size and lock duration.
+const LEASE_BATCH_SIZE: usize = 500;
 
-/// Outcome of [`HydrationLeaseStore::try_claim`].
+/// Outcome of [`HydrationLeaseStore::try_claim`] / [`HydrationLeaseStore::try_claim_many`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HydrationLease {
     /// This caller must fetch the segment itself — either a fresh claim, or
     /// a stale lease it just took over from a replica that crashed or
@@ -57,6 +65,10 @@ pub enum HydrationLease {
 pub struct HydrationLeaseStore {
     pool: sqlx::PgPool,
     rt: tokio::runtime::Runtime,
+    /// Bounds concurrent background `release_many_async` tasks to 1 permit so
+    /// asynchronous releases can use at most one connection of this pool,
+    /// leaving the remaining connections available for foreground claims.
+    async_release_sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl HydrationLeaseStore {
@@ -82,7 +94,11 @@ impl HydrationLeaseStore {
             )
             .map_err(|e| format!("failed to connect to postgres: {e}"))?;
 
-        Ok(Self { pool, rt })
+        Ok(Self {
+            pool,
+            rt,
+            async_release_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+        })
     }
 
     /// Atomically claim `segment_key` for `self_addr`, or learn who already
@@ -180,5 +196,251 @@ impl HydrationLeaseStore {
                 false
             }
         }
+    }
+
+    /// Atomically claim a batch of `segment_keys` for `self_addr` in chunked
+    /// SQL round trips (`LEASE_BATCH_SIZE` keys per query) instead of one RTT
+    /// per file.
+    ///
+    /// Keys are deduplicated and ordered inside each statement (`ORDER BY k`)
+    /// so concurrent replicas acquire row locks in a consistent order and never
+    /// deadlock or trip `ON CONFLICT DO UPDATE` duplicate-row errors. Returns
+    /// one [`HydrationLease`] per input key in input order; fails open with
+    /// [`HydrationLease::Unavailable`] for the failing chunk and all remaining
+    /// keys if Postgres errors or times out.
+    pub fn try_claim_many(
+        &self,
+        segment_keys: &[String],
+        self_addr: &str,
+        ttl: Duration,
+    ) -> Vec<HydrationLease> {
+        if segment_keys.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(segment_keys.len());
+        let addr = self_addr.to_string();
+        let ttl_secs = ttl.as_secs_f64();
+
+        for chunk in segment_keys.chunks(LEASE_BATCH_SIZE) {
+            let result = self.rt.block_on(async {
+                tokio::time::timeout(
+                    LEASE_BATCH_OPERATION_TIMEOUT,
+                    sqlx::query_as::<_, (String, String)>(
+                        "WITH input AS ( \
+                            SELECT DISTINCT k AS segment_key \
+                            FROM unnest($1::text[]) AS t(k) \
+                            ORDER BY k \
+                         ), \
+                         upsert AS ( \
+                            INSERT INTO kosha.hydration_leases (segment_key, owner_addr, expires_at) \
+                            SELECT segment_key, $2, now() + ($3 * interval '1 second') \
+                            FROM input \
+                            ORDER BY segment_key \
+                            ON CONFLICT (segment_key) DO UPDATE \
+                                SET owner_addr = EXCLUDED.owner_addr, \
+                                    claimed_at = now(), \
+                                    expires_at = EXCLUDED.expires_at \
+                                WHERE kosha.hydration_leases.expires_at < now() \
+                            RETURNING segment_key, owner_addr \
+                         ) \
+                         SELECT segment_key, owner_addr FROM upsert \
+                         UNION ALL \
+                         SELECT h.segment_key, h.owner_addr \
+                         FROM kosha.hydration_leases h \
+                         JOIN input i ON h.segment_key = i.segment_key \
+                         WHERE NOT EXISTS ( \
+                             SELECT 1 FROM upsert u WHERE u.segment_key = h.segment_key \
+                         )",
+                    )
+                    .bind(chunk)
+                    .bind(&addr)
+                    .bind(ttl_secs)
+                    .fetch_all(&self.pool),
+                )
+                .await
+            });
+
+            match result {
+                Ok(Ok(rows)) => {
+                    out.extend(map_batch_claim_rows(chunk, rows, self_addr));
+                }
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "WARN: hydration lease batch claim failed for {} key(s): {e}; \
+                         fetching remaining directly",
+                        chunk.len()
+                    );
+                    out.resize(segment_keys.len(), HydrationLease::Unavailable);
+                    break;
+                }
+                Err(_) => {
+                    eprintln!(
+                        "WARN: hydration lease batch claim timed out for {} key(s); \
+                         fetching remaining directly",
+                        chunk.len()
+                    );
+                    out.resize(segment_keys.len(), HydrationLease::Unavailable);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Release a batch of leases owned by `self_addr` in chunked SQL round
+    /// trips. Best-effort and scoped to `self_addr`.
+    pub fn release_many(&self, segment_keys: &[String], self_addr: &str) -> bool {
+        if segment_keys.is_empty() {
+            return true;
+        }
+        let addr = self_addr.to_string();
+        for chunk in segment_keys.chunks(LEASE_BATCH_SIZE) {
+            let result = self.rt.block_on(async {
+                tokio::time::timeout(
+                    LEASE_BATCH_OPERATION_TIMEOUT,
+                    sqlx::query(
+                        "DELETE FROM kosha.hydration_leases \
+                         WHERE owner_addr = $2 AND segment_key = ANY($1::text[])",
+                    )
+                    .bind(chunk)
+                    .bind(&addr)
+                    .execute(&self.pool),
+                )
+                .await
+            });
+            match result {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "WARN: failed to release {} hydration lease(s): {e}",
+                        chunk.len()
+                    );
+                    return false;
+                }
+                Err(_) => {
+                    eprintln!(
+                        "WARN: hydration lease batch release timed out for {} key(s)",
+                        chunk.len()
+                    );
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Fire-and-forget batched lease release on the pool's tokio runtime so
+    /// search requests do not block on Postgres `DELETE` after files have
+    /// already landed locally. Concurrency is bounded to one permit so
+    /// background releases never starve foreground `try_claim_many` calls on
+    /// `pg.hydration`.
+    pub fn release_many_async(&self, segment_keys: Vec<String>, self_addr: String) {
+        if segment_keys.is_empty() {
+            return;
+        }
+        let pool = self.pool.clone();
+        let sem = Arc::clone(&self.async_release_sem);
+        self.rt.spawn(async move {
+            let Ok(_permit) =
+                tokio::time::timeout(LEASE_BATCH_OPERATION_TIMEOUT, sem.acquire_owned()).await
+            else {
+                eprintln!(
+                    "WARN: async hydration lease release skipped for {} key(s): release queue busy",
+                    segment_keys.len()
+                );
+                return;
+            };
+            let Ok(_permit) = _permit else {
+                return;
+            };
+            for chunk in segment_keys.chunks(LEASE_BATCH_SIZE) {
+                let result = tokio::time::timeout(
+                    LEASE_BATCH_OPERATION_TIMEOUT,
+                    sqlx::query(
+                        "DELETE FROM kosha.hydration_leases \
+                         WHERE owner_addr = $2 AND segment_key = ANY($1::text[])",
+                    )
+                    .bind(chunk)
+                    .bind(&self_addr)
+                    .execute(&pool),
+                )
+                .await;
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        eprintln!(
+                            "WARN: async hydration lease release failed for {} key(s): {e}",
+                            chunk.len()
+                        );
+                        break;
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "WARN: async hydration lease release timed out for {} key(s)",
+                            chunk.len()
+                        );
+                        break;
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Map `(segment_key, owner_addr)` rows returned by `try_claim_many`'s CTE
+/// back onto the caller's input key slice (preserving order and handling
+/// duplicate input keys).
+fn map_batch_claim_rows(
+    chunk: &[String],
+    rows: Vec<(String, String)>,
+    self_addr: &str,
+) -> Vec<HydrationLease> {
+    let owners: HashMap<String, String> = rows.into_iter().collect();
+    chunk
+        .iter()
+        .map(|key| match owners.get(key) {
+            Some(owner) if owner == self_addr => HydrationLease::Owner,
+            Some(owner) => HydrationLease::OwnedBy(owner.clone()),
+            // Reachable only via the vanishingly rare race where another
+            // replica deleted (released) the row between the CTE's upsert and
+            // select branches: safe to treat as unowned / ours.
+            None => HydrationLease::Owner,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_claim_mapping_preserves_order_and_handles_duplicates_and_races() {
+        let keys = vec![
+            "ns/seg-a/inverted.idx".to_string(),
+            "ns/seg-b/inverted.idx".to_string(),
+            "ns/seg-a/inverted.idx".to_string(),
+            "ns/seg-c/inverted.idx".to_string(),
+        ];
+        let rows = vec![
+            (
+                "ns/seg-a/inverted.idx".to_string(),
+                "10.0.0.1:8080".to_string(),
+            ),
+            (
+                "ns/seg-b/inverted.idx".to_string(),
+                "10.0.0.2:8080".to_string(),
+            ),
+            // seg-c absent -> simulated release race between CTE branches
+        ];
+        let mapped = map_batch_claim_rows(&keys, rows, "10.0.0.1:8080");
+        assert_eq!(
+            mapped,
+            vec![
+                HydrationLease::Owner,
+                HydrationLease::OwnedBy("10.0.0.2:8080".to_string()),
+                HydrationLease::Owner,
+                HydrationLease::Owner,
+            ]
+        );
     }
 }

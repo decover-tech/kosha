@@ -185,3 +185,47 @@ fn presence_lookups_are_counted_for_metrics() {
         Some(1.0)
     );
 }
+
+/// On a warm pod whose segments are already open in `Searcher::segment_cache`,
+/// a presence miss for new query terms resolves spans directly from the cached
+/// in-memory TOC without reading or decompressing on-disk `inverted.idx`.
+#[test]
+fn warm_segment_cache_resolves_posting_spans_without_reading_inverted_idx() {
+    let (s3, manifest) = uploaded_namespace();
+    let state = cold_node(&s3, NS, manifest.clone());
+    let rel = format!("{NS}/{}", manifest.segments[0].segment_id.0);
+    let seg = state.data_dir.join(&rel);
+    fs::create_dir_all(&seg).unwrap();
+    for file in fs::read_dir(s3.root.join(&rel)).unwrap().flatten() {
+        let name = file.file_name();
+        // Copy scaffolding (`footer.json`, `inverted.idx`, `doc_store.offsets`)
+        // without the posting shards so `ensure_query_postings` must take the
+        // ranged span path.
+        if !name.to_string_lossy().starts_with("postings-") {
+            fs::copy(file.path(), seg.join(name)).unwrap();
+        }
+    }
+
+    // Open the segment into `Searcher::segment_cache` (warm pod steady state).
+    let warmed = state
+        .searcher
+        .warm_segments(&NamespaceId(NS.into()), &manifest, false)
+        .unwrap();
+    assert_eq!(warmed.opened, 1);
+
+    // Corrupt `inverted.idx` on disk after caching: any disk read or zstd
+    // header/TOC decode would now fail, proving `ensure_query_postings` uses
+    // the cached in-memory TOC exclusively.
+    fs::write(seg.join("inverted.idx"), b"corrupt-on-disk").unwrap();
+    assert!(kosha_segment::posting_term_spans(&seg, &["alpha".to_string()]).is_err());
+
+    let outcome = ensure(&state, &manifest, &seg);
+    assert!(
+        outcome.missing.is_empty(),
+        "warm segment_cache should plan spans without reading disk: {:?}",
+        outcome.missing
+    );
+    assert_eq!(outcome.rounds, 1);
+    assert!(outcome.postings.ranged_gets >= 1);
+    assert!(outcome.postings.ranged_bytes > 0);
+}

@@ -6132,21 +6132,7 @@ pub fn posting_term_spans(
 ) -> Result<Vec<TermSpan>, KoshaError> {
     let data = read_inverted_payload(fs::read(segment_dir.join("inverted.idx"))?)?;
     let index = SplitInvertedIndex::from_bytes(data, segment_dir.to_path_buf(), None)?;
-    let mut seen = std::collections::HashSet::new();
-    Ok(terms
-        .iter()
-        .filter(|t| seen.insert(t.as_str()))
-        .filter_map(|term| {
-            let i = index.find(term)?;
-            let (_, _, blob_id, off, len) = index.raw_entry(i);
-            Some(TermSpan {
-                term: term.clone(),
-                file: posting_blob_file_for_id(blob_id),
-                start: off as u64,
-                len: len as u64,
-            })
-        })
-        .collect())
+    Ok(index.term_spans(terms))
 }
 
 /// Byte breakdown of one skip-split (v5–v7) segment's postings, for the
@@ -7702,6 +7688,8 @@ impl SplitInvertedIndex {
             blob_read_failure: std::sync::atomic::AtomicBool::new(false),
             posting_spans: false,
         };
+        let mut expected_off = table_end;
+        let mut contiguous = true;
         for i in 0..term_count {
             let (term_off, term_len, blob_id, _, _) = index.raw_entry(i);
             if blob_id >= POSTING_BLOB_SHARDS {
@@ -7713,8 +7701,27 @@ impl SplitInvertedIndex {
             else {
                 return Err(corrupt(&format!("table entry {i} term out of bounds")));
             };
-            if std::str::from_utf8(&index.data[term_off..term_end]).is_err() {
-                return Err(corrupt(&format!("table entry {i} term is not UTF-8")));
+            if contiguous {
+                // Every term in a writer-emitted TOC is contiguous starting at
+                // `table_end`. Checking that each non-empty term starts on a
+                // non-continuation byte lets one SIMD `from_utf8` over the
+                // whole pool validate every term instead of millions of tiny
+                // slice calls.
+                if term_off == expected_off
+                    && (term_len == 0 || (index.data[term_off] & 0xC0) != 0x80)
+                {
+                    expected_off = term_end;
+                } else {
+                    contiguous = false;
+                }
+            }
+        }
+        if !contiguous || std::str::from_utf8(&index.data[table_end..expected_off]).is_err() {
+            for i in 0..term_count {
+                let (term_off, term_len, _, _, _) = index.raw_entry(i);
+                if std::str::from_utf8(&index.data[term_off..term_off + term_len]).is_err() {
+                    return Err(corrupt(&format!("table entry {i} term is not UTF-8")));
+                }
             }
         }
         if toc_version == TIERED_SPLIT_INVERTED_VERSION {
@@ -7812,6 +7819,70 @@ impl SplitInvertedIndex {
 
     fn contains_term(&self, term: &str) -> bool {
         self.find(term).is_some()
+    }
+
+    fn term_spans(&self, terms: &[String]) -> Vec<TermSpan> {
+        let mut seen = std::collections::HashSet::new();
+        terms
+            .iter()
+            .filter(|t| seen.insert(t.as_str()))
+            .filter_map(|term| {
+                let i = self.find(term)?;
+                let (_, _, blob_id, off, len) = self.raw_entry(i);
+                Some(TermSpan {
+                    term: term.clone(),
+                    file: posting_blob_file_for_id(blob_id),
+                    start: off as u64,
+                    len: len as u64,
+                })
+            })
+            .collect()
+    }
+
+    /// Stream `(doc_id, tf)` pairs for one term on a non-tiered skip-split
+    /// segment without allocating `Vec<Posting>`, decoding positions, or
+    /// polluting `PostingsCache`. Returns `false` when the segment is tiered
+    /// or predates v5 so the caller falls back to full decode.
+    fn for_each_scoring_posting(&self, term: &str, mut f: impl FnMut(u32, u32)) -> bool {
+        if self.tier_terms.is_some() {
+            return false;
+        }
+        let Some(version) = self.encoding.skip_split() else {
+            return false;
+        };
+        let Some(i) = self.find(term) else {
+            return true;
+        };
+        let blocked = if let Some(hit) = self.scoring_cache.get(i) {
+            hit
+        } else {
+            let (_, _, blob_id, p_off, p_len) = self.raw_entry(i);
+            let Some(blob) = self.open_posting_blob(blob_id) else {
+                self.note_blob_read_failure();
+                return true;
+            };
+            let Some(bytes) = self.term_bytes(&blob, blob_id, p_off, p_len) else {
+                self.note_blob_read_failure();
+                return true;
+            };
+            let Some(parsed) = BlockedTermPostings::parse(Arc::new(bytes.into_owned()), version)
+            else {
+                self.note_blob_read_failure();
+                return true;
+            };
+            Arc::new(parsed)
+        };
+        let mut block = Vec::with_capacity(SCORING_BLOCK_LEN);
+        for b in 0..blocked.block_count() {
+            if !blocked.read_block(b, &mut block) {
+                self.note_blob_read_failure();
+                return true;
+            }
+            for sp in &block {
+                f(sp.doc_id, sp.term_frequency);
+            }
+        }
+        true
     }
 
     fn all_terms(&self) -> Vec<&str> {
@@ -13179,6 +13250,22 @@ impl SegmentReader {
         }
     }
 
+    /// Whether this segment's inverted index uses split posting-blob shards
+    /// (v3+), answered from the already-open TOC without re-reading disk.
+    pub fn is_split_inverted(&self) -> bool {
+        matches!(self.inverted, InvertedAccess::Split(_))
+    }
+
+    /// TOC spans of `terms` from the already-open split inverted index,
+    /// avoiding a disk read and zstd decompress of `inverted.idx`. `None` for
+    /// non-split segments.
+    pub fn posting_term_spans(&self, terms: &[String]) -> Option<Vec<TermSpan>> {
+        match &self.inverted {
+            InvertedAccess::Split(split) => Some(split.term_spans(terms)),
+            _ => None,
+        }
+    }
+
     /// On-disk span length of `term`'s postings, from the TOC this reader
     /// already holds: split (v3+) segments only, `None` otherwise or when
     /// the term is absent. Read-only metadata for offline analysis tools
@@ -13710,10 +13797,23 @@ impl SegmentReader {
             return Ok(Some(Arc::clone(found)));
         }
         let mut lengths = vec![0u32; self.doc_count() as usize];
-        if let Some(postings) = self.read_postings(&kosha_core::fields::field_norms_key(field))? {
-            for posting in postings.iter() {
-                if let Some(slot) = lengths.get_mut(posting.doc_id as usize) {
-                    *slot = posting.term_frequency;
+        let norms_key = kosha_core::fields::field_norms_key(field);
+        let used_blocked = match &self.inverted {
+            InvertedAccess::Split(split) => {
+                split.for_each_scoring_posting(&norms_key, |doc_id, tf| {
+                    if let Some(slot) = lengths.get_mut(doc_id as usize) {
+                        *slot = tf;
+                    }
+                })
+            }
+            _ => false,
+        };
+        if !used_blocked {
+            if let Some(postings) = self.read_postings(&norms_key)? {
+                for posting in postings.iter() {
+                    if let Some(slot) = lengths.get_mut(posting.doc_id as usize) {
+                        *slot = posting.term_frequency;
+                    }
                 }
             }
         }

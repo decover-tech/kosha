@@ -43,6 +43,7 @@ use std::sync::Mutex;
 use kosha_cache::Cache;
 use kosha_core::KoshaError;
 use kosha_segment::span_cache::{self, SpanHolds, SpanIndex};
+use rayon::prelude::*;
 
 use crate::doc_spans::{RangeFetcher, ReadMode, SpanConfig};
 use crate::span_writes::SpanWriteQueue;
@@ -124,6 +125,10 @@ pub struct PostingSpanHydrator {
     promoting: Mutex<HashSet<PathBuf>>,
 }
 
+/// Per-segment TOC resolver passed to [`PostingSpanHydrator::hydrate_with`].
+pub type TermSpanResolver<'a> =
+    dyn Fn(&Path, &[String]) -> Result<Vec<kosha_segment::TermSpan>, KoshaError> + Sync + 'a;
+
 struct Pending {
     seg: usize,
     file: String,
@@ -155,6 +160,7 @@ impl PostingSpanHydrator {
     /// Make `terms`' postings readable locally in each of `segments` (all
     /// raw-shard segments whose `inverted.idx` is local), with at most one
     /// batch of ranged GETs.
+    #[cfg(test)]
     pub fn hydrate(
         &self,
         segments: &[PathBuf],
@@ -162,23 +168,55 @@ impl PostingSpanHydrator {
         fetcher: &dyn RangeFetcher,
         writes: &SpanWriteQueue,
     ) -> PostingSpanOutcome {
-        let mut out = PostingSpanOutcome::default();
-        let mut reqs: Vec<(String, u64, u64)> = Vec::new();
-        let mut pending: Vec<Pending> = Vec::new();
-        // Per segment: the terms waiting on a fetch, with their span.
-        let mut waiting: Vec<Vec<kosha_segment::TermSpan>> = vec![Vec::new(); segments.len()];
-        let rels: Vec<Option<String>> = segments.iter().map(|s| self.rel(s)).collect();
+        self.hydrate_with(
+            segments,
+            terms,
+            fetcher,
+            writes,
+            &kosha_segment::posting_term_spans,
+        )
+    }
 
-        for (i, seg) in segments.iter().enumerate() {
-            let Some(rel) = rels[i].as_deref() else {
-                continue;
+    /// [`Self::hydrate`] with a caller-supplied TOC span resolver (e.g.
+    /// reading from `Searcher`'s in-memory `SegmentCache` on warm pods and
+    /// falling back to `kosha_segment::posting_term_spans` on misses).
+    /// Resolves and plans per-segment spans in parallel across `segments`
+    /// while preserving deterministic segment and shard ordering.
+    pub fn hydrate_with(
+        &self,
+        segments: &[PathBuf],
+        terms: &[String],
+        fetcher: &dyn RangeFetcher,
+        writes: &SpanWriteQueue,
+        resolve: &TermSpanResolver<'_>,
+    ) -> PostingSpanOutcome {
+        struct SegmentPlan {
+            missing: Option<String>,
+            confirmed: Vec<(String, String)>,
+            reqs: Vec<(String, u64, u64)>,
+            pending: Vec<Pending>,
+            waiting: Vec<kosha_segment::TermSpan>,
+        }
+
+        let rels: Vec<Option<String>> = segments.iter().map(|s| self.rel(s)).collect();
+        let coalesce_gap = self.cfg.coalesce_gap;
+        let plan_segment = |(i, seg): (usize, &PathBuf)| -> SegmentPlan {
+            let mut plan = SegmentPlan {
+                missing: None,
+                confirmed: Vec::new(),
+                reqs: Vec::new(),
+                pending: Vec::new(),
+                waiting: Vec::new(),
             };
-            let spans = match kosha_segment::posting_term_spans(seg, terms) {
+            let Some(rel) = rels[i].as_deref() else {
+                return plan;
+            };
+            let spans = match resolve(seg, terms) {
                 Ok(spans) => spans,
                 Err(e) => {
                     eprintln!("WARN: cannot plan posting spans for {rel}: {e}");
-                    out.missing.push(format!("{rel}/inverted.idx"));
-                    continue;
+                    plan.missing = Some(format!("{rel}/inverted.idx"));
+                    return plan;
                 }
             };
             // Terms the TOC lacks are absent from the segment: nothing to
@@ -186,7 +224,7 @@ impl PostingSpanHydrator {
             let present: HashSet<&str> = spans.iter().map(|s| s.term.as_str()).collect();
             for term in terms {
                 if !present.contains(term.as_str()) {
-                    out.confirmed.push((rel.to_string(), presence_key(term)));
+                    plan.confirmed.push((rel.to_string(), presence_key(term)));
                 }
             }
             let mut by_file: HashMap<&str, Vec<(u64, u64)>> = HashMap::new();
@@ -199,24 +237,22 @@ impl PostingSpanHydrator {
                     .entry(span.file.clone())
                     .or_insert_with(|| SpanIndex::load(seg, &span.file));
                 if whole_local || index.covers(span.start, end) {
-                    out.confirmed
+                    plan.confirmed
                         .push((rel.to_string(), presence_key(&span.term)));
                 } else {
                     by_file
                         .entry(span.file.as_str())
                         .or_default()
                         .push((span.start, end));
-                    waiting[i].push(span.clone());
+                    plan.waiting.push(span.clone());
                 }
             }
             let mut files: Vec<_> = by_file.into_iter().collect();
             files.sort_by(|a, b| a.0.cmp(b.0));
             for (file, ranges) in files {
-                for (s, e) in
-                    span_cache::coalesce_capped(ranges, self.cfg.coalesce_gap, MAX_RANGE_BYTES)
-                {
-                    reqs.push((format!("{rel}/{file}"), s, e - s));
-                    pending.push(Pending {
+                for (s, e) in span_cache::coalesce_capped(ranges, coalesce_gap, MAX_RANGE_BYTES) {
+                    plan.reqs.push((format!("{rel}/{file}"), s, e - s));
+                    plan.pending.push(Pending {
                         seg: i,
                         file: file.to_string(),
                         start: s,
@@ -224,6 +260,28 @@ impl PostingSpanHydrator {
                     });
                 }
             }
+            plan
+        };
+
+        let plans: Vec<SegmentPlan> = if segments.len() > 1 {
+            segments.par_iter().enumerate().map(plan_segment).collect()
+        } else {
+            segments.iter().enumerate().map(plan_segment).collect()
+        };
+
+        let mut out = PostingSpanOutcome::default();
+        let mut reqs: Vec<(String, u64, u64)> = Vec::new();
+        let mut pending: Vec<Pending> = Vec::new();
+        // Per segment: the terms waiting on a fetch, with their span.
+        let mut waiting: Vec<Vec<kosha_segment::TermSpan>> = Vec::with_capacity(segments.len());
+        for plan in plans {
+            if let Some(m) = plan.missing {
+                out.missing.push(m);
+            }
+            out.confirmed.extend(plan.confirmed);
+            reqs.extend(plan.reqs);
+            pending.extend(plan.pending);
+            waiting.push(plan.waiting);
         }
         if reqs.is_empty() {
             return out;
@@ -231,9 +289,14 @@ impl PostingSpanHydrator {
 
         out.rounds = 1;
         let results = fetcher.fetch(&reqs);
-        // Per (segment, shard): GETs and bytes, and whether any range failed.
+        // Per (segment, shard): GETs and bytes, whether any range failed, and
+        // the byte ranges whose writes were cached (queued, inline, or already
+        // on disk — not dropped to a request-only hold). Tracking cached ranges
+        // directly avoids re-walking every `.spans/` directory with
+        // `SpanIndex::load` after the fetch.
         let mut shard_gets: HashMap<(usize, String), (u64, u64)> = HashMap::new();
         let mut failed: HashSet<(usize, String)> = HashSet::new();
+        let mut cached_ranges: HashMap<(usize, String), Vec<(u64, u64)>> = HashMap::new();
         for (p, result) in pending.into_iter().zip(results) {
             out.gets += 1;
             let key = (p.seg, p.file.clone());
@@ -243,13 +306,22 @@ impl PostingSpanHydrator {
                 Ok(bytes) if bytes.len() as u64 == p.len => {
                     out.bytes += p.len;
                     heat.1 += p.len;
-                    out.held.extend(writes.persist(
+                    let failures_before = writes.failures();
+                    let hold = writes.persist(
                         &segments[p.seg],
                         rels[p.seg].as_deref().unwrap_or_default(),
                         &p.file,
                         p.start,
                         bytes,
-                    ));
+                    );
+                    if let Some(hold) = hold {
+                        out.held.extend([hold]);
+                    } else if writes.failures() == failures_before {
+                        cached_ranges
+                            .entry(key)
+                            .or_default()
+                            .push((p.start, p.start + p.len));
+                    }
                 }
                 Ok(bytes) => {
                     eprintln!(
@@ -274,22 +346,23 @@ impl PostingSpanHydrator {
             }
         }
 
-        // Confirm terms whose span is now cached (on disk or queued; not a
-        // dropped write). A failed shard goes whole; its terms are
-        // confirmed by the next query's local check.
+        // Confirm terms whose span was covered by a cached range (queued or
+        // on disk; not a dropped write). A failed shard goes whole; its terms
+        // are confirmed by the next query's local check.
         for (i, spans) in waiting.iter().enumerate() {
             let Some(rel) = rels[i].as_deref() else {
                 continue;
             };
-            let mut indexes: HashMap<&str, SpanIndex> = HashMap::new();
             for span in spans {
-                if failed.contains(&(i, span.file.clone())) {
+                let key = (i, span.file.clone());
+                if failed.contains(&key) {
                     continue;
                 }
-                let index = indexes
-                    .entry(span.file.as_str())
-                    .or_insert_with(|| SpanIndex::load(&segments[i], &span.file));
-                if index.covers(span.start, span.start + span.len) {
+                let end = span.start + span.len;
+                if cached_ranges
+                    .get(&key)
+                    .is_some_and(|ranges| ranges.iter().any(|&(s, e)| s <= span.start && end <= e))
+                {
                     out.confirmed
                         .push((rel.to_string(), presence_key(&span.term)));
                 }
@@ -1197,6 +1270,43 @@ mod tests {
         assert!(stats["dropped"].as_u64().unwrap() > 0, "{stats}");
         assert_eq!(stats["written"], 0);
         assert!(!span_cache::spans_dir(&f.segs[0], kosha_segment::VECTOR_IDX_FILE).exists());
+    }
+
+    #[test]
+    fn hydrate_with_uses_custom_resolver_across_segments_without_disk_toc_read() {
+        let f = fixture("custom-resolver", 3, 1000, false);
+        let store = Store::new(f.remote.clone());
+        let cache = Cache::new(f.data.clone());
+        let postings = PostingSpanHydrator::new(f.data.clone(), default_config());
+        f.scaffold(&store, false);
+
+        let terms = vec!["w0".to_string(), "w977".to_string(), "absent".to_string()];
+        // Pre-resolve spans from the real TOC, then delete every on-disk
+        // `inverted.idx` to prove `hydrate_with` uses the supplied resolver
+        // exclusively (mirroring warm `SegmentCache` hits).
+        let cached: HashMap<PathBuf, Vec<kosha_segment::TermSpan>> = f
+            .segs
+            .iter()
+            .map(|seg| {
+                let spans = kosha_segment::posting_term_spans(seg, &terms).unwrap();
+                std::fs::remove_file(seg.join("inverted.idx")).unwrap();
+                (seg.clone(), spans)
+            })
+            .collect();
+
+        let calls = AtomicU64::new(0);
+        let writes = writes();
+        let o = postings.hydrate_with(&f.segs, &terms, &store, &writes, &|seg, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(cached[seg].clone())
+        });
+        writes.drain(&cache);
+
+        assert_eq!(calls.load(Ordering::Relaxed), f.segs.len() as u64);
+        assert!(o.missing.is_empty(), "{:?}", o.missing);
+        assert!(o.whole_fallback.is_empty(), "{:?}", o.whole_fallback);
+        assert_eq!(o.rounds, 1);
+        assert_eq!(o.confirmed.len(), terms.len() * f.segs.len());
     }
 
     /// Scale report, not a CI test: `KOSHA_BENCH_SEGS` segments of

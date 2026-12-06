@@ -480,9 +480,24 @@ impl AppState {
             return;
         }
         let reads_postings = query.wildcard.is_some()
+            || query.fuzzy.is_some()
             || query.match_phrase.is_some()
-            || !query.query_text.trim().is_empty();
-        let reads_vectors = query.knn.is_some();
+            || !query.query_text.trim().is_empty()
+            || query.composite_rank().is_some()
+            || query.rrf_subqueries().is_some_and(|mut legs| {
+                legs.any(|leg| {
+                    leg.wildcard.is_some()
+                        || leg.fuzzy.is_some()
+                        || leg.match_phrase.is_some()
+                        || !leg.query_text.trim().is_empty()
+                })
+            })
+            || hydration.postings.ranged_bytes > 0
+            || hydration.postings.whole_bytes > 0;
+        let reads_vectors = query.knn.is_some()
+            || query
+                .rrf_subqueries()
+                .is_some_and(|mut legs| legs.any(|leg| leg.knn.is_some()));
         let mut reads: Vec<(&str, FileClass)> = Vec::with_capacity(
             manifest.segments.len() * (1 + reads_postings as usize + reads_vectors as usize)
                 + phases.page_segments.len(),
@@ -676,8 +691,9 @@ impl AppState {
             s.fetched_bytes += bytes;
         }
 
-        // Namespaces whose vector indexes this pass warmed.
+        // Namespaces whose vector indexes or scoring scaffolding this pass warmed.
         let mut vector_namespaces: Vec<&str> = Vec::new();
+        let mut scoring_namespaces: Vec<&str> = Vec::new();
         let mut scaffolded: HashMap<&str, usize> = HashMap::new();
         let mut i = 0;
         while i < plan.warm.len() {
@@ -698,6 +714,9 @@ impl AppState {
                 *scaffolded.entry(first.namespace.as_str()).or_insert(0) += segments.len();
                 if o.missing > 0 {
                     whole.remove(&first.namespace);
+                }
+                if !scoring_namespaces.contains(&first.namespace.as_str()) {
+                    scoring_namespaces.push(&first.namespace);
                 }
             }
             report.fetched_files += o.files;
@@ -732,18 +751,29 @@ impl AppState {
             }
         }
 
-        // Open segments into the searcher's live segment cache with their
-        // vectors, as the static warmup's phase 5 did, so the first kNN wave
-        // does not pay every first-touch `open_segment` itself. Only where
-        // vector indexes were warmed: a text query opens segments without
-        // vectors (a different cache entry), so for a namespace nobody runs
-        // kNN against this would only spend segment-cache memory.
+        // Open segments into the searcher's live segment cache so the first
+        // wave of queries does not pay every first-touch `open_segment` or
+        // cold `inverted.idx` decompress itself. Namespaces whose vector
+        // indexes were warmed open with `load_vectors = true`; lexical-only
+        // namespaces open with `load_vectors = false` (matching the exact
+        // cache key BM25 scoring and `cached_posting_term_spans` read).
         if self.warmup_hydrate_segment_cache {
-            for ns_name in vector_namespaces {
-                let ns = NamespaceId(ns_name.to_string());
-                if let Err(e) = self.searcher.warm_segments(&ns, &manifests[ns_name], true) {
+            for ns_name in &vector_namespaces {
+                let ns = NamespaceId((*ns_name).to_string());
+                if let Err(e) = self.searcher.warm_segments(&ns, &manifests[*ns_name], true) {
                     report.errors.push(format!(
                         "'{ns_name}' segment cache warm failed: {e} (first kNN queries cold-open)"
+                    ));
+                }
+            }
+            for ns_name in scoring_namespaces {
+                if vector_namespaces.contains(&ns_name) {
+                    continue;
+                }
+                let ns = NamespaceId(ns_name.to_string());
+                if let Err(e) = self.searcher.warm_segments(&ns, &manifests[ns_name], false) {
+                    report.errors.push(format!(
+                        "'{ns_name}' segment cache warm failed: {e} (first lexical queries cold-open)"
                     ));
                 }
             }
