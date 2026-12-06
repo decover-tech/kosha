@@ -10569,11 +10569,18 @@ mod tests {
     /// one is free, each flush still splits across its own writers.
     #[test]
     fn segment_builds_wait_for_the_process_wide_bound_across_namespaces() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!(
             "kosha-test-segment-build-bound-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        let _cleanup = RemoveOnDrop(dir.clone());
         let idx = Arc::new(
             Indexer::new(dir.clone())
                 .with_flush_threshold(10_000)
@@ -10613,7 +10620,6 @@ mod tests {
         for ns in &names {
             assert_eq!(idx.manifest(ns).unwrap().segments.len(), 4);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression/design test for the WAL-safety tradeoff documented on

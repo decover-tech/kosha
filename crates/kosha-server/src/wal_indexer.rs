@@ -142,7 +142,10 @@ pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
     }
 
     // Phase V.2: fan out namespace WAL indexing across a bounded worker pool
-    // using a work-stealing cursor so large namespaces never block small ones.
+    // using a work-stealing cursor, so a large namespace never keeps a small
+    // one from being picked up. Their segment builds still share the pod-wide
+    // build bound (`with_max_concurrent_segment_builds`): a small namespace's
+    // round can wait for a slot held by a large namespace's chunk.
     let next_idx = AtomicUsize::new(0);
     let partial_reports: Vec<WalIndexTickReport> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
