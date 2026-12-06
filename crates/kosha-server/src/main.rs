@@ -9757,32 +9757,32 @@ fn es_handshake(request_line: &str, state: &AppState) -> Option<String> {
     if method != "GET" {
         return None;
     }
-    let body = match path.split('?').next()? {
+    let bare = path.split('?').next()?;
+    let body = match bare {
         "/" => serde_json::json!({
             "name": "kosha",
             "cluster_name": "kosha",
+            "cluster_uuid": "kosha-cluster",
             "version": {
                 "number": ES_COMPAT_VERSION,
                 "distribution": "kosha",
                 "build_flavor": "default",
+                "build_type": "tar",
+                "build_hash": "0000000",
+                "build_date": "2026-01-01T00:00:00.000000Z",
+                "build_snapshot": false,
+                "lucene_version": "8.7.0",
+                "minimum_wire_compatibility_version": "6.8.0",
+                "minimum_index_compatibility_version": "6.0.0-beta1",
                 "kosha_version": env!("CARGO_PKG_VERSION"),
                 "api_version": api_error::API_VERSION,
             },
             "tagline": "You Know, for Search",
         }),
-        "/_cluster/health" => serde_json::json!({
-            "cluster_name": "kosha",
-            // Yellow while hot namespaces are still warming (see `/readyz`).
-            "status": if state.is_ready() { "green" } else { "yellow" },
-            "timed_out": false,
-            "number_of_nodes": 1,
-            "number_of_data_nodes": 1,
-            "active_primary_shards": 0,
-            "active_shards": 0,
-            "relocating_shards": 0,
-            "initializing_shards": 0,
-            "unassigned_shards": 0,
-        }),
+        "/_cluster/health" => opensearch_routes::cluster_health_json(state),
+        other if other.starts_with("/_cluster/health/") => {
+            opensearch_routes::cluster_health_json(state)
+        }
         _ => return None,
     };
     Some(json_ok(&body))
@@ -9876,12 +9876,28 @@ fn serve_tenant_request(
 ) -> String {
     let mut _query_slot = None;
     if tenant_is_limited(state, tenant) {
+        let is_os = parse_method_and_path(request_line)
+            .and_then(|(m, p)| opensearch_routes::parse(m, p))
+            .is_some();
+        let reject = |rejection: &tenant_limits::Rejection| {
+            if is_os && rejection.reason.code() == ErrorCode::Overloaded {
+                state
+                    .metrics
+                    .record_tenant_rejection(rejection.reason, tenant);
+                opensearch_routes::es_rate_limit_response(
+                    rejection.reason.message(),
+                    rejection.retry_after_ms,
+                )
+            } else {
+                tenant_rejection(state, tenant, rejection)
+            }
+        };
         if let Err(rejection) =
             state
                 .tenant_limits
                 .admit_body(tenant, body.len(), is_write_path(request_line))
         {
-            return tenant_rejection(state, tenant, &rejection);
+            return reject(&rejection);
         }
         if is_search_route(request_line) {
             let queries = admitted_query_count(request_line, body);
@@ -9898,7 +9914,7 @@ fn serve_tenant_request(
                 .admit_query_slots(tenant, queries, slots)
             {
                 Ok(slot) => _query_slot = Some(slot),
-                Err(rejection) => return tenant_rejection(state, tenant, &rejection),
+                Err(rejection) => return reject(&rejection),
             }
         }
     }
@@ -10440,46 +10456,107 @@ fn authenticate(
         auth::Auth::Keys(store) => store,
     };
 
-    let api_key: Option<std::borrow::Cow<'_, str>> = headers
+    let auth_header = headers
         .get("authorization")
-        .map(|v| v.as_str())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(std::borrow::Cow::Borrowed)
-        // HTTP Basic, as OpenSearch clients send it: the key is the password.
-        .or_else(|| basic_password(headers).map(std::borrow::Cow::Owned))
+        .map(String::as_str)
         .or_else(|| {
-            headers
-                .get("x-api-key")
-                .map(|v| std::borrow::Cow::Borrowed(v.as_str()))
-        })
-        .or_else(|| {
-            // Check case-insensitively for x-api-key (raw headers may preserve case)
             headers.iter().find_map(|(k, v)| {
-                if k.eq_ignore_ascii_case("x-api-key") {
-                    Some(std::borrow::Cow::Borrowed(v.as_str()))
-                } else {
-                    None
-                }
+                k.eq_ignore_ascii_case("authorization")
+                    .then_some(v.as_str())
             })
         });
 
-    match api_key.as_deref().map(str::trim) {
-        Some(key) => match store.lookup(key) {
-            Ok(principal) => Ok(principal),
-            Err(auth::Rejected::Unknown) => Err(unauthenticated("invalid API key")),
-            Err(auth::Rejected::Expired) => Err(unauthenticated("API key expired")),
-        },
-        None => Err(unauthenticated(
-            "missing API key — use Authorization: Bearer <key> or X-Api-Key header",
-        )),
+    let candidates = extract_auth_candidates(auth_header, headers);
+    if candidates.is_empty() {
+        return Err(unauthenticated(
+            "missing API key — use Authorization: Bearer <key>, ApiKey <key>, Basic, or X-Api-Key header",
+        ));
     }
+    let mut last_err = auth::Rejected::Unknown;
+    for candidate in &candidates {
+        match store.lookup(candidate.trim()) {
+            Ok(principal) => return Ok(principal),
+            Err(e) => last_err = e,
+        }
+    }
+    match last_err {
+        auth::Rejected::Unknown => Err(unauthenticated("invalid API key")),
+        auth::Rejected::Expired => Err(unauthenticated("API key expired")),
+    }
+}
+
+/// Extract API key candidate strings from `Authorization` (`Bearer`, `ApiKey`,
+/// `Basic`, case-insensitive scheme, #705) or `X-Api-Key`.
+///
+/// For `Authorization: ApiKey <token>` (Fluent Bit, Vector, Logstash, ES SDKs),
+/// returns `<token>` itself AND, when `<token>` base64-decodes to `id:secret`,
+/// also tries `secret` so both raw Kosha keys and standard ES `id:api_key`
+/// encodings authenticate seamlessly.
+fn extract_auth_candidates(
+    auth_header: Option<&str>,
+    headers: &HashMap<String, String>,
+) -> Vec<String> {
+    use base64::Engine;
+    let mut out = Vec::new();
+    if let Some(raw) = auth_header {
+        if let Some((scheme, rest)) = raw.trim().split_once(char::is_whitespace) {
+            let token = rest.trim();
+            if !token.is_empty() {
+                if scheme.eq_ignore_ascii_case("bearer") {
+                    out.push(token.to_string());
+                } else if scheme.eq_ignore_ascii_case("apikey") {
+                    out.push(token.to_string());
+                    if let Ok(decoded) = base64::engine::general_purpose::STANDARD
+                        .decode(token)
+                        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token))
+                    {
+                        if let Ok(s) = String::from_utf8(decoded) {
+                            if let Some((_, secret)) = s.split_once(':') {
+                                if !secret.is_empty() {
+                                    out.push(secret.to_string());
+                                }
+                            }
+                        }
+                    }
+                } else if scheme.eq_ignore_ascii_case("basic") {
+                    if let Some(pw) = basic_password(headers) {
+                        out.push(pw);
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(v) = headers.get("x-api-key").or_else(|| {
+            headers
+                .iter()
+                .find_map(|(k, v)| k.eq_ignore_ascii_case("x-api-key").then_some(v))
+        }) {
+            if !v.trim().is_empty() {
+                out.push(v.trim().to_string());
+            }
+        }
+    }
+    out
 }
 
 /// The password of an `Authorization: Basic` header, which OpenSearch
 /// clients send (`http_auth=(user, key)`); the user name is ignored.
 fn basic_password(headers: &HashMap<String, String>) -> Option<String> {
     use base64::Engine;
-    let encoded = headers.get("authorization")?.strip_prefix("Basic ")?;
+    let raw = headers
+        .get("authorization")
+        .map(String::as_str)
+        .or_else(|| {
+            headers.iter().find_map(|(k, v)| {
+                k.eq_ignore_ascii_case("authorization")
+                    .then_some(v.as_str())
+            })
+        })?;
+    let (scheme, encoded) = raw.trim().split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
         .ok()?;
@@ -10504,7 +10581,10 @@ fn request_route_class(request_line: &str) -> routes::Class {
         parse_method_and_path(request_line).and_then(|(m, p)| opensearch_routes::parse(m, p))
     {
         return match op {
-            opensearch_routes::Op::Info => Read,
+            opensearch_routes::Op::Info
+            | opensearch_routes::Op::ClusterHealth
+            | opensearch_routes::Op::GetTemplate
+            | opensearch_routes::Op::HeadTemplate => Read,
             // Tasks are kept on the pod that ran them, the writer.
             opensearch_routes::Op::Task => WriterRead,
             opensearch_routes::Op::ClearScroll
@@ -30280,7 +30360,7 @@ mod tests {
         (status_line, headers, body)
     }
 
-    fn test_state() -> AppState {
+    pub(crate) fn test_state() -> AppState {
         AppState::new(test_dir())
     }
 
