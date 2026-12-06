@@ -6583,7 +6583,7 @@ pub fn postings_section_stats(segment_dir: &Path) -> Result<PostingsSectionStats
                 .checked_add(len)
                 .and_then(|end| blob.get(off..end))
                 .ok_or_else(|| corrupt(format!("span out of shard {blob_id} bounds")))?;
-            let parsed = BlockedTermPostings::parse(Arc::new(bytes.to_vec()), version)
+            let parsed = BlockedTermPostings::parse(bytes, version)
                 .ok_or_else(|| corrupt(format!("span in shard {blob_id} does not parse")))?;
             stats.postings += parsed.doc_count() as u64;
             stats.skip_bytes += u64::from(parsed.scoring_base);
@@ -6753,8 +6753,9 @@ struct TierTerm {
 enum BlobSource {
     /// The whole shard (logical, decompressed bytes).
     Whole(Vec<u8>),
-    /// The whole local file of a raw shard, read one span at a time.
-    File(fs::File),
+    /// The whole local file of a raw shard, read one span at a time with
+    /// positional reads. `len` is the file length when it was opened.
+    File { file: fs::File, len: u64 },
     /// Only fetched spans of a raw shard are local.
     Spans(span_cache::SpanIndex),
 }
@@ -6767,17 +6768,18 @@ impl BlobSource {
         let end = off.checked_add(len)?;
         match self {
             Self::Whole(blob) => blob.get(off..end).map(std::borrow::Cow::Borrowed),
-            Self::File(file) => {
+            Self::File {
+                file,
+                len: file_len,
+            } => {
                 // Bounds first, as `Whole` does: a corrupt span must not
                 // size an allocation.
-                if file.metadata().ok()?.len() < end as u64 {
+                if *file_len < end as u64 {
                     return None;
                 }
-                let mut file: &fs::File = file;
-                file.seek(SeekFrom::Start(off as u64)).ok()?;
                 let mut bytes = vec![0; len];
-                file.read_exact(&mut bytes).ok()?;
-                Some(std::borrow::Cow::Owned(bytes))
+                span_cache::read_exact_at(file, &mut bytes, off as u64)
+                    .then_some(std::borrow::Cow::Owned(bytes))
             }
             Self::Spans(index) => index
                 .read(off as u64, end as u64)
@@ -7794,21 +7796,27 @@ pub fn scoring_blocks_decoded() -> u64 {
 /// One term's parsed skip-split span: skip table in memory, scoring/position bytes
 /// shared, blocks decoded strictly on demand — a block the WAND pruning or
 /// the leapfrog gallop steps over is never varint-decoded at all.
-pub struct BlockedTermPostings {
+pub struct BlockedTermPostings<S = Arc<Vec<u8>>> {
     doc_count: u32,
     blocks: Vec<ScoringBlockSummary>,
-    /// The whole term span (skip table + scoring + positions).
-    span: Arc<Vec<u8>>,
+    /// The whole term span (skip table + scoring + positions): shared when
+    /// cached, borrowed for a one-off full decode.
+    span: S,
     scoring_base: u32,
     positions_base: u32,
     version: u32,
 }
 
-impl BlockedTermPostings {
+impl<S> BlockedTermPostings<S>
+where
+    S: std::ops::Deref,
+    S::Target: AsRef<[u8]>,
+{
     /// Parse a skip-split term span. Validates the skip table against the span
     /// bounds once, so per-block decode can't walk off the buffer.
-    fn parse(span: Arc<Vec<u8>>, version: u32) -> Option<Self> {
-        let mut buf: &[u8] = &span;
+    fn parse(span: S, version: u32) -> Option<Self> {
+        let bytes = (*span).as_ref();
+        let mut buf: &[u8] = bytes;
         let doc_count = take_var_u32(&mut buf)?;
         let n_blocks = (doc_count as usize).div_ceil(SCORING_BLOCK_LEN);
         let mut blocks = Vec::with_capacity(n_blocks);
@@ -7831,9 +7839,9 @@ impl BlockedTermPostings {
                 scoring_end: u32::try_from(scoring_off).ok()?,
             });
         }
-        let scoring_base = span.len() - buf.len();
+        let scoring_base = bytes.len() - buf.len();
         let positions_base = scoring_base as u64 + scoring_off;
-        if positions_base > span.len() as u64 {
+        if positions_base > bytes.len() as u64 {
             return None; // scoring section extends past the span
         }
         Some(Self {
@@ -7844,6 +7852,10 @@ impl BlockedTermPostings {
             span,
             version,
         })
+    }
+
+    fn span_bytes(&self) -> &[u8] {
+        (*self.span).as_ref()
     }
 
     /// The term's document frequency (number of postings).
@@ -7882,7 +7894,7 @@ impl BlockedTermPostings {
         };
         let start = self.scoring_base as usize + summary.scoring_start as usize;
         let end = self.scoring_base as usize + summary.scoring_end as usize;
-        let Some(buf) = self.span.get(start..end) else {
+        let Some(buf) = self.span_bytes().get(start..end) else {
             return false;
         };
         let in_block = block_posting_count(self.doc_count as usize, block);
@@ -7935,7 +7947,7 @@ impl BlockedTermPostings {
     fn decode_full(&self, term: &str) -> Option<(Vec<Posting>, usize)> {
         let mut postings: Vec<Posting> = Vec::with_capacity(self.doc_count as usize);
         let mut block_buf: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
-        let mut positions_buf = self.span.get(self.positions_base as usize..)?;
+        let mut positions_buf = self.span_bytes().get(self.positions_base as usize..)?;
         let v7 = self.version == PACKED_POSITIONS_INVERTED_VERSION;
         let allow_position_markers = v7 && is_field_norms_key(term);
         let mut packed = v7;
@@ -8022,7 +8034,7 @@ impl BlockedTermPostings {
     /// Resident-byte estimate for the cache: the shared span plus the
     /// parsed skip table.
     fn approx_bytes(&self) -> usize {
-        self.span.len() + self.blocks.len() * std::mem::size_of::<ScoringBlockSummary>()
+        self.span_bytes().len() + self.blocks.len() * std::mem::size_of::<ScoringBlockSummary>()
     }
 }
 
@@ -8435,8 +8447,7 @@ impl SplitInvertedIndex {
             SplitPostingsEncoding::Fixed32 => decode_postings_bytes(bytes),
             SplitPostingsEncoding::VarintDelta => decode_postings_varint_delta_bytes(bytes),
             SplitPostingsEncoding::SkipSplit(version) => {
-                BlockedTermPostings::parse(Arc::new(bytes.to_vec()), version)
-                    .and_then(|b| b.decode_full(term))
+                BlockedTermPostings::parse(bytes, version).and_then(|b| b.decode_full(term))
             }
         }
     }
@@ -8543,7 +8554,8 @@ impl SplitInvertedIndex {
             let wrapped = file.read_exact(&mut magic).is_ok()
                 && magic == COMPRESSED_INVERTED_MAGIC.to_le_bytes();
             if !wrapped {
-                return Some(BlobSource::File(file));
+                let len = file.metadata().ok()?.len();
+                return Some(BlobSource::File { file, len });
             }
         }
         self.read_posting_blob(blob_id).map(BlobSource::Whole)
