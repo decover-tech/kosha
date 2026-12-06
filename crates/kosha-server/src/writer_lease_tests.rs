@@ -1127,6 +1127,213 @@ fn two_indexers_coordinate_compaction_with_per_namespace_compaction_leases() {
         .try_acquire_compaction_lease(&ns(), &indexer_b.controller));
 }
 
+/// Regression: with `KOSHA_COMPACTION_MAX_CONCURRENT=1` (the default), a peer
+/// indexer holding the compaction lease on the #1 due namespace used to starve
+/// every other indexer replica because `select_due` truncated to `budget = 1`
+/// before attempting the lease. A peer-held lease must skip to the next due
+/// namespace on the same tick.
+#[test]
+fn indexer_scheduler_skips_peer_leased_namespace_and_compacts_next_due() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    let (indexer_a, _) = state(&shared, role::Role::Indexer, true);
+    let (indexer_b, _) = state(&shared, role::Role::Indexer, true);
+    let indexer_b = Arc::new(indexer_b);
+
+    let trigger = ingest
+        .indexer
+        .compaction_policy()
+        .trigger_mergeable_segments;
+    for name in ["alpha", "beta"] {
+        for i in 0..trigger {
+            let body = serde_json::json!({
+                "documents": [{
+                    "id": format!("{name}-{i}"),
+                    "fields": [{"name": "title", "field_type": "Text", "value": format!("doc {i}")}]
+                }]
+            });
+            assert_eq!(
+                status(&call(
+                    &ingest,
+                    &format!("POST /v1/namespaces/{name}/documents"),
+                    body,
+                )),
+                200
+            );
+            assert_eq!(
+                status(&call(
+                    &ingest,
+                    &format!("POST /v1/namespaces/{name}/flush"),
+                    serde_json::Value::Null,
+                )),
+                200
+            );
+        }
+    }
+
+    let alpha = NamespaceId("acme/alpha".into());
+    let beta = NamespaceId("acme/beta".into());
+
+    // Indexer A holds the compaction lease on `alpha` (which sorts first).
+    assert!(indexer_a
+        .writer_leases
+        .try_acquire_compaction_lease(&alpha, &indexer_a.controller));
+
+    // Indexer B (budget = 1) must skip `alpha` and start `beta` on the same tick.
+    assert_eq!(indexer_b.compaction.remaining_budget(), 1);
+    let started = run_compaction_scheduler_tick(&indexer_b, Instant::now());
+    assert_eq!(
+        started,
+        vec![beta.clone()],
+        "indexer_b must not starve behind indexer_a's lease on alpha"
+    );
+
+    // Wait for indexer_b's background compaction thread to finish cleanly.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !indexer_b.compaction.running_namespaces().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        indexer_b.compaction.running_namespaces().is_empty(),
+        "compaction job on beta did not finish"
+    );
+    // Indexer A still owns alpha's lease; beta's lease was released when done.
+    assert!(!indexer_b
+        .writer_leases
+        .try_acquire_compaction_lease(&alpha, &indexer_b.controller));
+    assert!(indexer_a
+        .writer_leases
+        .try_acquire_compaction_lease(&beta, &indexer_a.controller));
+}
+
+/// A control-store error during compaction lease acquisition must stop the
+/// tick instead of probing every remaining due namespace against a failing DB.
+#[test]
+fn indexer_scheduler_stops_tick_on_compaction_lease_store_error() {
+    struct FailingLeaseStore {
+        inner: LeasedStore,
+        lease_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ControlStore for FailingLeaseStore {
+        fn create_namespace(&mut self, id: NamespaceId) -> Result<(), KoshaError> {
+            self.inner.create_namespace(id)
+        }
+        fn ensure_namespace(&mut self, id: NamespaceId) {
+            self.inner.ensure_namespace(id);
+        }
+        fn has_namespace(&self, id: &NamespaceId) -> bool {
+            self.inner.has_namespace(id)
+        }
+        fn manifest(&self, id: &NamespaceId) -> Option<&kosha_core::Manifest> {
+            self.inner.manifest(id)
+        }
+        fn manifest_mut(&mut self, id: &NamespaceId) -> Option<&mut kosha_core::Manifest> {
+            self.inner.manifest_mut(id)
+        }
+        fn manifest_cloned(&self, id: &NamespaceId) -> Option<kosha_core::Manifest> {
+            self.inner.manifest_cloned(id)
+        }
+        fn manifest_version(&self, id: &NamespaceId) -> Result<Option<u64>, KoshaError> {
+            self.inner.manifest_version(id)
+        }
+        fn save_manifest(
+            &mut self,
+            id: &NamespaceId,
+            manifest: &kosha_core::Manifest,
+        ) -> Result<(), KoshaError> {
+            self.inner.save_manifest(id, manifest)
+        }
+        fn compare_and_swap_manifest(
+            &mut self,
+            id: &NamespaceId,
+            expected: u64,
+            manifest: kosha_core::Manifest,
+        ) -> Result<(), KoshaError> {
+            self.inner.compare_and_swap_manifest(id, expected, manifest)
+        }
+        fn list_namespaces(&self) -> Vec<NamespaceId> {
+            self.inner.list_namespaces()
+        }
+        fn namespace_count(&self) -> usize {
+            self.inner.namespace_count()
+        }
+        fn delete_namespace(
+            &mut self,
+            id: &NamespaceId,
+            retire_at_least: u64,
+        ) -> Result<(kosha_core::Manifest, u64), KoshaError> {
+            self.inner.delete_namespace(id, retire_at_least)
+        }
+        fn remove_namespace(
+            &mut self,
+            id: &NamespaceId,
+        ) -> Result<Option<kosha_core::Manifest>, KoshaError> {
+            self.inner.remove_namespace(id)
+        }
+        fn acquire_writer_lease(
+            &mut self,
+            _: &NamespaceId,
+            _: &str,
+            _: Duration,
+        ) -> Result<Option<u64>, KoshaError> {
+            self.lease_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(KoshaError::ControlPlane("db unavailable".into()))
+        }
+    }
+
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    let (indexer, leased) = state(&shared, role::Role::Indexer, true);
+    let indexer = Arc::new(indexer);
+    let trigger = ingest
+        .indexer
+        .compaction_policy()
+        .trigger_mergeable_segments;
+    for name in ["a", "b", "c"] {
+        for i in 0..trigger {
+            let body = serde_json::json!({
+                "documents": [{
+                    "id": format!("{name}-{i}"),
+                    "fields": [{"name": "title", "field_type": "Text", "value": format!("doc {i}")}]
+                }]
+            });
+            assert_eq!(
+                status(&call(
+                    &ingest,
+                    &format!("POST /v1/namespaces/{name}/documents"),
+                    body,
+                )),
+                200
+            );
+            assert_eq!(
+                status(&call(
+                    &ingest,
+                    &format!("POST /v1/namespaces/{name}/flush"),
+                    serde_json::Value::Null,
+                )),
+                200
+            );
+        }
+    }
+
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    *indexer.controller.lock().unwrap() = Box::new(FailingLeaseStore {
+        inner: leased,
+        lease_attempts: Arc::clone(&attempts),
+    });
+
+    let started = run_compaction_scheduler_tick(&indexer, Instant::now());
+    assert!(started.is_empty());
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "store error should end the tick after the first failed lease acquire"
+    );
+    assert!(indexer.compaction.running_namespaces().is_empty());
+}
+
 /// Acceptance: `POST /v1/admin/compact-namespace` acquires the per-namespace
 /// compaction lease (`__compact__/{ns}`), returning 409 when another pod
 /// already holds it and releasing it when the pass finishes.

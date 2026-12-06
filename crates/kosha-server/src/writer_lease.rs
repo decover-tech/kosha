@@ -429,7 +429,40 @@ pub(crate) fn compaction_lease_id(ns: &NamespaceId) -> NamespaceId {
     NamespaceId(format!("{COMPACTION_LEASE_PREFIX}{}", ns.0))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactionLeaseAcquire {
+    Acquired,
+    HeldByPeer,
+    StoreError,
+}
+
 impl WriterLeases {
+    /// Claim the compaction lease for `ns` so another `indexer` replica skips
+    /// it while this pass runs. Distinguishes a lease held by a peer (caller
+    /// can move on to the next due namespace) from a control-store error
+    /// (caller should end the tick rather than hammer a failing store).
+    pub(crate) fn acquire_compaction_lease(
+        &self,
+        ns: &NamespaceId,
+        controller: &Controller,
+    ) -> CompactionLeaseAcquire {
+        if !self.enabled {
+            return CompactionLeaseAcquire::Acquired;
+        }
+        let lease_id = compaction_lease_id(ns);
+        match self.token(&lease_id, controller) {
+            Ok(_) => CompactionLeaseAcquire::Acquired,
+            Err(KoshaError::Fenced { .. }) => CompactionLeaseAcquire::HeldByPeer,
+            Err(error) => {
+                eprintln!(
+                    "WARN: compaction lease acquire for {} failed: {error}; skipping this tick",
+                    ns.0
+                );
+                CompactionLeaseAcquire::StoreError
+            }
+        }
+    }
+
     /// Claim the compaction lease for `ns` so another `indexer` replica skips
     /// it while this pass runs. Returns `true` when leases are off or the
     /// lease was acquired; `false` when another indexer holds it or the
@@ -439,21 +472,10 @@ impl WriterLeases {
         ns: &NamespaceId,
         controller: &Controller,
     ) -> bool {
-        if !self.enabled {
-            return true;
-        }
-        let lease_id = compaction_lease_id(ns);
-        match self.token(&lease_id, controller) {
-            Ok(_) => true,
-            Err(KoshaError::Fenced { .. }) => false,
-            Err(error) => {
-                eprintln!(
-                    "WARN: compaction lease acquire for {} failed: {error}; skipping this tick",
-                    ns.0
-                );
-                false
-            }
-        }
+        matches!(
+            self.acquire_compaction_lease(ns, controller),
+            CompactionLeaseAcquire::Acquired
+        )
     }
 
     /// Release the compaction lease for `ns` when a pass finishes.
