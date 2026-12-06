@@ -6593,20 +6593,26 @@ impl AppState {
         concurrency: usize,
         request: &Arc<RequestHydration>,
     ) {
+        if files.is_empty() {
+            return;
+        }
         // Comfortably longer than a single-file S3 GET + local write should
         // ever take, so a lease only outlives its owner when that owner has
         // actually stalled or crashed — see `fetch_from_peer`'s own budget
         // for how long a waiter tolerates that before giving up on the peer.
         const LEASE_TTL: Duration = Duration::from_secs(30);
 
+        let keys: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
+        let outcomes = leases.try_claim_many(&keys, own_addr, LEASE_TTL);
+
         let mut fetch_from_s3: Vec<(String, u64)> = Vec::new();
         let mut owned_leases: Vec<String> = Vec::new();
+        let mut peer_fetches: Vec<(String, String, u64)> = Vec::new();
 
-        for (index, (path, size)) in files.iter().enumerate() {
-            match leases.try_claim(path, own_addr, LEASE_TTL) {
+        for ((path, size), lease) in files.iter().zip(outcomes) {
+            match lease {
                 kosha_control::HydrationLease::Unavailable => {
-                    fetch_from_s3.extend_from_slice(&files[index..]);
-                    break;
+                    fetch_from_s3.push((path.clone(), *size));
                 }
                 kosha_control::HydrationLease::Owner => {
                     self.metrics.record_lease(metrics::LeaseOutcome::Won);
@@ -6614,42 +6620,66 @@ impl AppState {
                     fetch_from_s3.push((path.clone(), *size));
                 }
                 kosha_control::HydrationLease::OwnedBy(peer_addr) => {
-                    // Streams the file straight into the cache (#259).
-                    match self.fetch_from_peer(&peer_addr, path) {
-                        Ok(bytes) => {
-                            self.metrics
-                                .record_lease(metrics::LeaseOutcome::StreamedFromPeer);
-                            self.metrics
-                                .record_hydrations(metrics::HydrationSource::Peer, 1);
-                            // Peer-fetched bytes are hydration too — charge
-                            // them so a request can't route around its
-                            // ceiling just because another replica happened
-                            // to own the lease.
-                            request.charge(bytes);
-                        }
-                        Err(e) => {
-                            self.metrics.record_lease(metrics::LeaseOutcome::Timeout);
-                            eprintln!(
-                                "WARN: peer fetch of {path} from {peer_addr} failed ({e}); \
-                                 falling back to S3"
-                            );
-                            fetch_from_s3.push((path.clone(), *size));
-                        }
-                    }
+                    peer_fetches.push((peer_addr, path.clone(), *size));
                 }
             }
         }
 
-        // Owned (plus peer-fallback) paths go straight to S3, through the
-        // same byte-budgeted chunking as uncoordinated hydration.
-        self.hydrate_from_s3_budgeted(s3, &fetch_from_s3, concurrency, request);
+        // Fetch our owned (and fail-open unavailable) files from S3 first so
+        // peers waiting on us get 200 immediately — avoiding a mutual wait
+        // when two racing pods each own half of the same batch.
+        if !fetch_from_s3.is_empty() {
+            self.hydrate_from_s3_budgeted(s3, &fetch_from_s3, concurrency, request);
+        }
 
-        // Release only after our own fetch attempt is done (success or
-        // failure) — releasing earlier could let a waiter's peer-fetch land
-        // on us before the bytes actually exist locally.
-        for path in &owned_leases {
-            if !leases.release(path, own_addr) {
-                break;
+        // Release owned leases off the request path now that our local copies
+        // have landed (or failed), instead of blocking search latency on
+        // Postgres DELETE round trips.
+        if !owned_leases.is_empty() {
+            leases.release_many_async(owned_leases, own_addr.to_string());
+        }
+
+        // Stream peer-owned files concurrently with a bounded worker pool so a
+        // stalled peer never blocks up to 10 s × N files serially. Any failed
+        // peer fetch falls back to S3.
+        if !peer_fetches.is_empty() {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let fallbacks: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+            let workers = concurrency.clamp(1, 16).min(peer_fetches.len());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((peer_addr, path, size)) = peer_fetches.get(i) else {
+                            break;
+                        };
+                        match self.fetch_from_peer(peer_addr, path) {
+                            Ok(bytes) => {
+                                self.metrics
+                                    .record_lease(metrics::LeaseOutcome::StreamedFromPeer);
+                                self.metrics
+                                    .record_hydrations(metrics::HydrationSource::Peer, 1);
+                                // Peer-fetched bytes are hydration too — charge
+                                // them so a request can't route around its
+                                // ceiling just because another replica happened
+                                // to own the lease.
+                                request.charge(bytes);
+                            }
+                            Err(e) => {
+                                self.metrics.record_lease(metrics::LeaseOutcome::Timeout);
+                                eprintln!(
+                                    "WARN: peer fetch of {path} from {peer_addr} failed ({e}); \
+                                     falling back to S3"
+                                );
+                                fallbacks.lock().unwrap().push((path.clone(), *size));
+                            }
+                        }
+                    });
+                }
+            });
+            let fallback_files = fallbacks.into_inner().unwrap();
+            if !fallback_files.is_empty() {
+                self.hydrate_from_s3_budgeted(s3, &fallback_files, concurrency, request);
             }
         }
     }
@@ -6802,6 +6832,28 @@ impl AppState {
     /// not match the CRC the manifest records for a rewritten footer (bloom
     /// rebuild) is the old one and is removed first, so it is fetched
     /// again. Returns the files and bytes downloaded.
+    /// Remove any local `footer.json` whose CRC disagrees with the manifest's
+    /// recorded rewritten footer (`manifest.footer_crc32`), so the subsequent
+    /// fetch re-downloads the updated footer.
+    #[cfg(feature = "s3")]
+    fn prune_stale_local_footers(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) {
+        for entry in &manifest.segments {
+            if manifest.segment_footer(&entry.segment_id).is_some() {
+                continue;
+            }
+            if let Some(&expected) = manifest.footer_crc32.get(&entry.segment_id) {
+                let path = manifest
+                    .segment_dir(&self.data_dir, ns, &entry.segment_id)
+                    .join("footer.json");
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if crc32fast::hash(&bytes) != expected {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "s3")]
     fn fetch_missing_footers(
         &self,
@@ -6809,21 +6861,13 @@ impl AppState {
         manifest: &kosha_core::Manifest,
         request: &Arc<RequestHydration>,
     ) -> (usize, u64) {
+        self.prune_stale_local_footers(ns, manifest);
         let mut missing = Vec::new();
         for entry in &manifest.segments {
             if manifest.segment_footer(&entry.segment_id).is_some() {
                 continue;
             }
-            let seg_path = manifest.segment_dir(&self.data_dir, ns, &entry.segment_id);
-            if let Some(&expected) = manifest.footer_crc32.get(&entry.segment_id) {
-                let path = seg_path.join("footer.json");
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if crc32fast::hash(&bytes) != expected {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                }
-            }
-            missing.push(seg_path);
+            missing.push(manifest.segment_dir(&self.data_dir, ns, &entry.segment_id));
         }
         self.ensure_files_local(&missing, "footer.json", request)
     }
@@ -6931,28 +6975,158 @@ impl AppState {
             .map(|entry| manifest.segment_dir(&self.data_dir, ns, &entry.segment_id))
             .collect();
 
-        // Persisted manifests no longer carry footers (#241): the footer
-        // phase fetches `footer.json` for segments this pod has not seen
-        // yet and caches each parsed footer on the in-memory manifest.
-        let (footer_files, footer_bytes) = self.fetch_missing_footers(ns, manifest, request);
-        let fetched_footers = self.remember_local_footers(ns, manifest);
+        // Persisted manifests no longer carry footers (#241). When a query
+        // cannot prune any segment via footers and needs neither kNN vector
+        // columns nor filter columns (e.g. unfiltered composite BM25 `rank_by`
+        // or warmup probes), collapse the separate Round-1 `footer.json` fetch
+        // into the scoring-set round so `footer.json`, `inverted.idx`, and
+        // `doc_store.offsets` hydrate together in one S3 round trip.
+        let defer_footers = !needs_bloom_check && knn_field.is_none() && filter_fields.is_none();
+        let (footer_files, footer_bytes) = if defer_footers {
+            self.prune_stale_local_footers(ns, manifest);
+            (0, 0)
+        } else {
+            self.fetch_missing_footers(ns, manifest, request)
+        };
+        let mut fetched_footers = self.remember_local_footers(ns, manifest);
+
+        let (knn_pruned, to_hydrate, stats_only, mut outcome) = if defer_footers {
+            let knn_pruned = search.as_ref().map(|_| std::collections::HashSet::new());
+            let to_hydrate = all_seg_paths.clone();
+            if let Some((pins, _)) = search {
+                pins.hold_all(to_hydrate.iter());
+            }
+            let manifest_footers: HashMap<PathBuf, &kosha_core::Footer> = manifest
+                .segments
+                .iter()
+                .filter_map(|entry| {
+                    manifest
+                        .segment_footer(&entry.segment_id)
+                        .or_else(|| fetched_footers.get(&entry.segment_id).map(Arc::as_ref))
+                        .map(|footer| {
+                            (
+                                manifest.segment_dir(&self.data_dir, ns, &entry.segment_id),
+                                footer,
+                            )
+                        })
+                })
+                .collect();
+            let outcome = self.ensure_scoring_files_local_inner(
+                &to_hydrate,
+                None,
+                &HashMap::new(),
+                &manifest_footers,
+                request,
+                true,
+                true,
+            );
+            drop(manifest_footers);
+            // Parse and cache the footers that just landed alongside the
+            // scoring files so posting analysis and late-interaction planning
+            // below see them without a second disk read.
+            fetched_footers.extend(self.remember_local_footers(ns, manifest));
+            (knn_pruned, to_hydrate, Vec::new(), outcome)
+        } else {
+            let segment_footer = |entry: &kosha_core::ManifestEntry| {
+                manifest
+                    .segment_footer(&entry.segment_id)
+                    .or_else(|| fetched_footers.get(&entry.segment_id).map(Arc::as_ref))
+            };
+            let knn_pruned = search.as_ref().map(|(_, searched)| {
+                self.searcher
+                    .knn_pruned_segments(manifest, query, &searched.tombstones, |entry| {
+                        segment_footer(entry).map(std::borrow::Cow::Borrowed)
+                    })
+            });
+            // Path -> the segment's footer, borrowed: the manifest's cached copy,
+            // else the one just parsed from local footer.json. Having one means
+            // footer.json need not be (re)fetched or re-parsed. It does NOT mean
+            // the writer emitted a doc_store.offsets sidecar (#179/#184) - see
+            // `segment_is_lazy_capable`.
+            let manifest_footers: HashMap<PathBuf, &kosha_core::Footer> = manifest
+                .segments
+                .iter()
+                .filter_map(|entry| {
+                    segment_footer(entry).map(|footer| {
+                        (
+                            manifest.segment_dir(&self.data_dir, ns, &entry.segment_id),
+                            footer,
+                        )
+                    })
+                })
+                .collect();
+            let analyses: Vec<Option<&kosha_core::SegmentAnalysis>> = manifest
+                .segments
+                .iter()
+                .map(|entry| segment_footer(entry).and_then(|f| f.analysis.as_ref()))
+                .collect();
+            let stats_terms = kosha_query::namespace_stats_terms(query, analyses.iter().copied())
+                .filter(|t| !t.is_empty());
+            // Footers borrowed, never cloned: they hold every bloom. A segment
+            // with no cached footer was already read (once) into
+            // `fetched_footers` above.
+            let (to_hydrate, stats_only) = search_segment_sets(
+                query,
+                &query_analysis,
+                stats_terms.as_deref(),
+                all_seg_paths
+                    .iter()
+                    .cloned()
+                    .zip(&manifest.segments)
+                    .filter(|(_, entry)| {
+                        knn_pruned
+                            .as_ref()
+                            .is_none_or(|pruned| !pruned.contains(&entry.segment_id))
+                    })
+                    .map(|(path, entry)| (path, segment_footer(entry))),
+            );
+            if let Some((pins, _)) = search {
+                pins.hold_all(to_hydrate.iter().chain(&stats_only));
+            }
+            // The filter files each segment needs for this query (#244): its
+            // whole `filters.bin`, or `filters.toc` plus only the columns the
+            // query names, as its footer says. Footers are all known by now:
+            // cached on the manifest or read from `footer.json` above.
+            let mut filter_files: HashMap<PathBuf, Vec<String>> = HashMap::new();
+            if let Some(fields) = &filter_fields {
+                for entry in &manifest.segments {
+                    let seg_path = manifest.segment_dir(&self.data_dir, ns, &entry.segment_id);
+                    let footer = manifest
+                        .segment_footer(&entry.segment_id)
+                        .or_else(|| fetched_footers.get(&entry.segment_id).map(Arc::as_ref));
+                    let files = segment_filter_files(footer, &seg_path, fields);
+                    filter_files.insert(seg_path, files);
+                }
+            }
+            let mut outcome = self.ensure_scoring_files_local_inner(
+                &to_hydrate,
+                knn_field,
+                &filter_files,
+                &manifest_footers,
+                request,
+                true,
+                false,
+            );
+            if let Some(field) =
+                knn_field.filter(|_| !filter_files.is_empty() || exact_quantized_vectors)
+            {
+                self.fetch_exact_knn_headers(
+                    &to_hydrate,
+                    field,
+                    &manifest_footers,
+                    request,
+                    &mut outcome,
+                    filter_files.is_empty(),
+                );
+            }
+            (knn_pruned, to_hydrate, stats_only, outcome)
+        };
 
         let segment_footer = |entry: &kosha_core::ManifestEntry| {
             manifest
                 .segment_footer(&entry.segment_id)
                 .or_else(|| fetched_footers.get(&entry.segment_id).map(Arc::as_ref))
         };
-        let knn_pruned = search.as_ref().map(|(_, searched)| {
-            self.searcher
-                .knn_pruned_segments(manifest, query, &searched.tombstones, |entry| {
-                    segment_footer(entry).map(std::borrow::Cow::Borrowed)
-                })
-        });
-        // Path -> the segment's footer, borrowed: the manifest's cached copy,
-        // else the one just parsed from local footer.json. Having one means
-        // footer.json need not be (re)fetched or re-parsed. It does NOT mean
-        // the writer emitted a doc_store.offsets sidecar (#179/#184) - see
-        // `segment_is_lazy_capable`.
         let manifest_footers: HashMap<PathBuf, &kosha_core::Footer> = manifest
             .segments
             .iter()
@@ -6974,52 +7148,6 @@ impl AppState {
             posting_blob_files_for_query(query, &query_analysis, analyses.iter().copied());
         let posting_terms =
             posting_terms_for_query(query, &query_analysis, analyses.iter().copied());
-        let stats_terms = kosha_query::namespace_stats_terms(query, analyses.iter().copied())
-            .filter(|t| !t.is_empty());
-        // Footers borrowed, never cloned: they hold every bloom. A segment
-        // with no cached footer was already read (once) into
-        // `fetched_footers` above.
-        let (to_hydrate, stats_only) = search_segment_sets(
-            query,
-            &query_analysis,
-            stats_terms.as_deref(),
-            all_seg_paths
-                .iter()
-                .cloned()
-                .zip(&manifest.segments)
-                .filter(|(_, entry)| {
-                    knn_pruned
-                        .as_ref()
-                        .is_none_or(|pruned| !pruned.contains(&entry.segment_id))
-                })
-                .map(|(path, entry)| (path, segment_footer(entry))),
-        );
-        if let Some((pins, _)) = search {
-            pins.hold_all(to_hydrate.iter().chain(&stats_only));
-        }
-        // The filter files each segment needs for this query (#244): its
-        // whole `filters.bin`, or `filters.toc` plus only the columns the
-        // query names, as its footer says. Footers are all known by now:
-        // cached on the manifest or read from `footer.json` above.
-        let mut filter_files: HashMap<PathBuf, Vec<String>> = HashMap::new();
-        if let Some(fields) = &filter_fields {
-            for entry in &manifest.segments {
-                let seg_path = manifest.segment_dir(&self.data_dir, ns, &entry.segment_id);
-                let footer = manifest
-                    .segment_footer(&entry.segment_id)
-                    .or_else(|| fetched_footers.get(&entry.segment_id).map(Arc::as_ref));
-                let files = segment_filter_files(footer, &seg_path, fields);
-                filter_files.insert(seg_path, files);
-            }
-        }
-        let mut outcome = self.ensure_scoring_files_local(
-            &to_hydrate,
-            knn_field,
-            &filter_files,
-            &manifest_footers,
-            request,
-            true,
-        );
         let postings_outcome = self.ensure_query_postings(
             ns,
             manifest,
@@ -7028,18 +7156,6 @@ impl AppState {
             &posting_files,
             request,
         );
-        if let Some(field) =
-            knn_field.filter(|_| !filter_files.is_empty() || exact_quantized_vectors)
-        {
-            self.fetch_exact_knn_headers(
-                &to_hydrate,
-                field,
-                &manifest_footers,
-                request,
-                &mut outcome,
-                filter_files.is_empty(),
-            );
-        }
         outcome.files_fetched += postings_outcome.files_fetched;
         outcome.bytes_fetched += postings_outcome.bytes_fetched;
         outcome.missing.extend(postings_outcome.missing);
@@ -7355,6 +7471,29 @@ impl AppState {
         request: &Arc<RequestHydration>,
         log_missing: bool,
     ) -> HydrationOutcome {
+        self.ensure_scoring_files_local_inner(
+            seg_paths,
+            knn_field,
+            filter_files,
+            manifest_footers,
+            request,
+            log_missing,
+            false,
+        )
+    }
+
+    #[cfg(feature = "s3")]
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_scoring_files_local_inner(
+        &self,
+        seg_paths: &[PathBuf],
+        knn_field: Option<&str>,
+        filter_files: &HashMap<PathBuf, Vec<String>>,
+        manifest_footers: &HashMap<PathBuf, &kosha_core::Footer>,
+        request: &Arc<RequestHydration>,
+        log_missing: bool,
+        assume_lazy_without_footer: bool,
+    ) -> HydrationOutcome {
         let Some(ref s3) = self.s3_storage else {
             return HydrationOutcome::default();
         };
@@ -7462,7 +7601,10 @@ impl AppState {
                     // what it used to get wrong.
                     let has_offsets = file_present_nonempty(&seg_path.join("doc_store.offsets"));
                     let has_doc_store = file_present_nonempty(&seg_path.join("doc_store.bin"));
+                    let has_known_footer = manifest_footers.contains_key(seg_path)
+                        || file_present_nonempty(&seg_path.join("footer.json"));
                     let lazy_capable = has_offsets
+                        || (assume_lazy_without_footer && !has_known_footer)
                         || segment_is_lazy_capable(
                             manifest_footers.get(seg_path).map(|f| f.format_version),
                             || {
@@ -7659,6 +7801,15 @@ impl AppState {
                 };
                 for seg_path in lazy_segments {
                     let manifest_footer = manifest_footers.get(seg_path).copied();
+                    // When `footer.json` itself was requested in this round
+                    // and failed to land, skip the doc-store fallback so we
+                    // do not pull `doc_store.bin` for a segment whose missing
+                    // footer will fail `scoring_gap` anyway.
+                    if manifest_footer.is_none()
+                        && !file_present_nonempty(&seg_path.join("footer.json"))
+                    {
+                        continue;
+                    }
                     let Some(reason) = doc_store_fallback_reason(seg_path, manifest_footer) else {
                         continue;
                     };
@@ -7914,10 +8065,15 @@ impl AppState {
             .iter()
             .map(|t| posting_spans::presence_key(t))
             .collect();
-        let ids: HashMap<&Path, &kosha_core::SegmentId> = manifest
+        let seg_ids: HashMap<PathBuf, &kosha_core::SegmentId> = manifest
             .segments
             .iter()
-            .map(|e| (Path::new(&e.segment_id.0), &e.segment_id))
+            .map(|e| {
+                (
+                    manifest.segment_dir(&self.data_dir, ns, &e.segment_id),
+                    &e.segment_id,
+                )
+            })
             .collect();
         let mut ranged: Vec<PathBuf> = Vec::new();
         let mut whole: Vec<PathBuf> = Vec::new();
@@ -7928,7 +8084,7 @@ impl AppState {
                 continue;
             };
             let rel = rel.to_string_lossy();
-            let id = seg.file_name().and_then(|name| ids.get(Path::new(name)));
+            let id = seg_ids.get(seg).copied();
             let set = cached.get(rel.as_ref());
             // This segment's names for the terms' shards, with the shard
             // count its TOC header gave when the cache recorded it (no
@@ -7948,16 +8104,20 @@ impl AppState {
             }
             presence_misses += 1;
             // Not recorded yet, and the cached footer says sized: the
-            // header, the authority, gives the count (one header read, on a
-            // presence miss only). The footer alone never names files, so a
-            // footer that disagrees with its TOC cannot pass the check below.
+            // header, the authority, gives the count (preferring an already
+            // open segment in `segment_cache` over re-reading `inverted.idx`).
+            // The footer alone never names files, so a footer that disagrees
+            // with its TOC cannot pass the check below.
             let mut count_key = None;
             if cached_shard_count(set) == kosha_segment::POSTING_BLOB_SHARDS
                 && id
                     .and_then(|id| manifest.segment_footer(id))
                     .is_some_and(|footer| footer.posting_blob_shards.is_some())
             {
-                if let Some(shards) = kosha_segment::posting_blob_shard_count(seg) {
+                let shards = id
+                    .and_then(|id| self.searcher.cached_posting_blob_shard_count(&ns.0, &id.0))
+                    .unwrap_or_else(|| kosha_segment::posting_blob_shard_count(seg));
+                if let Some(shards) = shards {
                     files = kosha_segment::segment_posting_blob_files(posting_files, shards);
                     count_key = shard_count_key(shards);
                 }
@@ -7981,8 +8141,16 @@ impl AppState {
                 })
                 .unwrap_or(false);
             // Only split segments have shards; `posting_term_spans` needs
-            // the local TOC, fetched by the scaffolding round.
-            if raw && kosha_segment::inverted_uses_posting_blobs(seg) {
+            // the local TOC, fetched by the scaffolding round. Check the
+            // open `segment_cache` first to avoid opening/decompressing
+            // `inverted.idx` headers on warm pods.
+            let is_split = if raw {
+                id.and_then(|id| self.searcher.cached_is_split_inverted(&ns.0, &id.0))
+                    .unwrap_or_else(|| kosha_segment::inverted_uses_posting_blobs(seg))
+            } else {
+                false
+            };
+            if is_split {
                 ranged.push(seg.clone());
             } else {
                 whole.push(seg.clone());
@@ -8011,8 +8179,22 @@ impl AppState {
             };
             let o = {
                 let _permit = self.hydration_semaphore.acquire("posting_spans");
-                self.posting_span_hydrator
-                    .hydrate(&ranged, terms, &fetcher, &self.span_writes)
+                let resolve_spans = |seg: &Path, terms: &[String]| {
+                    if let Some(Some(spans)) = seg_ids
+                        .get(seg)
+                        .and_then(|id| self.searcher.cached_posting_term_spans(&ns.0, &id.0, terms))
+                    {
+                        return Ok(spans);
+                    }
+                    kosha_segment::posting_term_spans(seg, terms)
+                };
+                self.posting_span_hydrator.hydrate_with(
+                    &ranged,
+                    terms,
+                    &fetcher,
+                    &self.span_writes,
+                    &resolve_spans,
+                )
             };
             request.hold_spans(o.held);
             stats.rounds += o.rounds;
@@ -31452,6 +31634,62 @@ mod tests {
             &query,
         );
         assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    }
+
+    /// Composite `rank_by` BM25 queries (with empty `query_text`) record
+    /// `FileClass::Postings` hits in the usage tracker, and warming a
+    /// lexical-only namespace opens its segments into `Searcher::segment_cache`
+    /// with `load_vectors = false` so the first BM25 query avoids cold opens
+    /// and on-disk `inverted.idx` decompression.
+    #[test]
+    fn composite_bm25_records_postings_usage_and_warmup_hydrates_lexical_segment_cache() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["lexical"]);
+        let ns = seed_segments(&ingest, "lexical", 2);
+        let query = warm_query_replica(&shared);
+        let manifest = shared.inner.lock().unwrap().manifest(&ns).unwrap().clone();
+
+        let composite: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "rank_by": {
+                "sum": [
+                    {"bm25": {"field": "body", "query": "segment"}},
+                    {"bm25": {"field": "title", "query": "segment"}}
+                ]
+            },
+            "max_results": 10
+        }))
+        .unwrap();
+        query.record_search_access(
+            &ns,
+            &manifest,
+            &composite,
+            &kosha_query::SearchPhaseStats::default(),
+            &HydrationOutcome::default(),
+        );
+        let rates = query
+            .warming
+            .tracker
+            .namespace(&ns.0)
+            .expect("usage recorded for composite BM25");
+        assert!(
+            rates.hits.postings > 0.0,
+            "composite rank_by BM25 must record FileClass::Postings hits: {:?}",
+            rates.hits
+        );
+        assert_eq!(rates.hits.vectors, 0.0);
+
+        let storage = MirrorStorage::new(&ingest.data_dir, &query.data_dir, &scratch_dir("ws"));
+        let report = query.run_warm_hint(&storage, &ns);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        for segment in stored_segments(&shared, &ns) {
+            assert_eq!(
+                query.searcher.cached_is_split_inverted(&ns.0, &segment),
+                Some(true),
+                "lexical warmup must open {segment} into segment_cache"
+            );
+        }
     }
 
     /// A hint is claimable again once its TTL passes, and a hint for a

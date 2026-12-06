@@ -911,3 +911,69 @@ fn list_remote_with_sizes_follows_continuation_pages() {
     assert!(listed.iter().any(|(f, _)| f == "deletes-01099.roaring"));
     assert!(listed.iter().any(|(f, _)| f == "_COMMIT"));
 }
+
+/// An unfiltered composite `rank_by` BM25 query on a cold pod whose manifest
+/// carries no cached footers cannot prune any segment via footers: it collapses
+/// `footer.json`, `inverted.idx`, and `doc_store.offsets` into ONE scaffolding
+/// S3 round (2 total rounds including postings, instead of 3), remembers the
+/// footers on the manifest, and returns exact search hits.
+#[test]
+fn cold_unfiltered_composite_bm25_collapses_footer_and_scoring_into_one_round() {
+    let (s3, mut manifest) = uploaded_namespace();
+    // Simulate a persisted manifest without cached footers (#241).
+    manifest.segment_footers.clear();
+    let state = cold_query_node(&s3, manifest.clone());
+    let ns = NamespaceId(NS.into());
+
+    let query_json = serde_json::json!({
+        "namespace": NS,
+        "query_text": "",
+        "rank_by": {
+            "sum": [
+                {"bm25": {"field": "text", "query": "alpha"}},
+                {"bm25": {"field": "title", "query": "alpha"}}
+            ]
+        },
+        "max_results": 20,
+        "no_cache": true
+    });
+    let query: kosha_core::SearchQuery = serde_json::from_value(query_json.clone()).unwrap();
+    let request = Arc::new(RequestHydration::new(u64::MAX));
+    let outcome = state.hydrate_segments_for_search(&ns, &manifest, &query, &request, None);
+
+    assert!(outcome.missing.is_empty(), "{:?}", outcome.missing);
+    assert!(!outcome.bloom_pruned);
+    // 1 collapsed scaffolding round (footer.json + inverted.idx + doc_store.offsets)
+    // + 1 postings round = 2 rounds total (down from 3).
+    assert_eq!(
+        outcome.rounds, 2,
+        "footer.json must travel with inverted.idx and doc_store.offsets in one round"
+    );
+    assert_eq!(s3.gets_ending_with("/footer.json").len(), 2);
+    assert_eq!(s3.gets_ending_with("/doc_store.offsets").len(), 2);
+    assert!(s3.gets_ending_with("/doc_store.bin").is_empty());
+    assert_eq!(fallbacks(&state), 0);
+
+    // Footers were parsed and cached on the in-memory manifest right after the
+    // collapsed scaffolding round.
+    let updated = state.indexer.manifest_cloned(&ns).unwrap();
+    for entry in &updated.segments {
+        assert!(
+            updated.segment_footer(&entry.segment_id).is_some(),
+            "footer for {} should be cached on the manifest",
+            entry.segment_id.0
+        );
+    }
+
+    // Running the actual composite search returns all 6 `alpha` docs.
+    let response = handle_search_post(query_json.to_string().as_bytes(), &state);
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hit_ids(&body), expected_ids("alpha", 6));
+}
