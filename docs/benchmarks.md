@@ -158,3 +158,34 @@ Query the engine the way the harness does: open-loop 8 QPS, top 10, BM25 `operat
 `run_benchmark.py` is also the older single-client microbench (lexical and kNN). It expects you to pass `--corpus` and `--queries` and to already have both servers listening. It does not send an API key, so the Kosha process has to be started with `KOSHA_AUTH=disabled` or the compare compose file.
 
 [scripts/bench/compare/chroma](../scripts/bench/compare/chroma/README.md) is a small local vector comparison against Chroma (`chromadb==1.5.9` HTTP server vs release `kosha-server` standalone) on 10,000 × 384-d synthetic clustered vectors with exact brute-force recall@10 for unfiltered, equality-filtered (10% selectivity), and compound-filtered (~5% selectivity) kNN. Recorded local results live in [scripts/bench/compare/chroma/RESULTS.md](../scripts/bench/compare/chroma/RESULTS.md).
+
+## Log analytics (`http_logs`, #701)
+
+[scripts/bench/http_logs](../scripts/bench/http_logs/README.md) compares Kosha, OpenSearch 3.10.1, and Elasticsearch 9.5.7 on the same single-node hardware and log workload (OpenSearch Benchmark `http_logs` corpus or deterministic 30-day synthetic generator).
+
+What it measures per engine:
+1. **Sustained ingest:** events/sec, bulk batch p50/p90/p99 latency, server CPU and RSS.
+2. **Time until searchable:** p50/p90/p99 from write acknowledgement to visibility in search.
+3. **Dashboard query latency (cold & warm, p50/p90/p99):**
+   - `recent_status_{15m,24h,7d}`: `range(@timestamp)` + `term(status=200)`, sorted `@timestamp desc`, top 100.
+   - `date_hist_terms_{15m,24h,7d}`: `date_histogram` (`1m`/`1h`) + `terms(status)` + `terms(request)`.
+   - `size_percentiles_24h`: `percentiles(size)` over 24h.
+   - `request_text_search_24h`: full-text `match(request)` within 24h.
+4. **Storage & list-price holding cost:** stored bytes and list-price $/GB-month retained (S3 Standard `$0.023/GB-month` for Kosha vs gp3 `$0.08/GB-month` for OpenSearch/Elasticsearch).
+5. **Parity gate (#83):** fails if any query returns zero hits, errors > 0, or mismatched `total_hits` across engines.
+
+Run the single-node VM comparison across all three engines via `.github/workflows/benchmark.yml`:
+
+```bash
+gh workflow run benchmark.yml --ref main -f suite=http_logs -f keep_vm=false
+```
+
+### Pre-optimization baseline bottlenecks (2026-12-05, Phase S kickoff)
+
+Before landing `#702`/`#703`/`#704`/`#709`, local writer microbenches and code inspection identified the ranked bottlenecks guiding Phase S:
+1. **Segment sprawl under log firehose (`#703`, `log_firehose` bench):** 4 threads × 5s at default `flush_threshold=1000` achieved 27.6k events/sec locally but cut **128 segments in 5s** (~25.6 tiny segments/sec), while strong reads under continuous writes trigger full on-disk `SegmentWriter` tail rebuilds.
+2. **Wide-schema file & footer cliff (`#704`, `wide_schema` bench, 5,000 fields × 5,000 docs):** enabling v2 columnar filters (`KOSHA_FILTERS_WRITE_VERSION=2`) increased flush time **5.7×** (124 ms → 708 ms), `footer.json` **5.1×** (0.27 MB → 1.39 MB), and segment open **5.1×** (0.69 ms → 3.49 ms) due to 5,000 individual `.col` files and O(N) TOC lookups.
+3. **Cold footer fetch & lexical+range leak (`#702`):** `ManifestEntry` carries no timestamp bounds, so cold queries fetch `footer.json` for every historical segment, and lexical+range queries still hydrate/open pruned segments as `StatsOnly` for namespace BM25 `df`.
+4. **Cross-window compaction widening (`#709`):** `select_live_inputs` merges by doc count/bytes without time buckets, widening segment time ranges over retention history.
+
+Publication-scale `m7i.8xlarge` Kosha vs OpenSearch vs Elasticsearch rows will be filled in here after the first `suite=http_logs` workflow run completes.

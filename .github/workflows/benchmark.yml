@@ -92,9 +92,10 @@ on:
           warm cache-off and warm defaults. lucene runs both engines
           sequentially (tight at duration=1800). lance loads it into a Lance
           table on S3 behind an Iceberg REST catalog and measures a cold
-          first pass and warm (no result cache).
+          first pass and warm (no result cache). http_logs runs the #701
+          log-analytics suite across Kosha, OpenSearch, and Elasticsearch.
         type: choice
-        options: [both, bm25, vector, none, opensearch, elasticsearch, lucene, lance]
+        options: [both, bm25, vector, none, opensearch, elasticsearch, lucene, lance, http_logs]
         default: both
       mode:
         description: restore snapshots (fast) or full load (slow; vector overruns the 6h job limit)
@@ -487,7 +488,7 @@ jobs:
       - name: Build server image + start containers
         # Lucene suites do not need the Kosha image. two_tier_eval still does,
         # even when the suite itself is a Lucene engine.
-        if: contains(fromJSON('["both","bm25","vector","none"]'), inputs.suite) || inputs.two_tier_eval == true
+        if: contains(fromJSON('["both","bm25","vector","none","http_logs"]'), inputs.suite) || inputs.two_tier_eval == true
         run: |
           IP='${{ steps.tf.outputs.ip }}'
           SSH="ssh -i $RUNNER_TEMP/bench.pem ec2-user@$IP"
@@ -790,6 +791,16 @@ jobs:
             CORPUS_S3=s3://decoverai-bench-corpus-cache/msmarco-10m \
             QUERY_ORDER=$QUERY_ORDER ./run_lance.sh /data/results-ci/lance $QPS $DURATION $RETURN"
 
+      - name: http_logs log-analytics suite (#701)
+        if: inputs.suite == 'http_logs'
+        run: |
+          set -euo pipefail
+          IP='${{ steps.tf.outputs.ip }}'
+          SSH="ssh -i $RUNNER_TEMP/bench.pem -o ServerAliveInterval=30 ec2-user@$IP"
+          $SSH "chmod +x ~/kosha/scripts/bench/http_logs/run_http_logs_vm.sh && \
+            cd ~/kosha/scripts/bench/http_logs && \
+            KOSHA_API_KEY=sk-bench ./run_http_logs_vm.sh /data/results-ci/http_logs"
+
       - name: Archive server logs + results to S3
         # Runs on failure too: a failed run's logs are the useful ones. The
         # bench segment bucket is destroyed with the stack, so this goes to
@@ -846,7 +857,7 @@ jobs:
             # has a build-info.json) is provenance, not a phase: without the
             # exclusion the table step failed with KeyError 'p50_ms' and
             # marked a finished run as failed.
-            find results -name '*.json' ! -name 'recall.json' ! -name 'meta.json' ! -name 'snapshot-build-info.json' ! -name 'load.json' ! -path 'results/knn_sweep/*' ! -path '*/two_tier/*' | sort | while read -r f; do
+            find results -name '*.json' ! -name 'recall.json' ! -name 'meta.json' ! -name 'snapshot-build-info.json' ! -name 'load.json' ! -path 'results/knn_sweep/*' ! -path '*/two_tier/*' ! -path 'results/http_logs/*' | sort | while read -r f; do
               python3 - "$f" << 'EOF'
           import json, sys
           d = json.load(open(sys.argv[1]))
