@@ -3471,32 +3471,46 @@ impl AppState {
                 .name(format!("kosha-flush-{worker}"))
                 .spawn(move || loop {
                     let (ns, pass) = state.flush_queue.pop();
-                    let outcome = match pass {
-                        bg_flush::Pass::Flush => flush_and_publish(&state, &ns, false),
-                        bg_flush::Pass::Publish => state
-                            .try_publish_namespace(&ns)
-                            .map_err(|e| publication_error("publication failed", &e)),
-                    };
-                    match outcome {
-                        Ok(true) => {}
-                        // Another thread (a write, `/flush`, a compaction)
-                        // is publishing `ns`, maybe from a snapshot older
-                        // than this pass's segment: publish again after it,
-                        // without holding this worker (shared by every
-                        // namespace) meanwhile.
-                        Ok(false) => state.flush_queue.defer(
-                            &ns,
-                            bg_flush::Pass::Publish,
-                            Instant::now() + retry,
-                        ),
-                        // Still buffered and durable in the WAL: the next
-                        // write past the trigger, the next publication or
-                        // the idle-flush timer retries it.
-                        Err(error) => {
-                            eprintln!("background {pass:?} of namespace {} failed: {error}", ns.0)
+                    match pass {
+                        bg_flush::Pass::Flush => match flush_local_only(&state, &ns) {
+                            Ok(()) => {
+                                // Release the flush slot immediately and hand off S3
+                                // publication as an independent Pass::Publish so segment
+                                // N+1 can build on CPU while segment N uploads to S3.
+                                let needs_publish = state.publication_behind(&ns);
+                                state.flush_queue.finish_flush(&ns, needs_publish);
+                            }
+                            Err(error) => {
+                                eprintln!("background Flush of namespace {} failed: {error}", ns.0);
+                                state.flush_queue.finish_flush(&ns, false);
+                            }
+                        },
+                        bg_flush::Pass::Publish => {
+                            let outcome = state
+                                .try_publish_namespace(&ns)
+                                .map_err(|e| publication_error("publication failed", &e));
+                            match outcome {
+                                Ok(true) => {}
+                                // Another thread (a write, `/flush`, a compaction)
+                                // is publishing `ns`, maybe from a snapshot older
+                                // than this pass's segment: publish again after it,
+                                // without holding this worker (shared by every
+                                // namespace) meanwhile.
+                                Ok(false) => state.flush_queue.defer(
+                                    &ns,
+                                    bg_flush::Pass::Publish,
+                                    Instant::now() + retry,
+                                ),
+                                Err(error) => {
+                                    eprintln!(
+                                        "background Publish of namespace {} failed: {error}",
+                                        ns.0
+                                    )
+                                }
+                            }
+                            state.flush_queue.done_pass(&ns, bg_flush::Pass::Publish);
                         }
                     }
-                    state.flush_queue.done(&ns);
                 })
                 .expect("failed to spawn flush worker thread");
         }
@@ -11681,93 +11695,115 @@ fn normalize_base64_vectors(documents: &mut [kosha_core::Document]) -> Result<()
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct ServerIndexRequest {
+    namespace: NamespaceId,
+    documents: Vec<kosha_core::Document>,
+    #[serde(default)]
+    condition: Option<kosha_core::WriteCondition>,
+    #[serde(default)]
+    disable_backpressure: bool,
+    #[serde(default)]
+    append_only: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamespacedIndexRequest {
+    documents: Vec<kosha_core::Document>,
+    #[serde(default)]
+    condition: Option<kosha_core::WriteCondition>,
+    #[serde(default)]
+    disable_backpressure: bool,
+    #[serde(default)]
+    append_only: bool,
+}
+
 fn handle_index(body: &[u8], state: &AppState) -> String {
     handle_index_with_mode(body, state, false)
 }
 
 fn handle_index_with_mode(body: &[u8], state: &AppState, append_only: bool) -> String {
-    let mut request: IndexRequest = match serde_json::from_slice(body) {
+    let request: ServerIndexRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &format!("invalid JSON: {e}")),
     };
-    if let Err(e) = normalize_base64_vectors(&mut request.documents) {
-        return api_error(ErrorCode::InvalidArgument, &e);
+    match index_documents_direct(
+        request.namespace,
+        request.documents,
+        request.condition,
+        request.disable_backpressure,
+        append_only || request.append_only,
+        state,
+    ) {
+        Ok(resp) => json_ok(&resp),
+        Err(err_resp) => err_resp,
     }
-    let skip_backpressure = request.disable_backpressure;
-    if let Err(response) = check_field_values(&request.documents) {
-        return response;
-    }
+}
 
-    let ns = request.namespace;
-    let mut documents = request.documents;
-    let mut mode = write_mode(skip_backpressure, request.condition.as_ref());
-    if append_only && request.condition.is_none() {
+/// Core indexing entrypoint shared by native HTTP `/documents`, legacy `/index`,
+/// and OpenSearch `_bulk` (`opensearch_docs::write_docs`) without redundant JSON
+/// round-trips. `Err` carries a ready-to-send HTTP error response.
+pub(crate) fn index_documents_direct(
+    ns: NamespaceId,
+    mut documents: Vec<kosha_core::Document>,
+    condition: Option<kosha_core::WriteCondition>,
+    disable_backpressure: bool,
+    append_only: bool,
+    state: &AppState,
+) -> Result<IndexResponse, String> {
+    if let Err(e) = normalize_base64_vectors(&mut documents) {
+        return Err(api_error(ErrorCode::InvalidArgument, &e));
+    }
+    check_field_values(&documents)?;
+
+    let mut mode = write_mode(disable_backpressure, condition.as_ref());
+    if append_only && condition.is_none() {
         mode.append_only = true;
     }
-    if let (Some(ref condition), Some(shards)) =
-        (&request.condition, state.indexer.shard_count(&ns))
-    {
-        return match write_conditional_sharded(
-            state, &ns, shards, condition, documents, false, mode,
-        ) {
-            Ok((count, results)) => json_ok(&IndexResponse {
-                indexed_count: count,
-                namespace: ns,
-                results: Some(results),
-            }),
-            Err(response) => response,
-        };
+    if let (Some(ref condition), Some(shards)) = (&condition, state.indexer.shard_count(&ns)) {
+        let (count, results) =
+            write_conditional_sharded(state, &ns, shards, condition, documents, false, mode)?;
+        return Ok(IndexResponse {
+            indexed_count: count,
+            namespace: ns,
+            results: Some(results),
+        });
     }
-    let conditional_mu = request
-        .condition
-        .as_ref()
-        .map(|_| conditional_write_mutex(&ns));
+    let conditional_mu = condition.as_ref().map(|_| conditional_write_mutex(&ns));
     let _conditional = conditional_mu
         .as_ref()
         .map(|m| m.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    let results = match request.condition {
-        Some(ref condition) => match apply_condition(state, &ns, condition, &mut documents) {
-            Ok(results) => Some(results),
-            Err(response) => return response,
-        },
+    let results = match condition {
+        Some(ref condition) => Some(apply_condition(state, &ns, condition, &mut documents)?),
         None => None,
     };
     if documents.is_empty() && results.is_some() {
-        return json_ok(&IndexResponse {
+        return Ok(IndexResponse {
             indexed_count: 0,
             namespace: ns,
             results,
         });
     }
-    if let Err(response) = check_document_write(state, &ns, &documents) {
-        return response;
-    }
+    check_document_write(state, &ns, &documents)?;
     // Usage (#348) meters what the client sent, before embedding.
     let logical_bytes = usage::documents_logical_bytes(&documents);
-    if let Err(response) = embed_documents(state, &ns, &mut documents) {
-        return response;
-    }
-    if let Err(response) = check_embedded_dims(state, &ns, &documents) {
-        return response;
-    }
+    embed_documents(state, &ns, &mut documents)?;
+    check_embedded_dims(state, &ns, &documents)?;
     let vector_dimensions = state
         .usage
         .as_ref()
         .map_or(0, |_| usage::documents_vector_dimensions(&documents));
-    match write_routed(state, &ns, documents, false, mode) {
-        Ok(count) => {
-            state.metrics.record_indexed(count as u64);
-            if let Some(meter) = state.usage.as_ref() {
-                meter.record_write(&ns, logical_bytes, count as u64, vector_dimensions);
-            }
-            json_ok(&IndexResponse {
-                indexed_count: count,
-                namespace: ns,
-                results,
-            })
-        }
-        Err(response) => response,
+    let count = write_routed(state, &ns, documents, false, mode)?;
+    state.metrics.record_indexed(count as u64);
+    if let Some(meter) = state.usage.as_ref() {
+        meter.record_write(&ns, logical_bytes, count as u64, vector_dimensions);
     }
+    Ok(IndexResponse {
+        indexed_count: count,
+        namespace: ns,
+        results,
+    })
 }
 
 /// Native embedding at ingest (#209). For each field the namespace schema
@@ -12322,7 +12358,12 @@ fn index_into_with(
         // manifest: detect that via the version.
         if needs_flush {
             let (docs, bytes) = indexer.unindexed_usage(&ns);
-            let behind = bg_flush::over_backlog(docs, bytes, indexer.effective_flush_triggers(&ns));
+            let behind = bg_flush::over_backlog_with_factor(
+                docs,
+                bytes,
+                indexer.effective_flush_triggers(&ns),
+                bg_flush::backlog_factor_from_env(),
+            );
             if state.flush_queue.active() && !behind {
                 state.flush_queue.push(&ns);
             } else {
@@ -12385,17 +12426,22 @@ fn index_into_with(
     // write that meets a retired segment (`write_error`).
     let publishing = Instant::now();
     let created = version_before.is_none() && manifest_changed;
-    let published = if flushed_here || created || (manifest_changed && !state.flush_queue.active())
-    {
-        state.publish_namespace(&ns)
-    } else if manifest_changed {
-        state.flush_queue.push_publish(&ns);
-        Ok(())
-    } else if state.publication_behind(&ns) {
-        state.publish_namespace_if_idle(&ns)
-    } else {
-        Ok(())
-    };
+    let published =
+        if created || ((flushed_here || manifest_changed) && !state.flush_queue.active()) {
+            state.publish_namespace(&ns)
+        } else if flushed_here || manifest_changed || state.publication_behind(&ns) {
+            if state.flush_queue.active() {
+                // Decouple S3 publication from HTTP writer threads when flush
+                // workers are active: prevents concurrent backpressure writers from
+                // piling onto `publication_lock` and executing duplicate publishes.
+                state.flush_queue.push_publish(&ns);
+                Ok(())
+            } else {
+                state.publish_namespace_if_idle(&ns)
+            }
+        } else {
+            Ok(())
+        };
     write_metrics.server_stage(ingest_stats::ServerStage::Publish, publishing.elapsed());
     if let Err(e) = published {
         return Err(write_publication_failure("publication failed", &e));
@@ -12938,12 +12984,32 @@ fn flush_and_publish(
     flush_and_publish_local(state, namespace, wait)
 }
 
-/// Flush and publish one namespace strictly on this pod (never re-forwards).
-pub(crate) fn flush_and_publish_local(
-    state: &AppState,
-    namespace: &NamespaceId,
-    wait: bool,
-) -> Result<bool, String> {
+/// Flush buffered writes for `namespace` to local disk segments without
+/// uploading to S3 / publishing to the control store. Used by background flush
+/// workers so segment building pipelines concurrently with S3 publication.
+fn flush_local_only(state: &AppState, namespace: &NamespaceId) -> Result<(), String> {
+    if let Some(shards) = state.indexer.shard_count(namespace) {
+        let active: Vec<NamespaceId> = kosha_core::sharding::shard_namespaces(namespace, shards)
+            .into_iter()
+            .filter(|shard| state.indexer.pending_doc_count(shard) > 0)
+            .collect();
+        let results = fan_out_shards(active.clone(), |shard| {
+            flush_local_only_single(state, &shard)
+        });
+        for res in results {
+            res?;
+        }
+        for shard in active {
+            if state.publication_behind(&shard) {
+                state.flush_queue.push_publish(&shard);
+            }
+        }
+        return Ok(());
+    }
+    flush_local_only_single(state, namespace)
+}
+
+fn flush_local_only_single(state: &AppState, namespace: &NamespaceId) -> Result<(), String> {
     // A WAL recovery resolves through the id index alone, built from the
     // segments' id files (`prepare_append`); every segment is made local
     // only when that cannot be done.
@@ -12969,7 +13035,16 @@ pub(crate) fn flush_and_publish_local(
     state
         .indexer
         .flush_namespace(namespace)
-        .map_err(|e| server_error("flush error", &e))?;
+        .map_err(|e| server_error("flush error", &e))
+}
+
+/// Flush and publish one namespace strictly on this pod (never re-forwards).
+pub(crate) fn flush_and_publish_local(
+    state: &AppState,
+    namespace: &NamespaceId,
+    wait: bool,
+) -> Result<bool, String> {
+    flush_local_only_single(state, namespace)?;
     let published = if wait {
         state.publish_namespace(namespace).map(|()| true)
     } else {
@@ -14823,15 +14898,6 @@ fn handle_index_with_ns(namespace: &str, tenant: &str, body: &[u8], state: &AppS
     handle_index_with_ns_mode(namespace, tenant, body, state, false)
 }
 
-pub(crate) fn handle_index_with_ns_append_only(
-    namespace: &str,
-    tenant: &str,
-    body: &[u8],
-    state: &AppState,
-) -> String {
-    handle_index_with_ns_mode(namespace, tenant, body, state, true)
-}
-
 fn handle_index_with_ns_mode(
     namespace: &str,
     tenant: &str,
@@ -14840,6 +14906,24 @@ fn handle_index_with_ns_mode(
     append_only: bool,
 ) -> String {
     let scoped_ns = tenant_namespace(tenant, namespace);
+    // Fast single-pass deserialization for standard row-oriented `/documents`
+    // requests (avoids building an intermediate `serde_json::Value` DOM and
+    // re-serializing the entire multi-MB payload through `scope_body_to_namespace`).
+    // Falls back to the `Value` path for column-oriented payloads (`"columns"`)
+    // or malformed requests so error messages remain identical.
+    if let Ok(req) = serde_json::from_slice::<NamespacedIndexRequest>(body) {
+        return match index_documents_direct(
+            NamespaceId(scoped_ns),
+            req.documents,
+            req.condition,
+            req.disable_backpressure,
+            append_only || req.append_only,
+            state,
+        ) {
+            Ok(resp) => json_ok(&resp),
+            Err(err_resp) => err_resp,
+        };
+    }
     let body_val: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(_) => body_val_fallback(body),
@@ -31154,6 +31238,54 @@ mod tests {
             serde_json::json!({"columns": {"id": ["a"], "text": []}, "types": {"text": "Text"}});
         let response = handle_index_with_ns("cols", "t", bad.to_string().as_bytes(), &state);
         assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+    }
+
+    #[test]
+    fn namespaced_documents_fast_path_supports_append_only_and_rejects_mixed_columns() {
+        let state = test_state();
+        let req = serde_json::json!({
+            "append_only": true,
+            "documents": [
+                {
+                    "id": "log-1",
+                    "fields": [
+                        {"name": "message", "field_type": "Text", "value": "append only fast path"},
+                        {"name": "status", "field_type": "Integer", "value": "200"}
+                    ]
+                },
+                {
+                    "id": "log-2",
+                    "fields": [
+                        {"name": "message", "field_type": "Text", "value": "second event"},
+                        {"name": "status", "field_type": "Integer", "value": "404"}
+                    ]
+                }
+            ]
+        });
+        let resp = handle_index_with_ns("logs-fast", "t", req.to_string().as_bytes(), &state);
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("\"indexed_count\":2"), "{resp}");
+
+        // Flush and verify documents are searchable.
+        assert!(flush_and_publish(&state, &NamespaceId("t/logs-fast".into()), true).unwrap());
+        let search = ryw_search(
+            &state,
+            serde_json::json!({
+                "namespace": "t/logs-fast",
+                "query_text": "fast path",
+                "max_results": 10
+            }),
+        );
+        assert_eq!(hit_ids(&search), vec!["log-1"]);
+
+        // Fast path must still reject payloads that include both `documents` and `columns`.
+        let mixed = serde_json::json!({
+            "documents": [],
+            "columns": {"id": ["a"]}
+        });
+        let resp = handle_index_with_ns("logs-fast", "t", mixed.to_string().as_bytes(), &state);
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        assert!(resp.contains("not both"), "{resp}");
     }
 
     fn ryw_doc(id: &str, text: &str, status: &str) -> Document {

@@ -269,6 +269,7 @@ def post_batch(
     timeout: float,
     *,
     include_lucene_id: bool = False,
+    kosha_ingest: str = "bulk",
     max_429_retries: int = 20,
 ) -> tuple[float, int]:
     """POST one batch of normalized events; retries HTTP 429 backpressure with backoff.
@@ -277,20 +278,26 @@ def post_batch(
     """
     session = _thread_session()
     retries_429 = 0
+    use_bulk = engine != "kosha" or kosha_ingest == "bulk"
 
-    if engine == "kosha":
-        payload_bytes = json.dumps(
-            {"documents": [spec.to_kosha_document(ev) for ev in events]},
-            separators=(",", ":"),
-        ).encode("utf-8")
-        url = f"{host}/v1/namespaces/{namespace}/documents"
-        headers = _kosha_headers(api_key)
-    else:
+    if use_bulk:
         payload_bytes = spec.to_lucene_bulk_ndjson(
             events, namespace, include_id=include_lucene_id
         ).encode("utf-8")
         url = f"{host}/_bulk"
         headers = {"Content-Type": "application/x-ndjson"}
+        if engine == "kosha" and api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+    else:
+        payload_bytes = json.dumps(
+            {
+                "documents": [spec.to_kosha_document(ev) for ev in events],
+                "append_only": not include_lucene_id,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        url = f"{host}/v1/namespaces/{namespace}/documents"
+        headers = _kosha_headers(api_key)
 
     t0 = time.perf_counter()
     for attempt in range(max_429_retries + 1):
@@ -305,14 +312,16 @@ def post_batch(
             time.sleep(sleep_s)
             continue
         resp.raise_for_status()
-        if engine != "kosha":
+        if use_bulk:
             payload = resp.json()
             if payload.get("errors"):
                 # Retry bulk-level 429 rejections if all failures are 429.
-                failed = [
-                    it for it in payload["items"] if it["index"].get("status", 200) >= 300
-                ]
-                if failed and all(it["index"].get("status") == 429 for it in failed) and attempt < max_429_retries:
+                failed = []
+                for it in payload.get("items", []):
+                    body = next(iter(it.values())) if isinstance(it, dict) and it else {}
+                    if isinstance(body, dict) and body.get("status", 200) >= 300:
+                        failed.append(body)
+                if failed and all(it.get("status") == 429 for it in failed) and attempt < max_429_retries:
                     retries_429 += 1
                     time.sleep(min(0.2 * (1.5**attempt), 3.0))
                     continue
@@ -327,16 +336,18 @@ def _normalize_raw_batch(raw_batch: list[tuple[int, str]]) -> list[dict]:
 
 
 def _worker_send_batch(
-    args: tuple[str, str, str, str | None, list, bool, float],
+    args: tuple[str, str, str, str | None, list, bool, float, str],
 ) -> tuple[float, int, int, int, int]:
     """Top-level picklable worker for ProcessPoolExecutor (eliminates Python GIL bottleneck)."""
-    engine, host, namespace, api_key, batch_item, raw_lines, timeout = args
+    engine, host, namespace, api_key, batch_item, raw_lines, timeout, kosha_ingest = args
     events = _normalize_raw_batch(batch_item) if raw_lines else batch_item
     if not events:
         return 0.0, 0, 0, 0, 0
     b_max = max(ev["_ts_ms"] for ev in events)
     b_min = min(ev["_ts_ms"] for ev in events)
-    lat_ms, retries_429 = post_batch(engine, host, namespace, api_key, events, timeout)
+    lat_ms, retries_429 = post_batch(
+        engine, host, namespace, api_key, events, timeout, kosha_ingest=kosha_ingest
+    )
     return lat_ms, len(events), b_min, b_max, retries_429
 
 
@@ -350,6 +361,7 @@ def run_ingest(
     concurrency: int,
     timeout: float,
     server_pid: int | None,
+    kosha_ingest: str = "bulk",
 ) -> dict:
     batch_latencies_ms: list[float] = []
     cpu_samples: list[float] = []
@@ -412,7 +424,7 @@ def run_ingest(
             futures.append(
                 pool.submit(
                     _worker_send_batch,
-                    (engine, host, namespace, api_key, batch, raw_lines, timeout),
+                    (engine, host, namespace, api_key, batch, raw_lines, timeout, kosha_ingest),
                 )
             )
             if len(futures) >= concurrency * 3:
@@ -650,6 +662,7 @@ def measure_time_to_searchable(
     anchor_epoch_ms: int,
     probes: int,
     timeout: float,
+    kosha_ingest: str = "bulk",
 ) -> dict:
     """Write individual probe events and measure ack -> visible in search latency.
 
@@ -680,6 +693,7 @@ def measure_time_to_searchable(
                 [ev],
                 max(timeout, 180.0),
                 include_lucene_id=True,
+                kosha_ingest=kosha_ingest,
             )
             t_ack = time.perf_counter()
             deadline = t_ack + 30.0
@@ -872,6 +886,12 @@ def main() -> int:
     ap.add_argument("--days", type=int, default=30, help="retention window in days (synthetic)")
     ap.add_argument("--seed", type=int, default=701)
     ap.add_argument("--shards", type=int, default=1)
+    ap.add_argument(
+        "--kosha-ingest",
+        choices=["bulk", "native"],
+        default="bulk",
+        help="Kosha ingest API: flat NDJSON /_bulk (default, matching OpenSearch/ES) or native /documents (append_only)",
+    )
     ap.add_argument("--batch-size", type=int, default=2000)
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--cold-iterations", type=int, default=1, help="cold runs per dashboard query")
@@ -926,6 +946,7 @@ def main() -> int:
             args.concurrency,
             args.timeout,
             args.server_pid,
+            kosha_ingest=args.kosha_ingest,
         )
         if ingest_report.get("max_ts_ms"):
             anchor_ms = ingest_report["max_ts_ms"] + 1
@@ -1004,7 +1025,14 @@ def main() -> int:
 
     vis_report = (
         measure_time_to_searchable(
-            args.engine, args.host, args.namespace, args.api_key, anchor_ms, args.probes, args.timeout
+            args.engine,
+            args.host,
+            args.namespace,
+            args.api_key,
+            anchor_ms,
+            args.probes,
+            args.timeout,
+            kosha_ingest=args.kosha_ingest,
         )
         if args.probes > 0
         else {}
@@ -1022,6 +1050,7 @@ def main() -> int:
         "anchor_epoch_ms": anchor_ms,
         "days": span_days if span_days is not None else args.days,
         "shards": args.shards,
+        "kosha_ingest": args.kosha_ingest if args.engine == "kosha" else None,
         "batch_size": args.batch_size,
         "concurrency": args.concurrency,
         "cold_reset": bool(args.cold_hook or args.cold_pre_hook),
