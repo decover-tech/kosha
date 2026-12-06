@@ -484,7 +484,7 @@ fn posting_cache_holds_i8_entries() {
 
 #[test]
 fn quantization_env_values_parse() {
-    let config = VectorQuantizationConfig::parse(Some(" I8 "), Some("a:f32, b:i8,bad,:i8,c:f16"));
+    let config = VectorQuantizationConfig::parse(Some(" I8 "), Some("a:f32, b:i8,bad,:i8,c:f64"));
     assert_eq!(config.default, VectorQuantization::I8);
     assert_eq!(config.for_field("a"), VectorQuantization::F32);
     assert_eq!(config.for_field("b"), VectorQuantization::I8);
@@ -495,7 +495,7 @@ fn quantization_env_values_parse() {
         VectorQuantizationConfig::default()
     );
     assert_eq!(
-        VectorQuantizationConfig::parse(Some("f16"), None).default,
+        VectorQuantizationConfig::parse(Some("bf16"), None).default,
         VectorQuantization::F32
     );
 }

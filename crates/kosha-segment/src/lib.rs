@@ -3,11 +3,18 @@ pub mod bitpack;
 pub mod doc_store_zstd;
 pub mod filter_columns;
 pub mod filter_eval;
+pub mod inverted_prefix;
 pub mod multivec;
 pub mod reorder;
 pub mod span_cache;
 mod span_filter;
 mod token_filter;
+pub use inverted_prefix::{
+    blocked_inverted_prefix_bytes, inverted_prefix_block_spans, is_blocked_inverted_local,
+    read_local_inverted_prefix, rewrite_inverted_to_blocked, DictBlockSpan, InvertedPrefixIndex,
+    InvertedPrefixMode, BLOCKED_SPLIT_INVERTED_VERSION, DEFAULT_DICT_BLOCK_TARGET_BYTES,
+    INVERTED_PREFIX_FILE,
+};
 pub use token_filter::MAX_PREFIX_EXPANSIONS;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -102,6 +109,12 @@ pub struct SegmentWriter {
     /// Shards `write_inverted_index` wrote; recorded as
     /// `Footer::posting_blob_shards` when not 256.
     posting_blob_shards: usize,
+    /// Write v9 blocked `inverted.idx` + tiny `inverted.prefix` sidecar
+    /// (`KOSHA_INVERTED_PREFIX_INDEX`).
+    inverted_prefix_index: bool,
+    /// Uncompressed target size per dictionary block when
+    /// `inverted_prefix_index` is enabled.
+    dict_block_target_bytes: usize,
     /// Sorted posting runs spilled so far, oldest (lowest doc_seq) first.
     runs: Vec<PathBuf>,
     /// First I/O error from streaming in `add_document`, which can't return
@@ -283,6 +296,8 @@ impl SegmentWriter {
             posting_shard_target_bytes: posting_shards_sized()
                 .then_some(POSTING_SHARD_TARGET_BYTES),
             posting_blob_shards: POSTING_BLOB_SHARDS,
+            inverted_prefix_index: InvertedPrefixMode::from_env().should_write(false),
+            dict_block_target_bytes: DEFAULT_DICT_BLOCK_TARGET_BYTES,
             runs: Vec::new(),
             io_error: None,
             finalized: false,
@@ -373,6 +388,28 @@ impl SegmentWriter {
     /// Whether this writer compresses `doc_store.bin` (research #388).
     pub fn doc_store_compressed(&self) -> bool {
         self.doc_store_zstd.is_some()
+    }
+
+    /// Override v9 blocked dictionary + `inverted.prefix` emission
+    /// (`KOSHA_INVERTED_PREFIX_INDEX`).
+    pub fn with_inverted_prefix_index(mut self, enabled: bool) -> Self {
+        self.inverted_prefix_index = enabled;
+        self
+    }
+
+    /// Override target uncompressed block size for the blocked dictionary
+    /// (defaults to [`DEFAULT_DICT_BLOCK_TARGET_BYTES`]; tests use smaller
+    /// blocks to exercise multi-block prefix search and span caching).
+    pub fn with_dict_block_target_bytes(mut self, bytes: usize) -> Self {
+        self.dict_block_target_bytes = bytes.max(1);
+        self
+    }
+
+    /// For compaction: keep blocked dictionary format when any input segment
+    /// uses it and `KOSHA_INVERTED_PREFIX_INDEX` is `auto`.
+    pub fn inherit_inverted_prefix_index(mut self, any_input_blocked: bool) -> Self {
+        self.inverted_prefix_index = InvertedPrefixMode::from_env().should_write(any_input_blocked);
+        self
     }
 
     /// Where vectors go: the configured mode, except that a compressed
@@ -1431,47 +1468,74 @@ impl SegmentWriter {
         }
         self.posting_blob_shards = shards;
 
-        let table_len = entries.len() as u64 * SPLIT_INVERTED_TABLE_ENTRY_LEN as u64;
-        let pool_base = INVERTED_HEADER_LEN as u64 + table_len;
-
-        let mut buf = Vec::with_capacity(pool_base as usize + pool.len());
-        buf.extend_from_slice(&INVERTED_MAGIC.to_le_bytes());
-        buf.extend_from_slice(&write_version.to_le_bytes());
-        buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(shards as u32).to_le_bytes());
-        for (term_off, term_len, blob_id, p_off, p_len, tier_record) in entries {
-            buf.extend_from_slice(&(pool_base + term_off).to_le_bytes());
-            buf.extend_from_slice(&term_len.to_le_bytes());
-            buf.extend_from_slice(&(blob_id % shards as u32).to_le_bytes());
-            buf.extend_from_slice(&(base[blob_id as usize] + p_off).to_le_bytes());
-            buf.extend_from_slice(&p_len.to_le_bytes());
-            let tier_offset = if fraction.is_some() {
-                u32::try_from(pool_base + pool.len() as u64 + tier_record as u64)
-                    .map_err(|_| std::io::Error::other("tier TOC exceeds u32"))?
-            } else {
-                0
-            };
-            buf.extend_from_slice(&tier_offset.to_le_bytes());
-        }
-        buf.extend_from_slice(&pool);
-        buf.extend_from_slice(&tier_metadata);
-        if let Some(mut tail) = tail_output {
-            tail.flush()?;
-            drop(tail);
-            fs::rename(
-                build_dir.join(TIER_TAIL_FILE),
-                self.output_dir.join(TIER_TAIL_FILE),
+        if self.inverted_prefix_index && fraction.is_none() {
+            let blocked_entries: Vec<inverted_prefix::BlockedTermInput<'_>> = entries
+                .iter()
+                .map(|&(term_off, term_len, blob_id, p_off, p_len, _)| {
+                    let term = std::str::from_utf8(
+                        &pool[term_off as usize..term_off as usize + term_len as usize],
+                    )
+                    .expect("pool holds UTF-8 terms");
+                    inverted_prefix::BlockedTermInput {
+                        term,
+                        blob_id: blob_id % shards as u32,
+                        postings_off: base[blob_id as usize] + p_off,
+                        postings_len: p_len,
+                        tier: None,
+                    }
+                })
+                .collect();
+            let (idx_bytes, prefix_bytes) = inverted_prefix::encode_blocked_inverted(
+                &blocked_entries,
+                write_version,
+                shards,
+                self.dict_block_target_bytes,
             )?;
-        }
-        // TOC and every posting blob are wrapped independently (see
-        // `maybe_compress_inverted`) so the lazy per-shard fetch/decode
-        // semantics are unchanged — each artifact self-describes.
-        let encoded_toc = if fraction.is_some() {
-            buf
+            self.backend.write("inverted.idx", &idx_bytes)?;
+            self.backend.write(INVERTED_PREFIX_FILE, &prefix_bytes)?;
         } else {
-            maybe_compress_inverted(&buf)
-        };
-        self.backend.write("inverted.idx", &encoded_toc)?;
+            let table_len = entries.len() as u64 * SPLIT_INVERTED_TABLE_ENTRY_LEN as u64;
+            let pool_base = INVERTED_HEADER_LEN as u64 + table_len;
+
+            let mut buf = Vec::with_capacity(pool_base as usize + pool.len());
+            buf.extend_from_slice(&INVERTED_MAGIC.to_le_bytes());
+            buf.extend_from_slice(&write_version.to_le_bytes());
+            buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(shards as u32).to_le_bytes());
+            for (term_off, term_len, blob_id, p_off, p_len, tier_record) in entries {
+                buf.extend_from_slice(&(pool_base + term_off).to_le_bytes());
+                buf.extend_from_slice(&term_len.to_le_bytes());
+                buf.extend_from_slice(&(blob_id % shards as u32).to_le_bytes());
+                buf.extend_from_slice(&(base[blob_id as usize] + p_off).to_le_bytes());
+                buf.extend_from_slice(&p_len.to_le_bytes());
+                let tier_offset = if fraction.is_some() {
+                    u32::try_from(pool_base + pool.len() as u64 + tier_record as u64)
+                        .map_err(|_| std::io::Error::other("tier TOC exceeds u32"))?
+                } else {
+                    0
+                };
+                buf.extend_from_slice(&tier_offset.to_le_bytes());
+            }
+            buf.extend_from_slice(&pool);
+            buf.extend_from_slice(&tier_metadata);
+            if let Some(mut tail) = tail_output {
+                tail.flush()?;
+                drop(tail);
+                fs::rename(
+                    build_dir.join(TIER_TAIL_FILE),
+                    self.output_dir.join(TIER_TAIL_FILE),
+                )?;
+            }
+            // TOC and every posting blob are wrapped independently (see
+            // `maybe_compress_inverted`) so the lazy per-shard fetch/decode
+            // semantics are unchanged — each artifact self-describes.
+            let encoded_toc = if fraction.is_some() {
+                buf
+            } else {
+                maybe_compress_inverted(&buf)
+            };
+            self.backend.write("inverted.idx", &encoded_toc)?;
+        }
         let mut written: Vec<Option<PathBuf>> = Vec::with_capacity(POSTING_BLOB_SHARDS);
         for (blob_id, blob) in blobs.into_iter().enumerate() {
             written.push(match blob {
@@ -1700,21 +1764,23 @@ impl SegmentWriter {
             if column.vectors.is_empty() {
                 continue;
             }
-            // i8 entries need the newest header version: a writer pinned
-            // to an older `KOSHA_VECTOR_WRITE_VERSION` for a rolling deploy
-            // keeps writing f32, which every reader of that version reads.
+            // i8/RaBitQ/f16 entries need the newest header version: a
+            // writer pinned to an older `KOSHA_VECTOR_WRITE_VERSION` for a
+            // rolling deploy keeps writing f32, which every reader of that
+            // version reads.
             let requested = self.vector_quantization.for_field(&column.name);
-            // A quantized column is only searchable with its exact vectors
-            // in `doc_vectors.bin` to rescore from: inline vectors (JSON in
-            // the doc store) leave nothing to rescore, so the writer keeps
-            // such a column f32 instead (F42).
+            // A rescored (i8/RaBitQ) column is only searchable with its
+            // exact vectors in `doc_vectors.bin` to rescore from: inline
+            // vectors (JSON in the doc store) leave nothing to rescore, so
+            // the writer keeps such a column f32 instead (F42). f16 entries
+            // are never rescored, so they need no sidecar.
             let inline = self.effective_vector_store_mode() == VectorStoreMode::Inline;
             let quantization = if requested.is_f32() {
                 requested
             } else if write_version < 4 {
                 warn_quantization_needs_v4();
                 VectorQuantization::F32
-            } else if inline {
+            } else if inline && requested.rescores() {
                 warn_quantization_needs_sidecar();
                 VectorQuantization::F32
             } else {
@@ -1872,9 +1938,11 @@ impl SegmentWriter {
             (5, VectorQuantization::F32) => QUANTILE_VECTOR_INDEX_VERSION,
             (5, VectorQuantization::I8) => I8_QUANTILE_VECTOR_INDEX_VERSION,
             (5, VectorQuantization::RaBitQ) => RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
+            (5, VectorQuantization::F16) => F16_QUANTILE_VECTOR_INDEX_VERSION,
             (4, VectorQuantization::F32) => RADIUS_AWARE_VECTOR_INDEX_VERSION,
             (4, VectorQuantization::I8) => I8_VECTOR_INDEX_VERSION,
             (4, VectorQuantization::RaBitQ) => RABITQ_VECTOR_INDEX_VERSION,
+            (4, VectorQuantization::F16) => F16_VECTOR_INDEX_VERSION,
             (3, _) => UNIT_NORM_VECTOR_INDEX_VERSION,
             _ => VECTOR_INDEX_VERSION,
         };
@@ -1921,6 +1989,8 @@ impl SegmentWriter {
             posting_blobs_raw: self.posting_blobs_raw,
             posting_blob_shards: (self.posting_blob_shards != POSTING_BLOB_SHARDS)
                 .then_some(self.posting_blob_shards as u32),
+            inverted_prefix_index: self.inverted_prefix_index
+                && self.two_tier_head_fraction.is_none(),
             filter_columns: self.filter_columns_meta.clone(),
             analysis: self.segment_analysis(),
             field_index: self.field_index.then(|| kosha_core::FieldIndex {
@@ -2772,6 +2842,20 @@ pub const QUANTILE_VECTOR_INDEX_VERSION: u32 = 6;
 pub const I8_QUANTILE_VECTOR_INDEX_VERSION: u32 = 7;
 /// Posting radius quantiles, with the same RaBitQ entry layout as version 5.
 pub const RABITQ_QUANTILE_VECTOR_INDEX_VERSION: u32 = 8;
+/// Version 9: everything version 3 is, but each `vector.idx` entry is the
+/// unit vector in IEEE binary16: `[id:u32][f16×dim]`, half the bytes of an
+/// f32 entry. Entries decode to f32 and score exactly like version 3 (no
+/// rescoring; see `VectorQuantization::F16` for the error bound), so
+/// `doc_vectors.bin` stays the segment's only full-precision copy. Written
+/// only when `KOSHA_VECTOR_QUANTIZATION` (or a per-field override) asks
+/// for `f16`, which must stay off until every pod reads this version. The
+/// footer then records `"quantization": "f16"`, which an older release
+/// cannot parse at all, and compaction never rewrites a lone segment, so
+/// turning it on is one-way for the server version (as sized posting
+/// shards are): roll back the setting, never the reader.
+pub const F16_VECTOR_INDEX_VERSION: u32 = 9;
+/// Posting radius quantiles, with the same f16 entry layout as version 9.
+pub const F16_QUANTILE_VECTOR_INDEX_VERSION: u32 = 10;
 
 pub fn is_known_vector_index_version(version: u32) -> bool {
     version == VECTOR_INDEX_VERSION
@@ -2779,6 +2863,7 @@ pub fn is_known_vector_index_version(version: u32) -> bool {
         || version == RADIUS_AWARE_VECTOR_INDEX_VERSION
         || version == I8_VECTOR_INDEX_VERSION
         || version == RABITQ_VECTOR_INDEX_VERSION
+        || version == F16_VECTOR_INDEX_VERSION
         || has_radius_quantiles(version)
 }
 
@@ -2788,6 +2873,7 @@ fn has_radius_quantiles(version: u32) -> bool {
         QUANTILE_VECTOR_INDEX_VERSION
             | I8_QUANTILE_VECTOR_INDEX_VERSION
             | RABITQ_QUANTILE_VECTOR_INDEX_VERSION
+            | F16_QUANTILE_VECTOR_INDEX_VERSION
     )
 }
 
@@ -2807,6 +2893,14 @@ pub fn is_rabitq_vector_index_version(version: u32) -> bool {
     )
 }
 
+/// Whether `version`'s `vector.idx` entries are binary16 unit vectors.
+pub fn is_f16_vector_index_version(version: u32) -> bool {
+    matches!(
+        version,
+        F16_VECTOR_INDEX_VERSION | F16_QUANTILE_VECTOR_INDEX_VERSION
+    )
+}
+
 /// Whether `version`'s entries score approximately (i8 or RaBitQ), so the
 /// probe rescores its shortlist at full precision.
 fn is_quantized_vector_index_version(version: u32) -> bool {
@@ -2819,6 +2913,8 @@ fn vector_entry_size(dim: u32, version: u32) -> usize {
         4 + 4 + dim as usize
     } else if is_rabitq_vector_index_version(version) {
         4 + 4 + 4 + kosha_vector_spfresh::rabitq_code_bytes(dim as usize)
+    } else if is_f16_vector_index_version(version) {
+        4 + 2 * dim as usize
     } else {
         4 + 4 * dim as usize
     }
@@ -2917,6 +3013,7 @@ struct VectorPostingEncoder {
     radius_aware: bool,
     quantile_aware: bool,
     quantized: bool,
+    half: bool,
     rabitq: Option<kosha_vector_spfresh::RaBitQRotation>,
     codes: Vec<i8>,
     bits: Vec<u8>,
@@ -2929,6 +3026,7 @@ impl VectorPostingEncoder {
             radius_aware: version >= RADIUS_AWARE_VECTOR_INDEX_VERSION,
             quantile_aware: has_radius_quantiles(version),
             quantized: is_i8_vector_index_version(version),
+            half: is_f16_vector_index_version(version),
             rabitq: is_rabitq_vector_index_version(version)
                 .then(|| kosha_vector_spfresh::RaBitQRotation::new(dim as usize)),
             codes: Vec::with_capacity(dim as usize),
@@ -2961,6 +3059,10 @@ impl VectorPostingEncoder {
                 let scale = kosha_vector_spfresh::quantize_i8(v, &mut self.codes);
                 idx_buf.extend_from_slice(&scale.to_le_bytes());
                 idx_buf.extend(self.codes.iter().map(|&c| c as u8));
+            } else if self.half {
+                for &x in v {
+                    idx_buf.extend_from_slice(&half::f16::from_f32(x).to_le_bytes());
+                }
             } else {
                 for &x in v {
                     idx_buf.extend_from_slice(&x.to_le_bytes());
@@ -3069,10 +3171,10 @@ pub fn knn_needs_doc_vectors(footer: Option<&Footer>) -> bool {
 /// Whether a query node should hold this segment's `doc_vectors.bin`
 /// WHOLE, i.e. whether background promotion and warm-up fetch it.
 ///
-/// Only a quantized (i8 / RaBitQ) column keeps it whole: every kNN on it
+/// Only a rescored (i8 / RaBitQ) column keeps it whole: every kNN on it
 /// rescores its shortlist from it, and the whole file makes that read
 /// local. Without it the rescore reads the shortlisted vectors by range
-/// ([`SegmentReader::knn_exact_scores_fetching`]). An f32 column never
+/// ([`SegmentReader::knn_exact_scores_fetching`]). An f32 or f16 column never
 /// rescores, and every other reader works from ranges — page documents'
 /// vectors ([`SegmentReader::doc_is_local`]), exact filtered kNN
 /// (`knn_exact_filtered_fetching`) and global rescoring — so for f32
@@ -3084,7 +3186,7 @@ pub fn doc_vectors_kept_whole(footer: &Footer) -> bool {
         && footer
             .vector_fields
             .as_ref()
-            .is_none_or(|cols| cols.iter().any(|c| !c.quantization.is_f32()))
+            .is_none_or(|cols| cols.iter().any(|c| c.quantization.rescores()))
 }
 
 /// An upper bound on `doc_vectors.bin`'s header length from the footer
@@ -3389,8 +3491,47 @@ fn decode_posting_entries(mut cursor: &[u8], dim: u32, version: u32) -> VectorPo
     let dim = dim as usize;
     let mut ids = Vec::with_capacity(count);
     let mut vectors = Vec::with_capacity(count * dim);
-    decode_f32_entries_into(cursor, dim, &mut ids, &mut vectors);
+    if is_f16_vector_index_version(version) {
+        decode_f16_entries_into(cursor, dim, &mut ids, &mut vectors);
+    } else {
+        decode_f32_entries_into(cursor, dim, &mut ids, &mut vectors);
+    }
     VectorPosting::F32 { dim, ids, vectors }
+}
+
+/// [`decode_f32_entries_into`] for binary16 entries (`[doc_seq: u32][dim ×
+/// f16]`, little endian): each vector widens to f32 exactly (every f16 is
+/// an f32), so an f16 posting is held and scored as an f32 one. A 2-byte
+/// aligned run of halves is widened in one slice conversion (`half`'s,
+/// which uses the CPU's f16 instructions where it has them); otherwise
+/// value by value. Both give the same bits. Trailing bytes short of one
+/// entry are ignored.
+fn decode_f16_entries_into(bytes: &[u8], dim: usize, ids: &mut Vec<u32>, vectors: &mut Vec<f32>) {
+    use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
+    ids.clear();
+    vectors.clear();
+    // At least 4 (the id alone, at dim 0), so `chunks_exact` cannot panic.
+    let record_size = 4 + 2 * dim;
+    let count = bytes.len() / record_size;
+    ids.reserve(count);
+    vectors.resize(count * dim, 0.0);
+    for (i, entry) in bytes.chunks_exact(record_size).enumerate() {
+        let (id, raw) = entry.split_at(4);
+        ids.push(u32::from_le_bytes([id[0], id[1], id[2], id[3]]));
+        let out = &mut vectors[i * dim..(i + 1) * dim];
+        match bytemuck::try_cast_slice::<u8, u16>(raw) {
+            Ok(bits) if cfg!(target_endian = "little") => {
+                bits.reinterpret_cast::<half::f16>()
+                    .convert_to_f32_slice(out);
+            }
+            _ => {
+                let (raw, _) = raw.as_chunks::<2>();
+                for (x, b) in out.iter_mut().zip(raw) {
+                    *x = half::f16::from_le_bytes(*b).to_f32();
+                }
+            }
+        }
+    }
 }
 
 /// Decodes a posting's f32 entries (`[doc_seq: u32][dim × f32]`, little
@@ -4371,6 +4512,7 @@ pub fn is_split_inverted_version(version: u32) -> bool {
         || version == SKIP_SPLIT_INVERTED_VERSION
         || version == BITPACKED_SKIP_SPLIT_INVERTED_VERSION
         || version == PACKED_POSITIONS_INVERTED_VERSION
+        || version == BLOCKED_SPLIT_INVERTED_VERSION
 }
 
 /// The inverted-postings version the writer emits —
@@ -5586,14 +5728,18 @@ pub fn doc_vectors_header_len(prefix: &[u8]) -> Result<Result<u64, u64>, KoshaEr
 /// (#210): a default for every field plus per-field overrides.
 ///
 /// Production writers read it once from the environment:
-/// `KOSHA_VECTOR_QUANTIZATION=f32|i8|rabitq` (default `f32`) sets the default and
+/// `KOSHA_VECTOR_QUANTIZATION=f32|i8|rabitq|f16` (default `f32`) sets the default and
 /// `KOSHA_VECTOR_QUANTIZATION_FIELDS=body_emb:i8,title_emb:f32` overrides
 /// it per field. The namespace schema (#220) carries only analyzers so
 /// far; declaring quantization per field there is follow-up work.
 ///
 /// `i8` writes vector index version [`I8_VECTOR_INDEX_VERSION`] and
 /// `rabitq` writes [`RABITQ_VECTOR_INDEX_VERSION`]; a reader built before
-/// either cannot read it (it fails the kNN on that column).
+/// either cannot read it (it fails the kNN on that column). `f16` writes
+/// [`F16_VECTOR_INDEX_VERSION`] (or [`F16_QUANTILE_VECTOR_INDEX_VERSION`]
+/// at write version 5) and records `"quantization": "f16"` in the footer,
+/// which a reader built before it cannot parse at all: such a reader fails
+/// every search of the segment, not just its kNN.
 /// Turn it on only once every query pod runs a build that reads it, and
 /// turn it off and compact before rolling back past one. With it off (the default) segments are byte-identical to those
 /// written before #210. `doc_vectors.bin` keeps full-precision vectors
@@ -5647,7 +5793,9 @@ impl VectorQuantizationConfig {
         let default = match default.map(str::trim) {
             None | Some("") => VectorQuantization::F32,
             Some(raw) => VectorQuantization::parse(raw).unwrap_or_else(|| {
-                eprintln!("WARN: KOSHA_VECTOR_QUANTIZATION={raw} not f32|i8|rabitq — using f32");
+                eprintln!(
+                    "WARN: KOSHA_VECTOR_QUANTIZATION={raw} not f32|i8|rabitq|f16 — using f32"
+                );
                 VectorQuantization::F32
             }),
         };
@@ -5664,7 +5812,7 @@ impl VectorQuantizationConfig {
                     config.fields.insert(name.to_string(), q);
                 }
                 _ => eprintln!(
-                    "WARN: KOSHA_VECTOR_QUANTIZATION_FIELDS entry {entry:?} not <field>:f32|i8|rabitq — ignored"
+                    "WARN: KOSHA_VECTOR_QUANTIZATION_FIELDS entry {entry:?} not <field>:f32|i8|rabitq|f16 — ignored"
                 ),
             }
         }
@@ -5672,13 +5820,13 @@ impl VectorQuantizationConfig {
     }
 }
 
-/// Logged once: i8 was asked for but `KOSHA_VECTOR_WRITE_VERSION` pins an
+/// Logged once: i8, RaBitQ or f16 was asked for but `KOSHA_VECTOR_WRITE_VERSION` pins an
 /// older index version, so the writer keeps writing f32.
 fn warn_quantization_needs_v4() {
     static WARNED: OnceLock<()> = OnceLock::new();
     WARNED.get_or_init(|| {
         eprintln!(
-            "WARN: i8/rabitq vector quantization needs KOSHA_VECTOR_WRITE_VERSION=4 (the default) — writing f32 vectors"
+            "WARN: i8/rabitq/f16 vector quantization needs KOSHA_VECTOR_WRITE_VERSION=4 (the default) or 5 — writing f32 vectors"
         );
     });
 }
@@ -5707,10 +5855,10 @@ fn vector_store_quantization_conflict_of(
     let mut quantized: Vec<String> = config
         .fields
         .iter()
-        .filter(|(_, q)| !q.is_f32())
+        .filter(|(_, q)| q.rescores())
         .map(|(field, q)| format!("{field}:{}", q.as_str()))
         .collect();
-    if !config.default.is_f32() {
+    if config.default.rescores() {
         quantized.push(format!("default {}", config.default.as_str()));
     }
     quantized.sort();
@@ -6349,14 +6497,13 @@ pub fn tier_files_present(segment_dir: &Path) -> bool {
         return false;
     };
     let tail_len = index
-        .tier_terms
-        .as_ref()
+        .monolithic_tier_terms()
         .and_then(|terms| terms.last())
         .map_or(0, |term| term.tail_end);
     (tail_len == 0
         || fs::metadata(segment_dir.join(TIER_TAIL_FILE)).is_ok_and(|m| m.len() == tail_len))
         && (0..index.term_count)
-            .map(|i| index.raw_entry(i).2)
+            .map(|i| index.monolithic_raw_entry(i).2)
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
             .all(|blob| segment_dir.join(posting_blob_file_for_id(blob)).is_file())
@@ -6401,10 +6548,15 @@ pub fn tier_metadata_heap_bytes(segment_dir: &Path) -> u64 {
 pub fn posting_blob_inventory(
     segment_dir: &Path,
 ) -> Result<std::collections::HashSet<String>, KoshaError> {
+    if is_blocked_inverted_local(segment_dir) {
+        let prefix = read_local_inverted_prefix(segment_dir)?;
+        let toc = inverted_prefix::BlockedToc::new(prefix, segment_dir.to_path_buf(), None);
+        return toc.shard_inventory();
+    }
     let data = read_inverted_payload(fs::read(segment_dir.join("inverted.idx"))?)?;
     let index = SplitInvertedIndex::from_bytes(data, segment_dir.to_path_buf(), None)?;
     Ok((0..index.term_count)
-        .map(|i| posting_blob_file_for_id(index.raw_entry(i).2))
+        .map(|i| posting_blob_file_for_id(index.monolithic_raw_entry(i).2))
         .collect())
 }
 
@@ -6428,9 +6580,14 @@ pub fn posting_term_spans(
     segment_dir: &Path,
     terms: &[String],
 ) -> Result<Vec<TermSpan>, KoshaError> {
+    if is_blocked_inverted_local(segment_dir) {
+        let prefix = read_local_inverted_prefix(segment_dir)?;
+        let toc = inverted_prefix::BlockedToc::new(prefix, segment_dir.to_path_buf(), None);
+        return toc.term_spans(terms);
+    }
     let data = read_inverted_payload(fs::read(segment_dir.join("inverted.idx"))?)?;
     let index = SplitInvertedIndex::from_bytes(data, segment_dir.to_path_buf(), None)?;
-    Ok(index.term_spans(terms))
+    index.term_spans(terms)
 }
 
 /// Byte breakdown of one skip-split (v5–v7) segment's postings, for the
@@ -6471,10 +6628,10 @@ pub fn postings_section_stats(segment_dir: &Path) -> Result<PostingsSectionStats
         |msg: String| KoshaError::CorruptSegment(format!("{}: {msg}", segment_dir.display()));
     let data = read_inverted_payload(fs::read(segment_dir.join("inverted.idx"))?)?;
     let index = SplitInvertedIndex::from_bytes(data, segment_dir.to_path_buf(), None)?;
-    if index.tier_terms.is_some() {
+    if index.is_tiered() {
         return Err(corrupt("postings are already tiered".into()));
     }
-    let inverted_version = u32::from_le_bytes(index.data[4..8].try_into().unwrap());
+    let inverted_version = u32::from_le_bytes(index.monolithic_data()[4..8].try_into().unwrap());
     let Some(version) = index.encoding.skip_split() else {
         return Err(corrupt(format!(
             "inverted version {inverted_version} is not skip-split (v5/v6/v7)"
@@ -6482,7 +6639,7 @@ pub fn postings_section_stats(segment_dir: &Path) -> Result<PostingsSectionStats
     };
     let mut by_blob: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
     for i in 0..index.term_count {
-        let (_, _, blob_id, off, len) = index.raw_entry(i);
+        let (_, _, blob_id, off, len) = index.monolithic_raw_entry(i);
         by_blob.entry(blob_id).or_default().push((off, len));
     }
     let mut stats = PostingsSectionStats {
@@ -6502,7 +6659,7 @@ pub fn postings_section_stats(segment_dir: &Path) -> Result<PostingsSectionStats
                 .checked_add(len)
                 .and_then(|end| blob.get(off..end))
                 .ok_or_else(|| corrupt(format!("span out of shard {blob_id} bounds")))?;
-            let parsed = BlockedTermPostings::parse(Arc::new(bytes.to_vec()), version)
+            let parsed = BlockedTermPostings::parse(bytes, version)
                 .ok_or_else(|| corrupt(format!("span in shard {blob_id} does not parse")))?;
             stats.postings += parsed.doc_count() as u64;
             stats.skip_bytes += u64::from(parsed.scoring_base);
@@ -6537,7 +6694,7 @@ pub fn postings_section_stats(segment_dir: &Path) -> Result<PostingsSectionStats
 }
 
 pub fn inverted_uses_posting_blobs(segment_dir: &Path) -> bool {
-    split_inverted_header(segment_dir).is_some()
+    is_blocked_inverted_local(segment_dir) || split_inverted_header(segment_dir).is_some()
 }
 
 /// The local `inverted.idx` header when it is a split TOC.
@@ -6561,6 +6718,11 @@ fn split_inverted_header(segment_dir: &Path) -> Option<[u8; INVERTED_HEADER_LEN]
 /// produces reads as 256, so the reader, not hydration, reports the
 /// corruption.
 pub fn posting_blob_shard_count(segment_dir: &Path) -> Option<usize> {
+    if is_blocked_inverted_local(segment_dir) {
+        return read_local_inverted_prefix(segment_dir)
+            .ok()
+            .map(|p| p.shard_count());
+    }
     let header = split_inverted_header(segment_dir)?;
     let shards = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
     Some(if valid_posting_blob_shards(shards) {
@@ -6633,11 +6795,18 @@ pub struct LazyInvertedIndex {
     cache: PostingsCache<usize, Arc<Vec<Posting>>>,
 }
 
+enum SplitToc {
+    Monolithic {
+        data: Vec<u8>,
+        tier_terms: Option<Vec<TierTerm>>,
+    },
+    Blocked(Box<inverted_prefix::BlockedToc>),
+}
+
 pub struct SplitInvertedIndex {
-    data: Vec<u8>,
+    toc: SplitToc,
     segment_dir: PathBuf,
-    term_count: usize,
-    tier_terms: Option<Vec<TierTerm>>,
+    pub(crate) term_count: usize,
     encoding: SplitPostingsEncoding,
     cache: PostingsCache<usize, Arc<Vec<Posting>>>,
     /// v5 (skip-split) only: per-term scoring views (skip table + raw
@@ -6646,11 +6815,11 @@ pub struct SplitInvertedIndex {
     /// materializes `Vec<Posting>` at all. Same admission/LRU policy.
     scoring_cache: PostingsCache<usize, Arc<BlockedTermPostings>>,
     /// Set when a term the TOC *contains* could not be served because its
-    /// posting-blob shard failed to read or decode (evicted from the disk
-    /// cache, truncated, corrupt). Distinguishes "term absent" (a normal
-    /// non-match) from "term unreadable" — without the distinction, a blob
-    /// evicted after a presence check silently scores as zero hits (the
-    /// PR #83 failure class). Readers drain it via
+    /// posting-blob shard or dictionary block failed to read or decode (evicted
+    /// from the disk cache, truncated, corrupt). Distinguishes "term absent"
+    /// (a normal non-match) from "term unreadable" — without the distinction,
+    /// a blob or dictionary block evicted after a presence check silently
+    /// scores as zero hits (the PR #83 failure class). Readers drain it via
     /// [`SegmentReader::take_blob_read_failure`] and must surface an error
     /// instead of returning results that silently omit the term.
     blob_read_failure: std::sync::atomic::AtomicBool,
@@ -6661,19 +6830,21 @@ pub struct SplitInvertedIndex {
     posting_spans: bool,
 }
 
-struct TierTerm {
-    df: u32,
-    tail_start: u64,
-    tail_end: u64,
-    frontier: Vec<(u32, u32)>,
+#[derive(Debug, Clone)]
+pub(crate) struct TierTerm {
+    pub(crate) df: u32,
+    pub(crate) tail_start: u64,
+    pub(crate) tail_end: u64,
+    pub(crate) frontier: Vec<(u32, u32)>,
 }
 
 /// Where one shard's term spans are read from for a batch of terms.
 enum BlobSource {
     /// The whole shard (logical, decompressed bytes).
     Whole(Vec<u8>),
-    /// The whole local file of a raw shard, read one span at a time.
-    File(fs::File),
+    /// The whole local file of a raw shard, read one span at a time with
+    /// positional reads. `len` is the file length when it was opened.
+    File { file: fs::File, len: u64 },
     /// Only fetched spans of a raw shard are local.
     Spans(span_cache::SpanIndex),
 }
@@ -6686,17 +6857,18 @@ impl BlobSource {
         let end = off.checked_add(len)?;
         match self {
             Self::Whole(blob) => blob.get(off..end).map(std::borrow::Cow::Borrowed),
-            Self::File(file) => {
+            Self::File {
+                file,
+                len: file_len,
+            } => {
                 // Bounds first, as `Whole` does: a corrupt span must not
                 // size an allocation.
-                if file.metadata().ok()?.len() < end as u64 {
+                if *file_len < end as u64 {
                     return None;
                 }
-                let mut file: &fs::File = file;
-                file.seek(SeekFrom::Start(off as u64)).ok()?;
                 let mut bytes = vec![0; len];
-                file.read_exact(&mut bytes).ok()?;
-                Some(std::borrow::Cow::Owned(bytes))
+                span_cache::read_exact_at(file, &mut bytes, off as u64)
+                    .then_some(std::borrow::Cow::Owned(bytes))
             }
             Self::Spans(index) => index
                 .read(off as u64, end as u64)
@@ -7713,21 +7885,27 @@ pub fn scoring_blocks_decoded() -> u64 {
 /// One term's parsed skip-split span: skip table in memory, scoring/position bytes
 /// shared, blocks decoded strictly on demand — a block the WAND pruning or
 /// the leapfrog gallop steps over is never varint-decoded at all.
-pub struct BlockedTermPostings {
+pub struct BlockedTermPostings<S = Arc<Vec<u8>>> {
     doc_count: u32,
     blocks: Vec<ScoringBlockSummary>,
-    /// The whole term span (skip table + scoring + positions).
-    span: Arc<Vec<u8>>,
+    /// The whole term span (skip table + scoring + positions): shared when
+    /// cached, borrowed for a one-off full decode.
+    span: S,
     scoring_base: u32,
     positions_base: u32,
     version: u32,
 }
 
-impl BlockedTermPostings {
+impl<S> BlockedTermPostings<S>
+where
+    S: std::ops::Deref,
+    S::Target: AsRef<[u8]>,
+{
     /// Parse a skip-split term span. Validates the skip table against the span
     /// bounds once, so per-block decode can't walk off the buffer.
-    fn parse(span: Arc<Vec<u8>>, version: u32) -> Option<Self> {
-        let mut buf: &[u8] = &span;
+    fn parse(span: S, version: u32) -> Option<Self> {
+        let bytes = (*span).as_ref();
+        let mut buf: &[u8] = bytes;
         let doc_count = take_var_u32(&mut buf)?;
         let n_blocks = (doc_count as usize).div_ceil(SCORING_BLOCK_LEN);
         let mut blocks = Vec::with_capacity(n_blocks);
@@ -7750,9 +7928,9 @@ impl BlockedTermPostings {
                 scoring_end: u32::try_from(scoring_off).ok()?,
             });
         }
-        let scoring_base = span.len() - buf.len();
+        let scoring_base = bytes.len() - buf.len();
         let positions_base = scoring_base as u64 + scoring_off;
-        if positions_base > span.len() as u64 {
+        if positions_base > bytes.len() as u64 {
             return None; // scoring section extends past the span
         }
         Some(Self {
@@ -7763,6 +7941,10 @@ impl BlockedTermPostings {
             span,
             version,
         })
+    }
+
+    fn span_bytes(&self) -> &[u8] {
+        (*self.span).as_ref()
     }
 
     /// The term's document frequency (number of postings).
@@ -7801,7 +7983,7 @@ impl BlockedTermPostings {
         };
         let start = self.scoring_base as usize + summary.scoring_start as usize;
         let end = self.scoring_base as usize + summary.scoring_end as usize;
-        let Some(buf) = self.span.get(start..end) else {
+        let Some(buf) = self.span_bytes().get(start..end) else {
             return false;
         };
         let in_block = block_posting_count(self.doc_count as usize, block);
@@ -7854,7 +8036,7 @@ impl BlockedTermPostings {
     fn decode_full(&self, term: &str) -> Option<(Vec<Posting>, usize)> {
         let mut postings: Vec<Posting> = Vec::with_capacity(self.doc_count as usize);
         let mut block_buf: Vec<ScoringPosting> = Vec::with_capacity(SCORING_BLOCK_LEN);
-        let mut positions_buf = self.span.get(self.positions_base as usize..)?;
+        let mut positions_buf = self.span_bytes().get(self.positions_base as usize..)?;
         let v7 = self.version == PACKED_POSITIONS_INVERTED_VERSION;
         let allow_position_markers = v7 && is_field_norms_key(term);
         let mut packed = v7;
@@ -7941,7 +8123,7 @@ impl BlockedTermPostings {
     /// Resident-byte estimate for the cache: the shared span plus the
     /// parsed skip table.
     fn approx_bytes(&self) -> usize {
-        self.span.len() + self.blocks.len() * std::mem::size_of::<ScoringBlockSummary>()
+        self.span_bytes().len() + self.blocks.len() * std::mem::size_of::<ScoringBlockSummary>()
     }
 }
 
@@ -7952,7 +8134,7 @@ fn block_posting_count(doc_count: usize, block: usize) -> usize {
 }
 
 impl SplitInvertedIndex {
-    fn detect(data: &[u8]) -> bool {
+    pub(crate) fn detect(data: &[u8]) -> bool {
         if data.len() < INVERTED_HEADER_LEN || data[0..4] != INVERTED_MAGIC.to_le_bytes() {
             return false;
         }
@@ -7962,7 +8144,40 @@ impl SplitInvertedIndex {
         is_split_inverted_version(version)
     }
 
-    fn from_bytes(
+    pub(crate) fn from_prefix(
+        prefix: InvertedPrefixIndex,
+        segment_dir: PathBuf,
+        account: Option<Arc<dyn PostingsMemoryAccount + Send + Sync>>,
+    ) -> Result<Self, KoshaError> {
+        let encoding = prefix.encoding().ok_or_else(|| {
+            KoshaError::CorruptSegment(format!(
+                "inverted.prefix: unsupported postings encoding version {}",
+                prefix.postings_encoding_version()
+            ))
+        })?;
+        let term_count = prefix.term_count();
+        let toc = inverted_prefix::BlockedToc::new(prefix, segment_dir.clone(), account.clone());
+        Ok(Self {
+            toc: SplitToc::Blocked(Box::new(toc)),
+            segment_dir,
+            term_count,
+            encoding,
+            cache: PostingsCache::new(
+                postings_cache_max_bytes(),
+                account.clone(),
+                &TEXT_POSTINGS_COUNTERS,
+            ),
+            scoring_cache: PostingsCache::new(
+                postings_cache_max_bytes(),
+                account,
+                &TEXT_POSTINGS_COUNTERS,
+            ),
+            blob_read_failure: std::sync::atomic::AtomicBool::new(false),
+            posting_spans: false,
+        })
+    }
+
+    pub(crate) fn from_bytes(
         data: Vec<u8>,
         segment_dir: PathBuf,
         account: Option<Arc<dyn PostingsMemoryAccount + Send + Sync>>,
@@ -7972,6 +8187,12 @@ impl SplitInvertedIndex {
             return Err(corrupt("missing split v3 header"));
         }
         let toc_version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+        if toc_version == BLOCKED_SPLIT_INVERTED_VERSION {
+            let prefix = inverted_prefix::read_prefix_from_blocked_inverted(
+                &segment_dir.join("inverted.idx"),
+            )?;
+            return Self::from_prefix(prefix, segment_dir, account);
+        }
         let version = if toc_version == TIERED_SPLIT_INVERTED_VERSION {
             SKIP_SPLIT_INVERTED_VERSION
         } else {
@@ -8002,36 +8223,25 @@ impl SplitInvertedIndex {
         if table_end > data.len() {
             return Err(corrupt("term table extends past end of file"));
         }
-        let mut index = Self {
-            data,
-            segment_dir,
-            term_count,
-            tier_terms: None,
-            encoding,
-            cache: PostingsCache::new(
-                postings_cache_max_bytes(),
-                account.clone(),
-                &TEXT_POSTINGS_COUNTERS,
-            ),
-            scoring_cache: PostingsCache::new(
-                postings_cache_max_bytes(),
-                account,
-                &TEXT_POSTINGS_COUNTERS,
-            ),
-            blob_read_failure: std::sync::atomic::AtomicBool::new(false),
-            posting_spans: false,
-        };
         let mut expected_off = table_end;
         let mut contiguous = true;
+        let raw_entry_in = |buf: &[u8], i: usize| -> (usize, usize, usize, usize, usize) {
+            let base = INVERTED_HEADER_LEN + i * SPLIT_INVERTED_TABLE_ENTRY_LEN;
+            let e = &buf[base..base + SPLIT_INVERTED_TABLE_ENTRY_LEN];
+            (
+                u64::from_le_bytes(e[0..8].try_into().unwrap()) as usize,
+                u32::from_le_bytes(e[8..12].try_into().unwrap()) as usize,
+                u32::from_le_bytes(e[12..16].try_into().unwrap()) as usize,
+                u64::from_le_bytes(e[16..24].try_into().unwrap()) as usize,
+                u32::from_le_bytes(e[24..28].try_into().unwrap()) as usize,
+            )
+        };
         for i in 0..term_count {
-            let (term_off, term_len, blob_id, _, _) = index.raw_entry(i);
+            let (term_off, term_len, blob_id, _, _) = raw_entry_in(&data, i);
             if blob_id >= shard_count {
                 return Err(corrupt(&format!("table entry {i} has invalid blob id")));
             }
-            let Some(term_end) = term_off
-                .checked_add(term_len)
-                .filter(|&e| e <= index.data.len())
-            else {
+            let Some(term_end) = term_off.checked_add(term_len).filter(|&e| e <= data.len()) else {
                 return Err(corrupt(&format!("table entry {i} term out of bounds")));
             };
             if contiguous {
@@ -8040,28 +8250,26 @@ impl SplitInvertedIndex {
                 // non-continuation byte lets one SIMD `from_utf8` over the
                 // whole pool validate every term instead of millions of tiny
                 // slice calls.
-                if term_off == expected_off
-                    && (term_len == 0 || (index.data[term_off] & 0xC0) != 0x80)
-                {
+                if term_off == expected_off && (term_len == 0 || (data[term_off] & 0xC0) != 0x80) {
                     expected_off = term_end;
                 } else {
                     contiguous = false;
                 }
             }
         }
-        if !contiguous || std::str::from_utf8(&index.data[table_end..expected_off]).is_err() {
+        if !contiguous || std::str::from_utf8(&data[table_end..expected_off]).is_err() {
             for i in 0..term_count {
-                let (term_off, term_len, _, _, _) = index.raw_entry(i);
-                if std::str::from_utf8(&index.data[term_off..term_off + term_len]).is_err() {
+                let (term_off, term_len, _, _, _) = raw_entry_in(&data, i);
+                if std::str::from_utf8(&data[term_off..term_off + term_len]).is_err() {
                     return Err(corrupt(&format!("table entry {i} term is not UTF-8")));
                 }
             }
         }
-        if toc_version == TIERED_SPLIT_INVERTED_VERSION {
+        let tier_terms = if toc_version == TIERED_SPLIT_INVERTED_VERSION {
             let mut terms = Vec::with_capacity(term_count);
             let mut offset = (0..term_count)
                 .map(|i| {
-                    let (start, len, ..) = index.raw_entry(i);
+                    let (start, len, ..) = raw_entry_in(&data, i);
                     start + len
                 })
                 .max()
@@ -8069,13 +8277,10 @@ impl SplitInvertedIndex {
             let mut tail_end = 0u64;
             for i in 0..term_count {
                 let slot = INVERTED_HEADER_LEN + i * SPLIT_INVERTED_TABLE_ENTRY_LEN + 28;
-                if u32::from_le_bytes(index.data[slot..slot + 4].try_into().unwrap()) as usize
-                    != offset
-                {
+                if u32::from_le_bytes(data[slot..slot + 4].try_into().unwrap()) as usize != offset {
                     return Err(corrupt("invalid tier metadata offset"));
                 }
-                let metadata = index
-                    .data
+                let metadata = data
                     .get(offset..)
                     .ok_or_else(|| corrupt("invalid tier metadata"))?;
                 let mut cursor = Checked::new(metadata, "tier metadata");
@@ -8111,17 +8316,62 @@ impl SplitInvertedIndex {
                 });
                 offset += record_len;
             }
-            if offset != index.data.len() {
+            if offset != data.len() {
                 return Err(corrupt("trailing tier metadata"));
             }
-            index.tier_terms = Some(terms);
-        }
-        Ok(index)
+            Some(terms)
+        } else {
+            None
+        };
+        Ok(Self {
+            toc: SplitToc::Monolithic { data, tier_terms },
+            segment_dir,
+            term_count,
+            encoding,
+            cache: PostingsCache::new(
+                postings_cache_max_bytes(),
+                account.clone(),
+                &TEXT_POSTINGS_COUNTERS,
+            ),
+            scoring_cache: PostingsCache::new(
+                postings_cache_max_bytes(),
+                account,
+                &TEXT_POSTINGS_COUNTERS,
+            ),
+            blob_read_failure: std::sync::atomic::AtomicBool::new(false),
+            posting_spans: false,
+        })
     }
 
-    fn raw_entry(&self, i: usize) -> (usize, usize, usize, usize, usize) {
+    pub(crate) fn is_blocked(&self) -> bool {
+        matches!(self.toc, SplitToc::Blocked(_))
+    }
+
+    pub(crate) fn is_tiered(&self) -> bool {
+        match &self.toc {
+            SplitToc::Monolithic { tier_terms, .. } => tier_terms.is_some(),
+            SplitToc::Blocked(toc) => toc.is_tiered(),
+        }
+    }
+
+    pub(crate) fn monolithic_data(&self) -> &[u8] {
+        match &self.toc {
+            SplitToc::Monolithic { data, .. } => data,
+            SplitToc::Blocked(_) => unreachable!("called monolithic_data on blocked TOC"),
+        }
+    }
+
+    pub(crate) fn monolithic_tier_terms(&self) -> Option<&[TierTerm]> {
+        match &self.toc {
+            SplitToc::Monolithic { tier_terms, .. } => tier_terms.as_deref(),
+            SplitToc::Blocked(_) => None,
+        }
+    }
+
+    pub(crate) fn monolithic_raw_entry(&self, i: usize) -> (usize, usize, usize, usize, usize) {
+        let data = self.monolithic_data();
         let base = INVERTED_HEADER_LEN + i * SPLIT_INVERTED_TABLE_ENTRY_LEN;
-        let e = &self.data[base..base + SPLIT_INVERTED_TABLE_ENTRY_LEN];
+        let e = &data[base..base + SPLIT_INVERTED_TABLE_ENTRY_LEN];
         (
             u64::from_le_bytes(e[0..8].try_into().unwrap()) as usize,
             u32::from_le_bytes(e[8..12].try_into().unwrap()) as usize,
@@ -8131,17 +8381,18 @@ impl SplitInvertedIndex {
         )
     }
 
-    fn term_at(&self, i: usize) -> &str {
-        let (off, len, _, _, _) = self.raw_entry(i);
-        std::str::from_utf8(&self.data[off..off + len]).unwrap_or_default()
+    pub(crate) fn monolithic_term_at(&self, i: usize) -> &str {
+        let data = self.monolithic_data();
+        let (off, len, _, _, _) = self.monolithic_raw_entry(i);
+        std::str::from_utf8(&data[off..off + len]).unwrap_or_default()
     }
 
-    fn find(&self, term: &str) -> Option<usize> {
+    fn monolithic_find(&self, term: &str) -> Option<usize> {
         let mut lo = 0usize;
         let mut hi = self.term_count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match self.term_at(mid).cmp(term) {
+            match self.monolithic_term_at(mid).cmp(term) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
                 std::cmp::Ordering::Equal => return Some(mid),
@@ -8150,35 +8401,78 @@ impl SplitInvertedIndex {
         None
     }
 
-    fn contains_term(&self, term: &str) -> bool {
-        self.find(term).is_some()
-    }
-
-    fn shard_count(&self) -> usize {
-        let shards = u32::from_le_bytes(self.data[12..16].try_into().unwrap()) as usize;
-        if valid_posting_blob_shards(shards) {
-            shards
-        } else {
-            POSTING_BLOB_SHARDS
+    fn lookup_term(&self, term: &str) -> inverted_prefix::BlockLookup {
+        match &self.toc {
+            SplitToc::Monolithic { tier_terms, .. } => match self.monolithic_find(term) {
+                Some(i) => {
+                    let (_, _, blob_id, postings_off, postings_len) = self.monolithic_raw_entry(i);
+                    inverted_prefix::BlockLookup::Found(inverted_prefix::ResolvedTermEntry {
+                        term_idx: i,
+                        blob_id,
+                        postings_off,
+                        postings_len,
+                        tier: tier_terms.as_ref().map(|ts| ts[i].clone()),
+                    })
+                }
+                None => inverted_prefix::BlockLookup::Absent,
+            },
+            SplitToc::Blocked(toc) => toc.lookup(term),
         }
     }
 
-    fn term_spans(&self, terms: &[String]) -> Vec<TermSpan> {
-        let mut seen = std::collections::HashSet::new();
-        terms
-            .iter()
-            .filter(|t| seen.insert(t.as_str()))
-            .filter_map(|term| {
-                let i = self.find(term)?;
-                let (_, _, blob_id, off, len) = self.raw_entry(i);
-                Some(TermSpan {
-                    term: term.clone(),
-                    file: posting_blob_file_for_id(blob_id),
-                    start: off as u64,
-                    len: len as u64,
-                })
-            })
-            .collect()
+    fn contains_term(&self, term: &str) -> bool {
+        match self.lookup_term(term) {
+            inverted_prefix::BlockLookup::Found(_) => true,
+            inverted_prefix::BlockLookup::Absent => false,
+            inverted_prefix::BlockLookup::Unavailable => {
+                self.note_blob_read_failure();
+                false
+            }
+        }
+    }
+
+    pub(crate) fn shard_count(&self) -> usize {
+        match &self.toc {
+            SplitToc::Monolithic { data, .. } => {
+                let shards = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+                if valid_posting_blob_shards(shards) {
+                    shards
+                } else {
+                    POSTING_BLOB_SHARDS
+                }
+            }
+            SplitToc::Blocked(toc) => toc.shard_count(),
+        }
+    }
+
+    fn dict_block_spans(&self, terms: &[String]) -> Option<Vec<DictBlockSpan>> {
+        match &self.toc {
+            SplitToc::Monolithic { .. } => None,
+            SplitToc::Blocked(toc) => Some(toc.dict_block_spans(terms)),
+        }
+    }
+
+    fn term_spans(&self, terms: &[String]) -> Result<Vec<TermSpan>, KoshaError> {
+        match &self.toc {
+            SplitToc::Monolithic { .. } => {
+                let mut seen = std::collections::HashSet::new();
+                Ok(terms
+                    .iter()
+                    .filter(|t| seen.insert(t.as_str()))
+                    .filter_map(|term| {
+                        let i = self.monolithic_find(term)?;
+                        let (_, _, blob_id, off, len) = self.monolithic_raw_entry(i);
+                        Some(TermSpan {
+                            term: term.clone(),
+                            file: posting_blob_file_for_id(blob_id),
+                            start: off as u64,
+                            len: len as u64,
+                        })
+                    })
+                    .collect())
+            }
+            SplitToc::Blocked(toc) => toc.term_spans(terms),
+        }
     }
 
     /// Stream `(doc_id, tf)` pairs for one term on a non-tiered skip-split
@@ -8186,24 +8480,30 @@ impl SplitInvertedIndex {
     /// polluting `PostingsCache`. Returns `false` when the segment is tiered
     /// or predates v5 so the caller falls back to full decode.
     fn for_each_scoring_posting(&self, term: &str, mut f: impl FnMut(u32, u32)) -> bool {
-        if self.tier_terms.is_some() {
+        if self.is_tiered() {
             return false;
         }
         let Some(version) = self.encoding.skip_split() else {
             return false;
         };
-        let Some(i) = self.find(term) else {
-            return true;
+        let entry = match self.lookup_term(term) {
+            inverted_prefix::BlockLookup::Found(e) => e,
+            inverted_prefix::BlockLookup::Absent => return true,
+            inverted_prefix::BlockLookup::Unavailable => {
+                self.note_blob_read_failure();
+                return true;
+            }
         };
-        let blocked = if let Some(hit) = self.scoring_cache.get(i) {
+        let blocked = if let Some(hit) = self.scoring_cache.get(entry.term_idx) {
             hit
         } else {
-            let (_, _, blob_id, p_off, p_len) = self.raw_entry(i);
-            let Some(blob) = self.open_posting_blob(blob_id) else {
+            let Some(blob) = self.open_posting_blob(entry.blob_id) else {
                 self.note_blob_read_failure();
                 return true;
             };
-            let Some(bytes) = self.term_bytes(&blob, blob_id, p_off, p_len) else {
+            let Some(bytes) =
+                self.term_bytes(&blob, entry.blob_id, entry.postings_off, entry.postings_len)
+            else {
                 self.note_blob_read_failure();
                 return true;
             };
@@ -8228,33 +8528,58 @@ impl SplitInvertedIndex {
     }
 
     fn all_terms(&self) -> Vec<&str> {
-        (0..self.term_count).map(|i| self.term_at(i)).collect()
+        match &self.toc {
+            SplitToc::Monolithic { .. } => (0..self.term_count)
+                .map(|i| self.monolithic_term_at(i))
+                .collect(),
+            SplitToc::Blocked(toc) => match toc.full_term_arena() {
+                Some(arena) => arena.all_terms(),
+                None => {
+                    if self.term_count > 0 {
+                        self.note_blob_read_failure();
+                    }
+                    Vec::new()
+                }
+            },
+        }
     }
 
     fn postings(&self, term: &str) -> Option<Arc<Vec<Posting>>> {
-        let i = self.find(term)?;
-        let postings = self.postings_at(i);
+        let entry = match self.lookup_term(term) {
+            inverted_prefix::BlockLookup::Found(e) => e,
+            inverted_prefix::BlockLookup::Absent => return None,
+            inverted_prefix::BlockLookup::Unavailable => {
+                self.note_blob_read_failure();
+                return None;
+            }
+        };
+        let postings = self.postings_for_entry(term, &entry);
         if postings.is_none() {
             self.note_blob_read_failure();
         }
         postings
     }
 
-    fn postings_at(&self, i: usize) -> Option<Arc<Vec<Posting>>> {
-        if let Some(hit) = self.cache.get(i) {
+    fn postings_for_entry(
+        &self,
+        term: &str,
+        entry: &inverted_prefix::ResolvedTermEntry,
+    ) -> Option<Arc<Vec<Posting>>> {
+        if let Some(hit) = self.cache.get(entry.term_idx) {
             return Some(hit);
         }
-        let admit = self.cache.admit_on_miss(i);
-        let (postings, approx_bytes) = self.decode_postings_inner(i)?;
+        let admit = self.cache.admit_on_miss(entry.term_idx);
+        let (postings, approx_bytes) = self.decode_postings_entry(term, entry)?;
         let arc = Arc::new(postings);
         if admit {
-            self.cache.insert(i, Arc::clone(&arc), approx_bytes);
+            self.cache
+                .insert(entry.term_idx, Arc::clone(&arc), approx_bytes);
         }
         Some(arc)
     }
 
     fn postings_for_terms<'a>(&'a self, terms: &'a [String]) -> Vec<(&'a str, Arc<Vec<Posting>>)> {
-        if self.tier_terms.is_some() {
+        if self.is_tiered() {
             return terms
                 .iter()
                 .filter_map(|term| self.postings(term).map(|p| (term.as_str(), p)))
@@ -8262,30 +8587,38 @@ impl SplitInvertedIndex {
         }
         // The output is emitted strictly in the requested `terms` order.
         // That order is load-bearing: both the general scoring path and the
-        // WAND join sum per-term float scores in whatever order this
-        // returns, and callers document identical page order across paths —
-        // when cache hits came first and blob-miss groups followed in
-        // HashMap iteration order, two runs of the same query could sum in
-        // different orders and swap docs tied at a page boundary.
+        // WAND join sum per-term float scores in whatever order this returns,
+        // and callers document identical page order across paths — when cache
+        // hits came first and blob-miss groups followed in HashMap iteration
+        // order, two runs of the same query could sum in different orders and
+        // swap docs tied at a page boundary.
         type Slot<'a> = Option<(&'a str, Arc<Vec<Posting>>)>;
         let mut slots: Vec<Slot<'a>> = Vec::new();
         slots.resize_with(terms.len(), || None);
         let mut by_blob: HashMap<usize, PendingBlobReads<'a>> = HashMap::new();
 
         for (slot, term) in terms.iter().enumerate() {
-            let Some(i) = self.find(term) else {
-                continue;
+            let entry = match self.lookup_term(term) {
+                inverted_prefix::BlockLookup::Found(e) => e,
+                inverted_prefix::BlockLookup::Absent => continue,
+                inverted_prefix::BlockLookup::Unavailable => {
+                    self.note_blob_read_failure();
+                    continue;
+                }
             };
-            if let Some(hit) = self.cache.get(i) {
+            if let Some(hit) = self.cache.get(entry.term_idx) {
                 slots[slot] = Some((term.as_str(), hit));
                 continue;
             }
-            let admit = self.cache.admit_on_miss(i);
-            let (_, _, blob_id, p_off, p_len) = self.raw_entry(i);
-            by_blob
-                .entry(blob_id)
-                .or_default()
-                .push((i, slot, term.as_str(), p_off, p_len, admit));
+            let admit = self.cache.admit_on_miss(entry.term_idx);
+            by_blob.entry(entry.blob_id).or_default().push((
+                entry.term_idx,
+                slot,
+                term.as_str(),
+                entry.postings_off,
+                entry.postings_len,
+                admit,
+            ));
         }
 
         for (blob_id, spans) in by_blob {
@@ -8315,9 +8648,14 @@ impl SplitInvertedIndex {
         slots.into_iter().flatten().collect()
     }
 
-    fn decode_postings_inner(&self, i: usize) -> Option<(Vec<Posting>, usize)> {
-        let (mut head, mut bytes) = self.decode_head(i)?;
-        if let Some(tier) = self.tier_terms.as_ref().map(|terms| &terms[i]) {
+    fn decode_postings_entry(
+        &self,
+        term: &str,
+        entry: &inverted_prefix::ResolvedTermEntry,
+    ) -> Option<(Vec<Posting>, usize)> {
+        let (mut head, mut bytes) =
+            self.decode_head_span(term, entry.blob_id, entry.postings_off, entry.postings_len)?;
+        if let Some(tier) = &entry.tier {
             if tier.tail_start != tier.tail_end {
                 let tail = span_cache::read_local_range(
                     &self.segment_dir,
@@ -8326,7 +8664,7 @@ impl SplitInvertedIndex {
                     tier.tail_start,
                     tier.tail_end - tier.tail_start,
                 )?;
-                let (tail, tail_bytes) = self.decode_term(self.term_at(i), &tail)?;
+                let (tail, tail_bytes) = self.decode_term(term, &tail)?;
                 head.extend(tail);
                 bytes += tail_bytes;
                 head.sort_unstable_by_key(|p| p.doc_id);
@@ -8341,11 +8679,21 @@ impl SplitInvertedIndex {
         Some((head, bytes))
     }
 
-    fn decode_head(&self, i: usize) -> Option<(Vec<Posting>, usize)> {
-        let (_, _, blob_id, p_off, p_len) = self.raw_entry(i);
+    fn decode_head_span(
+        &self,
+        term: &str,
+        blob_id: usize,
+        p_off: usize,
+        p_len: usize,
+    ) -> Option<(Vec<Posting>, usize)> {
         let blob = self.open_posting_blob(blob_id)?;
         let bytes = self.term_bytes(&blob, blob_id, p_off, p_len)?;
-        self.decode_term(self.term_at(i), &bytes)
+        self.decode_term(term, &bytes)
+    }
+
+    fn decode_head(&self, i: usize) -> Option<(Vec<Posting>, usize)> {
+        let (_, _, blob_id, p_off, p_len) = self.monolithic_raw_entry(i);
+        self.decode_head_span(self.monolithic_term_at(i), blob_id, p_off, p_len)
     }
 
     /// Full decode of one term's span, in this index's encoding.
@@ -8354,8 +8702,7 @@ impl SplitInvertedIndex {
             SplitPostingsEncoding::Fixed32 => decode_postings_bytes(bytes),
             SplitPostingsEncoding::VarintDelta => decode_postings_varint_delta_bytes(bytes),
             SplitPostingsEncoding::SkipSplit(version) => {
-                BlockedTermPostings::parse(Arc::new(bytes.to_vec()), version)
-                    .and_then(|b| b.decode_full(term))
+                BlockedTermPostings::parse(bytes, version).and_then(|b| b.decode_full(term))
             }
         }
     }
@@ -8371,6 +8718,11 @@ impl SplitInvertedIndex {
     fn take_blob_read_failure(&self) -> bool {
         self.blob_read_failure
             .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn has_blob_read_failure(&self) -> bool {
+        self.blob_read_failure
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Scoring-side batch fetch for the v5 skip-split encoding: per term, a
@@ -8395,19 +8747,27 @@ impl SplitInvertedIndex {
         let mut by_blob: HashMap<usize, PendingBlobReads<'a>> = HashMap::new();
 
         for (slot, term) in terms.iter().enumerate() {
-            let Some(i) = self.find(term) else {
-                continue;
+            let entry = match self.lookup_term(term) {
+                inverted_prefix::BlockLookup::Found(e) => e,
+                inverted_prefix::BlockLookup::Absent => continue,
+                inverted_prefix::BlockLookup::Unavailable => {
+                    self.note_blob_read_failure();
+                    continue;
+                }
             };
-            if let Some(hit) = self.scoring_cache.get(i) {
+            if let Some(hit) = self.scoring_cache.get(entry.term_idx) {
                 slots[slot] = Some((term.as_str(), hit));
                 continue;
             }
-            let admit = self.scoring_cache.admit_on_miss(i);
-            let (_, _, blob_id, p_off, p_len) = self.raw_entry(i);
-            by_blob
-                .entry(blob_id)
-                .or_default()
-                .push((i, slot, term.as_str(), p_off, p_len, admit));
+            let admit = self.scoring_cache.admit_on_miss(entry.term_idx);
+            by_blob.entry(entry.blob_id).or_default().push((
+                entry.term_idx,
+                slot,
+                term.as_str(),
+                entry.postings_off,
+                entry.postings_len,
+                admit,
+            ));
         }
 
         for (blob_id, spans) in by_blob {
@@ -8462,7 +8822,8 @@ impl SplitInvertedIndex {
             let wrapped = file.read_exact(&mut magic).is_ok()
                 && magic == COMPRESSED_INVERTED_MAGIC.to_le_bytes();
             if !wrapped {
-                return Some(BlobSource::File(file));
+                let len = file.metadata().ok()?.len();
+                return Some(BlobSource::File { file, len });
             }
         }
         self.read_posting_blob(blob_id).map(BlobSource::Whole)
@@ -8584,6 +8945,7 @@ pub struct TermDictionary<'a>(TermDictionaryInner<'a>);
 enum TermDictionaryInner<'a> {
     Lazy(&'a LazyInvertedIndex),
     Split(&'a SplitInvertedIndex),
+    Blocked(&'a inverted_prefix::FullTermArena),
     /// Legacy eager segments: their map is unordered, so sort a view once.
     Sorted(Vec<&'a str>),
 }
@@ -8593,6 +8955,7 @@ impl kosha_core::fuzzy::SortedTerms for TermDictionary<'_> {
         match &self.0 {
             TermDictionaryInner::Lazy(lazy) => lazy.term_count,
             TermDictionaryInner::Split(split) => split.term_count,
+            TermDictionaryInner::Blocked(arena) => arena.len(),
             TermDictionaryInner::Sorted(terms) => terms.len(),
         }
     }
@@ -8600,7 +8963,8 @@ impl kosha_core::fuzzy::SortedTerms for TermDictionary<'_> {
     fn term(&self, i: usize) -> &str {
         match &self.0 {
             TermDictionaryInner::Lazy(lazy) => lazy.term_at(i),
-            TermDictionaryInner::Split(split) => split.term_at(i),
+            TermDictionaryInner::Split(split) => split.monolithic_term_at(i),
+            TermDictionaryInner::Blocked(arena) => arena.term(i),
             TermDictionaryInner::Sorted(terms) => terms[i],
         }
     }
@@ -11546,7 +11910,11 @@ impl SegmentReader {
                     .vector_cache
                     .accepts(f32_posting_resident_bytes(count, vi.dim));
             if !keep {
-                if let Some(words) = f32_entries_in_place(bytes, vi.dim) {
+                // f16 entries are never f32 words: decoded below.
+                let in_place = (!is_f16_vector_index_version(vi.version))
+                    .then(|| f32_entries_in_place(bytes, vi.dim))
+                    .flatten();
+                if let Some(words) = in_place {
                     for_each_f32_similarity_in_place(
                         words,
                         vi.dim,
@@ -11558,7 +11926,11 @@ impl SegmentReader {
                     scan.stats.score_nanos += lap_nanos(&mut clock);
                     return Ok(());
                 }
-                decode_f32_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
+                if is_f16_vector_index_version(vi.version) {
+                    decode_f16_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
+                } else {
+                    decode_f32_entries_into(bytes, vi.dim, &mut scan.ids, &mut scan.vectors);
+                }
                 scan.stats.decode_nanos += lap_nanos(&mut clock);
                 for_each_f32_similarity(
                     &scan.ids,
@@ -13628,18 +14000,24 @@ impl SegmentReader {
     /// Read a term without reporting a v8 read failure on the shared reader.
     pub fn read_postings(&self, term: &str) -> Result<Option<PostingsRef<'_>>, KoshaError> {
         if let InvertedAccess::Split(index) = &self.inverted {
-            if index.tier_terms.is_some() {
-                return index
-                    .find(term)
-                    .map(|i| {
-                        index.postings_at(i).map(PostingsRef::Shared).ok_or_else(|| {
+            if index.is_tiered() {
+                return match index.lookup_term(term) {
+                    inverted_prefix::BlockLookup::Found(entry) => index
+                        .postings_for_entry(term, &entry)
+                        .map(PostingsRef::Shared)
+                        .ok_or_else(|| {
                             KoshaError::CorruptSegment(format!(
                                 "segment {:?}: posting blob unreadable for {term:?} (evicted or corrupt) — retry after rehydration",
                                 self.segment_dir
                             ))
                         })
-                    })
-                    .transpose();
+                        .map(Some),
+                    inverted_prefix::BlockLookup::Absent => Ok(None),
+                    inverted_prefix::BlockLookup::Unavailable => Err(KoshaError::CorruptSegment(format!(
+                        "segment {:?}: dictionary block unreadable for {term:?} (evicted or corrupt) — retry after rehydration",
+                        self.segment_dir
+                    ))),
+                };
             }
         }
         Ok(self.postings(term))
@@ -13691,6 +14069,15 @@ impl SegmentReader {
         }
     }
 
+    /// Peek at whether a blob or blocked-dictionary read failure is pending
+    /// without clearing the flag (so a subsequent scoring pass still drains it).
+    pub fn has_blob_read_failure(&self) -> bool {
+        match &self.inverted {
+            InvertedAccess::Split(split) => split.has_blob_read_failure(),
+            _ => false,
+        }
+    }
+
     /// Whether this segment's inverted index uses split posting-blob shards
     /// (v3+), answered from the already-open TOC without re-reading disk.
     pub fn is_split_inverted(&self) -> bool {
@@ -13706,10 +14093,30 @@ impl SegmentReader {
         }
     }
 
+    /// Whether this segment's inverted index uses the v9 blocked dictionary
+    /// + sparse prefix index.
+    pub fn is_blocked_inverted(&self) -> bool {
+        matches!(&self.inverted, InvertedAccess::Split(split) if split.is_blocked())
+    }
+
+    /// Dictionary block byte ranges in `inverted.idx` covering `terms` from
+    /// the already-open sparse prefix index (zero disk I/O), or `None` for
+    /// non-blocked segments.
+    pub fn dict_block_spans(&self, terms: &[String]) -> Option<Vec<DictBlockSpan>> {
+        match &self.inverted {
+            InvertedAccess::Split(split) => split.dict_block_spans(terms),
+            _ => None,
+        }
+    }
+
     /// TOC spans of `terms` from the already-open split inverted index,
     /// avoiding a disk read and zstd decompress of `inverted.idx`. `None` for
-    /// non-split segments.
-    pub fn posting_term_spans(&self, terms: &[String]) -> Option<Vec<TermSpan>> {
+    /// non-split segments; `Some(Err(..))` if a blocked segment's covering
+    /// dictionary block is not local yet.
+    pub fn posting_term_spans(
+        &self,
+        terms: &[String],
+    ) -> Option<Result<Vec<TermSpan>, KoshaError>> {
         match &self.inverted {
             InvertedAccess::Split(split) => Some(split.term_spans(terms)),
             _ => None,
@@ -13722,7 +14129,10 @@ impl SegmentReader {
     /// (research #387); the query path does not use it.
     pub fn posting_span_len(&self, term: &str) -> Option<u64> {
         match &self.inverted {
-            InvertedAccess::Split(split) => split.find(term).map(|i| split.raw_entry(i).4 as u64),
+            InvertedAccess::Split(split) => match split.lookup_term(term) {
+                inverted_prefix::BlockLookup::Found(e) => Some(e.postings_len as u64),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -13732,7 +14142,7 @@ impl SegmentReader {
         terms: &'a [String],
     ) -> Vec<(&'a str, ScoringPostingsRef<'a>)> {
         let blocked = match &self.inverted {
-            InvertedAccess::Split(split) if split.tier_terms.is_none() => {
+            InvertedAccess::Split(split) if !split.is_tiered() => {
                 split.scoring_postings_for_terms(terms)
             }
             _ => None,
@@ -13764,7 +14174,7 @@ impl SegmentReader {
     }
 
     pub fn is_tiered(&self) -> bool {
-        matches!(&self.inverted, InvertedAccess::Split(index) if index.tier_terms.is_some())
+        matches!(&self.inverted, InvertedAccess::Split(index) if index.is_tiered())
     }
 
     /// The head plus full document frequency and the tail's (dl, tf) frontier.
@@ -13772,7 +14182,8 @@ impl SegmentReader {
         let InvertedAccess::Split(index) = &self.inverted else {
             return Ok(None);
         };
-        let (Some(terms), Some(i)) = (&index.tier_terms, index.find(term)) else {
+        let (Some(terms), Some(i)) = (index.monolithic_tier_terms(), index.monolithic_find(term))
+        else {
             return Ok(None);
         };
         let tier = &terms[i];
@@ -13811,14 +14222,14 @@ impl SegmentReader {
         let (InvertedAccess::Split(index), Some(fetch)) = (&self.inverted, fetch) else {
             return span_cache::SpanHolds::new();
         };
-        let Some(metadata) = &index.tier_terms else {
+        let Some(metadata) = index.monolithic_tier_terms() else {
             return span_cache::SpanHolds::new();
         };
         let local_len = fs::metadata(self.segment_dir.join(TIER_TAIL_FILE)).map_or(0, |m| m.len());
         let mut ranges: Vec<_> = terms
             .into_iter()
             .filter_map(|term| {
-                let entry = &metadata[index.find(term)?];
+                let entry = &metadata[index.monolithic_find(term)?];
                 (entry.tail_end > entry.tail_start && entry.tail_end > local_len)
                     .then_some((entry.tail_start, entry.tail_end))
             })
@@ -13841,11 +14252,13 @@ impl SegmentReader {
     /// a partial answer would silently understate `df`.
     pub fn doc_frequencies(&self, terms: &[String]) -> Option<Vec<(String, u32)>> {
         if let InvertedAccess::Split(index) = &self.inverted {
-            if let Some(tier) = &index.tier_terms {
+            if let Some(tier) = index.monolithic_tier_terms() {
                 return Some(
                     terms
                         .iter()
-                        .filter_map(|term| Some((term.clone(), tier[index.find(term)?].df)))
+                        .filter_map(|term| {
+                            Some((term.clone(), tier[index.monolithic_find(term)?].df))
+                        })
                         .collect(),
                 );
             }
@@ -14214,7 +14627,18 @@ impl SegmentReader {
     pub fn term_dictionary(&self) -> TermDictionary<'_> {
         TermDictionary(match &self.inverted {
             InvertedAccess::Lazy(lazy) => TermDictionaryInner::Lazy(lazy),
-            InvertedAccess::Split(split) => TermDictionaryInner::Split(split),
+            InvertedAccess::Split(split) => match &split.toc {
+                SplitToc::Monolithic { .. } => TermDictionaryInner::Split(split),
+                SplitToc::Blocked(toc) => match toc.full_term_arena() {
+                    Some(arena) => TermDictionaryInner::Blocked(arena),
+                    None => {
+                        if split.term_count > 0 {
+                            split.note_blob_read_failure();
+                        }
+                        TermDictionaryInner::Sorted(Vec::new())
+                    }
+                },
+            },
             InvertedAccess::Eager(_) => TermDictionaryInner::Sorted(self.inverted.all_terms()),
         })
     }
@@ -14546,6 +14970,13 @@ impl SegmentReader {
         account: Option<Arc<dyn PostingsMemoryAccount + Send + Sync>>,
         posting_spans: bool,
     ) -> Result<InvertedAccess, KoshaError> {
+        if is_blocked_inverted_local(segment_dir) {
+            let prefix = read_local_inverted_prefix(segment_dir)?;
+            let mut split =
+                SplitInvertedIndex::from_prefix(prefix, segment_dir.to_path_buf(), account)?;
+            split.posting_spans = posting_spans;
+            return Ok(InvertedAccess::Split(split));
+        }
         let data = read_inverted_payload(fs::read(segment_dir.join("inverted.idx"))?)?;
         if SplitInvertedIndex::detect(&data) {
             let mut split =
@@ -18120,10 +18551,10 @@ mod bounded_build_tests {
         let InvertedAccess::Split(index) = &reader.inverted else {
             panic!("expected a split reader");
         };
-        let terms = index.tier_terms.as_ref().unwrap();
+        let terms = index.monolithic_tier_terms().unwrap();
         assert_eq!(
             tier_metadata_heap_bytes(&dir),
-            (terms.capacity() * std::mem::size_of::<TierTerm>()) as u64,
+            std::mem::size_of_val(terms) as u64,
         );
         assert!(!dir.join(TIER_TAIL_FILE).exists());
         fs::remove_dir_all(dir).unwrap();
@@ -21242,5 +21673,12 @@ mod rabitq_duplicate_cluster_tests {
         assert!(vector_store_quantization_conflict_of(inline, &i8_default)
             .unwrap()
             .contains("default i8"));
+        // f16 entries are never rescored: inline vectors are no conflict,
+        // and an f16 field does not appear next to a rescored one.
+        let f16 = VectorQuantizationConfig::all(VectorQuantization::F16);
+        assert!(vector_store_quantization_conflict_of(inline, &f16).is_none());
+        let mixed = f16.with_field("emb", VectorQuantization::RaBitQ);
+        let why = vector_store_quantization_conflict_of(inline, &mixed).unwrap();
+        assert!(why.contains("emb:rabitq") && !why.contains("f16"), "{why}");
     }
 }

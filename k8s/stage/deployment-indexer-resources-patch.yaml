@@ -12,7 +12,7 @@ spec:
         - name: kosha
           # Keep 4 segment writers per namespace round, the default before indexer pods sized it by CPU.
           # Unset, an indexer pod defaults to one per CPU of its limits.cpu
-          # (2 here). The pod-wide bound of one build per CPU still applies
+          # (2 here). The pod-wide bound of one flush build per CPU still applies
           # across namespaces (docs/configuration.md).
           env:
             - name: KOSHA_MAX_CONCURRENT_FLUSH_WRITERS

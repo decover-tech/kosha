@@ -760,6 +760,7 @@ mod tests {
             segment_id: SegmentId(id.into()),
             doc_count: docs,
             time_bounds: None,
+            inverted_prefix_index: false,
         }
     }
 
@@ -1294,6 +1295,7 @@ mod tests {
             segment_id: SegmentId(id.into()),
             doc_count: docs,
             time_bounds: Some([base + h * hour, base + h * hour + 60_000]),
+            inverted_prefix_index: false,
         };
         let mut m = manifest(vec![
             timed("h0-a", 0, 100),

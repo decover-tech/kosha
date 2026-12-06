@@ -2490,6 +2490,12 @@ impl Indexer {
         let _ = self.doc_id_fetcher.set(fetcher);
     }
 
+    /// Whether an id index build fetches the id files of segments that are
+    /// not local ([`Self::set_doc_id_fetcher`]), rather than failing on them.
+    pub fn fetches_doc_ids(&self) -> bool {
+        self.doc_id_fetcher.get().is_some()
+    }
+
     fn observe_stage(
         &self,
         namespace: &NamespaceId,
@@ -4262,15 +4268,28 @@ impl Indexer {
         // Research #388: a merge keeps its inputs' doc-store format unless
         // `KOSHA_DOC_STORE_COMPRESSION` says otherwise. Footers only; an
         // unreadable one is decided by the open below, as before.
-        let any_input_compressed = plan.inputs.iter().any(|entry| {
-            !dead_inputs.contains(&entry.segment_id)
-                && kosha_segment::SegmentReader::read_footer(&input_dirs[&entry.segment_id])
-                    .is_ok_and(|footer| footer.doc_store_compression.is_some())
-        });
+        let mut any_input_compressed = false;
+        let mut any_input_blocked = false;
+        for entry in &plan.inputs {
+            if dead_inputs.contains(&entry.segment_id) {
+                continue;
+            }
+            if let Ok(footer) =
+                kosha_segment::SegmentReader::read_footer(&input_dirs[&entry.segment_id])
+            {
+                if footer.doc_store_compression.is_some() {
+                    any_input_compressed = true;
+                }
+                if footer.inverted_prefix_index {
+                    any_input_blocked = true;
+                }
+            }
+        }
         let mut writer = kosha_segment::SegmentWriter::new(seg_id.clone(), seg_dir)
             .with_analysis(&analysis)
             .with_time_field(&time_field)
             .inherit_doc_store_compression(any_input_compressed)
+            .inherit_inverted_prefix_index(any_input_blocked)
             .with_vector_radius_reference(true);
         let mut any_docs = false;
         let old_segment_ids = plan.input_ids();
@@ -6440,13 +6459,17 @@ impl Indexer {
         Ok(outcome)
     }
 
-    /// The segments [`Self::rebase_onto`] will read from local disk to
-    /// rebase onto `remote`: the segments `remote` added since this
-    /// writer's published base, when the remote removed a segment that
-    /// carries unpublished local deletes (they are re-applied by document
-    /// id to what replaced it). Empty in the common case. A superset is
-    /// harmless: the caller only hydrates them.
-    pub fn rebase_reads(&self, namespace: &NamespaceId, remote: &Manifest) -> Vec<SegmentId> {
+    /// The directories of the segments [`Self::rebase_onto`] reads to
+    /// rebase onto `remote`, when the remote removed a segment that carries
+    /// unpublished local deletes (they are re-applied by document id to
+    /// what replaced it): every segment the remote removed from this
+    /// writer's published base, then every segment it added. Only their
+    /// document ids are read ([`kosha_segment::segment_doc_ids`]), so the
+    /// caller makes their id files local ([`kosha_segment::DOC_ID_FILES`]),
+    /// not the segments: a writer that built its id index from id files
+    /// (a takeover, #832) never had the removed segments' other files.
+    /// Empty in the common case. A superset is harmless.
+    pub fn rebase_reads(&self, namespace: &NamespaceId, remote: &Manifest) -> Vec<PathBuf> {
         self.ensure_deletes(namespace);
         let Some(handle) = self.namespaces.lock().unwrap().get(namespace).cloned() else {
             return Vec::new();
@@ -6458,20 +6481,29 @@ impl Indexer {
         let base = &state.published_base;
         let remote_ids: HashSet<&SegmentId> =
             remote.segments.iter().map(|e| &e.segment_id).collect();
-        let orphaned = state.manifest.segments.iter().any(|entry| {
-            let id = &entry.segment_id;
-            base.segments.contains(id)
-                && !remote_ids.contains(id)
-                && base.new_deletes(id, &state.tombstones) > 0
-        });
-        if !orphaned {
-            return Vec::new();
-        }
-        remote
+        let removed: Vec<&SegmentId> = state
+            .manifest
             .segments
             .iter()
-            .filter(|entry| !base.segments.contains(&entry.segment_id))
-            .map(|entry| entry.segment_id.clone())
+            .map(|entry| &entry.segment_id)
+            .filter(|id| base.segments.contains(*id) && !remote_ids.contains(*id))
+            .collect();
+        if !removed
+            .iter()
+            .any(|id| base.new_deletes(id, &state.tombstones) > 0)
+        {
+            return Vec::new();
+        }
+        removed
+            .into_iter()
+            .map(|id| state.manifest.segment_dir(&self.data_dir, namespace, id))
+            .chain(
+                remote
+                    .segments
+                    .iter()
+                    .filter(|entry| !base.segments.contains(&entry.segment_id))
+                    .map(|entry| remote.segment_dir(&self.data_dir, namespace, &entry.segment_id)),
+            )
             .collect()
     }
 
@@ -6491,8 +6523,10 @@ impl Indexer {
     /// a later version of the same id that the compaction merged in.
     /// Copies the remote already deleted are skipped.
     ///
-    /// Reads the removed and the added segments from local disk; a segment
-    /// that is not there is an error, and the rebase then aborts.
+    /// Reads only the document ids of the removed and the added segments
+    /// ([`kosha_segment::segment_doc_ids`]: their id files, or the segment
+    /// when those are absent), from local disk; a segment that is not
+    /// there is an error, and the rebase then aborts.
     fn retarget_orphaned_deletes(
         data_dir: &Path,
         namespace: &NamespaceId,
@@ -6502,12 +6536,12 @@ impl Indexer {
         remote_tombstones: &HashMap<SegmentId, HashSet<u32>>,
     ) -> Result<HashMap<SegmentId, HashSet<u32>>, KoshaError> {
         let base = &state.published_base;
-        let open = |manifest: &Manifest, segment: &SegmentId| {
+        let doc_ids = |manifest: &Manifest, segment: &SegmentId| {
             let dir = manifest.segment_dir(data_dir, namespace, segment);
             if !dir.exists() {
                 return Err(KoshaError::SegmentNotFound(segment.clone()));
             }
-            kosha_segment::SegmentReader::open_with_options(dir, false)
+            kosha_segment::segment_doc_ids(&dir)
         };
         let mut deleted: HashSet<String> = HashSet::new();
         let mut live: HashSet<String> = HashSet::new();
@@ -6518,14 +6552,13 @@ impl Indexer {
             }
             let local = state.tombstones.get(segment);
             let published = base.tombstones.get(segment);
-            let reader = open(&state.manifest, segment)?;
-            for meta in reader.iter_doc_meta() {
-                if local.is_some_and(|ids| ids.contains(&meta.doc_seq)) {
-                    if !published.is_some_and(|ids| ids.contains(&meta.doc_seq)) {
-                        deleted.insert(meta.doc_id.to_owned());
+            for (doc_id, doc_seq) in doc_ids(&state.manifest, segment)? {
+                if local.is_some_and(|ids| ids.contains(&doc_seq)) {
+                    if !published.is_some_and(|ids| ids.contains(&doc_seq)) {
+                        deleted.insert(doc_id.into());
                     }
                 } else {
-                    live.insert(meta.doc_id.to_owned());
+                    live.insert(doc_id.into());
                 }
             }
         }
@@ -6546,15 +6579,13 @@ impl Indexer {
                 continue;
             }
             let already = remote_tombstones.get(segment);
-            let reader = open(remote, segment)?;
-            for meta in reader.iter_doc_meta() {
-                if deleted.contains(meta.doc_id)
-                    && !already.is_some_and(|ids| ids.contains(&meta.doc_seq))
+            for (doc_id, doc_seq) in doc_ids(remote, segment)? {
+                if deleted.contains(&*doc_id) && !already.is_some_and(|ids| ids.contains(&doc_seq))
                 {
                     retargeted
                         .entry(segment.clone())
                         .or_default()
-                        .insert(meta.doc_seq);
+                        .insert(doc_seq);
                 }
             }
         }
@@ -10608,11 +10639,18 @@ mod tests {
     /// one is free, each flush still splits across its own writers.
     #[test]
     fn segment_builds_wait_for_the_process_wide_bound_across_namespaces() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!(
             "kosha-test-segment-build-bound-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
+        let _cleanup = RemoveOnDrop(dir.clone());
         let idx = Arc::new(
             Indexer::new(dir.clone())
                 .with_flush_threshold(10_000)
@@ -10652,7 +10690,6 @@ mod tests {
         for ns in &names {
             assert_eq!(idx.manifest(ns).unwrap().segments.len(), 4);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Regression/design test for the WAL-safety tradeoff documented on
@@ -10883,6 +10920,7 @@ mod tests {
             segment_id: segment.clone(),
             doc_count,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
         segment
     }
@@ -11185,13 +11223,18 @@ mod tests {
             .unwrap()
             .clone();
 
-        // The compaction output is hydrated before the rebase reads it.
+        // The rebase reads the ids of the removed segments, then of the
+        // compaction output, which is fetched first.
         assert_eq!(
             ingest.rebase_reads(&ns, &remote),
-            remote
-                .segments
+            base.segments
                 .iter()
-                .map(|e| e.segment_id.clone())
+                .map(|e| base.segment_dir(&ingest_dir, &ns, &e.segment_id))
+                .chain(remote.segments.iter().map(|e| remote.segment_dir(
+                    &ingest_dir,
+                    &ns,
+                    &e.segment_id
+                )))
                 .collect::<Vec<_>>()
         );
         for entry in &remote.segments {
@@ -11213,7 +11256,93 @@ mod tests {
             "the new \"a\" survives, the old \"a\" and \"c\" stay deleted, \"d\" is not resurrected"
         );
         commit(&ingest, &ns);
-        assert_eq!(ingest.rebase_reads(&ns, &remote), Vec::<SegmentId>::new());
+        assert_eq!(ingest.rebase_reads(&ns, &remote), Vec::<PathBuf>::new());
+        let _ = std::fs::remove_dir_all(ingest_dir);
+        let _ = std::fs::remove_dir_all(compactor_dir);
+    }
+
+    /// Keep only a segment's id files ([`kosha_segment::DOC_ID_FILES`]) in
+    /// `dir`: what a writer that built its id index from id files (#832, a
+    /// WAL-indexer takeover) has of a segment it never read whole.
+    fn strip_to_id_files(dir: &Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !kosha_segment::DOC_ID_FILES.contains(&name.as_str()) {
+                if path.is_dir() {
+                    std::fs::remove_dir_all(&path).unwrap();
+                } else {
+                    std::fs::remove_file(&path).unwrap();
+                }
+            }
+        }
+    }
+
+    /// The rebase above when this writer holds only the id files of the
+    /// segments the remote compaction removed, and fetched only the id
+    /// files of its output: a writer that took the namespace over from id
+    /// files. Re-targeting needs only document ids and positions, so it
+    /// rebases exactly as with whole segments. Opening the removed
+    /// segments whole (`inverted.idx` …) aborted it with a conflict.
+    #[test]
+    fn rebase_onto_a_remote_compaction_reads_only_id_files() {
+        let ingest_dir = rebase_dir("retarget-ids-ingest");
+        let compactor_dir = rebase_dir("retarget-ids-compactor");
+        let ns = NamespaceId("ns".into());
+        let ingest = Indexer::new(ingest_dir.clone());
+        write_docs(&ingest, &ns, &["a", "b"]);
+        write_docs(&ingest, &ns, &["c", "d"]);
+        delete_id(&ingest, &ns, "d");
+        let base = commit(&ingest, &ns);
+
+        copy_dir(&ingest_dir.join(&ns.0), &compactor_dir.join(&ns.0));
+        let compactor = Indexer::new(compactor_dir.clone());
+        compactor.restore_manifest(ns.clone(), base.clone());
+        assert!(
+            compactor
+                .compact_namespace_with_options(&ns, CompactOptions::full())
+                .unwrap()
+                .merged
+        );
+        let remote = commit(&compactor, &ns);
+
+        write_docs(&ingest, &ns, &["a"]);
+        delete_id(&ingest, &ns, "c");
+        let local = ingest.publication_snapshot(&ns).unwrap().1;
+        let upsert = segment_ids(&local)
+            .difference(&segment_ids(&base))
+            .next()
+            .unwrap()
+            .clone();
+
+        for entry in &base.segments {
+            strip_to_id_files(&base.segment_dir(&ingest_dir, &ns, &entry.segment_id));
+        }
+        for entry in &remote.segments {
+            let to = remote.segment_dir(&ingest_dir, &ns, &entry.segment_id);
+            copy_dir(
+                &remote.segment_dir(&compactor_dir, &ns, &entry.segment_id),
+                &to,
+            );
+            strip_to_id_files(&to);
+        }
+        assert_eq!(
+            ingest.rebase_onto(&ns, remote.clone()).unwrap(),
+            RebaseOutcome::Rebased
+        );
+        // The whole output, to search what the rebase produced.
+        for entry in &remote.segments {
+            copy_dir(
+                &remote.segment_dir(&compactor_dir, &ns, &entry.segment_id),
+                &remote.segment_dir(&ingest_dir, &ns, &entry.segment_id),
+            );
+        }
+        let rebased = ingest.publication_snapshot(&ns).unwrap().1;
+        let output = remote.segments[0].segment_id.clone();
+        assert_eq!(
+            live_docs(&ingest_dir, &ns, &rebased),
+            vec![(upsert, "a".into()), (output, "b".into())],
+        );
         let _ = std::fs::remove_dir_all(ingest_dir);
         let _ = std::fs::remove_dir_all(compactor_dir);
     }
@@ -11255,7 +11384,8 @@ mod tests {
                 .merged
         );
         let remote = commit(&compactor, &ns);
-        assert_eq!(ingest.rebase_reads(&ns, &remote).len(), 1);
+        // Both removed segments, then the compaction output.
+        assert_eq!(ingest.rebase_reads(&ns, &remote).len(), 3);
         for entry in &remote.segments {
             copy_dir(
                 &remote.segment_dir(&compactor_dir, &ns, &entry.segment_id),

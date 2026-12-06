@@ -3773,6 +3773,18 @@ pub struct Footer {
     /// ignore it, and reject the sized TOC itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posting_blob_shards: Option<u32>,
+    /// `true` when `inverted.idx` is written in the blocked dictionary layout
+    /// (`BLOCKED_SPLIT_INVERTED_VERSION`, independently compressed ~32 KiB
+    /// sorted blocks) accompanied by the tiny `inverted.prefix` sparse prefix
+    /// index sidecar (`KOSHA_INVERTED_PREFIX_INDEX=on`). Query nodes fetch
+    /// only `inverted.prefix` in the scoring round and range-GET only the
+    /// dictionary block(s) covering the query's terms into
+    /// `inverted.idx.spans/`, avoiding whole-file `inverted.idx` downloads
+    /// and multi-GiB resident TOC memory on large namespaces. `false` (the
+    /// default, and every legacy segment) uses the monolithic `inverted.idx`
+    /// TOC layout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inverted_prefix_index: bool,
     /// The columnar filter index directory (#244): one entry per filter
     /// column, naming the `filters-NNN.col` file that holds it, plus its
     /// per-segment stats. `Some` means the segment's filter values live in
@@ -4104,6 +4116,12 @@ pub enum VectorQuantization {
     /// embedding dimensions.
     #[serde(rename = "rabitq")]
     RaBitQ,
+    /// IEEE binary16 entries (the unit vector rounded to nearest even):
+    /// half the bytes of `f32`, scored without rescoring. Rounding moves
+    /// each component by at most 2^-11 of itself, so a cosine against a
+    /// unit query moves by at most 2^-11 (~4.9e-4, Cauchy-Schwarz) and in
+    /// practice by ~1e-5; `doc_vectors.bin` keeps the exact `f32` values.
+    F16,
 }
 
 impl VectorQuantization {
@@ -4111,13 +4129,21 @@ impl VectorQuantization {
         *self == VectorQuantization::F32
     }
 
-    /// Parses `f32` / `i8` / `rabitq` (case-insensitive); `None` for
+    /// Whether a probe's scores on this column are estimates that it
+    /// rescores from `doc_vectors.bin` (i8, RaBitQ). `f32` and `f16`
+    /// entries score directly.
+    pub fn rescores(&self) -> bool {
+        matches!(self, VectorQuantization::I8 | VectorQuantization::RaBitQ)
+    }
+
+    /// Parses `f32` / `i8` / `rabitq` / `f16` (case-insensitive); `None` for
     /// anything else.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "f32" => Some(Self::F32),
             "i8" | "int8" => Some(Self::I8),
             "rabitq" => Some(Self::RaBitQ),
+            "f16" => Some(Self::F16),
             _ => None,
         }
     }
@@ -4127,6 +4153,7 @@ impl VectorQuantization {
             Self::F32 => "f32",
             Self::I8 => "i8",
             Self::RaBitQ => "rabitq",
+            Self::F16 => "f16",
         }
     }
 }
@@ -5039,6 +5066,13 @@ pub struct ManifestEntry {
     /// Omitted on non-time-series segments (0 B); ~34 B/seg when populated.
     #[serde(default, rename = "tb", skip_serializing_if = "Option::is_none")]
     pub time_bounds: Option<[i64; 2]>,
+    /// `true` when the segment was written with the v9 blocked dictionary +
+    /// `inverted.prefix` sidecar (`Footer::inverted_prefix_index`). Omitted
+    /// when `false` (0 B on legacy manifests). Lets cold query hydration fetch
+    /// `inverted.prefix` (~12 KiB) instead of whole `inverted.idx` (~30 MiB)
+    /// in Round 1 without an extra footer round trip.
+    #[serde(default, rename = "ipx", skip_serializing_if = "std::ops::Not::not")]
+    pub inverted_prefix_index: bool,
 }
 
 impl ManifestEntry {
@@ -5047,6 +5081,7 @@ impl ManifestEntry {
             segment_id,
             doc_count,
             time_bounds: None,
+            inverted_prefix_index: false,
         }
     }
 
@@ -5063,6 +5098,7 @@ impl ManifestEntry {
             segment_id: footer.segment_id.clone(),
             doc_count: footer.doc_count,
             time_bounds,
+            inverted_prefix_index: footer.inverted_prefix_index,
         }
     }
 }
@@ -8139,6 +8175,7 @@ mod tests {
             doc_vectors: false,
             posting_blobs_raw: false,
             posting_blob_shards: None,
+            inverted_prefix_index: false,
             filter_columns: None,
             analysis: None,
             field_index: None,
@@ -8159,6 +8196,7 @@ mod tests {
                     segment_id: SegmentId(id.to_string()),
                     doc_count: 1_000,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 })
                 .collect(),
             segment_footers: Default::default(),

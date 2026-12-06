@@ -55,33 +55,48 @@ pub(crate) async fn is_writable(conn: &mut PgConnection) -> Result<bool, sqlx::E
     .await
 }
 
+async fn init_writer_connection(
+    conn: &mut PgConnection,
+    apply_sql: String,
+) -> Result<(), sqlx::Error> {
+    if !is_writable(conn).await? {
+        return Err(sqlx::Error::Protocol(
+            "Postgres endpoint is read-only".into(),
+        ));
+    }
+    sqlx::Executor::execute(conn, apply_sql.as_str()).await?;
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn writer_pool_options() -> PgPoolOptions {
+    writer_pool_options_with_timeouts(crate::pg_pool::PgSessionTimeouts::default())
+}
+
+pub(crate) fn writer_pool_options_with_timeouts(
+    timeouts: crate::pg_pool::PgSessionTimeouts,
+) -> PgPoolOptions {
+    let apply_sql = timeouts.apply_sql();
     PgPoolOptions::new()
         .test_before_acquire(false)
         .before_acquire(|conn, _| Box::pin(is_writable(conn)))
-        .after_connect(|conn, _| {
-            Box::pin(async move {
-                if is_writable(conn).await? {
-                    Ok(())
-                } else {
-                    Err(sqlx::Error::Protocol(
-                        "Postgres endpoint is read-only".into(),
-                    ))
-                }
-            })
-        })
+        .after_connect(move |conn, _| Box::pin(init_writer_connection(conn, apply_sql.clone())))
+}
+
+fn transient_pg_sqlstate(code: &str) -> bool {
+    code.starts_with("08")
+        || matches!(
+            code,
+            "57P01" | "57P02" | "57P03" | "25006" | "40001" | "40P01"
+        )
 }
 
 fn transient_pg_error(error: &sqlx::Error) -> bool {
     match error {
         sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
-        sqlx::Error::Database(error) => error.code().is_some_and(|code| {
-            code.starts_with("08")
-                || matches!(
-                    code.as_ref(),
-                    "57P01" | "57P02" | "57P03" | "25006" | "40001" | "40P01"
-                )
-        }),
+        sqlx::Error::Database(error) => error
+            .code()
+            .is_some_and(|code| transient_pg_sqlstate(code.as_ref())),
         _ => false,
     }
 }
@@ -123,6 +138,7 @@ fn decode_manifest(version: u64, segments_json: &str) -> Option<Manifest> {
                 segment_id: SegmentId(e.segment_id.clone()),
                 doc_count: e.doc_count,
                 time_bounds: None,
+                inverted_prefix_index: false,
             })
             .collect(),
         segment_footers: Default::default(),
@@ -271,9 +287,12 @@ async fn migrate_once(
     const FAILED: &str = "migration failed";
     let mut tx = pool.begin().await.map_err(|e| (e, FAILED))?;
     // Bounds the advisory lock below and every DDL lock after it, for this
-    // transaction only (`SET LOCAL`); 0 disables the bound.
-    sqlx::query(&format!(
-        "SET LOCAL lock_timeout = {}",
+    // transaction only (`SET LOCAL`); 0 disables the bound. Lift the session's
+    // `statement_timeout` locally so a migration waiting on a lock is governed
+    // by `KOSHA_PG_MIGRATION_LOCK_TIMEOUT_SECS` (SQLSTATE 55P03) instead of
+    // being cut short by a shorter `KOSHA_PG_STATEMENT_TIMEOUT_MS` (57014).
+    sqlx::raw_sql(&format!(
+        "SET LOCAL lock_timeout = {}; SET LOCAL statement_timeout = 0",
         lock_timeout.as_millis()
     ))
     .execute(&mut *tx)
@@ -1589,6 +1608,196 @@ mod retry_tests {
                 .await
                 .unwrap();
             assert_ne!(pid, new_pid);
+        });
+    }
+
+    #[test]
+    fn timeout_sqlstates_are_not_retried_as_transient() {
+        // statement_timeout (57014), lock_timeout (55P03), and
+        // idle_in_transaction_session_timeout (25P03) must surface immediately
+        // instead of multiplying latency through retry_pg.
+        for code in ["57014", "55P03", "25P03"] {
+            assert!(!transient_pg_sqlstate(code), "{code}");
+        }
+        for code in ["08006", "57P01", "57P03", "25006", "40001", "40P01"] {
+            assert!(transient_pg_sqlstate(code), "{code}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
+    fn pool_connections_enforce_statement_lock_and_idle_in_transaction_timeouts() {
+        let url =
+            std::env::var("KOSHA_TEST_DATABASE_URL").expect("set a dedicated test database URL");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let timeouts = crate::pg_pool::PgSessionTimeouts {
+                statement_timeout: Duration::from_millis(200),
+                lock_timeout: Duration::from_millis(150),
+                idle_in_transaction_session_timeout: Duration::from_millis(250),
+            };
+            let pool = writer_pool_options_with_timeouts(timeouts)
+                .max_connections(2)
+                .connect(&url)
+                .await
+                .unwrap();
+
+            // 1. Settings are active on newly connected sessions.
+            let (stmt, lock, idle): (String, String, String) = sqlx::query_as(
+                "SELECT current_setting('statement_timeout'), \
+                        current_setting('lock_timeout'), \
+                        current_setting('idle_in_transaction_session_timeout')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(stmt, "200ms");
+            assert_eq!(lock, "150ms");
+            assert_eq!(idle, "250ms");
+
+            // 2. statement_timeout cancels slow queries (SQLSTATE 57014).
+            let started = std::time::Instant::now();
+            let err = sqlx::query("SELECT pg_sleep(5)")
+                .execute(&pool)
+                .await
+                .expect_err("pg_sleep(5) must hit statement_timeout");
+            assert_eq!(
+                err.as_database_error().and_then(|d| d.code()).as_deref(),
+                Some("57014"),
+                "expected query_canceled (57014), got: {err}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "statement_timeout took {:?}",
+                started.elapsed()
+            );
+
+            // 3. lock_timeout fails fast on lock contention (SQLSTATE 55P03).
+            let holder_pool =
+                writer_pool_options_with_timeouts(crate::pg_pool::PgSessionTimeouts {
+                    statement_timeout: Duration::ZERO,
+                    lock_timeout: Duration::ZERO,
+                    idle_in_transaction_session_timeout: Duration::ZERO,
+                })
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap();
+            let mut holder_tx = holder_pool.begin().await.unwrap();
+            let lock_key: i64 = i64::from_be_bytes(*b"kosha_to");
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(lock_key)
+                .execute(&mut *holder_tx)
+                .await
+                .unwrap();
+
+            let started = std::time::Instant::now();
+            let err = sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(lock_key)
+                .execute(&pool)
+                .await
+                .expect_err("advisory lock wait must hit lock_timeout");
+            assert!(is_lock_timeout(&err), "expected 55P03, got: {err}");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "lock_timeout took {:?}",
+                started.elapsed()
+            );
+            holder_tx.rollback().await.unwrap();
+
+            // 4. idle_in_transaction_session_timeout terminates abandoned
+            // transactions and the pool recovers on the next query.
+            let mut idle_tx = pool.begin().await.unwrap();
+            let _: (i32,) = sqlx::query_as("SELECT 1")
+                .fetch_one(&mut *idle_tx)
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let err = sqlx::query("SELECT 1")
+                .execute(&mut *idle_tx)
+                .await
+                .expect_err("idle transaction must have been terminated by Postgres");
+            if let Some(code) = err.as_database_error().and_then(|d| d.code()) {
+                assert_eq!(code.as_ref(), "25P03", "unexpected db error: {err}");
+            }
+            drop(idle_tx);
+
+            let (ok,): (i32,) = sqlx::query_as("SELECT 1").fetch_one(&pool).await.unwrap();
+            assert_eq!(ok, 1);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a disposable KOSHA_TEST_DATABASE_URL"]
+    fn migration_lock_timeout_is_not_preempted_by_shorter_statement_timeout() {
+        let url =
+            std::env::var("KOSHA_TEST_DATABASE_URL").expect("set a dedicated test database URL");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Session statement_timeout (100 ms) is shorter than the migration's
+            // lock_timeout (400 ms); migrate_once must still fail with 55P03
+            // after ~400 ms rather than 57014 after 100 ms.
+            let pool = writer_pool_options_with_timeouts(crate::pg_pool::PgSessionTimeouts {
+                statement_timeout: Duration::from_millis(100),
+                lock_timeout: Duration::from_millis(50),
+                idle_in_transaction_session_timeout: Duration::from_secs(30),
+            })
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+
+            let holder_pool =
+                writer_pool_options_with_timeouts(crate::pg_pool::PgSessionTimeouts {
+                    statement_timeout: Duration::ZERO,
+                    lock_timeout: Duration::ZERO,
+                    idle_in_transaction_session_timeout: Duration::ZERO,
+                })
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap();
+            let mut stale = holder_pool.begin().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(MIGRATION_LOCK_KEY)
+                .execute(&mut *stale)
+                .await
+                .unwrap();
+
+            let started = std::time::Instant::now();
+            let (e, _) = migrate_once(&pool, Duration::from_millis(400))
+                .await
+                .expect_err("the lock is held");
+            assert!(is_lock_timeout(&e), "expected 55P03, got: {e}");
+            assert!(
+                started.elapsed() >= Duration::from_millis(350),
+                "failed too early (preempted by statement_timeout?): {:?}",
+                started.elapsed()
+            );
+
+            stale.rollback().await.unwrap();
+            migrate_once(&pool, Duration::from_millis(400))
+                .await
+                .map_err(|(e, which)| format!("{which}: {e}"))
+                .unwrap();
+
+            // SET LOCAL inside migrate_once must not leak past the transaction.
+            let (stmt, lock): (String, String) = sqlx::query_as(
+                "SELECT current_setting('statement_timeout'), current_setting('lock_timeout')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(stmt, "100ms");
+            assert_eq!(lock, "50ms");
         });
     }
 

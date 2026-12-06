@@ -26,6 +26,40 @@ S3_STANDARD_USD_PER_GB_MONTH = 0.023
 GP3_EBS_USD_PER_GB_MONTH = 0.08
 BYTES_PER_GB = 1024**3
 
+# Official OpenSearch Benchmark http_logs corpus (1998 World Cup web logs,
+# ~247.25M events total across 7 chronologically ordered weekly chunks).
+HTTP_LOGS_CORPUS_BASE_URL = "https://dbyiw3u3rf9yr.cloudfront.net/corpora/http_logs"
+HTTP_LOGS_CORPUS_FILES = (
+    ("documents-181998.json.bz2", 2_708_746, 13_843_641),
+    ("documents-191998.json.bz2", 9_697_882, 49_546_887),
+    ("documents-201998.json.bz2", 13_053_463, 65_759_419),
+    ("documents-211998.json.bz2", 17_647_279, 88_445_049),
+    ("documents-221998.json.bz2", 10_716_760, 54_274_027),
+    ("documents-231998.json.bz2", 11_961_342, 61_043_842),
+    ("documents-241998.json.bz2", 181_463_624, 907_295_259),
+)
+
+# Named real-corpus slices spanning >= 10 days so 15m / 24h / 7d windows are all
+# strict subsets of the retained history.
+HTTP_LOGS_CORPUS_PRESETS: dict[str, tuple[str, ...]] = {
+    # 12.41M events across 10.0 days (weeks 18-19)
+    "real_12m": tuple(f[0] for f in HTTP_LOGS_CORPUS_FILES[:2]),
+    # 25.46M events across 17.0 days (weeks 18-20)
+    "real_25m": tuple(f[0] for f in HTTP_LOGS_CORPUS_FILES[:3]),
+    # 53.82M events across 31.0 days (weeks 18-22)
+    "real_54m": tuple(f[0] for f in HTTP_LOGS_CORPUS_FILES[:5]),
+    # 65.79M events across 38.0 days (weeks 18-23)
+    "real_66m": tuple(f[0] for f in HTTP_LOGS_CORPUS_FILES[:6]),
+    # 247.25M events across 87 days (full OpenSearch Benchmark http_logs corpus)
+    "real_full": tuple(f[0] for f in HTTP_LOGS_CORPUS_FILES),
+}
+
+# char::is_ascii_punctuation edge trim matching Kosha's standard@1 analyzer
+# (same custom Lucene analyzer proven in scripts/bench/bm25_scale/lucene_compare.py).
+_EDGE = r"[\u0021-\u002F\u003A-\u0040\u005B-\u0060\u007B-\u007E]"
+EDGE_PUNCT_PATTERN = f"^{_EDGE}+|{_EDGE}+$"
+KOSHA_STANDARD_ANALYZER = "kosha_standard"
+
 # Realistic web-server request templates modeled after OpenSearch Benchmark http_logs.
 _METHODS = ("GET", "GET", "GET", "GET", "POST", "HEAD", "PUT")
 _PATHS = (
@@ -43,7 +77,6 @@ _PATHS = (
     "/robots.txt",
 )
 _STATUSES = (200, 200, 200, 200, 200, 200, 304, 302, 404, 403, 500, 502)
-_QUERY_TERMS = ("images", "english", "french", "checkout", "search")
 
 
 def format_iso_utc(epoch_ms: int) -> str:
@@ -146,9 +179,14 @@ def generate_synthetic_events(
         }
 
 
-def iter_corpus_files(corpus_dir: Path, max_docs: int | None = None) -> Iterator[dict]:
-    """Stream OpenSearch Benchmark http_logs files (.json, .ndjson, .bz2, .gz) from a directory."""
-    files = sorted(
+def list_corpus_files(corpus_dir: Path) -> list[Path]:
+    """Return chronologically sorted http_logs corpus files in `corpus_dir`.
+
+    If both decompressed `.ndjson`/`.json` and compressed `.bz2`/`.gz` versions
+    of the same base filename exist, prefer the decompressed file so workers
+    don't pay single-threaded decompression overhead during timed ingest.
+    """
+    all_files = sorted(
         p
         for p in corpus_dir.iterdir()
         if p.is_file()
@@ -161,9 +199,32 @@ def iter_corpus_files(corpus_dir: Path, max_docs: int | None = None) -> Iterator
             or p.name.endswith(".ndjson.gz")
         )
     )
-    if not files:
+    if not all_files:
         raise FileNotFoundError(f"no http_logs corpus files found in {corpus_dir}")
 
+    plain_bases = {
+        p.name.removesuffix(".ndjson").removesuffix(".json")
+        for p in all_files
+        if p.name.endswith((".json", ".ndjson"))
+    }
+    selected: list[Path] = []
+    for p in all_files:
+        if p.name.endswith((".bz2", ".gz")):
+            base = (
+                p.name.removesuffix(".bz2")
+                .removesuffix(".gz")
+                .removesuffix(".ndjson")
+                .removesuffix(".json")
+            )
+            if base in plain_bases:
+                continue
+        selected.append(p)
+    return selected
+
+
+def iter_corpus_raw_lines(corpus_dir: Path, max_docs: int | None = None) -> Iterator[tuple[int, str]]:
+    """Stream `(seq, raw_json_line)` pairs from http_logs corpus files."""
+    files = list_corpus_files(corpus_dir)
     seq = 0
     for path in files:
         if path.name.endswith(".bz2"):
@@ -177,11 +238,17 @@ def iter_corpus_files(corpus_dir: Path, max_docs: int | None = None) -> Iterator
                 line = line.strip()
                 if not line:
                     continue
-                rec = json.loads(line)
-                yield normalize_http_log_record(rec, seq)
+                yield seq, line
                 seq += 1
-                if max_docs is not None and seq >= max_docs:
+                if max_docs is not None and max_docs > 0 and seq >= max_docs:
                     return
+
+
+def iter_corpus_files(corpus_dir: Path, max_docs: int | None = None) -> Iterator[dict]:
+    """Stream OpenSearch Benchmark http_logs files (.json, .ndjson, .bz2, .gz) from a directory."""
+    for seq, line in iter_corpus_raw_lines(corpus_dir, max_docs=max_docs):
+        rec = json.loads(line)
+        yield normalize_http_log_record(rec, seq)
 
 
 def kosha_namespace_schema() -> dict:
@@ -199,12 +266,35 @@ def kosha_namespace_schema() -> dict:
 
 
 def lucene_index_body(shards: int = 8, replicas: int = 0, refresh_interval: str = "1s") -> dict:
-    """OpenSearch / Elasticsearch index definition matching kosha_namespace_schema()."""
+    """OpenSearch / Elasticsearch index definition matching kosha_namespace_schema().
+
+    Uses the `kosha_standard` custom analyzer on `request` (matching
+    scripts/bench/bm25_scale/lucene_compare.py) so Kosha's standard@1 analyzer
+    and Lucene produce identical tokens and exact hit-count parity (#83) on real
+    URL paths across all 247M http_logs events.
+    """
     return {
         "settings": {
             "number_of_shards": shards,
             "number_of_replicas": replicas,
             "refresh_interval": refresh_interval,
+            "analysis": {
+                "filter": {
+                    "strip_edge_punct": {
+                        "type": "pattern_replace",
+                        "pattern": EDGE_PUNCT_PATTERN,
+                        "replacement": "",
+                    },
+                    "drop_empty": {"type": "length", "min": 1},
+                },
+                "analyzer": {
+                    KOSHA_STANDARD_ANALYZER: {
+                        "type": "custom",
+                        "tokenizer": "whitespace",
+                        "filter": ["lowercase", "strip_edge_punct", "drop_empty"],
+                    }
+                },
+            },
         },
         "mappings": {
             "properties": {
@@ -212,6 +302,7 @@ def lucene_index_body(shards: int = 8, replicas: int = 0, refresh_interval: str 
                 "clientip": {"type": "keyword"},
                 "request": {
                     "type": "text",
+                    "analyzer": KOSHA_STANDARD_ANALYZER,
                     "fields": {"keyword": {"type": "keyword", "ignore_above": 256}},
                 },
                 "status": {"type": "integer"},
@@ -237,11 +328,22 @@ def to_kosha_document(event: dict) -> dict:
     }
 
 
-def to_lucene_bulk_ndjson(events: list[dict], index: str) -> str:
-    """Convert normalized events to OpenSearch / Elasticsearch _bulk NDJSON."""
+def to_lucene_bulk_ndjson(
+    events: list[dict], index: str, *, include_id: bool = False
+) -> str:
+    """Convert normalized events to OpenSearch / Elasticsearch _bulk NDJSON.
+
+    By default (`include_id=False`), omits `_id` during log ingest to match
+    OpenSearch Benchmark's http_logs track (auto-generated IDs avoid per-doc
+    `_id` lookup overhead in Lucene). Probe writes pass `include_id=True`.
+    """
     lines: list[str] = []
+    auto_action = json.dumps({"index": {"_index": index}})
     for ev in events:
-        lines.append(json.dumps({"index": {"_index": index, "_id": ev["id"]}}))
+        if include_id:
+            lines.append(json.dumps({"index": {"_index": index, "_id": ev["id"]}}))
+        else:
+            lines.append(auto_action)
         lines.append(
             json.dumps(
                 {
@@ -400,8 +502,8 @@ def dashboard_queries(anchor_epoch_ms: int) -> list[dict]:
 
     # 4. Full-text match on request within a 24h time window
     # Uses a whitespace-delimited alphabetic token ("post") present in both
-    # real OpenSearch Benchmark http_logs and the synthetic generator so Kosha's
-    # standard analyzer and Lucene's standard analyzer produce identical hits.
+    # real OpenSearch Benchmark http_logs and the synthetic generator, with
+    # `kosha_standard` configured on Lucene for bit-identical tokenization.
     queries.append(
         {
             "name": "request_text_search_24h",
@@ -433,37 +535,65 @@ def dashboard_queries(anchor_epoch_ms: int) -> list[dict]:
 
 
 def check_hit_parity(reports_by_engine: dict[str, dict]) -> list[str]:
-    """Validate #83 rules across engines: every query has hits > 0 and matching total_hits."""
+    """Validate #83 rules across engines on both cold and warm phases:
+    every query has hits > 0, errors == 0, and matching total_hits across engines.
+    """
     errors: list[str] = []
     if not reports_by_engine:
         return ["no engine reports provided"]
 
-    # First check every individual report has hits > 0 on every query.
-    query_names: set[str] = set()
-    for engine, report in reports_by_engine.items():
-        qmap = report.get("queries", {})
-        if not qmap:
-            errors.append(f"{engine}: no query results recorded")
-            continue
-        query_names.update(qmap.keys())
-        for qname, qres in qmap.items():
-            total = qres.get("total_hits", 0)
-            if not isinstance(total, int) or total <= 0:
-                errors.append(f"{engine}/{qname}: silent zero hits (total_hits={total!r})")
-            if qres.get("errors", 0) > 0:
-                errors.append(f"{engine}/{qname}: {qres['errors']} request error(s)")
+    def _phase_map(report: dict, phase: str) -> dict:
+        if phase == "warm":
+            return report.get("queries_warm") or report.get("queries") or {}
+        return report.get("queries_cold") or {}
 
-    # Cross-engine total_hits parity.
+    # Determine which phases are present across reports.
+    phases = ["warm"]
+    if any(r.get("queries_cold") for r in reports_by_engine.values()):
+        phases.insert(0, "cold")
+
     engines = sorted(reports_by_engine.keys())
-    if len(engines) >= 2:
-        for qname in sorted(query_names):
-            observed = {
-                eng: reports_by_engine[eng].get("queries", {}).get(qname, {}).get("total_hits")
-                for eng in engines
-            }
-            unique_vals = set(observed.values())
-            if len(unique_vals) != 1:
-                errors.append(f"parity mismatch on {qname}: {observed}")
+    for phase in phases:
+        query_names: set[str] = set()
+        for engine, report in reports_by_engine.items():
+            qmap = _phase_map(report, phase)
+            if not qmap:
+                errors.append(f"{engine}/{phase}: no query results recorded")
+                continue
+            query_names.update(qmap.keys())
+            for qname, qres in qmap.items():
+                total = qres.get("total_hits", 0)
+                if not isinstance(total, int) or total <= 0:
+                    errors.append(
+                        f"{engine}/{phase}/{qname}: silent zero hits (total_hits={total!r})"
+                    )
+                if qres.get("errors", 0) > 0:
+                    errors.append(f"{engine}/{phase}/{qname}: {qres['errors']} request error(s)")
+
+        # Cross-engine total_hits parity for this phase.
+        if len(engines) >= 2:
+            for qname in sorted(query_names):
+                observed = {
+                    eng: _phase_map(reports_by_engine[eng], phase)
+                    .get(qname, {})
+                    .get("total_hits")
+                    for eng in engines
+                }
+                if len(set(observed.values())) != 1:
+                    errors.append(f"parity mismatch on {phase}/{qname}: {observed}")
+
+    # Also verify each engine's cold and warm hit counts agree with each other.
+    if "cold" in phases:
+        for engine, report in reports_by_engine.items():
+            cold_m = _phase_map(report, "cold")
+            warm_m = _phase_map(report, "warm")
+            for qname in sorted(set(cold_m) & set(warm_m)):
+                ch = cold_m[qname].get("total_hits")
+                wh = warm_m[qname].get("total_hits")
+                if ch != wh:
+                    errors.append(
+                        f"{engine}/{qname}: cold vs warm total_hits mismatch ({ch} vs {wh})"
+                    )
 
     return errors
 
@@ -480,43 +610,85 @@ def format_markdown_report(reports: list[dict]) -> str:
     lines = [
         "### http_logs Log-Analytics Benchmark Summary",
         "",
-        "| Engine | Events/sec | Batch p50 / p99 (ms) | Searchable p50 / p99 (ms) | Stored MB | Est. $/GB-mo (list) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: |",
+        "| Engine | Docs | Events/sec | Batch p50 / p99 (ms) | Writer CPU avg/max (%) | Writer RSS max (MiB) | Searchable p50 / p99 (ms) | Stored MiB | Est. $/mo | Rate ($/GB-mo) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in reports:
         ing = r.get("ingest", {})
         vis = r.get("time_to_searchable", {})
         st = r.get("storage", {})
-        mb = (st.get("bytes") or 0) / (1024 * 1024)
+        mib = (st.get("bytes") or 0) / (1024 * 1024)
         rate = S3_STANDARD_USD_PER_GB_MONTH if r["engine"] == "kosha" else GP3_EBS_USD_PER_GB_MONTH
+        cpu_avg = ing.get("writer_cpu_pct_mean")
+        cpu_max = ing.get("writer_cpu_pct_max")
+        if cpu_avg is not None and cpu_max is not None:
+            cpu_str = f"{cpu_avg:.0f} / {cpu_max:.0f}"
+        elif cpu_max is not None:
+            cpu_str = f"— / {cpu_max:.0f}"
+        else:
+            cpu_str = "—"
+        rss = ing.get("writer_rss_bytes_max") or ing.get("writer_hwm_bytes")
+        rss_str = f"{rss / (1024 * 1024):,.1f}" if rss else "—"
+        est_mo = st.get("est_monthly_usd")
+        est_mo_str = f"${est_mo:.4f}" if isinstance(est_mo, (int, float)) else "—"
         lines.append(
-            f"| {r['engine']} | {ing.get('events_per_sec', 0):,.0f} | "
+            f"| {r['engine']} | {ing.get('docs', 0):,} | {ing.get('events_per_sec', 0):,.0f} | "
             f"{ing.get('batch_p50_ms', 0):.1f} / {ing.get('batch_p99_ms', 0):.1f} | "
+            f"{cpu_str} | {rss_str} | "
             f"{vis.get('p50_ms', 0):.1f} / {vis.get('p99_ms', 0):.1f} | "
-            f"{mb:,.1f} | ${rate:.3f} |"
+            f"{mib:,.1f} | {est_mo_str} | ${rate:.3f} |"
         )
 
     lines += [
         "",
-        "| Engine | Phase | Query | p50 (ms) | p90 (ms) | p99 (ms) | total_hits |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: |",
+        "| Engine | Phase | Query | p50 (ms) | p90 (ms) | p99 (ms) | total_hits | Extra |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
     ]
     slow_rank: list[tuple[float, str, str, str]] = []
     for r in reports:
         for phase in ("cold", "warm"):
             qmap = r.get(f"queries_{phase}") or (r.get("queries") if phase == "warm" else {})
             for qname, qres in sorted((qmap or {}).items()):
+                extra_parts = []
+                tm = qres.get("server_timings") or {}
+                if tm.get("segments_pruned_max") is not None:
+                    extra_parts.append(f"pruned={tm['segments_pruned_max']}")
+                if tm.get("s3_bytes_mean"):
+                    extra_parts.append(f"s3={tm['s3_bytes_mean'] / (1024 * 1024):.2f}MiB")
+                if tm.get("s3_rounds_mean"):
+                    extra_parts.append(f"rounds={tm['s3_rounds_mean']:.1f}")
+                if tm.get("hydrate_p50_ms"):
+                    extra_parts.append(f"hyd={tm['hydrate_p50_ms']:.1f}ms")
+                if tm.get("score_p50_ms"):
+                    extra_parts.append(f"score={tm['score_p50_ms']:.1f}ms")
+                extra = ", ".join(extra_parts)
                 lines.append(
                     f"| {r['engine']} | {phase} | `{qname}` | "
                     f"{qres.get('p50_ms', 0):.2f} | {qres.get('p90_ms', 0):.2f} | "
-                    f"{qres.get('p99_ms', 0):.2f} | {qres.get('total_hits', 0):,} |"
+                    f"{qres.get('p99_ms', 0):.2f} | {qres.get('total_hits', 0):,} | {extra} |"
                 )
                 slow_rank.append((float(qres.get("p99_ms", 0.0)), r["engine"], phase, qname))
 
     if slow_rank:
         slow_rank.sort(reverse=True)
         lines += ["", "#### Slowest queries (ranked by p99)", ""]
-        for p99, eng, phase, qname in slow_rank[:10]:
+        for p99, eng, phase, qname in slow_rank[:12]:
             lines.append(f"1. **{eng}** ({phase}) `{qname}` — p99 **{p99:.2f} ms**")
 
     return "\n".join(lines) + "\n"
+
+
+if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) >= 3 and sys.argv[1] == "report":
+        loaded = [json.loads(Path(p).read_text()) for p in sys.argv[2:]]
+        print(format_markdown_report(loaded))
+        errs = check_hit_parity({r["engine"]: r for r in loaded})
+        if errs:
+            print("PARITY ERRORS:", file=sys.stderr)
+            for e in errs:
+                print(f"  - {e}", file=sys.stderr)
+            raise SystemExit(1)
+        raise SystemExit(0)
+    raise SystemExit("usage: http_logs_spec.py report <report1.json> [report2.json ...]")

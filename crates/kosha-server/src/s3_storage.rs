@@ -5667,6 +5667,7 @@ mod error_path_tests {
                 segment_id: SegmentId("keep".into()),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),

@@ -280,7 +280,7 @@ fn raw_whole_shard_terms_are_positioned_reads() {
         _ => panic!("split"),
     };
     let blob = split.open_posting_blob(0).unwrap();
-    assert!(matches!(blob, BlobSource::File(_)));
+    assert!(matches!(blob, BlobSource::File { .. }));
     assert!(blob
         .term_bytes(span.start as usize, span.len as usize)
         .is_some());

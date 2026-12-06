@@ -1171,9 +1171,20 @@ pub fn approx_segment_bytes(seg_dir: &std::path::Path, load_vectors: bool) -> u6
             .unwrap_or(0)
     };
 
-    // Always resident: the parsed footer and the inverted index's TOC.
+    // Always resident: the parsed footer and the inverted index's resident TOC
+    // (the tiny sparse prefix index for v9 blocked segments, or the full
+    // `inverted.idx` for legacy monolithic segments).
+    let inverted_prefix = size(kosha_segment::INVERTED_PREFIX_FILE);
+    let inverted_bytes = if inverted_prefix > 0 {
+        inverted_prefix
+    } else if kosha_segment::is_blocked_inverted_local(seg_dir) {
+        kosha_segment::blocked_inverted_prefix_bytes(seg_dir)
+            .unwrap_or_else(|| size("inverted.idx"))
+    } else {
+        size("inverted.idx")
+    };
     let mut total = size("footer.json")
-        .saturating_add(size("inverted.idx"))
+        .saturating_add(inverted_bytes)
         .saturating_add(kosha_segment::tier_metadata_heap_bytes(seg_dir));
 
     // Resident: the offsets index (lazy) or the whole store (legacy eager).
@@ -2428,6 +2439,12 @@ fn score_fuzzy_query(
     let readings =
         analysis.fuzzy_readings(reader.footer().analysis.as_ref(), field_index.is_some());
     let dict = reader.term_dictionary();
+    if !reader.is_tiered() && reader.take_blob_read_failure() {
+        return Err(KoshaError::CorruptSegment(format!(
+            "segment {segment}: dictionary unreadable for fuzzy query \
+             (evicted or corrupt) — retry after rehydration"
+        )));
+    }
     let and = operator == kosha_core::QueryOperator::And;
 
     let mut best = DocScores::default();
@@ -5555,16 +5572,37 @@ impl Searcher {
             .map(|seg| seg.posting_blob_shard_count())
     }
 
+    /// Whether an already-open cached segment uses the v9 blocked dictionary
+    /// + sparse prefix index. `None` on segment-cache miss.
+    pub fn cached_is_blocked_inverted(&self, namespace: &str, segment_id: &str) -> Option<bool> {
+        self.cached_segment(namespace, segment_id)
+            .map(|seg| seg.is_blocked_inverted())
+    }
+
+    /// Dictionary block byte ranges in `inverted.idx` covering `terms` from an
+    /// already-open cached segment's sparse prefix index (zero disk I/O).
+    /// `None` on segment-cache miss; `Some(None)` if cached and non-blocked.
+    pub fn cached_dict_block_spans(
+        &self,
+        namespace: &str,
+        segment_id: &str,
+        terms: &[String],
+    ) -> Option<Option<Vec<kosha_segment::DictBlockSpan>>> {
+        self.cached_segment(namespace, segment_id)
+            .map(|seg| seg.dict_block_spans(terms))
+    }
+
     /// TOC posting spans for `terms` from an already-open cached segment,
     /// avoiding reading and zstd-decompressing `inverted.idx` on every new
     /// query term. `None` on segment-cache miss; `Some(None)` if cached and
-    /// non-split.
+    /// non-split; `Some(Some(Err(..)))` if a blocked segment's covering
+    /// dictionary block is not local yet.
     pub fn cached_posting_term_spans(
         &self,
         namespace: &str,
         segment_id: &str,
         terms: &[String],
-    ) -> Option<Option<Vec<kosha_segment::TermSpan>>> {
+    ) -> Option<Option<Result<Vec<kosha_segment::TermSpan>, KoshaError>>> {
         self.cached_segment(namespace, segment_id)
             .map(|seg| seg.posting_term_spans(terms))
     }
@@ -7000,6 +7038,9 @@ impl Searcher {
                             fetched += 1;
                         }
                     }
+                    if reader.has_blob_read_failure() {
+                        return unknown();
+                    }
                     (out, fetched < present)
                 })
                 .collect();
@@ -7307,6 +7348,13 @@ impl Searcher {
         let is_wildcard_mode = query.wildcard.is_some();
         let effective_terms = if let Some(ref wc) = query.wildcard {
             let all_terms: Vec<&str> = reader.all_terms();
+            if !reader.is_tiered() && reader.take_blob_read_failure() {
+                return Err(KoshaError::CorruptSegment(format!(
+                    "segment {}: dictionary unreadable for wildcard query \
+                     (evicted or corrupt) — retry after rehydration",
+                    entry.segment_id.0
+                )));
+            }
             wildcard_terms(&all_terms, &wc.pattern, wc.case_insensitive)
         } else if !query_terms.is_empty() {
             query_terms.to_vec()
@@ -7338,6 +7386,13 @@ impl Searcher {
             && effective_terms
                 .iter()
                 .any(|term| !reader.contains_term(term));
+        if !reader.is_tiered() && reader.take_blob_read_failure() {
+            return Err(KoshaError::CorruptSegment(format!(
+                "segment {}: dictionary block unreadable \
+                 (evicted or corrupt) — retry after rehydration",
+                entry.segment_id.0
+            )));
+        }
         // A multi-field query (#249) on a segment with per-field indexes.
         // A segment without them (written before #249) takes the paths
         // below and answers from its combined index instead.
@@ -8568,6 +8623,13 @@ impl Searcher {
                     };
                     let missing = operator == kosha_core::QueryOperator::And
                         && reading.terms.iter().any(|term| !reader.contains_term(term));
+                    if !reader.is_tiered() && reader.take_blob_read_failure() {
+                        return Err(KoshaError::CorruptSegment(format!(
+                            "segment {}: dictionary block unreadable \
+                             (evicted or corrupt) — retry after rehydration",
+                            entry.segment_id.0
+                        )));
+                    }
                     if missing || (bm25_terms.is_empty() && phrase.is_none()) {
                         continue;
                     }
@@ -14942,6 +15004,7 @@ mod tests {
                 segment_id: id,
                 doc_count: footer.doc_count,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -14979,6 +15042,7 @@ mod tests {
                 segment_id: id,
                 doc_count: footer.doc_count,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -15276,6 +15340,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 600,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -15384,6 +15449,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 600,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -15506,6 +15572,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -15603,6 +15670,7 @@ mod tests {
                     segment_id: SegmentId(format!("s{}", i + 1)),
                     doc_count: 8,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -15852,6 +15920,7 @@ mod tests {
                 segment_id: SegmentId(seg),
                 doc_count: per_seg as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         (
@@ -16063,6 +16132,7 @@ mod tests {
                 segment_id,
                 doc_count: footer.doc_count,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let query = serde_json::from_value(serde_json::json!({
@@ -16110,6 +16180,7 @@ mod tests {
                 segment_id,
                 doc_count: 24,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let mut query = mk_query("", 10);
@@ -16462,6 +16533,7 @@ mod tests {
                 segment_id: SegmentId(seg),
                 doc_count: 40,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let manifest = Manifest {
@@ -16631,6 +16703,7 @@ mod tests {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let manifest = Manifest {
@@ -17423,6 +17496,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -17480,11 +17554,13 @@ mod tests {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
             ],
             segment_footers: Default::default(),
@@ -17561,6 +17637,7 @@ mod tests {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let manifest = Manifest {
@@ -17659,11 +17736,13 @@ mod tests {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
             ],
             segment_footers: Default::default(),
@@ -17750,6 +17829,7 @@ mod tests {
                 segment_id: SegmentId(seg.into()),
                 doc_count: count,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         (
@@ -18247,6 +18327,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18308,6 +18389,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18529,11 +18611,13 @@ mod tests {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
             ],
             segment_footers: Default::default(),
@@ -18663,6 +18747,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             ..Default::default()
         };
@@ -18673,10 +18758,9 @@ mod tests {
             let searcher = Searcher::new(dir.clone());
             assert_eq!(searcher.cached_is_split_inverted(&ns.0, "s1"), None);
             assert_eq!(searcher.cached_posting_blob_shard_count(&ns.0, "s1"), None);
-            assert_eq!(
-                searcher.cached_posting_term_spans(&ns.0, "s1", &terms),
-                None
-            );
+            assert!(searcher
+                .cached_posting_term_spans(&ns.0, "s1", &terms)
+                .is_none());
 
             searcher
                 .warm_segments(&ns, &manifest, load_vectors)
@@ -18688,10 +18772,168 @@ mod tests {
                 Some(kosha_segment::posting_blob_shard_count(&seg_dir))
             );
             assert_eq!(
-                searcher.cached_posting_term_spans(&ns.0, "s1", &terms),
-                Some(Some(expected.clone()))
+                searcher
+                    .cached_posting_term_spans(&ns.0, "s1", &terms)
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                expected
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blocked_segment_approx_bytes_cache_and_missing_block_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("kosha-test-blocked-query-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("blocked-query".into());
+        let mono_dir = dir.join(&ns.0).join("mono");
+        let blk_dir = dir.join(&ns.0).join("blk");
+
+        let make_docs = || {
+            (0..200usize).map(|i| {
+                (
+                    DocumentId(format!("d{i}")),
+                    vec![Field::text(
+                        "t",
+                        format!(
+                            "alpha_{i:04} beta_{i:04} gamma_{i:04} delta_{i:04} horizon zebra_{i:04}"
+                        ),
+                    )],
+                )
+            })
+        };
+
+        let mut mw = SegmentWriter::new(SegmentId("mono".into()), mono_dir.clone())
+            .with_inverted_prefix_index(false);
+        for (id, fields) in make_docs() {
+            mw.add_document(id, fields);
+        }
+        mw.finalize(Bm25Params::default()).unwrap();
+
+        let mut bw = SegmentWriter::new(SegmentId("blk".into()), blk_dir.clone())
+            .with_inverted_prefix_index(true)
+            .with_dict_block_target_bytes(128);
+        for (id, fields) in make_docs() {
+            bw.add_document(id, fields);
+        }
+        bw.finalize(Bm25Params::default()).unwrap();
+
+        // Blocked segment approx_segment_bytes charges `inverted.prefix` rather
+        // than whole `inverted.idx`, so its live-memory estimate is much smaller.
+        let mono_bytes = approx_segment_bytes(&mono_dir, false);
+        let blk_bytes = approx_segment_bytes(&blk_dir, false);
+        let inv_size = std::fs::metadata(blk_dir.join("inverted.idx"))
+            .unwrap()
+            .len();
+        let prefix_size = std::fs::metadata(blk_dir.join(kosha_segment::INVERTED_PREFIX_FILE))
+            .unwrap()
+            .len();
+        assert!(
+            prefix_size < inv_size,
+            "prefix ({prefix_size}) should be smaller than inverted.idx ({inv_size})"
+        );
+        assert!(
+            blk_bytes < mono_bytes,
+            "blocked approx_segment_bytes ({blk_bytes}) should be less than monolithic ({mono_bytes})"
+        );
+
+        let manifest = Manifest {
+            version: 1,
+            segments: vec![ManifestEntry {
+                segment_id: SegmentId("blk".into()),
+                doc_count: 200,
+                time_bounds: None,
+                inverted_prefix_index: true,
+            }],
+            ..Default::default()
+        };
+        let searcher = Searcher::new(dir.clone());
+        searcher.warm_segments(&ns, &manifest, false).unwrap();
+        assert_eq!(
+            searcher.cached_is_blocked_inverted(&ns.0, "blk"),
+            Some(true)
+        );
+
+        let terms = vec!["horizon".to_string(), "zebra_0199".to_string()];
+        let expected_spans = kosha_segment::inverted_prefix_block_spans(&blk_dir, &terms).unwrap();
+        // Even after removing inverted.idx AND inverted.prefix on disk, cached_dict_block_spans
+        // serves directly from the open SegmentCache without disk I/O.
+        let inv_bytes = std::fs::read(blk_dir.join("inverted.idx")).unwrap();
+        let prefix_bytes =
+            std::fs::read(blk_dir.join(kosha_segment::INVERTED_PREFIX_FILE)).unwrap();
+        std::fs::remove_file(blk_dir.join("inverted.idx")).unwrap();
+        std::fs::remove_file(blk_dir.join(kosha_segment::INVERTED_PREFIX_FILE)).unwrap();
+
+        assert_eq!(
+            searcher
+                .cached_dict_block_spans(&ns.0, "blk", &terms)
+                .unwrap()
+                .unwrap(),
+            expected_spans
+        );
+
+        // Restore inverted.prefix (still NO inverted.idx and NO cached block spans):
+        // AND, OR, wildcard, and fuzzy queries MUST return CorruptSegment rather than
+        // silently returning 0 hits!
+        std::fs::write(
+            blk_dir.join(kosha_segment::INVERTED_PREFIX_FILE),
+            &prefix_bytes,
+        )
+        .unwrap();
+        let fresh_searcher = Searcher::new(dir.clone());
+        let and_q: SearchQuery = serde_json::from_value(
+            serde_json::json!({"query_text": "horizon zebra_0199", "operator": "and"}),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                fresh_searcher.search(&ns, &manifest, &and_q, None),
+                Err(KoshaError::CorruptSegment(_))
+            ),
+            "AND query with missing dict block must error"
+        );
+        let or_q: SearchQuery =
+            serde_json::from_value(serde_json::json!({"query_text": "horizon", "operator": "or"}))
+                .unwrap();
+        assert!(
+            matches!(
+                fresh_searcher.search(&ns, &manifest, &or_q, None),
+                Err(KoshaError::CorruptSegment(_))
+            ),
+            "OR query with missing dict block must error"
+        );
+        let wc_q: SearchQuery = serde_json::from_value(
+            serde_json::json!({"query_text": "", "wildcard": {"field": "t", "pattern": "hor*"}}),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                fresh_searcher.search(&ns, &manifest, &wc_q, None),
+                Err(KoshaError::CorruptSegment(_))
+            ),
+            "wildcard query with missing dict blocks must error"
+        );
+        let fz_q: SearchQuery = serde_json::from_value(
+            serde_json::json!({"query_text": "", "fuzzy": {"value": "horizn"}}),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                fresh_searcher.search(&ns, &manifest, &fz_q, None),
+                Err(KoshaError::CorruptSegment(_))
+            ),
+            "fuzzy query with missing dict blocks must error"
+        );
+
+        // Restore whole inverted.idx: all four queries now succeed with exact hits.
+        std::fs::write(blk_dir.join("inverted.idx"), &inv_bytes).unwrap();
+        let res = fresh_searcher.search(&ns, &manifest, &and_q, None).unwrap();
+        assert_eq!(res.results.len(), 1);
+        assert_eq!(res.results[0].doc_id.0, "d199");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -18719,6 +18961,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18798,6 +19041,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18865,6 +19109,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18963,6 +19208,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 40,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -19100,6 +19346,7 @@ mod tests {
             segment_id: SegmentId("target".into()),
             doc_count: 2,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
 
         // Verify the dilution math holds before trusting the rest of the
@@ -19141,6 +19388,7 @@ mod tests {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
 
@@ -19257,6 +19505,7 @@ mod tests {
                 segment_id: SegmentId(seg),
                 doc_count: 300,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let manifest = Manifest {
@@ -19855,6 +20104,7 @@ mod tests {
                 segment_id: SegmentId(seg),
                 doc_count: 300,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let manifest = Manifest {
@@ -19979,6 +20229,7 @@ mod tests {
                 segment_id: SegmentId(seg),
                 doc_count: 300,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let manifest = Manifest {
@@ -20088,6 +20339,7 @@ mod tests {
             segment_id: SegmentId("target".into()),
             doc_count: 2,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
 
         const DECOYS: usize = 50;
@@ -20105,6 +20357,7 @@ mod tests {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
 
@@ -20206,6 +20459,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20290,6 +20544,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20382,6 +20637,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 40,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20513,6 +20769,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20585,6 +20842,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20676,6 +20934,7 @@ mod tests {
                     segment_id: SegmentId(id.into()),
                     doc_count: 1,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -20832,6 +21091,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 200,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20922,6 +21182,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20980,6 +21241,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21046,6 +21308,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21146,11 +21409,13 @@ mod tests {
                     segment_id: SegmentId("s-match".into()),
                     doc_count: 1,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s-miss".into()),
                     doc_count: 1,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
             ],
             segment_footers: Default::default(),
@@ -21204,6 +21469,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21271,6 +21537,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21331,6 +21598,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21383,6 +21651,7 @@ mod tests {
                 segment_id: id,
                 doc_count: count,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         manifest
@@ -21631,6 +21900,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21770,6 +22040,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 10,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21948,6 +22219,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 50,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22115,6 +22387,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 150,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22228,6 +22501,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 150,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22289,6 +22563,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22436,6 +22711,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22507,6 +22783,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 300,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22698,6 +22975,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22755,6 +23033,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22876,6 +23155,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22971,6 +23251,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 5,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -23117,6 +23398,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -23195,6 +23477,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -23256,6 +23539,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -23331,16 +23615,19 @@ mod tests {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s3".into()),
                     doc_count: 1,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 },
             ],
             segment_footers: Default::default(),
@@ -23444,6 +23731,7 @@ mod tests {
                 segment_id: SegmentId(seg_name),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let manifest = Manifest {
@@ -23541,6 +23829,7 @@ mod tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -23627,6 +23916,7 @@ mod columnar_filter_tests {
                 segment_id: id,
                 doc_count: 300,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         Manifest {
@@ -23821,6 +24111,7 @@ mod columnar_eval_differential_tests {
                 segment_id: id,
                 doc_count: DOCS,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         Manifest {
@@ -24153,6 +24444,7 @@ mod columnar_eval_differential_tests {
                 segment_id: id,
                 doc_count: 10,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let mut m = Manifest {
@@ -24450,6 +24742,7 @@ mod corpus_stats_tests {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -24480,6 +24773,7 @@ mod corpus_stats_tests {
                 )),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
             let key = corpus_key(&ns, &with_tail);
             assert!(key.3);
@@ -24595,6 +24889,7 @@ mod corpus_stats_tests {
                 segment_id: id,
                 doc_count: docs.len() as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         (manifest, locations)
@@ -26257,6 +26552,7 @@ mod rrf_tests {
                 segment_id: id,
                 doc_count: docs.len() as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         (manifest, locations)
@@ -26892,6 +27188,7 @@ mod rrf_tests {
                 segment_id: id,
                 doc_count: docs.len() as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let searcher = Searcher::new(dir.clone());
@@ -27184,6 +27481,7 @@ mod analyzer_tests {
             segment_id: id,
             doc_count: footer.doc_count,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
     }
 
@@ -27233,6 +27531,7 @@ mod analyzer_tests {
             segment_id: SegmentId("legacy-seg".into()),
             doc_count: 3,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
         let unicode = schema(&["standard@2"], &[]).resolve().unwrap();
         add_segment(
@@ -27624,6 +27923,7 @@ mod field_tests {
             segment_id: id,
             doc_count: footer.doc_count,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
     }
 
@@ -27946,6 +28246,7 @@ mod field_tests {
             segment_id: SegmentId("legacy-seg".into()),
             doc_count: 3,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
         // A segment written with the field index switched off.
         add_segment(
@@ -28463,6 +28764,7 @@ mod limit_per_tests {
                 segment_id: id,
                 doc_count: count,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         (manifest, locations)
@@ -28978,6 +29280,7 @@ mod rank_by_tests {
                 segment_id: id,
                 doc_count: count,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         (manifest, locations)
@@ -29706,6 +30009,7 @@ mod fuzzy_tests {
             segment_id: id,
             doc_count: footer.doc_count,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
     }
 
@@ -30279,6 +30583,7 @@ mod nested_attribute_tests {
                 segment_id: id,
                 doc_count: footer.doc_count,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -30697,6 +31002,7 @@ mod prefix_filter_tests {
                 segment_id: SegmentId(seg.into()),
                 doc_count: count,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let manifest = Manifest {
@@ -31112,6 +31418,7 @@ mod metric_aggregation_tests {
                 segment_id: id,
                 doc_count: footer.doc_count,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -32921,6 +33228,7 @@ mod vector_column_tests {
                     segment_id: SegmentId((*id).into()),
                     doc_count: *docs,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -33450,6 +33758,7 @@ mod filtered_knn_tests {
                 segment_id: SegmentId(id),
                 doc_count: per_segment as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         Corpus {
@@ -33868,6 +34177,105 @@ mod filtered_knn_tests {
         }
     }
 
+    /// A namespace whose segments mix f32 and f16 (`KOSHA_VECTOR_QUANTIZATION
+    /// =f16`) posting columns, as it does while the writer setting rolls out
+    /// and until compaction rewrites the old segments: the exact path scores
+    /// every segment from `doc_vectors.bin` (bit-identical to an all-f32
+    /// namespace), and the probed path returns the same neighbours with
+    /// scores within the binary16 bound (2^-11) of the f32 ones.
+    #[test]
+    fn a_namespace_mixing_f32_and_f16_segments_searches_like_f32() {
+        use kosha_core::VectorQuantization;
+        use kosha_segment::VectorQuantizationConfig;
+        let f32_dir = temp_dir("mixed-f32");
+        let mixed_dir = temp_dir("mixed");
+        let f16_dir = temp_dir("mixed-f16");
+        let corpus = corpus_encoded(
+            &f32_dir,
+            2,
+            1_000,
+            VectorStoreMode::Sidecar,
+            VectorQuantizationConfig::default(),
+        );
+        corpus_encoded(
+            &mixed_dir,
+            2,
+            1_000,
+            VectorStoreMode::Sidecar,
+            VectorQuantizationConfig::default(),
+        );
+        corpus_encoded(
+            &f16_dir,
+            2,
+            1_000,
+            VectorStoreMode::Sidecar,
+            VectorQuantizationConfig::all(VectorQuantization::F16),
+        );
+        // Same documents (same seed), so seg1 swaps for its f16 twin.
+        let seg1 = mixed_dir.join(&corpus.ns.0).join("seg1");
+        std::fs::remove_dir_all(&seg1).unwrap();
+        std::fs::create_dir_all(&seg1).unwrap();
+        for entry in std::fs::read_dir(f16_dir.join(&corpus.ns.0).join("seg1")).unwrap() {
+            let path = entry.unwrap().path();
+            std::fs::copy(&path, seg1.join(path.file_name().unwrap())).unwrap();
+        }
+        let footer = kosha_segment::SegmentReader::read_footer(&seg1).unwrap();
+        assert_eq!(
+            footer.vector_fields.unwrap()[0].quantization,
+            VectorQuantization::F16
+        );
+        for q in 0..10u64 {
+            let query = Lcg(100 + q).vector();
+            for (path, filter, exact_policy) in [
+                ("exact", Some(term("s5")), None),
+                ("probed", None, Some((0, 0.0))),
+                ("probed-filtered", Some(term("s5")), Some((0, 0.0))),
+            ] {
+                let label = format!("query {q} {path}");
+                let mut request = knn_query(query.clone(), 10, filter);
+                request.knn.as_mut().unwrap().num_candidates = 100_000;
+                let run = |dir: &Path| {
+                    let searcher = Searcher::new(dir.to_path_buf());
+                    let searcher = match exact_policy {
+                        Some((n, f)) => searcher.with_knn_exact_policy(n, f),
+                        None => searcher,
+                    };
+                    searcher
+                        .search(&corpus.ns, &corpus.manifest, &request, None)
+                        .unwrap()
+                };
+                let (want, got) = (run(&f32_dir), run(&mixed_dir));
+                assert_eq!(want.knn_mode, got.knn_mode, "{label}");
+                assert_eq!(ids(&want), ids(&got), "{label}");
+                for (a, b) in want.results.iter().zip(&got.results) {
+                    if path == "exact" {
+                        assert_eq!(a.score, b.score, "{label}: {}", a.doc_id.0);
+                    } else {
+                        // The hit score is the cosine times a per-query
+                        // factor; the binary16 bound on the cosine (2^-11)
+                        // scales with it.
+                        let (_, _, v) = corpus
+                            .docs
+                            .iter()
+                            .find(|(id, _, _)| *id == a.doc_id.0)
+                            .unwrap();
+                        let factor = a.score / cosine(&query, v);
+                        assert!(
+                            (a.score - b.score).abs() <= factor.abs() * (1.0 / 2048.0 + 1e-6),
+                            "{label}: {} {} vs {} (factor {factor})",
+                            a.doc_id.0,
+                            a.score,
+                            b.score
+                        );
+                    }
+                }
+            }
+        }
+        for dir in [f32_dir, mixed_dir, f16_dir] {
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     /// A filter-only request on segments with no text field (`avgdl = 0`)
     /// used to score every hit `0 / 0 = NaN` in BM25's length norm, which
     /// serializes as a `null` score. Every hit now has the same finite
@@ -34125,6 +34533,7 @@ mod sort_keys_tests {
                 segment_id: SegmentId(id),
                 doc_count: n as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let manifest = Manifest {
@@ -34472,6 +34881,7 @@ mod knn_rabitq_depth_tests {
                 segment_id: SegmentId(id),
                 doc_count: segment.len() as u32,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
             docs.extend(segment);
         }
@@ -35040,6 +35450,7 @@ mod aggregation_identity_tests {
                 segment_id: SegmentId(id),
                 doc_count: n,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         let manifest = Manifest {
