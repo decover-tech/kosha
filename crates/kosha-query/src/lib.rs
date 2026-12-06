@@ -1541,6 +1541,24 @@ pub fn namespace_stats_terms<'a>(
         .then(|| QueryAnalysis::new(query).union_terms(analyses))
 }
 
+/// Whether a lexical query that prunes segments by time/column range skips
+/// hydrating and opening those pruned segments purely for namespace-wide BM25
+/// `df` statistics (#702). Enabled by default so a time-bounded log search
+/// (e.g. `query_text: "error"` + last-15m `@timestamp` range) touches only the
+/// segments overlapping the window. Set `KOSHA_RANGE_PRUNE_SKIPS_BM25_STATS=0`
+/// to restore cross-history `df` over range-pruned segments.
+pub fn range_prune_skips_bm25_stats() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("KOSHA_RANGE_PRUNE_SKIPS_BM25_STATS")
+                .ok()
+                .as_deref(),
+            Some("0" | "false" | "FALSE" | "off" | "OFF")
+        )
+    })
+}
+
 /// Whether `query` scores with namespace-level BM25 statistics; see
 /// [`namespace_stats_terms`].
 pub fn uses_namespace_stats(query: &SearchQuery) -> bool {
@@ -7044,6 +7062,18 @@ impl Searcher {
         let manifest_footer = manifest.segment_footer(&entry.segment_id);
         let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
 
+        // Pre-footer pruning on persisted manifest time bounds (#702): skips
+        // both `footer.json` reads and segment opens when the query's time
+        // range does not overlap this segment's window.
+        if query.has_prunable_filter()
+            && query.manifest_entry_pruned_by_range(manifest.effective_time_field(), entry)
+        {
+            open_stats
+                .segments_pruned_by_range
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        }
+
         // Prune via footer blooms before opening inverted/filters/vectors.
         // A pruned segment needs nothing local: a query node never
         // hydrates it.
@@ -9667,7 +9697,7 @@ impl Searcher {
                 },
                 None => &[query_reads_vector_columns(query)],
             };
-            let mut permit = self.admit_search(namespace, manifest, load_modes, pruned)?;
+            let mut permit = self.admit_search(namespace, manifest, query, load_modes, pruned)?;
             permit.deadline = self.search_deadline.map(|limit| (t_admit, limit));
             Some(permit)
         };
@@ -9695,16 +9725,30 @@ impl Searcher {
         &self,
         namespace: &NamespaceId,
         manifest: &Manifest,
+        query: &SearchQuery,
         load_modes: &[bool],
         pruned: Option<&KnnPrunedSegments>,
     ) -> Result<AdmissionPermit, KoshaError> {
         self.segment_cache.enforce_budget();
+        let time_field = manifest.effective_time_field();
+        let has_prunable_filter = query.has_prunable_filter();
         // Reserve for the union of reader cache keys so fusion never
         // waits on a permit held by one of its own retrievers.
         let estimate = manifest
             .segments
             .iter()
             .filter(|entry| pruned.is_none_or(|pruned| !pruned.contains(&entry.segment_id)))
+            .filter(|entry| {
+                if !has_prunable_filter {
+                    return true;
+                }
+                if query.manifest_entry_pruned_by_range(time_field, entry) {
+                    return false;
+                }
+                manifest
+                    .segment_footer(&entry.segment_id)
+                    .is_none_or(|footer| !query.segment_pruned_by_range(footer))
+            })
             .map(|entry| {
                 let seg_dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
                 if !seg_dir.exists() {
@@ -10075,28 +10119,41 @@ impl Searcher {
         // Opens done by the `df` pass, kept apart so a segment it opens cold
         // and the scoring pass then finds cached is reported once, as cold.
         let stats_open_stats = OpenStatsCollector::default();
-        let corpus: Option<Arc<CorpusStats>> = match uses_namespace_stats(query) {
-            false => {
-                phase_stats.bm25_stats = Bm25StatsUsed::Segment;
-                None
-            }
-            true => {
-                let corpus = self.namespace_corpus_stats(
-                    namespace,
-                    manifest,
-                    query,
-                    &query_analysis,
-                    permit,
-                    &stats_open_stats,
-                );
-                phase_stats.bm25_stats = if corpus.is_some() {
-                    Bm25StatsUsed::Namespace
-                } else {
-                    Bm25StatsUsed::SegmentFallback
-                };
-                corpus
-            }
-        };
+        // When a range filter prunes historical segments (e.g. a 15m log query
+        // with full-text `match` over 30 days of segments), avoid opening every
+        // pruned segment solely for namespace-wide BM25 `df` (#702).
+        let time_field = manifest.effective_time_field();
+        let any_range_pruned = query.has_prunable_filter()
+            && manifest.segments.iter().any(|entry| {
+                query.manifest_entry_pruned_by_range(time_field, entry)
+                    || manifest
+                        .segment_footer(&entry.segment_id)
+                        .is_some_and(|footer| query.segment_pruned_by_range(footer))
+            });
+        let skip_ns_stats_for_range = any_range_pruned && range_prune_skips_bm25_stats();
+        let corpus: Option<Arc<CorpusStats>> =
+            match uses_namespace_stats(query) && !skip_ns_stats_for_range {
+                false => {
+                    phase_stats.bm25_stats = Bm25StatsUsed::Segment;
+                    None
+                }
+                true => {
+                    let corpus = self.namespace_corpus_stats(
+                        namespace,
+                        manifest,
+                        query,
+                        &query_analysis,
+                        permit,
+                        &stats_open_stats,
+                    );
+                    phase_stats.bm25_stats = if corpus.is_some() {
+                        Bm25StatsUsed::Namespace
+                    } else {
+                        Bm25StatsUsed::SegmentFallback
+                    };
+                    corpus
+                }
+            };
         phase_stats.bm25_stats_ms = t_stats.elapsed().as_secs_f64() * 1e3;
 
         let t_score = Instant::now();
@@ -14261,6 +14318,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: footer.doc_count,
+                time_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -14297,6 +14355,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: footer.doc_count,
+                time_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -14593,6 +14652,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 600,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -14700,6 +14760,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 600,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -14821,6 +14882,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -14917,6 +14979,7 @@ mod tests {
                 .map(|(i, _)| ManifestEntry {
                     segment_id: SegmentId(format!("s{}", i + 1)),
                     doc_count: 8,
+                    time_bounds: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -15165,6 +15228,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: per_seg as u32,
+                time_bounds: None,
             });
         }
         (
@@ -15375,6 +15439,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id,
                 doc_count: footer.doc_count,
+                time_bounds: None,
             });
         }
         let query = serde_json::from_value(serde_json::json!({
@@ -15421,6 +15486,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id,
                 doc_count: 24,
+                time_bounds: None,
             });
         }
         let mut query = mk_query("", 10);
@@ -15772,6 +15838,7 @@ mod tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 40,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -15940,6 +16007,7 @@ mod tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -16731,6 +16799,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -16787,10 +16856,12 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -16866,6 +16937,7 @@ mod tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -16963,10 +17035,12 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -17052,6 +17126,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg.into()),
                 doc_count: count,
+                time_bounds: None,
             });
         }
         (
@@ -17548,6 +17623,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -17608,6 +17684,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -17828,10 +17905,12 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -17963,6 +18042,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18041,6 +18121,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18107,6 +18188,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18204,6 +18286,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 40,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -18340,6 +18423,7 @@ mod tests {
         entries.push(ManifestEntry {
             segment_id: SegmentId("target".into()),
             doc_count: 2,
+            time_bounds: None,
         });
 
         // Verify the dilution math holds before trusting the rest of the
@@ -18380,6 +18464,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
+                time_bounds: None,
             });
         }
 
@@ -18495,6 +18580,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 300,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -19092,6 +19178,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 300,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -19215,6 +19302,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 300,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -19323,6 +19411,7 @@ mod tests {
         entries.push(ManifestEntry {
             segment_id: SegmentId("target".into()),
             doc_count: 2,
+            time_bounds: None,
         });
 
         const DECOYS: usize = 50;
@@ -19339,6 +19428,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(seg),
                 doc_count: 1,
+                time_bounds: None,
             });
         }
 
@@ -19439,6 +19529,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -19522,6 +19613,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -19613,6 +19705,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 40,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -19743,6 +19836,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -19814,6 +19908,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -19904,6 +19999,7 @@ mod tests {
                 .map(|id| ManifestEntry {
                     segment_id: SegmentId(id.into()),
                     doc_count: 1,
+                    time_bounds: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -20059,6 +20155,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 200,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20148,6 +20245,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20205,6 +20303,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20270,6 +20369,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20369,10 +20469,12 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s-match".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s-miss".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -20425,6 +20527,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20491,6 +20594,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20550,6 +20654,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20601,6 +20706,7 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: count,
+                time_bounds: None,
             });
         }
         manifest
@@ -20848,6 +20954,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -20986,6 +21093,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 10,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21163,6 +21271,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 50,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21329,6 +21438,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 150,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21441,6 +21551,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 150,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21501,6 +21612,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21647,6 +21759,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21717,6 +21830,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 300,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21907,6 +22021,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -21963,6 +22078,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22083,6 +22199,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 3,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22177,6 +22294,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 5,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22322,6 +22440,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22399,6 +22518,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: n as u32,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22459,6 +22579,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 2,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22533,14 +22654,17 @@ mod tests {
                 ManifestEntry {
                     segment_id: SegmentId("s1".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s2".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
                 ManifestEntry {
                     segment_id: SegmentId("s3".into()),
                     doc_count: 1,
+                    time_bounds: None,
                 },
             ],
             segment_footers: Default::default(),
@@ -22643,6 +22767,7 @@ mod tests {
             manifest_segments.push(ManifestEntry {
                 segment_id: SegmentId(seg_name),
                 doc_count: 1,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -22739,6 +22864,7 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -22824,6 +22950,7 @@ mod columnar_filter_tests {
             entries.push(ManifestEntry {
                 segment_id: id,
                 doc_count: 300,
+                time_bounds: None,
             });
         }
         Manifest {
@@ -23017,6 +23144,7 @@ mod columnar_eval_differential_tests {
             entries.push(ManifestEntry {
                 segment_id: id,
                 doc_count: DOCS,
+                time_bounds: None,
             });
         }
         Manifest {
@@ -23348,6 +23476,7 @@ mod columnar_eval_differential_tests {
             entries.push(ManifestEntry {
                 segment_id: id,
                 doc_count: 10,
+                time_bounds: None,
             });
         }
         let mut m = Manifest {
@@ -23406,6 +23535,115 @@ mod columnar_eval_differential_tests {
             .results
             .iter()
             .all(|r| r.doc_id.0.starts_with(&format!("s{target}-"))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #702 end-to-end zero-footer, zero-hydration verification:
+    /// 100 daily segments with `ManifestEntry::time_bounds` persisted and ZERO
+    /// cached footers; 99 segment directories are removed from disk completely
+    /// (no `footer.json`, no segment files). Filter-only search, full-text
+    /// lexical+range search, count, and aggregations must all succeed while
+    /// hydrating/opening only the 1 matching segment and reporting 99 pruned.
+    #[test]
+    fn manifest_time_bounds_prunes_100_segments_without_footers_or_hydration() {
+        let root = std::env::temp_dir().join(format!(
+            "kosha-q-702-manifest-bounds-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ns = NamespaceId("logs".into());
+        let base_ms = kosha_core::datetime::parse_epoch_millis("2026-01-01T00:00:00.000Z").unwrap();
+        let day_ms = 86_400_000i64;
+        let mut entries = Vec::new();
+        for s in 0..100i64 {
+            let id = SegmentId(format!("day-{s:03}"));
+            // v1 row-format segment (default): proves pruning works without even v2 columns!
+            let mut w = SegmentWriter::new(id.clone(), root.join("logs").join(&id.0))
+                .with_filters_write_version(1);
+            for d in 0..10i64 {
+                let ts =
+                    kosha_core::datetime::format_epoch_millis(base_ms + s * day_ms + d * 3_600_000);
+                w.add_document(
+                    DocumentId(format!("d{s}-{d}")),
+                    vec![
+                        Field::text(
+                            "message",
+                            if d % 2 == 0 {
+                                "upstream timeout error"
+                            } else {
+                                "request ok"
+                            },
+                        ),
+                        Field::date_val("@timestamp", ts),
+                        Field::integer("status", if d % 2 == 0 { 500 } else { 200 }),
+                    ],
+                );
+            }
+            let footer = w.finalize(Bm25Params::default()).unwrap();
+            entries.push(ManifestEntry::from_footer(&footer, "@timestamp"));
+        }
+        // Empty `segment_footers`: simulates a cold query node that has NEVER
+        // fetched `footer.json` for any segment.
+        let m = Manifest {
+            version: 1,
+            segments: entries,
+            ..Default::default()
+        };
+        let target = 73i64;
+        let target_id = format!("day-{target:03}");
+        let start_iso = kosha_core::datetime::format_epoch_millis(base_ms + target * day_ms);
+        let end_iso = kosha_core::datetime::format_epoch_millis(base_ms + (target + 1) * day_ms);
+
+        // Delete the other 99 segments completely (including their footer.json).
+        for entry in &m.segments {
+            if entry.segment_id.0 != target_id {
+                std::fs::remove_dir_all(root.join("logs").join(&entry.segment_id.0)).unwrap();
+            }
+        }
+
+        let searcher = Searcher::new(root.clone());
+
+        // 1. Filter-only + sort + agg
+        let filter_q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "", "max_results": 50, "exact_total_hits": true,
+            "sort": [{"@timestamp": {"order": "desc"}}],
+            "filter": {"bool": {"must": [
+                {"range": {"@timestamp": {"gte": start_iso, "lt": end_iso}}},
+                {"term": {"status": "500"}}
+            ]}},
+            "aggs": {"err_count": {"value_count": {"field": "status"}}}
+        }))
+        .unwrap();
+        let (res, stats) = searcher
+            .search_with_stats(&ns, &m, &filter_q, None)
+            .unwrap();
+        assert_eq!(res.total_hits, 5);
+        assert_eq!(stats.segments_pruned_by_range, 99);
+
+        // 2. Full-text lexical + range query: must NOT open any of the 99 deleted
+        //    segments for namespace BM25 df stats!
+        let lexical_q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "timeout", "max_results": 50, "exact_total_hits": true,
+            "filter": {"range": {"@timestamp": {"gte": start_iso, "lt": end_iso}}}
+        }))
+        .unwrap();
+        let (lex_res, lex_stats) = searcher
+            .search_with_stats(&ns, &m, &lexical_q, None)
+            .unwrap();
+        assert_eq!(lex_res.total_hits, 5);
+        assert_eq!(lex_stats.segments_pruned_by_range, 99);
+        assert_eq!(lex_stats.bm25_stats, Bm25StatsUsed::Segment);
+
+        // 3. Count query (`max_results: 0`)
+        let count_q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "", "max_results": 0, "exact_total_hits": true,
+            "filter": {"range": {"@timestamp": {"gte": start_iso, "lt": end_iso}}}
+        }))
+        .unwrap();
+        let (cnt_res, cnt_stats) = searcher.search_with_stats(&ns, &m, &count_q, None).unwrap();
+        assert_eq!(cnt_res.total_hits, 10);
+        assert_eq!(cnt_stats.segments_pruned_by_range, 99);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -23535,6 +23773,7 @@ mod corpus_stats_tests {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s1".into()),
                 doc_count: 1,
+                time_bounds: None,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
@@ -23564,6 +23803,7 @@ mod corpus_stats_tests {
                     kosha_core::TAIL_SEGMENT_PREFIX
                 )),
                 doc_count: 1,
+                time_bounds: None,
             });
             let key = corpus_key(&ns, &with_tail);
             assert!(key.3);
@@ -23678,6 +23918,7 @@ mod corpus_stats_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: docs.len() as u32,
+                time_bounds: None,
             });
         }
         (manifest, locations)
@@ -25339,6 +25580,7 @@ mod rrf_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: docs.len() as u32,
+                time_bounds: None,
             });
         }
         (manifest, locations)
@@ -25973,6 +26215,7 @@ mod rrf_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: docs.len() as u32,
+                time_bounds: None,
             });
         }
         let searcher = Searcher::new(dir.clone());
@@ -26264,6 +26507,7 @@ mod analyzer_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: footer.doc_count,
+            time_bounds: None,
         });
     }
 
@@ -26312,6 +26556,7 @@ mod analyzer_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: SegmentId("legacy-seg".into()),
             doc_count: 3,
+            time_bounds: None,
         });
         let unicode = schema(&["standard@2"], &[]).resolve().unwrap();
         add_segment(
@@ -26702,6 +26947,7 @@ mod field_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: footer.doc_count,
+            time_bounds: None,
         });
     }
 
@@ -27023,6 +27269,7 @@ mod field_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: SegmentId("legacy-seg".into()),
             doc_count: 3,
+            time_bounds: None,
         });
         // A segment written with the field index switched off.
         add_segment(
@@ -27539,6 +27786,7 @@ mod limit_per_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: count,
+                time_bounds: None,
             });
         }
         (manifest, locations)
@@ -28053,6 +28301,7 @@ mod rank_by_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: count,
+                time_bounds: None,
             });
         }
         (manifest, locations)
@@ -28780,6 +29029,7 @@ mod fuzzy_tests {
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: footer.doc_count,
+            time_bounds: None,
         });
     }
 
@@ -29352,6 +29602,7 @@ mod nested_attribute_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: footer.doc_count,
+                time_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -29769,6 +30020,7 @@ mod prefix_filter_tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(seg.into()),
                 doc_count: count,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -30183,6 +30435,7 @@ mod metric_aggregation_tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: id,
                 doc_count: footer.doc_count,
+                time_bounds: None,
             });
             manifest.remember_segment_footer(footer);
         }
@@ -31991,6 +32244,7 @@ mod vector_column_tests {
                 .map(|(id, docs)| ManifestEntry {
                     segment_id: SegmentId((*id).into()),
                     doc_count: *docs,
+                    time_bounds: None,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -32519,6 +32773,7 @@ mod filtered_knn_tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(id),
                 doc_count: per_segment as u32,
+                time_bounds: None,
             });
         }
         Corpus {
@@ -33193,6 +33448,7 @@ mod sort_keys_tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(id),
                 doc_count: n as u32,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {
@@ -33539,6 +33795,7 @@ mod knn_rabitq_depth_tests {
             entries.push(ManifestEntry {
                 segment_id: SegmentId(id),
                 doc_count: segment.len() as u32,
+                time_bounds: None,
             });
             docs.extend(segment);
         }
@@ -34106,6 +34363,7 @@ mod aggregation_identity_tests {
             segments.push(ManifestEntry {
                 segment_id: SegmentId(id),
                 doc_count: n,
+                time_bounds: None,
             });
         }
         let manifest = Manifest {

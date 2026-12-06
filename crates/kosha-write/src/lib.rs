@@ -1313,7 +1313,14 @@ impl Indexer {
         let mut deleted_ids = HashSet::new();
         let mut stored_bytes = 0u64;
         let mut segments_pruned = 0usize;
+        let time_field = state.manifest.effective_time_field().to_string();
         for entry in &state.manifest.segments {
+            if let Some(bounds) = entry.time_bounds {
+                if !kosha_core::manifest_entry_may_match_range(filter, &time_field, bounds) {
+                    segments_pruned += 1;
+                    continue;
+                }
+            }
             let seg_dir = state
                 .manifest
                 .segment_dir(&self.data_dir, namespace, &entry.segment_id);
@@ -2629,11 +2636,13 @@ impl Indexer {
             namespace.0.replace('/', "_"),
             uuid::Uuid::new_v4().simple()
         ));
+        let time_field = snapshot.manifest.effective_time_field().to_string();
         let mut writer = SegmentWriter::new(
             seg_id.clone(),
             self.data_dir.join(&namespace.0).join(&seg_id.0),
         )
-        .with_analysis(&snapshot.manifest.analysis_config());
+        .with_analysis(&snapshot.manifest.analysis_config())
+        .with_time_field(&time_field);
         for doc in &replacements {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
@@ -2657,10 +2666,8 @@ impl Indexer {
             state.tombstones.entry(segment).or_default().insert(seq);
         }
         Self::remember_flushed_ids_in(&mut state, &seg_id, &replacements);
-        state.manifest.segments.push(ManifestEntry {
-            segment_id: seg_id,
-            doc_count: footer.doc_count,
-        });
+        let entry = ManifestEntry::from_footer(&footer, &time_field);
+        state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         state.manifest.version += 1;
         state.manifest.tombstones = state.tombstones.clone();
@@ -3043,10 +3050,11 @@ impl Indexer {
         // what keeps concurrent segment IDs collision-free: by the time
         // phase 2 spawns writer threads, every chunk already owns a
         // distinct, already-incremented counter value.
-        let (chunks, chunk_seqs, checkpoint, analysis, upsert_tombstones) = {
+        let (chunks, chunk_seqs, checkpoint, analysis, time_field, upsert_tombstones) = {
             let mut state = handle.state.lock().unwrap();
             let checkpoint = state.wal_sequence;
             let analysis = state.manifest.analysis_config();
+            let time_field = state.manifest.effective_time_field().to_string();
             state.flushing_ids = state
                 .buffer
                 .as_ref()
@@ -3086,7 +3094,14 @@ impl Indexer {
             // Still unindexed until phase 3 commits them (#255).
             state.flushing_docs = chunks.iter().map(|(docs, _, _)| Arc::clone(docs)).collect();
             state.tail_epoch += 1;
-            (chunks, chunk_seqs, checkpoint, analysis, upsert_tombstones)
+            (
+                chunks,
+                chunk_seqs,
+                checkpoint,
+                analysis,
+                time_field,
+                upsert_tombstones,
+            )
         };
         *planned = (
             chunks.len(),
@@ -3125,6 +3140,7 @@ impl Indexer {
                 seg_id,
                 bm25_params,
                 &analysis,
+                &time_field,
             )]
         } else {
             std::thread::scope(|scope| {
@@ -3133,6 +3149,7 @@ impl Indexer {
                     .map(|(docs, seg_id, bm25_params)| {
                         let ns_dir = &ns_dir;
                         let analysis = &analysis;
+                        let time_field = &time_field;
                         scope.spawn(move || {
                             Self::write_flush_chunk(
                                 ns_dir,
@@ -3141,6 +3158,7 @@ impl Indexer {
                                 seg_id,
                                 bm25_params,
                                 analysis,
+                                time_field,
                             )
                         })
                     })
@@ -3234,10 +3252,8 @@ impl Indexer {
                 Self::remember_flushed_ids_in(&mut state, &seg_id, &docs);
                 state.known = true;
                 state.manifest.version += 1;
-                state.manifest.segments.push(ManifestEntry {
-                    segment_id: seg_id,
-                    doc_count: footer.doc_count,
-                });
+                let entry = ManifestEntry::from_footer(&footer, &time_field);
+                state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
             }
         }
@@ -3260,10 +3276,13 @@ impl Indexer {
         seg_id: SegmentId,
         bm25_params: Bm25Params,
         analysis: &kosha_core::AnalysisConfig,
+        time_field: &str,
     ) -> FlushChunkOutcome {
         let _permit = handle.writer_slots.acquire();
         let seg_dir = ns_dir.join(seg_id.0.as_str());
-        let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir).with_analysis(analysis);
+        let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir)
+            .with_analysis(analysis)
+            .with_time_field(time_field);
         for doc in docs.iter() {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
@@ -3344,8 +3363,10 @@ impl Indexer {
         };
 
         let seg_dir = data_dir.join(&namespace.0).join(seg_id.0.as_str());
+        let time_field = state.manifest.effective_time_field().to_string();
         let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir)
-            .with_analysis(&state.manifest.analysis_config());
+            .with_analysis(&state.manifest.analysis_config())
+            .with_time_field(&time_field);
         for doc in &docs {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
@@ -3371,10 +3392,8 @@ impl Indexer {
 
         state.known = true;
         state.manifest.version += 1;
-        state.manifest.segments.push(ManifestEntry {
-            segment_id: seg_id,
-            doc_count: footer.doc_count,
-        });
+        let entry = ManifestEntry::from_footer(&footer, &time_field);
+        state.manifest.segments.push(entry);
         state.manifest.remember_segment_footer(footer);
         Ok(())
     }
@@ -3513,7 +3532,7 @@ impl Indexer {
         let handle = self.ns_handle(namespace);
         let _compact_guard = handle.compact.lock().unwrap();
 
-        let (plan, tombstones, bm25_params, segments_before, analysis, input_dirs) = {
+        let (plan, tombstones, bm25_params, segments_before, analysis, time_field, input_dirs) = {
             let mut state = handle.state.lock().unwrap();
             if !state.known {
                 return Ok(CompactResult::unchanged(0));
@@ -3550,6 +3569,7 @@ impl Indexer {
             // *current* schema (#220): compaction is how segments written
             // with an older analyzer converge on the new one.
             let analysis = state.manifest.analysis_config();
+            let time_field = state.manifest.effective_time_field().to_string();
             // Inputs are read where they live: a branch's inherited inputs
             // stay in the parent's prefix (#208). The output always goes to
             // this namespace's own prefix.
@@ -3570,6 +3590,7 @@ impl Indexer {
                 bm25_params,
                 segments_before,
                 analysis,
+                time_field,
                 input_dirs,
             )
         };
@@ -3606,6 +3627,7 @@ impl Indexer {
         });
         let mut writer = kosha_segment::SegmentWriter::new(seg_id.clone(), seg_dir)
             .with_analysis(&analysis)
+            .with_time_field(&time_field)
             .inherit_doc_store_compression(any_input_compressed)
             .with_vector_radius_reference(true);
         let mut any_docs = false;
@@ -3851,10 +3873,8 @@ impl Indexer {
             state.manifest.version += 1;
             let merged_segment_id = seg_id.clone();
             if let Some(footer) = footer {
-                state.manifest.segments.push(ManifestEntry {
-                    segment_id: seg_id,
-                    doc_count: footer.doc_count,
-                });
+                let entry = ManifestEntry::from_footer(&footer, &time_field);
+                state.manifest.segments.push(entry);
                 state.manifest.remember_segment_footer(footer);
             }
             state.known = true;
@@ -4161,6 +4181,15 @@ impl Indexer {
         let mut state = handle.state.lock().unwrap();
         if state.known && state.manifest.schema.as_ref() == Some(&schema) {
             return Ok(false);
+        }
+        let prev_time_field = state.manifest.effective_time_field().to_string();
+        let next_time_field = schema.effective_time_field().to_string();
+        if prev_time_field != next_time_field {
+            // Re-pointed time_field invalidates persisted per-segment bounds
+            // from the previous field; clear them so pruning never mis-prunes.
+            for entry in &mut state.manifest.segments {
+                entry.time_bounds = None;
+            }
         }
         state.manifest.schema = Some(schema);
         state.manifest.version += 1;
@@ -8152,6 +8181,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #702: delete-by-query prunes 99 of 100 daily segments via persisted
+    /// `ManifestEntry::time_bounds` without reading their `footer.json` or
+    /// hydrating them.
+    #[test]
+    fn delete_by_query_prunes_via_manifest_time_bounds_without_footers() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-delete-manifest-bounds-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("logs".into());
+        let idx = Indexer::new(dir.clone()).with_wal(false);
+        let base_ms = kosha_core::datetime::parse_epoch_millis("2026-01-01T00:00:00.000Z").unwrap();
+        let day_ms = 86_400_000i64;
+        for d in 0..100i64 {
+            let ts = kosha_core::datetime::format_epoch_millis(base_ms + d * day_ms + 1_000);
+            idx.index_documents(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId(format!("doc-{d}")),
+                    fields: vec![
+                        Field::date_val("@timestamp", ts),
+                        Field::keyword("level", "error"),
+                    ],
+                }],
+            )
+            .unwrap();
+            idx.flush_namespace(&ns).unwrap();
+        }
+        let mut manifest = idx.manifest(&ns).unwrap().clone();
+        assert_eq!(manifest.segments.len(), 100);
+        assert!(manifest.segments.iter().all(|e| e.time_bounds.is_some()));
+
+        let target = 50usize;
+        let target_id = manifest.segments[target].segment_id.clone();
+        // Drop cached footers and remove the other 99 segment directories on disk.
+        manifest.segment_footers.clear();
+        idx.restore_manifest(ns.clone(), manifest.clone());
+        for entry in &manifest.segments {
+            if entry.segment_id != target_id {
+                std::fs::remove_dir_all(dir.join(&ns.0).join(&entry.segment_id.0)).unwrap();
+            }
+        }
+        let start = kosha_core::datetime::format_epoch_millis(base_ms + (target as i64) * day_ms);
+        let end =
+            kosha_core::datetime::format_epoch_millis(base_ms + ((target as i64) + 1) * day_ms);
+        let filter: FilterClause = serde_json::from_value(serde_json::json!({
+            "range": {"@timestamp": {"gte": start, "lt": end}}
+        }))
+        .unwrap();
+        let outcome = idx
+            .delete_by_query_measured(&ns, &manifest, &filter)
+            .unwrap();
+        assert_eq!(outcome.documents, 1);
+        assert_eq!(outcome.segments_pruned, 99);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn existing_ids_sees_buffer_and_flushed_docs() {
         let dir = std::env::temp_dir().join("kosha-test-exists");
@@ -9837,6 +9924,7 @@ mod tests {
         remote.segments.push(ManifestEntry {
             segment_id: segment.clone(),
             doc_count,
+            time_bounds: None,
         });
         segment
     }

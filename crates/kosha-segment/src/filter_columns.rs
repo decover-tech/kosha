@@ -479,6 +479,25 @@ impl StringColumn {
             (t.len() <= FILTER_STAT_MAX_STRING_BYTES).then(|| FilterStatValue::String(t.into()))
         };
         let n = self.term_count() as u32;
+        // Record chronological epoch-ms bounds when every distinct term in the
+        // column parses as an ISO-8601 / RFC 3339 date (#702). Non-date columns
+        // bail on term 0 in nanoseconds.
+        let (mut min_epoch_ms, mut max_epoch_ms) = (None::<i64>, None::<i64>);
+        if n > 0 {
+            let mut all_dates = true;
+            for ord in 0..n {
+                let Some(ms) = kosha_core::datetime::parse_epoch_millis(self.term(ord)) else {
+                    all_dates = false;
+                    break;
+                };
+                min_epoch_ms = Some(min_epoch_ms.map_or(ms, |cur| cur.min(ms)));
+                max_epoch_ms = Some(max_epoch_ms.map_or(ms, |cur| cur.max(ms)));
+            }
+            if !all_dates {
+                min_epoch_ms = None;
+                max_epoch_ms = None;
+            }
+        }
         FilterColumnStats {
             values: self.docs.len() as u64,
             docs: self.present.len(),
@@ -486,6 +505,8 @@ impl StringColumn {
             min: if n > 0 { bound(0) } else { None },
             max: if n > 0 { bound(n - 1) } else { None },
             non_finite: false,
+            min_epoch_ms,
+            max_epoch_ms,
         }
     }
 }
@@ -630,6 +651,8 @@ impl<T: ColumnValue> NumericColumn<T> {
             min: min.and_then(ColumnValue::stat),
             max: max.and_then(ColumnValue::stat),
             non_finite,
+            min_epoch_ms: None,
+            max_epoch_ms: None,
         }
     }
 }

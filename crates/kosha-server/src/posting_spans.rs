@@ -638,6 +638,7 @@ mod tests {
             entries.push(ManifestEntry {
                 segment_id: id,
                 doc_count: docs as u32,
+                time_bounds: None,
             });
         }
         Fixture {

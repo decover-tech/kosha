@@ -193,6 +193,12 @@ pub struct SegmentWriter {
     /// What `write_doc_store` produced, recorded as
     /// `Footer::doc_store_compression`.
     doc_store_compression_meta: Option<kosha_core::DocStoreCompression>,
+    /// Designated time field tracked for `Footer::time_bounds` and
+    /// `ManifestEntry::time_bounds` (#702). Defaults to `@timestamp`.
+    time_field: String,
+    time_min_ms: Option<i64>,
+    time_max_ms: Option<i64>,
+    time_unparsed: bool,
 }
 
 /// Whether new segments get per-field indexes (#249):
@@ -316,7 +322,21 @@ impl SegmentWriter {
                 DocStoreCompressionMode::Auto | DocStoreCompressionMode::Off => None,
             },
             doc_store_compression_meta: None,
+            time_field: kosha_core::analysis::DEFAULT_TIME_FIELD.to_string(),
+            time_min_ms: None,
+            time_max_ms: None,
+            time_unparsed: false,
         }
+    }
+
+    /// Track chronological epoch-millisecond bounds for `field` in
+    /// `Footer::time_bounds` (#702). Defaults to `@timestamp`.
+    pub fn with_time_field(mut self, field: impl Into<String>) -> Self {
+        let field = field.into();
+        if !field.is_empty() {
+            self.time_field = field;
+        }
+        self
     }
 
     /// Write a coarse kNN centroid for each indexed vector column (#380).
@@ -789,6 +809,25 @@ impl SegmentWriter {
                     position_base = last_pos
                         .saturating_add(1)
                         .saturating_add(kosha_core::fields::DEFAULT_POSITION_GAP);
+                }
+            }
+            if field.name == self.time_field {
+                let parsed = match field.field_type {
+                    FieldType::Integer => field.value.trim().parse::<i64>().ok(),
+                    FieldType::Date | FieldType::Keyword | FieldType::Text => {
+                        kosha_core::datetime::parse_epoch_millis(&field.value)
+                            .or_else(|| field.value.trim().parse::<i64>().ok())
+                    }
+                    _ => None,
+                };
+                match parsed {
+                    Some(ms) => {
+                        self.time_min_ms = Some(self.time_min_ms.map_or(ms, |cur| cur.min(ms)));
+                        self.time_max_ms = Some(self.time_max_ms.map_or(ms, |cur| cur.max(ms)));
+                    }
+                    None => {
+                        self.time_unparsed = true;
+                    }
                 }
             }
             match field.field_type {
@@ -1857,6 +1896,17 @@ impl SegmentWriter {
             vector_fields: Some(vector_fields),
             multi_vectors,
             doc_store_compression: self.doc_store_compression_meta.clone(),
+            time_bounds: (!self.time_unparsed)
+                .then(|| {
+                    self.time_min_ms
+                        .zip(self.time_max_ms)
+                        .map(|(min_ms, max_ms)| kosha_core::SegmentTimeBounds {
+                            field: self.time_field.clone(),
+                            min_ms,
+                            max_ms,
+                        })
+                })
+                .flatten(),
         };
         let json = serde_json::to_string_pretty(&footer)?;
         self.backend.write("footer.json", json.as_bytes())?;
