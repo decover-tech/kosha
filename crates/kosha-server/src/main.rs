@@ -3154,7 +3154,7 @@ impl AppState {
             #[cfg(feature = "s3")]
             dict_promotions: doc_spans::PromotionQueue::default(),
             span_writes: Arc::new(span_writes::SpanWriteQueue::new(
-                span_writes::SPAN_WRITE_QUEUE_BYTES,
+                span_writes::queue_bytes_from_env(),
                 span_writes::SPAN_HELD_BYTES,
             )),
             flush_queue: bg_flush::FlushQueue::default(),
@@ -3344,9 +3344,10 @@ impl AppState {
         #[cfg(feature = "s3")]
         {
             // Usage-driven warming (#213) needs object storage to read the
-            // persisted warm set from; explicit namespaces warm either way.
+            // persisted warm set from; explicit and pinned-pool namespaces warm
+            // either way.
             let usage = self.warming.cfg.usage && self.s3_storage.is_some();
-            if self.warmup_namespaces.is_empty() && !usage {
+            if self.warmup_namespaces.is_empty() && !usage && !self.pinned_pool {
                 return;
             }
             self.warmup_complete
@@ -3356,11 +3357,30 @@ impl AppState {
                 .name("kosha-warmup".into())
                 .spawn(move || {
                     let start = Instant::now();
-                    state.run_boot_warmup(&*state);
-                    let data_dir = state.data_dir.clone();
-                    state.finish_warmup(start, WARMUP_FLUSH_TIMEOUT, move || {
-                        writeback::sync_filesystem(&data_dir)
-                    });
+                    if state.warming.cfg.background_deep {
+                        let (_, specs) = state.run_boot_warmup_scoring(&*state);
+                        let data_dir = state.data_dir.clone();
+                        state.finish_warmup(start, WARMUP_FLUSH_TIMEOUT, move || {
+                            writeback::sync_filesystem(&data_dir)
+                        });
+                        if !specs.is_empty() && state.warmup_posting_blobs {
+                            let deep_state = Arc::clone(&state);
+                            if let Err(e) = std::thread::Builder::new()
+                                .name("kosha-warmup-deep".into())
+                                .spawn(move || {
+                                    deep_state.run_boot_deep_warmup(&*deep_state, specs);
+                                })
+                            {
+                                eprintln!("warn: warmup[boot_deep]: could not start: {e}");
+                            }
+                        }
+                    } else {
+                        state.run_boot_warmup(&*state);
+                        let data_dir = state.data_dir.clone();
+                        state.finish_warmup(start, WARMUP_FLUSH_TIMEOUT, move || {
+                            writeback::sync_filesystem(&data_dir)
+                        });
+                    }
                 })
                 .expect("failed to spawn warmup thread");
         }
@@ -9109,34 +9129,44 @@ impl AppState {
         (stats, o.held)
     }
 
-    /// Start the thread that writes fetched spans into the span cache (see
-    /// [`span_writes`]). Only the S3 tier fetches spans.
+    /// Start the worker threads that write fetched spans into the span cache
+    /// (see [`span_writes`]). Only the S3 tier fetches spans.
     fn spawn_span_writer(self: &Arc<Self>) {
         #[cfg(feature = "s3")]
         {
             if self.s3_storage.is_none() {
                 return;
             }
-            let weak = Arc::downgrade(self);
-            std::thread::Builder::new()
-                .name("kosha-span-writer".into())
-                .spawn(move || loop {
-                    let Some(state) = weak.upgrade() else { return };
-                    if let Some(job) = state.span_writes.pop_timeout(Duration::from_secs(1)) {
-                        // A panic in one write must not stop the thread
-                        // (every later span would stay queued, counted as
-                        // cached, forever): `write` counts it as a failed
-                        // write, which invalidates presence, and frees its
-                        // queue bytes while unwinding.
-                        let wrote = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            state.span_writes.write(&state.cache, job)
-                        }));
-                        if wrote.is_err() {
-                            eprintln!("ERROR: span writer: a span write panicked; continuing");
+            let workers = span_writes::workers_from_env();
+            println!(
+                "span writer: {workers} worker thread(s), queue cap {} MiB",
+                span_writes::queue_bytes_from_env() >> 20
+            );
+            for i in 0..workers {
+                let weak = Arc::downgrade(self);
+                std::thread::Builder::new()
+                    .name(format!("kosha-span-writer-{i}"))
+                    .spawn(move || loop {
+                        let Some(state) = weak.upgrade() else { return };
+                        if let Some(job) = state.span_writes.pop_timeout(Duration::from_secs(1)) {
+                            // A panic in one write must not stop the thread
+                            // (every later span would stay queued, counted as
+                            // cached, forever): `write` counts it as a failed
+                            // write, which invalidates presence, and frees its
+                            // queue bytes while unwinding.
+                            let wrote =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    state.span_writes.write(&state.cache, job)
+                                }));
+                            if wrote.is_err() {
+                                eprintln!(
+                                    "ERROR: span writer {i}: a span write panicked; continuing"
+                                );
+                            }
                         }
-                    }
-                })
-                .expect("failed to spawn span writer thread");
+                    })
+                    .expect("failed to spawn span writer thread");
+            }
         }
     }
 
@@ -33258,8 +33288,18 @@ mod tests {
     }
 
     impl warm_run::WarmStorage for MirrorStorage {
-        fn list_objects(&self, ns: &NamespaceId) -> Result<Vec<(String, u64)>, String> {
-            Ok(warm_run::local_objects(&self.remote.join(&ns.0)))
+        fn list_objects(
+            &self,
+            ns: &NamespaceId,
+            manifest: &kosha_core::Manifest,
+            segments: &[String],
+        ) -> Result<Vec<(String, u64)>, String> {
+            Ok(warm_run::local_objects_for_segments(
+                &self.remote,
+                ns,
+                manifest,
+                segments,
+            ))
         }
 
         fn fetch_footers(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> (u64, u64) {
@@ -33908,6 +33948,105 @@ mod tests {
         for (_, v) in &rates.segments {
             assert!((v[warm::FileClass::DocStore.index()] - 1.0).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn two_stage_boot_warmup_gates_readiness_on_scoring_then_deep_warms() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["hotnvme"]);
+        let ns = seed_segments(&ingest, "hotnvme", 3);
+
+        let mut pod = warm_query_replica(&shared);
+        pod.warmup_namespaces = vec![ns.0.clone()];
+        pod.admin_auth_key = Some("admin-key".into());
+        let storage = MirrorStorage::new(&ingest.data_dir, &pod.data_dir, &scratch_dir("ws2"));
+
+        // Stage 1: Scoring only (what gates `/readyz`).
+        let (stage1, specs) = pod.run_boot_warmup_scoring(&storage);
+        assert!(stage1.errors.is_empty(), "{:?}", stage1.errors);
+        assert_eq!(stage1.warmed_items, 3);
+        assert!(stage1
+            .warmed
+            .iter()
+            .all(|i| i.class == warm::FileClass::Scoring));
+        for seg in stored_segments(&shared, &ns) {
+            let dir = pod.data_dir.join(&ns.0).join(&seg);
+            assert!(dir.join("inverted.idx").is_file(), "scoring warmed");
+            assert!(
+                !dir.join("doc_store.bin").exists(),
+                "doc_store deferred to Stage 2"
+            );
+        }
+
+        // Stage 2: non-blocking deep warm (Postings + DocStore + Vectors).
+        let stage2 = pod
+            .run_boot_deep_warmup(&storage, specs)
+            .expect("deep warm should run");
+        assert_eq!(stage2.trigger, "boot_deep");
+        assert!(stage2.errors.is_empty(), "{:?}", stage2.errors);
+        assert!(stage2
+            .warmed
+            .iter()
+            .all(|i| i.class != warm::FileClass::Scoring));
+        for seg in stored_segments(&shared, &ns) {
+            let dir = pod.data_dir.join(&ns.0).join(&seg);
+            assert!(
+                dir.join("doc_store.bin").is_file(),
+                "deep warm landed doc_store"
+            );
+        }
+        let status = pod.warmup_status_json();
+        assert_eq!(status["config"]["background_deep"], true);
+        assert_eq!(status["boot"]["warmed_items"], 3);
+        assert_eq!(status["deep_boot"]["trigger"], "boot_deep");
+        assert!(status["deep_boot"]["warmed_items"].as_u64().unwrap() >= 3);
+    }
+
+    #[test]
+    fn newly_pinned_namespace_triggers_full_rewarm_on_pinned_pool() {
+        let _legacy = auth::override_legacy_policy(true, "");
+        let shared = shared_store();
+        let ingest = warm_ingest(&shared, &["pinme"]);
+        let ns = seed_segments(&ingest, "pinme", 2);
+
+        let mut pod = warm_query_replica(&shared);
+        pod.pinned_pool = true;
+        let storage = MirrorStorage::new(&ingest.data_dir, &pod.data_dir, &scratch_dir("wsp"));
+
+        // Pin the namespace on ingest via the real metadata endpoint.
+        let resp = handle_put_metadata_with_ns(
+            "pinme",
+            "test",
+            br#"{"pinning": {"replicas": 2}}"#,
+            &ingest,
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+
+        // Refresh manifest (as `manifest_refresher` does) — segments still cold.
+        pod.run_manifest_refresh_tick();
+        for seg in stored_segments(&shared, &ns) {
+            assert!(!pod
+                .data_dir
+                .join(&ns.0)
+                .join(&seg)
+                .join("doc_store.bin")
+                .exists());
+        }
+
+        // Re-warm tick on pinned pool detects the newly pinned namespace and
+        // warms all active segments without requiring a pod restart.
+        let report = pod
+            .run_rewarm_tick(&storage)
+            .expect("newly pinned namespace should trigger full rewarm");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        for seg in stored_segments(&shared, &ns) {
+            let dir = pod.data_dir.join(&ns.0).join(&seg);
+            assert!(dir.join("inverted.idx").is_file());
+            assert!(dir.join("doc_store.bin").is_file());
+        }
+        // Subsequent tick is a no-op once observed as pinned.
+        assert!(pod.run_rewarm_tick(&storage).is_none());
     }
 
     // ─── Namespace sharding (#207) ──────────────────────────────────────
