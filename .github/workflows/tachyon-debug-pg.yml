@@ -10,6 +10,17 @@ jobs:
     runs-on: tachyon-ubuntu-24.04-4x
     timeout-minutes: 10
     steps:
+      - name: dockerd started as the agent starts it (F35)
+        continue-on-error: true
+        run: |
+          set -x
+          # From the guest's real root (pid 1's), as the agent: the helper pivots into the job root.
+          sudo timeout 25 chroot /proc/1/root /usr/local/bin/tachyon-guest __tachyon-pivot-exec /run/tachyon/root / /usr/bin/dockerd --group 1001 -D >dockerd-own.log 2>&1; echo "exit $?"
+          grep -vE 'level=debug' dockerd-own.log | tail -40
+          grep -iE 'level=(error|fatal|warn)|failed|exit' dockerd-own.log | tail -30
+          echo "--- same, chrooted (the old way)"
+          sudo timeout 25 chroot /proc/1/root chroot /run/tachyon/root /usr/bin/dockerd --group 1001 >dockerd-chroot.log 2>&1; echo "exit $?"
+          grep -iE 'level=(error|fatal)|API listen|Daemon has completed' dockerd-chroot.log | tail -10
       - name: dockerd state (F35 deploy check)
         continue-on-error: true
         run: |
