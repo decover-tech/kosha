@@ -6,6 +6,34 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.7.2] - 2026-12-06
+
+Hotfix on the `0.7.x` line carrying PR #926 (unseen 1-word & 3-word composite
+BM25 latency optimizations):
+
+- **Eliminate unused `_all` double-fetching on field-restricted queries (#926)**:
+  `union_terms_for_segments`, `namespace_stats_terms_for_segments`, and
+  `posting_terms_for_segments` omit bare `_all` keys when `fields` /
+  `match_phrase.field` restricts the query and every segment has a per-field
+  index (`footer.field_index`), cutting unseen S3 GETs and bytes by `2×` and
+  skipping redundant `_all` dictionary probes in `missing_required_term` and
+  namespace `df`.
+- **Composite `rank_by` & per-term bloom/field pruning (#926)**: extends
+  `term_bloom_prune_mode` / `segment_may_match_query_terms` to pure-BM25
+  composite `rank_by` queries (`TermBloomMode::Or`) while preserving 1-round
+  cold-pod footer+scaffolding collapse when footers are not yet local, and
+  prunes absent `(segment, term)` pairs against `footer.term_bloom` and
+  `footer.field_index` before issuing ranged S3 GETs.
+- **Pipelined dict→posting hydration + `KOSHA_RANGED_GET_CONCURRENCY` (#926)**:
+  decouples sub-object ranged GET fan-out (`KOSHA_RANGED_GET_CONCURRENCY`,
+  default `256`) from whole-file `KOSHA_SCORING_HYDRATE_CONCURRENCY` (`64`),
+  pipelines `dict_block → decode → posting_span` per segment on one shared
+  Tokio semaphore (`dict_spans::hydrate_pipelined`) without a global Round 1 →
+  Round 2 barrier, and skips redundant `tokio::fs::metadata` hops on
+  known-remote ranged reads (`S3RangeClient::fetch_remote`).
+- **Prod ConfigMap**: persists `KOSHA_INVERTED_PREFIX_INDEX: "on"` in
+  `k8s/prod/configmap-patch.yaml` now that all prod pods run `0.7.1+`.
+
 ## [0.7.1] - 2026-12-06
 
 Hotfix on the `0.7.0` line carrying only PR #923 (v9 blocked inverted
