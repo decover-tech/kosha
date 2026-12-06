@@ -1613,6 +1613,24 @@ impl S3Storage {
         })
     }
 
+    /// Lightweight handle for issuing remote ranged GETs directly on this
+    /// storage's Tokio runtime (used by per-segment pipelined dict→posting
+    /// hydration so dict-block and posting-span GETs share one concurrency
+    /// semaphore without a global round barrier).
+    pub fn range_client(&self) -> S3RangeClient {
+        S3RangeClient {
+            client: self.client.clone(),
+            bucket: self.bucket.clone(),
+            prefix: self.prefix.clone(),
+        }
+    }
+
+    /// Run an async future to completion on this storage backend's Tokio
+    /// runtime.
+    pub fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
+        self.rt.block_on(fut)
+    }
+
     /// Ranged-read counterpart of `read_many`, for page materialization
     /// (#245): fetch each `(logical_path, offset, length)` range as one S3
     /// ranged GET (`Range: bytes=offset-offset+length-1`), KBs instead of
@@ -3469,6 +3487,84 @@ async fn wait_for_budget(
     }
 }
 
+/// Cloneable handle for issuing S3 ranged GETs without re-checking local whole
+/// files (for callers that already verified the target file is not whole on
+/// disk).
+#[derive(Clone)]
+pub struct S3RangeClient {
+    client: aws_sdk_s3::Client,
+    bucket: String,
+    prefix: String,
+}
+
+impl S3RangeClient {
+    /// Fetch byte range `[offset, offset + length)` of logical `path` from S3,
+    /// charging `request` and reserving `budget` while in flight.
+    pub async fn fetch_remote(
+        &self,
+        path: &str,
+        offset: u64,
+        length: u64,
+        budget: Option<Arc<HydrationBudget>>,
+        request: &Arc<RequestHydration>,
+    ) -> Result<Vec<u8>, KoshaError> {
+        fetch_range_remote_only(
+            &self.client,
+            &self.bucket,
+            &self.prefix,
+            path,
+            offset,
+            length,
+            budget,
+            request,
+        )
+        .await
+    }
+}
+
+/// Fetch one byte range directly from S3 (no local whole-file `stat`), charged
+/// to `request` and bounded by `budget`.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_range_remote_only(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    prefix: &str,
+    path: &str,
+    offset: u64,
+    length: u64,
+    budget: Option<Arc<HydrationBudget>>,
+    request: &Arc<RequestHydration>,
+) -> Result<Vec<u8>, KoshaError> {
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    if request.is_shed() || !request.charge(length) {
+        return Err(KoshaError::Overloaded(format!(
+            "ranged read of {path} would put this request over its byte ceiling"
+        )));
+    }
+    let _permit = reserve_budget(budget.as_ref(), request, "ranged read of", path, length).await?;
+
+    let s3_key = join_s3_key(prefix, path);
+    let range = format!("bytes={}-{}", offset, offset + length - 1);
+    let bytes = match get_object_with_retry_ranged(client, bucket, &s3_key, Some(&range)).await {
+        Ok(bytes) => bytes.into_bytes(),
+        Err(e) => {
+            request.refund(length);
+            return Err(e);
+        }
+    };
+    if bytes.is_empty() {
+        return Err(KoshaError::NotFound(format!(
+            "ranged GET {s3_key} [{range}] returned no bytes"
+        )));
+    }
+    if (bytes.len() as u64) < length {
+        request.refund(length - bytes.len() as u64);
+    }
+    Ok(bytes.to_vec())
+}
+
 /// Fetch one byte range for [`S3Storage::read_ranges`]: from the local file
 /// when the whole object is already on disk (files at their real path are
 /// only ever renamed into place complete), otherwise as an S3 ranged GET.
@@ -3504,31 +3600,10 @@ async fn fetch_range_one(
         }
     }
 
-    if request.is_shed() || !request.charge(length) {
-        return Err(KoshaError::Overloaded(format!(
-            "ranged read of {path} would put this request over its byte ceiling"
-        )));
-    }
-    let _permit = reserve_budget(budget.as_ref(), request, "ranged read of", path, length).await?;
-
-    let s3_key = join_s3_key(prefix, path);
-    let range = format!("bytes={}-{}", offset, offset + length - 1);
-    let bytes = match get_object_with_retry_ranged(client, bucket, &s3_key, Some(&range)).await {
-        Ok(bytes) => bytes.into_bytes(),
-        Err(e) => {
-            request.refund(length);
-            return Err(e);
-        }
-    };
-    if bytes.is_empty() {
-        return Err(KoshaError::NotFound(format!(
-            "ranged GET {s3_key} [{range}] returned no bytes"
-        )));
-    }
-    if (bytes.len() as u64) < length {
-        request.refund(length - bytes.len() as u64);
-    }
-    Ok(bytes.to_vec())
+    fetch_range_remote_only(
+        client, bucket, prefix, path, offset, length, budget, request,
+    )
+    .await
 }
 
 /// Files of one segment uploaded at once (`KOSHA_UPLOAD_CONCURRENCY`,

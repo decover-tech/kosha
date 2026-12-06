@@ -166,6 +166,7 @@ All **s3**. Read in `AppState::new` (`crates/kosha-server/src/main.rs`).
 | --- | --- | --- | --- |
 | `KOSHA_HYDRATE_CONCURRENCY` | Parallel S3 GETs within one full-segment hydration | `16` | requests |
 | `KOSHA_SCORING_HYDRATE_CONCURRENCY` | Parallel GETs for small files: the scoring set, footer prefetch and page doc stores | `64` | requests |
+| `KOSHA_RANGED_GET_CONCURRENCY` | Parallel ranged S3 GETs for sub-object span reads: blocked dictionary blocks, posting spans, doc-store pages and vector spans (`dict_spans`, `posting_spans`, `doc_spans`) | `256` | requests |
 | `KOSHA_MAX_CONCURRENT_HYDRATIONS` | Independent hydration operations in flight per process | `4` | operations |
 | `KOSHA_HYDRATE_BYTE_BUDGET` | Process-wide cap on in-flight hydration bytes; also the pre-GET chunk size | `1073741824` (1 GiB) | bytes |
 | `KOSHA_HYDRATE_TENANT_MAX_INFLIGHT_BYTES` | Cap on one tenant's in-flight hydration bytes, so one tenant's cold start cannot hold all of the pod's S3 bandwidth (#342, `hydration_budget.rs`). Work-conserving: the cap binds only while another tenant holds or waits for hydration budget, so a lone tenant (or a pod serving only pre-#262 bare namespaces) may use the whole budget. A single object larger than the cap is admitted when it fits the global budget and no other tenant is waiting | half of `KOSHA_HYDRATE_BYTE_BUDGET` | bytes |
