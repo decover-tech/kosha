@@ -169,7 +169,7 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
                 } else {
                     Read
                 },
-                if index.is_empty() {
+                if index.is_empty() || kosha_core::pattern::is_pattern_expr(&index) {
                     Target::Filtered
                 } else {
                     Target::Path(index)
@@ -364,6 +364,17 @@ mod tests {
         ("GET", "/docs/_field_caps", Scope::Read),
         ("GET", "/_cat/indices", Scope::Read),
         ("GET", "/_cat/indices/docs", Scope::Read),
+        ("GET", "/_aliases", Scope::Read),
+        ("POST", "/_aliases", Scope::Admin),
+        ("GET", "/docs/_alias", Scope::Read),
+        ("PUT", "/docs/_alias/logs-current", Scope::Admin),
+        ("DELETE", "/docs/_alias/logs-current", Scope::Admin),
+        ("HEAD", "/_alias/logs-current", Scope::Read),
+        ("POST", "/logs-*/_search", Scope::Read),
+        ("POST", "/_all/_search", Scope::Read),
+        ("GET", "/logs-*/_mapping", Scope::Read),
+        ("GET", "/logs-*/_field_caps", Scope::Read),
+        ("GET", "/_cat/indices/logs-*", Scope::Read),
         ("POST", "/opensearch/docs/_doc", Scope::Write),
         ("PUT", "/opensearch/docs/_doc/d1", Scope::Write),
         ("POST", "/opensearch/docs/_doc/d1", Scope::Write),
@@ -485,6 +496,14 @@ mod tests {
         ("GET", "/_field_caps"),
         ("POST", "/_field_caps"),
         ("GET", "/_cat/indices"),
+        ("GET", "/_aliases"),
+        ("POST", "/_aliases"),
+        ("HEAD", "/_alias/logs-current"),
+        ("POST", "/logs-*/_search"),
+        ("POST", "/_all/_search"),
+        ("GET", "/logs-*/_mapping"),
+        ("GET", "/logs-*/_field_caps"),
+        ("GET", "/_cat/indices/logs-*"),
         ("POST", "/_bulk"),
         ("PUT", "/_bulk"),
         ("PUT", "/_index_template/logs"),

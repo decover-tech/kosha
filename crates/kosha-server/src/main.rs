@@ -57,6 +57,7 @@ mod compaction_sched;
 mod opensearch_byquery;
 mod opensearch_docs;
 mod opensearch_indices;
+mod opensearch_multi;
 mod opensearch_routes;
 mod opensearch_scroll;
 mod placement;
