@@ -2279,3 +2279,249 @@ fn r2_retake_under_new_token_after_takeover_and_release() {
         "A published nothing"
     );
 }
+
+/// An `AppState` in its `Arc`, wired the way `main` wires it (the writer's
+/// `DocIdFetcher` installed).
+#[cfg(feature = "s3")]
+fn wired(state: AppState) -> Arc<AppState> {
+    let mut state = Some(state);
+    Arc::new_cyclic(|weak| {
+        let mut state = state.take().unwrap();
+        state.wire_self_ref(weak);
+        state
+    })
+}
+
+/// What a WAL-indexer takeover committed, for comparing two ways of
+/// taking a namespace over.
+#[cfg(feature = "s3")]
+#[derive(Debug, PartialEq)]
+struct Takeover {
+    /// Live ids (searched for "doc"), and those holding the second version.
+    ids: Vec<String>,
+    updated: Vec<String>,
+    /// Committed segments' doc counts and deleted positions, in order.
+    segments: Vec<(u32, usize)>,
+}
+
+/// Indexer A indexes six documents; then ingest replaces two of them and
+/// adds one, and indexer B, which never saw the namespace,
+/// indexes that. `fetch_id_files`: B has the `DocIdFetcher` main installs
+/// (the change); otherwise none, so B makes A's segments local first (the
+/// path before it). Returns what B committed and the files of A's segment
+/// that B fetched.
+#[cfg(feature = "s3")]
+fn take_over_after_another_indexer(name: &str, fetch_id_files: bool) -> (Takeover, Vec<String>) {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(
+            Arc::new(kosha_write::object_wal::MemoryObjectBackend::new()),
+            "ingest-0",
+        )
+        .unwrap(),
+    );
+    let ttl = Duration::from_secs(30);
+    let s3 = FakeS3::start(temp_dir(name));
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let ingest = wired(s3.attach(ingest));
+    let (a, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+    let a = wired(s3.attach(a));
+    let (b, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+    let b = s3.attach(b);
+    let b = if fetch_id_files {
+        wired(b)
+    } else {
+        Arc::new(b)
+    };
+    assert_eq!(b.indexer.fetches_doc_ids(), fetch_id_files);
+    let (reader, _) = wal_state(&shared, role::Role::Query, None, None, ttl);
+    let reader = s3.attach(reader);
+
+    let docs = |ids: &[&str], version: &str| -> serde_json::Value {
+        let documents: Vec<serde_json::Value> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                serde_json::json!({"id": id, "fields": [
+                    {"name": "title", "field_type": "Text", "value": format!("doc {id} {version}")},
+                    {"name": "emb", "field_type": "Vector",
+                     "value": serde_json::to_string(
+                         &[i as f32, 1.0, version.len() as f32, 0.5]).unwrap()}
+                ]})
+            })
+            .collect();
+        serde_json::json!({ "documents": documents })
+    };
+    let post = |body: serde_json::Value| {
+        let response = call(&ingest, "POST /v1/namespaces/docs/documents", body);
+        assert_eq!(status(&response), 200, "{response}");
+    };
+    post(docs(&["a", "b", "c", "d", "e", "f"], "first"));
+    assert_eq!(split_tick(&ingest, &a).indexed_records, 1);
+    assert_eq!(
+        a.wal_index_leases.in_pass(),
+        0,
+        "a finished pass is forgotten"
+    );
+    let a_segment = committed(&shared).segments[0].segment_id.0.clone();
+    ingest.run_manifest_refresh_tick();
+
+    post(docs(&["a", "b", "g"], "second"));
+    s3.gets.lock().unwrap().clear();
+    let report = split_tick(&ingest, &b);
+    assert_eq!(
+        (
+            report.indexed_namespaces,
+            report.errors,
+            report.skipped_leased
+        ),
+        (1, 0, 0)
+    );
+    let mut fetched: Vec<String> = s3
+        .gets
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|key| key.contains(&a_segment))
+        .filter_map(|key| key.rsplit('/').next().map(str::to_owned))
+        .collect();
+    fetched.sort();
+    fetched.dedup();
+
+    reader.run_manifest_refresh_tick();
+    let search = |text: &str| -> Vec<String> {
+        let response = call(
+            &reader,
+            "POST /v1/namespaces/docs/search",
+            serde_json::json!({"query_text": text, "top_k": 100}),
+        );
+        assert_eq!(status(&response), 200, "{response}");
+        let body: serde_json::Value =
+            serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let mut ids: Vec<String> = body["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["doc_id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let manifest = committed(&shared);
+    let segments = manifest
+        .segments
+        .iter()
+        .map(|entry| {
+            let dead = manifest
+                .deletion_vectors
+                .get(&entry.segment_id)
+                .map_or(0, |dv| dv.count as usize)
+                .max(
+                    manifest
+                        .tombstones
+                        .get(&entry.segment_id)
+                        .map_or(0, |set| set.len()),
+                );
+            (entry.doc_count, dead)
+        })
+        .collect();
+    (
+        Takeover {
+            ids: search("doc"),
+            updated: search("second"),
+            segments,
+        },
+        fetched,
+    )
+}
+
+/// P5 fix F: an indexer that takes a namespace over after another indexer
+/// published it reads only the id files of the segments it did not build
+/// (`footer.json`, `doc_store.offsets`, `_COMMIT`: the `DocIdFetcher`,
+/// #832), not the segments (doc store, postings, vectors), and commits
+/// exactly what the full download committed: the replaced documents'
+/// first copies are deleted (no duplicate ids).
+#[cfg(feature = "s3")]
+#[test]
+fn wal_indexer_takeover_reads_id_files_only_and_commits_the_same_as_hydrating() {
+    let (hydrated, hydrated_fetched) = take_over_after_another_indexer("takeover-hydrate", false);
+    let (by_ids, ids_fetched) = take_over_after_another_indexer("takeover-ids", true);
+    let expected = Takeover {
+        ids: ["a", "b", "c", "d", "e", "f", "g"]
+            .map(String::from)
+            .to_vec(),
+        updated: ["a", "b", "g"].map(String::from).to_vec(),
+        segments: vec![(6, 2), (3, 0)],
+    };
+    assert_eq!(hydrated, expected);
+    assert_eq!(by_ids, expected);
+    assert!(
+        hydrated_fetched.iter().any(|f| f == "doc_store.bin")
+            && hydrated_fetched
+                .iter()
+                .any(|f| kosha_core::is_vector_index_file(f)),
+        "the path before downloaded the segment: {hydrated_fetched:?}"
+    );
+    let id_files: Vec<&str> = kosha_segment::DOC_ID_FILES
+        .iter()
+        .copied()
+        .chain([segment_commit::COMMIT_FILE])
+        .collect();
+    assert!(
+        !ids_fetched.is_empty() && ids_fetched.iter().all(|f| id_files.contains(&f.as_str())),
+        "takeover fetched more than id files: {ids_fetched:?}"
+    );
+}
+
+/// A WAL-indexer thread that unwinds (a pass panicked) releases the leases
+/// its running passes held: before, the renewer kept such a lease alive for
+/// the life of the process, so no other indexer could take the namespace.
+#[test]
+fn an_unwinding_wal_indexer_releases_its_leases() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Indexer, true);
+    let (b, _) = state(&shared, role::Role::Indexer, true);
+    let first = NamespaceId("acme/first".into());
+    let second = NamespaceId("acme/second".into());
+    for namespace in [&first, &second] {
+        a.writer_leases.token(namespace, &a.controller).unwrap();
+        a.wal_index_leases.hold_for_test(namespace);
+    }
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = wal_indexer::ReleaseOnPanic(&a);
+        panic!("a pass panicked");
+    }));
+    assert!(unwound.is_err());
+    for namespace in [&first, &second] {
+        assert!(
+            b.writer_leases.token(namespace, &b.controller).is_ok(),
+            "{} still held",
+            namespace.0
+        );
+    }
+    // Without a panic the guard releases nothing.
+    let other = NamespaceId("acme/other".into());
+    a.writer_leases.token(&other, &a.controller).unwrap();
+    a.wal_index_leases.hold_for_test(&other);
+    drop(wal_indexer::ReleaseOnPanic(&a));
+    assert!(b.writer_leases.token(&other, &b.controller).is_err());
+}
