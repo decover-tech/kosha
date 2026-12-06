@@ -4406,7 +4406,9 @@ mod tests {
         let build = |records: &RecoveredRecords, ns: &NamespaceId| {
             let dir = temp_dir("segments-identical");
             let indexer = crate::Indexer::new(dir.clone());
-            assert!(indexer.index_wal_records(ns, &origin, records.clone()).unwrap());
+            assert!(indexer
+                .index_wal_records(ns, &origin, records.clone())
+                .unwrap());
             let manifest = indexer.manifest(ns).unwrap();
             let mut files = Vec::new();
             for (n, segment) in manifest.segments.iter().enumerate() {
