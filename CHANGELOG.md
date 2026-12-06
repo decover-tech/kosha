@@ -6,6 +6,19 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.6.6] - 2026-12-05
+
+Hotfix on the 0.6.5 line (branch `release/0.6.x`): parallel streaming multipart S3 uploads only (#914).
+
+### Performance
+
+- S3 uploads: stream local files `> 5 MiB` directly from disk in adaptive `8 MiB` (`<= 128 MiB`) /
+  `16 MiB` (`> 128 MiB`) multipart chunks across up to `min(KOSHA_UPLOAD_CONCURRENCY, 32)` parallel
+  `upload_part` streams (`<= 512 MiB` peak buffer RAM across a batch), computing `_COMMIT` CRC32
+  incrementally instead of buffering whole multi-GB files in memory; dispatch files largest-first
+  (LPT) in `sync_segment_dirs`, parallelize in-memory `put_bytes` multipart uploads, and call
+  best-effort `AbortMultipartUpload` on failure (#914).
+
 ## [0.6.5] - 2026-12-05
 
 Hotfix on the 0.6.4 line (branch `release/0.6.x`): backport of PR #906 first-time BM25 query latency fixes only.
