@@ -522,6 +522,69 @@ impl ApiError {
     }
 }
 
+/// `raw`, an error response this server or a shard peer rendered, for a
+/// write that may have taken effect although `raw` reports a failure:
+/// another shard of the write applied its part, or the write's records
+/// were already durable when the failure came. Its body says
+/// `details.outcome: "unknown"`, and, unless replaying the identical
+/// request is harmless (`replay_safe`, `WriteMode::replay_safe`),
+/// `retryable: false` with no `retry_after_ms` and no `Retry-After`: a
+/// retried scripted update would apply twice where it already landed.
+/// Status, `code` and every other field and header are kept, so the cause
+/// (a 429 shed, a 409 conflict) stays visible. Never makes a response
+/// retryable that was not.
+pub(crate) fn with_outcome_unknown(raw: &str, replay_safe: bool) -> String {
+    let Some((head, body)) = raw.split_once("\r\n\r\n") else {
+        // Every response this server renders has a head and a body.
+        return ApiError::new(ErrorCode::Internal, raw.to_string())
+            .detail("outcome", "unknown")
+            .into_raw();
+    };
+    let mut json = match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(object)) => object,
+        _ => {
+            let mut object = serde_json::Map::new();
+            object.insert("error".into(), body.into());
+            object
+        }
+    };
+    let details = json
+        .entry("details")
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    if !details.is_object() {
+        *details = serde_json::Value::Object(Default::default());
+    }
+    details["outcome"] = "unknown".into();
+    if !replay_safe {
+        json.insert("retryable".into(), false.into());
+        json.remove("retry_after_ms");
+    }
+    let body = serde_json::Value::Object(json).to_string();
+    let mut out = String::with_capacity(head.len() + body.len() + 32);
+    for (i, line) in head.split("\r\n").enumerate() {
+        let name = line
+            .split_once(':')
+            .map(|(name, _)| name.trim().to_ascii_lowercase());
+        let dropped = i > 0
+            && (name.as_deref() == Some("content-length")
+                || (!replay_safe && name.as_deref() == Some("retry-after")));
+        if !dropped {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str(&format!("content-length: {}\r\n\r\n{body}", body.len()));
+    out
+}
+
+/// Whether `raw` (an error response) says its write may have taken effect
+/// (`details.outcome: "unknown"`).
+pub(crate) fn says_outcome_unknown(raw: &str) -> bool {
+    raw.split_once("\r\n\r\n")
+        .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+        .is_some_and(|body| body["details"]["outcome"] == "unknown")
+}
+
 /// The raw response for `code` with `message` and nothing else.
 pub(crate) fn api_error(code: ErrorCode, message: &str) -> String {
     ApiError::new(code, message).into_raw()
@@ -648,6 +711,39 @@ mod tests {
         assert_eq!(header(&headers, "retry-after"), None);
     }
 
+    /// A failure of a write that may have landed keeps its status, code and
+    /// reason, says `outcome: "unknown"`, and stops promising a safe retry
+    /// unless replaying is harmless.
+    #[test]
+    fn outcome_unknown_keeps_the_cause_and_drops_the_retry_promise() {
+        let shed = ApiError::new(ErrorCode::Overloaded, "unindexed backlog at its cap")
+            .detail("reason", "unindexed_backlog")
+            .into_raw();
+        let (status, headers, body) = parts(&with_outcome_unknown(&shed, false));
+        assert_eq!(status, 429);
+        assert_eq!(body["code"], "overloaded");
+        assert_eq!(body["details"]["reason"], "unindexed_backlog");
+        assert_eq!(body["details"]["outcome"], "unknown");
+        assert_eq!(body["retryable"], false);
+        assert!(body.get("retry_after_ms").is_none());
+        assert_eq!(header(&headers, "retry-after"), None);
+        assert!(says_outcome_unknown(&with_outcome_unknown(&shed, false)));
+        assert!(!says_outcome_unknown(&shed));
+
+        // Replay-safe: still retryable, but the outcome is not hidden.
+        let (_, headers, body) = parts(&with_outcome_unknown(&shed, true));
+        assert_eq!(body["retryable"], true);
+        assert_eq!(body["details"]["outcome"], "unknown");
+        assert_eq!(header(&headers, "retry-after"), Some("1"));
+
+        // Never turns a non-retryable answer retryable.
+        let invalid = api_error(ErrorCode::InvalidArgument, "bad vector");
+        let (status, _, body) = parts(&with_outcome_unknown(&invalid, true));
+        assert_eq!(status, 400);
+        assert_eq!(body["retryable"], false);
+        assert_eq!(body["details"]["outcome"], "unknown");
+    }
+
     #[test]
     fn request_ids_are_sanitized_or_generated() {
         assert_eq!(begin_request(Some("abc-123\r\nx: y")), "abc-123xy");
@@ -758,7 +854,7 @@ mod tests {
              | field | meaning |\n|---|---|\n\
              | `error` | Human-readable. Not stable: never parse it. |\n\
              | `code` | The stable machine contract (table below). |\n\
-             | `retryable` | The identical request may succeed later, and the server did not apply it. A forwarded write whose outcome is unknown (the ingest pod may have applied it) says `retryable: false` and `details.outcome: \"unknown\"`, whatever its code; retry it only if the operation is idempotent. |\n\
+             | `retryable` | Replaying the identical request is safe and may succeed. Usually the server applied nothing. A write that may have taken effect says `details.outcome: \"unknown\"` whatever its code (see [Writes whose outcome is unknown](#writes-whose-outcome-is-unknown)). It is still `retryable: true` when a replay is harmless, such as a plain upsert. It says `retryable: false` when a replay is not harmless (a scripted update, a `not_exists` or `lt` conditional write), and for a write forwarded to the ingest pod whose answer was lost; retry those only if you know the operation is idempotent. |\n\
              | `retry_after_ms` | Present exactly when `retryable` is true. The `Retry-After` header carries the same delay in whole seconds (at least 1). |\n\
              | `request_id` | Equals the `X-Request-Id` response header (the caller's, sanitized, or a generated one). Quote it in bug reports. |\n\
              | `details` | Code-specific; keys are only ever added. |\n\
@@ -783,8 +879,30 @@ mod tests {
                 code.description()
             ));
         }
+        out.push('\n');
         out.push_str(
-            "\n## Object-store failures on writes\n\n\
+            r#"## Writes whose outcome is unknown
+
+`details.outcome: "unknown"` can be added to an error of any code on a write route. It means part or all of the write may already have taken effect. The status and `code` still say what failed, for example a 429 `overloaded` shed, a 409 `write_conflict`, a 500 `internal`, or a 503 `object_store` or `control_store`. It is set when:
+
+- one shard of a sharded write (index, replace, conditional write, update, delete by filter) applied its part and another failed;
+- the write's records were already durable in the write-ahead log when a later step failed, for example a publication that lost to another writer (409);
+- a write forwarded to another pod (the ingest pod, a shard's owner) was sent and its answer never arrived.
+
+`retryable` is then true only when replaying the write is harmless: plain upserts, deletes, `doc` merges, and `lte`/`eq` conditional writes. It is false for a scripted update and for a `not_exists` or `lt` conditional write. Read the documents back before replaying those.
+
+## Control-store failures
+
+A control store (Postgres) that cannot be reached is `unavailable` with `details.reason: "control_store"`, retryable. That covers no connection, a pool timeout, too many connections, the server starting up or shutting down, a read-only endpoint during failover, and a cancelled statement or lock timeout. A failure that a retry cannot fix, such as a constraint violation or a schema mismatch, is `internal` (500) and not retryable. A search of a namespace this pod has already loaded keeps answering from the last manifest it loaded while the control store is failing.
+
+## Object-store reads
+
+Every object-store GET has deadlines. Its response headers must arrive within `KOSHA_S3_GET_FIRST_BYTE_TIMEOUT_MS` (default 5 s) per attempt. Its body must arrive within that time plus its length at `KOSHA_S3_GET_MIN_BYTES_PER_SEC` (default 256 KiB/s). A GET that misses either deadline is a transient failure: it is retried, and if every retry fails the request answers `unavailable` with `details.reason: "object_store"`, retryable. A permanent answer, such as access denied or a missing object, is not retried.
+
+"#,
+        );
+        out.push_str(
+            "## Object-store failures on writes\n\n\
              A transient object-store failure (throttling, a 5xx, a timeout, a dropped \
              connection) is `unavailable` with `details.reason: \"object_store\"`. On a \
              write route (index, replace, update) `details.outcome` says what happened \

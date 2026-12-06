@@ -200,12 +200,10 @@ mod pg {
          (EXTRACT(EPOCH FROM completed_at) * 1000)::BIGINT AS completed_ms, \
          (EXTRACT(EPOCH FROM expires_at) * 1000)::BIGINT AS expires_ms";
 
-    fn io_error(e: sqlx::Error) -> KoshaError {
-        KoshaError::ControlPlane(e.to_string())
-    }
+    use crate::postgres::control_plane_error as io_error;
 
     fn json_error(id: &str, what: &str, e: serde_json::Error) -> KoshaError {
-        KoshaError::ControlPlane(format!("export {id}: unreadable {what}: {e}"))
+        crate::postgres::corrupt_row(format!("export {id}: unreadable {what}: {e}"))
     }
 
     fn ms(value: Option<i64>) -> Option<u64> {
@@ -218,7 +216,7 @@ mod pg {
         let id = get_str("id")?;
         let state_raw = get_str("state")?;
         let state = ExportState::parse(&state_raw).ok_or_else(|| {
-            KoshaError::ControlPlane(format!("export {id}: unknown state '{state_raw}'"))
+            crate::postgres::corrupt_row(format!("export {id}: unknown state '{state_raw}'"))
         })?;
         let versions: Vec<(String, u64)> = serde_json::from_str(&get_str("versions")?)
             .map_err(|e| json_error(&id, "versions", e))?;
@@ -266,10 +264,8 @@ mod pg {
         export: &NewExport,
     ) -> Result<ExportRecord, KoshaError> {
         let id = format!("exp-{}", uuid::Uuid::new_v4());
-        let pins = serde_json::to_string(&export.pins)
-            .map_err(|e| KoshaError::ControlPlane(format!("export pins: {e}")))?;
-        let versions = serde_json::to_string(&versions_of(export))
-            .map_err(|e| KoshaError::ControlPlane(format!("export versions: {e}")))?;
+        let pins = serde_json::to_string(&export.pins).map_err(KoshaError::Serde)?;
+        let versions = serde_json::to_string(&versions_of(export)).map_err(KoshaError::Serde)?;
         let row = sqlx::query(&format!(
             "INSERT INTO kosha.exports \
              (id, tenant_id, namespace, include_vectors, versions, pins, upload_url, \
@@ -367,8 +363,7 @@ mod pg {
             }
         }
         apply(&mut record, update, 0);
-        let parts = serde_json::to_string(&record.parts)
-            .map_err(|e| KoshaError::ControlPlane(format!("export parts: {e}")))?;
+        let parts = serde_json::to_string(&record.parts).map_err(KoshaError::Serde)?;
         let row = sqlx::query(&format!(
             "UPDATE kosha.exports SET state = $2, parts = $3, documents = $4, bytes = $5, \
                error = $6, delivery_state = $7, delivery_error = $8, \

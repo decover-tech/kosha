@@ -163,6 +163,9 @@ pub enum OrgError {
     Conflict(String),
     /// The store failed (500).
     Store(String),
+    /// The store could not be reached: a transient Postgres failure (503,
+    /// retryable).
+    Unavailable(String),
 }
 
 impl std::fmt::Display for OrgError {
@@ -173,6 +176,7 @@ impl std::fmt::Display for OrgError {
             | OrgError::NotFound(m)
             | OrgError::Conflict(m) => f.write_str(m),
             OrgError::Store(m) => write!(f, "control plane error: {m}"),
+            OrgError::Unavailable(m) => write!(f, "control plane unavailable: {m}"),
         }
     }
 }

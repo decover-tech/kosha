@@ -1692,6 +1692,11 @@ pub(crate) enum WriteFailure {
     },
     /// Any other failure, as a ready-to-send response.
     Response(String),
+    /// A ready-to-send response for a failure that came after the write
+    /// may have taken effect (its records were durable, or another shard
+    /// of it applied), rendered with `outcome: "unknown"`
+    /// ([`api_error::with_outcome_unknown`]).
+    MaybeApplied(String),
 }
 
 impl From<String> for WriteFailure {
@@ -1709,12 +1714,53 @@ impl WriteFailure {
                 maybe_applied,
             } => write_storage_unavailable(&context, &error, mode, maybe_applied),
             Self::Response(response) => response,
+            Self::MaybeApplied(response) => {
+                api_error::with_outcome_unknown(&response, mode.replay_safe)
+            }
+        }
+    }
+
+    /// This failure for a write that may have taken effect anyway.
+    fn maybe_applied(self) -> Self {
+        match self {
+            Self::Storage { context, error, .. } => Self::Storage {
+                context,
+                error,
+                maybe_applied: true,
+            },
+            Self::Response(response) | Self::MaybeApplied(response) => Self::MaybeApplied(response),
+        }
+    }
+
+    /// Whether this failure says the write may have taken effect.
+    fn may_have_applied(&self) -> bool {
+        match self {
+            Self::Storage { maybe_applied, .. } => *maybe_applied,
+            Self::Response(response) => api_error::says_outcome_unknown(response),
+            Self::MaybeApplied(_) => true,
         }
     }
 }
 
-/// [`write_error`] before rendering.
+/// [`write_error`] before rendering. At [`WriteStage::Durable`] every
+/// failure says the write may have taken effect: its records are in the
+/// WAL whatever went wrong after.
 fn write_failure(
+    state: &AppState,
+    ns: &NamespaceId,
+    context: &str,
+    error: &KoshaError,
+    stage: WriteStage,
+) -> WriteFailure {
+    let failure = write_failure_before_durable(state, ns, context, error, stage);
+    if stage == WriteStage::Durable {
+        failure.maybe_applied()
+    } else {
+        failure
+    }
+}
+
+fn write_failure_before_durable(
     state: &AppState,
     ns: &NamespaceId,
     context: &str,
@@ -1757,7 +1803,9 @@ fn write_failure(
 }
 
 /// [`publication_error`] for a write route whose records are already
-/// durable in the WAL: a transient store failure has outcome `unknown`.
+/// durable in the WAL: every failure has outcome `unknown` (a conflict's
+/// 409 included: the write already took effect, and a replayed scripted
+/// update would apply twice).
 fn write_publication_failure(context: &str, error: &KoshaError) -> WriteFailure {
     match error {
         KoshaError::StorageUnavailable { .. } => WriteFailure::Storage {
@@ -1765,25 +1813,21 @@ fn write_publication_failure(context: &str, error: &KoshaError) -> WriteFailure 
             error: error.replica(),
             maybe_applied: true,
         },
-        _ => WriteFailure::Response(publication_error(context, error)),
+        _ => WriteFailure::MaybeApplied(publication_error(context, error)),
     }
 }
 
-/// One answer for a write fanned out over shards. A transient store
-/// failure on one shard while another shard applied its part (or may
-/// have) leaves the write as a whole possibly applied: its outcome is
-/// `unknown`, whatever the failing shard's own was. Otherwise the first
-/// failure answers, as before.
+/// One answer for a write fanned out over shards. A failure on one shard
+/// while another shard applied its part (or may have) leaves the write as
+/// a whole possibly applied, whatever the failing shard's own answer was
+/// (a transient store failure, a 429 backpressure shed, a 409 conflict):
+/// its outcome is `unknown`, and it is retryable only when replaying it
+/// is harmless ([`WriteMode::replay_safe`], applied when rendered).
+/// Otherwise the first failure answers, as before.
 fn combine_shard_writes(results: Vec<Result<usize, WriteFailure>>) -> Result<usize, WriteFailure> {
-    let partly_applied = results.iter().any(|r| {
-        matches!(
-            r,
-            Ok(_)
-                | Err(WriteFailure::Storage {
-                    maybe_applied: true,
-                    ..
-                })
-        )
+    let partly_applied = results.iter().any(|r| match r {
+        Ok(count) => *count > 0,
+        Err(failure) => failure.may_have_applied(),
     });
     let mut total = 0;
     let mut failure = None;
@@ -1797,15 +1841,62 @@ fn combine_shard_writes(results: Vec<Result<usize, WriteFailure>>) -> Result<usi
     }
     match failure {
         None => Ok(total),
-        Some(WriteFailure::Storage { context, error, .. }) if partly_applied => {
-            Err(WriteFailure::Storage {
-                context,
-                error,
-                maybe_applied: true,
-            })
+        Some(failure) if partly_applied => {
+            log_partly_applied_shard_write();
+            Err(failure.maybe_applied())
         }
         Some(failure) => Err(failure),
     }
+}
+
+/// [`combine_shard_writes`] for a fan-out whose shards answer with
+/// ready-to-send responses: every shard's result in shard order, or the
+/// first failure, rendered with `outcome: "unknown"` when another shard
+/// applied its part (`applied`) or may have.
+pub(crate) fn combine_shard_responses<T>(
+    results: Vec<Result<T, String>>,
+    applied: impl Fn(&T) -> bool,
+    mode: WriteMode,
+) -> Result<Vec<T>, String> {
+    combine_shard_writes_with(results, applied).map_err(|failure| failure.render(mode))
+}
+
+fn combine_shard_writes_with<T>(
+    results: Vec<Result<T, String>>,
+    applied: impl Fn(&T) -> bool,
+) -> Result<Vec<T>, WriteFailure> {
+    let partly_applied = results.iter().any(|r| match r {
+        Ok(value) => applied(value),
+        Err(response) => api_error::says_outcome_unknown(response),
+    });
+    let mut values = Vec::with_capacity(results.len());
+    let mut failure = None;
+    for result in results {
+        match result {
+            Ok(value) => values.push(value),
+            Err(response) => {
+                failure.get_or_insert(response);
+            }
+        }
+    }
+    match failure {
+        None => Ok(values),
+        Some(response) if partly_applied => {
+            log_partly_applied_shard_write();
+            Err(WriteFailure::MaybeApplied(response))
+        }
+        Some(response) => Err(WriteFailure::Response(response)),
+    }
+}
+
+/// The one log line for a sharded write that failed after part of it
+/// applied: the client sees `outcome: "unknown"`, the log says why.
+fn log_partly_applied_shard_write() {
+    eprintln!(
+        "WARN: sharded write failed on a shard after another shard applied its part; \
+         answering outcome=unknown{}",
+        api_error::log_rid()
+    );
 }
 
 /// How a write was asked for, which decides what its error responses
@@ -1941,10 +2032,13 @@ fn storage_unavailable_error(context: &str, error: &KoshaError) -> ApiError {
 
 /// The response for a [`KoshaError`] a route has no more specific answer
 /// for: a transient object-store failure is the retryable 503
-/// ([`storage_unavailable`]); anything else a 500 whose detail is logged.
-fn server_error(context: &str, error: &KoshaError) -> String {
+/// ([`storage_unavailable`]), a control store that could not be reached
+/// the retryable 503 [`control_store_unavailable`] (it was a 500, which
+/// clients do not retry); anything else a 500 whose detail is logged.
+pub(crate) fn server_error(context: &str, error: &KoshaError) -> String {
     match error {
         KoshaError::StorageUnavailable { .. } => storage_unavailable(context, error),
+        KoshaError::ControlPlane(_) => control_store_unavailable(&format!("{context}: {error}")),
         _ => api_error(ErrorCode::Internal, &format!("{context}: {error}")),
     }
 }
@@ -3611,12 +3705,15 @@ impl AppState {
         self.writer_leases
             .check_writable(&self.controller)
             .err()
-            .map(|error| {
-                ApiError::new(ErrorCode::Unavailable, format!("write refused: {error}"))
-                    .redact("write refused: the control store is not writable")
-                    .detail("reason", "control_store")
-                    .retry_after(Duration::from_secs(1))
-                    .into_raw()
+            .map(|error| match error {
+                KoshaError::ControlPlane(_) => {
+                    ApiError::new(ErrorCode::Unavailable, format!("write refused: {error}"))
+                        .redact("write refused: the control store is not writable")
+                        .detail("reason", "control_store")
+                        .retry_after(Duration::from_secs(1))
+                        .into_raw()
+                }
+                other => server_error("write refused", &other),
             })
     }
 
@@ -12656,20 +12753,9 @@ fn write_conditional_sharded(
     });
     let mut total_written = 0usize;
     let mut paired = Vec::with_capacity(total_docs);
-    let mut first_err: Option<String> = None;
-    for res in per_shard {
-        match res {
-            Ok((count, items)) => {
-                total_written += count;
-                paired.extend(items);
-            }
-            Err(e) => {
-                first_err.get_or_insert(e);
-            }
-        }
-    }
-    if let Some(err) = first_err {
-        return Err(err);
+    for (count, items) in combine_shard_responses(per_shard, |(count, _)| *count > 0, mode)? {
+        total_written += count;
+        paired.extend(items);
     }
     paired.sort_by_key(|(idx, _)| *idx);
     let ordered = paired.into_iter().map(|(_, item)| item).collect();
@@ -13178,24 +13264,17 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
                     shard_forward::ForwardOutcome::Local => delete_in(state, &shard, &ns, &filter),
                 }
             });
-            let mut total_count = 0usize;
-            let mut total_bytes = 0u64;
-            let mut first_err: Option<String> = None;
-            for result in results {
-                match result {
-                    Ok((c, b)) => {
-                        total_count += c;
-                        total_bytes += b;
-                    }
-                    Err(e) => {
-                        first_err.get_or_insert(e);
-                    }
-                }
-            }
-            match first_err {
-                Some(err) => Err(err),
-                None => Ok((total_count, total_bytes)),
-            }
+            // A delete by filter is replay-safe: a retry deletes what is
+            // still there.
+            combine_shard_responses(results, |(count, _)| *count > 0, WriteMode::PLAIN).map(
+                |per_shard| {
+                    per_shard
+                        .into_iter()
+                        .fold((0usize, 0u64), |(c, b), (count, bytes)| {
+                            (c + count, b + bytes)
+                        })
+                },
+            )
         }
     };
     match deleted {
@@ -15332,13 +15411,11 @@ fn handle_put_metadata_with_ns(
         match state.indexer.set_schema(&ns, schema) {
             Ok(true) => {
                 if let Err(e) = state.publish_namespace(&ns) {
-                    return api_error(ErrorCode::Internal, &format!("publication failed: {e}"));
+                    return publication_error("publication failed", &e);
                 }
             }
             Ok(false) => {}
-            Err(e) => {
-                return api_error(ErrorCode::Internal, &format!("metadata update failed: {e}"))
-            }
+            Err(e) => return server_error("metadata update failed", &e),
         }
     }
     json_ok(&serde_json::json!({
@@ -18243,7 +18320,7 @@ fn search_error_response(e: &KoshaError) -> String {
 
 /// The 503 for a control-store (Postgres) failure: retryable, with
 /// `details.reason: "control_store"`.
-fn control_store_unavailable(message: &str) -> String {
+pub(crate) fn control_store_unavailable(message: &str) -> String {
     // `message` carries the store's own error (driver, SQL, hosts): log it.
     ApiError::new(ErrorCode::Unavailable, message)
         .redact("the control store is unavailable; retry")
@@ -20983,6 +21060,109 @@ mod tests {
         fn namespace_count(&self) -> usize {
             self.0.namespace_count()
         }
+    }
+
+    /// A control store where every manifest commit loses to another
+    /// writer: a publication ends in `ManifestConflict` (409).
+    struct ConflictingStore(kosha_control::Controller);
+    impl ControlStore for ConflictingStore {
+        fn create_namespace(&mut self, id: NamespaceId) -> Result<(), KoshaError> {
+            self.0.create_namespace(id)
+        }
+        fn ensure_namespace(&mut self, id: NamespaceId) {
+            self.0.ensure_namespace(id);
+        }
+        fn has_namespace(&self, id: &NamespaceId) -> bool {
+            self.0.has_namespace(id)
+        }
+        fn manifest(&self, id: &NamespaceId) -> Option<&kosha_core::Manifest> {
+            self.0.manifest(id)
+        }
+        fn manifest_mut(&mut self, id: &NamespaceId) -> Option<&mut kosha_core::Manifest> {
+            self.0.manifest_mut(id)
+        }
+        fn save_manifest(
+            &mut self,
+            id: &NamespaceId,
+            manifest: &kosha_core::Manifest,
+        ) -> Result<(), KoshaError> {
+            self.compare_and_swap_manifest(id, manifest.version, manifest.clone())
+        }
+        fn compare_and_swap_manifest(
+            &mut self,
+            id: &NamespaceId,
+            expected: u64,
+            _: kosha_core::Manifest,
+        ) -> Result<(), KoshaError> {
+            Err(KoshaError::ManifestConflict {
+                namespace: id.clone(),
+                expected,
+                actual: Some(expected + 1),
+            })
+        }
+        fn list_namespaces(&self) -> Vec<NamespaceId> {
+            self.0.list_namespaces().to_vec()
+        }
+        fn namespace_count(&self) -> usize {
+            self.0.namespace_count()
+        }
+    }
+
+    /// A write whose records were already durable in the WAL when its
+    /// publication lost (409 write_conflict) has taken effect: it says
+    /// `outcome: "unknown"`, and a scripted update, which a replay would
+    /// apply twice, is not retryable. A plain upsert stays retryable.
+    /// Before, both were the plain retryable 409.
+    #[test]
+    fn a_write_failing_after_durability_says_outcome_unknown() {
+        let state = test_state();
+        *state.controller.lock().unwrap() =
+            Box::new(ConflictingStore(kosha_control::Controller::new()));
+        let call = |line: &str, body: serde_json::Value| {
+            let response = route(
+                &format!("{line} HTTP/1.1\r\n"),
+                &HashMap::new(),
+                &serde_json::to_vec(&body).unwrap(),
+                "acme",
+                &state,
+            );
+            assert!(response.starts_with("HTTP/1.1 409"), "{line}: {response}");
+            (json_body(&response), response.contains("\r\nretry-after:"))
+        };
+        // A batch at the flush threshold (`KOSHA_FLUSH_THRESHOLD`, 1,000 by
+        // default) is flushed and published inside the write, after its
+        // WAL append.
+        let ids: Vec<String> = (0..1000).map(|i| format!("d{i}")).collect();
+        let docs: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({"id": id, "fields": [
+                    {"name": "rank", "field_type": "Integer", "value": "1"},
+                ]})
+            })
+            .collect();
+        let (body, retry_after) = call(
+            "POST /v1/namespaces/plain/documents",
+            serde_json::json!({"documents": docs}),
+        );
+        assert_eq!(body["code"], "write_conflict", "{body}");
+        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
+        assert_eq!(body["retryable"], true, "{body}");
+        assert!(retry_after, "{body}");
+
+        let (body, retry_after) = call(
+            "POST /v1/namespaces/scripted/update",
+            serde_json::json!({
+                "ids": ids,
+                "script": {"source": "ctx._source.rank = 2"},
+                "upsert": {"rank": 1},
+                "scripted_upsert": true,
+            }),
+        );
+        assert_eq!(body["code"], "write_conflict", "{body}");
+        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
+        assert_eq!(body["retryable"], false, "{body}");
+        assert!(!retry_after, "{body}");
     }
 
     #[test]
@@ -32974,6 +33154,119 @@ mod tests {
             serde_json::json!({"query_text": "", "filter": {"term": {"kind": "memo"}}, "max_results": 10}),
         );
         assert_eq!(remaining["total_hits"], 0);
+    }
+
+    /// A write fanned out over two shards that applied on one and was shed
+    /// (429, unindexed backlog) on the other may have taken effect: it says
+    /// `outcome: "unknown"`, and a scripted update or a `not_exists` write,
+    /// which a replay would apply twice or report `skipped`, is no longer
+    /// retryable. A plain upsert stays retryable (replay-safe). Before, the
+    /// shed shard's own retryable 429 answered for the whole write.
+    #[test]
+    fn a_sharded_write_partly_applied_says_outcome_unknown() {
+        let mut state = test_state();
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/split/shards",
+            serde_json::json!({"shards": 2}),
+        );
+        let on_shard = |shard: u32, skip: usize| -> String {
+            (0..)
+                .map(|i| format!("id-{i}"))
+                .filter(|id| kosha_core::sharding::shard_for_document(id, 2) == shard)
+                .nth(skip)
+                .unwrap()
+        };
+        let doc = |id: &str| {
+            serde_json::json!({"id": id, "fields": [
+                {"name": "body", "field_type": "Text", "value": "contract"},
+                {"name": "rank", "field_type": "Integer", "value": "1"},
+            ]})
+        };
+        let (a, b) = (on_shard(0, 0), on_shard(1, 0));
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/split/documents",
+            serde_json::json!({"documents": [doc(&a), doc(&b)]}),
+        );
+        shard_v1(
+            &state,
+            "POST /v1/namespaces/split/flush",
+            serde_json::json!({}),
+        );
+        state.unindexed_cap = unindexed::UnindexedCap {
+            max_bytes: 0,
+            max_docs: Some(1),
+        };
+        // Before each write: shard 1 at its unindexed cap, shard 0 empty.
+        let fillers = std::cell::Cell::new(10);
+        let call = |line: &str, body: serde_json::Value| {
+            shard_v1(
+                &state,
+                "POST /v1/namespaces/split/flush",
+                serde_json::json!({}),
+            );
+            fillers.set(fillers.get() + 1);
+            shard_v1(
+                &state,
+                "POST /v1/namespaces/split/documents",
+                serde_json::json!({"documents": [doc(&on_shard(1, fillers.get()))]}),
+            );
+            let response = route(
+                &format!("{line} HTTP/1.1\r\n"),
+                &HashMap::new(),
+                &serde_json::to_vec(&body).unwrap(),
+                "acme",
+                &state,
+            );
+            assert!(response.starts_with("HTTP/1.1 429"), "{line}: {response}");
+            let retry_after = response.contains("\r\nretry-after:");
+            (json_body(&response), retry_after)
+        };
+
+        // Scripted update: applied on shard 0, shed on shard 1.
+        let script = serde_json::json!({"source": "ctx._source.rank += 1"});
+        let (body, retry_after) = call(
+            "POST /v1/namespaces/split/update",
+            serde_json::json!({"ids": [a, b], "script": script}),
+        );
+        assert_eq!(body["code"], "overloaded", "{body}");
+        assert_eq!(body["details"]["reason"], "unindexed_backlog", "{body}");
+        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
+        assert_eq!(body["retryable"], false, "{body}");
+        assert!(
+            !retry_after && body.get("retry_after_ms").is_none(),
+            "{body}"
+        );
+
+        // A `not_exists` conditional write is not replay-safe either.
+        let (body, _) = call(
+            "POST /v1/namespaces/split/documents",
+            serde_json::json!({
+                "documents": [doc(&on_shard(0, 1)), doc(&on_shard(1, 2))],
+                "condition": {"not_exists": true},
+            }),
+        );
+        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
+        assert_eq!(body["retryable"], false, "{body}");
+
+        // A plain upsert is: still retryable, outcome no longer hidden.
+        let (body, retry_after) = call(
+            "POST /v1/namespaces/split/documents",
+            serde_json::json!({"documents": [doc(&on_shard(0, 2)), doc(&on_shard(1, 3))]}),
+        );
+        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
+        assert_eq!(body["retryable"], true, "{body}");
+        assert!(retry_after, "{body}");
+
+        // Nothing applied anywhere: the shard's own answer, unchanged.
+        let (body, retry_after) = call(
+            "POST /v1/namespaces/split/update",
+            serde_json::json!({"ids": [b], "script": script}),
+        );
+        assert!(body["details"].get("outcome").is_none(), "{body}");
+        assert_eq!(body["retryable"], true, "{body}");
+        assert!(retry_after, "{body}");
     }
 
     #[test]
