@@ -607,16 +607,40 @@ fn parse_bulk(default_index: &str, body: &[u8]) -> Result<Vec<Action>, OsError> 
                 )))
             }
         };
+        // Tolerate benign log-shipper metadata keys (`_type: "_doc"`,
+        // `require_alias`, `op_type`, `version`, `version_type`, `_routing`,
+        // `dynamic_templates`) emitted by Fluent Bit, Vector and Logstash (#705).
+        // Still reject unsupported mutating options like `pipeline`.
         if let Some(key) = meta.keys().find(|k| {
             !matches!(
                 k.as_str(),
-                "_index" | "_id" | "retry_on_conflict" | "routing"
+                "_index"
+                    | "_id"
+                    | "_type"
+                    | "_routing"
+                    | "routing"
+                    | "retry_on_conflict"
+                    | "require_alias"
+                    | "op_type"
+                    | "version"
+                    | "version_type"
+                    | "dynamic_templates"
             )
         }) {
             return Err(bad_request(format!(
                 "unsupported by Kosha: [{key}] in a bulk {op} action; nothing was written"
             )));
         }
+        let op = if op == "index"
+            && meta
+                .get("op_type")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v == "create")
+        {
+            "create"
+        } else {
+            op
+        };
         let index = meta
             .get("_index")
             .and_then(Value::as_str)

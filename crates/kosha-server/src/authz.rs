@@ -156,9 +156,11 @@ pub fn requirement(method: &str, path: &str) -> Requirement {
     // OpenSearch-shaped searches (#722) read the index they name.
     if let Some((op, index)) = crate::opensearch_routes::parse(method, path) {
         return match op {
-            // The cluster-level forms (`/_bulk`, `/_mget`) check the
-            // index of each item themselves.
-            crate::opensearch_routes::Op::Info => scoped(Read, Target::Filtered),
+            // The cluster-level forms (`/_bulk`, `/_mget`, health, templates)
+            // check the index of each item themselves or carry no tenant data.
+            crate::opensearch_routes::Op::Info | crate::opensearch_routes::Op::ClusterHealth => {
+                scoped(Read, Target::Filtered)
+            }
             op => scoped(
                 if op.admin() {
                     Admin
@@ -334,6 +336,16 @@ mod tests {
     const ROUTES: &[(&str, &str, Scope)] = &[
         ("POST", "/v1/namespaces/docs/search", Scope::Read),
         ("GET", "/opensearch", Scope::Read),
+        ("GET", "/opensearch/_cluster/health", Scope::Read),
+        ("POST", "/_bulk", Scope::Write),
+        ("PUT", "/_bulk", Scope::Write),
+        ("POST", "/docs/_bulk", Scope::Write),
+        ("POST", "/docs/_doc", Scope::Write),
+        ("POST", "/docs/_refresh", Scope::Write),
+        ("PUT", "/_index_template/logs", Scope::Write),
+        ("GET", "/_index_template/logs", Scope::Read),
+        ("HEAD", "/_index_template/logs", Scope::Read),
+        ("DELETE", "/_index_template/logs", Scope::Write),
         ("GET", "/opensearch/docs/_search", Scope::Read),
         ("POST", "/opensearch/docs/_search", Scope::Read),
         ("GET", "/opensearch/docs/_count", Scope::Read),
@@ -451,6 +463,13 @@ mod tests {
     /// the answer to a restricted key's namespaces.
     const FILTERED: &[(&str, &str)] = &[
         ("GET", "/opensearch"),
+        ("GET", "/opensearch/_cluster/health"),
+        ("POST", "/_bulk"),
+        ("PUT", "/_bulk"),
+        ("PUT", "/_index_template/logs"),
+        ("GET", "/_index_template/logs"),
+        ("HEAD", "/_index_template/logs"),
+        ("DELETE", "/_index_template/logs"),
         ("POST", "/opensearch/_mget"),
         ("POST", "/opensearch/_bulk"),
         ("POST", "/opensearch/_flush"),
