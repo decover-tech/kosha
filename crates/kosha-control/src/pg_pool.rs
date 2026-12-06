@@ -138,6 +138,108 @@ pub const BUSY_WAIT_ENV: &str = "KOSHA_POSTGRES_BUSY_WAIT_SECS";
 /// exiting and being restarted.
 pub const DEFAULT_BUSY_WAIT: Duration = Duration::from_secs(300);
 
+/// `KOSHA_PG_STATEMENT_TIMEOUT_MS`: per-statement execution bound applied to
+/// every session in Kosha's Postgres pools (`0` disables).
+pub const STATEMENT_TIMEOUT_ENV: &str = "KOSHA_PG_STATEMENT_TIMEOUT_MS";
+
+/// Default `statement_timeout` on every pooled Postgres session. Bounds any
+/// slow or abandoned statement (including hydration claims dropped at their
+/// client deadline) so it cannot pin a pool connection indefinitely.
+pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// `KOSHA_PG_LOCK_TIMEOUT_MS`: per-statement lock-wait bound applied to every
+/// session in Kosha's Postgres pools (`0` disables).
+pub const LOCK_TIMEOUT_ENV: &str = "KOSHA_PG_LOCK_TIMEOUT_MS";
+
+/// Default `lock_timeout` on every pooled Postgres session. Shorter than
+/// `DEFAULT_STATEMENT_TIMEOUT` and the default 30 s writer-lease TTL so row
+/// lock contention between manifest CAS and lease renewals fails fast with
+/// SQLSTATE `55P03` instead of pinning `leases` connections or the controller
+/// mutex. Startup migrations override this locally via
+/// `KOSHA_PG_MIGRATION_LOCK_TIMEOUT_SECS`.
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `KOSHA_PG_IDLE_IN_TRANSACTION_TIMEOUT_MS`: how long a pooled Postgres
+/// session may sit `idle in transaction` before Postgres terminates it and
+/// releases any locks it holds (`0` disables).
+pub const IDLE_IN_TRANSACTION_TIMEOUT_ENV: &str = "KOSHA_PG_IDLE_IN_TRANSACTION_TIMEOUT_MS";
+
+/// Default `idle_in_transaction_session_timeout` on every pooled Postgres
+/// session. Bounds how long a stalled client or a pod on a lost node can hold
+/// row or table locks (such as `RowExclusiveLock` on `kosha.manifests`) open
+/// across an abandoned transaction.
+pub const DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Postgres caps millisecond GUC timeouts (`statement_timeout`, `lock_timeout`,
+/// `idle_in_transaction_session_timeout`) at `INT_MAX` (`2_147_483_647` ms).
+const MAX_PG_TIMEOUT_MS: u64 = i32::MAX as u64;
+
+/// Session-level Postgres timeout bounds applied in `after_connect` to every
+/// connection across the `general`, `leases`, and `hydration` pools.
+/// `Duration::ZERO` sets the Postgres parameter to `0` (disabled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PgSessionTimeouts {
+    pub statement_timeout: Duration,
+    pub lock_timeout: Duration,
+    pub idle_in_transaction_session_timeout: Duration,
+}
+
+impl Default for PgSessionTimeouts {
+    fn default() -> Self {
+        Self {
+            statement_timeout: DEFAULT_STATEMENT_TIMEOUT,
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            idle_in_transaction_session_timeout: DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT,
+        }
+    }
+}
+
+impl PgSessionTimeouts {
+    /// Parse all three session timeouts from process environment variables.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_raw(
+            std::env::var(STATEMENT_TIMEOUT_ENV).ok().as_deref(),
+            std::env::var(LOCK_TIMEOUT_ENV).ok().as_deref(),
+            std::env::var(IDLE_IN_TRANSACTION_TIMEOUT_ENV)
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    /// Parse all three session timeouts from raw env-var strings.
+    pub fn from_raw(
+        statement_ms: Option<&str>,
+        lock_ms: Option<&str>,
+        idle_in_tx_ms: Option<&str>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            statement_timeout: timeout_ms_from(
+                STATEMENT_TIMEOUT_ENV,
+                statement_ms,
+                DEFAULT_STATEMENT_TIMEOUT,
+            )?,
+            lock_timeout: timeout_ms_from(LOCK_TIMEOUT_ENV, lock_ms, DEFAULT_LOCK_TIMEOUT)?,
+            idle_in_transaction_session_timeout: timeout_ms_from(
+                IDLE_IN_TRANSACTION_TIMEOUT_ENV,
+                idle_in_tx_ms,
+                DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT,
+            )?,
+        })
+    }
+
+    /// Single-round-trip SQL (`sqlx::raw_sql`) that applies these timeouts to
+    /// a freshly opened session.
+    pub(crate) fn apply_sql(&self) -> String {
+        let clamp = |d: Duration| d.as_millis().min(u128::from(MAX_PG_TIMEOUT_MS));
+        format!(
+            "SET statement_timeout = {}; SET lock_timeout = {}; SET idle_in_transaction_session_timeout = {}",
+            clamp(self.statement_timeout),
+            clamp(self.lock_timeout),
+            clamp(self.idle_in_transaction_session_timeout),
+        )
+    }
+}
+
 /// The connections of one database URL in this process.
 pub(crate) struct PgPools {
     /// The general budget.
@@ -156,7 +258,11 @@ pub(crate) struct PgPools {
 }
 
 impl PgPools {
-    fn open(database_url: &str, max_connections: u32) -> Result<Self, String> {
+    fn open(
+        database_url: &str,
+        max_connections: u32,
+        timeouts: PgSessionTimeouts,
+    ) -> Result<Self, String> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("kosha-postgres")
@@ -166,7 +272,7 @@ impl PgPools {
         let (pool, leases, hydration) = {
             let _guard = rt.enter();
             let options = |max: u32, min: u32, idle: Option<Duration>, acquire: Duration| {
-                crate::postgres::writer_pool_options()
+                crate::postgres::writer_pool_options_with_timeouts(timeouts)
                     .max_connections(max)
                     .min_connections(min)
                     .idle_timeout(idle)
@@ -237,9 +343,33 @@ pub(crate) fn shared(database_url: &str) -> Result<Arc<PgPools>, String> {
     }
     pools.retain(|_, pool| pool.strong_count() > 0);
     let max = max_connections_from(std::env::var(MAX_CONNECTIONS_ENV).ok().as_deref())?;
-    let opened = Arc::new(PgPools::open(database_url, max)?);
+    let timeouts = PgSessionTimeouts::from_env()?;
+    let opened = Arc::new(PgPools::open(database_url, max, timeouts)?);
     pools.insert(database_url.to_string(), Arc::downgrade(&opened));
     Ok(opened)
+}
+
+/// Parse a Postgres millisecond timeout env var: unset or empty uses `default`,
+/// `0` disables the bound, and any value above Postgres's `INT_MAX` ms cap is
+/// rejected.
+pub fn timeout_ms_from(
+    env: &str,
+    raw: Option<&str>,
+    default: Duration,
+) -> Result<Duration, String> {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(default),
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|ms| *ms <= MAX_PG_TIMEOUT_MS)
+            .map(Duration::from_millis)
+            .ok_or_else(|| {
+                format!(
+                    "{env}={v:?} is not a whole number of milliseconds (0..={MAX_PG_TIMEOUT_MS})"
+                )
+            }),
+    }
 }
 
 /// Parse `KOSHA_PG_MAX_CONNECTIONS`: unset or empty is the default; any
@@ -390,6 +520,70 @@ mod tests {
         assert_eq!(busy_wait_from(Some("0")), Ok(Duration::ZERO));
         assert_eq!(busy_wait_from(Some("42")), Ok(Duration::from_secs(42)));
         assert!(busy_wait_from(Some("1m")).is_err());
+    }
+
+    #[test]
+    fn session_timeouts_default_allow_zero_and_reject_invalid() {
+        assert_eq!(
+            PgSessionTimeouts::from_raw(None, Some(" "), None),
+            Ok(PgSessionTimeouts::default())
+        );
+        assert_eq!(
+            PgSessionTimeouts::from_raw(Some("0"), Some("0"), Some("0")),
+            Ok(PgSessionTimeouts {
+                statement_timeout: Duration::ZERO,
+                lock_timeout: Duration::ZERO,
+                idle_in_transaction_session_timeout: Duration::ZERO,
+            })
+        );
+        assert_eq!(
+            PgSessionTimeouts::from_raw(
+                Some("15000"),
+                Some("5000"),
+                Some(&MAX_PG_TIMEOUT_MS.to_string()),
+            ),
+            Ok(PgSessionTimeouts {
+                statement_timeout: Duration::from_secs(15),
+                lock_timeout: Duration::from_secs(5),
+                idle_in_transaction_session_timeout: Duration::from_millis(MAX_PG_TIMEOUT_MS),
+            })
+        );
+        for bad in ["-1", "30s", "abc", "2147483648"] {
+            let err = PgSessionTimeouts::from_raw(Some(bad), None, None).unwrap_err();
+            assert!(
+                err.contains(STATEMENT_TIMEOUT_ENV),
+                "expected env name in error for {bad:?}, got {err}"
+            );
+            let err = PgSessionTimeouts::from_raw(None, Some(bad), None).unwrap_err();
+            assert!(
+                err.contains(LOCK_TIMEOUT_ENV),
+                "expected env name in error for {bad:?}, got {err}"
+            );
+            let err = PgSessionTimeouts::from_raw(None, None, Some(bad)).unwrap_err();
+            assert!(
+                err.contains(IDLE_IN_TRANSACTION_TIMEOUT_ENV),
+                "expected env name in error for {bad:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_timeouts_apply_sql_formats_and_clamps_all_three_settings() {
+        assert_eq!(
+            PgSessionTimeouts::default().apply_sql(),
+            "SET statement_timeout = 30000; SET lock_timeout = 10000; SET idle_in_transaction_session_timeout = 30000"
+        );
+        assert_eq!(
+            PgSessionTimeouts {
+                statement_timeout: Duration::ZERO,
+                lock_timeout: Duration::from_millis(250),
+                idle_in_transaction_session_timeout: Duration::from_secs(u64::MAX / 1000),
+            }
+            .apply_sql(),
+            format!(
+                "SET statement_timeout = 0; SET lock_timeout = 250; SET idle_in_transaction_session_timeout = {MAX_PG_TIMEOUT_MS}"
+            )
+        );
     }
 
     #[test]
