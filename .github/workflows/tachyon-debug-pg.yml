@@ -10,6 +10,21 @@ jobs:
     runs-on: tachyon-ubuntu-24.04-4x
     timeout-minutes: 10
     steps:
+      - name: dockerd state (F35 deploy check)
+        continue-on-error: true
+        run: |
+          set -x
+          id; hostname; getent hosts "$(hostname)" || true
+          sudo -n true && echo SUDO-OK || echo SUDO-FAILS
+          ls -la /var/run/docker.sock /run/docker.sock /run/docker.pid 2>&1 || true
+          readlink -f /var/run
+          ps -eo pid,ppid,stat,etimes,args | grep -E 'dockerd|containerd|tachyon' | grep -v grep || echo NO-DOCKERD
+          for p in $(pgrep -x dockerd); do sudo readlink /proc/$p/root /proc/$p/cwd /proc/$p/ns/mnt; readlink /proc/self/ns/mnt; sudo ls -la /proc/$p/root/run | head -20; sudo head -5 /proc/$p/mountinfo; done
+          sudo ls -la /proc/1/root/run/tachyon 2>&1 | head
+          docker version 2>&1 | tail -15 || true
+          for i in 1 2 3 4 5 6; do docker info >/dev/null 2>&1 && { echo "DOCKER-UP after ${i}x5s"; break; }; sleep 5; done
+          docker info 2>&1 | head -20 || true
+          sudo dmesg 2>&1 | tail -20 || true
       - name: container main process vs docker exec
         run: |
           docker run -d --name probe alpine:3.20 sleep 300
