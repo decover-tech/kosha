@@ -9534,8 +9534,37 @@ impl Searcher {
             &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
     ) -> Result<SearchResult, KoshaError> {
-        self.search_inner(namespace, manifest, query, tombstones, None, None, None)
-            .map(|(result, _stats)| result)
+        self.search_inner(
+            namespace, manifest, query, tombstones, None, None, None, None,
+        )
+        .map(|(result, _stats)| result)
+    }
+
+    /// Like [`Searcher::search`], returning raw unfinalized [`AggregationState`]
+    /// partials alongside the page hits so cross-namespace searches (#707) can
+    /// merge sketches (DDSketch percentiles, HLL++ cardinality), histograms,
+    /// stats, and nested buckets losslessly before finalizing once.
+    pub fn search_partial(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        query: &SearchQuery,
+        tombstones: Option<
+            &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
+        >,
+    ) -> Result<(SearchResult, HashMap<String, AggregationState>), KoshaError> {
+        let mut aggs = HashMap::new();
+        let (result, _stats) = self.search_inner(
+            namespace,
+            manifest,
+            query,
+            tombstones,
+            None,
+            None,
+            None,
+            Some(&mut aggs),
+        )?;
+        Ok((result, aggs))
     }
 
     /// Like [`Searcher::search`], additionally returning per-phase timings
@@ -9550,7 +9579,9 @@ impl Searcher {
             &std::collections::HashMap<kosha_core::SegmentId, std::collections::HashSet<u32>>,
         >,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
-        self.search_inner(namespace, manifest, query, tombstones, None, None, None)
+        self.search_inner(
+            namespace, manifest, query, tombstones, None, None, None, None,
+        )
     }
 
     /// Like [`Searcher::search_with_stats`], but with an optional callback
@@ -9576,7 +9607,9 @@ impl Searcher {
         >,
         hydrator: DocStoreHydrator<'_>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
-        self.search_inner(namespace, manifest, query, tombstones, hydrator, None, None)
+        self.search_inner(
+            namespace, manifest, query, tombstones, hydrator, None, None, None,
+        )
     }
 
     /// [`Searcher::search_with_doc_store_hydrator`] plus `vector_fetch`,
@@ -9634,6 +9667,7 @@ impl Searcher {
             hydrator,
             vector_fetch,
             pruned,
+            None,
         )
     }
 
@@ -9654,8 +9688,9 @@ impl Searcher {
         let first = query.first_stage_query().ok_or_else(|| {
             KoshaError::InvalidQuery("search_reranked needs a request with rerank".into())
         })?;
-        let (result, _) =
-            self.search_inner(namespace, manifest, &first, tombstones, None, None, None)?;
+        let (result, _) = self.search_inner(
+            namespace, manifest, &first, tombstones, None, None, None, None,
+        )?;
         Ok(rerank::apply(query, result, provider))
     }
 
@@ -9671,6 +9706,7 @@ impl Searcher {
         doc_store_hydrator: DocStoreHydrator<'_>,
         vector_fetch: Option<VectorSpanFetch<'_>>,
         pruned: Option<&KnnPrunedSegments>,
+        out_aggs: Option<&mut HashMap<String, AggregationState>>,
     ) -> Result<(SearchResult, SearchPhaseStats), KoshaError> {
         // Out-of-range BM25 parameters are a client error, not something
         // to clamp: every entry point funnels through here.
@@ -9762,6 +9798,7 @@ impl Searcher {
             None,
             permit.as_ref(),
             pruned,
+            out_aggs,
         )?;
         stats.admit_wall_ms = admit_wall_ms;
         let started = Instant::now();
@@ -9837,6 +9874,7 @@ impl Searcher {
         fused_shortlist: Option<ShortlistHydrationLimit>,
         permit: Option<&AdmissionPermit>,
         pruned: Option<&KnnPrunedSegments>,
+        out_aggs: Option<&mut HashMap<String, AggregationState>>,
     ) -> Result<(Vec<HitCandidate>, SearchResult, SearchPhaseStats), KoshaError> {
         if let Some(subqueries) = query.rrf_subqueries() {
             let rrf = query
@@ -9866,6 +9904,7 @@ impl Searcher {
                     vector_fetch,
                     Some(shortlist_limit),
                     permit,
+                    None,
                     None,
                 )?;
                 let weight = rrf.weights.as_ref().map_or(1.0, |weights| weights[i]);
@@ -10530,7 +10569,12 @@ impl Searcher {
             }
         }
 
-        let merged_aggs = finish_aggregations(query, all_aggs)?;
+        let merged_aggs = if let Some(slot) = out_aggs {
+            *slot = all_aggs;
+            None
+        } else {
+            finish_aggregations(query, all_aggs)?
+        };
         phase_stats.materialize_wall_ms = t_materialize.elapsed().as_secs_f64() * 1e3;
         candidates.truncate(to);
         candidates.drain(..from);
@@ -12450,7 +12494,7 @@ impl FilterKeys {
 /// hold different numbers of values, so `avg` divides only in
 /// [`finish_aggregations`].
 #[derive(Default)]
-struct AggregationState {
+pub struct AggregationState {
     /// Bucket aggregations (`terms`, `composite`, `filters`).
     buckets: std::collections::BTreeMap<Vec<String>, usize>,
     /// Bounded-memory exact/HLL++ state for top-level `cardinality` (#706).
@@ -12485,7 +12529,7 @@ struct NestedPartial {
 }
 
 impl AggregationState {
-    fn merge(&mut self, other: Self) {
+    pub fn merge(&mut self, other: Self) {
         for (key, count) in other.buckets {
             *self.buckets.entry(key).or_default() += count;
         }
@@ -14432,7 +14476,7 @@ fn finish_aggregation(
     finish_aggregation_ref(name, agg, &state)
 }
 
-fn finish_aggregations(
+pub fn finish_aggregations(
     query: &SearchQuery,
     mut states: HashMap<String, AggregationState>,
 ) -> Result<Option<AggregationResults>, KoshaError> {

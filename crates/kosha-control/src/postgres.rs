@@ -378,6 +378,12 @@ async fn migrate_once(
         .execute(&mut *tx)
         .await
         .map_err(|e| (e, "migration 015 failed"))?;
+    // Tenant-scoped namespace aliases (#707); additive.
+    let migration = include_str!("../migrations/016_namespace_aliases.sql");
+    sqlx::raw_sql(migration)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| (e, "migration 016 failed"))?;
     tx.commit().await.map_err(|e| (e, FAILED))
 }
 
@@ -475,6 +481,14 @@ async fn delete_namespace_rows(
         .map_err(io_error)?;
     if deleted.rows_affected() == 0 {
         return Err(KoshaError::NamespaceNotFound(id.clone()));
+    }
+    if let Some((tenant, ns)) = id_str.split_once('/') {
+        let _ =
+            sqlx::query("DELETE FROM kosha.namespace_aliases WHERE tenant = $1 AND namespace = $2")
+                .bind(tenant)
+                .bind(ns)
+                .execute(&mut **tx)
+                .await;
     }
     let manifest = match row {
         Some((version, json)) => decode_manifest(version as u64, &json)
@@ -1371,6 +1385,81 @@ impl ControlStore for PgStore {
                 .unwrap_or((0,));
 
             row.0 as usize
+        })
+    }
+
+    fn list_aliases(
+        &self,
+        tenant: &str,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>, KoshaError> {
+        self.pg.rt.block_on(async {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT alias, namespace FROM kosha.namespace_aliases \
+                 WHERE tenant = $1 ORDER BY alias, namespace",
+            )
+            .bind(tenant)
+            .fetch_all(&self.pg.pool)
+            .await
+            .map_err(control_plane_error)?;
+            let mut out: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            for (alias, ns) in rows {
+                out.entry(alias).or_default().push(ns);
+            }
+            Ok(out)
+        })
+    }
+
+    fn add_alias(&mut self, tenant: &str, alias: &str, namespace: &str) -> Result<(), KoshaError> {
+        self.pg.rt.block_on(async {
+            sqlx::query(
+                "INSERT INTO kosha.namespace_aliases (tenant, alias, namespace) \
+                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            )
+            .bind(tenant)
+            .bind(alias)
+            .bind(namespace)
+            .execute(&self.pg.pool)
+            .await
+            .map_err(control_plane_error)?;
+            Ok(())
+        })
+    }
+
+    fn remove_alias(
+        &mut self,
+        tenant: &str,
+        alias: &str,
+        namespace: &str,
+    ) -> Result<bool, KoshaError> {
+        self.pg.rt.block_on(async {
+            let res = sqlx::query(
+                "DELETE FROM kosha.namespace_aliases \
+                 WHERE tenant = $1 AND alias = $2 AND namespace = $3",
+            )
+            .bind(tenant)
+            .bind(alias)
+            .bind(namespace)
+            .execute(&self.pg.pool)
+            .await
+            .map_err(control_plane_error)?;
+            Ok(res.rows_affected() > 0)
+        })
+    }
+
+    fn remove_aliases_for_namespace(
+        &mut self,
+        tenant: &str,
+        namespace: &str,
+    ) -> Result<(), KoshaError> {
+        self.pg.rt.block_on(async {
+            sqlx::query("DELETE FROM kosha.namespace_aliases WHERE tenant = $1 AND namespace = $2")
+                .bind(tenant)
+                .bind(namespace)
+                .execute(&self.pg.pool)
+                .await
+                .map_err(control_plane_error)?;
+            Ok(())
         })
     }
 }
