@@ -2265,11 +2265,15 @@ impl AppState {
         // `limits.cpu`). Its WAL indexer works on up to
         // `KOSHA_WAL_INDEXER_CONCURRENCY` namespaces at once, each round
         // with up to this many writers, so the same CPU count also bounds
-        // the builds running at once across all of them
+        // the flush builds running at once across all of them
         // (`with_max_concurrent_segment_builds`): concurrency x writers
-        // threads may exist, never more than that many building. That
-        // bound applies to an explicit `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS`
-        // above the CPU count too.
+        // threads may exist, never more than that many of them building.
+        // That bound applies to an explicit
+        // `KOSHA_MAX_CONCURRENT_FLUSH_WRITERS` above the CPU count too.
+        // Compaction builds (`compact_with_selector`) do not take it: they
+        // run beside the flush builds, as before. All of this only acts
+        // with `KOSHA_WAL_INDEXING=indexer`; otherwise an indexer pod runs
+        // no flush rounds. A fractional CPU limit rounds down (1500m: 1).
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let max_concurrent_flush_writers: usize =
             std::env::var("KOSHA_MAX_CONCURRENT_FLUSH_WRITERS")
