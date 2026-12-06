@@ -282,6 +282,15 @@ on:
           tp_c<N>.json (QPS, errors by status, server CPU-ms/request, RSS).
           Empty (default) = none.
         default: ""
+      http_logs_opts:
+        description: >-
+          http_logs (#701) knobs, space-separated key=value (empty = defaults):
+          corpus=real_12m|real_25m|real_54m|real_66m|real_full|synthetic
+          docs=<int, 0=full preset> days=<int> iterations=<int>
+          cold_iterations=<int> warmup=<int> probes=<int> batch=<int>
+          conc=<int> shards=<int> kosha_shards=<int>
+          engines=kosha,opensearch,elasticsearch
+        default: ""
 
 concurrency:
   group: bench-vm            # one bench stack; never two runs at once
@@ -316,6 +325,7 @@ env:
   IN_RUSTFLAGS: ${{ inputs.rustflags }}
   IN_KNN_BUDGET_FRACTION: ${{ inputs.knn_budget_fraction }}
   IN_THROUGHPUT: ${{ inputs.throughput }}
+  IN_HTTP_LOGS_OPTS: ${{ inputs.http_logs_opts }}
 
 jobs:
   bench:
@@ -423,10 +433,49 @@ jobs:
             [ -n "$TP_C" ] || fail "throughput needs c=<levels>"
             case '${{ inputs.suite }}' in both|bm25) ;; *) fail "throughput needs suite bm25 or both" ;; esac
           fi
+          # http_logs_opts (#701): validated key=value pairs -> HTTP_LOGS_*.
+          HL_CORPUS=real_12m; HL_DOCS=0; HL_DAYS=30; HL_ITERS=50; HL_COLD_ITERS=5
+          HL_WARMUP=5; HL_PROBES=20; HL_BATCH=5000; HL_CONC=8; HL_SHARDS=8; HL_KOSHA_SHARDS=1
+          HL_ENGINES=kosha,opensearch,elasticsearch
+          set -f
+          for kv in $IN_HTTP_LOGS_OPTS; do
+            k="${kv%%=*}"; v="${kv#*=}"
+            [ "$k" != "$kv" ] || fail "http_logs_opts entries must be key=value, got: $kv"
+            case "$k" in
+              corpus)
+                case "$v" in real_12m|real_25m|real_54m|real_66m|real_full|synthetic) HL_CORPUS=$v ;;
+                  *) fail "http_logs_opts corpus invalid: $v" ;; esac ;;
+              docs) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts docs must be integer"; HL_DOCS=$v ;;
+              days) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts days must be integer"; HL_DAYS=$v ;;
+              iterations) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts iterations must be integer"; HL_ITERS=$v ;;
+              cold_iterations) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts cold_iterations must be integer"; HL_COLD_ITERS=$v ;;
+              warmup) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts warmup must be integer"; HL_WARMUP=$v ;;
+              probes) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts probes must be integer"; HL_PROBES=$v ;;
+              batch) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts batch must be integer"; HL_BATCH=$v ;;
+              conc) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts conc must be integer"; HL_CONC=$v ;;
+              shards) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts shards must be integer"; HL_SHARDS=$v ;;
+              kosha_shards) [[ "$v" =~ ^[0-9]+$ ]] || fail "http_logs_opts kosha_shards must be integer"; HL_KOSHA_SHARDS=$v ;;
+              engines) [[ "$v" =~ ^(kosha|opensearch|elasticsearch)(,(kosha|opensearch|elasticsearch))*$ ]] || fail "http_logs_opts engines invalid: $v"; HL_ENGINES=$v ;;
+              *) fail "unknown http_logs_opts key: $k" ;;
+            esac
+          done
+          set +f
           {
             echo "THROUGHPUT_CONCURRENCY=$TP_C"
             echo "THROUGHPUT_HOLD=$TP_HOLD"
             echo "THROUGHPUT_PERF_C=$TP_PERF"
+            echo "HTTP_LOGS_CORPUS=$HL_CORPUS"
+            echo "HTTP_LOGS_DOCS=$HL_DOCS"
+            echo "HTTP_LOGS_DAYS=$HL_DAYS"
+            echo "HTTP_LOGS_ITERATIONS=$HL_ITERS"
+            echo "HTTP_LOGS_COLD_ITERATIONS=$HL_COLD_ITERS"
+            echo "HTTP_LOGS_WARMUP_ITERS=$HL_WARMUP"
+            echo "HTTP_LOGS_PROBES=$HL_PROBES"
+            echo "HTTP_LOGS_BATCH_SIZE=$HL_BATCH"
+            echo "HTTP_LOGS_CONCURRENCY=$HL_CONC"
+            echo "HTTP_LOGS_SHARDS=$HL_SHARDS"
+            echo "HTTP_LOGS_KOSHA_SHARDS=$HL_KOSHA_SHARDS"
+            echo "HTTP_LOGS_ENGINES=$HL_ENGINES"
           } >> "$GITHUB_ENV"
           echo "SERVER_ENV_ARGS=$ARGS" >> "$GITHUB_ENV"
           echo "KOSHA_RUSTFLAGS=$IN_RUSTFLAGS" >> "$GITHUB_ENV"
@@ -537,6 +586,12 @@ jobs:
             # usage warm set (#213) is not warmed either. run_phases.sh checks.
             if [ "${{ env.WARM_GATE }}" = cold ]; then
               WARMUP_ARGS="$WARMUP_ARGS -e KOSHA_WARMUP_USAGE=off"
+            fi
+            # http_logs (#701): disable boot usage warming so cold restarts stay
+            # strictly cold from S3, use columnar filter index (v2) + sized posting
+            # shards + 8 flush workers/writers matching 8 Lucene shards on 32 vCPU.
+            if [ "${{ inputs.suite }}" = http_logs ]; then
+              WARMUP_ARGS="$WARMUP_ARGS -e KOSHA_WARMUP_USAGE=off -e KOSHA_FILTERS_WRITE_VERSION=2 -e KOSHA_POSTING_SHARD_LAYOUT=sized -e KOSHA_FLUSH_WORKERS=8 -e KOSHA_MAX_CONCURRENT_FLUSH_WRITERS=8"
             fi
             echo "warm gate: ${{ env.WARM_GATE }} (container args: ${WARMUP_ARGS:-none})"
             # Research #389 disk-cache knobs. Defaults add nothing, so the
@@ -799,7 +854,21 @@ jobs:
           SSH="ssh -i $RUNNER_TEMP/bench.pem -o ServerAliveInterval=30 ec2-user@$IP"
           $SSH "chmod +x ~/kosha/scripts/bench/http_logs/run_http_logs_vm.sh && \
             cd ~/kosha/scripts/bench/http_logs && \
-            KOSHA_API_KEY=sk-bench ./run_http_logs_vm.sh /data/results-ci/http_logs"
+            KOSHA_API_KEY=sk-bench KOSHA_ADMIN_API_KEY=sk-bench-admin \
+            KOSHA_S3_BUCKET=decoverai-bench-kosha-segments KOSHA_S3_PREFIX=segments/ \
+            HTTP_LOGS_CORPUS='$HTTP_LOGS_CORPUS' \
+            HTTP_LOGS_DOCS='$HTTP_LOGS_DOCS' \
+            HTTP_LOGS_DAYS='$HTTP_LOGS_DAYS' \
+            HTTP_LOGS_ITERATIONS='$HTTP_LOGS_ITERATIONS' \
+            HTTP_LOGS_COLD_ITERATIONS='$HTTP_LOGS_COLD_ITERATIONS' \
+            HTTP_LOGS_WARMUP_ITERS='$HTTP_LOGS_WARMUP_ITERS' \
+            HTTP_LOGS_PROBES='$HTTP_LOGS_PROBES' \
+            HTTP_LOGS_BATCH_SIZE='$HTTP_LOGS_BATCH_SIZE' \
+            HTTP_LOGS_CONCURRENCY='$HTTP_LOGS_CONCURRENCY' \
+            HTTP_LOGS_SHARDS='$HTTP_LOGS_SHARDS' \
+            HTTP_LOGS_KOSHA_SHARDS='$HTTP_LOGS_KOSHA_SHARDS' \
+            HTTP_LOGS_ENGINES='$HTTP_LOGS_ENGINES' \
+            ./run_http_logs_vm.sh /data/results-ci/http_logs"
 
       - name: Archive server logs + results to S3
         # Runs on failure too: a failed run's logs are the useful ones. The
@@ -904,6 +973,13 @@ jobs:
             if [ -f results/knn_sweep/sweep.md ]; then
               echo ""
               cat results/knn_sweep/sweep.md
+            fi
+            if [ -f results/http_logs/summary.md ]; then
+              echo ""
+              cat results/http_logs/summary.md
+            elif ls results/http_logs/*.json >/dev/null 2>&1; then
+              echo ""
+              python3 scripts/bench/http_logs/http_logs_spec.py report results/http_logs/*.json || true
             fi
             # Research 387 analysis: its own section (report.json has no
             # latency fields).
