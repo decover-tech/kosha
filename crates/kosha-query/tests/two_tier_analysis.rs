@@ -63,6 +63,7 @@ fn build(root: &Path, ns: &NamespaceId, sizes: &[usize]) -> Manifest {
             segment_id: id,
             doc_count: docs as u32,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
     }
     Manifest {
@@ -136,6 +137,7 @@ fn tiered_search_certifies_or_fetches_and_matches_full_postings() {
             segment_id: id,
             doc_count: docs as u32,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
     }
 

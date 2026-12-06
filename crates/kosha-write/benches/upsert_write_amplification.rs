@@ -45,6 +45,7 @@ fn main() {
             segment_id: segment.clone(),
             doc_count: footer.doc_count,
             time_bounds: None,
+            inverted_prefix_index: false,
         }],
         segment_footers: Default::default(),
         footer_crc32: Default::default(),

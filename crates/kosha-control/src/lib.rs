@@ -827,6 +827,7 @@ mod tests {
             segment_id: kosha_core::SegmentId(segment.into()),
             doc_count: 1,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
         manifest
     }
@@ -1226,6 +1227,7 @@ mod tests {
                     segment_id: kosha_core::SegmentId("tenant_idx-000000".into()),
                     doc_count: 7,
                     time_bounds: None,
+                    inverted_prefix_index: false,
                 }],
                 segment_footers: Default::default(),
                 footer_crc32: Default::default(),
@@ -1286,6 +1288,7 @@ mod tests {
                 segment_id: kosha_core::SegmentId("seg-001".into()),
                 doc_count: 10,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),

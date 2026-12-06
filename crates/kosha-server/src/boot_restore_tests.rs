@@ -139,6 +139,7 @@ fn fixture(
                 segment_id: segment,
                 doc_count: DOC_COUNT,
                 time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         out.push((ns, manifest));

@@ -27,12 +27,17 @@ pub(super) const NS: &str = "offsets-fallback";
 /// DeleteObjects serve prefix erasure. A request matching a
 /// [`FakeS3::fail`] fault gets the fault instead. Nothing else is
 /// implemented.
+/// Recorded GET requests as `(key, optional Range header)`.
+type GetRequests = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
 pub(super) struct FakeS3 {
     endpoint: String,
     /// `{root}/{key}` is the object `key`.
     pub(super) root: PathBuf,
     /// Every key fetched with GET, in order.
     pub(super) gets: Arc<Mutex<Vec<String>>>,
+    /// Every GET as `(key, optional Range header)`, in order.
+    pub(super) get_requests: GetRequests,
     /// Every key stored with PUT, in completion order.
     pub(super) puts: Arc<Mutex<Vec<String>>>,
     /// PUTs of keys containing this wait while it is set.
@@ -80,6 +85,7 @@ fn take_fault(faults: &Faults, method: &str, key: &str) -> Option<Fault> {
 struct Serve {
     root: PathBuf,
     gets: Arc<Mutex<Vec<String>>>,
+    get_requests: GetRequests,
     puts: Arc<Mutex<Vec<String>>>,
     hold: Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
     slow: Arc<Mutex<Vec<(String, std::time::Duration)>>>,
@@ -103,6 +109,7 @@ impl FakeS3 {
         let serve = Serve {
             root: root.clone(),
             gets: Arc::default(),
+            get_requests: Arc::default(),
             puts: Arc::default(),
             hold: Arc::default(),
             slow: Arc::default(),
@@ -127,6 +134,7 @@ impl FakeS3 {
             endpoint,
             root,
             gets: serve.gets,
+            get_requests: serve.get_requests,
             puts: serve.puts,
             hold: serve.hold,
             slow: serve.slow,
@@ -225,13 +233,42 @@ impl FakeS3 {
     }
 
     /// Keys fetched with GET so far that end with `suffix`.
-    fn gets_ending_with(&self, suffix: &str) -> Vec<String> {
+    pub(super) fn gets_ending_with(&self, suffix: &str) -> Vec<String> {
         self.gets
             .lock()
             .unwrap()
             .iter()
             .filter(|k| k.ends_with(suffix))
             .cloned()
+            .collect()
+    }
+
+    /// Keys fetched as whole objects (either no `Range` header, or part-0
+    /// `bytes=0-…` from `S3PartSource` whole-file download) ending with `suffix`.
+    pub(super) fn whole_gets_ending_with(&self, suffix: &str) -> Vec<String> {
+        self.get_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, r)| {
+                k.ends_with(suffix) && r.as_deref().is_none_or(|h| h.starts_with("bytes=0-"))
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// Keys fetched with a non-zero-offset `Range:` GET (sub-object span fetch)
+    /// ending with `suffix`.
+    pub(super) fn range_gets_ending_with(&self, suffix: &str) -> Vec<(String, String)> {
+        self.get_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, r)| {
+                r.as_ref()
+                    .filter(|h| k.ends_with(suffix) && !h.starts_with("bytes=0-"))
+                    .map(|range| (k.clone(), range.clone()))
+            })
             .collect()
     }
 }
@@ -513,8 +550,14 @@ fn serve_one(
     }
 
     let send_body = method != "HEAD";
+    let range_header = headers.get("range").cloned();
     if method == "GET" {
         gets.lock().unwrap().push(path.clone());
+        serve
+            .get_requests
+            .lock()
+            .unwrap()
+            .push((path.clone(), range_header.clone()));
         let delay = slow
             .lock()
             .unwrap()
@@ -526,13 +569,42 @@ fn serve_one(
         }
     }
     match fs::read(root.join(&path)) {
-        Ok(bytes) => respond(
-            stream,
-            "200 OK",
-            "application/octet-stream",
-            &bytes,
-            send_body,
-        ),
+        Ok(bytes) => {
+            if let Some(range) = range_header
+                .as_deref()
+                .and_then(|h| h.strip_prefix("bytes="))
+            {
+                if let Some((start_s, end_s)) = range.split_once('-') {
+                    if let (Ok(start), Ok(end)) = (start_s.parse::<usize>(), end_s.parse::<usize>())
+                    {
+                        if start <= end && start < bytes.len() {
+                            let clamped_end = end.min(bytes.len() - 1);
+                            let slice = &bytes[start..=clamped_end];
+                            write!(
+                                stream,
+                                "HTTP/1.1 206 Partial Content\r\ncontent-length: {}\r\n\
+                                 content-range: bytes {start}-{clamped_end}/{}\r\n\
+                                 content-type: application/octet-stream\r\n\
+                                 connection: {connection}\r\n\r\n",
+                                slice.len(),
+                                bytes.len()
+                            )?;
+                            if send_body {
+                                stream.write_all(slice)?;
+                            }
+                            return stream.flush();
+                        }
+                    }
+                }
+            }
+            respond(
+                stream,
+                "200 OK",
+                "application/octet-stream",
+                &bytes,
+                send_body,
+            )
+        }
         Err(_) => {
             let body = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code>\
