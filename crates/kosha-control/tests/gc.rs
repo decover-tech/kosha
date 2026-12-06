@@ -140,6 +140,7 @@ fn fixture(name: &str) -> Fixture {
             segment_id: SegmentId(LIVE.into()),
             doc_count: 4,
             time_bounds: None,
+            inverted_prefix_index: false,
         }],
         segment_footers: Default::default(),
         footer_crc32: Default::default(),

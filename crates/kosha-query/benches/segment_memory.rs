@@ -128,6 +128,7 @@ fn build_corpus(root: &Path, ns: &NamespaceId, segs: usize, docs: usize, vocab: 
             segment_id: seg_id,
             doc_count: docs as u32,
             time_bounds: None,
+            inverted_prefix_index: false,
         });
     }
     Manifest {

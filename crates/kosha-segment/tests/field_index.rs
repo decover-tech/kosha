@@ -219,7 +219,7 @@ fn reader_posting_term_spans_and_multiblock_field_lengths_match_disk() {
         field_term_key("title", "t1"),
     ];
     let from_disk = kosha_segment::posting_term_spans(&dir, &query_terms).unwrap();
-    let from_reader = reader.posting_term_spans(&query_terms).unwrap();
+    let from_reader = reader.posting_term_spans(&query_terms).unwrap().unwrap();
     assert_eq!(from_reader, from_disk);
     assert_eq!(from_reader.len(), 3);
 
