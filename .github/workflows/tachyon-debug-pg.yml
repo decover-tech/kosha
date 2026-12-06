@@ -13,7 +13,7 @@ jobs:
       - name: dockerd started as the agent starts it (F35)
         continue-on-error: true
         run: |
-          set -x
+          set +e -x
           # From the guest's real root (pid 1's), as the agent: the helper pivots into the job root.
           sudo timeout 25 chroot /proc/1/root /usr/local/bin/tachyon-guest __tachyon-pivot-exec /run/tachyon/root / /usr/bin/dockerd --group 1001 -D >dockerd-own.log 2>&1; echo "exit $?"
           grep -vE 'level=debug' dockerd-own.log | tail -40
@@ -24,7 +24,7 @@ jobs:
       - name: dockerd state (F35 deploy check)
         continue-on-error: true
         run: |
-          set -x
+          set +e -x
           id; hostname; getent hosts "$(hostname)" || true
           sudo -n true && echo SUDO-OK || echo SUDO-FAILS
           ls -la /var/run/docker.sock /run/docker.sock /run/docker.pid 2>&1 || true
