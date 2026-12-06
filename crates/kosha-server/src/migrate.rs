@@ -843,6 +843,7 @@ mod tests {
                 segment_id: kosha_core::SegmentId(segment.into()),
                 doc_count: 1,
                 time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
