@@ -41,7 +41,12 @@ env:
   # and Blacksmith, each from a warm VM.
   EVAL_VCPU: "24"
   EVAL_MEMORY_GB: "96"
-  EVAL_WARM: "2:3"
+  # VM sizes the host prepares: 2 vCPU for this benchmark, 4 vCPU for
+  # kosha's CI (tachyon-ubuntu-24.04-4x, the same size as
+  # blacksmith-4vcpu-ubuntu-2404). Each vCPU is one of the AX102's 32
+  # hardware threads, with 4 GB of RAM: 24 vCPU / 96 GB hold six 4x jobs.
+  EVAL_SIZES: "[2,4]"
+  EVAL_WARM: "2:3,4:2"
 
 jobs:
   up:
