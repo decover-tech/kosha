@@ -2654,7 +2654,7 @@ fn no_compaction_starts_after_sigterm() {
     ingest.shutdown.begin();
     assert!(run_compaction_scheduler_tick(&ingest, Instant::now()).is_empty());
     let mode = kosha_write::CompactMode::Tiered;
-    let opts = compact_options(&ingest, mode, None);
+    let opts = compact_options(&ingest, mode, None, None);
     let refused = compact_one(&ingest, &ns(), mode, opts, false);
     assert_eq!(
         refused.as_ref().map_err(|(code, _)| *code),
@@ -2686,6 +2686,7 @@ fn a_compaction_pass_stops_after_the_group_in_progress_on_sigterm() {
         &indexer,
         kosha_write::CompactMode::Full,
         Some(one * 2 + one / 2),
+        None,
     );
     let storage = IngestDirStorage {
         remote: ingest.data_dir.clone(),
