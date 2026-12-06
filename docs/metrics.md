@@ -238,6 +238,14 @@ tenant ids, and recording a rejection takes the family's lock to find its series
 are rare next to searches, so the cost is off the hot path; the cache figures are kept by the
 caches regardless and only read per scrape.
 
+## Whole-segment retention (#708)
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| `kosha_retention_segments_expired_total` | counter | Segments dropped from manifests by whole-segment retention policies |
+| `kosha_retention_bytes_expired_total` | counter | Approximate segment bytes expired by whole-segment retention policies |
+| `kosha_retention_oldest_retained_timestamp_ms` | gauge | Oldest retained segment timestamp (epoch ms) across namespaces with a retention policy |
+
 ## Overhead
 
 Recording is atomic adds only, with no locks on the search path (unless namespace labels are

@@ -29,7 +29,8 @@ pub mod split;
 pub mod tenancy;
 pub use analysis::{
     AnalysisConfig, AnalyzerSpec, EmbeddingSpec, FieldSchema, NamespaceSchema, Pinning,
-    SegmentAnalysis, TimePartitionConfig, TokenFilterSpec, TokenizerKind, MAX_PINNED_REPLICAS,
+    RetentionPolicy, SegmentAnalysis, TimePartitionConfig, TokenFilterSpec, TokenizerKind,
+    MAX_PINNED_REPLICAS,
 };
 pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
@@ -4624,6 +4625,73 @@ fn float_range_may_match(stats: &FilterColumnStats, bound: &RangeBound) -> bool 
         || parse(&bound.gt).is_some_and(|b| max <= b)
         || parse(&bound.lte).is_some_and(|b| min > b)
         || parse(&bound.lt).is_some_and(|b| min >= b))
+}
+
+/// Apply a namespace's [`RetentionPolicy`] cutoff to `query` at search time
+/// (#708) so documents inside segments straddling `now_ms - max_age` are
+/// immediately filtered out even before the whole segment expires and is
+/// dropped from the manifest.
+///
+/// Returns `true` when a retention filter was injected (meaning any straddling
+/// or untimed segment exists that could contain expired documents).
+pub fn apply_retention_cutoff(query: &mut SearchQuery, manifest: &Manifest, now_ms: i64) -> bool {
+    let Some(policy) = manifest.schema.as_ref().and_then(|s| s.retention.as_ref()) else {
+        return false;
+    };
+    let cutoff_ms = policy.cutoff_epoch_ms(now_ms);
+    let field = policy
+        .effective_field(manifest.effective_time_field())
+        .to_string();
+    // Skip injecting a cutoff filter if every segment is provably newer than cutoff.
+    let needs_cutoff = manifest
+        .segments
+        .iter()
+        .any(|entry| match entry.time_bounds {
+            Some([min_ms, _]) if field == manifest.effective_time_field() => min_ms < cutoff_ms,
+            _ => true,
+        });
+    if !needs_cutoff {
+        return false;
+    }
+    let cutoff_iso = datetime::format_epoch_millis(cutoff_ms);
+    let cutoff_clause = FilterClause::Range {
+        range: HashMap::from([(
+            field,
+            RangeBound {
+                gte: Some(cutoff_iso),
+                gt: None,
+                lte: None,
+                lt: None,
+            },
+        )]),
+    };
+    query.filter = Some(match query.filter.take() {
+        None => cutoff_clause.clone(),
+        Some(existing) => FilterClause::Bool {
+            bool: BoolFilter {
+                must: vec![existing, cutoff_clause.clone()],
+                must_not: Vec::new(),
+                should: Vec::new(),
+                minimum_should_match: 0,
+            },
+        },
+    });
+    if query.is_pure_knn() {
+        if let Some(knn) = query.knn.as_mut() {
+            knn.filter = Some(match knn.filter.take() {
+                None => cutoff_clause,
+                Some(existing) => FilterClause::Bool {
+                    bool: BoolFilter {
+                        must: vec![existing, cutoff_clause],
+                        must_not: Vec::new(),
+                        should: Vec::new(),
+                        minimum_should_match: 0,
+                    },
+                },
+            });
+        }
+    }
+    true
 }
 
 /// Extract the chronological epoch-millisecond timestamp for `time_field` from
