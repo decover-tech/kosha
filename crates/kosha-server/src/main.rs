@@ -17720,8 +17720,12 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
             })
         })
         .collect();
+    let (budget, due) = state.compaction.due_candidates(&candidates, now);
     let mut started = Vec::new();
-    for ns in state.compaction.select_due(&candidates, now) {
+    for ns in due {
+        if started.len() >= budget || state.compaction.remaining_budget() == 0 {
+            break;
+        }
         let job_id = match state.compaction.try_start(
             &ns,
             "tiered",
@@ -17732,14 +17736,20 @@ fn run_compaction_scheduler_tick(state: &Arc<AppState>, now: Instant) -> Vec<Nam
             Err(_) => continue, // an API job got there first
         };
         let holds_compaction_lease = if state.role == role::Role::Indexer {
-            if !state
+            match state
                 .writer_leases
-                .try_acquire_compaction_lease(&ns, &state.controller)
+                .acquire_compaction_lease(&ns, &state.controller)
             {
-                state.compaction.abort_unstarted(&job_id);
-                continue; // another indexer replica is compacting this namespace
+                writer_lease::CompactionLeaseAcquire::Acquired => true,
+                writer_lease::CompactionLeaseAcquire::HeldByPeer => {
+                    state.compaction.abort_unstarted(&job_id);
+                    continue; // another indexer replica is compacting this namespace
+                }
+                writer_lease::CompactionLeaseAcquire::StoreError => {
+                    state.compaction.abort_unstarted(&job_id);
+                    break; // control store unavailable; do not probe every remaining namespace
+                }
             }
-            true
         } else {
             false
         };

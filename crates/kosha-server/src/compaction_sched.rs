@@ -443,17 +443,32 @@ impl CompactionRegistry {
         }
     }
 
-    /// The namespaces to start a scheduled pass on this tick, in order.
-    /// Respects the global budget (`max_concurrent` minus passes already
-    /// running), skips namespaces that are running, parked at an unchanged
-    /// manifest version, or backing off after a failure, and puts the
-    /// namespaces that waited longest first.
-    pub fn select_due(&self, candidates: &[Candidate], now: Instant) -> Vec<NamespaceId> {
+    /// Remaining scheduler concurrency slots (`max_concurrent - running`).
+    pub fn remaining_budget(&self) -> usize {
+        let inner = self.inner.lock().unwrap();
+        self.config.max_concurrent.saturating_sub(inner.running)
+    }
+
+    /// All due namespaces for this tick in priority order, together with the
+    /// remaining concurrency budget (`max_concurrent - running`). Skips
+    /// namespaces that are running, parked at an unchanged manifest version,
+    /// or backing off after a failure, and puts the namespaces that waited
+    /// longest first.
+    ///
+    /// Returns every eligible candidate rather than truncating to `budget` so
+    /// multi-replica `indexer` schedulers can skip a namespace whose
+    /// compaction lease another replica already holds and still fill their
+    /// local concurrency budget on the same tick.
+    pub fn due_candidates(
+        &self,
+        candidates: &[Candidate],
+        now: Instant,
+    ) -> (usize, Vec<NamespaceId>) {
         let mut inner = self.inner.lock().unwrap();
         inner.ticks += 1;
         let budget = self.config.max_concurrent.saturating_sub(inner.running);
         if budget == 0 {
-            return Vec::new();
+            return (0, Vec::new());
         }
         let mut due: Vec<(Option<Instant>, &NamespaceId)> = candidates
             .iter()
@@ -474,10 +489,17 @@ impl CompactionRegistry {
         // `None` (never finished a pass) sorts first; ties by name for
         // determinism.
         due.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1 .0.cmp(&b.1 .0)));
-        due.into_iter()
-            .take(budget)
-            .map(|(_, ns)| ns.clone())
-            .collect()
+        let ordered = due.into_iter().map(|(_, ns)| ns.clone()).collect();
+        (budget, ordered)
+    }
+
+    /// The namespaces to start a scheduled pass on this tick, in order,
+    /// truncated to the remaining global budget.
+    #[cfg(test)]
+    pub fn select_due(&self, candidates: &[Candidate], now: Instant) -> Vec<NamespaceId> {
+        let (budget, mut due) = self.due_candidates(candidates, now);
+        due.truncate(budget);
+        due
     }
 
     pub fn job(&self, job_id: &str) -> Option<JobRecord> {
@@ -615,6 +637,26 @@ mod tests {
         let r = registry(4);
         let due = r.select_due(&[cand("a", 1, false), cand("b", 1, true)], Instant::now());
         assert_eq!(due, vec![ns("b")]);
+    }
+
+    #[test]
+    fn due_candidates_returns_all_eligible_in_priority_order_with_budget() {
+        let r = registry(1);
+        let t0 = Instant::now();
+        let all = [cand("c", 1, true), cand("a", 1, true), cand("b", 1, true)];
+        let (budget, due) = r.due_candidates(&all, t0);
+        assert_eq!(budget, 1);
+        assert_eq!(due, vec![ns("a"), ns("b"), ns("c")]);
+        assert_eq!(r.remaining_budget(), 1);
+
+        let job = r
+            .try_start(&ns("b"), "tiered", Trigger::Scheduler, t0)
+            .unwrap();
+        assert_eq!(r.remaining_budget(), 0);
+        assert_eq!(r.due_candidates(&all, t0), (0, Vec::new()));
+
+        r.abort_unstarted(&job);
+        assert_eq!(r.remaining_budget(), 1);
     }
 
     #[test]
