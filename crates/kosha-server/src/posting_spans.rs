@@ -152,6 +152,33 @@ impl PostingSpanHydrator {
         self.cfg.coalesce_gap
     }
 
+    /// Record ranged GET heat for `{seg_dir}/{file}` and return its path if it
+    /// just crossed a whole-shard promotion threshold.
+    pub fn record_heat(
+        &self,
+        seg_dir: &Path,
+        file: &str,
+        gets: u64,
+        bytes: u64,
+    ) -> Option<PathBuf> {
+        if gets == 0 && bytes == 0 {
+            return None;
+        }
+        let shard = seg_dir.join(file);
+        let mut heat = self.heat.lock().unwrap();
+        let mut promoting = self.promoting.lock().unwrap();
+        let h = heat.entry(shard.clone()).or_default();
+        h.gets += gets;
+        h.bytes += bytes;
+        let hot = (self.cfg.promote_after_gets > 0 && h.gets >= self.cfg.promote_after_gets)
+            || (self.cfg.promote_after_bytes > 0 && h.bytes >= self.cfg.promote_after_bytes);
+        if hot && promoting.insert(shard.clone()) {
+            Some(shard)
+        } else {
+            None
+        }
+    }
+
     fn rel(&self, segment_dir: &Path) -> Option<String> {
         segment_dir
             .strip_prefix(&self.data_dir)
