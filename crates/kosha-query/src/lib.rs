@@ -1563,6 +1563,17 @@ pub fn namespace_stats_terms<'a>(
         .then(|| QueryAnalysis::new(query).union_terms(analyses))
 }
 
+/// Like [`namespace_stats_terms`], but takes `(analysis, has_field_index)` per
+/// segment so field-restricted queries (`fields: ["content__t"]`) omit unused
+/// `_all` combined-index keys when every segment has a per-field index (#249).
+pub fn namespace_stats_terms_for_segments<'a>(
+    query: &SearchQuery,
+    segments: impl IntoIterator<Item = (Option<&'a SegmentAnalysis>, bool)>,
+) -> Option<Vec<String>> {
+    (uses_namespace_stats(query) && query.fuzzy.is_none())
+        .then(|| QueryAnalysis::new(query).union_terms_for_segments(segments))
+}
+
 /// Whether a lexical query that prunes segments by time/column range skips
 /// hydrating and opening those pruned segments purely for namespace-wide BM25
 /// `df` statistics (#702). Enabled by default so a time-bounded log search
@@ -1951,21 +1962,47 @@ impl QueryAnalysis {
     }
 
     /// Every term any of `analyses` reads the query as, sorted and
-    /// deduplicated.
+    /// deduplicated. Conservatively assumes segments may lack a per-field
+    /// index (`has_field_index = false`), so both combined-index and per-field
+    /// keys are included. Use [`Self::union_terms_for_segments`] when segment
+    /// footers are known so field-restricted queries skip unused `_all` keys.
     pub fn union_terms<'a>(
         &self,
         analyses: impl IntoIterator<Item = Option<&'a SegmentAnalysis>>,
     ) -> Vec<String> {
-        let mut seen: HashSet<Option<&SegmentAnalysis>> = HashSet::new();
+        self.union_terms_for_segments(analyses.into_iter().map(|a| (a, false)))
+    }
+
+    /// Every inverted-index key any segment in `segments` (`(analysis,
+    /// has_field_index)`) reads for this query, sorted and deduplicated.
+    ///
+    /// When a segment has a per-field index (`has_field_index == true`) and
+    /// `query.fields` / `match_phrase.field` restricts the query to named
+    /// fields (not `_all`), the segment never reads the combined `_all`
+    /// postings, so emitting only `field_keys` avoids double-fetching both
+    /// `_all` and per-field dictionary blocks and posting spans.
+    pub fn union_terms_for_segments<'a>(
+        &self,
+        segments: impl IntoIterator<Item = (Option<&'a SegmentAnalysis>, bool)>,
+    ) -> Vec<String> {
+        let mut seen: HashSet<(Option<&SegmentAnalysis>, bool)> = HashSet::new();
         let mut terms: Vec<String> = Vec::new();
-        for analysis in analyses {
-            if !seen.insert(analysis) {
+        for (analysis, has_field_index) in segments {
+            if !seen.insert((analysis, has_field_index)) {
                 continue;
             }
-            for reading in self.for_segment(analysis) {
-                terms.extend(reading.terms.iter().cloned());
-                if let Some(ref phrase) = reading.phrase {
-                    terms.extend(phrase.iter().map(|(t, _)| t.clone()));
+            let include_combined_terms = self.fields.is_none() || !has_field_index;
+            let include_combined_phrase = self.phrase_fields.is_none() || !has_field_index;
+            if include_combined_terms || include_combined_phrase {
+                for reading in self.for_segment(analysis) {
+                    if include_combined_terms {
+                        terms.extend(reading.terms.iter().cloned());
+                    }
+                    if include_combined_phrase {
+                        if let Some(ref phrase) = reading.phrase {
+                            terms.extend(phrase.iter().map(|(t, _)| t.clone()));
+                        }
+                    }
                 }
             }
             terms.extend(self.field_keys(analysis));
@@ -2033,6 +2070,9 @@ struct CorpusEntry {
     /// The distinct footer `analysis` values across the manifest's
     /// segments (#220): which readings of a query need a `df`.
     analyses: Vec<Option<SegmentAnalysis>>,
+    /// True if any segment in this manifest lacks a per-field index (#249)
+    /// and therefore falls back to combined `_all` postings on field queries.
+    has_unfielded_segment: bool,
     /// Per-field totals (#249) over the segments with a field index.
     fields: HashMap<String, FieldTotals>,
     doc_frequencies: Mutex<HashMap<String, u64>>,
@@ -5592,6 +5632,16 @@ impl Searcher {
             .map(|seg| seg.dict_block_spans(terms))
     }
 
+    /// Already-open cached segment handle for `(namespace, segment_id)`.
+    /// `None` on segment-cache miss.
+    pub fn cached_segment_reader(
+        &self,
+        namespace: &str,
+        segment_id: &str,
+    ) -> Option<Arc<TrackedSegment>> {
+        self.cached_segment(namespace, segment_id)
+    }
+
     /// TOC posting spans for `terms` from an already-open cached segment,
     /// avoiding reading and zstd-decompressing `inverted.idx` on every new
     /// query term. `None` on segment-cache miss; `Some(None)` if cached and
@@ -6660,6 +6710,7 @@ impl Searcher {
                     })
                     .collect();
                 let mut analyses: Vec<Option<SegmentAnalysis>> = Vec::new();
+                let mut has_unfielded_segment = false;
                 let (mut num_docs, mut total_field_length) = (0u64, 0u64);
                 let mut fields: HashMap<String, FieldTotals> = HashMap::new();
                 for (docs, length, segment_analysis, field_index) in totals? {
@@ -6667,6 +6718,9 @@ impl Searcher {
                     total_field_length = total_field_length.saturating_add(length);
                     if !analyses.contains(&segment_analysis) {
                         analyses.push(segment_analysis);
+                    }
+                    if field_index.is_none() {
+                        has_unfielded_segment = true;
                     }
                     for (name, stats) in field_index.iter().flat_map(|fi| fi.fields.iter()) {
                         let totals = fields.entry(name.clone()).or_default();
@@ -6681,6 +6735,7 @@ impl Searcher {
                         num_docs,
                         total_field_length,
                         analyses,
+                        has_unfielded_segment,
                         fields,
                         doc_frequencies: Mutex::new(HashMap::new()),
                     }),
@@ -6688,7 +6743,16 @@ impl Searcher {
             }
         };
 
-        let wanted: Vec<String> = analysis.union_terms(corpus.analyses.iter().map(Option::as_ref));
+        let wanted: Vec<String> = analysis
+            .union_terms_for_segments(
+                corpus
+                    .analyses
+                    .iter()
+                    .map(|a| (a.as_ref(), !corpus.has_unfielded_segment)),
+            )
+            .into_iter()
+            .filter(|t| !kosha_core::fields::is_norms_key(t))
+            .collect();
         let mut doc_frequencies: HashMap<String, u64> = HashMap::with_capacity(wanted.len());
         let missing: Vec<String> = {
             let cached = corpus.doc_frequencies.lock().unwrap();
@@ -6715,11 +6779,7 @@ impl Searcher {
                     let mut dfs = vec![0u64; missing.len()];
                     let candidates: Vec<String> = missing
                         .iter()
-                        .filter(|term| {
-                            footer.term_bloom.as_ref().is_none_or(|bloom| {
-                                bloom.may_contain(kosha_core::fields::bloom_term(term))
-                            })
-                        })
+                        .filter(|term| kosha_core::fields::term_may_exist_in_footer(term, &footer))
                         .cloned()
                         .collect();
                     if candidates.is_empty() {
@@ -7377,22 +7437,6 @@ impl Searcher {
 
         let phrase_tokenized = phrase_match.as_ref().map(|p| &p.0);
 
-        // ── BM25 scoring with positions for phrase ──
-        // Bloom filters may have false positives. AND requires every term
-        // in the actual TOC, including in tiny replacement segments. Keep
-        // vector-only hybrid matches eligible when the lexical side is empty.
-        let missing_required_term = !is_wildcard_mode
-            && operator == kosha_core::QueryOperator::And
-            && effective_terms
-                .iter()
-                .any(|term| !reader.contains_term(term));
-        if !reader.is_tiered() && reader.take_blob_read_failure() {
-            return Err(KoshaError::CorruptSegment(format!(
-                "segment {}: dictionary block unreadable \
-                 (evicted or corrupt) — retry after rehydration",
-                entry.segment_id.0
-            )));
-        }
         // A multi-field query (#249) on a segment with per-field indexes.
         // A segment without them (written before #249) takes the paths
         // below and answers from its combined index instead.
@@ -7405,6 +7449,32 @@ impl Searcher {
             .phrase_fields()
             .zip(query.match_phrase.as_ref())
             .zip(reader.field_index());
+
+        // ── BM25 scoring with positions for phrase ──
+        // Bloom filters may have false positives. AND requires every term
+        // in the actual TOC, including in tiny replacement segments. Keep
+        // vector-only hybrid matches eligible when the lexical side is empty.
+        // Skip checking combined `_all` terms when scoring runs through
+        // `field_query`, `restricted_phrase`, `composite_rank`, or `fuzzy`:
+        // those branches never read combined `_all` postings (unless `_all` is
+        // explicitly listed as a field), so probing combined terms would touch
+        // unhydrated `_all` dictionary blocks on v9 blocked segments.
+        let missing_required_term = !is_wildcard_mode
+            && query.composite_rank().is_none()
+            && query.fuzzy.is_none()
+            && field_query.is_none()
+            && restricted_phrase.is_none()
+            && operator == kosha_core::QueryOperator::And
+            && effective_terms
+                .iter()
+                .any(|term| !reader.contains_term(term));
+        if !reader.is_tiered() && reader.take_blob_read_failure() {
+            return Err(KoshaError::CorruptSegment(format!(
+                "segment {}: dictionary block unreadable \
+                 (evicted or corrupt) — retry after rehydration",
+                entry.segment_id.0
+            )));
+        }
         let _tier_holds = if reader.is_tiered() && (has_query || multi_reading) {
             if self.two_tier_exact
                 && query.composite_rank().is_none()
@@ -14611,6 +14681,19 @@ pub fn term_bloom_prune_mode(query: &SearchQuery) -> Option<TermBloomMode> {
             _ => TermBloomMode::And,
         });
     }
+    if let Some(composite) = query.composite_rank() {
+        // Composite rank_by (#728) with any constant-score filter clause can
+        // match documents regardless of BM25 terms, so never term-prune it.
+        // Pure-BM25 composite queries match the union (OR) of their clauses'
+        // terms.
+        if !composite.all_bm25() {
+            return None;
+        }
+        let has_terms = composite
+            .bm25_clauses()
+            .any(|(b, _)| !b.query.trim().is_empty());
+        return has_terms.then_some(TermBloomMode::Or);
+    }
     // No lexical text (by the legacy reading): nothing to prune on, as
     // before #220. A chain that does find terms in such text (`keyword`
     // on "...") just goes unpruned.
@@ -14639,6 +14722,30 @@ pub fn segment_may_match_query_terms(
 ) -> bool {
     if analysis.fuzzy().is_some() {
         return analysis.fuzzy_segment_may_match(mode, footer);
+    }
+    if !analysis.composite().is_empty() {
+        // Composite BM25 rank_by (#728): a segment can match only if at least
+        // one clause's field exists in `field_index` (or `_all`) and at least
+        // one of its analyzed terms passes `footer.term_bloom`.
+        let Some(ref field_index) = footer.field_index else {
+            return true;
+        };
+        let mut terms: Vec<String> = Vec::new();
+        for (child, fields) in analysis.composite() {
+            for boost in fields {
+                if !boost.is_all() && !field_index.fields.contains_key(&boost.field) {
+                    continue;
+                }
+                let reading = child.for_field(footer.analysis.as_ref(), &boost.field);
+                terms.extend(reading.terms.iter().cloned());
+            }
+        }
+        if terms.is_empty() {
+            return false;
+        }
+        terms.sort();
+        terms.dedup();
+        return segment_may_contain_terms(&terms, TermBloomMode::Or, footer.term_bloom.as_ref());
     }
     // A segment without per-field indexes answers a field query from its
     // combined index, with the readings below.
@@ -24732,6 +24839,7 @@ mod corpus_stats_tests {
                 num_docs: 1,
                 total_field_length: 1,
                 analyses: Vec::new(),
+                has_unfielded_segment: false,
                 fields: HashMap::new(),
                 doc_frequencies: Mutex::new(HashMap::new()),
             })
@@ -35682,5 +35790,141 @@ mod aggregation_identity_tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod unseen_bm25_pruning_tests {
+    use super::*;
+    use kosha_core::fields::{field_norms_key, field_term_key, FieldIndex, FieldStats};
+    use std::collections::BTreeMap;
+
+    fn sample_footer(terms: &[&str], fields: &[&str]) -> Footer {
+        Footer {
+            segment_id: kosha_core::SegmentId("s1".into()),
+            doc_count: 100,
+            total_field_length: 1000,
+            avg_field_length: 10.0,
+            bm25_params: Bm25Params::default(),
+            created_at: String::new(),
+            filter_blooms: None,
+            term_bloom: Some(kosha_core::build_term_bloom(terms.iter().copied())),
+            format_version: kosha_core::SEGMENT_FORMAT_VERSION,
+            text_filter_ignore_above: None,
+            doc_vectors: false,
+            posting_blobs_raw: true,
+            posting_blob_shards: None,
+            inverted_prefix_index: true,
+            filter_columns: None,
+            analysis: None,
+            field_index: Some(FieldIndex {
+                position_gap: kosha_core::fields::DEFAULT_POSITION_GAP,
+                fields: fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            (*f).to_string(),
+                            FieldStats {
+                                doc_count: 100,
+                                total_length: 500,
+                            },
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>(),
+            }),
+            fuzzy_bloom: None,
+            vector_fields: None,
+            multi_vectors: Vec::new(),
+            doc_store_compression: None,
+            time_bounds: None,
+        }
+    }
+
+    #[test]
+    fn union_terms_for_segments_omits_unused_all_keys_when_field_index_present() {
+        let q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "indemnity coverage",
+            "fields": ["content__t"],
+        }))
+        .unwrap();
+        let analysis = QueryAnalysis::new(&q);
+
+        // When every segment has a per-field index, bare `_all` keys are omitted.
+        let fielded = analysis.union_terms_for_segments([(None, true)]);
+        assert_eq!(
+            fielded,
+            vec![
+                field_norms_key("content__t"),
+                field_term_key("content__t", "coverage"),
+                field_term_key("content__t", "indemnity"),
+            ]
+        );
+        assert!(!fielded.contains(&"indemnity".to_string()));
+        assert!(!fielded.contains(&"coverage".to_string()));
+
+        // When any segment lacks a field index, bare `_all` keys are kept for fallback.
+        let mixed = analysis.union_terms_for_segments([(None, true), (None, false)]);
+        assert!(mixed.contains(&"indemnity".to_string()));
+        assert!(mixed.contains(&field_term_key("content__t", "indemnity")));
+
+        // Explicitly listing `_all` still includes bare keys even with field_index.
+        let with_all: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "indemnity",
+            "fields": ["content__t", "_all"],
+        }))
+        .unwrap();
+        let got = QueryAnalysis::new(&with_all).union_terms_for_segments([(None, true)]);
+        assert!(got.contains(&"indemnity".to_string()));
+        assert!(got.contains(&field_term_key("content__t", "indemnity")));
+    }
+
+    #[test]
+    fn composite_bm25_rank_by_enables_or_term_bloom_pruning() {
+        let pure_bm25: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "rank_by": {
+                "sum": [
+                    {"bm25": {"field": "content__t", "query": "indemnity malpractice"}},
+                    {"bm25": {"field": "title__t", "query": "indemnity malpractice"}}
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(term_bloom_prune_mode(&pure_bm25), Some(TermBloomMode::Or));
+        let analysis = QueryAnalysis::new(&pure_bm25);
+
+        let hit_footer = sample_footer(&["indemnity", "other"], &["content__t"]);
+        assert!(segment_may_match_query_terms(
+            &analysis,
+            TermBloomMode::Or,
+            &hit_footer
+        ));
+
+        let miss_term_footer = sample_footer(&["banana", "orange"], &["content__t", "title__t"]);
+        assert!(!segment_may_match_query_terms(
+            &analysis,
+            TermBloomMode::Or,
+            &miss_term_footer
+        ));
+
+        let miss_field_footer = sample_footer(&["indemnity"], &["unrelated_field"]);
+        assert!(!segment_may_match_query_terms(
+            &analysis,
+            TermBloomMode::Or,
+            &miss_field_footer
+        ));
+
+        // Composite rank_by with a constant-score filter clause must NOT term-prune.
+        let with_filter: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "",
+            "rank_by": {
+                "sum": [
+                    {"bm25": {"field": "content__t", "query": "indemnity"}},
+                    {"filter": {"term": {"isHot": "true"}}, "weight": 2.0}
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(term_bloom_prune_mode(&with_filter), None);
     }
 }

@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use kosha_cache::Cache;
 use kosha_core::KoshaError;
@@ -32,7 +32,9 @@ use kosha_segment::span_cache::{self, SpanHolds, SpanIndex};
 use rayon::prelude::*;
 
 use crate::doc_spans::{RangeFetcher, ReadMode, SpanConfig};
-use crate::posting_spans::MAX_RANGE_BYTES;
+use crate::hydration_budget::{HydrationBudget, RequestHydration};
+use crate::posting_spans::{self, PostingSpanHydrator, MAX_RANGE_BYTES};
+use crate::s3_storage::S3Storage;
 use crate::span_writes::SpanWriteQueue;
 
 /// Default tuning: coalesce dictionary blocks within 64 KiB (a single 1 ms
@@ -111,6 +113,31 @@ impl DictSpanHydrator {
             cfg,
             heat: Mutex::new(HashMap::new()),
             promoting: Mutex::new(HashSet::new()),
+        }
+    }
+
+    pub fn coalesce_gap(&self) -> u64 {
+        self.cfg.coalesce_gap
+    }
+
+    /// Record ranged GET heat for `{seg_dir}/inverted.idx` and return its path
+    /// if it just crossed a whole-file promotion threshold.
+    pub fn record_heat(&self, seg_dir: &Path, gets: u64, bytes: u64) -> Option<PathBuf> {
+        if gets == 0 && bytes == 0 {
+            return None;
+        }
+        let file_path = seg_dir.join("inverted.idx");
+        let mut heat = self.heat.lock().unwrap();
+        let mut promoting = self.promoting.lock().unwrap();
+        let h = heat.entry(file_path.clone()).or_default();
+        h.gets += gets;
+        h.bytes += bytes;
+        let hot = (self.cfg.promote_after_gets > 0 && h.gets >= self.cfg.promote_after_gets)
+            || (self.cfg.promote_after_bytes > 0 && h.bytes >= self.cfg.promote_after_bytes);
+        if hot && promoting.insert(file_path.clone()) {
+            Some(file_path)
+        } else {
+            None
         }
     }
 
@@ -299,6 +326,563 @@ impl DictSpanHydrator {
             eprintln!("WARN: failed to drop span cache {key}: {e}");
         }
     }
+}
+
+/// One blocked v9 + raw-posting-shard segment fed into [`hydrate_pipelined`].
+pub struct PipelineSegmentInput {
+    pub seg: PathBuf,
+    pub rel: String,
+    /// Bloom-admitted, not-yet-confirmed inverted-index keys for this segment.
+    pub terms: Vec<String>,
+    /// Already-open cached segment reader (avoids reopening `inverted.prefix`
+    /// or `inverted.idx` headers when the segment is warm in `SegmentCache`).
+    pub cached_reader: Option<Arc<kosha_query::TrackedSegment>>,
+}
+
+/// Combined dictionary-block + posting-span outcome from [`hydrate_pipelined`].
+#[derive(Debug, Default)]
+pub struct PipelineOutcome {
+    pub dict_rounds: u64,
+    pub dict_gets: u64,
+    pub dict_bytes: u64,
+    pub dict_whole_fallback: Vec<PathBuf>,
+    pub dict_fallback_error: Option<String>,
+    pub dict_missing: Vec<String>,
+    pub dict_promote: Vec<PathBuf>,
+
+    pub posting_rounds: u64,
+    pub posting_gets: u64,
+    pub posting_bytes: u64,
+    pub posting_whole_fallback: Vec<(PathBuf, String)>,
+    pub posting_fallback_error: Option<String>,
+    pub posting_missing: Vec<String>,
+    pub posting_promote: Vec<PathBuf>,
+
+    /// `(segment rel path, presence key)` durably cached (or confirmed absent)
+    /// for both dictionary block and posting span.
+    pub confirmed: Vec<(String, String)>,
+    pub held: SpanHolds,
+    pub shed: bool,
+}
+
+#[derive(Default)]
+struct SegPipelineResult {
+    seg_idx: usize,
+    dict_gets: u64,
+    dict_bytes: u64,
+    dict_fallback: bool,
+    dict_fallback_error: Option<String>,
+    posting_gets: u64,
+    posting_bytes: u64,
+    shard_heat: Vec<(String, u64, u64)>,
+    posting_failed: Vec<String>,
+    posting_fallback_error: Option<String>,
+    posting_missing: Option<String>,
+    confirmed: Vec<(String, String)>,
+    held: SpanHolds,
+    shed: bool,
+}
+
+/// Hydrate dictionary blocks and posting spans for blocked v9 + raw-shard
+/// segments in a single per-segment pipelined pass over S3.
+///
+/// Instead of waiting for every segment's dictionary block GET (Round 1) to
+/// complete before starting any segment's posting-span GET (Round 2), each
+/// segment runs as an independent async task sharing one `concurrency`
+/// semaphore: as soon as a segment's covering dictionary block arrives, it
+/// decodes the block off the Tokio I/O workers (`spawn_blocking`) and
+/// immediately enqueues that segment's posting-span GET(s).
+#[allow(clippy::too_many_arguments)]
+pub fn hydrate_pipelined(
+    s3: &S3Storage,
+    dict_hydrator: &DictSpanHydrator,
+    posting_hydrator: &PostingSpanHydrator,
+    segments: Vec<PipelineSegmentInput>,
+    concurrency: usize,
+    budget: Arc<HydrationBudget>,
+    request: Arc<RequestHydration>,
+    writes: Arc<SpanWriteQueue>,
+) -> PipelineOutcome {
+    if segments.is_empty() {
+        return PipelineOutcome::default();
+    }
+
+    struct PlannedSegment {
+        seg_idx: usize,
+        seg: PathBuf,
+        rel: String,
+        terms: Vec<String>,
+        cached_reader: Option<Arc<kosha_query::TrackedSegment>>,
+        dict_reqs: Vec<(u64, u64)>,
+    }
+
+    let dict_coalesce_gap = dict_hydrator.coalesce_gap();
+    let posting_coalesce_gap = posting_hydrator.coalesce_gap();
+
+    // Stage 0 (parallel on rayon): plan each segment's missing dictionary
+    // block ranges using the resident prefix index and cached span listing.
+    enum PlanStep {
+        Ready(PlannedSegment),
+        MissingPrefix(String),
+    }
+
+    let plan_one = |(seg_idx, input): (usize, PipelineSegmentInput)| -> PlanStep {
+        let whole_dict = std::fs::metadata(input.seg.join("inverted.idx"))
+            .is_ok_and(|m| m.is_file() && m.len() > 0);
+        let dict_reqs = if whole_dict {
+            Vec::new()
+        } else {
+            let spans = match input
+                .cached_reader
+                .as_ref()
+                .and_then(|r| r.dict_block_spans(&input.terms))
+            {
+                Some(spans) => Ok(spans),
+                None => kosha_segment::inverted_prefix_block_spans(&input.seg, &input.terms),
+            };
+            let spans = match spans {
+                Ok(spans) => spans,
+                Err(e) => {
+                    eprintln!("WARN: cannot plan dictionary blocks for {}: {e}", input.rel);
+                    return PlanStep::MissingPrefix(format!(
+                        "{}/{}",
+                        input.rel,
+                        kosha_segment::INVERTED_PREFIX_FILE
+                    ));
+                }
+            };
+            if spans.is_empty() {
+                Vec::new()
+            } else {
+                let index = SpanIndex::load(&input.seg, "inverted.idx");
+                let mut needed: Vec<(u64, u64)> = Vec::new();
+                for span in spans {
+                    let end = span.offset + span.len;
+                    if !index.covers(span.offset, end) {
+                        needed.push((span.offset, end));
+                    }
+                }
+                if needed.is_empty() {
+                    Vec::new()
+                } else {
+                    span_cache::coalesce_capped(needed, dict_coalesce_gap, MAX_RANGE_BYTES)
+                        .into_iter()
+                        .map(|(s, e)| (s, e - s))
+                        .collect()
+                }
+            }
+        };
+        PlanStep::Ready(PlannedSegment {
+            seg_idx,
+            seg: input.seg,
+            rel: input.rel,
+            terms: input.terms,
+            cached_reader: input.cached_reader,
+            dict_reqs,
+        })
+    };
+
+    let steps: Vec<PlanStep> = if segments.len() > 1 {
+        segments.into_par_iter().enumerate().map(plan_one).collect()
+    } else {
+        segments.into_iter().enumerate().map(plan_one).collect()
+    };
+
+    let mut out = PipelineOutcome::default();
+    let mut planned: Vec<PlannedSegment> = Vec::with_capacity(steps.len());
+    let mut seg_paths: Vec<Option<PathBuf>> = Vec::with_capacity(steps.len());
+    for step in steps {
+        match step {
+            PlanStep::MissingPrefix(m) => {
+                out.dict_missing.push(m);
+                seg_paths.push(None);
+            }
+            PlanStep::Ready(p) => {
+                while seg_paths.len() < p.seg_idx {
+                    seg_paths.push(None);
+                }
+                seg_paths.push(Some(p.seg.clone()));
+                planned.push(p);
+            }
+        }
+    }
+    if planned.is_empty() {
+        return out;
+    }
+
+    let range_client = s3.range_client();
+    let max_concurrent = concurrency.max(1);
+
+    let seg_results: Vec<SegPipelineResult> = s3.block_on(async move {
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
+        let mut set = tokio::task::JoinSet::new();
+
+        for p in planned {
+            let sem = Arc::clone(&sem);
+            let range_client = range_client.clone();
+            let budget = Arc::clone(&budget);
+            let request = Arc::clone(&request);
+            let writes = Arc::clone(&writes);
+
+            set.spawn(async move {
+                let mut res = SegPipelineResult {
+                    seg_idx: p.seg_idx,
+                    ..Default::default()
+                };
+                let dict_failures_before = writes.failures();
+                let mut dict_any_held = false;
+
+                // Stage 1: fetch missing dictionary blocks for this segment.
+                if !p.dict_reqs.is_empty() {
+                    let dict_path = format!("{}/inverted.idx", p.rel);
+                    let fetched: Vec<(u64, u64, Result<Vec<u8>, KoshaError>)> =
+                        if p.dict_reqs.len() == 1 {
+                            let (start, len) = p.dict_reqs[0];
+                            let _slot = sem.clone().acquire_owned().await;
+                            let r = range_client
+                                .fetch_remote(
+                                    &dict_path,
+                                    start,
+                                    len,
+                                    Some(Arc::clone(&budget)),
+                                    &request,
+                                )
+                                .await;
+                            drop(_slot);
+                            vec![(start, len, r)]
+                        } else {
+                            let mut sub = tokio::task::JoinSet::new();
+                            for (start, len) in p.dict_reqs {
+                                let sem = Arc::clone(&sem);
+                                let rc = range_client.clone();
+                                let budget = Arc::clone(&budget);
+                                let request = Arc::clone(&request);
+                                let path = dict_path.clone();
+                                sub.spawn(async move {
+                                    let _slot = sem.acquire_owned().await;
+                                    let r = rc
+                                        .fetch_remote(&path, start, len, Some(budget), &request)
+                                        .await;
+                                    (start, len, r)
+                                });
+                            }
+                            let mut v = Vec::new();
+                            while let Some(joined) = sub.join_next().await {
+                                if let Ok(item) = joined {
+                                    v.push(item);
+                                }
+                            }
+                            v
+                        };
+
+                    for (start, len, r) in fetched {
+                        res.dict_gets += 1;
+                        match r {
+                            Ok(bytes) if bytes.len() as u64 == len => {
+                                res.dict_bytes += len;
+                                if let Some(hold) =
+                                    writes.persist(&p.seg, &p.rel, "inverted.idx", start, bytes)
+                                {
+                                    dict_any_held = true;
+                                    res.held.extend([hold]);
+                                }
+                            }
+                            Ok(bytes) => {
+                                eprintln!(
+                                    "WARN: ranged read of {}/inverted.idx at {start} returned {} \
+                                     bytes, expected {len}; fetching whole inverted.idx",
+                                    p.seg.display(),
+                                    bytes.len(),
+                                );
+                                res.dict_bytes += bytes.len() as u64;
+                                res.dict_fallback = true;
+                                res.dict_fallback_error.get_or_insert_with(|| {
+                                    format!("returned {} bytes", bytes.len())
+                                });
+                            }
+                            Err(KoshaError::Overloaded(_)) => {
+                                res.shed = true;
+                            }
+                            Err(e) => {
+                                res.dict_fallback = true;
+                                res.dict_fallback_error.get_or_insert_with(|| e.to_string());
+                            }
+                        }
+                    }
+
+                    if res.dict_fallback || res.shed {
+                        return res;
+                    }
+                }
+
+                let dict_durable = !dict_any_held && writes.failures() == dict_failures_before;
+
+                // Stage 2: decode dictionary block(s) and plan missing posting
+                // spans off the Tokio I/O workers.
+                struct PostingPlan {
+                    missing: Option<String>,
+                    confirmed: Vec<(String, String)>,
+                    reqs: Vec<(String, u64, u64)>,
+                    waiting: Vec<kosha_segment::TermSpan>,
+                }
+
+                let seg_for_plan = p.seg.clone();
+                let rel_for_plan = p.rel.clone();
+                let terms_for_plan = p.terms;
+                let reader_for_plan = p.cached_reader;
+
+                let plan = tokio::task::spawn_blocking(move || -> PostingPlan {
+                    let mut out = PostingPlan {
+                        missing: None,
+                        confirmed: Vec::new(),
+                        reqs: Vec::new(),
+                        waiting: Vec::new(),
+                    };
+                    let spans_res = reader_for_plan
+                        .as_ref()
+                        .and_then(|r| r.posting_term_spans(&terms_for_plan))
+                        .unwrap_or_else(|| {
+                            kosha_segment::posting_term_spans(&seg_for_plan, &terms_for_plan)
+                        });
+                    let spans = match spans_res {
+                        Ok(spans) => spans,
+                        Err(e) => {
+                            eprintln!("WARN: cannot plan posting spans for {rel_for_plan}: {e}");
+                            out.missing = Some(format!("{rel_for_plan}/inverted.idx"));
+                            return out;
+                        }
+                    };
+                    let present: HashSet<&str> = spans.iter().map(|s| s.term.as_str()).collect();
+                    if dict_durable {
+                        for term in &terms_for_plan {
+                            if !present.contains(term.as_str()) {
+                                out.confirmed.push((
+                                    rel_for_plan.clone(),
+                                    posting_spans::presence_key(term),
+                                ));
+                            }
+                        }
+                    }
+                    let mut by_file: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+                    let mut indexes: HashMap<String, SpanIndex> = HashMap::new();
+                    for span in spans {
+                        let end = span.start + span.len;
+                        let whole_local = std::fs::metadata(seg_for_plan.join(&span.file))
+                            .is_ok_and(|m| m.is_file() && m.len() >= end && m.len() > 0);
+                        let index = indexes
+                            .entry(span.file.clone())
+                            .or_insert_with(|| SpanIndex::load(&seg_for_plan, &span.file));
+                        if whole_local || index.covers(span.start, end) {
+                            if dict_durable {
+                                out.confirmed.push((
+                                    rel_for_plan.clone(),
+                                    posting_spans::presence_key(&span.term),
+                                ));
+                            }
+                        } else {
+                            by_file
+                                .entry(span.file.clone())
+                                .or_default()
+                                .push((span.start, end));
+                            out.waiting.push(span);
+                        }
+                    }
+                    let mut files: Vec<_> = by_file.into_iter().collect();
+                    files.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (file, ranges) in files {
+                        for (s, e) in span_cache::coalesce_capped(
+                            ranges,
+                            posting_coalesce_gap,
+                            MAX_RANGE_BYTES,
+                        ) {
+                            out.reqs.push((file.clone(), s, e - s));
+                        }
+                    }
+                    out
+                })
+                .await;
+
+                let plan = match plan {
+                    Ok(plan) => plan,
+                    Err(e) => {
+                        res.posting_missing = Some(format!("{}/inverted.idx", p.rel));
+                        eprintln!("WARN: posting span plan task panicked for {}: {e}", p.rel);
+                        return res;
+                    }
+                };
+                if let Some(m) = plan.missing {
+                    res.posting_missing = Some(m);
+                    return res;
+                }
+                res.confirmed.extend(plan.confirmed);
+                if plan.reqs.is_empty() {
+                    return res;
+                }
+
+                // Stage 3: fetch missing posting spans using the SAME shared
+                // concurrency semaphore as Stage 1.
+                type FetchedPostingRange = (String, u64, u64, Result<Vec<u8>, KoshaError>);
+                let fetched: Vec<FetchedPostingRange> = if plan.reqs.len() == 1 {
+                    let (file, start, len) = plan.reqs.into_iter().next().unwrap();
+                    let path = format!("{}/{file}", p.rel);
+                    let _slot = sem.clone().acquire_owned().await;
+                    let r = range_client
+                        .fetch_remote(&path, start, len, Some(Arc::clone(&budget)), &request)
+                        .await;
+                    drop(_slot);
+                    vec![(file, start, len, r)]
+                } else {
+                    let mut sub = tokio::task::JoinSet::new();
+                    for (file, start, len) in plan.reqs {
+                        let sem = Arc::clone(&sem);
+                        let rc = range_client.clone();
+                        let budget = Arc::clone(&budget);
+                        let request = Arc::clone(&request);
+                        let path = format!("{}/{file}", p.rel);
+                        sub.spawn(async move {
+                            let _slot = sem.acquire_owned().await;
+                            let r = rc
+                                .fetch_remote(&path, start, len, Some(budget), &request)
+                                .await;
+                            (file, start, len, r)
+                        });
+                    }
+                    let mut v = Vec::new();
+                    while let Some(joined) = sub.join_next().await {
+                        if let Ok(item) = joined {
+                            v.push(item);
+                        }
+                    }
+                    v
+                };
+
+                let mut shard_heat: HashMap<String, (u64, u64)> = HashMap::new();
+                let mut failed: HashSet<String> = HashSet::new();
+                let mut cached_ranges: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+                for (file, start, len, r) in fetched {
+                    res.posting_gets += 1;
+                    let h = shard_heat.entry(file.clone()).or_default();
+                    h.0 += 1;
+                    match r {
+                        Ok(bytes) if bytes.len() as u64 == len => {
+                            res.posting_bytes += len;
+                            h.1 += len;
+                            let failures_before = writes.failures();
+                            let hold = writes.persist(&p.seg, &p.rel, &file, start, bytes);
+                            if let Some(hold) = hold {
+                                res.held.extend([hold]);
+                            } else if writes.failures() == failures_before {
+                                cached_ranges
+                                    .entry(file)
+                                    .or_default()
+                                    .push((start, start + len));
+                            }
+                        }
+                        Ok(bytes) => {
+                            eprintln!(
+                                "WARN: ranged read of {}/{file} at {start} returned {} bytes, \
+                                 expected {len}; fetching the whole shard",
+                                p.seg.display(),
+                                bytes.len(),
+                            );
+                            res.posting_bytes += bytes.len() as u64;
+                            res.posting_fallback_error
+                                .get_or_insert_with(|| format!("returned {} bytes", bytes.len()));
+                            failed.insert(file);
+                        }
+                        Err(KoshaError::Overloaded(_)) => {
+                            res.shed = true;
+                        }
+                        Err(e) => {
+                            res.posting_fallback_error
+                                .get_or_insert_with(|| e.to_string());
+                            failed.insert(file);
+                        }
+                    }
+                }
+
+                if dict_durable {
+                    for span in &plan.waiting {
+                        if failed.contains(&span.file) {
+                            continue;
+                        }
+                        let end = span.start + span.len;
+                        if cached_ranges.get(&span.file).is_some_and(|ranges| {
+                            ranges.iter().any(|&(s, e)| s <= span.start && end <= e)
+                        }) {
+                            res.confirmed
+                                .push((p.rel.clone(), posting_spans::presence_key(&span.term)));
+                        }
+                    }
+                }
+
+                let mut failed_vec: Vec<String> = failed.into_iter().collect();
+                failed_vec.sort();
+                res.posting_failed = failed_vec;
+                let mut heat_vec: Vec<(String, u64, u64)> = shard_heat
+                    .into_iter()
+                    .map(|(f, (g, b))| (f, g, b))
+                    .collect();
+                heat_vec.sort_by(|a, b| a.0.cmp(&b.0));
+                res.shard_heat = heat_vec;
+                res
+            });
+        }
+
+        let mut results = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok(r) = joined {
+                results.push(r);
+            }
+        }
+        results
+    });
+
+    let mut seg_results = seg_results;
+    seg_results.sort_by_key(|r| r.seg_idx);
+    for r in seg_results {
+        let Some(seg) = seg_paths.get(r.seg_idx).and_then(|s| s.as_ref()) else {
+            continue;
+        };
+        if r.dict_gets > 0 {
+            out.dict_rounds = 1;
+            out.dict_gets += r.dict_gets;
+            out.dict_bytes += r.dict_bytes;
+            if let Some(promo) = dict_hydrator.record_heat(seg, r.dict_gets, r.dict_bytes) {
+                out.dict_promote.push(promo);
+            }
+        }
+        if r.dict_fallback {
+            out.dict_whole_fallback.push(seg.clone());
+            if out.dict_fallback_error.is_none() {
+                out.dict_fallback_error = r.dict_fallback_error;
+            }
+        }
+        if r.posting_gets > 0 {
+            out.posting_rounds = 1;
+            out.posting_gets += r.posting_gets;
+            out.posting_bytes += r.posting_bytes;
+        }
+        for (file, gets, bytes) in r.shard_heat {
+            if let Some(promo) = posting_hydrator.record_heat(seg, &file, gets, bytes) {
+                out.posting_promote.push(promo);
+            }
+        }
+        for file in r.posting_failed {
+            out.posting_whole_fallback.push((seg.clone(), file));
+        }
+        if out.posting_fallback_error.is_none() {
+            out.posting_fallback_error = r.posting_fallback_error;
+        }
+        if let Some(m) = r.posting_missing {
+            out.posting_missing.push(m);
+        }
+        out.confirmed.extend(r.confirmed);
+        out.held.extend([r.held]);
+        out.shed |= r.shed;
+    }
+
+    out
 }
 
 #[cfg(all(test, feature = "s3"))]
@@ -804,5 +1388,183 @@ mod tests {
             "post-backfill cold search must never fetch whole inverted.idx"
         );
         assert_eq!(s3_query.gets_ending_with("/inverted.prefix").len(), 2);
+    }
+
+    #[test]
+    fn pipelined_field_query_skips_unused_all_and_bloom_prunes_terms() {
+        // Build 2 blocked v9 segments with distinct vocabulary so seg0 has
+        // "indemnity" in content__t and seg1 has "subpoena" in content__t.
+        let writer_dir = temp_dir("ipx-pipe-writer");
+        let bucket_root = temp_dir("ipx-pipe-bucket");
+        let ns = NamespaceId(TEST_NS.into());
+        let writer_state = AppState::new(writer_dir.clone());
+
+        let seg_docs = [
+            ("s0", "indemnity clinical coverage", "policy title alpha"),
+            ("s1", "subpoena deposition motion", "brief title beta"),
+        ];
+        for (tag, content, title) in seg_docs {
+            let docs: Vec<Document> = (0..30usize)
+                .map(|j| Document {
+                    id: DocumentId(format!("{tag}-d{j:03}")),
+                    fields: vec![
+                        Field::text("content__t", format!("{content} unique_{tag}_{j:03}")),
+                        Field::text("title__t", format!("{title} t_{tag}_{j:03}")),
+                    ],
+                })
+                .collect();
+            writer_state
+                .indexer
+                .index_documents(ns.clone(), docs)
+                .unwrap();
+            writer_state.indexer.flush_namespace(&ns).unwrap();
+        }
+        let mut manifest = writer_state.indexer.manifest_cloned(&ns).unwrap();
+        assert_eq!(manifest.segments.len(), 2);
+        // Convert both segments to v9 blocked inverted.idx + inverted.prefix
+        // and mirror them into FakeS3.
+        for entry in &mut manifest.segments {
+            let src = writer_dir.join(TEST_NS).join(&entry.segment_id.0);
+            assert!(kosha_segment::rewrite_inverted_to_blocked(&src, Some(96))
+                .expect("rewrite blocked"));
+            let footer = kosha_segment::SegmentReader::read_footer(&src).unwrap();
+            assert!(footer.inverted_prefix_index);
+            assert!(footer.field_index.is_some());
+            entry.inverted_prefix_index = true;
+            manifest
+                .segment_footers
+                .insert(entry.segment_id.clone(), Arc::new(footer));
+
+            let dst = bucket_root.join(TEST_NS).join(&entry.segment_id.0);
+            fs::create_dir_all(&dst).unwrap();
+            for file in fs::read_dir(&src).unwrap().flatten() {
+                if file.path().is_file() {
+                    fs::copy(file.path(), dst.join(file.file_name())).unwrap();
+                }
+            }
+        }
+
+        let s3 = FakeS3::start(bucket_root);
+        let node = cold_node(&s3, TEST_NS, manifest);
+
+        // 1. Prime namespace scaffolding with a warm query so both segments are
+        //    open with `inverted.prefix` + `footer.json` resident.
+        let (st, _) = post_search(
+            &node,
+            serde_json::json!({
+                "namespace": TEST_NS,
+                "query_text": "alpha",
+                "fields": ["title__t"],
+                "max_results": 10,
+                "no_cache": true,
+                "source_includes": [],
+            }),
+        );
+        assert_eq!(st, 200);
+
+        // 2. Unseen 1-word field query ("indemnity" only exists in seg0):
+        //    - seg1 must be bloom-pruned (0 dict GETs, 0 posting GETs on seg1)
+        //    - seg0 must NOT fetch unused `_all` dict/posting spans!
+        let gets_before = s3.gets.lock().unwrap().len();
+        let (st, body) = post_search(
+            &node,
+            serde_json::json!({
+                "namespace": TEST_NS,
+                "query_text": "indemnity",
+                "fields": ["content__t"],
+                "max_results": 50,
+                "no_cache": true,
+                "source_includes": [],
+            }),
+        );
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(hit_ids(&body).len(), 30);
+        let new_gets: Vec<String> = s3.gets.lock().unwrap()[gets_before..].to_vec();
+        let dict_gets: Vec<&String> = new_gets
+            .iter()
+            .filter(|k| k.ends_with("/inverted.idx"))
+            .collect();
+        let posting_gets: Vec<&String> = new_gets
+            .iter()
+            .filter(|k| k.contains("/postings-") && k.ends_with(".bin"))
+            .collect();
+        assert!(
+            dict_gets.len() <= 2,
+            "expected dict GETs only for seg0's content__t (+ norms on first content__t use), got: {dict_gets:?}"
+        );
+        assert!(
+            posting_gets.len() <= 2,
+            "expected posting GETs only for seg0's content__t (+ norms), NOT seg1 or _all, got: {posting_gets:?}"
+        );
+
+        // 3. Warm repeat of the same query must make ZERO S3 GETs (presence cache hit).
+        let gets_before_warm = s3.gets.lock().unwrap().len();
+        let (st, body) = post_search(
+            &node,
+            serde_json::json!({
+                "namespace": TEST_NS,
+                "query_text": "indemnity",
+                "fields": ["content__t"],
+                "max_results": 50,
+                "no_cache": true,
+                "source_includes": [],
+            }),
+        );
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(hit_ids(&body).len(), 30);
+        assert_eq!(
+            s3.gets.lock().unwrap().len(),
+            gets_before_warm,
+            "warm repeat must hit posting_blob_presence with 0 S3 GETs"
+        );
+
+        // 4. Composite 2-word OR query ("clinical" in seg0 only, "deposition" in
+        //    seg1 only): each segment must fetch postings ONLY for the term its
+        //    term_bloom admits, and return all 60 hits.
+        let gets_before_comp = s3.gets.lock().unwrap().len();
+        let (st, body) = post_search(
+            &node,
+            serde_json::json!({
+                "namespace": TEST_NS,
+                "query_text": "",
+                "rank_by": {
+                    "sum": [
+                        {"bm25": {"field": "content__t", "query": "clinical deposition"}},
+                        {"bm25": {"field": "title__t", "query": "clinical deposition"}}
+                    ]
+                },
+                "max_results": 100,
+                "no_cache": true,
+                "source_includes": [],
+            }),
+        );
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(hit_ids(&body).len(), 60);
+        // Verify warm repeat of the composite query hits presence cache with 0 S3 GETs.
+        let gets_after_comp = s3.gets.lock().unwrap().len();
+        assert!(gets_after_comp > gets_before_comp);
+        let (st, body) = post_search(
+            &node,
+            serde_json::json!({
+                "namespace": TEST_NS,
+                "query_text": "",
+                "rank_by": {
+                    "sum": [
+                        {"bm25": {"field": "content__t", "query": "clinical deposition"}},
+                        {"bm25": {"field": "title__t", "query": "clinical deposition"}}
+                    ]
+                },
+                "max_results": 100,
+                "no_cache": true,
+                "source_includes": [],
+            }),
+        );
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(hit_ids(&body).len(), 60);
+        assert_eq!(
+            s3.gets.lock().unwrap().len(),
+            gets_after_comp,
+            "warm composite repeat must make 0 S3 GETs"
+        );
     }
 }

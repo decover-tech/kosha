@@ -4419,10 +4419,15 @@ pub fn segment_may_contain_terms(
     };
     // A per-field key (#249) is checked as its plain term: the bloom
     // holds only combined-index terms, and every field term is one.
+    // Per-field norms keys (`"\0field\0"`) are metadata, not terms in the bloom.
+    let mut non_norms = terms.iter().filter(|t| !fields::is_norms_key(t)).peekable();
+    if non_norms.peek().is_none() {
+        return true;
+    }
     let may_contain = |t: &String| bloom.may_contain(fields::bloom_term(t));
     match mode {
-        TermBloomMode::And => terms.iter().all(may_contain),
-        TermBloomMode::Or => terms.iter().any(may_contain),
+        TermBloomMode::And => non_norms.all(may_contain),
+        TermBloomMode::Or => non_norms.any(may_contain),
     }
 }
 
