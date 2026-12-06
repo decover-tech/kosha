@@ -3306,21 +3306,102 @@ impl Indexer {
         max_writers: usize,
         min_docs_per_writer: usize,
     ) -> Vec<(Vec<Document>, Vec<u64>, SegmentId, Bm25Params)> {
+        let time_partition = state
+            .manifest
+            .schema
+            .as_ref()
+            .and_then(|s| s.time_partition.clone());
+        let time_field = state.manifest.effective_time_field().to_string();
         let Some(buf) = state.buffer.as_mut() else {
             return Vec::new();
         };
         if buf.documents.is_empty() {
             return Vec::new();
         }
-        let total = buf.documents.len();
         let max_writers = max_writers.max(1);
         let min_docs_per_writer = min_docs_per_writer.max(1);
-        let n_chunks = (total / min_docs_per_writer).clamp(1, max_writers);
 
         let (docs, seqs) = buf.take_all();
         let bm25_params = buf.bm25_params.clone();
-        let ns_prefix = &buf.segment_prefix;
+        let ns_prefix = buf.segment_prefix.clone();
 
+        if let Some(tp) = time_partition {
+            type TimedDoc = (Document, u64, Option<i64>);
+            // #709: split late events by time window so out-of-order arrivals
+            // never widen fresh segments, and optionally sort chronologically
+            // inside each segment so block zone maps prune within segments too.
+            let mut groups: std::collections::BTreeMap<Option<i64>, Vec<TimedDoc>> =
+                std::collections::BTreeMap::new();
+            for (doc, seq) in docs.into_iter().zip(seqs) {
+                let ts = kosha_core::extract_doc_epoch_ms(&doc.fields, &time_field);
+                let key = if tp.split_late_events {
+                    ts.map(|ms| tp.bucket_of(ms))
+                } else {
+                    Some(0)
+                };
+                groups.entry(key).or_default().push((doc, seq, ts));
+            }
+            // Cap distinct buckets per flush so pathological historical
+            // backfills do not trigger unbounded segment sprawl. Keep the
+            // newest `max_windows_per_flush - 1` timed buckets separate and
+            // coalesce older overflow buckets into one catch-all late group.
+            let max_groups = tp.max_windows_per_flush.max(1);
+            let mut ordered_groups: Vec<Vec<TimedDoc>> = if groups.len() > max_groups {
+                let mut timed: Vec<(i64, Vec<TimedDoc>)> = Vec::new();
+                let mut overflow: Vec<TimedDoc> = Vec::new();
+                for (k, v) in groups {
+                    match k {
+                        Some(b) => timed.push((b, v)),
+                        None => overflow.extend(v),
+                    }
+                }
+                let keep_recent = max_groups.saturating_sub(1);
+                let split_at = timed.len().saturating_sub(keep_recent);
+                let mut out = Vec::with_capacity(max_groups);
+                for (_, v) in timed.drain(..split_at) {
+                    overflow.extend(v);
+                }
+                if !overflow.is_empty() {
+                    out.push(overflow);
+                }
+                for (_, v) in timed {
+                    out.push(v);
+                }
+                out
+            } else {
+                groups.into_values().collect()
+            };
+
+            let mut chunks = Vec::with_capacity(ordered_groups.len());
+            for group in &mut ordered_groups {
+                if tp.sort_within_segment {
+                    group.sort_by(|a, b| {
+                        a.2.unwrap_or(i64::MAX)
+                            .cmp(&b.2.unwrap_or(i64::MAX))
+                            .then_with(|| a.0.id.0.cmp(&b.0.id.0))
+                    });
+                }
+                let group_total = group.len();
+                let n_sub = (group_total / min_docs_per_writer).clamp(1, max_writers);
+                let sub_size = group_total.div_ceil(n_sub);
+                let mut iter = std::mem::take(group).into_iter().peekable();
+                while iter.peek().is_some() {
+                    let mut piece = Vec::with_capacity(sub_size);
+                    let mut piece_seqs = Vec::with_capacity(sub_size);
+                    for (doc, seq, _) in (&mut iter).take(sub_size) {
+                        piece.push(doc);
+                        piece_seqs.push(seq);
+                    }
+                    let seg_id = SegmentId(format!("{}-{:06x}", ns_prefix, buf.segment_counter));
+                    buf.segment_counter += 1;
+                    chunks.push((piece, piece_seqs, seg_id, bm25_params.clone()));
+                }
+            }
+            return chunks;
+        }
+
+        let total = docs.len();
+        let n_chunks = (total / min_docs_per_writer).clamp(1, max_writers);
         let chunk_size = total.div_ceil(n_chunks);
         let mut chunks = Vec::with_capacity(n_chunks);
         let mut iter = docs.into_iter().zip(seqs).peekable();
@@ -3364,6 +3445,27 @@ impl Indexer {
 
         let seg_dir = data_dir.join(&namespace.0).join(seg_id.0.as_str());
         let time_field = state.manifest.effective_time_field().to_string();
+        let sort_by_time = state
+            .manifest
+            .schema
+            .as_ref()
+            .and_then(|s| s.time_partition.as_ref())
+            .is_some_and(|tp| tp.sort_within_segment);
+        let (docs, seqs) = if sort_by_time {
+            let mut paired: Vec<(Document, u64, i64)> = docs
+                .into_iter()
+                .zip(seqs)
+                .map(|(doc, seq)| {
+                    let ts = kosha_core::extract_doc_epoch_ms(&doc.fields, &time_field)
+                        .unwrap_or(i64::MAX);
+                    (doc, seq, ts)
+                })
+                .collect();
+            paired.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.id.0.cmp(&b.0.id.0)));
+            paired.into_iter().map(|(d, s, _)| (d, s)).unzip()
+        } else {
+            (docs, seqs)
+        };
         let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir)
             .with_analysis(&state.manifest.analysis_config())
             .with_time_field(&time_field);
@@ -3532,7 +3634,16 @@ impl Indexer {
         let handle = self.ns_handle(namespace);
         let _compact_guard = handle.compact.lock().unwrap();
 
-        let (plan, tombstones, bm25_params, segments_before, analysis, time_field, input_dirs) = {
+        let (
+            plan,
+            tombstones,
+            bm25_params,
+            segments_before,
+            analysis,
+            time_field,
+            sort_by_time,
+            input_dirs,
+        ) = {
             let mut state = handle.state.lock().unwrap();
             if !state.known {
                 return Ok(CompactResult::unchanged(0));
@@ -3570,6 +3681,12 @@ impl Indexer {
             // with an older analyzer converge on the new one.
             let analysis = state.manifest.analysis_config();
             let time_field = state.manifest.effective_time_field().to_string();
+            let sort_by_time = state
+                .manifest
+                .schema
+                .as_ref()
+                .and_then(|s| s.time_partition.as_ref())
+                .is_some_and(|tp| tp.sort_within_segment);
             // Inputs are read where they live: a branch's inherited inputs
             // stay in the parent's prefix (#208). The output always goes to
             // this namespace's own prefix.
@@ -3591,6 +3708,7 @@ impl Indexer {
                 segments_before,
                 analysis,
                 time_field,
+                sort_by_time,
                 input_dirs,
             )
         };
@@ -3746,6 +3864,90 @@ impl Indexer {
             if seed_vectors {
                 for (input, reader) in &readers {
                     seed_merged_vector_index(reader, &input_remaps[*input], &mut writer);
+                }
+            }
+        } else if sort_by_time {
+            // #709: streaming k-way chronological merge (O(k) memory, k <= 32).
+            // Keeps merged time-window segments sorted by timestamp so block
+            // zone maps remain effective after compaction.
+            let mut live_inputs: Vec<(usize, &ManifestEntry, kosha_segment::SegmentReader)> =
+                Vec::with_capacity(plan.inputs.len());
+            for (idx, entry) in plan.inputs.iter().enumerate() {
+                if dead_inputs.contains(&entry.segment_id) {
+                    continue;
+                }
+                let reader =
+                    kosha_segment::SegmentReader::open(input_dirs[&entry.segment_id].clone())?;
+                live_inputs.push((idx, entry, reader));
+            }
+            let mut input_remaps: Vec<Vec<u32>> = vec![Vec::new(); live_inputs.len()];
+            let mut iters: Vec<_> = live_inputs
+                .iter()
+                .map(|(_, _, reader)| reader.iter_doc_records_raw())
+                .collect();
+            let mut heads: Vec<Option<kosha_segment::RawDocRecord>> =
+                (0..live_inputs.len()).map(|_| None).collect();
+            let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(i64, String, usize)>> =
+                std::collections::BinaryHeap::with_capacity(live_inputs.len());
+
+            fn next_live<I>(
+                iter: &mut I,
+                ts_set: Option<&HashSet<u32>>,
+                time_field: &str,
+            ) -> Result<Option<(i64, String, kosha_segment::RawDocRecord)>, KoshaError>
+            where
+                I: Iterator<Item = Result<kosha_segment::RawDocRecord, KoshaError>>,
+            {
+                for raw in iter {
+                    let rec = raw?;
+                    if ts_set.is_some_and(|set| set.contains(&rec.record.doc_seq)) {
+                        continue;
+                    }
+                    let ts = kosha_core::extract_doc_epoch_ms(&rec.record.fields, time_field)
+                        .unwrap_or(i64::MAX);
+                    let id = rec.record.doc_id.0.clone();
+                    return Ok(Some((ts, id, rec)));
+                }
+                Ok(None)
+            }
+
+            for i in 0..live_inputs.len() {
+                let ts_set = tombstones.get(&live_inputs[i].1.segment_id);
+                if let Some((ts, id, rec)) = next_live(&mut iters[i], ts_set, &time_field)? {
+                    heads[i] = Some(rec);
+                    heap.push(std::cmp::Reverse((ts, id, i)));
+                }
+            }
+
+            while let Some(std::cmp::Reverse((_, _, i))) = heap.pop() {
+                let kosha_segment::RawDocRecord {
+                    record: doc_rec,
+                    vectors,
+                } = heads[i].take().expect("heap entry has live head record");
+                let seg_id = &live_inputs[i].1.segment_id;
+                seq_remap.insert((seg_id.clone(), doc_rec.doc_seq), next_new_seq);
+                if seed_vectors {
+                    let old = doc_rec.doc_seq as usize;
+                    let remap = &mut input_remaps[i];
+                    if remap.len() <= old {
+                        remap.resize(old + 1, u32::MAX);
+                    }
+                    remap[old] = next_new_seq;
+                }
+                next_new_seq += 1;
+                writer.add_document_with_vectors(doc_rec.doc_id, doc_rec.fields, vectors);
+                any_docs = true;
+
+                let ts_set = tombstones.get(&live_inputs[i].1.segment_id);
+                if let Some((ts, id, rec)) = next_live(&mut iters[i], ts_set, &time_field)? {
+                    heads[i] = Some(rec);
+                    heap.push(std::cmp::Reverse((ts, id, i)));
+                }
+            }
+            drop(iters);
+            if seed_vectors {
+                for (i, (_, _, reader)) in live_inputs.iter().enumerate() {
+                    seed_merged_vector_index(reader, &input_remaps[i], &mut writer);
                 }
             }
         } else {
@@ -8236,6 +8438,153 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.documents, 1);
         assert_eq!(outcome.segments_pruned, 99);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #709: time-window flush splitting + intra-segment timestamp sorting +
+    /// TWCS compaction with realistic out-of-order late events keeps every
+    /// segment within one window, keeps rows sorted inside compacted segments,
+    /// and maintains >90% time-range pruning effectiveness.
+    #[test]
+    fn time_partitioned_flush_and_twcs_compaction_keep_late_events_within_one_window_and_sorted() {
+        let dir = std::env::temp_dir().join(format!(
+            "kosha-test-709-twcs-late-events-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ns = NamespaceId("logs-twcs".into());
+        let idx = Indexer::new(dir.clone())
+            .with_wal(false)
+            .with_flush_threshold(usize::MAX);
+        idx.set_schema(
+            &ns,
+            kosha_core::NamespaceSchema {
+                time_partition: Some(kosha_core::TimePartitionConfig {
+                    field: None,
+                    window_secs: 3600,
+                    sort_within_segment: true,
+                    split_late_events: true,
+                    max_windows_per_flush: 8,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let base_ms = kosha_core::datetime::parse_epoch_millis("2026-12-01T00:00:00.000Z").unwrap();
+        let hour_ms = 3_600_000i64;
+        let num_hours = 15i64;
+
+        // 2 flushes per hour (30 flushes total), each batch containing on-time
+        // events plus ~10% late events from 1..=4 hours earlier (out of order).
+        for h in 0..num_hours {
+            for sub in 0..2i64 {
+                let mut batch = Vec::new();
+                for i in 0..20i64 {
+                    let event_h = if i % 10 == 0 && h > 0 {
+                        (h - 1 - (i / 10 % 4)).max(0)
+                    } else {
+                        h
+                    };
+                    // Reverse order inside batch to prove intra-segment sort works.
+                    let offset = (19 - i) * 60_000 + sub * 1_500_000;
+                    let ts = kosha_core::datetime::format_epoch_millis(
+                        base_ms + event_h * hour_ms + offset,
+                    );
+                    batch.push(Document {
+                        id: DocumentId(format!("h{h}-s{sub}-i{i}")),
+                        fields: vec![
+                            Field::date_val("@timestamp", ts),
+                            Field::keyword("service", "edge"),
+                            Field::integer("status", 200),
+                        ],
+                    });
+                }
+                idx.index_documents(ns.clone(), batch).unwrap();
+                idx.flush_namespace(&ns).unwrap();
+            }
+        }
+
+        // Run TWCS compaction until all sealed windows settle to 1 segment each.
+        let mut passes = 0;
+        loop {
+            let m = idx.manifest(&ns).unwrap().clone();
+            if !crate::compaction::needs_compaction(
+                &m,
+                &crate::compaction::CompactionPolicy::default(),
+            ) {
+                break;
+            }
+            let res = idx.compact_namespace(&ns).unwrap();
+            assert!(res.merged, "needs_compaction was true so pass must merge");
+            passes += 1;
+            assert!(passes < 100, "TWCS compaction must converge");
+        }
+
+        let manifest = idx.manifest(&ns).unwrap().clone();
+        // 14 sealed windows (1 seg each) + 1 active window (<= 2 segs).
+        assert!(
+            manifest.segments.len() <= (num_hours as usize) + 1,
+            "expected <= {} segments after TWCS, got {}",
+            num_hours + 1,
+            manifest.segments.len()
+        );
+
+        let mut spans_ms: Vec<i64> = Vec::new();
+        for entry in &manifest.segments {
+            let [lo, hi] = entry.time_bounds.expect("time_bounds present");
+            let span = hi - lo;
+            assert!(
+                span < hour_ms,
+                "segment {} span {}ms exceeded 1h window",
+                entry.segment_id.0,
+                span
+            );
+            spans_ms.push(span);
+
+            // Verify intra-segment chronological order after k-way merge.
+            let seg_dir = dir.join(&ns.0).join(&entry.segment_id.0);
+            let reader = kosha_segment::SegmentReader::open(seg_dir).unwrap();
+            let mut prev_ts = i64::MIN;
+            for raw in reader.iter_doc_records_raw() {
+                let rec = raw.unwrap();
+                let ts =
+                    kosha_core::extract_doc_epoch_ms(&rec.record.fields, "@timestamp").unwrap();
+                assert!(
+                    ts >= prev_ts,
+                    "segment {} not sorted chronologically ({ts} < {prev_ts})",
+                    entry.segment_id.0
+                );
+                prev_ts = ts;
+            }
+        }
+        spans_ms.sort();
+        let median_span = spans_ms[spans_ms.len() / 2];
+        assert!(median_span < hour_ms);
+
+        // Single-hour query must prune >= 14 of the segments (>90% pruning effectiveness).
+        let q_start = kosha_core::datetime::format_epoch_millis(base_ms + 7 * hour_ms);
+        let q_end = kosha_core::datetime::format_epoch_millis(base_ms + 8 * hour_ms);
+        let filter: FilterClause = serde_json::from_value(serde_json::json!({
+            "range": {"@timestamp": {"gte": q_start, "lt": q_end}}
+        }))
+        .unwrap();
+        let pruned = manifest
+            .segments
+            .iter()
+            .filter(|e| {
+                e.time_bounds.is_some_and(|b| {
+                    !kosha_core::manifest_entry_may_match_range(&filter, "@timestamp", b)
+                })
+            })
+            .count();
+        assert!(
+            pruned >= (num_hours as usize) - 1,
+            "expected >= {} segments pruned, got {pruned}/{}",
+            num_hours - 1,
+            manifest.segments.len()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -310,6 +310,63 @@ impl AnalyzerSpec {
 /// time-window compaction (#709), and whole-segment retention (#708).
 pub const DEFAULT_TIME_FIELD: &str = "@timestamp";
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_windows_per_flush() -> usize {
+    8
+}
+
+/// Time-window partitioning & compaction configuration for log/time-series
+/// namespaces (#709). Keeps each segment's time span within a single bucket so
+/// pre-hydration range pruning (#702) and whole-segment retention (#708) stay
+/// effective even with out-of-order late events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimePartitionConfig {
+    /// Timestamp field (defaults to `NamespaceSchema::time_field` or `@timestamp`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Window width in seconds (e.g. `3600` for 1h, `86400` for 1d). Minimum 60s.
+    pub window_secs: u64,
+    /// Sort documents chronologically within flushed and compacted segments.
+    #[serde(default = "default_true")]
+    pub sort_within_segment: bool,
+    /// Split flush batches across window boundaries so late events do not widen
+    /// fresh segments' time bounds.
+    #[serde(default = "default_true")]
+    pub split_late_events: bool,
+    /// Maximum distinct window buckets emitted by a single flush pass (default 8).
+    /// Prevents segment sprawl on backfills spanning many historical windows.
+    #[serde(default = "default_max_windows_per_flush")]
+    pub max_windows_per_flush: usize,
+}
+
+impl TimePartitionConfig {
+    /// Window duration in milliseconds.
+    pub fn window_ms(&self) -> i64 {
+        (self.window_secs.max(1) as i64).saturating_mul(1000)
+    }
+
+    /// Bucket index containing `epoch_ms`.
+    pub fn bucket_of(&self, epoch_ms: i64) -> i64 {
+        epoch_ms.div_euclid(self.window_ms())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.window_secs < 60 {
+            return Err(format!(
+                "time_partition.window_secs must be >= 60, got {}",
+                self.window_secs
+            ));
+        }
+        if self.max_windows_per_flush == 0 {
+            return Err("time_partition.max_windows_per_flush must be >= 1".into());
+        }
+        Ok(())
+    }
+}
+
 /// Proto `NamespaceSchema`. Kosha is otherwise schemaless (clients send
 /// typed fields with every document), so only the analysis and embedding
 /// settings and `indexed: false` (a store-only field, #727) are honored;
@@ -356,6 +413,9 @@ pub struct NamespaceSchema {
     /// pruning (#702). Defaults to `@timestamp` when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_field: Option<String>,
+    /// Time-window segment partitioning & compaction policy (#709).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_partition: Option<TimePartitionConfig>,
 }
 
 /// Most pinned replicas one namespace may reserve.
@@ -441,11 +501,14 @@ impl EmbeddingSpec {
 }
 
 impl NamespaceSchema {
-    /// Designated timestamp field name for per-segment time bounds (#702).
+    /// Designated timestamp field name for per-segment time bounds (#702) and
+    /// time-window partitioning (#709).
     pub fn effective_time_field(&self) -> &str {
-        self.time_field
-            .as_deref()
+        self.time_partition
+            .as_ref()
+            .and_then(|tp| tp.field.as_deref())
             .filter(|f| !f.is_empty())
+            .or_else(|| self.time_field.as_deref().filter(|f| !f.is_empty()))
             .unwrap_or(DEFAULT_TIME_FIELD)
     }
 
@@ -493,6 +556,9 @@ impl NamespaceSchema {
 
     pub fn resolve(&self) -> Result<AnalysisConfig, String> {
         self.validate_embeddings()?;
+        if let Some(ref tp) = self.time_partition {
+            tp.validate()?;
+        }
         let default =
             AnalyzerSpec::resolve(&self.default_analyzer, self.default_stopwords.as_deref())
                 .map_err(|e| format!("default_analyzer: {e}"))?;
