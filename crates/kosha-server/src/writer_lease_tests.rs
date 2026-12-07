@@ -3572,6 +3572,66 @@ fn a_wal_round_size_of_zero_indexes_the_whole_tail_in_one_round() {
     assert_eq!(wal_indexer::wal_round_bytes(0, Some(1 << 30), 4), None);
 }
 
+/// The startup log for the round size: the setting, the clamp and the size
+/// in effect on one line, and a WARN only for an unparsable value or a
+/// clamp that cuts the setting down.
+#[test]
+fn the_round_size_in_effect_is_logged_with_warnings_for_a_bad_value_or_a_clamp() {
+    let mib = 1u64 << 20;
+    let gib = 1u64 << 30;
+    // Default, no limit: no warnings.
+    let (line, warnings) = wal_indexer::wal_round_bytes_log(None, None, 4);
+    assert_eq!(
+        line,
+        format!(
+            "WAL indexer round size: setting {} (default), clamp none (no memory limit), \
+             in effect {} bytes",
+            256 * mib,
+            256 * mib
+        )
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // Default under a clamp that does not bite: no warnings.
+    let (line, warnings) = wal_indexer::wal_round_bytes_log(None, Some(16 * gib), 4);
+    assert!(
+        line.contains(&format!("clamp {} (memory limit / (6 x 4))", 16 * gib / 24)),
+        "{line}"
+    );
+    assert!(
+        line.ends_with(&format!("in effect {} bytes", 256 * mib)),
+        "{line}"
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // A clamp that cuts the setting down: one WARN.
+    let (line, warnings) = wal_indexer::wal_round_bytes_log(None, Some(3 * gib), 4);
+    assert!(
+        line.ends_with(&format!("in effect {} bytes", 128 * mib)),
+        "{line}"
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("WARN: KOSHA_WAL_ROUND_BYTES="),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings[0].contains(&format!("clamped to {}", 128 * mib)),
+        "{warnings:?}"
+    );
+    // Unparsable: one WARN, the default used.
+    let (line, warnings) = wal_indexer::wal_round_bytes_log(Some("lots"), None, 4);
+    assert!(line.contains("(KOSHA_WAL_ROUND_BYTES=\"lots\")"), "{line}");
+    assert!(
+        line.ends_with(&format!("in effect {} bytes", 256 * mib)),
+        "{line}"
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("not a byte count"), "{warnings:?}");
+    // 0 under a limit: the whole tail, and not a clamp.
+    let (line, warnings) = wal_indexer::wal_round_bytes_log(Some("0"), Some(gib), 4);
+    assert!(line.ends_with("in effect whole tail (no rounds)"), "{line}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
 /// A real fence -- the publisher's commit of round 2 finds the lease taken
 /// over, and `fence_namespace` drops this pod's state of the namespace and
 /// installs the committed one -- landing after round 3 was handed to the

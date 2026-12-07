@@ -115,13 +115,9 @@ pub(crate) fn wal_indexer_concurrency() -> usize {
 /// records per round.
 pub(crate) const DEFAULT_WAL_ROUND_BYTES: u64 = 256 << 20;
 
-/// `KOSHA_WAL_ROUND_BYTES`: the configured round size, `0` for the whole
-/// tail in one round ([`wal_round_bytes`]).
-pub(crate) fn wal_round_bytes_setting() -> u64 {
-    wal_round_bytes_from(std::env::var("KOSHA_WAL_ROUND_BYTES").ok().as_deref())
-}
-
-/// [`wal_round_bytes_setting`] from the variable's value, if set.
+/// `KOSHA_WAL_ROUND_BYTES` from the variable's value, if set: the
+/// configured round size, `0` for the whole tail in one round
+/// ([`wal_round_bytes`]).
 pub(crate) fn wal_round_bytes_from(value: Option<&str>) -> u64 {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -156,6 +152,55 @@ pub(crate) fn wal_round_bytes(
         (limit / (concurrency.max(1) as u64 * 6)).max(1)
     });
     Some(configured.min(clamp))
+}
+
+/// The startup log for the round size [`wal_round_bytes`] picks from
+/// `raw` (`KOSHA_WAL_ROUND_BYTES`, if set), `memory_limit` and
+/// `concurrency`: one line with the setting, the clamp and the size in
+/// effect, and WARNs for a value that does not parse (the default is used)
+/// and for a clamp that cuts the setting down. Only describes; the size
+/// itself comes from [`wal_round_bytes`].
+pub(crate) fn wal_round_bytes_log(
+    raw: Option<&str>,
+    memory_limit: Option<u64>,
+    concurrency: usize,
+) -> (String, Vec<String>) {
+    let configured = wal_round_bytes_from(raw);
+    let effective = wal_round_bytes(configured, memory_limit, concurrency);
+    let clamp = memory_limit.map(|limit| wal_round_bytes(u64::MAX, Some(limit), concurrency));
+    let mut warnings = Vec::new();
+    if let Some(value) = raw.filter(|v| v.trim().parse::<u64>().is_err()) {
+        warnings.push(format!(
+            "WARN: KOSHA_WAL_ROUND_BYTES={value:?} is not a byte count; using the default \
+             {DEFAULT_WAL_ROUND_BYTES}"
+        ));
+    }
+    if let (Some(Some(clamp)), Some(effective)) = (clamp, effective) {
+        if effective < configured {
+            warnings.push(format!(
+                "WARN: KOSHA_WAL_ROUND_BYTES={configured} clamped to {clamp} bytes per round \
+                 (memory limit {} / (6 x {} concurrent passes))",
+                memory_limit.unwrap_or_default(),
+                concurrency.max(1),
+            ));
+        }
+    }
+    let setting = match raw {
+        Some(value) => format!("{configured} (KOSHA_WAL_ROUND_BYTES={value:?})"),
+        None => format!("{configured} (default)"),
+    };
+    let clamp = match clamp.flatten() {
+        Some(clamp) => format!("{clamp} (memory limit / (6 x {}))", concurrency.max(1)),
+        None => "none (no memory limit)".to_owned(),
+    };
+    let effective = match effective {
+        Some(bytes) => format!("{bytes} bytes"),
+        None => "whole tail (no rounds)".to_owned(),
+    };
+    (
+        format!("WAL indexer round size: setting {setting}, clamp {clamp}, in effect {effective}"),
+        warnings,
+    )
 }
 
 /// The container's memory limit from its cgroup (v2 `memory.max`, else v1

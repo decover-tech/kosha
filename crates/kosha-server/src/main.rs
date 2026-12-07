@@ -2429,11 +2429,24 @@ impl AppState {
             role::indexer_wal_poll_from(std::env::var("KOSHA_INDEXER_WAL_POLL_MS").ok().as_deref());
         let wal_round_bytes = match options.wal_round_bytes {
             Some(bytes) => (bytes > 0).then_some(bytes),
-            None => wal_indexer::wal_round_bytes(
-                wal_indexer::wal_round_bytes_setting(),
-                wal_indexer::cgroup_memory_limit(),
-                wal_indexer::wal_indexer_concurrency(),
-            ),
+            None => {
+                let raw = std::env::var("KOSHA_WAL_ROUND_BYTES").ok();
+                let memory_limit = wal_indexer::cgroup_memory_limit();
+                let concurrency = wal_indexer::wal_indexer_concurrency();
+                if role == role::Role::Indexer && wal_indexing == role::WalIndexingMode::Indexer {
+                    let (line, warnings) =
+                        wal_indexer::wal_round_bytes_log(raw.as_deref(), memory_limit, concurrency);
+                    println!("{line}");
+                    for warning in warnings {
+                        eprintln!("{warning}");
+                    }
+                }
+                wal_indexer::wal_round_bytes(
+                    wal_indexer::wal_round_bytes_from(raw.as_deref()),
+                    memory_limit,
+                    concurrency,
+                )
+            }
         };
         let (effective_flush_threshold, effective_flush_bytes) =
             if role == role::Role::Ingest && wal_indexing == role::WalIndexingMode::Indexer {
