@@ -381,7 +381,7 @@ fn run_multi_ns_increment(
             let idx_pod = Indexer::new(dir_idx.clone()).with_flush_threshold(usize::MAX);
             for (ns, _) in &pending {
                 let (_, records) = reader.read_namespace_tail(ns, 0).unwrap();
-                idx_pod.index_wal_records(ns, &origin, &records).unwrap();
+                idx_pod.index_wal_records(ns, &origin, records).unwrap();
             }
             let drain_elapsed = drain_start.elapsed();
             println!(
@@ -410,7 +410,7 @@ fn run_multi_ns_increment(
                         };
                         let origin = reader.origin_for(ns).unwrap();
                         let (_, records) = reader.read_namespace_tail(ns, 0).unwrap();
-                        idx_pod.index_wal_records(ns, origin, &records).unwrap();
+                        idx_pod.index_wal_records(ns, origin, records).unwrap();
                     });
                 }
             });
