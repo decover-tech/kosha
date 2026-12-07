@@ -8365,6 +8365,8 @@ impl AppState {
             return outcome;
         }
 
+        const INVERTED_IDX_KEY: &str = "inverted.idx";
+
         let eviction_gen = self.presence_generation();
         let cached = {
             let cache = self.posting_blob_presence.lock().unwrap();
@@ -8378,22 +8380,44 @@ impl AppState {
 
         let mut pipelined: Vec<dict_spans::PipelineSegmentInput> = Vec::new();
         let mut legacy_segments: Vec<PathBuf> = Vec::new();
-        let mut bloom_confirmed: Vec<(String, String)> = Vec::new();
-        let mut shards_local: Vec<(String, String)> = Vec::new();
+        let mut confirmed_local: Vec<(String, String)> = Vec::new();
         let (mut presence_hits, mut presence_misses) = (0u64, 0u64);
 
         for seg in seg_paths {
             let Ok(rel) = seg.strip_prefix(&self.data_dir) else {
                 continue;
             };
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let rel_lossy = rel.to_string_lossy();
+            let rel_str: std::borrow::Cow<'_, str> = if rel_lossy.contains('\\') {
+                std::borrow::Cow::Owned(rel_lossy.replace('\\', "/"))
+            } else {
+                rel_lossy
+            };
             let entry = seg_entries.get(seg).copied();
             let id = entry.map(|e| &e.segment_id);
             let footer = footers
                 .get(seg)
                 .copied()
                 .or_else(|| id.and_then(|id| manifest.segment_footer(id)));
-            let set = cached.get(rel_str.as_str());
+            let set = cached.get(rel_str.as_ref());
+
+            // Whole-file fast path (Hot-NVMe / warmed / promoted segments):
+            // once `inverted.idx` and every posting shard this query touches
+            // are already confirmed local for this `(manifest_version,
+            // eviction_gen)`, settle the segment with zero bloom probes,
+            // zero disk `stat()` syscalls, and zero cache mutations.
+            let cached_files = set.map(|s| {
+                kosha_segment::segment_posting_blob_files(
+                    posting_files,
+                    cached_shard_count(Some(s)),
+                )
+            });
+            if let (Some(s), Some(files)) = (set, cached_files.as_ref()) {
+                if s.contains(INVERTED_IDX_KEY) && files.iter().all(|f| s.contains(f)) {
+                    presence_hits += 1;
+                    continue;
+                }
+            }
 
             // Per-term bloom & field_index pruning before any disk or S3 I/O:
             // terms proven absent by the segment's immutable footer never need
@@ -8405,7 +8429,7 @@ impl AppState {
                     continue;
                 }
                 if footer.is_some_and(|f| !kosha_core::fields::term_may_exist_in_footer(term, f)) {
-                    bloom_confirmed.push((rel_str.clone(), pkey));
+                    confirmed_local.push((rel_str.to_string(), pkey));
                     continue;
                 }
                 unconfirmed.push(term.clone());
@@ -8426,8 +8450,9 @@ impl AppState {
 
             presence_misses += 1;
 
-            let mut files =
-                kosha_segment::segment_posting_blob_files(posting_files, cached_shard_count(set));
+            let mut files = cached_files.unwrap_or_else(|| {
+                kosha_segment::segment_posting_blob_files(posting_files, cached_shard_count(set))
+            });
             let mut count_key = None;
             if cached_shard_count(set) == kosha_segment::POSTING_BLOB_SHARDS
                 && footer.is_some_and(|f| f.posting_blob_shards.is_some())
@@ -8441,10 +8466,24 @@ impl AppState {
                 }
             }
 
-            let whole_dict = file_present_nonempty(&seg.join("inverted.idx"));
-            if whole_dict && files.iter().all(|f| file_present_nonempty(&seg.join(f))) {
-                shards_local.extend(files.iter().map(|f| (rel_str.clone(), f.clone())));
-                shards_local.extend(count_key.map(|k| (rel_str.clone(), k)));
+            let dict_in_cache = set.is_some_and(|s| s.contains(INVERTED_IDX_KEY));
+            let whole_dict = dict_in_cache || file_present_nonempty(&seg.join(INVERTED_IDX_KEY));
+            if whole_dict
+                && files.iter().all(|f| {
+                    set.is_some_and(|s| s.contains(f)) || file_present_nonempty(&seg.join(f))
+                })
+            {
+                if !dict_in_cache {
+                    confirmed_local.push((rel_str.to_string(), INVERTED_IDX_KEY.to_string()));
+                }
+                for f in files.iter() {
+                    if !set.is_some_and(|s| s.contains(f)) {
+                        confirmed_local.push((rel_str.to_string(), f.clone()));
+                    }
+                }
+                if let Some(k) = count_key {
+                    confirmed_local.push((rel_str.to_string(), k));
+                }
                 continue;
             }
 
@@ -8468,7 +8507,7 @@ impl AppState {
                     id.and_then(|id| self.searcher.cached_segment_reader(&ns.0, &id.0));
                 pipelined.push(dict_spans::PipelineSegmentInput {
                     seg: seg.clone(),
-                    rel: rel_str,
+                    rel: rel_str.into_owned(),
                     terms: unconfirmed,
                     cached_reader,
                 });
@@ -8477,29 +8516,22 @@ impl AppState {
             }
         }
 
+        // Release our `Arc` read snapshot before locking to insert so
+        // `Arc::make_mut` mutates in place instead of cloning the entire
+        // namespace presence map on every miss.
+        drop(cached);
+
         self.record_presence_lookups(ns, presence_hits, presence_misses);
 
-        if !bloom_confirmed.is_empty() || !shards_local.is_empty() {
-            let write_gen = self.presence_generation();
+        if !confirmed_local.is_empty() && self.presence_generation() == eviction_gen {
             let mut cache = self.posting_blob_presence.lock().unwrap();
-            if !bloom_confirmed.is_empty() {
-                posting_blob_cache_insert(
-                    &mut cache,
-                    &ns.0,
-                    manifest.version,
-                    write_gen,
-                    bloom_confirmed,
-                );
-            }
-            if !shards_local.is_empty() {
-                posting_blob_cache_insert(
-                    &mut cache,
-                    &ns.0,
-                    manifest.version,
-                    write_gen,
-                    shards_local,
-                );
-            }
+            posting_blob_cache_insert(
+                &mut cache,
+                &ns.0,
+                manifest.version,
+                eviction_gen,
+                confirmed_local,
+            );
         }
 
         let mut outcome = HydrationOutcome::default();
@@ -8933,6 +8965,8 @@ impl AppState {
             }
         }
 
+        drop(cached);
+
         self.record_presence_lookups(ns, presence_hits, presence_misses);
 
         if !shards_local.is_empty() {
@@ -9326,6 +9360,7 @@ impl AppState {
             &logical_paths,
             &newly_confirmed,
         );
+        drop(cached);
         self.record_presence_lookups(ns, hits, misses);
 
         let mut outcome = HydrationOutcome::default();
