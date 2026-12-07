@@ -85,6 +85,8 @@ fn build(root: &Path, docs: usize, field_index: bool) -> (Manifest, f64, u64) {
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: footer.doc_count,
+            time_bounds: None,
+            inverted_prefix_index: false,
         });
     }
     let build_secs = start.elapsed().as_secs_f64();

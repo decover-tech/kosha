@@ -24,6 +24,10 @@ pub(crate) struct Warming {
     pub tracker: AccessTracker,
     pub ledger: WarmLedger,
     pub boot: Mutex<Option<WarmReport>>,
+    /// Report of the non-blocking post-readiness deep boot warm-up
+    /// (`Postings`, `DocStore`, `Vectors`) when `KOSHA_WARMUP_BACKGROUND_DEEP`
+    /// is enabled.
+    pub deep_boot: Mutex<Option<WarmReport>>,
     pub rewarms: Mutex<VecDeque<WarmReport>>,
     pub persist: Mutex<PersistStatus>,
     /// Namespaces the boot pass is warming (explicit plus usage), for
@@ -64,6 +68,7 @@ impl Warming {
             tracker: AccessTracker::new(access),
             ledger: WarmLedger::default(),
             boot: Mutex::new(None),
+            deep_boot: Mutex::new(None),
             rewarms: Mutex::new(VecDeque::new()),
             persist: Mutex::new(PersistStatus::default()),
             boot_namespaces: Mutex::new(Vec::new()),
@@ -111,9 +116,14 @@ pub(crate) struct BatchOutcome {
 /// re-warm and persistence logic runs in tests against a directory that
 /// stands in for S3 (the same approach as `CompactionStorage`).
 pub(crate) trait WarmStorage {
-    /// A namespace's objects in object storage: `<segment>/<file>` and
-    /// size.
-    fn list_objects(&self, ns: &NamespaceId) -> Result<Vec<(String, u64)>, String>;
+    /// The active segments' objects in object storage: `<segment>/<file>` and
+    /// size. Only lists `segments` (never dead un-GC'd segments under `ns`).
+    fn list_objects(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+        segments: &[String],
+    ) -> Result<Vec<(String, u64)>, String>;
     /// Make `footer.json` local for every segment `manifest` carries no
     /// footer for, so the pass can plan from footers (see
     /// [`warm_fetches`]). Returns the files and bytes downloaded.
@@ -136,6 +146,7 @@ pub(crate) trait WarmStorage {
 /// Group a namespace listing (`<segment>/<file>`, size) into bytes per
 /// segment and [`FileClass`]. Deeper keys and unclassified files
 /// (`_COMMIT`) are ignored.
+#[cfg(test)]
 pub(crate) fn group_class_sizes(
     objects: impl IntoIterator<Item = (String, u64)>,
 ) -> HashMap<(String, FileClass), u64> {
@@ -175,19 +186,67 @@ pub(crate) fn warm_fetches(manifest: &kosha_core::Manifest, segment: &str, file:
     !(file == kosha_core::FILTERS_BIN_FILE || kosha_core::is_filter_column_file(file))
 }
 
+/// Which [`FileClass`] warm-up downloads `file` of `segment` under, or `None`
+/// if warm-up skips it (filter columns, ranged `doc_vectors.bin`, `_COMMIT`).
+///
+/// When `ranged_dict` is `true` (`dict_read_mode == Ranged`) and `segment`'s
+/// footer carries `inverted_prefix_index == true`, `FileClass::Scoring` fetches
+/// only the small `inverted.prefix` sidecar — whole `inverted.idx` moves to
+/// `FileClass::Postings` so boot scoring stays lean and deep warm-up promotes
+/// whole dictionaries onto local NVMe alongside `postings-*.bin`.
+pub(crate) fn warm_file_class(
+    manifest: &kosha_core::Manifest,
+    segment: &str,
+    file: &str,
+    ranged_dict: bool,
+) -> Option<FileClass> {
+    if !warm_fetches(manifest, segment, file) {
+        return None;
+    }
+    if ranged_dict
+        && file == "inverted.idx"
+        && manifest
+            .segment_footer(&kosha_core::SegmentId(segment.to_string()))
+            .is_some_and(|f| f.inverted_prefix_index)
+    {
+        return Some(FileClass::Postings);
+    }
+    FileClass::of_file(file)
+}
+
+/// [`group_class_sizes`] of the files warm-up downloads, honoring
+/// `ranged_dict` classification for blocked `inverted.idx` segments.
+pub(crate) fn warm_class_sizes_for_mode(
+    objects: Vec<(String, u64)>,
+    manifest: &kosha_core::Manifest,
+    ranged_dict: bool,
+) -> HashMap<(String, FileClass), u64> {
+    let mut out = HashMap::new();
+    for (relative, size) in objects {
+        let Some((segment, file)) = relative.split_once('/') else {
+            continue;
+        };
+        if segment.is_empty() || file.contains('/') {
+            continue;
+        }
+        if let Some(class) = warm_file_class(manifest, segment, file, ranged_dict) {
+            *out.entry((segment.to_string(), class)).or_insert(0) += size;
+        }
+    }
+    out
+}
+
 /// [`group_class_sizes`] of the files warm-up downloads ([`warm_fetches`]).
+#[cfg(test)]
 pub(crate) fn warm_class_sizes(
     objects: Vec<(String, u64)>,
     manifest: &kosha_core::Manifest,
 ) -> HashMap<(String, FileClass), u64> {
-    group_class_sizes(objects.into_iter().filter(|(relative, _)| {
-        relative
-            .split_once('/')
-            .is_none_or(|(segment, file)| warm_fetches(manifest, segment, file))
-    }))
+    warm_class_sizes_for_mode(objects, manifest, false)
 }
 
 /// The objects (`<segment>/<file>`, size) of a local namespace directory.
+#[cfg(test)]
 pub(crate) fn local_objects(ns_dir: &Path) -> Vec<(String, u64)> {
     let mut objects = Vec::new();
     if let Ok(segments) = std::fs::read_dir(ns_dir) {
@@ -211,22 +270,90 @@ pub(crate) fn local_objects(ns_dir: &Path) -> Vec<(String, u64)> {
     objects
 }
 
+/// Local objects for only the active `segments` of `ns` (honoring branched
+/// segment home directories).
+pub(crate) fn local_objects_for_segments(
+    data_dir: &Path,
+    ns: &NamespaceId,
+    manifest: &kosha_core::Manifest,
+    segments: &[String],
+) -> Vec<(String, u64)> {
+    let mut objects = Vec::new();
+    for seg_name in segments {
+        let seg_dir = manifest.segment_dir(data_dir, ns, &kosha_core::SegmentId(seg_name.clone()));
+        let Ok(files) = std::fs::read_dir(&seg_dir) else {
+            continue;
+        };
+        for f in files.flatten() {
+            if let Ok(m) = f.metadata() {
+                if m.is_file() {
+                    objects.push((
+                        format!("{seg_name}/{}", f.file_name().to_string_lossy()),
+                        m.len(),
+                    ));
+                }
+            }
+        }
+    }
+    objects
+}
+
 impl WarmStorage for AppState {
-    fn list_objects(&self, ns: &NamespaceId) -> Result<Vec<(String, u64)>, String> {
+    fn list_objects(
+        &self,
+        ns: &NamespaceId,
+        manifest: &kosha_core::Manifest,
+        segments: &[String],
+    ) -> Result<Vec<(String, u64)>, String> {
+        if segments.is_empty() {
+            return Ok(Vec::new());
+        }
         #[cfg(feature = "s3")]
         if let Some(ref s3) = self.s3_storage {
-            return s3
-                .list_namespace_objects(&ns.0)
-                .map_err(|e| format!("S3 size listing for '{}' failed: {e}", ns.0));
+            // List ONLY active manifest segment prefixes in parallel instead of
+            // scanning the entire namespace prefix (which can contain millions
+            // of un-GC'd retired segment objects across thousands of serial
+            // ListObjectsV2 pages).
+            let mut seg_paths = Vec::with_capacity(segments.len());
+            for seg in segments {
+                let dir =
+                    manifest.segment_dir(&self.data_dir, ns, &kosha_core::SegmentId(seg.clone()));
+                let rel = dir
+                    .strip_prefix(&self.data_dir)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| format!("{}/{seg}", ns.0));
+                seg_paths.push((seg.as_str(), rel));
+            }
+            let prefixes: Vec<String> = seg_paths.iter().map(|(_, rel)| rel.clone()).collect();
+            let listings = s3.list_many_with_sizes(&prefixes, 64);
+            let mut out = Vec::new();
+            for ((seg, _), (_, res)) in seg_paths.into_iter().zip(listings) {
+                match res {
+                    Ok(entries) => {
+                        for (name, size) in entries {
+                            out.push((format!("{seg}/{name}"), size));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(format!("S3 size listing for '{}/{seg}' failed: {e}", ns.0));
+                    }
+                }
+            }
+            return Ok(out);
         }
-        Ok(local_objects(&self.data_dir.join(&ns.0)))
+        Ok(local_objects_for_segments(
+            &self.data_dir,
+            ns,
+            manifest,
+            segments,
+        ))
     }
 
     fn fetch_footers(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> (u64, u64) {
         #[cfg(feature = "s3")]
         if self.s3_storage.is_some() {
             let (files, bytes) =
-                self.fetch_missing_footers(ns, manifest, &RequestHydration::unlimited());
+                self.fetch_missing_footers(ns, manifest, None, &RequestHydration::unlimited());
             return (files as u64, bytes);
         }
         // Local-only mode: every `footer.json` is already local.
@@ -296,6 +423,7 @@ impl WarmStorage for AppState {
 }
 
 /// One namespace offered to a warm pass.
+#[derive(Clone)]
 pub(crate) struct WarmSpec {
     pub ns: NamespaceId,
     pub source: Source,
@@ -376,9 +504,46 @@ impl AppState {
                 }
             }
             FileClass::Postings => {
-                // Takes its own permit for the batch. Needs `inverted.idx`
-                // local to tell split segments, which the scoring class,
-                // always planned first, provides.
+                // In ranged dictionary mode, `FileClass::Scoring` downloaded
+                // only `inverted.prefix` for v9 blocked segments. Deep-warming
+                // postings also pulls whole `inverted.idx` and drops its
+                // sparse `.spans` dir so unseen terms hit local disk with zero
+                // S3 dictionary or posting reads.
+                let (mut dict_files, mut dict_bytes, mut dict_missing) = (0u64, 0u64, 0usize);
+                if self.dict_read_mode == doc_spans::ReadMode::Ranged {
+                    let blocked_segs: Vec<PathBuf> = segments
+                        .iter()
+                        .zip(&seg_paths)
+                        .filter(|(seg_id, path)| {
+                            manifest
+                                .segment_footer(&kosha_core::SegmentId((*seg_id).clone()))
+                                .is_some_and(|f| f.inverted_prefix_index)
+                                && !file_present_nonempty(&path.join("inverted.idx"))
+                        })
+                        .map(|(_, path)| path.clone())
+                        .collect();
+                    if !blocked_segs.is_empty() {
+                        let _permit = self.hydration_semaphore.acquire("warm_dict");
+                        let (f, b) =
+                            self.ensure_files_local(&blocked_segs, "inverted.idx", &request);
+                        dict_files = f as u64;
+                        dict_bytes = b;
+                        for seg in &blocked_segs {
+                            let dict = seg.join("inverted.idx");
+                            if file_present_nonempty(&dict) {
+                                self.dict_span_hydrator.finish_promotion(
+                                    &self.cache,
+                                    &self.span_writes,
+                                    &dict,
+                                    true,
+                                );
+                            } else {
+                                dict_missing += 1;
+                            }
+                        }
+                    }
+                }
+                // Takes its own permit for the batch.
                 let all_blobs = kosha_segment::all_posting_blob_files();
                 let o = self.ensure_posting_blobs_local(
                     ns,
@@ -405,9 +570,9 @@ impl AppState {
                     }
                 }
                 BatchOutcome {
-                    files: o.files_fetched as u64,
-                    bytes: o.bytes_fetched,
-                    missing: o.missing.len(),
+                    files: dict_files + o.files_fetched as u64,
+                    bytes: dict_bytes + o.bytes_fetched,
+                    missing: dict_missing + o.missing.len(),
                 }
             }
             FileClass::DocStore => {
@@ -512,9 +677,24 @@ impl AppState {
             return;
         }
         let reads_postings = query.wildcard.is_some()
+            || query.fuzzy.is_some()
             || query.match_phrase.is_some()
-            || !query.query_text.trim().is_empty();
-        let reads_vectors = query.knn.is_some();
+            || !query.query_text.trim().is_empty()
+            || query.composite_rank().is_some()
+            || query.rrf_subqueries().is_some_and(|mut legs| {
+                legs.any(|leg| {
+                    leg.wildcard.is_some()
+                        || leg.fuzzy.is_some()
+                        || leg.match_phrase.is_some()
+                        || !leg.query_text.trim().is_empty()
+                })
+            })
+            || hydration.postings.ranged_bytes > 0
+            || hydration.postings.whole_bytes > 0;
+        let reads_vectors = query.knn.is_some()
+            || query
+                .rrf_subqueries()
+                .is_some_and(|mut legs| legs.any(|leg| leg.knn.is_some()));
         let mut reads: Vec<(&str, FileClass)> = Vec::with_capacity(
             manifest.segments.len() * (1 + reads_postings as usize + reads_vectors as usize)
                 + phases.page_segments.len(),
@@ -621,6 +801,22 @@ impl AppState {
         specs: Vec<WarmSpec>,
         available: Option<u64>,
     ) -> WarmReport {
+        self.run_warm_pass_masked(storage, trigger, specs, available, [true, true, true, true])
+    }
+
+    /// [`Self::run_warm_pass`] restricted to the file classes enabled in
+    /// `class_mask` (`[Scoring, Postings, DocStore, Vectors]`). Used by
+    /// two-stage boot warming so Stage 1 (`Scoring` only) unblocks `/readyz`
+    /// quickly and Stage 2 (`Postings`, `DocStore`, `Vectors`) runs in the
+    /// background after the pod is ready.
+    pub(crate) fn run_warm_pass_masked(
+        &self,
+        storage: &dyn WarmStorage,
+        trigger: &str,
+        specs: Vec<WarmSpec>,
+        available: Option<u64>,
+        class_mask: [bool; 4],
+    ) -> WarmReport {
         let started = Instant::now();
         let mut report = WarmReport::new(trigger, self.warming.cfg.budget_bytes, available);
         let mut candidates = Vec::new();
@@ -683,24 +879,29 @@ impl AppState {
                     manifest = with_footers;
                 }
             }
-            let sizes = match storage.list_objects(&spec.ns) {
-                Ok(objects) => warm_class_sizes(objects, &manifest),
-                Err(e) => {
-                    report.errors.push(format!("{e}; '{}' skipped", spec.ns.0));
-                    continue;
-                }
-            };
             let segments: Vec<String> = manifest
                 .segments
                 .iter()
                 .map(|e| e.segment_id.0.clone())
                 .filter(|s| spec.only.as_ref().is_none_or(|only| only.contains(s)))
                 .collect();
+            let ranged_dict = self.dict_read_mode == doc_spans::ReadMode::Ranged;
+            let sizes = match storage.list_objects(&spec.ns, &manifest, &segments) {
+                Ok(objects) => warm_class_sizes_for_mode(objects, &manifest, ranged_dict),
+                Err(e) => {
+                    report.errors.push(format!("{e}; '{}' skipped", spec.ns.0));
+                    continue;
+                }
+            };
             let rates = self.warming.tracker.namespace(&spec.ns.0);
+            let mut classes = self.warm_classes(spec.source, rates.as_ref());
+            for (enabled, allowed) in classes.iter_mut().zip(class_mask) {
+                *enabled &= allowed;
+            }
             candidates.push(Candidate {
                 namespace: spec.ns.0.clone(),
                 source: spec.source,
-                classes: self.warm_classes(spec.source, rates.as_ref()),
+                classes,
                 segments,
                 sizes,
                 rates,
@@ -721,8 +922,9 @@ impl AppState {
             s.fetched_bytes += bytes;
         }
 
-        // Namespaces whose vector indexes this pass warmed.
+        // Namespaces whose vector indexes or scoring scaffolding this pass warmed.
         let mut vector_namespaces: Vec<&str> = Vec::new();
+        let mut scoring_namespaces: Vec<&str> = Vec::new();
         let mut scaffolded: HashMap<&str, usize> = HashMap::new();
         let mut i = 0;
         while i < plan.warm.len() {
@@ -743,6 +945,9 @@ impl AppState {
                 *scaffolded.entry(first.namespace.as_str()).or_insert(0) += segments.len();
                 if o.missing > 0 {
                     whole.remove(&first.namespace);
+                }
+                if !scoring_namespaces.contains(&first.namespace.as_str()) {
+                    scoring_namespaces.push(&first.namespace);
                 }
             }
             report.fetched_files += o.files;
@@ -777,18 +982,29 @@ impl AppState {
             }
         }
 
-        // Open segments into the searcher's live segment cache with their
-        // vectors, as the static warmup's phase 5 did, so the first kNN wave
-        // does not pay every first-touch `open_segment` itself. Only where
-        // vector indexes were warmed: a text query opens segments without
-        // vectors (a different cache entry), so for a namespace nobody runs
-        // kNN against this would only spend segment-cache memory.
+        // Open segments into the searcher's live segment cache so the first
+        // wave of queries does not pay every first-touch `open_segment` or
+        // cold `inverted.idx` decompress itself. Namespaces whose vector
+        // indexes were warmed open with `load_vectors = true`; lexical-only
+        // namespaces open with `load_vectors = false` (matching the exact
+        // cache key BM25 scoring and `cached_posting_term_spans` read).
         if self.warmup_hydrate_segment_cache {
-            for ns_name in vector_namespaces {
-                let ns = NamespaceId(ns_name.to_string());
-                if let Err(e) = self.searcher.warm_segments(&ns, &manifests[ns_name], true) {
+            for ns_name in &vector_namespaces {
+                let ns = NamespaceId((*ns_name).to_string());
+                if let Err(e) = self.searcher.warm_segments(&ns, &manifests[*ns_name], true) {
                     report.errors.push(format!(
                         "'{ns_name}' segment cache warm failed: {e} (first kNN queries cold-open)"
+                    ));
+                }
+            }
+            for ns_name in scoring_namespaces {
+                if vector_namespaces.contains(&ns_name) {
+                    continue;
+                }
+                let ns = NamespaceId(ns_name.to_string());
+                if let Err(e) = self.searcher.warm_segments(&ns, &manifests[ns_name], false) {
+                    report.errors.push(format!(
+                        "'{ns_name}' segment cache warm failed: {e} (first lexical queries cold-open)"
                     ));
                 }
             }
@@ -798,10 +1014,10 @@ impl AppState {
         report
     }
 
-    /// The readiness-gated boot pass: explicit namespaces plus the role's
-    /// persisted warm set, hottest first, within the byte budget.
+    /// Load the persisted warm set (when enabled), refresh manifests for every
+    /// hot/explicit/pinned namespace, and record `observed` + `boot_namespaces`.
     #[cfg_attr(not(feature = "s3"), allow(dead_code))]
-    pub(crate) fn run_boot_warmup(&self, storage: &dyn WarmStorage) -> WarmReport {
+    fn prepare_boot_specs(&self, storage: &dyn WarmStorage) -> (Vec<WarmSpec>, Vec<String>) {
         let mut load_error = None;
         if self.warming.cfg.usage {
             match storage.load_warm_set(&self.warming.cfg.role) {
@@ -846,6 +1062,15 @@ impl AppState {
         }
         *self.warming.boot_namespaces.lock().unwrap() =
             specs.iter().map(|s| s.ns.0.clone()).collect();
+        (specs, errors)
+    }
+
+    /// Single-pass boot warm-up (every enabled class before `/readyz`): used
+    /// when `KOSHA_WARMUP_BACKGROUND_DEEP=off` and by unit tests exercising the
+    /// synchronous pass.
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    pub(crate) fn run_boot_warmup(&self, storage: &dyn WarmStorage) -> WarmReport {
+        let (specs, mut errors) = self.prepare_boot_specs(storage);
         let budget = self.warming.cfg.budget_bytes;
         let mut report = self.run_warm_pass(storage, "boot", specs, budget);
         for e in &errors {
@@ -855,6 +1080,66 @@ impl AppState {
         report.errors = errors;
         *self.warming.boot.lock().unwrap() = Some(report.clone());
         report
+    }
+
+    /// Stage 1 of two-stage boot warm-up: warms only `FileClass::Scoring`
+    /// (`footer.json`, `doc_store.offsets`, `inverted.prefix` / legacy
+    /// `inverted.idx`) before `/readyz` flips Ready, returning the boot specs
+    /// for Stage 2 ([`Self::run_boot_deep_warmup`]).
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    pub(crate) fn run_boot_warmup_scoring(
+        &self,
+        storage: &dyn WarmStorage,
+    ) -> (WarmReport, Vec<WarmSpec>) {
+        let (specs, mut errors) = self.prepare_boot_specs(storage);
+        let budget = self.warming.cfg.budget_bytes;
+        let mut report = self.run_warm_pass_masked(
+            storage,
+            "boot",
+            specs.clone(),
+            budget,
+            [true, false, false, false],
+        );
+        for e in &errors {
+            eprintln!("warn: warmup[boot]: {e}");
+        }
+        errors.append(&mut report.errors);
+        report.errors = errors;
+        *self.warming.boot.lock().unwrap() = Some(report.clone());
+        (report, specs)
+    }
+
+    /// Stage 2 of two-stage boot warm-up (runs asynchronously after `/readyz`
+    /// is Ready): warms `Postings` (whole `inverted.idx` + `postings-*.bin`),
+    /// `DocStore` (`doc_store.bin`), and `Vectors` within the remaining byte
+    /// budget, releasing the hydration permit between batches so live searches
+    /// interleave smoothly.
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    pub(crate) fn run_boot_deep_warmup(
+        &self,
+        storage: &dyn WarmStorage,
+        specs: Vec<WarmSpec>,
+    ) -> Option<WarmReport> {
+        if specs.is_empty() || !self.warmup_posting_blobs {
+            return None;
+        }
+        let available = self
+            .warming
+            .cfg
+            .budget_bytes
+            .map(|b| b.saturating_sub(self.warming.ledger.total()));
+        if available == Some(0) {
+            return None;
+        }
+        let report = self.run_warm_pass_masked(
+            storage,
+            "boot_deep",
+            specs,
+            available,
+            [false, true, true, true],
+        );
+        *self.warming.deep_boot.lock().unwrap() = Some(report.clone());
+        Some(report)
     }
 
     /// One re-warm poll (query pods). For every hot namespace whose
@@ -875,14 +1160,8 @@ impl AppState {
             };
             // Baseline: what this poller last saw, else the local manifest
             // (see `Warming::observed`).
-            let before = self
-                .warming
-                .observed
-                .lock()
-                .unwrap()
-                .get(&ns.0)
-                .cloned()
-                .unwrap_or_else(|| local.clone());
+            let observed_before = self.warming.observed.lock().unwrap().get(&ns.0).cloned();
+            let before = observed_before.clone().unwrap_or_else(|| local.clone());
             let stored = match self.controller.lock().unwrap().manifest_version(&ns) {
                 Ok(Some(stored)) => stored,
                 Ok(None) => continue,
@@ -908,6 +1187,26 @@ impl AppState {
                 .lock()
                 .unwrap()
                 .insert(ns.0.clone(), after.clone());
+            let is_pinned = after.schema.as_ref().is_some_and(|s| s.pinning.is_some());
+            let was_pinned = observed_before
+                .as_ref()
+                .is_some_and(|m| m.schema.as_ref().is_some_and(|s| s.pinning.is_some()));
+            // When a namespace is pinned after boot (while this pinned-pool pod
+            // is already running), deep-warm all of its active segments without
+            // requiring a pod restart.
+            if self.pinned_pool && is_pinned && !was_pinned {
+                println!(
+                    "warmup[rewarm]: '{}' newly pinned on pinned pool; warming all {} segment(s)",
+                    ns.0,
+                    after.segments.len()
+                );
+                specs.push(WarmSpec {
+                    ns,
+                    source: Source::Explicit,
+                    only: None,
+                });
+                continue;
+            }
             if after.version <= before.version {
                 continue;
             }
@@ -1173,6 +1472,7 @@ impl AppState {
                 "persist_interval_secs": w.cfg.persist_interval.map(|d| d.as_secs()),
                 "rewarm_interval_ms": w.cfg.rewarm_interval.map(|d| d.as_millis() as u64),
                 "posting_blobs": self.warmup_posting_blobs,
+                "background_deep": w.cfg.background_deep,
                 "hydrate_segment_cache": self.warmup_hydrate_segment_cache,
                 "access_half_life_secs": w.tracker.config().half_life.as_secs(),
                 "access_max_segments": w.tracker.config().max_segments,
@@ -1187,6 +1487,7 @@ impl AppState {
             },
             "warm_set": *w.persist.lock().unwrap(),
             "boot": *w.boot.lock().unwrap(),
+            "deep_boot": *w.deep_boot.lock().unwrap(),
             "rewarms": w.rewarms.lock().unwrap().iter().collect::<Vec<_>>(),
         })
     }
@@ -1215,5 +1516,84 @@ mod tests {
         assert_eq!(sizes[&("s1".into(), FileClass::DocStore)], 100);
         assert_eq!(sizes[&("s2".into(), FileClass::Vectors)], 52);
         assert_eq!(sizes.len(), 4);
+    }
+
+    #[test]
+    fn blocked_dict_ranged_mode_classifies_inverted_idx_as_postings() {
+        let make_footer = |id: &str, inverted_prefix_index: bool| kosha_core::Footer {
+            segment_id: kosha_core::SegmentId(id.into()),
+            doc_count: 10,
+            total_field_length: 70,
+            avg_field_length: 7.0,
+            bm25_params: kosha_core::Bm25Params::default(),
+            created_at: "2026-12-06T00:00:00Z".into(),
+            filter_blooms: None,
+            term_bloom: None,
+            format_version: 2,
+            text_filter_ignore_above: None,
+            doc_vectors: false,
+            analysis: Default::default(),
+            field_index: Default::default(),
+            filter_columns: Default::default(),
+            fuzzy_bloom: Default::default(),
+            posting_blobs_raw: true,
+            posting_blob_shards: Some(256),
+            vector_fields: Default::default(),
+            multi_vectors: Default::default(),
+            doc_store_compression: None,
+            time_bounds: None,
+            inverted_prefix_index,
+        };
+        let mut manifest = kosha_core::Manifest::default();
+        manifest.segment_footers.insert(
+            kosha_core::SegmentId("seg-blocked".into()),
+            Arc::new(make_footer("seg-blocked", true)),
+        );
+        manifest.segment_footers.insert(
+            kosha_core::SegmentId("seg-legacy".into()),
+            Arc::new(make_footer("seg-legacy", false)),
+        );
+
+        let objects = vec![
+            ("seg-blocked/footer.json".into(), 100),
+            ("seg-blocked/doc_store.offsets".into(), 700),
+            ("seg-blocked/inverted.prefix".into(), 50),
+            ("seg-blocked/inverted.idx".into(), 30_000),
+            ("seg-blocked/postings-00.bin".into(), 5_000),
+            ("seg-legacy/footer.json".into(), 100),
+            ("seg-legacy/inverted.idx".into(), 20_000),
+            ("seg-legacy/postings-00.bin".into(), 4_000),
+        ];
+
+        // Ranged dictionary mode: blocked `inverted.idx` moves out of Scoring
+        // into Postings so boot scoring stays lean (only `inverted.prefix`).
+        let ranged = warm_class_sizes_for_mode(objects.clone(), &manifest, true);
+        assert_eq!(ranged[&("seg-blocked".into(), FileClass::Scoring)], 850);
+        assert_eq!(ranged[&("seg-blocked".into(), FileClass::Postings)], 35_000);
+        // Legacy monolithic segment still needs whole `inverted.idx` in Scoring.
+        assert_eq!(ranged[&("seg-legacy".into(), FileClass::Scoring)], 20_100);
+        assert_eq!(ranged[&("seg-legacy".into(), FileClass::Postings)], 4_000);
+
+        // Whole dictionary mode: both segments keep `inverted.idx` in Scoring.
+        let whole = warm_class_sizes_for_mode(objects, &manifest, false);
+        assert_eq!(whole[&("seg-blocked".into(), FileClass::Scoring)], 30_850);
+        assert_eq!(whole[&("seg-blocked".into(), FileClass::Postings)], 5_000);
+    }
+
+    #[test]
+    fn local_objects_for_segments_ignores_dead_segments() {
+        let root =
+            std::env::temp_dir().join(format!("kosha-warm-active-segs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ns = NamespaceId("acme/ns".into());
+        std::fs::create_dir_all(root.join("acme/ns/seg-live")).unwrap();
+        std::fs::create_dir_all(root.join("acme/ns/seg-dead-ungcd")).unwrap();
+        std::fs::write(root.join("acme/ns/seg-live/footer.json"), b"1234").unwrap();
+        std::fs::write(root.join("acme/ns/seg-dead-ungcd/footer.json"), b"999999").unwrap();
+
+        let manifest = kosha_core::Manifest::default();
+        let listed = local_objects_for_segments(&root, &ns, &manifest, &["seg-live".into()]);
+        assert_eq!(listed, vec![("seg-live/footer.json".to_string(), 4)]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

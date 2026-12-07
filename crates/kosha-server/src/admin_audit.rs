@@ -33,7 +33,9 @@ fn action(method: &str, bare: &str) -> &'static str {
         (_, "billing") => "admin.billing",
         (_, "usage") => "admin.usage",
         (_, "import-namespace") => "admin.import_namespace",
-        (_, "rebuild-filter-blooms" | "backfill-offset-tables") => "admin.repair",
+        (_, "rebuild-filter-blooms" | "backfill-offset-tables" | "backfill-inverted-prefix") => {
+            "admin.repair"
+        }
         _ => "admin.request",
     }
 }

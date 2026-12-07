@@ -2800,6 +2800,8 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: SegmentId((*id).into()),
                 doc_count: *docs,
+                time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         manifest

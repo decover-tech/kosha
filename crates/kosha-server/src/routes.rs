@@ -339,6 +339,12 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     admin(
         "POST",
+        "/v1/admin/backfill-inverted-prefix",
+        "AdminService_BackfillInvertedPrefix",
+        Write,
+    ),
+    admin(
+        "POST",
         "/v1/admin/compact-namespace",
         "AdminService_CompactNamespace",
         Write,
@@ -761,6 +767,11 @@ mod tests {
         ("POST /v1/admin/rebuild-filter-blooms HTTP/1.1", true, false),
         (
             "POST /v1/admin/backfill-offset-tables HTTP/1.1",
+            true,
+            false,
+        ),
+        (
+            "POST /v1/admin/backfill-inverted-prefix HTTP/1.1",
             true,
             false,
         ),

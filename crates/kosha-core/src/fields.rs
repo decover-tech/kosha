@@ -84,6 +84,45 @@ pub fn is_field_key(key: &str) -> bool {
     key.starts_with('\0')
 }
 
+/// The field name of a per-field inverted-index key (`"\0{field}\0{term}"`),
+/// or `None` for a combined-index (`_all`) term.
+pub fn field_of_key(key: &str) -> Option<&str> {
+    if !is_field_key(key) {
+        return None;
+    }
+    key[1..].split_once('\0').map(|(field, _)| field)
+}
+
+/// Whether `key` is a per-field norms list key (`"\0{field}\0"`).
+pub fn is_norms_key(key: &str) -> bool {
+    is_field_key(key) && bloom_term(key).is_empty()
+}
+
+/// Whether `key` (combined term, per-field term, or per-field norms key) can
+/// exist in a segment described by `footer`.
+///
+/// Returns `false` only when `footer` proves the key is definitely absent:
+/// - for a per-field key, when `footer.field_index` is present and lacks that
+///   field;
+/// - for any non-norms key, when `footer.term_bloom` is present and rejects
+///   the plain term (`bloom_term(key)`).
+pub fn term_may_exist_in_footer(key: &str, footer: &crate::Footer) -> bool {
+    if let Some(field) = field_of_key(key) {
+        if let Some(ref fi) = footer.field_index {
+            if !fi.fields.contains_key(field) {
+                return false;
+            }
+        }
+        if is_norms_key(key) {
+            return true;
+        }
+    }
+    footer
+        .term_bloom
+        .as_ref()
+        .is_none_or(|bloom| bloom.may_contain(bloom_term(key)))
+}
+
 /// The term to test against a segment's term bloom for `key`: the bloom
 /// holds only combined-index terms, and a field term is always one of
 /// them too.
@@ -201,9 +240,83 @@ mod tests {
         assert_eq!(bloom_term(&key), "rust");
         assert_eq!(bloom_term("rust"), "rust");
         assert_eq!(bloom_term(&field_norms_key("title")), "");
+        assert!(is_norms_key(&field_norms_key("title")));
+        assert!(!is_norms_key(&key));
+        assert!(!is_norms_key("rust"));
+        assert_eq!(field_of_key(&key), Some("title"));
+        assert_eq!(field_of_key(&field_norms_key("title")), Some("title"));
+        assert_eq!(field_of_key("rust"), None);
         assert!(!is_field_key("rust"));
         // Field keys sort ahead of every combined-index term.
         assert!(key.as_str() < "a");
+    }
+
+    #[test]
+    fn term_may_exist_in_footer_checks_field_index_and_term_bloom() {
+        let mut footer = crate::Footer {
+            segment_id: crate::SegmentId("s1".into()),
+            doc_count: 10,
+            total_field_length: 50,
+            avg_field_length: 5.0,
+            bm25_params: crate::Bm25Params::default(),
+            created_at: String::new(),
+            filter_blooms: None,
+            term_bloom: Some(crate::build_term_bloom(["contract", "medical"])),
+            format_version: crate::SEGMENT_FORMAT_VERSION,
+            text_filter_ignore_above: None,
+            doc_vectors: false,
+            posting_blobs_raw: false,
+            posting_blob_shards: None,
+            inverted_prefix_index: false,
+            filter_columns: None,
+            analysis: None,
+            field_index: Some(FieldIndex {
+                position_gap: DEFAULT_POSITION_GAP,
+                fields: BTreeMap::from([(
+                    "content__t".into(),
+                    FieldStats {
+                        doc_count: 10,
+                        total_length: 50,
+                    },
+                )]),
+            }),
+            fuzzy_bloom: None,
+            vector_fields: None,
+            multi_vectors: Vec::new(),
+            doc_store_compression: None,
+            time_bounds: None,
+        };
+        assert!(term_may_exist_in_footer("contract", &footer));
+        assert!(term_may_exist_in_footer(
+            &field_term_key("content__t", "contract"),
+            &footer
+        ));
+        assert!(term_may_exist_in_footer(
+            &field_norms_key("content__t"),
+            &footer
+        ));
+        // Absent field in field_index is pruned even for present terms and norms.
+        assert!(!term_may_exist_in_footer(
+            &field_term_key("title__t", "contract"),
+            &footer
+        ));
+        assert!(!term_may_exist_in_footer(
+            &field_norms_key("title__t"),
+            &footer
+        ));
+        // Absent term in term_bloom is pruned for both combined and field keys.
+        assert!(!term_may_exist_in_footer("zzzz_never_present", &footer));
+        assert!(!term_may_exist_in_footer(
+            &field_term_key("content__t", "zzzz_never_present"),
+            &footer
+        ));
+        // Legacy footer (no bloom, no field_index) admits everything.
+        footer.term_bloom = None;
+        footer.field_index = None;
+        assert!(term_may_exist_in_footer(
+            &field_term_key("title__t", "zzzz_never_present"),
+            &footer
+        ));
     }
 
     #[test]

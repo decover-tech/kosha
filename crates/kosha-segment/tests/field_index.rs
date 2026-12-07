@@ -175,3 +175,61 @@ fn combined_index_terms_and_doc_sets_match_with_and_without_field_index() {
     std::fs::remove_dir_all(&on).ok();
     std::fs::remove_dir_all(&off).ok();
 }
+
+#[test]
+fn reader_posting_term_spans_and_multiblock_field_lengths_match_disk() {
+    let dir = temp_dir("spans-and-norms");
+    let mut writer =
+        SegmentWriter::new(SegmentId("seg-big".into()), dir.clone()).with_field_index(true);
+    let mut expected_title = Vec::new();
+    let mut expected_body = Vec::new();
+    // >128 docs exercises both full bit-packed v6 scoring blocks and tail varint blocks.
+    for i in 0..300u32 {
+        let title_words = (i % 5) + 1;
+        let title = (0..title_words)
+            .map(|w| format!("t{w}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let body_words = if i % 3 == 0 { 0 } else { (i % 7) + 1 };
+        let mut fields = vec![Field::text("title", title)];
+        if body_words > 0 {
+            let body = (0..body_words)
+                .map(|w| format!("b{w}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            fields.push(Field::text("body", body));
+        }
+        expected_title.push(title_words);
+        expected_body.push(body_words);
+        writer.add_document(DocumentId(format!("d{i}")), fields);
+    }
+    writer.finalize(Bm25Params::default()).unwrap();
+
+    let reader = SegmentReader::open(dir.clone()).unwrap();
+    assert!(reader.is_split_inverted());
+    assert_eq!(
+        reader.posting_blob_shard_count(),
+        kosha_segment::posting_blob_shard_count(&dir)
+    );
+    let query_terms = vec![
+        "t0".to_string(),
+        "b1".to_string(),
+        "t0".to_string(),
+        "absent".to_string(),
+        field_term_key("title", "t1"),
+    ];
+    let from_disk = kosha_segment::posting_term_spans(&dir, &query_terms).unwrap();
+    let from_reader = reader.posting_term_spans(&query_terms).unwrap().unwrap();
+    assert_eq!(from_reader, from_disk);
+    assert_eq!(from_reader.len(), 3);
+
+    assert_eq!(
+        *reader.field_lengths("title").unwrap().unwrap(),
+        expected_title
+    );
+    assert_eq!(
+        *reader.field_lengths("body").unwrap().unwrap(),
+        expected_body
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

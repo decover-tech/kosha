@@ -389,6 +389,7 @@ fn apply_update_target(
         let mode = crate::WriteMode {
             skip_backpressure: false,
             replay_safe: script.is_none(),
+            append_only: false,
         };
         let n = crate::write_into_target(state, root, target, documents, false, mode)?;
         state.metrics.record_indexed(n as u64);

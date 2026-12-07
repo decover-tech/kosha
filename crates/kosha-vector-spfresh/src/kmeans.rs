@@ -86,13 +86,15 @@ pub(crate) fn balanced_bisect(
             } else {
                 (&centroid_b, false)
             };
-            let far = (0..n)
-                .max_by(|&i, &j| {
-                    let di = cosine_distance(surviving_centroid, members[i].1);
-                    let dj = cosine_distance(surviving_centroid, members[j].1);
-                    di.partial_cmp(&dj).unwrap()
-                })
-                .expect("n > 1 here");
+            let mut far = 0;
+            let mut far_dist = cosine_distance(surviving_centroid, members[0].1);
+            for (i, (_, v)) in members.iter().enumerate().skip(1) {
+                let d = cosine_distance(surviving_centroid, v);
+                if d >= far_dist {
+                    far_dist = d;
+                    far = i;
+                }
+            }
             new_assign[far] = reseed_to_b;
         }
 
@@ -148,12 +150,15 @@ pub(crate) fn balanced_bisect(
             } else {
                 (&mut group_b, &mut group_a)
             };
-            // Furthest-from-own-centroid first.
-            larger.sort_by(|&i, &j| {
-                let di = cosine_distance(&larger_centroid, members[i].1);
-                let dj = cosine_distance(&larger_centroid, members[j].1);
-                dj.partial_cmp(&di).unwrap()
-            });
+            // Furthest-from-own-centroid first; precompute each distance once
+            // rather than on every comparator call.
+            let mut scored: Vec<(usize, f32)> = larger
+                .iter()
+                .map(|&i| (i, cosine_distance(&larger_centroid, members[i].1)))
+                .collect();
+            scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            larger.clear();
+            larger.extend(scored.into_iter().map(|(i, _)| i));
             let diff = larger.len() as isize - smaller.len() as isize;
             // len_a/len_b > 0 and ratio > max_cluster_size_ratio >= 1.0 imply
             // larger.len() >= 2 here, so `larger.len() - 1` never underflows.

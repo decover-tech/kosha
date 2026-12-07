@@ -9,7 +9,9 @@
 //!    across all configured WAL stripes.
 //! 2. Follow committed manifests from the control store and discover
 //!    namespaces whose WAL records extend past their committed `wal_checkpoint`
-//!    (in parallel across stripes).
+//!    (in parallel across stripes). Only objects not seen on an earlier pass
+//!    are fetched, and only their frame headers and namespaces are read
+//!    ([`DiscoveryCache`](kosha_write::wal::DiscoveryCache)).
 //! 3. Process pending namespaces concurrently across a bounded worker pool
 //!    (`KOSHA_WAL_INDEXER_CONCURRENCY`, default 4). For each pending namespace,
 //!    acquire its per-namespace writer lease (`kosha.writer_leases`); another
@@ -21,11 +23,12 @@
 //! 5. Release the lease once published. If this pod is killed mid-build, the
 //!    WAL records remain durable in object storage; once the lease lapses (or
 //!    is released on SIGTERM), another indexer takes over with `token + 1` and
-//!    publishes the range without losing any acknowledged writes.
+//!    publishes the range without losing any acknowledged writes. Taking a
+//!    namespace over reads only its segments' id files, not the segments.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kosha_core::{KoshaError, NamespaceId};
@@ -41,6 +44,59 @@ pub(crate) struct WalIndexTickReport {
     pub skipped_leased: usize,
     pub fenced: usize,
     pub errors: usize,
+}
+
+/// Namespaces whose writer lease a WAL-indexer pass on this pod holds right
+/// now, so [`ReleaseOnPanic`] can hand them back. At most
+/// `KOSHA_WAL_INDEXER_CONCURRENCY` (≤ 32) entries: one per running pass.
+#[derive(Default)]
+pub(crate) struct IndexerLeases {
+    held: Mutex<HashSet<NamespaceId>>,
+}
+
+impl IndexerLeases {
+    fn taken(&self, ns: &NamespaceId) {
+        self.held.lock().unwrap().insert(ns.clone());
+    }
+
+    fn released(&self, ns: &NamespaceId) {
+        self.held.lock().unwrap().remove(ns);
+    }
+
+    /// How many passes hold a lease right now.
+    #[cfg(test)]
+    pub(crate) fn in_pass(&self) -> usize {
+        self.held.lock().unwrap().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, ns: &NamespaceId) {
+        self.held.lock().unwrap().insert(ns.clone());
+    }
+}
+
+/// Releases the leases of the WAL-indexer passes running when its thread
+/// unwinds: a panicking pass never reached its release, and the renewer
+/// kept that lease alive for as long as the process lived, so no other
+/// indexer could take the namespace and its WAL went unindexed.
+pub(crate) struct ReleaseOnPanic<'a>(pub(crate) &'a AppState);
+
+impl Drop for ReleaseOnPanic<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let held: Vec<NamespaceId> = self
+            .0
+            .wal_index_leases
+            .held
+            .lock()
+            .map(|mut held| held.drain().collect())
+            .unwrap_or_default();
+        for ns in held {
+            self.0.writer_leases.release(&ns, &self.0.controller);
+        }
+    }
 }
 
 fn wal_indexer_concurrency() -> usize {
@@ -75,7 +131,9 @@ pub(crate) fn spawn_wal_indexer(state: &Arc<AppState>) {
             let Some(state) = weak.upgrade() else {
                 return;
             };
+            let release_on_panic = ReleaseOnPanic(&state);
             let report = run_wal_indexer_tick(&state);
+            drop(release_on_panic);
             if report.indexed_namespaces > 0 || report.fenced > 0 || report.errors > 0 {
                 println!(
                     "WAL indexer tick: indexed_ns={} indexed_records={} skipped_leased={} fenced={} errors={}",
@@ -121,10 +179,14 @@ pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
         }
     }
 
-    let pending = match reader.discover_pending(&checkpoints) {
+    let pending = match reader.discover_pending_cached(&checkpoints, &state.wal_discovery) {
         Ok(pending) => pending,
         Err(error) => {
-            eprintln!("WARN: WAL indexer: failed to scan WAL stream: {error}");
+            state
+                .wal_index_failures
+                .record(std::time::Instant::now(), || {
+                    format!("failed to scan WAL stream: {error}")
+                });
             report.errors += 1;
             return report;
         }
@@ -142,7 +204,10 @@ pub(crate) fn run_wal_indexer_tick(state: &AppState) -> WalIndexTickReport {
     }
 
     // Phase V.2: fan out namespace WAL indexing across a bounded worker pool
-    // using a work-stealing cursor so large namespaces never block small ones.
+    // using a work-stealing cursor, so a large namespace never keeps a small
+    // one from being picked up. Their segment builds still share the pod-wide
+    // build bound (`with_max_concurrent_segment_builds`): a small namespace's
+    // round can wait for a slot held by a large namespace's chunk.
     let next_idx = AtomicUsize::new(0);
     let partial_reports: Vec<WalIndexTickReport> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
@@ -189,7 +254,7 @@ fn process_pending_namespace(
         return;
     };
     match state.writer_leases.token(ns, &state.controller) {
-        Ok(_) => {}
+        Ok(_) => state.wal_index_leases.taken(ns),
         Err(KoshaError::Fenced { .. }) => {
             report.skipped_leased += 1;
             return;
@@ -210,6 +275,7 @@ fn process_pending_namespace(
     // fenced, `fence_namespace` already cleared the local lease entry so
     // `release` is a no-op.
     state.writer_leases.release(ns, &state.controller);
+    state.wal_index_leases.released(ns);
 
     match outcome {
         Ok(0) => {}
@@ -221,7 +287,12 @@ fn process_pending_namespace(
             report.fenced += 1;
         }
         Err(error) => {
-            eprintln!("WARN: WAL indexer: ns={} failed: {error}", ns.0);
+            // Fails again every poll until fixed; its WAL stays unreclaimed.
+            state
+                .wal_index_failures
+                .record(std::time::Instant::now(), || {
+                    format!("ns={} failed: {error}", ns.0)
+                });
             report.errors += 1;
         }
     }
@@ -252,9 +323,15 @@ fn index_one_namespace(
         return Ok(0);
     }
 
-    // Hydrate existing segments locally before applying upserts/deletes so
-    // `prepare_recovery` can inspect existing doc IDs and build tombstones.
-    state.hydrate_existing_segments_for_wal_index(ns);
+    // Applying the records needs the ids of the documents already in
+    // segments, to delete the copies they replace or delete: the id index.
+    // With a `DocIdFetcher` installed the flush catches the id index up
+    // itself, fetching only each new segment's id files (#832; on a pod
+    // that just took the namespace over, every segment's). Without one,
+    // make the segments local first, as before.
+    if !state.indexer.fetches_doc_ids() {
+        state.hydrate_existing_segments_for_wal_index(ns);
+    }
 
     let record_count = records.len();
     let flushed = state.indexer.index_wal_records(ns, origin, &records)?;

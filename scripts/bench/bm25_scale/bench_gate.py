@@ -66,7 +66,30 @@ def check_phase(path: Path, max_error_rate: float) -> Tuple[str, List[str]]:
         d = json.loads(path.read_text())
     except (OSError, ValueError) as e:
         return path.stem, [f"unreadable ({e})"]
-    if not isinstance(d, dict) or "p50_ms" not in d:
+    if not isinstance(d, dict):
+        return path.stem, []
+    # http_logs (#701) per-engine report schema: check cold/warm queries and parity_errors.
+    if "queries_warm" in d and "engine" in d:
+        problems: List[str] = []
+        for err in d.get("parity_errors") or []:
+            problems.append(f"parity: {err}")
+        for phase_key in ("queries_cold", "queries_warm"):
+            qmap = d.get(phase_key) or {}
+            if not qmap:
+                problems.append(f"{phase_key} missing")
+                continue
+            for qname, qres in sorted(qmap.items()):
+                errs = qres.get("errors") or 0
+                if errs > 0:
+                    problems.append(f"{phase_key}/{qname}: {errs} error(s)")
+                hits = qres.get("total_hits") or 0
+                if not isinstance(hits, int) or hits <= 0:
+                    problems.append(f"{phase_key}/{qname}: zero hits")
+                p50 = qres.get("p50_ms")
+                if not isinstance(p50, (int, float)) or math.isnan(p50):
+                    problems.append(f"{phase_key}/{qname}: p50 is NaN")
+        return f"{path.parent.name}/{path.stem}", problems
+    if "p50_ms" not in d:
         return path.stem, []  # not a latency phase report
     problems = []
     requests = d.get("requests") or 0

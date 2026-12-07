@@ -69,9 +69,8 @@ impl FileClass {
     /// files warming never fetches (`_COMMIT`, span-cache entries).
     pub fn of_file(name: &str) -> Option<Self> {
         match name {
-            "footer.json" | "inverted.idx" | "doc_store.offsets" | "filters.bin" => {
-                Some(Self::Scoring)
-            }
+            "footer.json" | "inverted.idx" | "inverted.prefix" | "doc_store.offsets"
+            | "filters.bin" => Some(Self::Scoring),
             // Columnar filter index (#244): the TOC and its column files.
             n if kosha_core::is_filter_column_file(n) => Some(Self::Scoring),
             "doc_store.bin" | "doc_vectors.bin" => Some(Self::DocStore),
@@ -663,6 +662,12 @@ pub struct WarmConfig {
     /// `KOSHA_ROLE` (default `query`): names the persisted warm set, so
     /// query and ingest pods keep their own.
     pub role: String,
+    /// `KOSHA_WARMUP_BACKGROUND_DEEP` (default on): boot readiness (`/readyz`)
+    /// gates only on `FileClass::Scoring` (`footer.json`, `doc_store.offsets`,
+    /// `inverted.prefix` / legacy `inverted.idx`), then downloads deep classes
+    /// (`Postings`, `DocStore`, `Vectors`) asynchronously after the pod is
+    /// ready. Set to `0`/`off` to run every class before `/readyz`.
+    pub background_deep: bool,
 }
 
 impl Default for WarmConfig {
@@ -674,6 +679,7 @@ impl Default for WarmConfig {
             persist_interval: Some(Duration::from_secs(60)),
             rewarm_interval: Some(Duration::from_millis(5000)),
             role: "query".into(),
+            background_deep: true,
         }
     }
 }
@@ -704,6 +710,11 @@ impl WarmConfig {
                 .ok()
                 .filter(|r| !r.trim().is_empty())
                 .unwrap_or(d.role),
+            background_deep: crate::env_flag_default_on(
+                std::env::var("KOSHA_WARMUP_BACKGROUND_DEEP")
+                    .ok()
+                    .as_deref(),
+            ),
         }
     }
 }
@@ -803,15 +814,18 @@ pub struct WarmPlan {
 ///    tell which shards a segment has.
 /// 2. Explicit (`KOSHA_WARMUP_NAMESPACES`) namespaces before usage ones.
 /// 3. Descending observed read rate.
-/// 4. Candidate order, manifest order and class order as tie-breaks, so
-///    a pass with no observations warms exactly what the static warmup did.
+/// 4. Candidate order, file class order (`Scoring → Postings → DocStore →
+///    Vectors`), and manifest segment order as tie-breaks. Grouping by class
+///    ahead of segment keeps every segment's `Postings` together so `warm_run`
+///    batches them at full `batch_len` concurrency and makes BM25 hot across
+///    the whole namespace before downloading bulk `DocStore`/`Vectors` files.
 ///
 /// The cut is clean: the first item that does not fit and every item after
 /// it are skipped, so what was warmed is a prefix of the priority order —
 /// no smaller, colder item jumps ahead of a hotter one that missed.
 pub fn plan(candidates: &[Candidate], budget: Option<u64>) -> WarmPlan {
     /// An item with its sort key: tier (class, source), rate, then
-    /// candidate / segment / class position.
+    /// candidate / class / segment position.
     struct Keyed {
         tier: (u8, u8),
         rate: f64,
@@ -839,7 +853,7 @@ pub fn plan(candidates: &[Candidate], budget: Option<u64>) -> WarmPlan {
                         u8::from(c.source != Source::Explicit),
                     ),
                     rate,
-                    position: (ci, si, class.index()),
+                    position: (ci, class.index(), si),
                     item: PlanItem {
                         namespace: c.namespace.clone(),
                         segment: seg.clone(),
@@ -1078,6 +1092,10 @@ mod tests {
     fn file_classes_cover_the_segment_files_warming_fetches() {
         assert_eq!(FileClass::of_file("inverted.idx"), Some(FileClass::Scoring));
         assert_eq!(
+            FileClass::of_file("inverted.prefix"),
+            Some(FileClass::Scoring)
+        );
+        assert_eq!(
             FileClass::of_file("doc_store.offsets"),
             Some(FileClass::Scoring)
         );
@@ -1283,12 +1301,12 @@ mod tests {
                 ("s1".into(), FileClass::Scoring),
                 ("s2".into(), FileClass::Scoring),
                 ("s1".into(), FileClass::Postings),
-                ("s1".into(), FileClass::DocStore),
                 ("s2".into(), FileClass::Postings),
+                ("s1".into(), FileClass::DocStore),
                 ("s2".into(), FileClass::DocStore),
                 ("s2".into(), FileClass::Vectors),
             ],
-            "zero-byte classes (s1 has no vectors) are not items"
+            "zero-byte classes (s1 has no vectors) are not items; classes stay grouped across segments"
         );
     }
 

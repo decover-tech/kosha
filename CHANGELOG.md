@@ -6,17 +6,22 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
-## [0.7.0] - 2026-12-04
+## [0.7.0] - 2026-12-06
 
 Everything merged to `main` since 0.6.1 apart from the two changes that
 shipped as the 0.6.2 hotfix (#868, #870; `main` carries those too):
 split-mode write fixes, faster boots, a bounded Postgres connection budget,
-fewer objects per flushed segment (opt-in), and the turbopuffer high-impact
+fewer objects per flushed segment (opt-in), the turbopuffer high-impact
 gaps (language analyzers, `hint_cache_warm`, a recall API, sparse vectors,
-namespace pinning, private-only organizations). The HTTP API contract moves
-from 1.9.0 to 1.10.1; every change is additive (see `api/CHANGELOG.md`).
-Sparse-vector fields add a new WAL/segment field code (8) that older servers
-reject, so read the upgrade notes before writing them.
+namespace pinning, private-only organizations), Sharding v2 (multi-pod
+rendezvous placement, cross-pod forwarding, online split/growth), query and
+compaction throughput optimizations, and Phase S log analytics (packed
+columnar filters v3, log shippers, Grafana OpenSearch datasource support,
+multi-namespace search and aliases, time-partitioned TWCS compaction, and
+whole-segment retention). The HTTP API contract moves from 1.9.0 to 1.10.1;
+every change is additive (see `api/CHANGELOG.md`). Sparse-vector fields add
+a new WAL/segment field code (8) that older servers reject, so read the
+upgrade notes before writing them.
 
 ### Writes and split mode
 
@@ -106,6 +111,72 @@ reject, so read the upgrade notes before writing them.
   opt-in `k8s/components/private-link` (internal AWS NLB, GCP PSC). Creating
   the endpoint service is manual (`k8s/README.md`) (#807).
 
+### Log analytics (Phase S, #710)
+
+- **Wide dynamic schemas & packed columnar filters v3 (#704, #901):**
+  `KOSHA_FILTERS_WRITE_VERSION=3` (opt-in; default stays `1`) packs all
+  per-field filter columns into a single `filters.pack` object + `filters.toc`
+  to avoid S3 object explosion on wide log schemas; readers transparently
+  handle v1, v2, and v3. Adds log dynamic mapping (`dynamic_mapping`) and
+  `total_fields_limit` (`KOSHA_DEFAULT_TOTAL_FIELDS_LIMIT`).
+- **Log-shipper ingestion (#705, #903):** Root-level `/opensearch/_bulk`
+  routing into per-action `_index`, `Authorization: ApiKey` authentication,
+  and compatibility with Fluent Bit, Vector, Filebeat, and OpenTelemetry
+  collectors.
+- **Sustained high-rate log ingest & inline tail (#703, #910):** Append-only
+  namespace mode (`append_only`), adaptive flush sizing
+  (`KOSHA_ADAPTIVE_FLUSH`, `KOSHA_ADAPTIVE_FLUSH_MAX_DOCS`),
+  `KOSHA_OPENSEARCH_BULK_FAST_INDEX`, and zero-disk in-memory unindexed tail
+  scanning (`KOSHA_INLINE_TAIL_SCAN_MAX_DOCS`) for filter-only / sorted
+  strong-consistency queries.
+- **Time-range pruning (#702, #910):** Manifest-level `time_bounds` allow
+  pre-footer segment pruning (and whole-namespace pruning across index
+  patterns) for timestamp range filters, alongside `StatsOnly` and
+  `delete_in` fixes.
+- **Grafana OpenSearch datasource & analytics (#706, #910):** Support for
+  `_search`, `_msearch`, `_mapping`, `_field_caps`, and `_cat/indices`,
+  server-side Lucene `query_string` parsing, nested bucket aggregations
+  (`terms`, `date_histogram`, `histogram`, `filters`) up to depth 4,
+  `stats` / `extended_stats` metrics, and HLL++ `cardinality` merging.
+- **Multi-namespace search & aliases (#707, #910):** Tenant-scoped
+  index-pattern search across namespaces (`logs-*`, comma-separated
+  patterns), whole-namespace `time_bounds` pruning, and namespace aliases
+  (`_aliases`, Postgres migration `016_namespace_aliases.sql`).
+- **Time-partitioned segments & TWCS (#709, #910):** Opt-in `time_partition`
+  schema config groups log segments into time windows, splits late events by
+  bucket, and compacts with a Time-Window Compaction Strategy (TWCS).
+- **Whole-segment retention (#708, #910):** Opt-in `retention` policy (ILM
+  equivalent) with automatic query cutoff and background segment expiration
+  (`KOSHA_RETENTION_INTERVAL_MS`).
+- **Benchmark harness (#701, #897):** Added the `http_logs` benchmark suite
+  comparing Kosha against OpenSearch and Elasticsearch.
+
+### Sharding v2 (#877)
+
+- Multi-pod ingest membership heartbeat and rendezvous shard placement
+  (`KOSHA_INGEST_PLACEMENT=rendezvous`, `KOSHA_INGEST_ADVERTISE_ADDR`,
+  `KOSHA_INGEST_HEARTBEAT_MS`, Postgres migration `015_ingest_placement.sql`),
+  cross-pod shard write forwarding (`KOSHA_WRITE_FORWARDING`), and per-origin
+  WAL checkpoints.
+- Online non-empty namespace splitting (`KOSHA_SHARD_SPLIT`) and online
+  shard-count growth (`KOSHA_SHARD_GROW`), atomic multi-row manifest CAS
+  batching, copy-on-write branching/deletion/migration of sharded roots, and
+  `set_shards(ns, n)` across Python, Go, TypeScript, and Rust SDKs.
+- Sharded namespace centroid planning (`KOSHA_SHARDED_KNN_CENTROIDS`) and
+  manifest `min_reader_version` enforcement.
+
+### Performance and reliability
+
+- First-time BM25 query latency reduced via cached posting spans, batched
+  hydration leases, and warming (#906).
+- Compaction throughput improved via cached remote sizes, parallel S3 lists,
+  leased API compaction, tuned caps (`KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE`,
+  `KOSHA_COMPACT_MAX_MERGEABLE_DOCS`), and post-publication eviction on
+  indexer pods (#907).
+- Writers reach append readiness from segment ID files instead of full
+  hydration (#876); fixed SPFresh rebalance thrashing on placeholder and
+  undersized clusters (#893).
+
 ### Tests and CI
 
 - The guarantees-page check covers the publication-lag rows (#840).
@@ -114,12 +185,28 @@ reject, so read the upgrade notes before writing them.
 
 ### Upgrading from 0.6.x
 
-- No migration. New environment variables, all optional:
+- **Migrations:** Two additive Postgres migrations (`015_ingest_placement.sql`
+  for `kosha.ingest_members` / `writer_leases.holder_address`, and
+  `016_namespace_aliases.sql` for `kosha.namespace_aliases`). Both run
+  automatically on startup when migrations are enabled and are backward-safe
+  for rolling upgrades.
+- New environment variables, all optional:
   `KOSHA_BOOT_DURABILITY_SWEEP`, `KOSHA_PG_MAX_CONNECTIONS`,
   `KOSHA_POSTGRES_BUSY_WAIT_SECS`, `KOSHA_POSTING_SHARD_LAYOUT`,
   `KOSHA_WARM_HINT_TTL_SECS`, `KOSHA_RECALL_SAMPLE_RATE`, `KOSHA_QUERY_POOL`,
   `KOSHA_PINNED_POOL_URL`, `KOSHA_PRIVATE_ONLY_TENANTS`,
-  `KOSHA_PRIVATE_NETWORK_CIDRS`, `KOSHA_PRIVATE_CLIENT_IP_HEADER`.
+  `KOSHA_PRIVATE_NETWORK_CIDRS`, `KOSHA_PRIVATE_CLIENT_IP_HEADER`,
+  `KOSHA_INGEST_PLACEMENT`, `KOSHA_INGEST_ADVERTISE_ADDR`,
+  `KOSHA_INGEST_HEARTBEAT_MS`, `KOSHA_WRITE_FORWARDING`, `KOSHA_SHARD_SPLIT`,
+  `KOSHA_SHARD_GROW`, `KOSHA_SHARDED_KNN_CENTROIDS`,
+  `KOSHA_FILTERS_WRITE_VERSION`, `KOSHA_DEFAULT_TOTAL_FIELDS_LIMIT`,
+  `KOSHA_ADAPTIVE_FLUSH`, `KOSHA_ADAPTIVE_FLUSH_MAX_DOCS`,
+  `KOSHA_INLINE_TAIL_SCAN_MAX_DOCS`, `KOSHA_OPENSEARCH_BULK_FAST_INDEX`,
+  `KOSHA_RETENTION_INTERVAL_MS`, `KOSHA_COMPACT_MAX_SEGMENTS_PER_MERGE`,
+  `KOSHA_COMPACT_MAX_MERGEABLE_DOCS`.
+- Enable `KOSHA_FILTERS_WRITE_VERSION=3` only after all query/indexer pods
+  run 0.7.0 (0.7.0 readers handle v1, v2, and v3; older pods cannot read v3
+  `filters.pack` segments).
 - Size Postgres `max_connections` for at most 6 connections per Kosha pod at
   its HPA maximum, plus rollout surge. If you raise
   `KOSHA_POSTGRES_BUSY_WAIT_SECS` past about half the startup-probe budget,

@@ -36,41 +36,193 @@ fn is_token_bag(items: &[Value]) -> bool {
             == 1
 }
 
+/// Maximum character length of a string mapped to `Keyword` under
+/// `DynamicMappingMode::Log` (#704). Longer strings map to `Text`.
+const LOG_KEYWORD_MAX_CHARS: usize = 256;
+
+/// Fast check for ISO-8601 / RFC 3339 timestamp strings (`YYYY-MM-DDTHH:MM:SS...`).
+fn is_iso8601_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return false;
+    }
+    b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4] == b'-'
+        && b[5].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && b[7] == b'-'
+        && b[8].is_ascii_digit()
+        && b[9].is_ascii_digit()
+        && matches!(b[10], b'T' | b't' | b' ')
+        && b[11].is_ascii_digit()
+        && b[12].is_ascii_digit()
+        && b[13] == b':'
+        && b[14].is_ascii_digit()
+        && b[15].is_ascii_digit()
+        && b[16] == b':'
+        && b[17].is_ascii_digit()
+        && b[18].is_ascii_digit()
+}
+
+/// Kosha `FieldType` wire name declared on `schema` for `name`, if any.
+fn schema_field_type(schema: &kosha_core::NamespaceSchema, name: &str) -> Option<&'static str> {
+    let raw = schema.fields.get(name)?.field_type.as_ref()?;
+    match raw {
+        Value::Number(n) => match n.as_i64()? {
+            1 => Some("Text"),
+            2 => Some("Keyword"),
+            3 => Some("Integer"),
+            4 => Some("Float"),
+            5 => Some("Date"),
+            6 => Some("Boolean"),
+            7 => Some("Vector"),
+            8 => Some("GeoPoint"),
+            _ => None,
+        },
+        Value::String(s) => {
+            let norm = s.trim().to_uppercase();
+            let norm = norm.strip_prefix("FIELD_TYPE_").unwrap_or(&norm);
+            match norm {
+                "TEXT" => Some("Text"),
+                "KEYWORD" => Some("Keyword"),
+                "INTEGER" => Some("Integer"),
+                "FLOAT" => Some("Float"),
+                "DATE" => Some("Date"),
+                "BOOLEAN" => Some("Boolean"),
+                "VECTOR" => Some("Vector"),
+                "GEO_POINT" | "GEOPOINT" => Some("GeoPoint"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Kosha fields for an OpenSearch `_source`, typed as the Python client's
-/// `_source_to_fields` types them.
+/// `_source_to_fields` types them when `schema` uses default dynamic mapping,
+/// or with log-optimized keyword/date/integer typing under
+/// `DynamicMappingMode::Log` / `LogTextAndKeyword` (#704).
+#[cfg(test)]
 pub(crate) fn source_to_fields(source: &Map<String, Value>) -> Vec<Value> {
+    source_to_fields_for_schema(source, None)
+}
+
+fn field_type_from_name(name: &str) -> kosha_core::FieldType {
+    match name {
+        "Keyword" => kosha_core::FieldType::Keyword,
+        "Integer" => kosha_core::FieldType::Integer,
+        "Float" => kosha_core::FieldType::Float,
+        "Date" => kosha_core::FieldType::Date,
+        "Boolean" => kosha_core::FieldType::Boolean,
+        "Vector" => kosha_core::FieldType::Vector,
+        "GeoPoint" => kosha_core::FieldType::GeoPoint,
+        _ => kosha_core::FieldType::Text,
+    }
+}
+
+/// Convert an OpenSearch `_source` map directly into typed `kosha_core::Field`s
+/// without allocating intermediate `serde_json::Value` field objects or
+/// re-serializing JSON on `_bulk` writes (#701/#703).
+pub(crate) fn source_to_kosha_fields(
+    source: &Map<String, Value>,
+    schema: Option<&kosha_core::NamespaceSchema>,
+) -> Vec<kosha_core::Field> {
+    use kosha_core::{DynamicMappingMode, Field, FieldType};
+    let mode = schema.and_then(|s| s.dynamic_mapping).unwrap_or_default();
+    let has_declared = source.keys().any(|k| k.starts_with("__type__"));
     let mut out = Vec::with_capacity(source.len());
     for (name, value) in source {
         if name.starts_with("__type__") {
             continue;
         }
-        let declared = source
-            .get(&format!("__type__{name}"))
-            .and_then(Value::as_str);
+        let declared = if has_declared {
+            source
+                .get(&format!("__type__{name}"))
+                .and_then(Value::as_str)
+        } else {
+            None
+        };
+        let schema_type = schema.and_then(|s| schema_field_type(s, name));
         let (field_type, text) = match value {
             Value::Null => continue,
-            Value::String(s) => (
-                declared
-                    .filter(|t| matches!(*t, "Text" | "Keyword"))
-                    .unwrap_or("Text"),
-                s.clone(),
-            ),
-            Value::Bool(b) => ("Boolean", b.to_string()),
-            Value::Number(n) => ("Float", n.to_string()),
-            Value::Array(_) if is_vector(value) => ("Vector", value.to_string()),
+            Value::String(s) => {
+                let kind = declared
+                    .filter(|t| matches!(*t, "Text" | "Keyword" | "Date"))
+                    .or_else(|| {
+                        schema_type
+                            .filter(|t| matches!(*t, "Text" | "Keyword" | "Date" | "GeoPoint"))
+                    })
+                    .map(field_type_from_name)
+                    .unwrap_or_else(|| match mode {
+                        DynamicMappingMode::Default => FieldType::Text,
+                        DynamicMappingMode::Log => {
+                            if is_iso8601_timestamp(s) {
+                                FieldType::Date
+                            } else if s.chars().count() <= LOG_KEYWORD_MAX_CHARS {
+                                FieldType::Keyword
+                            } else {
+                                FieldType::Text
+                            }
+                        }
+                        DynamicMappingMode::LogTextAndKeyword => {
+                            if is_iso8601_timestamp(s) {
+                                FieldType::Date
+                            } else {
+                                FieldType::Text
+                            }
+                        }
+                    });
+                (kind, s.clone())
+            }
+            Value::Bool(b) => (FieldType::Boolean, b.to_string()),
+            Value::Number(n) => {
+                let kind = schema_type
+                    .filter(|t| matches!(*t, "Integer" | "Float"))
+                    .map(field_type_from_name)
+                    .unwrap_or_else(|| match mode {
+                        DynamicMappingMode::Default => FieldType::Float,
+                        DynamicMappingMode::Log | DynamicMappingMode::LogTextAndKeyword => {
+                            if n.is_i64() {
+                                FieldType::Integer
+                            } else {
+                                FieldType::Float
+                            }
+                        }
+                    });
+                (kind, n.to_string())
+            }
+            Value::Array(_) if is_vector(value) => (FieldType::Vector, value.to_string()),
             Value::Array(items) if is_token_bag(items) => (
                 if declared == Some("Keyword") {
-                    "Keyword"
+                    FieldType::Keyword
                 } else {
-                    "Vector"
+                    FieldType::Vector
                 },
                 value.to_string(),
             ),
-            Value::Array(_) | Value::Object(_) => ("Keyword", value.to_string()),
+            Value::Array(_) | Value::Object(_) => (FieldType::Keyword, value.to_string()),
         };
-        out.push(json!({"name": name, "field_type": field_type, "value": text}));
+        out.push(Field {
+            name: name.clone(),
+            field_type,
+            value: text,
+        });
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) fn source_to_fields_for_schema(
+    source: &Map<String, Value>,
+    schema: Option<&kosha_core::NamespaceSchema>,
+) -> Vec<Value> {
+    source_to_kosha_fields(source, schema)
+        .into_iter()
+        .map(|f| json!({"name": f.name, "field_type": f.field_type, "value": f.value}))
+        .collect()
 }
 
 /// A 20-character id, as OpenSearch generates for `POST {index}/_doc`.
@@ -175,51 +327,98 @@ fn conflict(id: &str) -> OsError {
     }
 }
 
-/// Write `docs` (`(id, _source)`) to `index`; per document, its
+/// Whether `_bulk` `index` skips pre-write existence lookups even for
+/// explicit client-supplied `_id`s (#703, `KOSHA_OPENSEARCH_BULK_FAST_INDEX`).
+/// Freshly auto-generated `_id`s always skip the lookup regardless.
+fn bulk_fast_index_enabled() -> bool {
+    matches!(
+        std::env::var("KOSHA_OPENSEARCH_BULK_FAST_INDEX")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "on" | "ON")
+    )
+}
+
+/// Write `docs` (`(id, generated_id, _source)`) to `index`; per document, its
 /// OpenSearch `result` (`created` / `updated`), or `None` for a `create`
 /// whose id exists.
 fn write_docs(
     index: &str,
-    docs: &[(String, &Map<String, Value>)],
+    docs: &[(String, bool, &Map<String, Value>)],
     create: bool,
     tenant: &str,
     state: &AppState,
 ) -> Result<Vec<Option<&'static str>>, OsError> {
-    let existing = if create {
+    let skip_lookup = create || bulk_fast_index_enabled();
+    let existing = if skip_lookup {
         HashMap::new()
     } else {
-        let ids: Vec<String> = docs.iter().map(|(id, _)| id.clone()).collect();
-        lookup(index, &ids, Some(&json!(false)), true, tenant, state).or_else(|e| {
-            match e.status {
+        // Freshly generated 120-bit ids are guaranteed new (#703): only look
+        // up client-supplied explicit ids so log-shipper `_bulk` requests
+        // never pay a strong-consistency search round trip per batch.
+        let explicit_ids: Vec<String> = docs
+            .iter()
+            .filter(|(_, generated, _)| !*generated)
+            .map(|(id, _, _)| id.clone())
+            .collect();
+        if explicit_ids.is_empty() {
+            HashMap::new()
+        } else {
+            lookup(
+                index,
+                &explicit_ids,
+                Some(&json!(false)),
+                true,
+                tenant,
+                state,
+            )
+            .or_else(|e| match e.status {
                 404 => Ok(HashMap::new()),
                 _ => Err(e),
-            }
-        })?
+            })?
+        }
     };
-    let documents: Vec<Value> = docs
+    let ns = kosha_core::NamespaceId(crate::tenant_namespace(tenant, index));
+    let schema = state
+        .indexer
+        .manifest_shared(&ns)
+        .and_then(|m| m.schema.clone());
+    let all_generated = !create && !docs.is_empty() && docs.iter().all(|(_, gen, _)| *gen);
+    let documents: Vec<kosha_core::Document> = docs
         .iter()
-        .map(|(id, source)| json!({"id": id, "fields": source_to_fields(source)}))
+        .map(|(id, _, source)| kosha_core::Document {
+            id: kosha_core::DocumentId(id.clone()),
+            fields: source_to_kosha_fields(source, schema.as_ref()),
+        })
         .collect();
-    let mut body = json!({"documents": documents});
-    if create {
-        body["condition"] = json!({"not_exists": true});
-    }
-    let response = native(&crate::handle_index_with_ns(
-        index,
-        tenant,
-        body.to_string().as_bytes(),
-        state,
-    ))?;
-    let skipped: HashSet<&str> = response["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| r["status"] == "skipped")
-        .filter_map(|r| r["id"].as_str())
+    let condition = create.then_some(kosha_core::WriteCondition {
+        field: None,
+        op: None,
+        reference: None,
+        not_exists: true,
+    });
+    let response =
+        crate::index_documents_direct(ns, documents, condition, false, all_generated, state)
+            .map_err(|raw_err| match native(&raw_err) {
+                Err(e) => e,
+                Ok(_) => OsError {
+                    status: 500,
+                    kind: "internal_error",
+                    reason: "indexing failed".into(),
+                },
+            })?;
+    let skipped: HashSet<&str> = response
+        .results
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.status == "skipped")
+        .map(|r| r.id.as_str())
         .collect();
     Ok(docs
         .iter()
-        .map(|(id, _)| match id.as_str() {
+        .map(|(id, _, _)| match id.as_str() {
             id if skipped.contains(id) => None,
             id if existing.contains_key(id) => Some("updated"),
             _ => Some("created"),
@@ -236,12 +435,15 @@ pub(crate) fn index_doc(
     tenant: &str,
     state: &AppState,
 ) -> Done {
-    let id = if id.is_empty() {
-        new_id()
-    } else {
-        id.to_string()
-    };
-    let written = write_docs(index, &[(id.clone(), source)], create, tenant, state)?;
+    let generated = id.is_empty();
+    let id = if generated { new_id() } else { id.to_string() };
+    let written = write_docs(
+        index,
+        &[(id.clone(), generated, source)],
+        create,
+        tenant,
+        state,
+    )?;
     let Some(result) = written[0] else {
         return Err(conflict(&id));
     };
@@ -577,6 +779,7 @@ struct Action {
     op: &'static str,
     index: String,
     id: String,
+    generated_id: bool,
     source: Map<String, Value>,
 }
 
@@ -607,16 +810,40 @@ fn parse_bulk(default_index: &str, body: &[u8]) -> Result<Vec<Action>, OsError> 
                 )))
             }
         };
+        // Tolerate benign log-shipper metadata keys (`_type: "_doc"`,
+        // `require_alias`, `op_type`, `version`, `version_type`, `_routing`,
+        // `dynamic_templates`) emitted by Fluent Bit, Vector and Logstash (#705).
+        // Still reject unsupported mutating options like `pipeline`.
         if let Some(key) = meta.keys().find(|k| {
             !matches!(
                 k.as_str(),
-                "_index" | "_id" | "retry_on_conflict" | "routing"
+                "_index"
+                    | "_id"
+                    | "_type"
+                    | "_routing"
+                    | "routing"
+                    | "retry_on_conflict"
+                    | "require_alias"
+                    | "op_type"
+                    | "version"
+                    | "version_type"
+                    | "dynamic_templates"
             )
         }) {
             return Err(bad_request(format!(
                 "unsupported by Kosha: [{key}] in a bulk {op} action; nothing was written"
             )));
         }
+        let op = if op == "index"
+            && meta
+                .get("op_type")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v == "create")
+        {
+            "create"
+        } else {
+            op
+        };
         let index = meta
             .get("_index")
             .and_then(Value::as_str)
@@ -646,6 +873,7 @@ fn parse_bulk(default_index: &str, body: &[u8]) -> Result<Vec<Action>, OsError> 
             op,
             index,
             id,
+            generated_id: false,
             source,
         });
     }
@@ -680,6 +908,7 @@ pub(crate) fn bulk(
     for a in &mut actions {
         if a.id.is_empty() {
             a.id = new_id();
+            a.generated_id = true;
         }
     }
     let mut items: Vec<Value> = Vec::with_capacity(actions.len());
@@ -704,13 +933,13 @@ pub(crate) fn bulk(
                     .iter()
                     .take_while(|b| b.op == a.op && b.index == a.index && ids.insert(&b.id))
                     .count();
-                let batch: Vec<(String, &Map<String, Value>)> = actions[i..i + run]
+                let batch: Vec<(String, bool, &Map<String, Value>)> = actions[i..i + run]
                     .iter()
-                    .map(|b| (b.id.clone(), &b.source))
+                    .map(|b| (b.id.clone(), b.generated_id, &b.source))
                     .collect();
                 match write_docs(&a.index, &batch, a.op == "create", tenant, state) {
                     Ok(written) => {
-                        for ((id, _), result) in batch.iter().zip(written) {
+                        for ((id, _, _), result) in batch.iter().zip(written) {
                             items.push(match result {
                                 Some(r) => {
                                     bulk_item(a.op, status_of(r), write_result(&a.index, id, r))
@@ -720,7 +949,7 @@ pub(crate) fn bulk(
                         }
                     }
                     Err(e) => {
-                        for (id, _) in &batch {
+                        for (id, _, _) in &batch {
                             items.push(bulk_error(a.op, &a.index, id, &e));
                         }
                     }
@@ -864,5 +1093,57 @@ mod tests {
         let (a, b) = (new_id(), new_id());
         assert_eq!(a.len(), 20);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn log_dynamic_mapping_types_keywords_dates_integers_and_respects_schema() {
+        let long_msg = "x".repeat(300);
+        let source = json!({
+            "@timestamp": "2026-12-01T12:34:56.789Z",
+            "service": "checkout",
+            "status": 503,
+            "latency_ms": 12.5,
+            "message": "short message overridden to text by schema",
+            "stacktrace": long_msg,
+            "ok": false,
+        });
+        let schema: kosha_core::NamespaceSchema = serde_json::from_value(json!({
+            "dynamic_mapping": "log",
+            "fields": {
+                "message": {"type": "FIELD_TYPE_TEXT"}
+            }
+        }))
+        .unwrap();
+        let fields = source_to_fields_for_schema(source.as_object().unwrap(), Some(&schema));
+        let types: BTreeMap<&str, &str> = fields
+            .iter()
+            .map(|f| {
+                (
+                    f["name"].as_str().unwrap(),
+                    f["field_type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(types["@timestamp"], "Date");
+        assert_eq!(types["service"], "Keyword");
+        assert_eq!(types["status"], "Integer");
+        assert_eq!(types["latency_ms"], "Float");
+        assert_eq!(types["message"], "Text");
+        assert_eq!(types["stacktrace"], "Text");
+        assert_eq!(types["ok"], "Boolean");
+
+        // Round-trip decode_field_value preserves Integer numbers and string keywords like "200".
+        assert_eq!(
+            kosha_opensearch::response::decode_field_value(&json!("503"), Some("Integer")),
+            json!(503)
+        );
+        assert_eq!(
+            kosha_opensearch::response::decode_field_value(&json!("200"), Some("Keyword")),
+            json!("200")
+        );
+        assert_eq!(
+            kosha_opensearch::response::decode_field_value(&json!(r#"["a","b"]"#), Some("Keyword")),
+            json!(["a", "b"])
+        );
     }
 }

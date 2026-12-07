@@ -198,6 +198,8 @@ mod tests {
                 .map(|(id, docs)| ManifestEntry {
                     segment_id: seg(id),
                     doc_count: *docs,
+                    time_bounds: None,
+                    inverted_prefix_index: false,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -257,6 +259,8 @@ mod tests {
         first.segments.push(ManifestEntry {
             segment_id: seg("m-1"),
             doc_count: 3,
+            time_bounds: None,
+            inverted_prefix_index: false,
         });
         let second = first.branch_from(&mid, 1);
         let leaf = ns("t/leaf");
@@ -303,6 +307,8 @@ mod tests {
         b.segments.push(ManifestEntry {
             segment_id: seg("b-1"),
             doc_count: 4,
+            time_bounds: None,
+            inverted_prefix_index: false,
         });
         let (own, _) = DeletionVector::encode(&HashSet::from([1])).unwrap();
         b.deletion_vectors.insert(seg("p-1"), own.clone());

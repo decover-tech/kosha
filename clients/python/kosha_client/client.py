@@ -2142,6 +2142,11 @@ class KoshaClient:
         client) for JSON-encoded lists that aren't Vector-worthy, so it
         decodes the same way as Vector.
         """
+        if field_type == "Integer":
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return value
         if field_type == "Float":
             try:
                 return float(value)
@@ -2149,11 +2154,18 @@ class KoshaClient:
                 return value
         if field_type == "Boolean":
             return value == "true"
-        if field_type in ("Vector", "Keyword"):
+        if field_type == "Vector":
             try:
                 return json.loads(value)
             except (TypeError, ValueError, json.JSONDecodeError):
                 return value
+        if field_type == "Keyword":
+            if isinstance(value, str) and value[:1] in ("[", "{"):
+                try:
+                    return json.loads(value)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    return value
+            return value
         return value
 
     @classmethod

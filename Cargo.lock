@@ -2488,6 +2488,7 @@ name = "kosha-opensearch"
 version = "0.7.0"
 dependencies = [
  "chrono",
+ "jiff",
  "regex",
  "serde_json",
 ]
@@ -2517,6 +2518,7 @@ dependencies = [
  "bytemuck",
  "cap",
  "crc32fast",
+ "half",
  "instant-distance",
  "kosha-core",
  "kosha-vector-spfresh",

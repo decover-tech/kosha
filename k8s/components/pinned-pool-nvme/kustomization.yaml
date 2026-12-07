@@ -1,0 +1,25 @@
+# Opt-in hot-NVMe overlay for `components/pinned-pool`.
+#
+# Composes on top of `../components/pinned-pool` to place `kosha-query-pinned`
+# on dedicated local-NVMe instance-store nodes (`kosha.dev/instance-store:
+# nvme-query`, separate from the ingest NVMe pool) with `/var/lib/kosha-cache`
+# hostPath storage, non-blocking background deep-warming of whole dictionaries
+# + posting shards + doc stores, and strict per-host anti-affinity so two
+# pinned pods never share a node's hostPath directory.
+#
+# Usage in an overlay's kustomization.yaml (list `pinned-pool` before this
+# component, and both before `internal-tls` if internal TLS is enabled):
+#
+#   components:
+#     - ../components/pinned-pool
+#     - ../components/pinned-pool-nvme
+#
+# Prerequisite: apply a dedicated Karpenter NodePool + EC2NodeClass with label
+# `kosha.dev/instance-store: nvme-query` and taint
+# `dedicated=kosha-query-nvme:NoSchedule` (see `karpenter-nodepool.example.yaml`
+# in this directory).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+patches:
+  - path: deployment-query-pinned-nvme-patch.yaml

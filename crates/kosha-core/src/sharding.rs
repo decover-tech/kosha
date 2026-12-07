@@ -149,6 +149,8 @@ pub fn merge_shard_manifests_for(
     struct SharedEntry {
         merged_id: SegmentId,
         doc_count: u32,
+        time_bounds: Option<[i64; 2]>,
+        inverted_prefix_index: bool,
         external_home: Option<NamespaceId>,
         footer: Option<Arc<crate::Footer>>,
         footer_crc32: Option<u32>,
@@ -239,6 +241,8 @@ pub fn merge_shard_manifests_for(
                         SharedEntry {
                             merged_id,
                             doc_count: entry.doc_count,
+                            time_bounds: entry.time_bounds,
+                            inverted_prefix_index: entry.inverted_prefix_index,
                             external_home,
                             footer: shard_footer,
                             footer_crc32: shard_crc,
@@ -257,6 +261,10 @@ pub fn merge_shard_manifests_for(
                     if existing.footer_crc32.is_none() {
                         existing.footer_crc32 = shard_crc;
                     }
+                    if existing.time_bounds.is_none() {
+                        existing.time_bounds = entry.time_bounds;
+                    }
+                    existing.inverted_prefix_index |= entry.inverted_prefix_index;
                     // Intersect tombstones: a doc is dead in the merged view
                     // iff it is dead in EVERY shard that lists this segment.
                     existing.tombstones = match (existing.tombstones.take(), shard_bm) {
@@ -279,6 +287,8 @@ pub fn merge_shard_manifests_for(
         merged.segments.push(ManifestEntry {
             segment_id: item.merged_id.clone(),
             doc_count: item.doc_count,
+            time_bounds: item.time_bounds,
+            inverted_prefix_index: item.inverted_prefix_index,
         });
         if let Some(home) = item.external_home {
             segment_homes.insert(item.merged_id.clone(), home);
@@ -404,6 +414,8 @@ mod tests {
         shard.segments = vec![ManifestEntry {
             segment_id: SegmentId("s".into()),
             doc_count: 3,
+            time_bounds: None,
+            inverted_prefix_index: false,
         }];
         shard
             .tombstones
@@ -435,6 +447,8 @@ mod tests {
                 segments: vec![ManifestEntry {
                     segment_id: shared_seg.clone(),
                     doc_count: 100,
+                    time_bounds: None,
+                    inverted_prefix_index: false,
                 }],
                 branch: Some(crate::branch::BranchInfo {
                     parent: root_ns.clone(),
@@ -476,6 +490,8 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: seg_s0.clone(),
                 doc_count: 10,
+                time_bounds: None,
+                inverted_prefix_index: false,
             }],
             ..Default::default()
         };
@@ -487,6 +503,8 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: seg_s0.clone(),
                 doc_count: 10,
+                time_bounds: None,
+                inverted_prefix_index: false,
             }],
             branch: Some(crate::branch::BranchInfo {
                 parent: shard0_ns.clone(),
@@ -537,6 +555,8 @@ mod tests {
                 segments: vec![ManifestEntry {
                     segment_id: seg.clone(),
                     doc_count: 12,
+                    time_bounds: None,
+                    inverted_prefix_index: false,
                 }],
                 branch: Some(crate::branch::BranchInfo {
                     parent: root_ns.clone(),
