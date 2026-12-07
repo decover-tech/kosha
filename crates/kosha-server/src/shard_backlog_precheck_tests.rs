@@ -301,7 +301,12 @@ fn indexed_total(state: &AppState) -> f64 {
 /// documents that were applied.
 #[test]
 fn bulk_items_report_their_own_shard_when_a_write_partly_applies() {
+    let store = Arc::new(kosha_control::usage::MemoryUsageStore::default());
     let lagging = Lagging::new(|state| {
+        state.usage = Some(usage::UsageMeter::new(
+            store.clone(),
+            usage::UsageConfig::under(&state.data_dir),
+        ));
         state.shard_forward = shard_forward::ShardForwarder::enabled_for_test();
         state.writer_leases = writer_lease::WriterLeases::new(
             false,
@@ -311,7 +316,19 @@ fn bulk_items_report_their_own_shard_when_a_write_partly_applies() {
     });
     let (state, root) = (Arc::clone(&lagging.state), lagging.root.clone());
     assert!(!shard_forward::surely_local(&state, &lagging.hot));
+    let written = || {
+        state.usage.as_ref().unwrap().flush().unwrap();
+        kosha_control::usage::usage_summary(&*store, Some("dev"), 0, u64::MAX)
+            .unwrap()
+            .iter()
+            .fold((0, 0), |(b, d), u| {
+                (b + u.bytes_written, d + u.documents_written)
+            })
+    };
+    // Every batch id has the same length: one document's metered bytes.
+    let doc_bytes = usage::documents_logical_bytes(&[doc("x000000000", "payload")]);
     let ids = batch_ids("b");
+    let metered = written();
     let body: String = ids
         .iter()
         .map(|id| format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{{\"text\":\"payload\"}}\n"))
@@ -345,6 +362,13 @@ fn bulk_items_report_their_own_shard_when_a_write_partly_applies() {
     }
     want[HOT as usize] = 0;
     assert_eq!(landed(&state, &root, &ids), want);
+    // Only the applied documents are metered, bytes included.
+    let applied = (ids.len() - on_hot(&ids)) as u64;
+    let after = written();
+    assert_eq!(
+        (after.0 - metered.0, after.1 - metered.1),
+        (applied * doc_bytes, applied)
+    );
 
     // `create` runs (a `not_exists` conditional write) the same, and an
     // item whose document exists is the usual 409.
@@ -387,7 +411,13 @@ fn bulk_items_report_their_own_shard_when_a_write_partly_applies() {
     // applied documents counted.
     let ids = batch_ids("n");
     let before = indexed_total(&state);
-    let batch = ids.iter().map(|id| doc(id, "payload")).collect();
+    let metered = written();
+    let batch: Vec<Document> = ids.iter().map(|id| doc(id, "payload")).collect();
+    let applied_docs: Vec<&Document> = batch
+        .iter()
+        .filter(|d| shard_for_document(&d.id.0, SHARDS) != HOT)
+        .collect();
+    let applied_bytes = usage::documents_logical_bytes(applied_docs.iter().copied());
     let refused = index_documents_direct(root.clone(), batch, None, false, false, &state)
         .expect_err("the lagging shard refuses its part");
     let (status, _) = status_and_body(&refused);
@@ -395,6 +425,11 @@ fn bulk_items_report_their_own_shard_when_a_write_partly_applies() {
     let applied = ids.len() - on_hot(&ids);
     assert_eq!(landed(&state, &root, &ids).iter().sum::<usize>(), applied);
     assert_eq!(indexed_total(&state) - before, applied as f64);
+    let after = written();
+    assert_eq!(
+        (after.0 - metered.0, after.1 - metered.1),
+        (applied_bytes, applied as u64)
+    );
     drop(lagging.catch_up());
 }
 
@@ -420,4 +455,30 @@ fn the_backlog_pre_check_does_not_start_the_lag_clock() {
         Some(Duration::ZERO),
         "a pre-check recorded the gap"
     );
+}
+
+/// The pre-check takes the shard's write path in main's order: a shard this
+/// pod may not write is answered as such (not 429), before anything is
+/// written, and no publication is queued for it.
+#[test]
+fn a_lagging_shard_this_pod_may_not_write_is_answered_as_such() {
+    let lagging = Lagging::new(|_| {});
+    let (state, root) = (Arc::clone(&lagging.state), lagging.root.clone());
+    state.writer_leases.release(&lagging.hot, &state.controller);
+    state
+        .controller
+        .lock()
+        .unwrap()
+        .acquire_writer_lease(&lagging.hot, "other-ingest-pod", Duration::from_secs(30))
+        .unwrap()
+        .expect("another holder takes the lagging shard's lease");
+    assert!(shard_forward::surely_local(&state, &lagging.hot));
+    let ids = batch_ids("f");
+    let batch = ids.iter().map(|id| doc(id, "payload")).collect();
+    let refused = index_documents_direct(root.clone(), batch, None, false, false, &state)
+        .expect_err("this pod may not write the lagging shard");
+    let (status, body) = status_and_body(&refused);
+    assert_ne!(status, 429, "{refused}");
+    assert_ne!(body["details"]["reason"], "publication_backlog", "{body}");
+    assert_eq!(landed(&state, &root, &ids), vec![0; SHARDS as usize]);
 }

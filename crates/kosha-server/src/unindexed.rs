@@ -979,7 +979,8 @@ impl AppState {
 
     /// Whether [`Self::unindexed_backpressure`] would refuse a write to
     /// `namespace` now, without what refusing does: no gap age recorded, no
-    /// publication queued, no refusal logged. A sharded write asks it of
+    /// publication queued, no refusal logged (only the unsynced-segment
+    /// count is memoized, as the real check does). A sharded write asks it of
     /// every shard it touches before any shard applies its part.
     pub fn write_backlogged(&self, namespace: &NamespaceId) -> bool {
         let (docs, bytes) = self.indexer.unindexed_usage(namespace);

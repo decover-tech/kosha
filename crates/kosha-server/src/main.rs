@@ -12998,9 +12998,12 @@ fn write_to_shards(
 /// unindexed or publication backlog bound. Each shard's own check
 /// ([`index_into_with`]) refuses only its own part, after the other shards
 /// applied theirs, and the 429 then said "not applied" for a write that
-/// mostly was. The real check runs on the backlogged shard, so it is queued
-/// for publication and the refusal logged as before. A shard another pod
-/// owns is left to its owner's check: asking it would cost a round trip.
+/// mostly was. A backlogged shard then takes its write path in the same
+/// order as [`index_into_with`]: [`AppState::ensure_writable`] first (a pod
+/// that may not write the shard answers that, not 429, and queues no
+/// publication for it), then the real check, which queues the shard for
+/// publication and logs the refusal as before. A shard another pod owns is
+/// left to its owner's check: asking it would cost a round trip.
 pub(crate) fn sharded_write_backpressure<'a>(
     state: &AppState,
     shards: impl IntoIterator<Item = &'a NamespaceId>,
@@ -13012,7 +13015,10 @@ pub(crate) fn sharded_write_backpressure<'a>(
     shards
         .into_iter()
         .filter(|shard| shard_forward::surely_local(state, shard) && state.write_backlogged(shard))
-        .find_map(|shard| state.unindexed_backpressure(shard))
+        .find_map(|shard| match state.ensure_writable(shard) {
+            Err(response) => Some(response),
+            Ok(_writable) => state.unindexed_backpressure(shard),
+        })
 }
 
 /// One shard's part of a sharded write that it applied: documents written
