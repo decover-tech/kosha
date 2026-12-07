@@ -330,6 +330,11 @@ fn index_one_namespace(
         .map_or(0, |m| m.wal_checkpoint);
 
     let (_max_lsn, records) = reader.read_namespace_tail(ns, after)?;
+    #[cfg(test)]
+    let records = match *state.wal_tail_cap.lock().unwrap() {
+        Some(cap) => records.into_iter().take(cap).collect(),
+        None => records,
+    };
     if records.is_empty() {
         // Records applied by a pass whose commit failed: the tail past the
         // local checkpoint is empty, but they still need publishing.

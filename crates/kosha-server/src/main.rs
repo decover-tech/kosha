@@ -246,6 +246,10 @@ struct AppState {
     /// Aggregated WARN for WAL-indexer failures: a namespace whose tail
     /// cannot be indexed (e.g. a malformed record) fails again every poll.
     wal_index_failures: publish_lag::ThrottledWarn,
+    /// Tests: the most records one WAL-indexer pass applies (a pass that
+    /// reads only part of the tail).
+    #[cfg(test)]
+    wal_tail_cap: Mutex<Option<usize>>,
     /// Poll interval for the `indexer` WAL consumer (`KOSHA_INDEXER_WAL_POLL_MS`).
     indexer_wal_poll: Duration,
     namespace_centroids_enabled: bool,
@@ -3038,6 +3042,8 @@ impl AppState {
             wal_index_failures: publish_lag::ThrottledWarn::new(
                 "WAL indexer failure(s) (WAL scans or namespaces that could not be indexed)",
             ),
+            #[cfg(test)]
+            wal_tail_cap: Mutex::new(None),
             indexer_wal_poll,
             namespace_centroids_enabled: kosha_segment::namespace_centroids::enabled(),
             // `None` when `KOSHA_ADMIN_BOOTSTRAP_KEY` switches it off (#346).
@@ -3721,7 +3727,11 @@ impl AppState {
                 ns.0
             );
         }
-        self.indexer.forget_namespace(ns);
+        if self.role == role::Role::Indexer {
+            self.indexer.forget_indexed_namespace(ns);
+        } else {
+            self.indexer.forget_namespace(ns);
+        }
         self.forget_namespace_caches(ns);
         match self.hydrated_remote_manifest(ns) {
             Ok(Some(remote)) => {
@@ -3781,7 +3791,7 @@ impl AppState {
                 );
             }
             if local.is_some() {
-                self.indexer.forget_namespace(ns);
+                self.indexer.forget_indexed_namespace(ns);
                 self.forget_namespace_caches(ns);
             }
             return Ok(());
@@ -3808,7 +3818,7 @@ impl AppState {
                  state and following the committed manifest",
                 ns.0, remote.version
             );
-            self.indexer.forget_namespace(ns);
+            self.indexer.forget_indexed_namespace(ns);
             self.forget_namespace_caches(ns);
         } else if local.is_some_and(|v| v >= remote.version) {
             return Ok(());

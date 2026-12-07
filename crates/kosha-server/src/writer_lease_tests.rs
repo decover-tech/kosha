@@ -2962,3 +2962,186 @@ fn an_unwinding_wal_indexer_releases_its_leases() {
     drop(wal_indexer::ReleaseOnPanic(&a));
     assert!(b.writer_leases.token(&other, &b.controller).is_err());
 }
+
+/// Live documents of a committed manifest: segment documents less inline
+/// tombstones and deletion vectors.
+#[cfg(feature = "s3")]
+fn live_after_deletes(manifest: &kosha_core::Manifest) -> u64 {
+    u64::from(live_docs(manifest))
+        - manifest
+            .deletion_vectors
+            .values()
+            .map(|v| v.count)
+            .sum::<u64>()
+}
+
+/// One WAL record per id.
+#[cfg(feature = "s3")]
+fn write_each(ingest: &AppState, ids: &[&str]) {
+    for id in ids {
+        assert_eq!(status(&write(ingest, &[id])), 200);
+    }
+    ingest.indexer.sync_wal_frontier().unwrap();
+}
+
+/// A pass after a drop and reload that reads only part of the tail must
+/// checkpoint only what it applied. The namespace's WAL sequence still
+/// stood at the records applied before the drop; recorded as the
+/// checkpoint, it skipped the rest for good. Here A commits `a`, its pass
+/// over the next four records is fenced at the commit (state dropped,
+/// committed manifest reloaded), the other holder releases without
+/// committing, and A indexes again two records per pass.
+#[cfg(feature = "s3")]
+#[test]
+fn a_partial_pass_after_a_fence_skips_no_records() {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), "ingest-0").unwrap(),
+    );
+    let s3 = FakeS3::start(temp_dir("takeover-capped-fence"));
+    let ttl = Duration::from_secs(30);
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let ingest = s3.attach(ingest);
+    let (a, store_a) = wal_state(&shared, role::Role::Indexer, None, Some(wal), ttl);
+    let a = s3.attach(a);
+    write_each(&ingest, &["a"]);
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 0, "{report:?}");
+    write_each(&ingest, &["b", "c", "a", "d"]);
+    *store_a.takeover_before_next_cas.lock().unwrap() =
+        Some((a.writer_leases.holder().to_owned(), "other".to_owned()));
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.fenced, 1, "{report:?}");
+    {
+        let mut controller = shared.lock().unwrap();
+        let token = controller.writer_lease_token(&ns()).unwrap();
+        controller.release_writer_lease(&ns(), "other", token);
+    }
+    *a.wal_tail_cap.lock().unwrap() = Some(2);
+    for _ in 0..3 {
+        let report = wal_indexer::run_wal_indexer_tick(&a);
+        assert_eq!(report.errors, 0, "{report:?}");
+    }
+    let manifest = committed(&shared);
+    assert_eq!(
+        committed_docs(&shared),
+        5,
+        "every written document indexed once"
+    );
+    assert_eq!(live_after_deletes(&manifest), 4, "live documents");
+}
+
+/// The overlap drop, then a pass that reads only part of the tail: A
+/// applies six records and its commit fails; B, reading an older copy of
+/// the stream (the first three), commits through the third; A drops its
+/// state on the overlap, reloads at the third and indexes the rest two
+/// records per pass. None may be skipped.
+#[cfg(feature = "s3")]
+#[test]
+fn a_partial_pass_after_an_overlap_drop_skips_no_records() {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+    use kosha_write::object_wal::WalObjectBackend;
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0")
+            .unwrap(),
+    );
+    let s3 = FakeS3::start(temp_dir("takeover-capped-overlap"));
+    let ttl = Duration::from_secs(30);
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let ingest = s3.attach(ingest);
+    write_each(&ingest, &["a", "b", "c"]);
+    let old = kosha_write::object_wal::MemoryObjectBackend::new();
+    for key in backend.list("").unwrap() {
+        old.put(&key, &backend.get(&key).unwrap().unwrap()).unwrap();
+    }
+    write_each(&ingest, &["a", "d", "e"]);
+    let (a, store_a) = wal_state(&shared, role::Role::Indexer, None, Some(wal), ttl);
+    let a = s3.attach(a);
+    store_a
+        .fail_next_cas
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 1, "{report:?}");
+    let old_wal: Arc<dyn kosha_write::wal::WalStore> =
+        Arc::new(kosha_write::object_wal::ObjectWalStore::new(Arc::new(old), "ingest-0").unwrap());
+    let (b, _) = wal_state(&shared, role::Role::Indexer, None, Some(old_wal), ttl);
+    let b = s3.attach(b);
+    let report = wal_indexer::run_wal_indexer_tick(&b);
+    assert_eq!(report.errors, 0, "{report:?}");
+    assert_eq!(committed_docs(&shared), 3);
+    drop(b);
+    *a.wal_tail_cap.lock().unwrap() = Some(2);
+    for _ in 0..3 {
+        let report = wal_indexer::run_wal_indexer_tick(&a);
+        assert_eq!(report.errors, 0, "{report:?}");
+    }
+    let manifest = committed(&shared);
+    assert_eq!(
+        committed_docs(&shared),
+        6,
+        "every written document indexed once"
+    );
+    assert_eq!(live_after_deletes(&manifest), 5, "live documents");
+}
+
+/// The ingest pod as the other writer: A's commit fails, then the ingest
+/// takes the namespace to delete `a` and commits. A's unpublished copy of
+/// `a` must not be published over that delete.
+#[cfg(feature = "s3")]
+#[test]
+fn a_delete_by_the_ingest_after_a_failed_indexer_commit_stays_deleted() {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), "ingest-0").unwrap(),
+    );
+    let s3 = FakeS3::start(temp_dir("takeover-ingest-delete"));
+    let ttl = Duration::from_secs(30);
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let ingest = s3.attach(ingest);
+    let (a, store_a) = wal_state(&shared, role::Role::Indexer, None, Some(wal), ttl);
+    let a = s3.attach(a);
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
+    store_a
+        .fail_next_cas
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 1, "{report:?}");
+    let deleted = delete_id(&ingest, "a");
+    assert_eq!(status(&deleted), 200, "{deleted}");
+    ingest.indexer.sync_wal_frontier().unwrap();
+    for _ in 0..3 {
+        let report = wal_indexer::run_wal_indexer_tick(&a);
+        assert_eq!(report.errors, 0, "{report:?}");
+    }
+    let manifest = committed(&shared);
+    assert_eq!(live_after_deletes(&manifest), 1, "only `b` is live");
+    assert_eq!(
+        a.indexer.published_version(&ns()),
+        a.indexer.manifest_version(&ns())
+    );
+}
