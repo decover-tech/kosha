@@ -80,7 +80,7 @@ fn commit_by_indexer(
         .into_iter()
         .filter(|(_, record)| &record.namespace == ns)
         .collect();
-    assert!(indexer.index_wal_records(ns, origin, &records).unwrap());
+    assert!(indexer.index_wal_records(ns, origin, records).unwrap());
     let committed = publish(indexer, ns);
     copy_tree(&indexer_dir.join(&ns.0), &ingest_dir.join(&ns.0));
     committed
