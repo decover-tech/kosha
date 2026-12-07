@@ -726,6 +726,51 @@ cloud accounts. See the decision record for how they stay possible.
    `deployment/kosha-query` (query) in namespace `kosha`, waiting on each in
    turn — a failed rollout on either one fails the deploy.
 
+### Sized posting shards (`KOSHA_POSTING_SHARD_LAYOUT`)
+
+`KOSHA_POSTING_SHARD_LAYOUT=sized` (#849) makes a small segment write one or a
+few posting shards instead of 256 (a 1,000-document flush: ~10 objects instead
+of ~265). It is set only on the segment **writers**: `deployment/kosha`
+(ingest, WAL flush) and `deployment/kosha-indexer` (compaction). Query pods
+never write a segment and read both layouts, so they need no setting.
+
+| Overlay | State | Why |
+|---------|-------|-----|
+| `stage` | **on** (`stage/deployment-writers-posting-layout-patch.yaml`) | Every pod runs `:main`, which has the sized reader (#849, merge `1f725d0c`). |
+| `prod`, `4pc` (built on `prod`), `saas` | off | Deployed from `v*` tags, and no tag contains #849 yet: v0.6.1 predates it, and v0.6.2/v0.6.3 are hotfixes cut from a branch without it. Those readers reject sized segments. |
+| `ingest-worker` | n/a | Writes through the Kosha HTTP API; it never builds a segment. |
+
+**It is a one-way door for the reader.** A pod running a release without
+#849 fails every search that reads a sized segment (`503 hydration_failed`,
+logged as `unsupported shard count`). Setting `fixed` again stops new sized
+segments but does not rewrite existing ones (compaction may never merge a
+namespace's lone or small segments), so roll back the setting, never the
+reader. Before deploying any image older than #849 to a cluster that ever ran
+`sized`, run the check against that cluster's segment bucket and prefix (the
+`KOSHA_S3_BUCKET` / `KOSHA_S3_PREFIX` the deploy job writes into
+`kosha-config`):
+
+```bash
+python3 scripts/sized_posting_segments.py --bucket <segment-bucket> --prefix <prefix>
+# exits 0 and prints "0 sized segments of N footers ..." only when it is safe
+```
+
+Enabling it in `prod` / `saas` / `4pc` is a separate change, in this order:
+
+1. Every Kosha pod of that cell (`kosha-query`, `kosha`, `kosha-indexer`,
+   and `kosha-query-pinned` where the pinned pool is used) runs a release
+   that contains #849, i.e. the first `v*` tag cut from `main` at or after
+   `1f725d0c` (v0.7.0 per `CHANGELOG.md`; no such tag exists on 2026-12-05).
+   Check with
+   `kubectl -n <ns> get deploy -o custom-columns=NAME:.metadata.name,IMAGE:.spec.template.spec.containers[0].image`.
+2. No further hotfix will be cut from a pre-#849 branch for that cell. A
+   hotfix tag deploys its own (older) reader to every pod; once sized
+   segments exist that release fails searches.
+3. Only then add the writer patch to the overlay, in a later release than
+   the one in step 1. Shipping the flag in the same release as the reader
+   does not work: the deploy restarts the writers before every query pod has
+   rolled, so old query pods would meet new sized segments mid-rollout.
+
 ### Required GitHub Environment secrets
 
 | Secret | Purpose |
