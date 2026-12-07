@@ -802,7 +802,7 @@
       "category": "query",
       "construct": "query_string, simple_query_string",
       "outcome": "rejected",
-      "note": "Rewrite as match / bool clauses.",
+      "note": "Refused by kosha-client (rewrite as match / bool clauses); supported directly on the server's /opensearch routes.",
       "rejected_by": "client",
       "verified": "client",
       "es_body": {
@@ -1590,7 +1590,7 @@
       "category": "aggregation",
       "construct": "bucket sub-aggregations (terms under terms, ...)",
       "outcome": "rejected",
-      "note": "Refused rather than ignored; the caller would read buckets that are not there.",
+      "note": "Refused by kosha-client rather than ignored; nested bucket sub-aggregations are supported directly on the server's /opensearch routes.",
       "rejected_by": "client",
       "verified": "client",
       "es_body": {
@@ -1913,7 +1913,7 @@
     {
       "id": "aggregation.unsupported",
       "category": "aggregation",
-      "construct": "stats, filter(s), range, significant_terms, ...",
+      "construct": "range, significant_terms, ...",
       "outcome": "rejected",
       "note": "Any other aggregation type is refused by name.",
       "rejected_by": "client",
@@ -1933,8 +1933,8 @@
         },
         "aggs": {
           "s": {
-            "stats": {
-              "field": "amount"
+            "significant_terms": {
+              "field": "status"
             }
           }
         }

@@ -21,9 +21,9 @@ pub(crate) fn run_reassign(
     old_centroids: &[Vec<f32>],
     touched: &[PostingId],
     depth: usize,
-) {
+) -> HashSet<PostingId> {
     if !index.config.enable_reassign {
-        return;
+        return HashSet::new();
     }
 
     let active_count = index.active_posting_count();
@@ -49,7 +49,10 @@ pub(crate) fn run_reassign(
     scope.extend(neighbors.iter().copied());
 
     // --- Gather candidates (read-only pass over the pre-move state) ---
-    let mut candidates: Vec<(PostingId, u32)> = Vec::new();
+    // Store `(posting_id, entry_idx, entry_id)`: the re-verify loop below only
+    // tombstones entries in place and appends to destinations, so `entry_idx`
+    // stays stable and avoids an O(N) scan per candidate.
+    let mut candidates: Vec<(PostingId, usize, u32)> = Vec::new();
 
     // Condition 1 (Eq. 1): members of a touched posting whose *old* centroid
     // is no worse than the new one they just landed under — a nearby
@@ -57,9 +60,14 @@ pub(crate) fn run_reassign(
     for &pid in touched {
         let posting = index.postings[pid].as_ref().unwrap();
         let cutoff = reassign_cutoff(index, pid, &scope);
-        for e in posting.live_entries() {
+        for (entry_idx, e) in posting.entries.iter().enumerate() {
+            if e.deleted {
+                continue;
+            }
             let d_self = cosine_distance(&posting.centroid, &e.vector);
-            if d_self < cutoff && dot(&e.vector, &e.vector).is_normal() {
+            // Cosine distance is >= 0, so a member already at 0.0 from its own
+            // centroid can never strictly improve (`d < best_dist`) below.
+            if d_self <= 0.0 || (d_self < cutoff && dot(&e.vector, &e.vector).is_normal()) {
                 continue;
             }
             let d_old = old_centroids
@@ -67,58 +75,58 @@ pub(crate) fn run_reassign(
                 .map(|c| cosine_distance(c, &e.vector))
                 .fold(f32::INFINITY, f32::min);
             if d_old <= d_self {
-                candidates.push((pid, e.id));
+                candidates.push((pid, entry_idx, e.id));
             }
         }
     }
 
     // Condition 2 (Eq. 2): members of a neighboring, untouched posting for
-    // whom a new/touched centroid is now closer than their own posting's.
+    // whom a new/touched centroid is now strictly closer than their own.
     for &pid in &neighbors {
         let posting = index.postings[pid].as_ref().unwrap();
         // If no touched centroid can win, Condition 2 cannot nominate
         // this entry, regardless of the other neighbours in the scope.
         let cutoff = reassign_cutoff(index, pid, touched);
-        for e in posting.live_entries() {
+        for (entry_idx, e) in posting.entries.iter().enumerate() {
+            if e.deleted {
+                continue;
+            }
             let d_self = cosine_distance(&posting.centroid, &e.vector);
-            if d_self < cutoff && dot(&e.vector, &e.vector).is_normal() {
+            if d_self <= 0.0 || (d_self < cutoff && dot(&e.vector, &e.vector).is_normal()) {
                 continue;
             }
             let d_touched = touched_centroids
                 .iter()
                 .map(|c| cosine_distance(c, &e.vector))
                 .fold(f32::INFINITY, f32::min);
-            if d_touched <= d_self {
-                candidates.push((pid, e.id));
+            if d_touched < d_self {
+                candidates.push((pid, entry_idx, e.id));
             }
         }
     }
 
     // --- Re-verify + move ---
     let mut grown: HashSet<PostingId> = HashSet::new();
-    for (cur_pid, entry_id) in candidates {
+    for (cur_pid, entry_idx, entry_id) in candidates {
         let Some(posting) = index.postings[cur_pid].as_ref() else {
             continue;
         };
-        // Look up by id, not by a stashed index/reference: an earlier
-        // iteration of this very loop may have mutated cur_pid's entries.
         let Some(entry) = posting
             .entries
-            .iter()
-            .find(|e| e.id == entry_id && !e.deleted)
+            .get(entry_idx)
+            .filter(|e| e.id == entry_id && !e.deleted)
         else {
             continue; // already moved (or a duplicate candidate) — no-op
         };
-        let vector = entry.vector.clone();
 
         let mut best_pid = cur_pid;
-        let mut best_dist = cosine_distance(&posting.centroid, &vector);
+        let mut best_dist = cosine_distance(&posting.centroid, &entry.vector);
         for &pid in &scope {
             if pid == cur_pid {
                 continue;
             }
             if let Some(p) = index.postings[pid].as_ref() {
-                let d = cosine_distance(&p.centroid, &vector);
+                let d = cosine_distance(&p.centroid, &entry.vector);
                 if d < best_dist {
                     best_dist = d;
                     best_pid = pid;
@@ -140,11 +148,12 @@ pub(crate) fn run_reassign(
                     continue;
                 }
             }
+            let vector = entry.vector.clone();
             if let Some(p) = index.postings[cur_pid].as_mut() {
                 if let Some(e) = p
                     .entries
-                    .iter_mut()
-                    .find(|e| e.id == entry_id && !e.deleted)
+                    .get_mut(entry_idx)
+                    .filter(|e| e.id == entry_id && !e.deleted)
                 {
                     e.deleted = true;
                     e.version = e.version.wrapping_add(1);
@@ -177,9 +186,9 @@ pub(crate) fn run_reassign(
         // would otherwise differ between runs on identical input. Sort for
         // the same-seed-same-index determinism `ClusterIndexConfig::seed`
         // promises.
-        let mut grown: Vec<PostingId> = grown.into_iter().collect();
-        grown.sort_unstable();
-        for pid in grown {
+        let mut sorted: Vec<PostingId> = grown.iter().copied().collect();
+        sorted.sort_unstable();
+        for pid in sorted {
             let oversized = index.postings[pid]
                 .as_ref()
                 .map(|p| p.live_count() > index.config.max_posting_size)
@@ -189,6 +198,7 @@ pub(crate) fn run_reassign(
             }
         }
     }
+    grown
 }
 
 fn reassign_cutoff(index: &ClusterIndex, pid: PostingId, others: &[PostingId]) -> f32 {

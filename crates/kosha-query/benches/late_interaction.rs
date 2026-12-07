@@ -158,6 +158,8 @@ fn main() {
         entries.push(ManifestEntry {
             segment_id: seg_id,
             doc_count: docs as u32,
+            time_bounds: None,
+            inverted_prefix_index: false,
         });
     }
     let write = t_write.elapsed();

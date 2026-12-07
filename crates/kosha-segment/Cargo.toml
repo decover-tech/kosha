@@ -23,6 +23,10 @@ rust-stemmers = "1"
 rayon = { workspace = true }
 # Safe casts between the posting read buffer's bytes and its f32s (#435).
 bytemuck = "1"
+# IEEE binary16 posting entries (`KOSHA_VECTOR_QUANTIZATION=f16`): exact
+# round-to-nearest-even encode, slice widening with the CPU's f16
+# instructions where present (runtime-detected with `std`).
+half = { version = "2.7", features = ["std"] }
 
 [dev-dependencies]
 # `stats` feature for `total_allocated()` (bytes ever requested, including

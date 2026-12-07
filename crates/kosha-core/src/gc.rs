@@ -671,6 +671,8 @@ mod tests {
                 .map(|s| ManifestEntry {
                     segment_id: SegmentId(s.to_string()),
                     doc_count: 10,
+                    time_bounds: None,
+                    inverted_prefix_index: false,
                 })
                 .collect(),
             segment_footers: Default::default(),
@@ -896,6 +898,8 @@ mod tests {
             segments: vec![ManifestEntry {
                 segment_id: seg.clone(),
                 doc_count: 10,
+                time_bounds: None,
+                inverted_prefix_index: false,
             }],
             branch: Some(crate::branch::BranchInfo {
                 parent: root_ns.clone(),

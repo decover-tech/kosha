@@ -366,6 +366,8 @@ mod pg {
                         .map(|e| kosha_core::ManifestEntry {
                             segment_id: kosha_core::SegmentId(e.segment_id),
                             doc_count: e.doc_count,
+                            time_bounds: None,
+                            inverted_prefix_index: false,
                         })
                         .collect();
                 }
@@ -738,6 +740,8 @@ mod tests {
             manifest.segments.push(ManifestEntry {
                 segment_id: SegmentId((*segment).into()),
                 doc_count: *doc_count,
+                time_bounds: None,
+                inverted_prefix_index: false,
             });
         }
         manifest

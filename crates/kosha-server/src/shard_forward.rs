@@ -583,6 +583,7 @@ pub(crate) fn handle_internal_shard_write(
             let mode = WriteMode {
                 skip_backpressure,
                 replay_safe,
+                append_only: false,
             };
             let run_local_write = |docs: Vec<Document>| -> Result<usize, WriteFailure> {
                 if replace {

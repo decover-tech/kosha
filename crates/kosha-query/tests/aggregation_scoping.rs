@@ -132,6 +132,8 @@ fn build(
         manifest.segments.push(ManifestEntry {
             segment_id: id,
             doc_count: footer.doc_count,
+            time_bounds: None,
+            inverted_prefix_index: false,
         });
         manifest.remember_segment_footer(footer);
     }

@@ -730,11 +730,9 @@ impl SpanIndex {
             return Some(bytes.to_vec());
         }
         let (s, e) = covering_in(&self.on_disk, start, end)?;
-        let mut file = fs::File::open(self.dir.join(span_file_name(s, e))).ok()?;
-        file.seek(SeekFrom::Start(start - s)).ok()?;
+        let file = fs::File::open(self.dir.join(span_file_name(s, e))).ok()?;
         let mut buf = vec![0u8; (end - start) as usize];
-        file.read_exact(&mut buf).ok()?;
-        Some(buf)
+        read_exact_at(&file, &mut buf, start - s).then_some(buf)
     }
 
     /// [`Self::read`] for many ranges, in order, without re-listing the
@@ -760,11 +758,9 @@ impl SpanIndex {
                         .ok()
                         .map(|f| (span, f));
                 }
-                let (_, file) = open.as_mut()?;
-                file.seek(SeekFrom::Start(start - span.0)).ok()?;
+                let (_, file) = open.as_ref()?;
                 let mut buf = vec![0u8; (end - start) as usize];
-                file.read_exact(&mut buf).ok()?;
-                Some(buf)
+                read_exact_at(file, &mut buf, start - span.0).then_some(buf)
             })
             .collect()
     }
@@ -871,12 +867,12 @@ pub fn read_local_range_reusing(
 /// Fill `buf` from `file` at `offset`, without moving a shared cursor.
 /// `false` when the file is shorter than that (or the read fails).
 #[cfg(unix)]
-fn read_exact_at(file: &fs::File, buf: &mut [u8], offset: u64) -> bool {
+pub(crate) fn read_exact_at(file: &fs::File, buf: &mut [u8], offset: u64) -> bool {
     std::os::unix::fs::FileExt::read_exact_at(file, buf, offset).is_ok()
 }
 
 #[cfg(not(unix))]
-fn read_exact_at(mut file: &fs::File, buf: &mut [u8], offset: u64) -> bool {
+pub(crate) fn read_exact_at(mut file: &fs::File, buf: &mut [u8], offset: u64) -> bool {
     file.seek(SeekFrom::Start(offset)).is_ok() && file.read_exact(buf).is_ok()
 }
 

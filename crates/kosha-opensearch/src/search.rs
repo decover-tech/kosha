@@ -4,27 +4,60 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::query::{plan_or_tree, rank_clauses, resolve_text, to_filter};
+use crate::query::{plan_or_tree, rank_clauses, resolve_text, to_filter, tree_filter};
 use crate::scoring::knn;
-use crate::util::{as_list, obj, py_int, repr, scalar, unknown_keys, unsupported, Res};
+use crate::util::{as_list, obj, py_float, py_int, repr, scalar, unknown_keys, unsupported, Res};
 
-const BUCKET_AGG_TYPES: &[&str] = &["terms", "composite", "histogram", "date_histogram"];
-const METRIC_AGG_TYPES: &[&str] = &["min", "max", "sum", "avg", "value_count", "percentiles"];
+const BUCKET_AGG_TYPES: &[&str] = &[
+    "terms",
+    "composite",
+    "histogram",
+    "date_histogram",
+    "filters",
+];
+const METRIC_AGG_TYPES: &[&str] = &[
+    "min",
+    "max",
+    "sum",
+    "avg",
+    "value_count",
+    "percentiles",
+    "stats",
+    "extended_stats",
+];
 const OTHER_AGG_TYPES: &[&str] = &["cardinality", "top_hits", "nested", "reverse_nested"];
 const SUB_AGG_EXTRA: &[&str] = &["cardinality", "top_hits", "reverse_nested"];
+/// Maximum nested bucket aggregation depth (matches `kosha-core`).
+const MAX_AGG_DEPTH: usize = 4;
 /// Documents the `top_hits` searches of one request may fetch in total.
 pub const TOP_HITS_FETCH_BUDGET: i64 = 10_000;
 const TOP_HITS_KEYS: &[&str] = &["size", "from", "sort", "_source"];
 const RERANK_KEYS: &[&str] = &["provider", "model", "field", "top_n", "timeout_ms", "query"];
 const FRAGMENT_KEYS: &[&str] = &["number_of_fragments", "fragment_size", "no_match_size"];
 
+/// Parent bucket kind for a nested `top_hits` aggregation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TopHitsParentKind {
+    Terms,
+    Histogram { interval: f64 },
+    DateHistogram { spec: Map<String, Value> },
+}
+
+/// Parent bucket aggregation of a `top_hits` sub-aggregation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopHitsParent {
+    pub name: String,
+    pub field: String,
+    pub kind: TopHitsParentKind,
+}
+
 /// One `top_hits` aggregation, run as its own search (per bucket when under
-/// a `terms`).
+/// a `terms`, `histogram`, or `date_histogram`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TopHits {
     pub name: String,
-    /// The `terms` aggregation it sits under, with that aggregation's field.
-    pub parent: Option<(String, String)>,
+    /// The parent bucket aggregation it sits under, if any.
+    pub parent: Option<TopHitsParent>,
     pub spec: Map<String, Value>,
 }
 
@@ -53,10 +86,57 @@ pub fn extract_aggs(body: &Map<String, Value>) -> Res<Option<Map<String, Value>>
         .filter(|a| crate::util::truthy(a))
         .or_else(|| body.get("aggregations"));
     match aggs {
-        Some(Value::Object(a)) if !a.is_empty() => Ok(Some(translate_aggs(a, None, false)?)),
+        Some(Value::Object(a)) if !a.is_empty() => Ok(Some(translate_aggs(a, None, false, 0)?)),
         Some(v) if crate::util::truthy(v) => unsupported(format!("aggregations {}", repr(v))),
         _ => Ok(None),
     }
+}
+
+/// Translate the filter clauses inside a `filters` bucket aggregation (#706).
+fn translate_filters_agg(name: &str, body: &Value) -> Res<Value> {
+    let Value::Object(map) = body else {
+        return unsupported(format!("filters aggregation {} (in '{name}')", repr(body)));
+    };
+    if let Some(extra) = unknown_keys(map, &["filters", "other_bucket", "other_bucket_key"]) {
+        return unsupported(format!(
+            "filters aggregation option(s) {extra} (in '{name}')"
+        ));
+    }
+    let Some(raw_filters) = map.get("filters") else {
+        return unsupported(format!(
+            "filters aggregation without 'filters' (in '{name}')"
+        ));
+    };
+    let mut out = Map::new();
+    match raw_filters {
+        Value::Object(keyed) => {
+            let mut translated = Map::new();
+            for (bucket_name, clause) in keyed {
+                translated.insert(bucket_name.clone(), tree_filter(clause)?);
+            }
+            out.insert("filters".into(), Value::Object(translated));
+        }
+        Value::Array(list) => {
+            let mut translated = Vec::with_capacity(list.len());
+            for clause in list {
+                translated.push(tree_filter(clause)?);
+            }
+            out.insert("filters".into(), Value::Array(translated));
+        }
+        other => {
+            return unsupported(format!(
+                "filters aggregation 'filters' {} (in '{name}')",
+                repr(other)
+            ));
+        }
+    }
+    if let Some(ob) = map.get("other_bucket") {
+        out.insert("other_bucket".into(), ob.clone());
+    }
+    if let Some(obk) = map.get("other_bucket_key") {
+        out.insert("other_bucket_key".into(), obk.clone());
+    }
+    Ok(Value::Object(out))
 }
 
 /// `in_nested`: under a `nested` aggregation (#717), where any aggregation
@@ -66,6 +146,7 @@ fn translate_aggs(
     aggs: &Map<String, Value>,
     parent: Option<&str>,
     in_nested: bool,
+    depth: usize,
 ) -> Res<Map<String, Value>> {
     let mut out = Map::new();
     for (name, spec) in aggs {
@@ -105,7 +186,7 @@ fn translate_aggs(
                 if subs.values().any(|s| s.get("top_hits").is_some()) {
                     return unsupported(format!("top_hits under a nested aggregation ('{name}')"));
                 }
-                translated["aggs"] = Value::Object(translate_aggs(&subs, None, true)?);
+                translated["aggs"] = Value::Object(translate_aggs(&subs, None, true, depth)?);
             }
             out.insert(name.clone(), translated);
             continue;
@@ -120,7 +201,9 @@ fn translate_aggs(
             continue;
         }
         if let Some(p) = parent {
-            if !METRIC_AGG_TYPES.contains(&kind) && !SUB_AGG_EXTRA.contains(&kind) {
+            let nested_bucket = BUCKET_AGG_TYPES.contains(&kind) && kind != "composite";
+            if !METRIC_AGG_TYPES.contains(&kind) && !SUB_AGG_EXTRA.contains(&kind) && !nested_bucket
+            {
                 let allowed: Vec<&str> = METRIC_AGG_TYPES
                     .iter()
                     .chain(SUB_AGG_EXTRA)
@@ -131,16 +214,26 @@ fn translate_aggs(
                     allowed.join(", ")
                 ));
             }
+            if nested_bucket && depth >= MAX_AGG_DEPTH {
+                return unsupported(format!(
+                    "nested bucket aggregation '{name}' under '{p}' exceeds maximum depth {MAX_AGG_DEPTH}"
+                ));
+            }
         }
         let mut translated = Map::new();
-        translated.insert(kind.to_string(), spec[kind].clone());
+        let body = if kind == "filters" {
+            translate_filters_agg(name, &spec[kind])?
+        } else {
+            spec[kind].clone()
+        };
+        translated.insert(kind.to_string(), body);
         if let Some(subs) = subs {
             if !BUCKET_AGG_TYPES.contains(&kind) {
                 return unsupported(format!("sub-aggregations under '{kind}' (in '{name}')"));
             }
             translated.insert(
                 "aggs".into(),
-                Value::Object(translate_aggs(&subs, Some(name), in_nested)?),
+                Value::Object(translate_aggs(&subs, Some(name), in_nested, depth + 1)?),
             );
         }
         out.insert(name.clone(), Value::Object(translated));
@@ -190,7 +283,39 @@ pub fn split_top_hits(aggs: Option<Map<String, Value>>) -> Res<SplitAggs> {
             .filter(|(_, s)| s.get("top_hits").is_some())
             .collect();
         if !tops.is_empty() {
-            let Some(terms) = spec.get("terms") else {
+            let (parent_info, static_buckets) = if let Some(terms) = spec.get("terms") {
+                let buckets = py_int(terms.get("size").unwrap_or(&json!(10)), "size")?;
+                let field = crate::util::py_str(terms.get("field").unwrap_or(&Value::Null));
+                (
+                    TopHitsParent {
+                        name: name.clone(),
+                        field,
+                        kind: TopHitsParentKind::Terms,
+                    },
+                    Some(buckets),
+                )
+            } else if let Some(hist) = spec.get("histogram") {
+                let field = crate::util::py_str(hist.get("field").unwrap_or(&Value::Null));
+                let interval = py_float(hist.get("interval").unwrap_or(&json!(0)), "interval")?;
+                (
+                    TopHitsParent {
+                        name: name.clone(),
+                        field,
+                        kind: TopHitsParentKind::Histogram { interval },
+                    },
+                    None,
+                )
+            } else if let Some(dh) = spec.get("date_histogram") {
+                let field = crate::util::py_str(dh.get("field").unwrap_or(&Value::Null));
+                (
+                    TopHitsParent {
+                        name: name.clone(),
+                        field,
+                        kind: TopHitsParentKind::DateHistogram { spec: obj(dh) },
+                    },
+                    None,
+                )
+            } else {
                 let first = spec
                     .keys()
                     .find(|k| !matches!(k.as_str(), "meta" | "aggs" | "aggregations"))
@@ -198,21 +323,26 @@ pub fn split_top_hits(aggs: Option<Map<String, Value>>) -> Res<SplitAggs> {
                     .unwrap_or_default();
                 return unsupported(format!("top_hits under '{first}' (in '{name}')"));
             };
-            let buckets = py_int(terms.get("size").unwrap_or(&json!(10)), "size")?;
-            let field = crate::util::py_str(terms.get("field").unwrap_or(&Value::Null));
             for (sub_name, sub) in &tops {
                 let th = top_hits_spec(sub_name, &obj(sub))?;
                 let from = py_int(th.get("from").unwrap_or(&json!(0)), "from")?;
                 let size = py_int(th.get("size").unwrap_or(&json!(3)), "size")?;
-                let docs = buckets * (from + size);
-                if docs > TOP_HITS_FETCH_BUDGET {
+                let per_bucket = from + size;
+                if let Some(buckets) = static_buckets {
+                    let docs = buckets * per_bucket;
+                    if docs > TOP_HITS_FETCH_BUDGET {
+                        return unsupported(format!(
+                            "top_hits '{sub_name}' under '{name}': {docs} documents (terms size x top_hits from+size) exceeds the fetch budget of {TOP_HITS_FETCH_BUDGET}"
+                        ));
+                    }
+                } else if per_bucket > TOP_HITS_FETCH_BUDGET {
                     return unsupported(format!(
-                        "top_hits '{sub_name}' under '{name}': {docs} documents (terms size x top_hits from+size) exceeds the fetch budget of {TOP_HITS_FETCH_BUDGET}"
+                        "top_hits '{sub_name}' under '{name}': {per_bucket} documents exceeds the fetch budget of {TOP_HITS_FETCH_BUDGET}"
                     ));
                 }
                 found.push(TopHits {
                     name: (*sub_name).clone(),
-                    parent: Some((name.clone(), field.clone())),
+                    parent: Some(parent_info.clone()),
                     spec: th,
                 });
             }

@@ -156,6 +156,8 @@ fn main() {
             segments: vec![ManifestEntry {
                 segment_id: SegmentId("s0".into()),
                 doc_count: docs as u32,
+                time_bounds: None,
+                inverted_prefix_index: false,
             }],
             segment_footers: Default::default(),
             footer_crc32: Default::default(),
