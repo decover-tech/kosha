@@ -84,17 +84,32 @@ spec:
                     # whole hydrate-then-merge inside the request. If it is
                     # exceeded the merge still continues server-side; the
                     # ingest pod log is the source of truth for the result,
-                    # not this exit code. A pass that merged nothing
-                    # because a size listing or hydration failed is a
-                    # retryable 503 (Retry-After): retried for up to
-                    # 10 minutes, never after a long merge timed out.
-                    curl -sS --fail-with-body --max-time 9000 \
-                      --retry 3 --retry-max-time 600 \
-                      -H "Authorization: Bearer ${KOSHA_API_KEY}" \
-                      -H "Content-Type: application/json" \
-                      -X POST -d "{\"namespace\":\"${NS}\",\"mode\":\"tiered\"}" \
-                      "${URL}"
-                    echo
+                    # not this exit code; a timeout or connection error
+                    # ends the job as before. A pass that merged nothing
+                    # because a size listing or hydration failed answers a
+                    # retryable 503: only that is retried, at most 3 times,
+                    # and no new attempt starts once 600 s have passed
+                    # since the first. Any other non-2xx fails the job.
+                    START=$(date +%s)
+                    RETRIES=0
+                    while :; do
+                      OUT=$(curl -sS --max-time 9000 -w '\n%{http_code}' \
+                        -H "Authorization: Bearer ${KOSHA_API_KEY}" \
+                        -H "Content-Type: application/json" \
+                        -X POST -d "{\"namespace\":\"${NS}\",\"mode\":\"tiered\"}" \
+                        "${URL}")
+                      CODE=$(printf '%s\n' "${OUT}" | tail -n 1)
+                      printf '%s\n' "${OUT}" | sed '$d'
+                      [ "${CODE}" = 503 ] && [ "${RETRIES}" -lt 3 ] || break
+                      sleep 10
+                      [ $(( $(date +%s) - START )) -lt 600 ] || break
+                      RETRIES=$((RETRIES + 1))
+                      echo "HTTP 503; retry ${RETRIES}/3"
+                    done
+                    case "${CODE}" in
+                      2??) ;;
+                      *) echo "compaction of ${NS} failed: HTTP ${CODE}"; exit 1 ;;
+                    esac
                   done
               resources:
                 requests:

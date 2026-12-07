@@ -535,7 +535,8 @@ fn a_transient_size_listing_failure_fails_the_compaction_pass() {
         let opts = compact_options(&state, kosha_write::CompactMode::Tiered, None, None);
         let pass = compaction_pass_with(&state, &state, &ns, opts, |_| {});
         assert!(
-            pass.as_ref().is_err_and(|e| e.retryable),
+            pass.as_ref()
+                .is_err_and(|e| e.reason == Some("object_store")),
             "{segments} segments: {pass:?}"
         );
         assert_storage_unavailable(&handle_compact_namespace(

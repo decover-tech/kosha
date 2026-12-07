@@ -17656,7 +17656,7 @@ fn handle_compact_namespace(body: &[u8], tenant: &str, state: &AppState) -> Stri
             }
             match compact_one(state, &shard, mode, opts.clone(), run_async) {
                 Ok(pass) => passes.push(pass),
-                Err((status, message)) => return compact_error(status, message),
+                Err(response) => return response,
             }
         }
         let body = serde_json::json!({
@@ -17674,21 +17674,27 @@ fn handle_compact_namespace(body: &[u8], tenant: &str, state: &AppState) -> Stri
     match compact_one(state, &ns, mode, opts, run_async) {
         Ok(body) if run_async => json_accepted(&body),
         Ok(body) => json_ok(&body),
-        Err((status, message)) => compact_error(status, message),
+        Err(response) => response,
     }
 }
 
-/// The response for a refused or failed [`compact_one`]. Its 503 (a pass
-/// that could not tell whether there is work to merge) is the retryable
-/// object-store answer, with the store's text kept to the log.
-fn compact_error(status: u16, message: String) -> String {
-    if status == 503 {
-        storage_unavailable(
+/// The response for a failed compaction pass. A retryable one (it could
+/// not tell whether there is work to merge) is a 503 whose
+/// `details.reason` says why; an object-store failure is the usual
+/// `object_store` answer, with the store's text kept to the log.
+fn compact_error(error: PassError) -> String {
+    match error.reason {
+        None => api_error_status(500, &error.message),
+        Some("object_store") => storage_unavailable(
             "compaction",
-            &KoshaError::storage_unavailable(message, false),
+            &KoshaError::storage_unavailable(error.message, false),
+        ),
+        Some(reason) => ApiError::new(
+            ErrorCode::Unavailable,
+            format!("compaction: {}", error.message),
         )
-    } else {
-        api_error_status(status, &message)
+        .detail("reason", reason)
+        .into_raw(),
     }
 }
 
@@ -17729,14 +17735,17 @@ fn compact_one(
     mode: kosha_write::CompactMode,
     opts: kosha_write::CompactOptions,
     run_async: bool,
-) -> Result<serde_json::Value, (u16, String)> {
+) -> Result<serde_json::Value, String> {
     // Resolve the background handle before registering, so a refusal can't
     // leave a job stuck in `running`.
     let job_state = if run_async {
         match state.self_ref.upgrade() {
             Some(s) => Some(s),
             None => {
-                return Err((500, "server not initialized for background jobs".into()));
+                return Err(api_error_status(
+                    500,
+                    "server not initialized for background jobs",
+                ));
             }
         }
     } else {
@@ -17750,9 +17759,9 @@ fn compact_one(
     ) {
         Ok(id) => id,
         Err(running) => {
-            return Err((
+            return Err(api_error_status(
                 409,
-                format!(
+                &format!(
                     "a compaction pass is already running on namespace '{}' (job {running}); \
                      poll GET /v1/admin/compaction-jobs/{running}",
                     ns.0
@@ -17770,9 +17779,9 @@ fn compact_one(
             .try_acquire_compaction_lease(ns, &state.controller)
         {
             state.compaction.abort_unstarted(&job_id);
-            return Err((
+            return Err(api_error_status(
                 409,
-                format!(
+                &format!(
                     "namespace '{}' is currently being compacted by another pod; \
                      retry once that pass finishes",
                     ns.0
@@ -17806,7 +17815,10 @@ fn compact_one(
             });
         if let Err(e) = spawned {
             state.compaction.abort_unstarted(&job_id);
-            return Err((500, format!("failed to spawn compaction job thread: {e}")));
+            return Err(api_error_status(
+                500,
+                &format!("failed to spawn compaction job thread: {e}"),
+            ));
         }
         return Ok(response);
     }
@@ -17835,7 +17847,7 @@ fn compact_one(
         // A pass that could not tell whether there is work to merge (a
         // transient listing failure, inputs that did not hydrate) is the
         // retryable 503 other object-store failures answer.
-        Err(error) => Err((if error.retryable { 503 } else { 500 }, error.message)),
+        Err(error) => Err(compact_error(error)),
     }
 }
 
@@ -17922,22 +17934,22 @@ fn compact_options(
     }
 }
 
-/// Why a compaction pass failed. `retryable` marks a pass that could not
-/// tell whether there is anything to merge: a transient S3 size listing
+/// Why a compaction pass failed. `reason` is set when the pass could not
+/// tell whether there is anything to merge (a transient S3 size listing
 /// failure, planned inputs that did not hydrate or left the manifest or
-/// local disk mid-pass. The scheduler backs off and retries either kind;
-/// the API answers a retryable one with a 503.
+/// local disk mid-pass): the API answers it with a retryable 503 carrying
+/// that reason. The scheduler backs off and retries either kind.
 #[derive(Debug, Clone)]
 struct PassError {
     message: String,
-    retryable: bool,
+    reason: Option<&'static str>,
 }
 
 impl PassError {
-    fn retryable(message: String) -> Self {
+    fn retryable(reason: &'static str, message: String) -> Self {
         Self {
             message,
-            retryable: true,
+            reason: Some(reason),
         }
     }
 }
@@ -17946,7 +17958,7 @@ impl From<String> for PassError {
     fn from(message: String) -> Self {
         Self {
             message,
-            retryable: false,
+            reason: None,
         }
     }
 }
@@ -18356,9 +18368,10 @@ fn compaction_pass_with(
             // to merge"; otherwise fail the pass so the scheduler backs off
             // and retries.
             if let (false, Some(error)) = (outcome.merged, listing_error) {
-                return Err(PassError::retryable(format!(
-                    "cannot plan a merge: {error}"
-                )));
+                return Err(PassError::retryable(
+                    "object_store",
+                    format!("cannot plan a merge: {error}"),
+                ));
             }
             break;
         };
@@ -18407,9 +18420,8 @@ fn compaction_pass_with(
             // a pass that merged nothing fails (and backs off) rather than
             // parking the namespace.
             if !outcome.merged {
-                return Err(PassError::retryable(planned_merge_skipped(
-                    state, ns, &plan, &outcome,
-                )));
+                let (reason, message) = planned_merge_skipped(state, ns, &plan, &outcome);
+                return Err(PassError::retryable(reason, message));
             }
             break;
         }
@@ -18503,21 +18515,28 @@ fn compaction_pass_with(
     Ok(outcome)
 }
 
-/// Why `compact_planned` merged nothing for a group that was planned.
+/// Why `compact_planned` merged nothing for a group that was planned:
+/// the 503's `details.reason` and the message.
 fn planned_merge_skipped(
     state: &AppState,
     ns: &NamespaceId,
     plan: &kosha_write::MergePlan,
     outcome: &compaction_sched::PassOutcome,
-) -> String {
+) -> (&'static str, String) {
     if !outcome.not_hydrated.is_empty() {
-        return format!(
-            "could not hydrate planned segment(s): {}",
-            outcome.not_hydrated.join(", ")
+        return (
+            "hydration_failed",
+            format!(
+                "could not hydrate planned segment(s): {}",
+                outcome.not_hydrated.join(", ")
+            ),
         );
     }
     let Some(manifest) = state.indexer.manifest_cloned(ns) else {
-        return "the namespace is not loaded on this pod".into();
+        return (
+            "namespace_not_loaded",
+            "the namespace is not loaded on this pod".into(),
+        );
     };
     let gone: Vec<&str> = plan
         .inputs
@@ -18531,11 +18550,17 @@ fn planned_merge_skipped(
         .map(|p| p.segment_id.0.as_str())
         .collect();
     if gone.is_empty() {
-        "planned segment(s) left local disk before they could merge".into()
+        (
+            "input_evicted",
+            "planned segment(s) left local disk before they could merge".into(),
+        )
     } else {
-        format!(
-            "planned segment(s) left the manifest during the pass: {}",
-            gone.join(", ")
+        (
+            "manifest_changed",
+            format!(
+                "planned segment(s) left the manifest during the pass: {}",
+                gone.join(", ")
+            ),
         )
     }
 }
@@ -31496,12 +31521,34 @@ mod tests {
         let pass = compaction_pass_with(&state, &store, &ns, opts, |_| {});
         let removed = store.removed.lock().unwrap().clone().expect("hydrated");
         assert!(
-            pass.as_ref().is_err_and(|e| e.retryable
-                && e.message.contains("left the manifest")
-                && e.message.contains(&removed)),
+            pass.as_ref()
+                .is_err_and(|e| e.reason == Some("manifest_changed")
+                    && e.message.contains("left the manifest")
+                    && e.message.contains(&removed)),
             "{pass:?}"
         );
         let _ = fs::remove_dir_all(&remote);
+    }
+
+    /// A retryable pass error that is not an object-store failure is still
+    /// the retryable 503, labelled with its own reason; one with no reason
+    /// stays a non-retryable 500.
+    #[test]
+    fn a_skipped_planned_merge_is_a_retryable_503_with_its_reason() {
+        let response = compact_error(PassError::retryable(
+            "manifest_changed",
+            "planned segment(s) left the manifest during the pass: s1".into(),
+        ));
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(response.contains("\r\nretry-after: "), "{response}");
+        let body = body_of(&response);
+        assert_eq!(body["code"], "unavailable", "{response}");
+        assert_eq!(body["retryable"], true, "{response}");
+        assert_eq!(body["details"]["reason"], "manifest_changed", "{response}");
+
+        let response = compact_error(PassError::from("publication failed: x".to_string()));
+        assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+        assert_eq!(body_of(&response)["retryable"], false, "{response}");
     }
 
     /// Eviction never removes a segment the manifest still references or

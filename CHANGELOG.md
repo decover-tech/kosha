@@ -20,8 +20,10 @@ A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
   `GET /v1/admin/compaction-status` shows `last_error`. A permanent listing
   refusal (403) and a pass that finds nothing to merge still park it (#934).
 - `POST /v1/admin/compact-namespace`: such a pass now answers the retryable
-  `503 unavailable` (`details.reason: "object_store"`, `Retry-After`)
-  instead of `200` with `merged: false`; an async job ends `failed` with the
+  `503 unavailable` with `Retry-After` and `details.reason` naming the cause
+  (`object_store` for a failed listing, `hydration_failed`,
+  `manifest_changed`, `input_evicted`, `namespace_not_loaded`) instead of
+  `200` with `merged: false`; an async job ends `failed` with the
   error. Retry it. A pass that merged at least one group is still a `200`.
 
 ## [0.7.0] - 2026-12-06
