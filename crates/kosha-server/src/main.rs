@@ -17656,7 +17656,7 @@ fn handle_compact_namespace(body: &[u8], tenant: &str, state: &AppState) -> Stri
             }
             match compact_one(state, &shard, mode, opts.clone(), run_async) {
                 Ok(pass) => passes.push(pass),
-                Err((status, message)) => return api_error_status(status, &message),
+                Err((status, message)) => return compact_error(status, message),
             }
         }
         let body = serde_json::json!({
@@ -17674,7 +17674,21 @@ fn handle_compact_namespace(body: &[u8], tenant: &str, state: &AppState) -> Stri
     match compact_one(state, &ns, mode, opts, run_async) {
         Ok(body) if run_async => json_accepted(&body),
         Ok(body) => json_ok(&body),
-        Err((status, message)) => api_error_status(status, &message),
+        Err((status, message)) => compact_error(status, message),
+    }
+}
+
+/// The response for a refused or failed [`compact_one`]. Its 503 (a pass
+/// that could not tell whether there is work to merge) is the retryable
+/// object-store answer, with the store's text kept to the log.
+fn compact_error(status: u16, message: String) -> String {
+    if status == 503 {
+        storage_unavailable(
+            "compaction",
+            &KoshaError::storage_unavailable(message, false),
+        )
+    } else {
+        api_error_status(status, &message)
     }
 }
 
@@ -17818,7 +17832,10 @@ fn compact_one(
             "peak_local_bytes": outcome.peak_local_bytes,
             "not_evicted": outcome.not_evicted,
         })),
-        Err(error) => Err((500, error)),
+        // A pass that could not tell whether there is work to merge (a
+        // transient listing failure, inputs that did not hydrate) is the
+        // retryable 503 other object-store failures answer.
+        Err(error) => Err((if error.retryable { 503 } else { 500 }, error.message)),
     }
 }
 
@@ -17905,6 +17922,41 @@ fn compact_options(
     }
 }
 
+/// Why a compaction pass failed. `retryable` marks a pass that could not
+/// tell whether there is anything to merge: a transient S3 size listing
+/// failure, planned inputs that did not hydrate or left the manifest or
+/// local disk mid-pass. The scheduler backs off and retries either kind;
+/// the API answers a retryable one with a 503.
+#[derive(Debug, Clone)]
+struct PassError {
+    message: String,
+    retryable: bool,
+}
+
+impl PassError {
+    fn retryable(message: String) -> Self {
+        Self {
+            message,
+            retryable: true,
+        }
+    }
+}
+
+impl From<String> for PassError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retryable: false,
+        }
+    }
+}
+
+impl std::fmt::Display for PassError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Run one registered compaction pass and record its outcome. The caller
 /// must already hold the job's slot from `CompactionRegistry::try_start`.
 fn run_compaction_job(
@@ -17912,7 +17964,7 @@ fn run_compaction_job(
     ns: &NamespaceId,
     opts: kosha_write::CompactOptions,
     job_id: &str,
-) -> Result<compaction_sched::PassOutcome, String> {
+) -> Result<compaction_sched::PassOutcome, PassError> {
     let started = Instant::now();
     let mode = compact_mode_name(opts.mode);
     let outcome = compaction_pass(state, ns, opts, job_id);
@@ -17940,9 +17992,12 @@ fn run_compaction_job(
             ns.0
         ),
     }
-    state
-        .compaction
-        .finish(job_id, outcome.clone(), version, Instant::now());
+    state.compaction.finish(
+        job_id,
+        outcome.clone().map_err(|e| e.message),
+        version,
+        Instant::now(),
+    );
     outcome
 }
 
@@ -17974,6 +18029,20 @@ type SegmentSizes = (HashMap<kosha_core::SegmentId, u64>, Option<String>);
 /// before falling back to a single paginated namespace-wide S3 LIST.
 #[cfg(feature = "s3")]
 const COMPACTION_INCREMENTAL_LIST_THRESHOLD: usize = 64;
+
+/// Log a failed compaction size LIST of `prefix`. Returns the error to
+/// report as an incomplete listing only when it is transient
+/// ([`KoshaError::StorageUnavailable`]): a permanent answer (403, a bad
+/// request) would fail every retry, so those segments stay unknown-size.
+#[cfg(feature = "s3")]
+fn compaction_list_failed(prefix: &str, e: &KoshaError) -> Option<String> {
+    eprintln!(
+        "WARN: compaction: S3 size listing failed for {prefix}: {e}; \
+         only local segments can be planned"
+    );
+    matches!(e, KoshaError::StorageUnavailable { .. })
+        .then(|| format!("S3 size listing failed for {prefix}: {e}"))
+}
 
 impl AppState {
     /// Update the cached remote sizes after a compaction group publishes:
@@ -18033,9 +18102,9 @@ impl CompactionStorage for AppState {
                         })
                         .collect();
                     let prefixes: Vec<String> = reqs.iter().map(|(_, p)| p.clone()).collect();
-                    for ((id, _), (_, res)) in reqs
+                    for ((id, _), (prefix, res)) in reqs
                         .into_iter()
-                        .zip(s3.list_many_with_sizes(&prefixes, self.hydrate_concurrency))
+                        .zip(s3.list_many_remote_with_sizes(&prefixes, self.hydrate_concurrency))
                     {
                         match res {
                             Ok(files) => {
@@ -18048,7 +18117,10 @@ impl CompactionStorage for AppState {
                                     newly_listed.insert(id, bytes);
                                 }
                             }
-                            Err(e) => listing_error = Some(format!("S3 size listing failed: {e}")),
+                            Err(e) => {
+                                listing_error =
+                                    compaction_list_failed(&prefix, &e).or(listing_error)
+                            }
                         }
                     }
                 } else {
@@ -18065,14 +18137,7 @@ impl CompactionStorage for AppState {
                                 }
                             }
                         }
-                        Err(e) => {
-                            eprintln!(
-                                "WARN: compaction: S3 size listing failed for {}: {e}; \
-                                 only local segments can be planned",
-                                ns.0
-                            );
-                            listing_error = Some(format!("S3 size listing failed: {e}"));
-                        }
+                        Err(e) => listing_error = compaction_list_failed(&ns.0, &e),
                     }
                     // Branch-inherited segments live under a parent prefix, so
                     // resolve any still-missing ones incrementally.
@@ -18091,10 +18156,9 @@ impl CompactionStorage for AppState {
                         {
                             let prefixes: Vec<String> =
                                 inherited.iter().map(|(_, p)| p.clone()).collect();
-                            for ((id, _), (_, res)) in inherited
-                                .into_iter()
-                                .zip(s3.list_many_with_sizes(&prefixes, self.hydrate_concurrency))
-                            {
+                            for ((id, _), (prefix, res)) in inherited.into_iter().zip(
+                                s3.list_many_remote_with_sizes(&prefixes, self.hydrate_concurrency),
+                            ) {
                                 match res {
                                     Ok(files) => {
                                         let bytes: u64 = files
@@ -18107,7 +18171,8 @@ impl CompactionStorage for AppState {
                                         }
                                     }
                                     Err(e) => {
-                                        listing_error = Some(format!("S3 size listing failed: {e}"))
+                                        listing_error =
+                                            compaction_list_failed(&prefix, &e).or(listing_error)
                                     }
                                 }
                             }
@@ -18209,7 +18274,7 @@ fn compaction_pass(
     ns: &NamespaceId,
     opts: kosha_write::CompactOptions,
     job_id: &str,
-) -> Result<compaction_sched::PassOutcome, String> {
+) -> Result<compaction_sched::PassOutcome, PassError> {
     compaction_pass_with(state, state, ns, opts, |progress| {
         state.compaction.progress(job_id, progress);
     })
@@ -18221,7 +18286,7 @@ fn compaction_pass_with(
     ns: &NamespaceId,
     opts: kosha_write::CompactOptions,
     mut on_group: impl FnMut(&compaction_sched::PassOutcome),
-) -> Result<compaction_sched::PassOutcome, String> {
+) -> Result<compaction_sched::PassOutcome, PassError> {
     // An indexer plans on the latest committed manifest (#254); its
     // publish still rebases onto anything committed during the merge.
     if state.role == role::Role::Indexer {
@@ -18291,7 +18356,9 @@ fn compaction_pass_with(
             // to merge"; otherwise fail the pass so the scheduler backs off
             // and retries.
             if let (false, Some(error)) = (outcome.merged, listing_error) {
-                return Err(format!("cannot plan a merge: {error}"));
+                return Err(PassError::retryable(format!(
+                    "cannot plan a merge: {error}"
+                )));
             }
             break;
         };
@@ -18340,14 +18407,9 @@ fn compaction_pass_with(
             // a pass that merged nothing fails (and backs off) rather than
             // parking the namespace.
             if !outcome.merged {
-                return Err(if outcome.not_hydrated.is_empty() {
-                    "the planned group changed before it could merge".into()
-                } else {
-                    format!(
-                        "could not hydrate planned segment(s): {}",
-                        outcome.not_hydrated.join(", ")
-                    )
-                });
+                return Err(PassError::retryable(planned_merge_skipped(
+                    state, ns, &plan, &outcome,
+                )));
             }
             break;
         }
@@ -18439,6 +18501,43 @@ fn compaction_pass_with(
         .map(|m| m.segments.len())
         .unwrap_or(0);
     Ok(outcome)
+}
+
+/// Why `compact_planned` merged nothing for a group that was planned.
+fn planned_merge_skipped(
+    state: &AppState,
+    ns: &NamespaceId,
+    plan: &kosha_write::MergePlan,
+    outcome: &compaction_sched::PassOutcome,
+) -> String {
+    if !outcome.not_hydrated.is_empty() {
+        return format!(
+            "could not hydrate planned segment(s): {}",
+            outcome.not_hydrated.join(", ")
+        );
+    }
+    let Some(manifest) = state.indexer.manifest_cloned(ns) else {
+        return "the namespace is not loaded on this pod".into();
+    };
+    let gone: Vec<&str> = plan
+        .inputs
+        .iter()
+        .filter(|p| {
+            !manifest
+                .segments
+                .iter()
+                .any(|e| e.segment_id == p.segment_id)
+        })
+        .map(|p| p.segment_id.0.as_str())
+        .collect();
+    if gone.is_empty() {
+        "planned segment(s) left local disk before they could merge".into()
+    } else {
+        format!(
+            "planned segment(s) left the manifest during the pass: {}",
+            gone.join(", ")
+        )
+    }
 }
 
 /// Remove the local copies of merge inputs a published merge superseded.
@@ -31275,7 +31374,7 @@ mod tests {
                 .unwrap();
             let outcome = compaction_pass_with(&state, &store, &ns, opts.clone(), |_| {});
             let version = state.indexer.manifest_version(&ns).unwrap_or(0);
-            registry.finish(&job, outcome.clone(), version, at);
+            registry.finish(&job, outcome.clone().map_err(|e| e.message), version, at);
             outcome
         };
         let due = |at: Instant| {
@@ -31334,6 +31433,73 @@ mod tests {
         assert!(
             !due(t + compaction_sched::MAX_FAILURE_BACKOFF),
             "nothing to merge still parks the namespace"
+        );
+        let _ = fs::remove_dir_all(&remote);
+    }
+
+    /// A planned input that leaves the manifest while the group hydrates (a
+    /// manifest replaced by a rebase, restore or import) makes
+    /// `compact_planned` merge nothing, with every input hydrated. That
+    /// pass fails retryably and names the input. It does not report
+    /// "nothing to merge", which would park the namespace at the version
+    /// the change produced.
+    #[test]
+    fn a_planned_input_that_leaves_the_manifest_fails_the_pass_retryably() {
+        struct Racing<'a> {
+            inner: FakeObjectStore,
+            state: &'a AppState,
+            ns: NamespaceId,
+            removed: Mutex<Option<String>>,
+        }
+        impl CompactionStorage for Racing<'_> {
+            fn segment_sizes(&self, ns: &NamespaceId, m: &kosha_core::Manifest) -> SegmentSizes {
+                self.inner.segment_sizes(ns, m)
+            }
+            fn hydrate(&self, seg_paths: &[PathBuf]) {
+                self.inner.hydrate(seg_paths);
+                let mut manifest = self.state.indexer.manifest_cloned(&self.ns).unwrap();
+                let gone = seg_paths[0].file_name().unwrap().to_string_lossy();
+                manifest.segments.retain(|e| e.segment_id.0 != gone);
+                manifest.version += 1;
+                *self.removed.lock().unwrap() = Some(gone.into_owned());
+                self.state
+                    .indexer
+                    .restore_manifest(self.ns.clone(), manifest);
+            }
+            fn evicts_superseded(&self) -> bool {
+                true
+            }
+        }
+
+        let state = test_state();
+        let ns = seed_segments(&state, "racing-plan", 2);
+        let remote = state.data_dir.with_extension("remote");
+        let _ = fs::remove_dir_all(&remote);
+        for e in state.indexer.manifest_cloned(&ns).unwrap().segments {
+            let local = state.data_dir.join(&ns.0).join(&e.segment_id.0);
+            copy_tree(&local, &remote.join(&ns.0).join(&e.segment_id.0));
+            fs::remove_dir_all(&local).unwrap();
+        }
+        let store = Racing {
+            inner: FakeObjectStore {
+                remote: remote.clone(),
+                data_dir: state.data_dir.clone(),
+                unknown_size: Default::default(),
+                calls: Mutex::new(Vec::new()),
+                size_calls: std::sync::atomic::AtomicUsize::new(0),
+            },
+            state: &state,
+            ns: ns.clone(),
+            removed: Mutex::new(None),
+        };
+        let opts = compact_options(&state, kosha_write::CompactMode::Tiered, None, None);
+        let pass = compaction_pass_with(&state, &store, &ns, opts, |_| {});
+        let removed = store.removed.lock().unwrap().clone().expect("hydrated");
+        assert!(
+            pass.as_ref().is_err_and(|e| e.retryable
+                && e.message.contains("left the manifest")
+                && e.message.contains(&removed)),
+            "{pass:?}"
         );
         let _ = fs::remove_dir_all(&remote);
     }

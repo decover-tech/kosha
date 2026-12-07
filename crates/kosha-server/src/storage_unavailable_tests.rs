@@ -468,3 +468,89 @@ fn a_transient_sidecar_failure_does_not_fall_back_to_the_whole_doc_store() {
     let response = handle_search_post(request.as_bytes(), &state);
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 }
+
+/// `n` one-document segments of [`NS`] in a fresh fake bucket, and their
+/// manifest (as [`uploaded_namespace`], with a chosen segment count).
+fn uploaded_segments(n: usize) -> (FakeS3, kosha_core::Manifest) {
+    let writer_dir = temp_dir("sizing-writer");
+    let state = AppState::new(writer_dir.clone());
+    let ns = NamespaceId(NS.into());
+    for i in 0..n {
+        let doc = kosha_core::Document {
+            id: kosha_core::DocumentId(format!("d{i}")),
+            fields: vec![kosha_core::Field::text(
+                "text",
+                format!("document number {i}"),
+            )],
+        };
+        state
+            .indexer
+            .index_documents(ns.clone(), vec![doc])
+            .unwrap();
+        state.indexer.flush_namespace(&ns).unwrap();
+    }
+    let manifest = state.indexer.manifest_cloned(&ns).unwrap();
+    assert_eq!(manifest.segments.len(), n);
+    let bucket_root = temp_dir("sizing-bucket");
+    for entry in &manifest.segments {
+        let src = writer_dir.join(NS).join(&entry.segment_id.0);
+        let dst = bucket_root.join(NS).join(&entry.segment_id.0);
+        std::fs::create_dir_all(&dst).unwrap();
+        for file in std::fs::read_dir(&src).unwrap().flatten() {
+            std::fs::copy(file.path(), dst.join(file.file_name())).unwrap();
+        }
+    }
+    (FakeS3::start(bucket_root), manifest)
+}
+
+/// #934 review: a compaction size LIST that fails transiently, on the
+/// per-segment path (a warm size cache: <= 64 segments to size) and the
+/// bulk path (a cold one), is reported as an incomplete listing. A pass
+/// that then plans nothing fails retryably (the API's 503) instead of
+/// reporting "nothing to merge", which parks the namespace. A permanent
+/// refusal (403) is not retried forever: those segments stay unknown-size
+/// and the pass is the no-op it was.
+#[test]
+fn a_transient_size_listing_failure_fails_the_compaction_pass() {
+    for segments in [2, 65] {
+        let (s3, manifest) = uploaded_segments(segments);
+        let ns = NamespaceId(NS.into());
+        let node = |name: &str| {
+            let state = s3.attach_fast_retry(AppState::new(temp_dir(name)));
+            state.indexer.restore_manifest(ns.clone(), manifest.clone());
+            state
+        };
+        let healthy = node("sizing-ok");
+        let (sizes, error) = CompactionStorage::segment_sizes(&healthy, &ns, &manifest);
+        assert_eq!((sizes.len(), error), (segments, None));
+
+        let state = node("sizing-throttled");
+        s3.fail("GET", "", SLOW_DOWN, ALWAYS);
+        let (sizes, error) = CompactionStorage::segment_sizes(&state, &ns, &manifest);
+        assert!(sizes.is_empty(), "{segments}: {sizes:?}");
+        assert!(
+            error.is_some(),
+            "{segments} segments: listing failure not reported"
+        );
+        let opts = compact_options(&state, kosha_write::CompactMode::Tiered, None, None);
+        let pass = compaction_pass_with(&state, &state, &ns, opts, |_| {});
+        assert!(
+            pass.as_ref().is_err_and(|e| e.retryable),
+            "{segments} segments: {pass:?}"
+        );
+        assert_storage_unavailable(&handle_compact_namespace(
+            format!(r#"{{"namespace":"{NS}"}}"#).as_bytes(),
+            "",
+            &state,
+        ));
+
+        let state = node("sizing-denied");
+        s3.clear_faults();
+        s3.fail("GET", "", DENIED, ALWAYS);
+        let (sizes, error) = CompactionStorage::segment_sizes(&state, &ns, &manifest);
+        assert!(sizes.is_empty() && error.is_none(), "{sizes:?} {error:?}");
+        let opts = compact_options(&state, kosha_write::CompactMode::Tiered, None, None);
+        let pass = compaction_pass_with(&state, &state, &ns, opts, |_| {}).unwrap();
+        assert!(!pass.merged, "{pass:?}");
+    }
+}

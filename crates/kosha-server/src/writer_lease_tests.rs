@@ -629,7 +629,7 @@ fn indexer_drops_a_compaction_it_cannot_rebase_and_compacts_the_committed_manife
     assert!(
         first
             .as_ref()
-            .is_err_and(|e| e.contains("publication failed")),
+            .is_err_and(|e| e.message.contains("publication failed")),
         "{first:?}"
     );
     assert_eq!(committed(&shared).segments.len(), 3);
@@ -718,7 +718,7 @@ fn indexer_dead_segment_drop_survives_an_aborted_live_merge() {
     assert!(
         outcome
             .as_ref()
-            .is_err_and(|e| e.contains("publication failed")),
+            .is_err_and(|e| e.message.contains("publication failed")),
         "the live group's rebase aborts: {outcome:?}"
     );
     let after = committed(&shared);

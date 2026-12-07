@@ -6,6 +6,24 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [Unreleased]
+
+### Compaction
+
+- A compaction pass that merged nothing because a transient S3 size listing
+  failed (`503 SlowDown`, a timeout, a dropped connection), its planned
+  inputs did not hydrate, or they left the manifest or local disk mid-pass
+  no longer parks the namespace until its manifest changes. Before, it was
+  parked at an unchanged version, so after writes stopped it was never
+  compacted again. The pass now fails: the scheduler backs off (one
+  interval, doubling to 600 s) and retries, and
+  `GET /v1/admin/compaction-status` shows `last_error`. A permanent listing
+  refusal (403) and a pass that finds nothing to merge still park it (#934).
+- `POST /v1/admin/compact-namespace`: such a pass now answers the retryable
+  `503 unavailable` (`details.reason: "object_store"`, `Retry-After`)
+  instead of `200` with `merged: false`; an async job ends `failed` with the
+  error. Retry it. A pass that merged at least one group is still a `200`.
+
 ## [0.7.0] - 2026-12-06
 
 Everything merged to `main` since 0.6.1 apart from the two changes that

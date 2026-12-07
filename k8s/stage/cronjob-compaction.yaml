@@ -84,8 +84,12 @@ spec:
                     # whole hydrate-then-merge inside the request. If it is
                     # exceeded the merge still continues server-side; the
                     # ingest pod log is the source of truth for the result,
-                    # not this exit code.
+                    # not this exit code. A pass that merged nothing
+                    # because a size listing or hydration failed is a
+                    # retryable 503 (Retry-After): retried for up to
+                    # 10 minutes, never after a long merge timed out.
                     curl -sS --fail-with-body --max-time 9000 \
+                      --retry 3 --retry-max-time 600 \
                       -H "Authorization: Bearer ${KOSHA_API_KEY}" \
                       -H "Content-Type: application/json" \
                       -X POST -d "{\"namespace\":\"${NS}\",\"mode\":\"tiered\"}" \
