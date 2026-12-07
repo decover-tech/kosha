@@ -670,10 +670,20 @@ struct SegmentCache {
     capacity: usize,
     max_bytes: u64,
     entries: Mutex<HashMap<SegmentCacheKey, (Arc<TrackedSegment>, u64)>>,
+    /// The cached keys, least recently used first **as of the last
+    /// eviction walk**: a hit does not reorder it (see `stamps`), so every
+    /// walk calls [`Self::sync_recency`] first.
     recency: Mutex<VecDeque<SegmentCacheKey>>,
+    /// When each key was last used, as a tick of `clock`. A hit only
+    /// writes here, O(1): it used to search `recency` for the key and move
+    /// it, a scan of every open segment under one lock, on every segment
+    /// of every search (three passes per kNN query, ~600 scans of ~600
+    /// keys on a 200-segment namespace).
+    stamps: Mutex<HashMap<SegmentCacheKey, u64>>,
+    clock: AtomicU64,
     total_bytes: AtomicU64,
-    /// Per-tenant bytes and counters. Lock order: `recency`, `entries`,
-    /// then `tenants`.
+    /// Per-tenant bytes and counters. Lock order: `recency`, `stamps`,
+    /// `entries`, then `tenants`.
     tenants: Mutex<TenantLedger>,
     shares: std::sync::RwLock<TenantShares>,
 }
@@ -685,6 +695,8 @@ impl SegmentCache {
             max_bytes,
             entries: Mutex::new(HashMap::new()),
             recency: Mutex::new(VecDeque::new()),
+            stamps: Mutex::new(HashMap::new()),
+            clock: AtomicU64::new(0),
             total_bytes: AtomicU64::new(0),
             tenants: Mutex::new(TenantLedger::default()),
             shares: std::sync::RwLock::new(TenantShares::from_env()),
@@ -698,12 +710,33 @@ impl SegmentCache {
             .clone()
     }
 
+    /// Mark `key` used now. O(1): the order itself is brought up to date
+    /// by [`Self::sync_recency`] when an eviction walk needs it.
     fn touch(&self, key: &SegmentCacheKey) {
-        let mut recency = self.recency.lock().unwrap();
-        if let Some(pos) = recency.iter().position(|k| k == key) {
-            recency.remove(pos);
+        let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut stamps = self.stamps.lock().unwrap();
+        match stamps.get_mut(key) {
+            Some(stamp) => *stamp = now,
+            None => {
+                stamps.insert(key.clone(), now);
+            }
         }
-        recency.push_back(key.clone());
+    }
+
+    /// Bring `recency` to exact least-recently-used order: every stamped
+    /// key, oldest stamp first. Stamps of keys no longer cached are
+    /// dropped. O(n log n), paid by an eviction walk and not by a hit.
+    fn sync_recency(
+        &self,
+        recency: &mut VecDeque<SegmentCacheKey>,
+        entries: &HashMap<SegmentCacheKey, (Arc<TrackedSegment>, u64)>,
+    ) {
+        let mut stamps = self.stamps.lock().unwrap();
+        stamps.retain(|key, _| entries.contains_key(key));
+        let mut order: Vec<(u64, &SegmentCacheKey)> =
+            stamps.iter().map(|(key, stamp)| (*stamp, key)).collect();
+        order.sort_unstable_by_key(|(stamp, _)| *stamp);
+        *recency = order.into_iter().map(|(_, key)| key.clone()).collect();
     }
 
     fn get(&self, key: &SegmentCacheKey) -> Option<Arc<TrackedSegment>> {
@@ -804,6 +837,9 @@ impl SegmentCache {
         let mut recency = self.recency.lock().unwrap();
         let mut entries = self.entries.lock().unwrap();
         let mut tenants = self.tenants.lock().unwrap();
+        if freed < needed {
+            self.sync_recency(&mut recency, &entries);
+        }
         while freed < needed {
             recency.retain(|k| entries.contains_key(k));
             let victim = {
@@ -973,10 +1009,17 @@ impl SegmentCache {
         let mut recency = self.recency.lock().unwrap();
         let mut entries = self.entries.lock().unwrap();
         let mut tenants = self.tenants.lock().unwrap();
+        let mut synced = false;
         loop {
             let total = self.total_bytes.load(Ordering::Relaxed);
             if done(entries.len(), total, freed) {
                 break;
+            }
+            // Only once there is something to evict: this runs at the
+            // start of every search and usually stops right above.
+            if !synced {
+                self.sync_recency(&mut recency, &entries);
+                synced = true;
             }
             // Stale recency keys (entry already gone) are dropped as found.
             recency.retain(|k| entries.contains_key(k));

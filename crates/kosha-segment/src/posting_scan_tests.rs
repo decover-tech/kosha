@@ -1583,9 +1583,9 @@ fn vector_postings_of_all_segments_stay_under_one_budget() {
         0,
         "a dropped segment releases its bytes"
     );
-    assert_eq!(total(&readers), cache.state.lock().unwrap().total_bytes);
+    assert_eq!(total(&readers), cache.state.read().unwrap().total_bytes);
     drop(readers);
-    assert_eq!(cache.state.lock().unwrap().total_bytes, 0);
+    assert_eq!(cache.state.read().unwrap().total_bytes, 0);
     for dir in dirs {
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1625,10 +1625,10 @@ fn postings_cache_evicts_in_exact_lru_order() {
                 }
             }
         }
-        let st = cache.state.lock().unwrap();
+        let st = cache.state.read().unwrap();
         assert!(st.recency.queue.len() <= 2 * st.entries.len() + 64);
     }
-    let st = cache.state.lock().unwrap();
+    let st = cache.state.read().unwrap();
     let mut order: Vec<(u64, usize)> = st.entries.iter().map(|(k, e)| (e.stamp, *k)).collect();
     order.sort_unstable();
     let order: Vec<usize> = order.into_iter().map(|(_, k)| k).collect();
@@ -1649,7 +1649,7 @@ fn text_second_touch_ring_is_unchanged() {
         assert!(!cache.admit_on_miss(k));
     }
     assert!(!cache.admit_on_miss(1), "pushed out of the ring");
-    let st = cache.state.lock().unwrap();
+    let st = cache.state.read().unwrap();
     assert!(st.misses.len() <= POSTINGS_CACHE_MISS_RING);
     assert!(st.miss_order.queue.len() <= 2 * st.misses.len() + 64);
 }
@@ -1713,7 +1713,7 @@ fn evicted_and_removed_entries_are_freed_outside_the_cache_lock() {
             // Last reference (the cache's): is the cache lock free?
             if Arc::strong_count(&self.0) == 1 {
                 FREED.fetch_add(1, Ordering::SeqCst);
-                if CACHE.get().unwrap().state.try_lock().is_err() {
+                if CACHE.get().unwrap().state.try_write().is_err() {
                     FREED_LOCKED.fetch_add(1, Ordering::SeqCst);
                 }
             }

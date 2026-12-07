@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use instant_distance::{Builder, HnswMap, Point, Search};
 use kosha_core::{
@@ -5039,7 +5039,11 @@ struct PostingsCache<K, V> {
     max_bytes: usize,
     /// Boxed: a segment embeds three text caches, and inline state would
     /// make `InvertedAccess`'s variants lopsided.
-    state: Box<Mutex<PostingsCacheState<K, V>>>,
+    ///
+    /// A read-write lock: a hit takes it shared and only sets the entry's
+    /// `touched` flag, so the thousands of hits of one warm kNN query (and
+    /// of every other query running) do not queue behind one another.
+    state: Box<RwLock<PostingsCacheState<K, V>>>,
     /// Account for [`Self::insert`]; the shared vector cache has none and
     /// takes each segment's account per entry ([`Self::insert_for`]).
     account: Option<SharedAccount>,
@@ -5048,8 +5052,13 @@ struct PostingsCache<K, V> {
 struct CacheEntry<V> {
     value: V,
     bytes: usize,
-    /// This entry's latest stamp in [`PostingsCacheState::recency`].
+    /// This entry's position stamp in [`PostingsCacheState::recency`].
     stamp: u64,
+    /// Hit since it was last (re)stamped. Set by [`PostingsCache::get`]
+    /// under the shared lock; an eviction that reaches a touched entry
+    /// clears the flag and moves it to the recent end instead of evicting
+    /// it (CLOCK / second chance).
+    touched: std::sync::atomic::AtomicBool,
     account: Option<SharedAccount>,
 }
 
@@ -5126,7 +5135,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
     fn new(max_bytes: usize, account: Option<SharedAccount>) -> Self {
         Self {
             max_bytes,
-            state: Box::new(Mutex::new(PostingsCacheState {
+            state: Box::new(RwLock::new(PostingsCacheState {
                 entries: HashMap::new(),
                 recency: StampedFifo::new(),
                 total_bytes: 0,
@@ -5137,25 +5146,29 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
         }
     }
 
-    /// The cached value for `key`, marking it most recently used.
+    /// The cached value for `key`, marking it recently used.
+    ///
+    /// Shared lock only: the hit is recorded in the entry's `touched` flag
+    /// and applied to the eviction order when an eviction next reaches the
+    /// entry. A hit used to take the one exclusive lock and append to the
+    /// recency queue; on the process-wide vector cache that was ~6,000
+    /// exclusive acquisitions per kNN query from every scoring thread, and
+    /// the scan cost three to four times the CPU it needs.
     fn get(&self, key: K) -> Option<V> {
         if self.max_bytes == 0 {
             return None;
         }
-        let mut guard = self.state.lock().unwrap();
-        let st = &mut *guard;
-        let entry = st.entries.get_mut(&key)?;
-        entry.stamp = st.recency.stamp(key);
-        let hit = entry.value.clone();
-        let entries = &st.entries;
-        st.recency
-            .compact(entries.len(), |k| entries.get(k).map(|e| e.stamp));
-        Some(hit)
+        let st = self.state.read().unwrap();
+        let entry = st.entries.get(&key)?;
+        entry
+            .touched
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(entry.value.clone())
     }
 
     /// Whether `key` is cached, without touching its recency.
     fn contains(&self, key: K) -> bool {
-        self.max_bytes != 0 && self.state.lock().unwrap().entries.contains_key(&key)
+        self.max_bytes != 0 && self.state.read().unwrap().entries.contains_key(&key)
     }
 
     /// Second-touch admission for the text caches: see
@@ -5179,7 +5192,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
     /// admitted on their second lookup; one-shot ones age out of the
     /// history without disturbing anything.
     fn admit_on_miss_within(&self, key: K, window: usize) -> bool {
-        let mut guard = self.state.lock().unwrap();
+        let mut guard = self.state.write().unwrap();
         let st = &mut *guard;
         if st.misses.remove(&key).is_some() {
             return true;
@@ -5219,7 +5232,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
     /// query re-read and re-decoded ~700 MB.
     fn vector_miss_window(&self, estimate: usize) -> usize {
         let mean = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.read().unwrap();
             if st.entries.is_empty() {
                 estimate
             } else {
@@ -5257,13 +5270,14 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
         // segment waits on this lock.
         let mut gone: Vec<CacheEntry<V>> = Vec::new();
         {
-            let mut guard = self.state.lock().unwrap();
+            let mut guard = self.state.write().unwrap();
             let st = &mut *guard;
             let stamp = st.recency.stamp(key);
             let entry = CacheEntry {
                 value,
                 bytes,
                 stamp,
+                touched: std::sync::atomic::AtomicBool::new(false),
                 account: account.cloned(),
             };
             if let Some(old) = st.entries.insert(key, entry) {
@@ -5278,6 +5292,20 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
                 else {
                     break;
                 };
+                // Hit since it was stamped: a second chance at the recent
+                // end, flag cleared. No hit can set a flag while this
+                // exclusive lock is held, so the loop ends.
+                if st
+                    .entries
+                    .get(&oldest)
+                    .is_some_and(|e| e.touched.swap(false, std::sync::atomic::Ordering::Relaxed))
+                {
+                    let stamp = st.recency.stamp(oldest);
+                    if let Some(entry) = st.entries.get_mut(&oldest) {
+                        entry.stamp = stamp;
+                    }
+                    continue;
+                }
                 if let Some(evicted) = st.entries.remove(&oldest) {
                     st.total_bytes -= evicted.bytes;
                     gone.push(evicted);
@@ -5302,7 +5330,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
     fn remove_where(&self, doomed: impl Fn(&K) -> bool) {
         let removed = {
             // Reachable from `Drop`: a poisoned lock must not panic there.
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
             let st = &mut *guard;
             let removed: Vec<CacheEntry<V>> = st
                 .entries
@@ -5320,7 +5348,7 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
 
     /// Bytes held by the entries `selected` picks. O(entries).
     fn resident_bytes_where(&self, selected: impl Fn(&K) -> bool) -> usize {
-        let st = self.state.lock().unwrap();
+        let st = self.state.read().unwrap();
         st.entries
             .iter()
             .filter(|(key, _)| selected(key))
@@ -5358,7 +5386,7 @@ impl<K, V> Drop for PostingsCache<K, V> {
         // Taken under the lock, reported outside it (same lock-order
         // discipline as `insert_for`).
         let gone: Vec<CacheEntry<V>> = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.entries.drain().map(|(_, entry)| entry).collect()
         };
         release_and_free(gone);
