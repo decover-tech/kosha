@@ -579,6 +579,13 @@ pub(crate) fn handle_internal_shard_write(
             if let Some(response) = read_only_rejection(state, &root) {
                 return response;
             }
+            // Before the schema seed, which writes the shard's state: a
+            // shard of a root being deleted here is not touched
+            // (`delete_gate`). The write below takes it again.
+            let _gate = match state.enter_write(&shard) {
+                Ok(gate) => gate,
+                Err(response) => return response,
+            };
             seed_shard_schema_from_root(state, &root, &shard);
             let mode = WriteMode {
                 skip_backpressure,

@@ -128,6 +128,9 @@ impl AppState {
         parent: &NamespaceId,
         child: &NamespaceId,
     ) -> Result<Manifest, String> {
+        // Creating `child` writes it: refused while `child` is being
+        // deleted on this process (`delete_gate`).
+        let _gate = self.enter_write(child)?;
         let _lineage = self.branch_lock.lock().unwrap();
         // The branch starts from everything the parent has acknowledged.
         flush_and_publish_namespace(self, parent)?;
@@ -431,6 +434,9 @@ impl AppState {
         ns: &NamespaceId,
         parent: Option<&str>,
     ) -> Result<(Manifest, Reclaimed, kosha_core::deletion::DeletionRecord), String> {
+        // No write to the branch (or a shard of it) runs or starts until it
+        // is gone (`delete_gate`); taken before any lock a write may wait for.
+        let _gate = self.delete_gate.begin_delete(ns);
         let _lineage = self.branch_lock.lock().unwrap();
         let stored = self
             .controller

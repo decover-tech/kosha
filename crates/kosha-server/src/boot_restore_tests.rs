@@ -31,7 +31,7 @@ fn template_segment() -> PathBuf {
         },
     );
     let ns = NamespaceId("template".into());
-    state.ensure_writable(&ns).unwrap();
+    drop(state.ensure_writable(&ns).unwrap());
     let docs = (0..5)
         .map(|i| Document {
             id: DocumentId(format!("d{i}")),

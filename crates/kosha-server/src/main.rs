@@ -73,6 +73,7 @@ mod console_net;
 mod console_oauth;
 mod console_saml;
 mod dashboard;
+mod delete_gate;
 mod deletion_purge;
 mod dict_spans;
 mod doc_read;
@@ -255,6 +256,9 @@ struct AppState {
     orgs: org_admin::OrgBackend,
     internal_service_key: Option<String>,
     publication_locks: Mutex<HashMap<NamespaceId, Arc<Mutex<()>>>>,
+    /// Writes against a namespace DELETE on this process
+    /// ([`delete_gate`]): writes take it shared, a delete exclusive.
+    delete_gate: delete_gate::DeleteGate,
     /// Serializes namespace branch creation and deletion (#208), so a
     /// deletion's reference set cannot miss a branch being created from
     /// the namespace it deletes.
@@ -3056,6 +3060,7 @@ impl AppState {
                 .ok()
                 .filter(|k| !k.is_empty()),
             publication_locks: Mutex::new(HashMap::new()),
+            delete_gate: delete_gate::DeleteGate::default(),
             branch_lock: Mutex::new(()),
             metrics,
             ingest_stats,
@@ -3693,10 +3698,29 @@ impl AppState {
         }
     }
 
-    /// Refuse a write to `ns` this writer does not own (#254): `Err` is a
-    /// ready-to-send 503 + `Retry-After`. Takes the lease when it is free,
-    /// so the first write to a namespace claims it.
-    fn ensure_writable(&self, ns: &NamespaceId) -> Result<(), String> {
+    /// Refuse a write to `ns` this writer does not own (#254), or one that
+    /// meets a delete of its namespace on this process ([`delete_gate`]):
+    /// `Err` is a ready-to-send 503 + `Retry-After`. Takes the lease when
+    /// it is free, so the first write to a namespace claims it.
+    ///
+    /// The guard keeps a delete of `ns` (or of its root) out until the
+    /// write answers: hold it to the end of the write.
+    fn ensure_writable(&self, ns: &NamespaceId) -> Result<delete_gate::WriteGuard<'_>, String> {
+        // Before the lease: a write refused here takes nothing.
+        let gate = self.enter_write(ns)?;
+        if let Some(reason) = self.publication_lag.unpublishable_reason(ns) {
+            return Err(ApiError::new(
+                ErrorCode::Internal,
+                format!("write refused: namespace {} cannot publish: {reason}", ns.0),
+            )
+            .redact(format!(
+                "write refused: the namespace cannot publish ({}); delete it, or restart the \
+                 writer",
+                publish_lag::UNPUBLISHABLE
+            ))
+            .detail("reason", "namespace_unpublishable")
+            .into_raw());
+        }
         if let Err(error) = self.writer_token(ns) {
             return Err(self.write_refusal(&error));
         }
@@ -3706,6 +3730,27 @@ impl AppState {
                 ErrorCode::Unavailable,
                 format!("cannot load the namespace's deletion data: {error}"),
             )
+            .retry_after(Duration::from_secs(1))
+            .into_raw()
+        })?;
+        Ok(gate)
+    }
+
+    /// Let a write that can create or change `ns` in past the delete gate
+    /// ([`delete_gate`]); `Err` is a ready-to-send 503 + `Retry-After`
+    /// while a delete of its root runs on this process. Hold the guard
+    /// until the write answers.
+    fn enter_write(&self, ns: &NamespaceId) -> Result<delete_gate::WriteGuard<'_>, String> {
+        self.delete_gate.enter_write(ns).map_err(|deleting| {
+            ApiError::new(
+                ErrorCode::Unavailable,
+                format!(
+                    "write refused: namespace '{}' is being deleted; retry once the delete \
+                     finished (a write after it starts a new, empty namespace)",
+                    namespace_deletion::short_name(&deleting.root)
+                ),
+            )
+            .detail("reason", "namespace_deleting")
             .retry_after(Duration::from_secs(1))
             .into_raw()
         })
@@ -5101,6 +5146,46 @@ impl AppState {
         );
     }
 
+    /// A write's registration just created `ns`'s rows while this writer
+    /// holds a published copy of it: discard that copy if it is the
+    /// incarnation another process deleted, keep it if it is the new one.
+    /// Returns whether it discarded. The caller holds `ns`'s publication
+    /// lock.
+    ///
+    /// The versions tell them apart. A deleted incarnation's published
+    /// version is at most the version the store retired it at, and the
+    /// rows a registration creates start above that
+    /// ([`kosha_core::initial_manifest_version`]). The copy this writer's
+    /// own delete left (`delete_namespace_recorded` drops it at the next
+    /// incarnation's first version) starts at or above it: discarding that
+    /// one would drop writes acknowledged after the delete.
+    fn discard_if_deleted_elsewhere(&self, ns: &NamespaceId) -> bool {
+        let Some(held) = self.indexer.published_version(ns).filter(|&v| v > 0) else {
+            return false;
+        };
+        let stored = self.controller.lock().unwrap().manifest_version(ns);
+        let why = match stored {
+            Ok(Some(created)) if held >= created => return false,
+            Ok(Some(created)) => format!(
+                "a write re-created it at version {created}; this writer's copy, published at \
+                 version {held}, is the deleted incarnation"
+            ),
+            Ok(None) => format!(
+                "a write re-created it, and it is gone again; this writer's copy was published at \
+                 version {held}"
+            ),
+            // Unknown which copy this is: the delete wins, as it did before
+            // the versions were compared. Keeping a deleted incarnation
+            // would publish deleted documents into the new one.
+            Err(error) => format!(
+                "a write re-created it; the stored version could not be read ({error}), so this \
+                 writer's copy published at version {held} is treated as the deleted incarnation"
+            ),
+        };
+        self.discard_deleted_incarnation(ns, &why);
+        true
+    }
+
     /// Register `ns` in the control store the first time this process
     /// writes to it ([`registered`]). A failed registration is retried by
     /// the next write; the manifest compare-and-swap creates the rows of a
@@ -5187,6 +5272,22 @@ impl AppState {
         }
     }
 
+    /// No publication of `ns` can succeed on this pod (F5): stop retrying
+    /// it, refuse writes to it, and say so once at ERROR. A delete of the
+    /// namespace clears it (`forget_namespace_caches`); so does a restart,
+    /// which rebuilds the unpublished segments from the write-ahead log.
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    fn note_unpublishable(&self, ns: &NamespaceId, detail: &str) {
+        if self.publication_lag.unpublishable(ns, detail) {
+            eprintln!(
+                "ERROR: namespace {} cannot publish: {detail}; its publications are no longer \
+                 retried and writes to it are refused until it is deleted or this pod restarts \
+                 (a restart rebuilds unpublished segments from the write-ahead log)",
+                ns.0
+            );
+        }
+    }
+
     /// One publication of `ns` with the real upload. First, without the
     /// publication lock, upload the segments the manifest already has that
     /// are not in S3 yet ([`Self::upload_ahead`]); then, under the lock,
@@ -5197,6 +5298,13 @@ impl AppState {
     /// false` returns `Ok(false)` instead of waiting for a running
     /// publication of `ns`.
     fn publish_pass(&self, ns: &NamespaceId, fenced: bool, wait: bool) -> Result<bool, KoshaError> {
+        // Nothing to retry: a segment this pass would upload is gone.
+        if let Some(reason) = self.publication_lag.unpublishable_reason(ns) {
+            return Err(KoshaError::NotFound(format!(
+                "namespace {} cannot publish: {reason}",
+                ns.0
+            )));
+        }
         if !wait && self.publication_running(ns) {
             return Ok(false);
         }
@@ -5700,6 +5808,16 @@ impl AppState {
                             valid.push(id);
                         }
                         Err(e) => {
+                            // Under the publication lock (`wait`), the
+                            // manifest is the one being committed, and an
+                            // unsynced segment it lists has no copy but the
+                            // local one (retired segments are reclaimed only
+                            // after a commit drops them, the cache evicts
+                            // only uploaded ones): retrying cannot bring it
+                            // back.
+                            if wait && !dir.is_dir() {
+                                self.note_unpublishable(ns, &e);
+                            }
                             first_error.get_or_insert(KoshaError::NotFound(e));
                         }
                     }
@@ -12211,6 +12329,11 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
     if let Err(response) = check_namespace_quota(state, &id) {
         return response;
     }
+    // Refused while a delete of it runs here (`delete_gate`); held to the answer.
+    let _gate = match state.enter_write(&id) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
 
     let lock = state.publication_lock(&id);
     let guard = lock.lock().unwrap();
@@ -13005,7 +13128,9 @@ fn index_into_with(
     let write_metrics = state.ingest_stats.metrics();
     let ns = ns.clone();
     // Only the namespace's writer-lease holder accepts writes (#254).
-    state.ensure_writable(&ns)?;
+    // Held to the answer: a delete of the namespace waits for this write
+    // or refuses it, never runs through it (`delete_gate`).
+    let _gate = state.ensure_writable(&ns)?;
     // Unindexed backlog at its cap (#255): refuse before buffering more.
     // Per written namespace, so a sharded namespace caps each shard.
     if let Some(response) = state
@@ -13025,10 +13150,11 @@ fn index_into_with(
     {
         let lock = state.publication_lock(&ns);
         let _guard = lock.lock().unwrap();
-        state.discard_deleted_incarnation(&ns, "a write re-created it");
-        // The discard forgot the registration with the rest; the rows this
-        // write created exist.
-        state.ensure_namespace_registered(&ns);
+        if state.discard_if_deleted_elsewhere(&ns) {
+            // The discard forgot the registration with the rest; the rows
+            // this write created exist.
+            state.ensure_namespace_registered(&ns);
+        }
     }
 
     // Upsert may rewrite immutable segments that hold prior versions of the
@@ -13628,7 +13754,7 @@ fn replace_into(
     mode: WriteMode,
 ) -> Result<usize, WriteFailure> {
     let namespace = namespace.clone();
-    state.ensure_writable(&namespace)?;
+    let _gate = state.ensure_writable(&namespace)?;
     if let Some(response) = state
         .unindexed_backpressure(&namespace)
         .filter(|_| !mode.skip_backpressure)
@@ -13917,6 +14043,10 @@ fn run_idle_flush_tick(
             pending_since.remove(&ns);
             continue;
         }
+        // Retrying cannot succeed (`note_unpublishable`, logged once).
+        if state.publication_lag.unpublishable_reason(&ns).is_some() {
+            continue;
+        }
         let since = *pending_since.entry(ns.clone()).or_insert(now);
         if now.saturating_duration_since(since) < max_age {
             continue;
@@ -14031,7 +14161,7 @@ fn delete_in(
     metered_as: &NamespaceId,
     filter: &kosha_core::FilterClause,
 ) -> Result<(usize, u64), String> {
-    state.ensure_writable(ns)?;
+    let _gate = state.ensure_writable(ns)?;
     #[cfg(feature = "s3")]
     if let Some(manifest) = state.indexer.manifest_cloned(ns) {
         let time_field = manifest.effective_time_field();
@@ -14114,6 +14244,9 @@ fn handle_stats(state: &AppState) -> String {
             // appear as their own `{root}/_shard-XXXX` entries.
             if let Some(shards) = manifest.shards {
                 entry["shards"] = serde_json::json!(shards);
+            }
+            if let Some(reason) = state.publication_lag.unpublishable_reason(&ns) {
+                entry["unpublishable"] = serde_json::json!(reason);
             }
             if state.ingest_host.is_some() {
                 add_manifest_follow_stats(state, &ns, &mut entry);
@@ -15894,6 +16027,11 @@ fn handle_put_schema_with_ns(
     ) {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
+    // Refused while a delete of it runs here (`delete_gate`); held to the answer.
+    let _gate = match state.enter_write(&ns) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
     let changed = match state.indexer.set_schema(&ns, schema.clone()) {
         Ok(changed) => changed,
         Err(KoshaError::InvalidQuery(message)) if schema_rules::is_reindex_refusal(&message) => {
@@ -16035,6 +16173,12 @@ fn handle_put_shards_with_ns(
             };
         }
     }
+    // The split and grow above take it themselves (`ensure_writable`).
+    // Refused while a delete of it runs here (`delete_gate`); held to the answer.
+    let _gate = match state.enter_write(&ns) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
     let changed = match state.indexer.set_shard_count(&ns, shards) {
         Ok(changed) => changed,
         Err(KoshaError::InvalidQuery(message)) => {
@@ -16144,6 +16288,11 @@ fn handle_put_metadata_with_ns(
     let pinning = match parse_pinning(&value) {
         Ok(pinning) => pinning,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+    // Refused while a delete of it runs here (`delete_gate`); held to the answer.
+    let _gate = match state.enter_write(&ns) {
+        Ok(gate) => gate,
+        Err(response) => return response,
     };
     let Some(manifest) = state.indexer.manifest_shared(&ns) else {
         return namespace_not_found(&ns.0);
@@ -18609,6 +18758,12 @@ fn handle_import_namespace(body: &[u8], _tenant: &str, state: &AppState) -> Stri
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let ns = NamespaceId(ns_raw.to_string());
+        // Refused while a delete of it runs here (`delete_gate`): the import
+        // would re-create it inside the prefix the delete erases.
+        let _gate = match state.enter_write(&ns) {
+            Ok(gate) => gate,
+            Err(response) => return response,
+        };
 
         if !overwrite {
             let published = state.controller.lock().unwrap().manifest_cloned(&ns);

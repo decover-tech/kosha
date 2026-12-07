@@ -15,6 +15,9 @@ struct LeasedStore {
     /// Runs once, inside the next `ensure_namespace`: something happening
     /// while a write is in flight.
     on_ensure: Arc<Mutex<Option<Hook>>>,
+    /// Runs once, at the start of the next `manifest_versions`: something
+    /// another process does while a delete lists the store.
+    on_versions: Arc<Mutex<Option<Hook>>>,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -25,6 +28,7 @@ impl LeasedStore {
             inner,
             takeover_before_next_cas: Default::default(),
             on_ensure: Default::default(),
+            on_versions: Default::default(),
         }
     }
 }
@@ -74,6 +78,12 @@ impl ControlStore for LeasedStore {
     }
     fn list_namespaces(&self) -> Vec<NamespaceId> {
         self.inner.lock().unwrap().list_namespaces().to_vec()
+    }
+    fn manifest_versions(&self) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
+        if let Some(hook) = self.on_versions.lock().unwrap().take() {
+            hook();
+        }
+        self.inner.lock().unwrap().manifest_versions()
     }
     fn namespace_count(&self) -> usize {
         self.inner.lock().unwrap().namespace_count()
@@ -2732,3 +2742,6 @@ fn an_unwinding_wal_indexer_releases_its_leases() {
     drop(wal_indexer::ReleaseOnPanic(&a));
     assert!(b.writer_leases.token(&other, &b.controller).is_err());
 }
+
+#[path = "delete_gate_tests.rs"]
+mod delete_gate_tests;

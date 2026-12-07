@@ -141,6 +141,10 @@ struct Entry {
     rate: Option<f64>,
     /// Why the latest publication failed, while no later one committed.
     last_error: Option<PublicationFailure>,
+    /// Why no publication of this namespace can ever succeed on this pod
+    /// (a segment its manifest lists is gone from local disk before it was
+    /// uploaded). Set once; goes with the namespace (`forget`).
+    unpublishable: Option<String>,
 }
 
 /// A failed publication, as a refused write reports it: `public` names the
@@ -170,6 +174,11 @@ impl PublicationFailure {
         }
     }
 }
+
+/// The public reason of a namespace that can no longer publish
+/// ([`PublicationLag::unpublishable`]).
+pub(crate) const UNPUBLISHABLE: &str =
+    "a segment it lists is missing from local disk before it was uploaded";
 
 /// Per-namespace publication lag on a writer. One small entry per
 /// namespace written, dropped with the namespace.
@@ -281,6 +290,28 @@ impl PublicationLag {
     /// The failure of `ns`'s latest publication, if none committed since.
     pub(crate) fn last_error(&self, ns: &NamespaceId) -> Option<PublicationFailure> {
         self.lock().get(ns).and_then(|e| e.last_error.clone())
+    }
+
+    /// No publication of `ns` can succeed on this pod (`detail` says why).
+    /// Returns whether this is news (the first time it was recorded).
+    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
+    pub(crate) fn unpublishable(&self, ns: &NamespaceId, detail: &str) -> bool {
+        let mut entries = self.lock();
+        let entry = entries.entry(ns.clone()).or_default();
+        entry.last_error = Some(PublicationFailure {
+            public: UNPUBLISHABLE,
+            detail: detail.to_string(),
+        });
+        if entry.unpublishable.is_some() {
+            return false;
+        }
+        entry.unpublishable = Some(detail.to_string());
+        true
+    }
+
+    /// Why no publication of `ns` can succeed on this pod, if that is so.
+    pub(crate) fn unpublishable_reason(&self, ns: &NamespaceId) -> Option<String> {
+        self.lock().get(ns).and_then(|e| e.unpublishable.clone())
     }
 
     pub(crate) fn forget(&self, ns: &NamespaceId) {
