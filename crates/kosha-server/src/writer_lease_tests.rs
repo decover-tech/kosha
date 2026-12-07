@@ -428,12 +428,8 @@ struct IngestDirStorage<'a> {
 }
 
 impl CompactionStorage for IngestDirStorage<'_> {
-    fn segment_sizes(
-        &self,
-        ns: &NamespaceId,
-        manifest: &kosha_core::Manifest,
-    ) -> HashMap<kosha_core::SegmentId, u64> {
-        manifest
+    fn segment_sizes(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> SegmentSizes {
+        let sizes = manifest
             .segments
             .iter()
             .filter_map(|e| {
@@ -443,7 +439,8 @@ impl CompactionStorage for IngestDirStorage<'_> {
                     local_dir_bytes(&self.remote.join(rel))?,
                 ))
             })
-            .collect()
+            .collect();
+        (sizes, None)
     }
     fn hydrate(&self, seg_paths: &[PathBuf]) {
         self.requested.lock().unwrap().extend_from_slice(seg_paths);
@@ -1390,12 +1387,8 @@ fn indexer_compaction_evicts_published_output_from_local_disk() {
         local: PathBuf,
     }
     impl CompactionStorage for EvictingStorage {
-        fn segment_sizes(
-            &self,
-            ns: &NamespaceId,
-            manifest: &kosha_core::Manifest,
-        ) -> HashMap<kosha_core::SegmentId, u64> {
-            manifest
+        fn segment_sizes(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> SegmentSizes {
+            let sizes = manifest
                 .segments
                 .iter()
                 .filter_map(|e| {
@@ -1405,7 +1398,8 @@ fn indexer_compaction_evicts_published_output_from_local_disk() {
                         local_dir_bytes(&self.remote.join(rel))?,
                     ))
                 })
-                .collect()
+                .collect();
+            (sizes, None)
         }
         fn hydrate(&self, seg_paths: &[PathBuf]) {
             fn copy(from: &std::path::Path, to: &std::path::Path) {
