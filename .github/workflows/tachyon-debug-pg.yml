@@ -1,4 +1,4 @@
-# Throwaway (never merged): where `docker exec` lands in a Tachyon job VM.
+# Throwaway (never merged): why soak.py's self-test sees ~1 s p99 on Tachyon.
 name: tachyon-debug-pg
 on:
   push:
@@ -6,66 +6,55 @@ on:
 permissions:
   contents: read
 jobs:
-  exec:
+  soak:
     runs-on: tachyon-ubuntu-24.04-4x
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - name: docker config
-        continue-on-error: true
+      - uses: actions/checkout@v4
+        with:
+          ref: 08382fc4aec4dbdad449d24b4f9fedaf12c4a579
+      - name: facts
         run: |
           set +e -x
-          ls -la /etc/docker/ 2>&1; cat /etc/docker/daemon.json 2>&1
-          sudo ls /var/lib/docker 2>&1; sudo ls -la /var/lib/docker/network/files 2>&1
-          sudo cat /proc/1/root/etc/docker/daemon.json 2>&1
-          sudo md5sum /proc/1/root/run/tachyon/base/etc/docker/daemon.json /etc/docker/daemon.json 2>&1
-      - name: netfilter in the VM
-        continue-on-error: true
+          nproc; uname -r; python3 --version
+          sysctl net.core.somaxconn net.ipv4.tcp_syncookies net.ipv4.tcp_max_syn_backlog net.ipv4.tcp_abort_on_overflow
+          cat /proc/sys/kernel/random/entropy_avail
+          grep -E 'MemTotal|MemAvailable' /proc/meminfo
+      - name: soak self-test x3 with TCP counters
         run: |
-          set +e -x
-          uname -a; cat /proc/cmdline
-          update-alternatives --display iptables | head -5
-          sudo iptables --version; sudo iptables -t nat -L -n 2>&1 | head -5
-          sudo iptables-legacy -t nat -L -n 2>&1 | head -5
-          sudo nft list tables 2>&1 | head
-          ls /proc/net/ | tr '\n' ' '; echo
-          ls /proc/net/netfilter 2>&1; cat /proc/net/ip_tables_names 2>&1
-          (zcat /proc/config.gz 2>/dev/null || cat /boot/config-$(uname -r) 2>/dev/null) | grep -E 'NF_TABLES|IP_NF_IPTABLES|NETFILTER_XTABLES|NF_NAT=' 
-          ls /lib/modules 2>&1; lsmod 2>&1 | head
-          sudo ls -la /proc/1/root/lib/modules 2>&1 | head
-          ip -br link; ip netns 2>&1
-          sudo readlink /proc/1/ns/net /proc/self/ns/net
-      - name: dockerd state (F35 deploy check)
-        continue-on-error: true
+          set +e
+          ctr() { python3 - <<'PY'
+          import re
+          L=open('/proc/net/netstat').read().split('\n')
+          for i in range(0,len(L)-1,2):
+              k,v=L[i].split(),L[i+1].split()
+              for a,b in zip(k,v):
+                  if a in('ListenOverflows','ListenDrops','TCPTimeouts','TCPSynRetrans','TCPReqQFullDrop','TCPReqQFullDoCookies'): print(' ',a,b)
+          s=open('/proc/net/snmp').read().split('\n')
+          for i in range(0,len(s)-1,2):
+              if s[i].startswith('Tcp:'):
+                  for a,b in zip(s[i].split(),s[i+1].split()):
+                      if a in('RetransSegs','AttemptFails'): print(' ',a,b)
+          PY
+          }
+          for i in 1 2 3; do echo "== run $i before"; ctr; /usr/bin/time -v python3 scripts/soak/soak.py --self-test 2>&1 | grep -E 'FAIL|self-test|Elapsed|context switches' | cut -c1-200; echo "== run $i after"; ctr; done
+      - name: loopback latency probe (ThreadingHTTPServer, backlog 5 vs 128)
         run: |
-          set +e -x
-          id; hostname; getent hosts "$(hostname)" || true
-          sudo -n true && echo SUDO-OK || echo SUDO-FAILS
-          ls -la /var/run/docker.sock /run/docker.sock /run/docker.pid 2>&1 || true
-          readlink -f /var/run
-          ps -eo pid,ppid,stat,etimes,args | grep -E 'dockerd|containerd|tachyon' | grep -v grep || echo NO-DOCKERD
-          for p in $(pgrep -x dockerd); do sudo readlink /proc/$p/root /proc/$p/cwd /proc/$p/ns/mnt; readlink /proc/self/ns/mnt; sudo ls -la /proc/$p/root/run | head -20; sudo head -5 /proc/$p/mountinfo; done
-          sudo ls -la /proc/1/root/run/tachyon 2>&1 | head
-          docker version 2>&1 | tail -15 || true
-          for i in 1 2 3 4 5 6; do docker info >/dev/null 2>&1 && { echo "DOCKER-UP after ${i}x5s"; break; }; sleep 5; done
-          docker info 2>&1 | head -20 || true
-          sudo dmesg 2>&1 | tail -20 || true
-      - name: postgres health check (compose's pg_isready)
-        run: |
-          docker run -d --name pg -e POSTGRES_PASSWORD=x -e POSTGRES_USER=kosha \
-            --health-cmd 'pg_isready -U kosha' --health-interval 1s --health-retries 60 -p 5432:5432 postgres:16-alpine
-          for i in $(seq 1 60); do s=$(docker inspect -f '{{.State.Health.Status}}' pg); echo "$i $s"; [ "$s" = healthy ] && break; sleep 1; done
-          docker inspect -f '{{json .State.Health.Log}}' pg | head -c 600; echo
-          docker exec pg sh -c 'head -1 /etc/os-release; which pg_isready'
-          [ "$(docker inspect -f '{{.State.Health.Status}}' pg)" = healthy ]
-          docker run --rm alpine:3.20 sh -c 'wget -q -O /dev/null https://github.com && echo container-egress-ok'
-          (exec 3<>/dev/tcp/127.0.0.1/5432) && echo published-port-ok
-      - name: container main process vs docker exec
-        run: |
-          docker run -d --name probe alpine:3.20 sleep 300
-          echo "--- main process (docker run):"; docker run --rm alpine:3.20 sh -c 'head -1 /etc/os-release; ls /run/tachyon 2>&1 | head -2'
-          echo "--- docker exec into the container:"; docker exec probe sh -c 'head -1 /etc/os-release; echo "pwd=$(pwd)"; ls -d /run/tachyon /run/tachyon/root /usr/local/bin/tachyon-guest 2>&1; ls /run/tachyon 2>&1 | head; cat /proc/self/mountinfo | head -3'
-          echo "--- the job step itself:"; head -1 /etc/os-release; ls -d /run/tachyon /usr/local/bin/tachyon-guest 2>&1; head -3 /proc/self/mountinfo
-          echo "--- container init's root vs exec's root (inode of /):"
-          pid=$(docker inspect -f '{{.State.Pid}}' probe); echo "container pid $pid"
-          docker exec probe stat -c 'exec / inode=%i dev=%d' /
-          docker exec probe sh -c 'stat -c "init / (via /proc/1/root) inode=%i dev=%d" /proc/1/root/'
+          python3 - <<'PY'
+          import http.server, threading, time, urllib.request
+          from concurrent.futures import ThreadPoolExecutor
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(s):
+                  s.send_response(200); s.send_header('Content-Length','2'); s.end_headers(); s.wfile.write(b'ok')
+              def log_message(*a): pass
+          for q in (5,128):
+              cls=type('S',(http.server.ThreadingHTTPServer,),{'request_queue_size':q})
+              srv=cls(('127.0.0.1',0),H); threading.Thread(target=srv.serve_forever,daemon=True).start()
+              url='http://127.0.0.1:%d/'%srv.server_port
+              def one(_):
+                  t=time.perf_counter(); urllib.request.urlopen(url,timeout=10).read(); return time.perf_counter()-t
+              for conc in (4,16,32):
+                  with ThreadPoolExecutor(conc) as p: d=sorted(p.map(one,range(2000)))
+                  print(f'backlog {q:3} conc {conc:2}: p50 {d[1000]*1e3:7.2f}ms p99 {d[1980]*1e3:7.2f}ms max {d[-1]*1e3:7.2f}ms  >900ms: {sum(x>0.9 for x in d)}')
+              srv.shutdown()
+          PY
