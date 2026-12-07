@@ -6,6 +6,27 @@ workspace crates). The clients keep their own changelogs under `clients/*/`.
 A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 (`.github/workflows/release.yml`).
 
+## [0.7.4] - 2026-12-06
+
+Hotfix on the `0.7.x` line carrying PR #932 (Hot-NVMe `posting_blob_presence` fast path & zero-clone cache updates, plus class-first `warm::plan` ordering):
+
+- **Eliminate `22–40 ms` Hot-NVMe per-query `hydrate` overhead (#932)**:
+  - `ensure_query_dict_and_postings` now records `"inverted.idx"` alongside
+    confirmed local posting shards and short-circuits cached whole-file
+    segments at the top of the loop with zero disk `stat()` syscalls and zero
+    S3 GETs (previously 0% presence hits on v9 blocked Hot-NVMe segments).
+  - Unseen terms on whole-file segments skip re-statting already-cached files
+    and only verify newly touched shards.
+  - `ensure_query_dict_and_postings`, `ensure_query_postings`, and
+    `ensure_posting_blobs_local` drop their `Arc` read snapshot before locking
+    `posting_blob_presence`, so `Arc::make_mut` mutates in place instead of
+    deep-cloning the entire namespace presence `HashMap` on every miss.
+- **Class-first tie-breaking in `warm::plan` (#932)**:
+  - Changes tie-break ordering from `(candidate, segment, class)` to
+    `(candidate, class, segment)` so `warm_run` batches `Postings` across all
+    segments at full `batch_len` concurrency and completes BM25 warming before
+    downloading bulk `DocStore`/`Vectors` files.
+
 ## [0.7.3] - 2026-12-06
 
 Hotfix on the `0.7.x` line carrying PR #929 (bloom short-circuit fix, parallel
