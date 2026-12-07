@@ -13809,7 +13809,7 @@ mod tests {
         };
         let idx = Indexer::new(dir.clone());
         assert!(idx
-            .index_wal_records(&ns, "ingest-0", &[(1, record("a")), (2, record("b"))])
+            .index_wal_records(&ns, "ingest-0", vec![(1, record("a")), (2, record("b"))])
             .unwrap());
         let published = publish(&idx, &ns);
         assert_eq!(published.wal_checkpoint_for("ingest-0"), 2);
@@ -13829,7 +13829,7 @@ mod tests {
             .index_wal_records(
                 &ns,
                 "ingest-0",
-                &[(3, record("c")), (4, record("d")), (5, record("e"))]
+                vec![(3, record("c")), (4, record("d")), (5, record("e"))]
             )
             .unwrap());
         let overlap = |remote: &Manifest| idx.unpublished_wal_overlap(&ns, remote);
@@ -13869,11 +13869,11 @@ mod tests {
         };
         let idx = Indexer::new(dir.clone());
         assert!(idx
-            .index_wal_records(&ns, "ingest-0", &[(1, record("a")), (2, record("b"))])
+            .index_wal_records(&ns, "ingest-0", vec![(1, record("a")), (2, record("b"))])
             .unwrap());
         let committed = publish(&idx, &ns);
         assert!(idx
-            .index_wal_records(&ns, "ingest-0", &[(3, record("c")), (4, record("d"))])
+            .index_wal_records(&ns, "ingest-0", vec![(3, record("c")), (4, record("d"))])
             .unwrap());
         assert_eq!(wal_sequence(&idx, &ns), 4);
 
@@ -13887,7 +13887,7 @@ mod tests {
             "the stale counter this guards against"
         );
         assert!(idx
-            .index_wal_records(&ns, "ingest-0", &[(3, record("c"))])
+            .index_wal_records(&ns, "ingest-0", vec![(3, record("c"))])
             .unwrap());
         let manifest = idx.manifest(&ns).unwrap();
         assert_eq!(
