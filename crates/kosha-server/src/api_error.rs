@@ -223,7 +223,7 @@ impl ErrorCode {
             Self::TenantWriteRateExceeded => "The tenant's write rate limit.",
             Self::TenantQueueFull => "The tenant's share of the search queue is full.",
             Self::Overloaded => {
-                "The pod shed the request (scoring queue, memory, hydration, unindexed backlog); `details.reason` says which."
+                "The pod shed the request (scoring queue, memory, hydration, unindexed or publication backlog); `details.reason` says which. A write to a sharded namespace is shed whole, before any shard applies its part, when a shard it touches is behind; a shard another ingest pod writes is checked only when its part arrives there, so the other shards' parts may have applied (`_bulk` gives each item its own status)."
             }
             Self::Internal => {
                 "An unexpected server error. Quote `request_id` when reporting it."
