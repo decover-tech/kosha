@@ -1,8 +1,9 @@
 -- Automatic plaintext scrub of API keys (#346).
 --
--- Additive and idempotent. Embedded in the server binary and re-run on
--- every startup (see kosha-control/src/postgres.rs); `make db-migrate` also
--- runs it as the RDS admin before 002.
+-- Additive and idempotent. Embedded in the server binary and run at boot,
+-- again whenever kosha.schema_migrations lacks its current text (see
+-- kosha-control/src/postgres.rs); `make db-migrate` also runs it as the RDS
+-- admin before 002.
 --
 -- Rows created before hashed keys (003_scoped_api_keys) still hold the key
 -- itself in kosha.api_keys.api_key, because a server build from before
