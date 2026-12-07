@@ -79,7 +79,8 @@ impl RemotePrefixStore for s3_storage::S3Storage {
 }
 
 /// Why a pending namespace deletion cannot be finished right now.
-const RECREATED: &str = "the namespace was re-created before the storage of its deleted \
+pub(crate) const RECREATED: &str =
+    "the namespace was re-created before the storage of its deleted \
      incarnation was reclaimed, and both now share one prefix; deleting the namespace again \
      reclaims everything and lets this record complete";
 
@@ -272,7 +273,7 @@ impl AppState {
     /// root's shard count), every stored `{root}/_shard-NNNN` row (orphans
     /// an earlier delete left, #W1R8), and every shard this writer holds
     /// state for. `Err`: the control store could not be listed.
-    fn shards_of(
+    pub(crate) fn shards_of(
         &self,
         root: &NamespaceId,
         listed: Vec<NamespaceId>,
@@ -448,6 +449,9 @@ impl AppState {
             }
         };
         let (shard_failure, shard_cleanup) = self.drop_deleted_shards(id, &shard_ids);
+        // A shard row that could not be dropped still sits under the
+        // prefix; the erase below waits for it, and the record names why.
+        let shards_left = shard_failure.clone();
         if let Some(e) = shard_failure {
             failure.get_or_insert(e);
         }
@@ -480,10 +484,16 @@ impl AppState {
         // again (re-created by another pod, which this pod's gate does not
         // cover) shares the prefix, and erasing it would delete the new
         // incarnation's objects. The record stays pending instead.
-        let (objects, remote_error) = match self.recreated_under(id) {
-            Ok(false) => self.reclaim_remote_prefix(&id.0),
-            Ok(true) => (0, Some(RECREATED.to_string())),
-            Err(e) => (
+        let (objects, remote_error) = match (&shards_left, self.recreated_under(id)) {
+            (Some(e), _) => (
+                0,
+                Some(format!(
+                    "its storage is kept because a shard could not be deleted: {e}"
+                )),
+            ),
+            (None, Ok(false)) => self.reclaim_remote_prefix(&id.0),
+            (None, Ok(true)) => (0, Some(RECREATED.to_string())),
+            (None, Err(e)) => (
                 0,
                 Some(format!(
                     "could not check that the namespace was not re-created before erasing its \
@@ -530,7 +540,7 @@ impl AppState {
     }
 
     /// Whether the control store holds `root`, or a shard of it, again.
-    fn recreated_under(&self, root: &NamespaceId) -> Result<bool, KoshaError> {
+    pub(crate) fn recreated_under(&self, root: &NamespaceId) -> Result<bool, KoshaError> {
         let stored = self.controller.lock().unwrap().manifest_versions()?;
         Ok(stored
             .iter()

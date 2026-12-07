@@ -65,8 +65,9 @@ waits for writes already in progress to answer (see
    writer holds goes the same way, each under its own locks, including shards
    the namespace's manifest no longer lists. Then its local segment directory
    and per-namespace caches are removed.
-4. If the namespace exists again by now (re-created by another pod), its
-   storage is not erased and the record stays pending (`last_error` says so).
+4. If the namespace exists again by now (re-created by another pod), or a
+   shard of it could not be dropped, its storage is not erased and the record
+   stays pending (`last_error` says why).
    Otherwise, with S3 configured, every object under the namespace's prefix
    (`{KOSHA_S3_PREFIX}/{tenant}/{ns}/`) is deleted before the response returns,
    and the prefix is then listed again. If the delete fails or the listing is

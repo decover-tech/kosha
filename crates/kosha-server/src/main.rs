@@ -3708,19 +3708,6 @@ impl AppState {
     fn ensure_writable(&self, ns: &NamespaceId) -> Result<delete_gate::WriteGuard<'_>, String> {
         // Before the lease: a write refused here takes nothing.
         let gate = self.enter_write(ns)?;
-        if let Some(reason) = self.publication_lag.unpublishable_reason(ns) {
-            return Err(ApiError::new(
-                ErrorCode::Internal,
-                format!("write refused: namespace {} cannot publish: {reason}", ns.0),
-            )
-            .redact(format!(
-                "write refused: the namespace cannot publish ({}); delete it, or restart the \
-                 writer",
-                publish_lag::UNPUBLISHABLE
-            ))
-            .detail("reason", "namespace_unpublishable")
-            .into_raw());
-        }
         if let Err(error) = self.writer_token(ns) {
             return Err(self.write_refusal(&error));
         }
@@ -5272,22 +5259,6 @@ impl AppState {
         }
     }
 
-    /// No publication of `ns` can succeed on this pod (F5): stop retrying
-    /// it, refuse writes to it, and say so once at ERROR. A delete of the
-    /// namespace clears it (`forget_namespace_caches`); so does a restart,
-    /// which rebuilds the unpublished segments from the write-ahead log.
-    #[cfg_attr(not(feature = "s3"), allow(dead_code))]
-    fn note_unpublishable(&self, ns: &NamespaceId, detail: &str) {
-        if self.publication_lag.unpublishable(ns, detail) {
-            eprintln!(
-                "ERROR: namespace {} cannot publish: {detail}; its publications are no longer \
-                 retried and writes to it are refused until it is deleted or this pod restarts \
-                 (a restart rebuilds unpublished segments from the write-ahead log)",
-                ns.0
-            );
-        }
-    }
-
     /// One publication of `ns` with the real upload. First, without the
     /// publication lock, upload the segments the manifest already has that
     /// are not in S3 yet ([`Self::upload_ahead`]); then, under the lock,
@@ -5298,13 +5269,6 @@ impl AppState {
     /// false` returns `Ok(false)` instead of waiting for a running
     /// publication of `ns`.
     fn publish_pass(&self, ns: &NamespaceId, fenced: bool, wait: bool) -> Result<bool, KoshaError> {
-        // Nothing to retry: a segment this pass would upload is gone.
-        if let Some(reason) = self.publication_lag.unpublishable_reason(ns) {
-            return Err(KoshaError::NotFound(format!(
-                "namespace {} cannot publish: {reason}",
-                ns.0
-            )));
-        }
         if !wait && self.publication_running(ns) {
             return Ok(false);
         }
@@ -5808,16 +5772,6 @@ impl AppState {
                             valid.push(id);
                         }
                         Err(e) => {
-                            // Under the publication lock (`wait`), the
-                            // manifest is the one being committed, and an
-                            // unsynced segment it lists has no copy but the
-                            // local one (retired segments are reclaimed only
-                            // after a commit drops them, the cache evicts
-                            // only uploaded ones): retrying cannot bring it
-                            // back.
-                            if wait && !dir.is_dir() {
-                                self.note_unpublishable(ns, &e);
-                            }
                             first_error.get_or_insert(KoshaError::NotFound(e));
                         }
                     }
@@ -12626,6 +12580,10 @@ pub(crate) fn index_documents_direct(
         return Err(api_error(ErrorCode::InvalidArgument, &e));
     }
     check_field_values(&documents)?;
+    // The root's delete gate (`delete_gate`), held across the routing (the
+    // shard count is read below), the vector-dims pin, any condition check
+    // and the fan-out: a write routed before a DELETE cannot land after it.
+    let _gate = state.enter_write(&ns)?;
 
     let mut mode = write_mode(disable_backpressure, condition.as_ref());
     if append_only && condition.is_none() {
@@ -13678,6 +13636,13 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
     let mode = write_mode(request.disable_backpressure, request.condition.as_ref());
+    // The root's delete gate (`delete_gate`), held across the routing (the
+    // shard count is read below), the vector-dims pin, any condition check
+    // and the fan-out: a write routed before a DELETE cannot land after it.
+    let _gate = match state.enter_write(&namespace) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
     if let (Some(ref condition), Some(shards)) =
         (&request.condition, state.indexer.shard_count(&namespace))
     {
@@ -14043,10 +14008,6 @@ fn run_idle_flush_tick(
             pending_since.remove(&ns);
             continue;
         }
-        // Retrying cannot succeed (`note_unpublishable`, logged once).
-        if state.publication_lag.unpublishable_reason(&ns).is_some() {
-            continue;
-        }
         let since = *pending_since.entry(ns.clone()).or_insert(now);
         if now.saturating_duration_since(since) < max_age {
             continue;
@@ -14087,6 +14048,13 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
     if let Some(response) = read_only_rejection(state, &ns) {
         return response;
     }
+    // The root's delete gate (`delete_gate`), held across the routing (the
+    // shard count is read below) and the fan-out: a delete routed
+    // before a DELETE cannot land after it.
+    let _gate = match state.enter_write(&ns) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
 
     // Extract filter from body — supports ES-style "query" field.
     let filter_val = body_val.get("filter").or_else(|| body_val.get("query"));
@@ -14244,9 +14212,6 @@ fn handle_stats(state: &AppState) -> String {
             // appear as their own `{root}/_shard-XXXX` entries.
             if let Some(shards) = manifest.shards {
                 entry["shards"] = serde_json::json!(shards);
-            }
-            if let Some(reason) = state.publication_lag.unpublishable_reason(&ns) {
-                entry["unpublishable"] = serde_json::json!(reason);
             }
             if state.ingest_host.is_some() {
                 add_manifest_follow_stats(state, &ns, &mut entry);

@@ -461,9 +461,21 @@ impl AppState {
         flush_and_publish_namespace(self, ns)?;
         // A branched sharded root (sharding v2 P4-2) also removes all of its
         // child shard namespaces and reclaims any objects unique to them.
+        // Every shard row of the name, not only those the manifest lists:
+        // orphans an earlier delete left would otherwise outlive it, and a
+        // later re-shard of this name would adopt them (as for a namespace
+        // delete, `shards_of`).
         let mut shard_reclaimed = Reclaimed::default();
-        if let Some(shards) = stored.shards.filter(|&n| n > 1) {
-            for shard_ns in kosha_core::sharding::shard_namespaces(ns, shards) {
+        let listed = stored
+            .shards
+            .filter(|&n| n > 1)
+            .map(|n| kosha_core::sharding::shard_namespaces(ns, n))
+            .unwrap_or_default();
+        let shard_ids = self
+            .shards_of(ns, listed)
+            .map_err(|e| crate::control_store_unavailable(&format!("control store: {e}")))?;
+        if !shard_ids.is_empty() {
+            for shard_ns in shard_ids {
                 let shard_stored = self
                     .controller
                     .lock()
@@ -510,7 +522,17 @@ impl AppState {
                                 Err(e) => return Err(e),
                             };
                             drop(controller);
-                            let mut prefixes = vec![shard_ns.clone()];
+                            // Re-created (by another pod) between the read
+                            // of the references and here: its objects are in
+                            // no reference set, so its prefix is not erased.
+                            let mut prefixes = Vec::new();
+                            match self.recreated_under(&shard_ns) {
+                                Ok(false) => prefixes.push(shard_ns.clone()),
+                                Ok(true) => shard_outcome
+                                    .errors
+                                    .push(crate::namespace_deletion::RECREATED.to_string()),
+                                Err(e) => shard_outcome.errors.push(format!("control store: {e}")),
+                            }
                             for home in removed_shard
                                 .branch
                                 .iter()
@@ -581,12 +603,22 @@ impl AppState {
                         Err(e) => return Err(e),
                     };
                 drop(controller);
+                let mut reclaimed = Reclaimed::default();
                 // Prefixes to reclaim: this namespace's own, and that of
                 // every already-deleted branch whose objects it was keeping
                 // alive (a deleted middle branch's segments that only this
                 // descendant still listed). A live namespace's prefix is
-                // never swept from here.
-                let mut prefixes = vec![ns.clone()];
+                // never swept from here, nor this one's when the name (or a
+                // shard of it) exists again: a new incarnation's objects are
+                // in no reference set read above.
+                let mut prefixes = Vec::new();
+                match self.recreated_under(ns) {
+                    Ok(false) => prefixes.push(ns.clone()),
+                    Ok(true) => reclaimed
+                        .errors
+                        .push(crate::namespace_deletion::RECREATED.to_string()),
+                    Err(e) => reclaimed.errors.push(format!("control store: {e}")),
+                }
                 let segment_homes = removed
                     .branch
                     .iter()
@@ -600,7 +632,6 @@ impl AppState {
                         prefixes.push(home.clone());
                     }
                 }
-                let mut reclaimed = Reclaimed::default();
                 for prefix in &prefixes {
                     reclaimed.absorb(self.reclaim_namespace_objects(prefix, &refs));
                 }
@@ -649,6 +680,9 @@ impl AppState {
         record: &kosha_core::deletion::DeletionRecord,
     ) -> kosha_core::deletion::DeletionRecord {
         let ns = NamespaceId(record.subject.clone());
+        // As `resume_namespace_deletion`: no write re-creates the name while
+        // its prefix is swept.
+        let _gate = self.delete_gate.begin_delete(&ns);
         let _lineage = self.branch_lock.lock().unwrap();
         let lock = self.publication_lock(&ns);
         let _publication = lock.lock().unwrap();

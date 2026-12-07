@@ -136,12 +136,23 @@ Not covered:
   serialized against a delete; do not run them against a namespace being
   deleted.
 
-A namespace whose publication finds one of its unpublished segments
-missing from local disk can never publish on that pod. It is no longer
-retried; writes to it get `500` with `details.reason:
-"namespace_unpublishable"`, `/stats` lists it with `unpublishable`, and the
-pod logs it once at ERROR. Deleting the namespace, or restarting the pod
-(which rebuilds unpublished segments from the write-ahead log), clears it.
+What the gate costs:
+
+- The delete waits, with no bound, for the writes already inside. A slow
+  write (a large batch that flushes inline, a namespace that must first be
+  hydrated from S3) holds the delete, and while it waits every new write to
+  the namespace gets the 503. The pod logs a WARN naming the namespace every
+  10 seconds of waiting. Deletes of one namespace take turns.
+- The gate closes before the delete checks that the namespace exists and has
+  no branches. A delete that ends `404` or `409` also refuses writes to that
+  name, and waits for the writes inside, for as long as those checks take
+  (they read every manifest in the control store). The checks run under the
+  branch lock, and a branch create holds the gate while it waits for that
+  lock, so the gate has to close first.
+
+A branch delete (`DELETE /v1/namespaces/{ns}/branch`) and a resumed
+deletion (namespace or branch) hold the same gate, remove the branch's shard
+rows by name the same way, and keep the storage of a name that exists again.
 
 ### Consistency
 

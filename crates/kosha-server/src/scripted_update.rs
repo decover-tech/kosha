@@ -447,6 +447,13 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
     if let Some(response) = crate::read_only_rejection(state, &ns) {
         return response;
     }
+    // The root's delete gate (`delete_gate`), held across the routing (the
+    // shard count is read below), the reads and the fan-out: an update
+    // routed before a DELETE cannot land after it.
+    let _gate = match state.enter_write(&ns) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
     let indexed_ids: Vec<(usize, DocumentId)> = request
         .ids
         .iter()

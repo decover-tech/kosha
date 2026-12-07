@@ -2,7 +2,7 @@
 //! (W1R8 T2). Child of `writer_lease_tests`. Covers the delete gate
 //! (`delete_gate`), the shard sweep and the first-pass re-creation check of
 //! `delete_namespace_recorded`, the incarnation check of
-//! `discard_if_deleted_elsewhere`, and a namespace that can no longer publish.
+//! `discard_if_deleted_elsewhere`, and the entry-point gates of sharded writes.
 
 use super::*;
 use std::collections::HashSet;
@@ -528,43 +528,227 @@ fn a_writers_post_delete_copy_is_not_discarded_as_the_deleted_one() {
     assert_eq!(a.indexer.pending_doc_count(&ns()), 0);
 }
 
-/// A segment the manifest lists is gone from local disk before it was
-/// uploaded: no publication can succeed. It is not retried (the idle timer
-/// skips it, a publication fails at once), writes are refused, and a delete
-/// of the namespace clears it.
+/// A durable segment that is briefly absent locally and unsynced (evicted,
+/// then a transient S3 check retracted it) fails a publication, but does
+/// not stop the namespace: once the directory is back the next publication
+/// commits and writes are accepted (review #936 B1; the dropped F5 latched
+/// the namespace as unpublishable for good).
 #[cfg(feature = "s3")]
 #[test]
-fn a_segment_gone_from_local_disk_stops_the_namespaces_publications() {
+fn a_segment_briefly_missing_locally_does_not_stop_the_namespace() {
     use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
     let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
     let (a, _) = state(&shared, role::Role::Ingest, true);
-    let s3 = FakeS3::start(temp_dir("delete-gate-unpublishable"));
+    let s3 = FakeS3::start(temp_dir("delete-gate-missing-segment"));
     let a = s3.attach(a);
     assert_eq!(status(&write(&a, &["a", "b"])), 200);
     assert_eq!(status(&flush(&a)), 200);
+    let manifest = a.indexer.manifest_cloned(&ns()).unwrap();
+    let first = manifest.segments[0].segment_id.clone();
+    let dir = manifest.segment_dir(&a.data_dir, &ns(), &first);
+    let key = synced_key(&manifest, &ns(), &first);
+    assert!(a.synced_segments.lock().unwrap().contains(&key), "uploaded");
+    let aside = dir.with_extension("aside");
+    std::fs::rename(&dir, &aside).unwrap();
+    a.synced_segments.lock().unwrap().remove(&key);
     assert_eq!(status(&write(&a, &["c"])), 200);
     a.indexer.flush_namespace(&ns()).unwrap();
-    let manifest = a.indexer.manifest_cloned(&ns()).unwrap();
-    let last = manifest.segments.last().unwrap();
-    std::fs::remove_dir_all(manifest.segment_dir(&a.data_dir, &ns(), &last.segment_id)).unwrap();
-
-    let first = a.publish_namespace(&ns()).unwrap_err().to_string();
-    assert!(first.contains("not on local disk"), "{first}");
-    assert!(a.publication_lag.unpublishable_reason(&ns()).is_some());
-    let again = a.publish_namespace(&ns()).unwrap_err().to_string();
-    assert!(again.contains("cannot publish"), "not retried: {again}");
-    let refused = write(&a, &["d"]);
-    assert_eq!(status(&refused), 500, "{refused}");
-    assert!(refused.contains("namespace_unpublishable"), "{refused}");
-    let mut due = HashMap::new();
-    let now = Instant::now();
-    assert!(run_idle_flush_tick(&a, &mut due, Duration::ZERO, now).is_empty());
-    assert!(run_idle_flush_tick(&a, &mut due, Duration::ZERO, now).is_empty());
-
-    assert_eq!(status(&delete(&a)), 200);
-    assert!(a.publication_lag.unpublishable_reason(&ns()).is_none());
-    assert_eq!(status(&write(&a, &["e"])), 200);
+    let _ = a.publish_namespace(&ns());
+    std::fs::rename(&aside, &dir).unwrap();
+    let again = a.publish_namespace(&ns());
+    assert!(
+        again.is_ok(),
+        "still refused with the segment back: {again:?}"
+    );
+    let w = write(&a, &["d"]);
+    assert_eq!(status(&w), 200, "{w}");
     assert_eq!(status(&flush(&a)), 200);
+}
+
+/// Body of a write of `ids` carrying `fields` (besides a title).
+fn documents_with(ids: &[String], extra: serde_json::Value) -> Vec<serde_json::Value> {
+    ids.iter()
+        .map(|id| {
+            let mut fields = vec![serde_json::json!(
+                {"name": "title", "field_type": "Text", "value": "x"}
+            )];
+            if !extra.is_null() {
+                fields.push(extra.clone());
+            }
+            serde_json::json!({ "id": id, "fields": fields })
+        })
+        .collect()
+}
+
+/// A write to a 2-shard root held at `stall` (a lock it takes after its
+/// entry point and after reading the shard count), then a DELETE: the
+/// DELETE waits for the write, and nothing the write applied outlives the
+/// namespace. Without the gate at the entry point, the write routed before
+/// the delete would land after it, re-creating shard rows of a deleted
+/// root (review #936 B2/B3).
+fn a_stalled_sharded_write_goes_with_the_delete(
+    stall: Vec<Arc<Mutex<()>>>,
+    route: &'static str,
+    request: serde_json::Value,
+) {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    let r = call(
+        &a,
+        "POST /v1/namespaces/docs/shards",
+        serde_json::json!({ "shards": 2 }),
+    );
+    assert_eq!(status(&r), 200, "{r}");
+    assert_eq!(status(&write(&a, &refs(&ids("seed", 16)))), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    let held: Vec<_> = stall.iter().map(|m| m.lock().unwrap()).collect();
+    let (written_tx, written_rx) = mpsc::channel::<String>();
+    let (deleted_tx, deleted_rx) = mpsc::channel::<String>();
+    std::thread::scope(|s| {
+        let a = &a;
+        s.spawn(move || {
+            let r = call(a, route, request);
+            written_tx.send(r).unwrap();
+        });
+        let entering = Instant::now();
+        while a.delete_gate.len() == 0 {
+            assert!(
+                entering.elapsed() < Duration::from_secs(5),
+                "write never entered"
+            );
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        s.spawn(move || deleted_tx.send(delete(a)).unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            deleted_rx.try_recv().is_err(),
+            "the DELETE finished while a write routed before it was stalled"
+        );
+        drop(held);
+        // Its shard writes re-enter the gate, which the waiting DELETE has
+        // closed to new entries: refused, or applied and then deleted.
+        let written = written_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(
+            status(&written) == 200
+                || (status(&written) == 503 && written.contains("namespace_deleting")),
+            "{written}"
+        );
+        let deleted = deleted_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(status(&deleted), 200, "{deleted}");
+    });
+    let rows = shard_rows(&shared);
+    assert!(rows.is_empty(), "shard rows after the delete: {rows:?}");
+    assert!(!shared.lock().unwrap().has_namespace(&ns()));
+    assert_eq!(a.delete_gate.len(), 0);
+}
+
+/// Review probe B2: a conditional write stalled on the shards'
+/// conditional-write mutexes.
+#[test]
+fn a_conditional_sharded_write_routed_before_a_delete_goes_with_it() {
+    let shards = kosha_core::sharding::shard_namespaces(&ns(), 2);
+    a_stalled_sharded_write_goes_with_the_delete(
+        shards.iter().map(conditional_write_mutex).collect(),
+        "POST /v1/namespaces/docs/documents",
+        serde_json::json!({
+            "documents": documents_with(&ids("late", 8), serde_json::Value::Null),
+            "condition": {"not_exists": true},
+        }),
+    );
+}
+
+/// The same for a conditional replace and a scripted (partial) update,
+/// each stalled on the shards' conditional-write mutexes.
+#[test]
+fn a_sharded_replace_or_update_routed_before_a_delete_goes_with_it() {
+    let shards = kosha_core::sharding::shard_namespaces(&ns(), 2);
+    a_stalled_sharded_write_goes_with_the_delete(
+        shards.iter().map(conditional_write_mutex).collect(),
+        "POST /v1/namespaces/docs/replace",
+        serde_json::json!({
+            "documents": documents_with(&ids("rep", 8), serde_json::Value::Null),
+            "condition": {"not_exists": true},
+        }),
+    );
+    a_stalled_sharded_write_goes_with_the_delete(
+        shards.iter().map(conditional_write_mutex).collect(),
+        "POST /v1/namespaces/docs/update",
+        serde_json::json!({
+            "ids": ids("seed", 16),
+            "doc": {"title": "updated"},
+        }),
+    );
+}
+
+/// Review B3: the root's vector dimensions are pinned (written to the root
+/// manifest) only under the gate.
+#[test]
+fn a_sharded_write_pinning_vector_dims_goes_with_the_delete() {
+    a_stalled_sharded_write_goes_with_the_delete(
+        vec![root_schema_dims_mutex(&ns())],
+        "POST /v1/namespaces/docs/documents",
+        serde_json::json!({
+            "documents": documents_with(
+                &ids("vec", 8),
+                serde_json::json!({"name": "emb", "field_type": "Vector", "value": "[0.5,1.0]"}),
+            ),
+        }),
+    );
+}
+
+/// While a delete holds the gate, a schema write and an internal shard
+/// write are refused before they change anything: no schema write, and no
+/// schema seeded into the shard's writer state.
+#[test]
+fn schema_and_internal_shard_writes_are_refused_mid_delete() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, false);
+    assert_eq!(status(&write(&a, &["a"])), 200);
+    let r = call(
+        &a,
+        "POST /v1/namespaces/docs/schema",
+        serde_json::json!({ "fields": {} }),
+    );
+    assert_eq!(status(&r), 200, "{r}");
+    let deleting = a.delete_gate.begin_delete(&ns());
+
+    let r = call(
+        &a,
+        "POST /v1/namespaces/docs/schema",
+        serde_json::json!({ "read_only": true }),
+    );
+    assert_eq!(status(&r), 503, "{r}");
+    assert!(r.contains("namespace_deleting"), "{r}");
+
+    let shard = kosha_core::sharding::shard_namespaces(&ns(), 2)[0].clone();
+    let request = shard_forward::InternalShardRequest::Write {
+        root: ns(),
+        shard: shard.clone(),
+        documents: Vec::new(),
+        replace: false,
+        skip_backpressure: false,
+        replay_safe: false,
+        condition: None,
+    };
+    let r = shard_forward::handle_internal_shard_write(
+        &HashMap::new(),
+        &serde_json::to_vec(&request).unwrap(),
+        &a,
+    );
+    assert_eq!(status(&r), 503, "{r}");
+    assert!(r.contains("namespace_deleting"), "{r}");
+    assert!(
+        a.indexer.manifest_version(&shard).is_none(),
+        "the shard's schema was seeded mid-delete"
+    );
+    drop(deleting);
+    let schema = call(
+        &a,
+        "GET /v1/namespaces/docs/schema",
+        serde_json::Value::Null,
+    );
+    assert!(!schema.contains(r#""read_only":true"#), "{schema}");
 }
 
 /// A write already inside when the DELETE starts holds the delete off until
@@ -621,4 +805,91 @@ fn a_delete_waits_for_a_write_already_inside() {
     });
     assert!(!shared.lock().unwrap().has_namespace(&ns()));
     assert_eq!(a.delete_gate.len(), 0);
+}
+
+/// A resumed deletion (namespace or branch) erases the name's prefix, so it
+/// holds the gate as a delete does: it waits for the write inside, and
+/// writes meanwhile are refused.
+#[test]
+fn a_resumed_deletion_holds_the_gate() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, false);
+    for (request, branch) in [
+        (
+            kosha_core::deletion::NewDeletion::namespace(&ns().0, Some("acme"), None),
+            false,
+        ),
+        (
+            kosha_core::deletion::NewDeletion::branch(&ns().0, Some("acme"), None),
+            true,
+        ),
+    ] {
+        let record = shared.lock().unwrap().begin_deletion(&request, 1);
+        let inside = a.enter_write(&ns()).unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let a = &a;
+            let record = &record;
+            s.spawn(move || {
+                if branch {
+                    a.resume_branch_deletion(record);
+                } else {
+                    a.resume_namespace_deletion(record);
+                }
+                done_tx.send(()).unwrap();
+            });
+            let closing = Instant::now();
+            while !a.delete_gate.deleting(&ns()) {
+                assert!(
+                    closing.elapsed() < Duration::from_secs(5),
+                    "the resume took no gate"
+                );
+                std::thread::yield_now();
+            }
+            assert!(done_rx.try_recv().is_err(), "resumed with a write inside");
+            drop(inside);
+            done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        });
+        assert_eq!(a.delete_gate.len(), 0);
+    }
+}
+
+/// A branch delete removes shard rows of the branch's name that its
+/// manifest does not list (as a namespace delete does), and erases the
+/// branch's storage.
+#[test]
+fn a_branch_delete_removes_orphan_shard_rows() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, false);
+    let documents = documents_with(&ids("p", 4), serde_json::Value::Null);
+    let r = call(
+        &a,
+        "POST /v1/namespaces/prod/documents",
+        serde_json::json!({ "documents": documents }),
+    );
+    assert_eq!(status(&r), 200, "{r}");
+    let r = call(
+        &a,
+        "POST /v1/namespaces/prod/flush",
+        serde_json::Value::Null,
+    );
+    assert_eq!(status(&r), 200, "{r}");
+    let r = call(
+        &a,
+        "POST /v1/namespaces/prod/branch",
+        serde_json::json!({ "name": "docs" }),
+    );
+    assert_eq!(status(&r), 200, "{r}");
+    let orphan = kosha_core::sharding::shard_namespaces(&ns(), 2)[1].clone();
+    shared.lock().unwrap().ensure_namespace(orphan);
+    assert_eq!(shard_rows(&shared).len(), 1);
+
+    let r = call(
+        &a,
+        "DELETE /v1/namespaces/docs/branch",
+        serde_json::Value::Null,
+    );
+    assert_eq!(status(&r), 200, "{r}");
+    assert_eq!(shard_rows(&shared), Vec::<NamespaceId>::new(), "{r}");
+    assert!(!r.contains("re-created"), "{r}");
 }
