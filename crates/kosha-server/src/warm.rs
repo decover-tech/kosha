@@ -814,15 +814,18 @@ pub struct WarmPlan {
 ///    tell which shards a segment has.
 /// 2. Explicit (`KOSHA_WARMUP_NAMESPACES`) namespaces before usage ones.
 /// 3. Descending observed read rate.
-/// 4. Candidate order, manifest order and class order as tie-breaks, so
-///    a pass with no observations warms exactly what the static warmup did.
+/// 4. Candidate order, file class order (`Scoring → Postings → DocStore →
+///    Vectors`), and manifest segment order as tie-breaks. Grouping by class
+///    ahead of segment keeps every segment's `Postings` together so `warm_run`
+///    batches them at full `batch_len` concurrency and makes BM25 hot across
+///    the whole namespace before downloading bulk `DocStore`/`Vectors` files.
 ///
 /// The cut is clean: the first item that does not fit and every item after
 /// it are skipped, so what was warmed is a prefix of the priority order —
 /// no smaller, colder item jumps ahead of a hotter one that missed.
 pub fn plan(candidates: &[Candidate], budget: Option<u64>) -> WarmPlan {
     /// An item with its sort key: tier (class, source), rate, then
-    /// candidate / segment / class position.
+    /// candidate / class / segment position.
     struct Keyed {
         tier: (u8, u8),
         rate: f64,
@@ -850,7 +853,7 @@ pub fn plan(candidates: &[Candidate], budget: Option<u64>) -> WarmPlan {
                         u8::from(c.source != Source::Explicit),
                     ),
                     rate,
-                    position: (ci, si, class.index()),
+                    position: (ci, class.index(), si),
                     item: PlanItem {
                         namespace: c.namespace.clone(),
                         segment: seg.clone(),
@@ -1298,12 +1301,12 @@ mod tests {
                 ("s1".into(), FileClass::Scoring),
                 ("s2".into(), FileClass::Scoring),
                 ("s1".into(), FileClass::Postings),
-                ("s1".into(), FileClass::DocStore),
                 ("s2".into(), FileClass::Postings),
+                ("s1".into(), FileClass::DocStore),
                 ("s2".into(), FileClass::DocStore),
                 ("s2".into(), FileClass::Vectors),
             ],
-            "zero-byte classes (s1 has no vectors) are not items"
+            "zero-byte classes (s1 has no vectors) are not items; classes stay grouped across segments"
         );
     }
 
