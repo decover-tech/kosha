@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use kosha_core::{Document, DocumentId, Field, FieldType, KoshaError, NamespaceId, WalRecord};
 
@@ -383,6 +383,14 @@ struct WriterState {
     /// After a group failed while later groups were in flight: the last
     /// LSN of those later groups, which fail too, and the error.
     cascade: Option<(u64, KoshaError)>,
+    /// Conditional stores: a moment before which no successor had claimed
+    /// its epoch (the start of this writer's own claim, then the start of
+    /// its latest epoch read that found none), on both clocks. A lone group
+    /// skips the epoch check only within [`LONE_GROUP_TRUST`] of it.
+    fresh_since: Option<(Instant, SystemTime)>,
+    /// When this writer finished opening the stream: it holds seals until
+    /// [`SEAL_HOLD`] after it.
+    opened_at: Instant,
 }
 
 /// A group cut from `pending`, being put or waiting for the groups before
@@ -398,7 +406,10 @@ struct Slot {
     /// listed this group's object therefore takes its key first, and this
     /// writer's put conflicts. Such a group needs no epoch check, unless
     /// another group was cut before it resolved (`overtaken`): that group's
-    /// object could land first and move the key an opener seals.
+    /// object could land first and move the key an opener seals. Nor when
+    /// it lands more than [`LONE_GROUP_TRUST`] after this writer last knew
+    /// no successor existed: the successor's seal at that key may have been
+    /// reclaimed since (see [`SEAL_HOLD`]).
     serial_safe: bool,
     overtaken: bool,
     done: Option<SlotDone>,
@@ -456,6 +467,36 @@ fn live_discards(
 /// Every reader, old or new, decodes it as an empty, untorn file. Openers
 /// put one at the key they fence (see [`WalWriter::open`]).
 const SEAL: [u8; 12] = [0x4C, 0x41, 0x57, 0x4B, 1, 0, 0, 0, 0, 0, 0, 0];
+
+/// How long a writer keeps every seal it knows (placed or listed when it
+/// opened) before it may reclaim one. A seal sits at the key the writer it
+/// fenced puts its next lone group at; once it is gone that group lands
+/// unseen, below what readers have already passed. That writer checks the
+/// epoch instead once [`LONE_GROUP_TRUST`] has passed since it last knew
+/// no successor existed, which is before the seal existed. Four times the
+/// trust window.
+///
+/// Clock assumption: safe while the old writer's clocks measure at least a
+/// quarter of the real time that passes. A suspended host is caught (its
+/// wall clock advances while its monotonic clock stops; a group is trusted
+/// only when both say the window is open). Not caught: a pause that
+/// restores both clocks afterwards (a hypervisor resuming a guest with
+/// kvmclock compensation hidden), longer than `SEAL_HOLD` and with the old
+/// writer idle across it: its next lone group can then land on a reclaimed
+/// seal and be acknowledged unseen. The clock-free alternative considered
+/// was never reclaiming seals (12 bytes per writer open, but one more
+/// object in every LIST and recovery/indexer GET pass, forever).
+const SEAL_HOLD: Duration = Duration::from_secs(120);
+
+/// How long after [`WriterState::fresh_since`] a lone group may still be
+/// acknowledged on its key alone (see [`Slot::serial_safe`]). Past it the
+/// group is checked against the epoch like an overlapped one: one GET, at
+/// most once per window for a writer that keeps writing (a check that finds
+/// no successor renews the window). Cost: at most one epoch GET per 30 s
+/// per active stripe; a writer that acknowledges less often than every 30 s
+/// pays one S3 GET per acknowledgement. See [`SEAL_HOLD`] for the clock
+/// assumption.
+const LONE_GROUP_TRUST: Duration = Duration::from_secs(30);
 
 /// Times an opener lists the stream again because an object landed at the
 /// key it was sealing. Each retry means a predecessor is still landing
@@ -792,7 +833,9 @@ const MAX_AMBIGUOUS_PUTS: usize = 8;
 ///   nothing: a successor claims its epoch before listing, so it either
 ///   lists that group or the old writer sees the epoch and stops. A group
 ///   put alone is fenced by its key instead, as before (see
-///   [`Slot::serial_safe`]).
+///   [`Slot::serial_safe`]), while the successor's seal there is certain to
+///   exist: within [`LONE_GROUP_TRUST`] of the last moment this writer knew
+///   no successor existed, as seals are kept [`SEAL_HOLD`].
 pub struct WalWriter {
     store: Arc<dyn WalStore>,
     origin: String,
@@ -1399,7 +1442,9 @@ impl WalWriter {
         let origin = read_origin(store.as_ref())?
             .ok_or_else(|| invalid("WAL origin missing after creation"))?;
         let conditional = store.conditional();
-        // Claimed before the stream is listed: see `WalWriter`.
+        // Claimed before the stream is listed: see `WalWriter`. No successor
+        // can claim the next epoch before this claim lands.
+        let claim_started = (Instant::now(), SystemTime::now());
         let epoch = if conditional {
             Some(claim_epoch(store.as_ref())?)
         } else {
@@ -1541,6 +1586,8 @@ impl WalWriter {
                 anchor_key: seal,
                 anchor_next,
                 cascade: None,
+                fresh_since: conditional.then_some(claim_started),
+                opened_at: Instant::now(),
             }),
             wake: Condvar::new(),
             reclaim: Mutex::new(()),
@@ -1606,10 +1653,10 @@ impl WalWriter {
                 .range(..=checkpoint)
                 // Not the anchor while a group is in flight: an opener must
                 // list it (see `Slot::serial_safe`). A seal (no records)
-                // goes with the files before it.
+                // goes with the files before it, once held for `SEAL_HOLD`.
                 .filter(|(file, _)| state.anchor_key != Some(**file) || state.window.is_empty())
                 .filter(|(_, namespaces)| {
-                    namespaces.is_empty()
+                    namespaces.is_empty() && state.opened_at.elapsed() >= SEAL_HOLD
                         || namespaces.contains_key(namespace)
                             && namespaces.iter().all(|(ns, max)| {
                                 state.checkpoints.get(ns).is_some_and(|cp| cp >= max)
@@ -1988,6 +2035,8 @@ impl WalWriter {
                     .map_err(GroupFailure::Failed),
             },
         };
+        // At or after the landing, on both clocks.
+        let returned = (Instant::now(), SystemTime::now());
 
         if let Some(observer) = self.observer.get() {
             observer.wal_group(&crate::write_stats::WalGroup {
@@ -2012,12 +2061,21 @@ impl WalWriter {
                 .expect("an unresolved group stays in the window");
             // Decided under the lock: a lone group not overtaken by now is
             // resolved before any other group can be cut.
-            if !slot.serial_safe || slot.overtaken {
+            if !slot.serial_safe || slot.overtaken || !lone_key_trusted(&state, returned) {
                 drop(state);
-                if let Err(failure) = self.check_epoch(epoch) {
-                    outcome.result = Err(failure);
-                }
+                let checking = (Instant::now(), SystemTime::now());
+                let checked = self.check_epoch(epoch);
                 state = self.state.lock().unwrap();
+                match checked {
+                    // No successor had claimed its epoch when this read
+                    // started.
+                    Ok(()) => {
+                        if state.fresh_since.is_none_or(|(at, _)| at < checking.0) {
+                            state.fresh_since = Some(checking);
+                        }
+                    }
+                    Err(failure) => outcome.result = Err(failure),
+                }
             }
         }
         let attempt =
@@ -2038,7 +2096,8 @@ impl WalWriter {
         state
     }
 
-    /// After a group landed while it was not alone: succeed only if no
+    /// After a group landed while it was not alone (or alone, past
+    /// [`LONE_GROUP_TRUST`]): succeed only if no
     /// writer of a later epoch has opened the stream. Started after the
     /// landing, so a successor that claimed its epoch before this read
     /// listed the stream after it, and lists this group's object.
@@ -2340,6 +2399,32 @@ impl WalWriter {
     fn pending_len(&self) -> usize {
         self.state.lock().unwrap().pending.len()
     }
+
+    /// Move only the wall clock of [`WriterState::fresh_since`] `by` into
+    /// the past: as if the host was suspended that long (the monotonic
+    /// clock stops while suspended).
+    #[cfg(test)]
+    pub(crate) fn rewind_wall_clock(&self, by: Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.fresh_since = state.fresh_since.map(|(at, wall)| (at, wall - by));
+    }
+
+    /// Move this writer's clocks `by` into the past: as if it opened, and
+    /// last knew no successor existed, that much earlier.
+    #[cfg(test)]
+    pub(crate) fn rewind_clocks(&self, by: Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.opened_at = state
+            .opened_at
+            .checked_sub(by)
+            .expect("uptime covers the rewind");
+        state.fresh_since = state.fresh_since.map(|(at, wall)| {
+            (
+                at.checked_sub(by).expect("uptime covers the rewind"),
+                wall - by,
+            )
+        });
+    }
 }
 
 /// Deterministic namespace-to-stripe mapping (FNV-1a 64-bit, Phase V.2).
@@ -2609,6 +2694,24 @@ enum GroupFailure {
     /// The object landed but the epoch check could not be read, so the
     /// group is not acknowledged. The key is taken, so it is not retried.
     Unverified(KoshaError),
+}
+
+/// Whether a lone group whose put returned at `returned` may rely on its
+/// key alone (see [`Slot::serial_safe`]): only within [`LONE_GROUP_TRUST`]
+/// of the last moment no successor existed, on both clocks. A successor's
+/// seal is newer than that moment and is kept [`SEAL_HOLD`] after it was
+/// placed, so it still fences the key. The monotonic clock stops while
+/// the host is suspended and the wall clock can step; a group counts as
+/// trusted only when neither says the window passed (a wall clock that
+/// went backwards counts as passed).
+fn lone_key_trusted(state: &WriterState, returned: (Instant, SystemTime)) -> bool {
+    state.fresh_since.is_some_and(|(at, wall)| {
+        returned.0.saturating_duration_since(at) < LONE_GROUP_TRUST
+            && returned
+                .1
+                .duration_since(wall)
+                .is_ok_and(|passed| passed < LONE_GROUP_TRUST)
+    })
 }
 
 /// The anchor is about to be deleted: until the next object lands, a lone
