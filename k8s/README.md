@@ -771,6 +771,40 @@ Enabling it in `prod` / `saas` / `4pc` is a separate change, in this order:
    does not work: the deploy restarts the writers before every query pod has
    rolled, so old query pods would meet new sized segments mid-rollout.
 
+### Holding staging deploys during a test run
+
+Every push to `main` redeploys staging (`release.yml` → `deploy-staging`),
+which restarts every kosha pod and replaces any test build deployed by hand.
+To keep a benchmark or staging test from being restarted mid-run, hold the
+automatic deploy (kubectl context on the staging cluster):
+
+```bash
+scripts/staging_hold.sh on 4h "load test run 12"   # 90m, 4h ...; default 4h, max 12h
+scripts/staging_hold.sh status
+scripts/staging_hold.sh off                         # as soon as the run ends
+```
+
+A hold is the ConfigMap `kosha-deploy-hold` in namespace `kosha`
+(`until` in RFC 3339 UTC, `reason`, `by`). While it is active, the
+release still builds and pushes `:main` (the `build-amd64` / `merge` jobs),
+but `deploy-staging` skips the `kubectl apply` / rollout and succeeds with a
+"staging deploy held" warning. Holds end by themselves: past `until` they are ignored,
+and a hold whose `until` is more than 12h away (a hand-edited ConfigMap) is
+ignored with a warning, so a forgotten hold cannot block deploys for more
+than 12h. Renew with `on` if a run needs longer.
+
+- Only the automatic deploy honours a hold. A manual "Deploy to EKS"
+  (`deploy.yml`) run always deploys — that is how a test branch is put on
+  staging during a hold. Production deploys are unaffected.
+- A held deploy is not retried. After `off`, staging stays on the build it
+  had until the next push to `main`. To deploy `main` right away, run
+  `gh workflow run deploy.yml -R decover-tech/kosha --ref main -f environment=staging`.
+  Do not re-run an older held job: it checks out that run's commit (its
+  `k8s/stage` manifests) but resolves `:main` at run time, pairing old
+  manifests with a newer image.
+- If the job cannot read the ConfigMap (RBAC, API error), it fails instead
+  of deploying through a hold it could not see.
+
 ### Required GitHub Environment secrets
 
 | Secret | Purpose |
