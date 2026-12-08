@@ -1,0 +1,48 @@
+# Queue wait and throughput of kosha's CI jobs, per runner label
+# (scripts/ci/runner_report.py). kosha's CI runs on a single Tachyon
+# server, so at busy times jobs can wait for room: this shows how long, and
+# how much the runners get through. It reads GitHub's own job timings, so it
+# measures Blacksmith (before the switch) and Tachyon (after) the same way.
+#
+# Daily, for the last 24 hours, in the run's summary and as a JSON artifact
+# for trends. Run it by hand for another window.
+name: runner-report
+
+on:
+  schedule:
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: Window length in hours, ending now
+        default: "24"
+  pull_request:
+    paths:
+      - scripts/ci/**
+      - .github/workflows/runner-report.yml
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  report:
+    name: runner report
+    # GitHub-hosted on purpose: the report must run when Tachyon is full or
+    # down, which is exactly when it matters.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/ci/test_runner_report.py
+      - if: github.event_name != 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HOURS: ${{ inputs.hours || '24' }}
+        run: python3 scripts/ci/runner_report.py --hours "$HOURS" --json runner-report.json
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: runner-report-${{ github.run_id }}
+          path: runner-report.json
+          retention-days: 90

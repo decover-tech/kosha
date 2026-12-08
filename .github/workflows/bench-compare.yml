@@ -41,7 +41,7 @@ env:
 jobs:
   relevance-changes:
     name: Detect relevance changes
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     outputs:
       changed: ${{ steps.paths.outputs.changed }}
     steps:
@@ -66,7 +66,7 @@ jobs:
 
   compare-script-tests:
     name: compare_pr.py unit tests
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -77,7 +77,7 @@ jobs:
 
   bench-compare:
     name: bench merge-base vs head, comment on PR
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     timeout-minutes: 45
     # The results comment needs a writable token, which fork PRs don't get.
     if: github.event.pull_request.head.repo.full_name == github.repository
