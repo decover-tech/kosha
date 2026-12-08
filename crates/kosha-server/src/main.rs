@@ -35763,14 +35763,16 @@ mod tests {
         assert_eq!(remaining["total_hits"], 0);
     }
 
-    /// A write fanned out over two shards that applied on one and was shed
-    /// (429, unindexed backlog) on the other may have taken effect: it says
-    /// `outcome: "unknown"`, and a scripted update or a `not_exists` write,
-    /// which a replay would apply twice or report `skipped`, is no longer
-    /// retryable. A plain upsert stays retryable (replay-safe). Before, the
-    /// shed shard's own retryable 429 answered for the whole write.
+    /// A write fanned out over two local shards, one of them at its
+    /// unindexed cap: the backlog pre-check (`sharded_write_backpressure`,
+    /// #935) refuses it whole before any shard applies, so the 429 says
+    /// nothing applied (no `outcome`) and stays retryable, for a scripted
+    /// update and a `not_exists` write too. Before the pre-check, shard 0
+    /// applied and the 429 said `outcome: "unknown"` (#887); that answer
+    /// is still what a shard failing after another applied gets
+    /// (`combine_shard_writes`; a forwarded shard, `shard_forward` tests).
     #[test]
-    fn a_sharded_write_partly_applied_says_outcome_unknown() {
+    fn a_sharded_write_shed_on_a_local_shard_is_refused_whole() {
         let mut state = test_state();
         shard_v1(
             &state,
@@ -35831,7 +35833,7 @@ mod tests {
             (json_body(&response), retry_after)
         };
 
-        // Scripted update: applied on shard 0, shed on shard 1.
+        // Scripted update over shards 0 and 1: refused whole.
         let script = serde_json::json!({"source": "ctx._source.rank += 1"});
         let (body, retry_after) = call(
             "POST /v1/namespaces/split/update",
@@ -35839,32 +35841,49 @@ mod tests {
         );
         assert_eq!(body["code"], "overloaded", "{body}");
         assert_eq!(body["details"]["reason"], "unindexed_backlog", "{body}");
-        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
-        assert_eq!(body["retryable"], false, "{body}");
-        assert!(
-            !retry_after && body.get("retry_after_ms").is_none(),
-            "{body}"
-        );
+        assert!(body["details"].get("outcome").is_none(), "{body}");
+        assert_eq!(body["retryable"], true, "{body}");
+        assert!(retry_after, "{body}");
 
-        // A `not_exists` conditional write is not replay-safe either.
-        let (body, _) = call(
+        // A `not_exists` conditional write: refused whole.
+        let (body, retry_after) = call(
             "POST /v1/namespaces/split/documents",
             serde_json::json!({
                 "documents": [doc(&on_shard(0, 1)), doc(&on_shard(1, 2))],
                 "condition": {"not_exists": true},
             }),
         );
-        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
-        assert_eq!(body["retryable"], false, "{body}");
+        assert!(body["details"].get("outcome").is_none(), "{body}");
+        assert_eq!(body["retryable"], true, "{body}");
+        assert!(retry_after, "{body}");
 
-        // A plain upsert is: still retryable, outcome no longer hidden.
+        // A plain upsert: refused whole.
         let (body, retry_after) = call(
             "POST /v1/namespaces/split/documents",
             serde_json::json!({"documents": [doc(&on_shard(0, 2)), doc(&on_shard(1, 3))]}),
         );
-        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
+        assert!(body["details"].get("outcome").is_none(), "{body}");
         assert_eq!(body["retryable"], true, "{body}");
         assert!(retry_after, "{body}");
+
+        // Shard 0 applied none of them: `a` keeps its rank, and the two
+        // shard-0 documents of the refused writes do not exist.
+        let hits = shard_v1(
+            &state,
+            "POST /v1/namespaces/split/search",
+            serde_json::json!({"query_text": "contract", "max_results": 100}),
+        );
+        let ids: Vec<&str> = hits["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["doc_id"].as_str())
+            .collect();
+        assert!(ids.contains(&a.as_str()), "{hits}");
+        assert!(
+            !ids.contains(&on_shard(0, 1).as_str()) && !ids.contains(&on_shard(0, 2).as_str()),
+            "{hits}"
+        );
 
         // Nothing applied anywhere: the shard's own answer, unchanged.
         let (body, retry_after) = call(
