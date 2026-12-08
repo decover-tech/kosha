@@ -176,7 +176,7 @@ span writers, fast two-stage background warmup, and opt-in hot-NVMe pinned pool)
   two-stage background deep-warm (#929)**:
   - `WarmStorage::list_objects` lists only active manifest segment prefixes in
     parallel (`s3.list_many_with_sizes`) instead of paginating the entire
-    namespace prefix (cutting Haven Health boot listing from `18 min` to `~3 s`).
+    namespace prefix (cutting one production namespace's boot listing from `18 min` to `~3 s`).
   - Whole `inverted.idx` on v9 blocked segments in ranged dict mode moves from
     `FileClass::Scoring` into `FileClass::Postings` so boot scoring stays lean
     (`footer.json` + `doc_store.offsets` + `inverted.prefix`) while deep-warm
