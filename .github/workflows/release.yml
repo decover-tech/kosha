@@ -224,7 +224,7 @@ jobs:
 
   merge:
     name: merge multi-arch manifests
-    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     needs: [build-amd64, build-arm64]
     if: |
       always() &&
@@ -454,7 +454,7 @@ jobs:
   api-spec:
     name: Attach API spec to the release
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     permissions:
       contents: write
     steps:

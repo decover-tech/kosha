@@ -41,7 +41,7 @@ env:
 jobs:
   relevance-changes:
     name: Detect relevance changes
-    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     outputs:
       changed: ${{ steps.paths.outputs.changed }}
     steps:
@@ -66,7 +66,7 @@ jobs:
 
   compare-script-tests:
     name: compare_pr.py unit tests
-    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

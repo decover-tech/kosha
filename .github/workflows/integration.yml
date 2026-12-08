@@ -18,6 +18,13 @@ env:
   CARGO_TERM_COLOR: always
   COMPOSE: docker compose -f docker-compose.yml -f scripts/integration/docker-compose.integration.yml
 
+# A new push to a PR cancels the PR's older run, which tests a superseded
+# commit and, on one Tachyon host, takes room from the new run. Runs on main
+# always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   integration:
     name: ingest + query over MinIO + Postgres

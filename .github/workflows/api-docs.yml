@@ -22,7 +22,7 @@ permissions:
 jobs:
   build:
     name: Build Redoc
-    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
