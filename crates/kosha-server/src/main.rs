@@ -18630,9 +18630,9 @@ fn compact_one(
     };
     // SIGTERM waits for this pass; once shutdown has begun none starts.
     let Some(build) = state.shutdown.start_build() else {
-        return Err((
+        return Err(api_error_status(
             503,
-            "the server is shutting down; retry the compaction on another pod".into(),
+            "the server is shutting down; retry the compaction on another pod",
         ));
     };
     let job_id = match state.compaction.try_start(
