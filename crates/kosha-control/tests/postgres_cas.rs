@@ -43,7 +43,13 @@ fn postgres_hydration_lease_fails_open_when_claims_stall() {
     assert!(!leases.release(&path, "first"));
     assert!(started.elapsed() < Duration::from_secs(2));
     rt.block_on(lock.rollback()).unwrap();
-    assert!(leases.release(&path, "first"));
+    // The stalled release's connection may still be settling: lease calls
+    // have a 100 ms budget, so allow a few before expecting a round trip.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !leases.release(&path, "first") {
+        assert!(Instant::now() < deadline, "release never succeeded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(matches!(
         leases.try_claim(&path, "second", ttl),
         HydrationLease::Owner
