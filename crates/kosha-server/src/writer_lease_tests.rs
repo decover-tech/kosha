@@ -465,12 +465,8 @@ struct IngestDirStorage<'a> {
 }
 
 impl CompactionStorage for IngestDirStorage<'_> {
-    fn segment_sizes(
-        &self,
-        ns: &NamespaceId,
-        manifest: &kosha_core::Manifest,
-    ) -> HashMap<kosha_core::SegmentId, u64> {
-        manifest
+    fn segment_sizes(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> SegmentSizes {
+        let sizes = manifest
             .segments
             .iter()
             .filter_map(|e| {
@@ -480,7 +476,8 @@ impl CompactionStorage for IngestDirStorage<'_> {
                     local_dir_bytes(&self.remote.join(rel))?,
                 ))
             })
-            .collect()
+            .collect();
+        (sizes, None)
     }
     fn hydrate(&self, seg_paths: &[PathBuf]) {
         self.requested.lock().unwrap().extend_from_slice(seg_paths);
@@ -669,7 +666,7 @@ fn indexer_drops_a_compaction_it_cannot_rebase_and_compacts_the_committed_manife
     assert!(
         first
             .as_ref()
-            .is_err_and(|e| e.contains("publication failed")),
+            .is_err_and(|e| e.message.contains("publication failed")),
         "{first:?}"
     );
     assert_eq!(committed(&shared).segments.len(), 3);
@@ -758,7 +755,7 @@ fn indexer_dead_segment_drop_survives_an_aborted_live_merge() {
     assert!(
         outcome
             .as_ref()
-            .is_err_and(|e| e.contains("publication failed")),
+            .is_err_and(|e| e.message.contains("publication failed")),
         "the live group's rebase aborts: {outcome:?}"
     );
     let after = committed(&shared);
@@ -1500,12 +1497,8 @@ fn indexer_compaction_evicts_published_output_from_local_disk() {
         local: PathBuf,
     }
     impl CompactionStorage for EvictingStorage {
-        fn segment_sizes(
-            &self,
-            ns: &NamespaceId,
-            manifest: &kosha_core::Manifest,
-        ) -> HashMap<kosha_core::SegmentId, u64> {
-            manifest
+        fn segment_sizes(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> SegmentSizes {
+            let sizes = manifest
                 .segments
                 .iter()
                 .filter_map(|e| {
@@ -1515,7 +1508,8 @@ fn indexer_compaction_evicts_published_output_from_local_disk() {
                         local_dir_bytes(&self.remote.join(rel))?,
                     ))
                 })
-                .collect()
+                .collect();
+            (sizes, None)
         }
         fn hydrate(&self, seg_paths: &[PathBuf]) {
             fn copy(from: &std::path::Path, to: &std::path::Path) {
@@ -3425,7 +3419,7 @@ fn no_compaction_starts_after_sigterm() {
     let opts = compact_options(&ingest, mode, None, None);
     let refused = compact_one(&ingest, &ns(), mode, opts, false);
     assert_eq!(
-        refused.as_ref().map_err(|(code, _)| *code),
+        refused.as_ref().map_err(|response| status(response)),
         Err(503),
         "{refused:?}"
     );

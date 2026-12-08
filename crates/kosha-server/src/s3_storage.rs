@@ -1837,6 +1837,31 @@ impl S3Storage {
         paths: &[String],
         concurrency: usize,
     ) -> Vec<DirSizeListing> {
+        self.list_many_remote_with_sizes(paths, concurrency)
+            .into_iter()
+            .map(|(path, res)| match res {
+                Ok(entries) if !entries.is_empty() => (path, Ok(entries)),
+                Ok(_) => {
+                    let fallback = local_list_with_zero_sizes(&self.local, &path);
+                    (path, fallback)
+                }
+                Err(e) => {
+                    eprintln!("WARN: S3 list failed for '{path}': {e}; falling back to local");
+                    let fallback = local_list_with_zero_sizes(&self.local, &path);
+                    (path, fallback)
+                }
+            })
+            .collect()
+    }
+
+    /// [`Self::list_many_with_sizes`] without the local fallback: each
+    /// prefix's S3 answer, error included. Compaction sizing needs to know
+    /// a LIST failed; an empty local listing would read as "no objects".
+    pub fn list_many_remote_with_sizes(
+        &self,
+        paths: &[String],
+        concurrency: usize,
+    ) -> Vec<DirSizeListing> {
         if paths.is_empty() {
             return Vec::new();
         }
@@ -1876,20 +1901,7 @@ impl S3Storage {
             results.sort_by_key(|(idx, _, _)| *idx);
             results
         });
-        raw.into_iter()
-            .map(|(_, path, res)| match res {
-                Ok(entries) if !entries.is_empty() => (path, Ok(entries)),
-                Ok(_) => {
-                    let fallback = local_list_with_zero_sizes(&self.local, &path);
-                    (path, fallback)
-                }
-                Err(e) => {
-                    eprintln!("WARN: S3 list failed for '{path}': {e}; falling back to local");
-                    let fallback = local_list_with_zero_sizes(&self.local, &path);
-                    (path, fallback)
-                }
-            })
-            .collect()
+        raw.into_iter().map(|(_, path, res)| (path, res)).collect()
     }
 
     /// Immediate child "directories" under a logical path — the S3
