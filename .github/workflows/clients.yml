@@ -25,6 +25,13 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# A new push to a PR cancels the PR's older run, which tests a superseded
+# commit and, on one Tachyon host, takes room from the new run. Runs on main
+# always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -135,7 +142,7 @@ jobs:
     name: SDK conformance (python + ts + go + rust, live)
     needs: changes
     if: needs.changes.outputs.live == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     timeout-minutes: 30
     env:
       COMPOSE: >-

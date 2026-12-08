@@ -8,6 +8,13 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# A new push to a PR cancels the PR's older run, which tests a superseded
+# commit and, on one Tachyon host, takes room from the new run. Runs on main
+# always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # The public API contract (#350, ADR-350 §d): the proto lints, the
   # checked-in OpenAPI documents are exactly what `make openapi` generates
@@ -17,7 +24,7 @@ jobs:
   # and apispec are pinned in tools/codegen/go.mod.
   api-contract:
     name: api contract
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -92,7 +99,7 @@ jobs:
 
   fmt:
     name: rustfmt
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@v1
@@ -103,7 +110,7 @@ jobs:
 
   clippy:
     name: clippy
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@v1
@@ -115,7 +122,7 @@ jobs:
 
   test:
     name: test
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@v1
@@ -144,7 +151,7 @@ jobs:
 
   python-client:
     name: python client
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     defaults:
       run:
         working-directory: clients/python
@@ -191,7 +198,7 @@ jobs:
   # cargo bench is invoked — fast and deterministic.
   bench-hook:
     name: bench hook tests
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     steps:
       - uses: actions/checkout@v4
       - run: bash scripts/test_commit_bench_section.sh
@@ -201,7 +208,7 @@ jobs:
   # Full history so the cited commits can be verified.
   guarantees:
     name: guarantees page
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER_SMALL || 'tachyon-ubuntu-24.04-2x' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -213,7 +220,7 @@ jobs:
   # let it break on main.
   docker:
     name: docker build
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.KOSHA_RUNNER || 'tachyon-ubuntu-24.04-4x' }}
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t kosha:ci .
