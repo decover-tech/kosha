@@ -64,6 +64,9 @@ postings. The public HTTP API contract stays at 1.10.1. The admin API adds
   - A WAL tail is indexed in pipelined rounds sized by
     `KOSHA_WAL_ROUND_BYTES` (#896).
   - A takeover reads segment id files only, not whole segments (#894).
+- Append-only local WAL: a deleted namespace whose records share a WAL file
+  with another namespace's records is no longer replayed after a restart,
+  including after it was re-created and deleted again (#940).
 
 ### Errors, timeouts and shutdown
 
@@ -77,6 +80,9 @@ postings. The public HTTP API contract stays at 1.10.1. The admin API adds
 - Two #852 follow-ups (#889):
   - The manifest refresher backs off on failures.
   - A delete forgets deletion vectors it already uploaded.
+- `kosha-server` builds again without the `s3` feature (#940).
+- S3 GET request metrics are counted again after
+  `with_request_counts` (#940).
 
 ### Compaction
 
@@ -113,8 +119,8 @@ postings. The public HTTP API contract stays at 1.10.1. The admin API adds
     `KOSHA_LOCAL_WAL_ROLL_BYTES`).
   - A faster `_bulk` response path.
   - Faster 7-day scans and selective cold S3 hydration.
-- Segment-cache hits are O(1) via recency stamps and take a shared lock
-  (#931).
+- Segment-cache hits are O(1) via recency stamps (#931). Postings-cache
+  hits keep exact LRU order under the exclusive lock (#940).
 - Posting spans are read with one positional read, and a one-off full decode
   borrows its bytes (#921).
 - Opt-in f16 vector posting entries (`KOSHA_VECTOR_QUANTIZATION=f16`): -24%
