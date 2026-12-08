@@ -995,11 +995,10 @@ fn leaf_filter(leaf: &Leaf) -> Res<Value> {
     let clauses: Vec<Value> = match leaf {
         Leaf::Text(t) => {
             let mode = if t.operator == "and" { "all" } else { "any" };
-            let mut names: Vec<String> = t
-                .fields
-                .iter()
-                .map(|f| f.split('^').next().unwrap_or("").to_string())
-                .collect();
+            // `text_leaf` writes "every field" (`*`, `_all`, or a bare word
+            // from `query_string`) as `""`; a token clause needs a field
+            // name, so say `_all` (the combined index).
+            let mut names: Vec<String> = t.fields.iter().map(|f| token_field(f)).collect();
             if names.is_empty() {
                 names.push("_all".into());
             }
@@ -1021,6 +1020,7 @@ fn leaf_filter(leaf: &Leaf) -> Res<Value> {
         }
         Leaf::Phrase(p) => phrase_fields(p)
             .into_iter()
+            .map(|name| token_field(&name))
             .map(|name| {
                 let mut body = json!({"field": name, "text": p["phrase"]});
                 let slop = p.get("slop").and_then(Value::as_i64).unwrap_or(0);
@@ -1036,6 +1036,16 @@ fn leaf_filter(leaf: &Leaf) -> Res<Value> {
         return Ok(clauses.into_iter().next().unwrap());
     }
     Ok(json!({"bool": {"should": clauses, "minimum_should_match": 1}}))
+}
+
+/// The field a token clause names for `spec` (`field` or `field^boost`):
+/// `_all` for every all-fields spelling (`""`, `*`, `_all`).
+fn token_field(spec: &str) -> String {
+    if is_all_fields(spec) {
+        "_all".into()
+    } else {
+        spec.split('^').next().unwrap_or("").to_string()
+    }
 }
 
 fn phrase_fields(p: &Map<String, Value>) -> Vec<String> {
@@ -1401,6 +1411,78 @@ mod tests {
         assert!(to_filter(&clause).is_err());
         let ok = json!({"term": {"status": {"value": "open", "case_insensitive": false}}});
         assert_eq!(to_filter(&ok).unwrap(), json!({"term": {"status": "open"}}));
+    }
+
+    /// Every token clause in a filter tree, depth first.
+    fn token_clauses(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Object(m) => {
+                for (k, inner) in m {
+                    if k == "contains_tokens" || k == "contains_token_sequence" {
+                        out.push(inner.clone());
+                    } else {
+                        token_clauses(inner, out);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| token_clauses(x, out)),
+            _ => {}
+        }
+    }
+
+    /// Grafana's search bar: a field clause next to a bare word. The bare
+    /// word is `match` on `*` (every field), which `text_leaf` stores as
+    /// field `""`; as a filter it became `contains_tokens` with field `""`,
+    /// a 400 ("`contains_tokens` needs a non-empty `field`").
+    #[test]
+    fn bare_words_beside_field_clauses_filter_every_field() {
+        for q in [
+            "resource.service.name:celery AND upstream",
+            "upstream AND resource.service.name:celery",
+            "severity.text:ERROR \"upstream timeout\"",
+            "level:error AND (timeout OR refused)",
+            "-host:canary connection",
+        ] {
+            let tree =
+                tree_filter(&json!({"query_string": {"query": q, "default_operator": "AND"}}))
+                    .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+            let mut tokens = Vec::new();
+            token_clauses(&tree, &mut tokens);
+            for t in &tokens {
+                assert_ne!(t["field"], json!(""), "{q}: {t}");
+            }
+            assert!(
+                tokens.iter().any(|t| t["field"] == json!("_all")),
+                "{q}: the bare word should filter every field: {tree}"
+            );
+        }
+        // Each all-fields spelling, with or without a boost, as a filter.
+        for field in ["*", "_all", "*^2"] {
+            let leaf = text_leaf(&json!({"match": {field: "upstream"}}))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                leaf_filter(&leaf).unwrap()["contains_tokens"]["field"],
+                json!("_all"),
+                "{field}"
+            );
+            let phrase = text_leaf(&json!({"match_phrase": {field: "upstream timeout"}}))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                leaf_filter(&phrase).unwrap()["contains_token_sequence"]["field"],
+                json!("_all"),
+                "{field}"
+            );
+        }
+        // Named fields are unchanged.
+        let leaf = text_leaf(&json!({"match": {"body": "upstream"}}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            leaf_filter(&leaf).unwrap()["contains_tokens"]["field"],
+            json!("body")
+        );
     }
 
     #[test]
