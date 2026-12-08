@@ -1,5 +1,5 @@
 //! The migrations are listed in three places that must agree (#426):
-//! `migrate_once` (`src/postgres.rs`) embeds them in the server,
+//! `MIGRATIONS` (`src/postgres.rs`) embeds them in the server,
 //! `make db-migrate` runs them as the database admin, and
 //! `002_grant_kosha_role.sql` hands every table they create to the `kosha`
 //! role the server connects as. A migration or a table missing from one of
@@ -31,7 +31,8 @@ fn schema_migrations() -> Vec<String> {
 fn listed(text: &str, marker: &str) -> Vec<String> {
     text.match_indices(marker)
         .map(|(at, _)| {
-            let rest = &text[at + marker.len()..];
+            let rest = text[at + marker.len()..]
+                .trim_start_matches(|c: char| c.is_whitespace() || c == '"');
             let end = rest.find(".sql").expect("a .sql file name") + ".sql".len();
             rest[..end].to_string()
         })
@@ -40,7 +41,7 @@ fn listed(text: &str, marker: &str) -> Vec<String> {
 
 #[test]
 fn the_server_and_make_db_migrate_apply_the_same_migrations_in_the_same_order() {
-    let embedded = listed(&read("src/postgres.rs"), "include_str!(\"../migrations/");
+    let embedded = listed(&read("src/postgres.rs"), "migration!(");
     let makefile = read("../../Makefile");
     let by_hand: Vec<String> = listed(&makefile, "-f crates/kosha-control/migrations/")
         .into_iter()

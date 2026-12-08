@@ -16,7 +16,7 @@ fn writer_with_backlog(segments: usize) -> (Arc<AppState>, FakeS3, NamespaceId) 
     let s3 = FakeS3::start(temp_dir("backlog-bucket"));
     let state = Arc::new(s3.attach(AppState::new(temp_dir("backlog-writer"))));
     let ns = NamespaceId(NS.into());
-    state.ensure_writable(&ns).unwrap();
+    drop(state.ensure_writable(&ns).unwrap());
     for i in 0..segments {
         let doc = Document {
             id: DocumentId(format!("d{i}")),
@@ -295,7 +295,7 @@ fn no_segment_object_lands_under_a_namespace_after_its_delete() {
 fn deleting_another_namespace_does_not_fail_a_publication() {
     let (state, s3, ns) = writer_with_backlog(1);
     let other = NamespaceId("unrelated".into());
-    state.ensure_writable(&other).unwrap();
+    drop(state.ensure_writable(&other).unwrap());
     let doc = Document {
         id: DocumentId("x".into()),
         fields: vec![Field::text("text", "x")],

@@ -303,6 +303,14 @@ pub trait ControlStore: Send + Sync {
     /// keyed by `(namespace, version)` on query replicas from serving the
     /// deleted incarnation's data.
     ///
+    /// The namespace's writer lease, if any, is revoked in the same step:
+    /// expired with its token raised and no holder. A writer on another
+    /// pod that held it fails its next renewal (every TTL/3) and so learns
+    /// of the delete within that interval; until then it may acknowledge
+    /// writes into the deleted incarnation, which the delete discards. Its
+    /// CAS under the old token is fenced. The next holder takes the lease
+    /// at once, above that token.
+    ///
     /// `NamespaceNotFound` if the namespace does not exist.
     fn delete_namespace(
         &mut self,
@@ -312,6 +320,17 @@ pub trait ControlStore: Send + Sync {
         let _ = retire_at_least;
         Err(KoshaError::NotFound(format!(
             "this control store cannot delete namespace {}",
+            id.0
+        )))
+    }
+
+    /// The retired version of `id` (see [`ControlStore::delete_namespace`]):
+    /// `Some` when an incarnation of it was ever deleted, whether or not
+    /// it exists again now. The default refuses, so a store that cannot
+    /// say never passes a deleted namespace off as one never created.
+    fn retired_version(&self, id: &NamespaceId) -> Result<Option<u64>, KoshaError> {
+        Err(KoshaError::ControlPlane(format!(
+            "this control store cannot report the retired version of {}",
             id.0
         )))
     }
@@ -7953,6 +7972,24 @@ mod filter_clause_parsing {
 
 #[cfg(test)]
 mod tests {
+    /// A flush stamps its own WAL stream's checkpoint. When the manifest's
+    /// legacy `(wal_origin, wal_checkpoint)` names another stream, the new
+    /// origin's checkpoint is its own LSN, not the larger LSN of the other
+    /// stream, which stays recorded under its own origin.
+    #[test]
+    fn recording_a_checkpoint_for_a_new_origin_does_not_inherit_the_old_one() {
+        let mut manifest = super::Manifest::empty(1);
+        manifest.record_wal_checkpoint("indexer-stream", 100);
+        manifest.record_wal_checkpoint("ingest-stream", 5);
+        assert_eq!(manifest.wal_origin.as_deref(), Some("ingest-stream"));
+        assert_eq!(manifest.wal_checkpoint, 5);
+        assert_eq!(manifest.wal_checkpoint_for("ingest-stream"), 5);
+        assert_eq!(manifest.wal_checkpoint_for("indexer-stream"), 100);
+        // Same origin: monotonic.
+        manifest.record_wal_checkpoint("ingest-stream", 3);
+        assert_eq!(manifest.wal_checkpoint_for("ingest-stream"), 5);
+    }
+
     #[test]
     fn conditions_compare_large_integer_versions_exactly() {
         let lt = WriteCondition {

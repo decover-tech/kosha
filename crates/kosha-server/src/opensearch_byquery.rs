@@ -253,6 +253,16 @@ fn execute_update(
             let shard = kosha_core::sharding::shard_for_document(id, shards);
             by_shard.entry(shard).or_default().push(id.clone());
         }
+        // Refused as a whole before any shard updates a document.
+        let shard_names: Vec<_> = by_shard
+            .keys()
+            .map(|s| kosha_core::sharding::shard_namespace(&ns, *s))
+            .collect();
+        let refusal =
+            crate::sharded_write_backpressure(state, &shard_names, crate::WriteMode::PLAIN);
+        if let Some(response) = refusal {
+            native(&response)?;
+        }
         let groups: Vec<Vec<String>> = by_shard.into_values().collect();
         let outcomes = crate::fan_out_shards(groups, |shard_ids| -> Result<(u64, u64), OsError> {
             let (mut u, mut n) = (0u64, 0u64);

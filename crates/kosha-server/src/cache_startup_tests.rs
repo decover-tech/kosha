@@ -135,7 +135,7 @@ fn a_writers_published_segments_are_bounded_and_its_unpublished_ones_kept() {
         },
     )));
     let ns = NamespaceId(NS.into());
-    state.ensure_writable(&ns).unwrap();
+    drop(state.ensure_writable(&ns).unwrap());
     // Text that does not compress away: each segment's doc store is tens
     // of KB, so six of them are well over the cap.
     let filler = |seed: usize| -> String {

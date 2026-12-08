@@ -257,6 +257,7 @@ fn apply_update_target(
     scripted_upsert: bool,
     doc_as_upsert: bool,
     params: &Value,
+    entered: Option<crate::delete_gate::Entered>,
 ) -> Result<Vec<(usize, UpdateItem)>, String> {
     let invalid = |msg: String| api_error(ErrorCode::InvalidArgument, &msg);
     let script = match script_source {
@@ -384,13 +385,7 @@ fn apply_update_target(
             .usage
             .as_ref()
             .map_or(0, |_| crate::usage::documents_vector_dimensions(&documents));
-        // A script replayed after it took effect applies twice; merging
-        // the same `doc` again changes nothing.
-        let mode = crate::WriteMode {
-            skip_backpressure: false,
-            replay_safe: script.is_none(),
-            append_only: false,
-        };
+        let mode = update_mode(script.is_some(), entered);
         let n = crate::write_into_target(state, root, target, documents, false, mode)?;
         state.metrics.record_indexed(n as u64);
         if let Some(meter) = state.usage.as_ref() {
@@ -447,6 +442,14 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
     if let Some(response) = crate::read_only_rejection(state, &ns) {
         return response;
     }
+    // The root's delete gate (`delete_gate`), held across the routing (the
+    // shard count is read below), the reads and the fan-out: an update
+    // routed before a DELETE cannot land after it. Its per-shard writes
+    // carry the token, so a refusal means nothing was applied.
+    let _gate = match state.enter_write(&ns) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
     let indexed_ids: Vec<(usize, DocumentId)> = request
         .ids
         .iter()
@@ -468,6 +471,7 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                 request.scripted_upsert,
                 request.doc_as_upsert,
                 &params,
+                Some(_gate.token()),
             ),
             Some(shards) => {
                 // Sharding v2 (P1-2): group ids by shard, acquire each shard's
@@ -482,6 +486,14 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                     .into_iter()
                     .map(|(s, items)| (kosha_core::sharding::shard_namespace(&ns, s), items))
                     .collect();
+                // Refused as a whole before any shard applies its part.
+                if let Some(response) = crate::sharded_write_backpressure(
+                    state,
+                    groups.iter().map(|(s, _)| s),
+                    crate::WriteMode::PLAIN,
+                ) {
+                    return response;
+                }
                 let per_shard = crate::fan_out_shards(groups, |(shard_ns, items)| {
                     apply_update_target(
                         state,
@@ -495,22 +507,17 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                         request.scripted_upsert,
                         request.doc_as_upsert,
                         &params,
+                        Some(_gate.token()),
                     )
                 });
-                let mut combined = Vec::with_capacity(request.ids.len());
-                let mut err = None;
-                for res in per_shard {
-                    match res {
-                        Ok(items) => combined.extend(items),
-                        Err(e) => {
-                            err.get_or_insert(e);
-                        }
-                    }
-                }
-                match err {
-                    Some(e) => Err(e),
-                    None => Ok(combined),
-                }
+                let mode = update_mode(script_source.is_some(), None);
+                let applied = |items: &Vec<(usize, UpdateItem)>| {
+                    items
+                        .iter()
+                        .any(|(_, item)| matches!(item.status, "updated" | "created"))
+                };
+                crate::combine_shard_responses(per_shard, applied, mode)
+                    .map(|per_shard| per_shard.into_iter().flatten().collect())
             }
         };
 
@@ -530,6 +537,17 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
         not_found: count("not_found"),
         results,
     })
+}
+
+/// The [`crate::WriteMode`] of an update: a script replayed after it took
+/// effect applies twice; merging the same `doc` again changes nothing.
+fn update_mode(scripted: bool, entered: Option<crate::delete_gate::Entered>) -> crate::WriteMode {
+    crate::WriteMode {
+        skip_backpressure: false,
+        replay_safe: !scripted,
+        append_only: false,
+        entered,
+    }
 }
 
 /// `POST /v1/namespaces/{ns}/update`.

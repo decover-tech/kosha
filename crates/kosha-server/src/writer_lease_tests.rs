@@ -15,9 +15,31 @@ struct LeasedStore {
     /// Runs once, inside the next `ensure_namespace`: something happening
     /// while a write is in flight.
     on_ensure: Arc<Mutex<Option<Hook>>>,
+    /// Fails the next fenced CAS with a transient (non-fence) error.
+    fail_next_cas: Arc<std::sync::atomic::AtomicBool>,
+    /// Runs before every fenced CAS with its call number (from 0), the
+    /// controller and the manifest; an error fails that CAS.
+    on_cas: Arc<Mutex<Option<CasHook>>>,
+    /// Every manifest a fenced CAS committed, in order.
+    committed_log: Arc<Mutex<Vec<kosha_core::Manifest>>>,
+    cas_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Runs once, at the start of the next `manifest_versions`: something
+    /// another process does while a delete lists the store.
+    on_versions: Arc<Mutex<Option<Hook>>>,
+    /// Runs once, inside the next `writer_lease_info` of that namespace
+    /// (a shard routed by a pod with write forwarding on).
+    on_lease_info: Arc<Mutex<Option<(NamespaceId, Hook)>>>,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
+type CasHook = Box<
+    dyn FnMut(
+            usize,
+            &mut kosha_control::Controller,
+            &kosha_core::Manifest,
+        ) -> Result<(), KoshaError>
+        + Send,
+>;
 
 impl LeasedStore {
     fn new(inner: Arc<Mutex<kosha_control::Controller>>) -> Self {
@@ -25,6 +47,12 @@ impl LeasedStore {
             inner,
             takeover_before_next_cas: Default::default(),
             on_ensure: Default::default(),
+            fail_next_cas: Default::default(),
+            on_cas: Default::default(),
+            committed_log: Default::default(),
+            cas_calls: Default::default(),
+            on_versions: Default::default(),
+            on_lease_info: Default::default(),
         }
     }
 }
@@ -75,8 +103,31 @@ impl ControlStore for LeasedStore {
     fn list_namespaces(&self) -> Vec<NamespaceId> {
         self.inner.lock().unwrap().list_namespaces().to_vec()
     }
+    fn manifest_versions(&self) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
+        if let Some(hook) = self.on_versions.lock().unwrap().take() {
+            hook();
+        }
+        self.inner.lock().unwrap().manifest_versions()
+    }
     fn namespace_count(&self) -> usize {
         self.inner.lock().unwrap().namespace_count()
+    }
+    fn writer_lease_info(
+        &self,
+        id: &NamespaceId,
+    ) -> Result<Option<kosha_core::WriterLeaseInfo>, KoshaError> {
+        let hook = {
+            let mut slot = self.on_lease_info.lock().unwrap();
+            match slot.as_ref() {
+                Some((ns, _)) if ns == id => slot.take().map(|(_, hook)| hook),
+                _ => None,
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        // As the trait's default: no lease row is reported.
+        Ok(None)
     }
     fn delete_namespace(
         &mut self,
@@ -93,6 +144,9 @@ impl ControlStore for LeasedStore {
         id: &NamespaceId,
     ) -> Result<Option<kosha_core::Manifest>, KoshaError> {
         Ok(self.inner.lock().unwrap().remove_namespace(id))
+    }
+    fn retired_version(&self, id: &NamespaceId) -> Result<Option<u64>, KoshaError> {
+        ControlStore::retired_version(&*self.inner.lock().unwrap(), id)
     }
     fn delete_namespace_recorded(
         &mut self,
@@ -190,6 +244,15 @@ impl ControlStore for LeasedStore {
         manifest: kosha_core::Manifest,
         token: Option<u64>,
     ) -> Result<(), KoshaError> {
+        let call = self
+            .cas_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .fail_next_cas
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(KoshaError::ControlPlane("transient CAS failure".into()));
+        }
         let mut inner = self.inner.lock().unwrap();
         if let Some((old, new)) = self.takeover_before_next_cas.lock().unwrap().take() {
             let current = inner.writer_lease_token(id).unwrap();
@@ -198,7 +261,12 @@ impl ControlStore for LeasedStore {
                 .acquire_writer_lease(id, &new, Duration::from_secs(60))
                 .unwrap();
         }
-        inner.compare_and_swap_manifest_fenced(id, expected, manifest, token)
+        if let Some(hook) = self.on_cas.lock().unwrap().as_mut() {
+            hook(call, &mut inner, &manifest)?;
+        }
+        inner.compare_and_swap_manifest_fenced(id, expected, manifest.clone(), token)?;
+        self.committed_log.lock().unwrap().push(manifest);
+        Ok(())
     }
 }
 
@@ -428,12 +496,8 @@ struct IngestDirStorage<'a> {
 }
 
 impl CompactionStorage for IngestDirStorage<'_> {
-    fn segment_sizes(
-        &self,
-        ns: &NamespaceId,
-        manifest: &kosha_core::Manifest,
-    ) -> HashMap<kosha_core::SegmentId, u64> {
-        manifest
+    fn segment_sizes(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> SegmentSizes {
+        let sizes = manifest
             .segments
             .iter()
             .filter_map(|e| {
@@ -443,7 +507,8 @@ impl CompactionStorage for IngestDirStorage<'_> {
                     local_dir_bytes(&self.remote.join(rel))?,
                 ))
             })
-            .collect()
+            .collect();
+        (sizes, None)
     }
     fn hydrate(&self, seg_paths: &[PathBuf]) {
         self.requested.lock().unwrap().extend_from_slice(seg_paths);
@@ -632,7 +697,7 @@ fn indexer_drops_a_compaction_it_cannot_rebase_and_compacts_the_committed_manife
     assert!(
         first
             .as_ref()
-            .is_err_and(|e| e.contains("publication failed")),
+            .is_err_and(|e| e.message.contains("publication failed")),
         "{first:?}"
     );
     assert_eq!(committed(&shared).segments.len(), 3);
@@ -721,7 +786,7 @@ fn indexer_dead_segment_drop_survives_an_aborted_live_merge() {
     assert!(
         outcome
             .as_ref()
-            .is_err_and(|e| e.contains("publication failed")),
+            .is_err_and(|e| e.message.contains("publication failed")),
         "the live group's rebase aborts: {outcome:?}"
     );
     let after = committed(&shared);
@@ -792,6 +857,25 @@ fn wal_state(
     wal_reader_store: Option<Arc<dyn kosha_write::wal::WalStore>>,
     ttl: Duration,
 ) -> (AppState, LeasedStore) {
+    wal_state_with(
+        shared,
+        role,
+        wal_store,
+        wal_reader_store,
+        ttl,
+        StateOptions::default(),
+    )
+}
+
+/// [`wal_state`] with `options` for everything it does not set itself.
+fn wal_state_with(
+    shared: &Arc<Mutex<kosha_control::Controller>>,
+    role: role::Role,
+    wal_store: Option<Arc<dyn kosha_write::wal::WalStore>>,
+    wal_reader_store: Option<Arc<dyn kosha_write::wal::WalStore>>,
+    ttl: Duration,
+    options: StateOptions,
+) -> (AppState, LeasedStore) {
     static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("kosha-wal-idx-{}-{seq}", std::process::id()));
@@ -806,7 +890,7 @@ fn wal_state(
             writer_lease_ttl: Some(ttl),
             writer_lease: Some(true),
             wal_indexing: Some(role::WalIndexingMode::Indexer),
-            ..Default::default()
+            ..options
         },
     );
     (app, store)
@@ -925,6 +1009,60 @@ fn an_indexer_pod_builds_segments_on_every_cpu_it_may_use() {
     let (ingest, _) = wal_state(&shared, role::Role::Ingest, Some(wal), None, ttl);
     assert_eq!(ingest.indexer.max_concurrent_flush_writers(), 4);
     assert_eq!(ingest.indexer.max_concurrent_segment_builds(), None);
+}
+
+/// A transient (non-fence) failure on an indexer's commit leaves its local
+/// manifest, and with it the local `wal_checkpoint`, ahead of the committed
+/// one. Discovery and the tail read go by the local checkpoint, so the next
+/// pass finds nothing to read; indexer pods have no idle-flush timer and
+/// following does not publish. Without a write to the namespace, those
+/// records stayed invisible until a restart. A later pass publishes them.
+#[test]
+fn a_transient_failure_on_the_last_commit_is_published_by_the_next_pass() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), "ingest-0").unwrap(),
+    );
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        Duration::from_secs(30),
+    );
+    let (indexer, store) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        Duration::from_secs(30),
+    );
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
+
+    store
+        .fail_next_cas
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = wal_indexer::run_wal_indexer_tick(&indexer);
+    assert_eq!(failed.errors, 1, "{failed:?}");
+    assert_eq!(committed_docs(&shared), 0);
+
+    let retry = wal_indexer::run_wal_indexer_tick(&indexer);
+    assert_eq!(retry.errors, 0, "{retry:?}");
+    assert_eq!(committed_docs(&shared), 2, "{retry:?}");
+    let manifest = committed(&shared);
+    assert_eq!(
+        Some(manifest.wal_checkpoint),
+        indexer
+            .indexer
+            .manifest_cloned(&ns())
+            .map(|m| m.wal_checkpoint)
+    );
+    assert_eq!(
+        indexer.indexer.published_version(&ns()),
+        indexer.indexer.manifest_version(&ns())
+    );
 }
 
 /// Two indexers on one stream: ingest reclaims the object indexer A's
@@ -1056,7 +1194,7 @@ fn wal_indexer_killed_mid_build_loses_no_acknowledged_writes_and_replacement_fen
     let (_max_lsn, records) = reader.read_namespace_tail(&ns(), 0).unwrap();
     assert!(indexer_a
         .indexer
-        .index_wal_records(&ns(), reader.origin(), &records)
+        .index_wal_records(&ns(), reader.origin(), records)
         .unwrap());
 
     // While A's lease is live, B skips the namespace instead of racing.
@@ -1390,12 +1528,8 @@ fn indexer_compaction_evicts_published_output_from_local_disk() {
         local: PathBuf,
     }
     impl CompactionStorage for EvictingStorage {
-        fn segment_sizes(
-            &self,
-            ns: &NamespaceId,
-            manifest: &kosha_core::Manifest,
-        ) -> HashMap<kosha_core::SegmentId, u64> {
-            manifest
+        fn segment_sizes(&self, ns: &NamespaceId, manifest: &kosha_core::Manifest) -> SegmentSizes {
+            let sizes = manifest
                 .segments
                 .iter()
                 .filter_map(|e| {
@@ -1405,7 +1539,8 @@ fn indexer_compaction_evicts_published_output_from_local_disk() {
                         local_dir_bytes(&self.remote.join(rel))?,
                     ))
                 })
-                .collect()
+                .collect();
+            (sizes, None)
         }
         fn hydrate(&self, seg_paths: &[PathBuf]) {
             fn copy(from: &std::path::Path, to: &std::path::Path) {
@@ -1612,6 +1747,37 @@ fn delete_id(state: &AppState, id: &str) -> String {
         "POST /v1/namespaces/docs/delete",
         serde_json::json!({"filter": {"ids": {"values": [id]}}}),
     )
+}
+
+/// Split mode, a delete on a pod other than the stream's ingest: an
+/// indexer must not re-create the namespace from WAL records written before
+/// the delete. Once the ingest learns of the delete (its manifest refresh)
+/// it discards those records, and a new incarnation holds only what was
+/// written after.
+#[cfg(feature = "s3")]
+#[test]
+fn wal_indexer_does_not_resurrect_a_namespace_deleted_elsewhere() {
+    let f = SplitFixture::new("split-delete-elsewhere");
+    assert_eq!(status(&write(&f.ingest, &["a"])), 200);
+    assert_eq!(f.tick().indexed_records, 1);
+    f.ingest.run_manifest_refresh_tick();
+    // Acknowledged, not indexed yet; then deleted on another pod.
+    assert_eq!(status(&write(&f.ingest, &["b"])), 200);
+    f.shared.lock().unwrap().delete_namespace(&ns(), 0).unwrap();
+
+    f.tick();
+    assert!(
+        !f.shared.lock().unwrap().has_namespace(&ns()),
+        "the indexer re-created the deleted namespace from its WAL records: {}",
+        f.describe()
+    );
+
+    // The ingest learns of the delete; a later write starts a new
+    // incarnation that holds only itself.
+    f.ingest.run_manifest_refresh_tick();
+    assert_eq!(status(&write(&f.ingest, &["c"])), 200);
+    f.tick();
+    assert_eq!(f.committed_ids(), vec!["c".to_string()], "{}", f.describe());
 }
 
 /// Split mode: an acknowledged write the indexer has not read yet, then a
@@ -2026,6 +2192,35 @@ fn live_docs(manifest: &kosha_core::Manifest) -> u32 {
         .sum()
 }
 
+/// Live document ids of a committed manifest (deletion vectors resolved),
+/// sorted; its segments are made local on `state` first.
+#[cfg(feature = "s3")]
+fn live_ids(state: &AppState, manifest: &kosha_core::Manifest) -> Vec<String> {
+    let dirs: Vec<PathBuf> = manifest
+        .segments
+        .iter()
+        .map(|e| manifest.segment_dir(&state.data_dir, &ns(), &e.segment_id))
+        .collect();
+    assert!(state.ensure_segments_local(&dirs, false).missing.is_empty());
+    let mut ids: Vec<String> = manifest
+        .segments
+        .iter()
+        .zip(&dirs)
+        .flat_map(|(entry, dir)| {
+            let dead = manifest.tombstones.get(&entry.segment_id);
+            kosha_segment::SegmentReader::open(dir.clone())
+                .unwrap()
+                .iter_doc_records()
+                .map(|r| r.unwrap())
+                .filter(|r| !dead.is_some_and(|d| d.contains(&r.doc_seq)))
+                .map(|r| r.doc_id.0)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
 /// A split-mode ingest's delete is applied locally and then published
 /// (`delete_in`). When the manifest refresher installs a newer indexer
 /// version in between, the ingest must keep its unpublished delete, and
@@ -2086,10 +2281,17 @@ fn split_mode_refresher_install_keeps_the_ingests_unpublished_delete() {
     let published = ingest.hydrated_remote_manifest(&ns()).unwrap().unwrap();
     assert!(published.version > newer, "the delete was never published");
     let total: u32 = published.segments.iter().map(|e| e.doc_count).sum();
-    assert_eq!(
-        total - live_docs(&published),
-        before as u32,
+    assert!(
+        total - live_docs(&published) >= before as u32,
         "the committed manifest lost the ingest's delete"
+    );
+    // `b` and `c`, once each. The delete's flush wrote the ingest's
+    // buffered `c` into a segment of its own; the indexer had committed
+    // `c` too, so the rebase onto its version tombstones that copy.
+    assert_eq!(
+        live_ids(&ingest, &published),
+        ["b", "c"],
+        "the delete was lost or `c` is live twice"
     );
 }
 
@@ -2308,6 +2510,67 @@ fn writes_acknowledged_before_this_writer_learns_of_a_delete_are_discarded() {
     assert_eq!(committed_docs_or_none(&shared), Some(1));
 }
 
+/// A delete on another pod revokes the namespace's writer lease, so the
+/// writer learns of it at its next renewal (every TTL/3) instead of at its
+/// next publication. What it acknowledged before then raced the delete and
+/// goes with it; a write it accepts after that renewal starts a new
+/// incarnation and is kept.
+#[test]
+fn a_delete_on_another_pod_reaches_the_writer_at_its_next_renewal() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    let (b, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(status(&write(&a, &["a2"])), 200);
+    assert!(b.delete_namespace_recorded(&ns(), None).is_ok());
+    a.renew_writer_leases();
+    assert_eq!(
+        a.indexer.pending_doc_count(&ns()),
+        0,
+        "the renewal did not tell the writer of the delete"
+    );
+    // Its WAL records went with it: a restart does not replay a2.
+    let dir = a.data_dir.clone();
+    drop(a);
+    let a = AppState::with_options(
+        dir,
+        StateOptions {
+            control_store: Some(Box::new(LeasedStore::new(shared.clone()))),
+            role: Some(role::Role::Ingest),
+            writer_lease_ttl: Some(Duration::from_secs(60)),
+            writer_lease: Some(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        a.indexer.pending_doc_count(&ns()),
+        0,
+        "a restart replayed a write of the deleted incarnation"
+    );
+    assert_eq!(status(&write(&a, &["a3"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(committed_docs_or_none(&shared), Some(1), "only a3");
+}
+
+/// The deleting pod itself keeps writing to the name: its own lease was
+/// revoked with the rest, so it takes a new one instead of presenting the
+/// revoked token and fencing its new incarnation.
+#[test]
+fn the_deleting_writer_starts_a_new_incarnation_under_a_new_lease() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&a, &["a1"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    let before = shared.lock().unwrap().writer_lease_token(&ns()).unwrap();
+    assert!(a.delete_namespace_recorded(&ns(), None).is_ok());
+    assert_eq!(status(&write(&a, &["a2"])), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    assert_eq!(committed_docs_or_none(&shared), Some(1), "only a2");
+    assert!(shared.lock().unwrap().writer_lease_token(&ns()).unwrap() > before);
+    assert!(!a.writer_leases.is_fenced(&ns()));
+}
+
 /// The reviewer's round-2 probe: a write acknowledged before a delete on
 /// another pod (here part of a tenant deletion) must not come back through
 /// a background publication (flush worker, idle timer) with no write
@@ -2485,6 +2748,173 @@ fn r2_retake_under_new_token_after_takeover_and_release() {
         committed_before,
         "A published nothing"
     );
+}
+
+/// A brand-new namespace's first indexer commit fails, then the namespace
+/// is deleted. The indexer's next pass must not publish its unpublished
+/// state: the CAS on expected version 0 would bootstrap the missing row and
+/// bring the deleted documents back.
+#[test]
+fn a_namespace_deleted_after_a_failed_first_commit_stays_deleted() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), "ingest-0").unwrap(),
+    );
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        Duration::from_secs(30),
+    );
+    let (indexer, store) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        Duration::from_secs(30),
+    );
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
+    store
+        .fail_next_cas
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = wal_indexer::run_wal_indexer_tick(&indexer);
+    assert_eq!(failed.errors, 1, "{failed:?}");
+
+    let deleted = call(
+        &ingest,
+        "DELETE /v1/namespaces/docs",
+        serde_json::Value::Null,
+    );
+    assert_eq!(status(&deleted), 200, "{deleted}");
+    assert_eq!(committed_docs_or_none(&shared), None);
+
+    for _ in 0..2 {
+        let report = wal_indexer::run_wal_indexer_tick(&indexer);
+        assert_eq!(report.errors, 0, "{report:?}");
+    }
+    assert_eq!(
+        committed_docs_or_none(&shared),
+        None,
+        "the deleted namespace came back"
+    );
+    assert_eq!(indexer.indexer.manifest_version(&ns()), None);
+}
+
+/// Indexer A's commit fails transiently; B takes the namespace over and
+/// indexes the same records from the committed checkpoint; then, if
+/// `new_write`, another write lands; then A ticks. A's unpublished copy of
+/// the records B indexed must be dropped, not rebased onto B's commit (each
+/// document would be committed twice). Without a new write that rebase ran
+/// only with the publish-on-retry branch; with one it ran on main too.
+/// One FakeS3 is shared by every pod, so a fresh query pod reads what was
+/// committed.
+#[cfg(feature = "s3")]
+fn takeover_after_a_failed_commit(tag: &str, new_write: bool) {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), "ingest-0").unwrap(),
+    );
+    let s3 = FakeS3::start(temp_dir(tag));
+    let pod = |role, writer: bool, reader: bool| {
+        let (state, store) = wal_state(
+            &shared,
+            role,
+            writer.then(|| Arc::clone(&wal)),
+            reader.then(|| Arc::clone(&wal)),
+            Duration::from_secs(30),
+        );
+        (s3.attach(state), store)
+    };
+    let (ingest, _) = pod(role::Role::Ingest, true, false);
+    let (a, store_a) = pod(role::Role::Indexer, false, true);
+    let (b, _) = pod(role::Role::Indexer, false, true);
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
+    store_a
+        .fail_next_cas
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 1, "{report:?}");
+    let report = wal_indexer::run_wal_indexer_tick(&b);
+    assert_eq!(report.errors, 0, "{report:?}");
+    assert_eq!(committed_docs(&shared), 2);
+    drop(b);
+
+    // Documents written, and the live ones (`a` written twice).
+    let (written, live) = if new_write {
+        assert_eq!(status(&write(&ingest, &["a", "c"])), 200);
+        ingest.indexer.sync_wal_frontier().unwrap();
+        (4, 3)
+    } else {
+        (2, 2)
+    };
+    for _ in 0..2 {
+        let report = wal_indexer::run_wal_indexer_tick(&a);
+        assert_eq!(report.errors, 0, "{report:?}");
+    }
+    let manifest = committed(&shared);
+    assert_eq!(committed_docs(&shared), written, "every write indexed once");
+    // The re-written `a` is deleted through a deletion vector.
+    let deleted: u64 = manifest.deletion_vectors.values().map(|v| v.count).sum();
+    assert_eq!(
+        u64::from(live_docs(&manifest)) - deleted,
+        live,
+        "live documents"
+    );
+    assert_eq!(
+        manifest.wal_checkpoint,
+        a.indexer
+            .manifest_cloned(&ns())
+            .map_or(0, |m| m.wal_checkpoint),
+        "A follows the committed checkpoint"
+    );
+    assert_eq!(
+        a.indexer.published_version(&ns()),
+        a.indexer.manifest_version(&ns())
+    );
+
+    if new_write {
+        // A fresh query pod's search answers 500 (`No such file or
+        // directory`) here with or without the failed commit and takeover,
+        // on main too: a FakeS3 harness gap. The manifest counts above
+        // cover this case.
+        return;
+    }
+    let (reader, _) = pod(role::Role::Query, false, false);
+    reader.run_manifest_refresh_tick();
+    let response = call(
+        &reader,
+        "POST /v1/namespaces/docs/search",
+        serde_json::json!({"query_text": "doc", "top_k": 100}),
+    );
+    assert_eq!(status(&response), 200, "{response}");
+    let body: serde_json::Value =
+        serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let mut ids: Vec<&str> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["doc_id"].as_str().unwrap_or_default())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["a", "b"], "search hits");
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn a_takeover_after_a_failed_commit_does_not_double_index_on_the_retry() {
+    takeover_after_a_failed_commit("takeover-retry", false)
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn a_takeover_after_a_failed_commit_does_not_double_index_on_the_next_write() {
+    takeover_after_a_failed_commit("takeover-write", true)
 }
 
 /// An `AppState` in its `Arc`, wired the way `main` wires it (the writer's
@@ -2732,3 +3162,1910 @@ fn an_unwinding_wal_indexer_releases_its_leases() {
     drop(wal_indexer::ReleaseOnPanic(&a));
     assert!(b.writer_leases.token(&other, &b.controller).is_err());
 }
+
+// ─── Graceful shutdown of background builds ──────────────────────────────────
+
+/// Hold the next group-object GET made inside a WAL-indexer build (a
+/// [`shutdown::Build`] held) for `hold`, after telling `started`: a build
+/// reading its WAL tail when SIGTERM arrives. GETs outside a build (the
+/// tick's discovery scan) pass and re-arm the hook.
+fn hold_next_build_read(
+    backend: kosha_write::object_wal::MemoryObjectBackend,
+    indexer: Arc<AppState>,
+    started: std::sync::mpsc::Sender<()>,
+    hold: Duration,
+) {
+    let rearm = backend.clone();
+    backend.before_next_group_get(move || {
+        if indexer.shutdown.builds() == 0 {
+            hold_next_build_read(rearm, indexer, started, hold);
+            return;
+        }
+        started.send(()).unwrap();
+        std::thread::sleep(hold);
+    });
+}
+
+/// An ingest with three acknowledged writes in the object WAL, and an
+/// indexer whose WAL-index tick runs on its own thread with its build held
+/// for `hold` once it started (`started` fires).
+#[allow(clippy::type_complexity)]
+fn wal_build_in_progress(
+    hold: Duration,
+) -> (
+    Arc<Mutex<kosha_control::Controller>>,
+    Arc<dyn kosha_write::wal::WalStore>,
+    Arc<AppState>,
+    std::thread::JoinHandle<wal_indexer::WalIndexTickReport>,
+) {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0")
+            .unwrap(),
+    );
+    let ttl = Duration::from_secs(30);
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let (indexer, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        ttl,
+    );
+    let indexer = Arc::new(indexer);
+    assert_eq!(status(&write(&ingest, &["a", "b", "c"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
+
+    let (started, building) = std::sync::mpsc::channel();
+    hold_next_build_read(backend, Arc::clone(&indexer), started, hold);
+    let tick = {
+        let indexer = Arc::clone(&indexer);
+        std::thread::spawn(move || wal_indexer::run_wal_indexer_tick(&indexer))
+    };
+    building
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the WAL-index build never started");
+    (shared, wal, indexer, tick)
+}
+
+/// SIGTERM on an indexer pod while a WAL-index build runs (deploy, HPA
+/// scale-down, spot reclaim): shutdown waits for the build, which
+/// publishes, then hands the writer lease back. Before, the process exited
+/// right after the HTTP drain and the build was thrown away, for the next
+/// indexer to redo once it took the lease.
+#[test]
+fn sigterm_lets_a_wal_index_build_in_progress_publish() {
+    let (shared, _wal, indexer, tick) = wal_build_in_progress(Duration::from_millis(400));
+    // SIGTERM: `main` begins shutdown when the signal arrives and runs the
+    // rest once HTTP has drained.
+    assert!(indexer.shutdown.begin());
+    let report = finish_shutdown(&indexer, indexer.shutdown.deadline(Duration::from_secs(30)));
+
+    assert_eq!(report.abandoned_builds, 0, "{report:?}");
+    assert_eq!(
+        committed_docs_or_none(&shared),
+        Some(3),
+        "the build running at SIGTERM was not published before exit"
+    );
+    assert!(indexer.writer_leases.held_namespaces().is_empty());
+    let tick = tick.join().unwrap();
+    assert_eq!((tick.indexed_records, tick.errors), (1, 0));
+    // Nothing new starts once shutdown has begun.
+    assert_eq!(
+        wal_indexer::run_wal_indexer_tick(&indexer),
+        wal_indexer::WalIndexTickReport::default()
+    );
+}
+
+/// A build that cannot finish within the shutdown grace is abandoned at the
+/// deadline, as before: shutdown does not overrun the pod's
+/// `terminationGracePeriodSeconds`, the lease is released, and the
+/// acknowledged writes are still in the WAL for the next indexer.
+#[test]
+fn sigterm_abandons_a_build_still_running_at_the_deadline_and_loses_nothing() {
+    let (shared, wal, indexer, tick) = wal_build_in_progress(Duration::from_secs(3));
+    indexer.shutdown.begin();
+    let started = Instant::now();
+    let report = finish_shutdown(&indexer, started + Duration::from_millis(300));
+    let took = started.elapsed();
+
+    assert_eq!(report.abandoned_builds, 1, "{report:?}");
+    assert!(
+        took < Duration::from_secs(2),
+        "shutdown overran its grace: {took:?}"
+    );
+    assert!(indexer.writer_leases.held_namespaces().is_empty());
+    assert_eq!(
+        committed_docs_or_none(&shared).unwrap_or(0),
+        0,
+        "nothing published yet"
+    );
+
+    // The process exits here; its build dies with it. Another indexer
+    // takes the released lease and publishes every acknowledged write.
+    let (replacement, _) = wal_state(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(wal),
+        Duration::from_secs(30),
+    );
+    let report = wal_indexer::run_wal_indexer_tick(&replacement);
+    assert_eq!(report.errors, 0, "{report:?}");
+    assert_eq!(committed_docs_or_none(&shared), Some(3));
+    drop(tick);
+}
+
+/// SIGTERM on a writer holding acknowledged, unflushed writes: shutdown
+/// flushes and publishes them, so the next owner has nothing to replay.
+/// Before, they were left to the WAL even with time to spare.
+#[test]
+fn sigterm_flushes_and_publishes_buffered_writes() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    assert_eq!(committed_docs_or_none(&shared).unwrap_or(0), 0, "buffered");
+
+    ingest.shutdown.begin();
+    let report = finish_shutdown(&ingest, ingest.shutdown.deadline(Duration::from_secs(30)));
+    assert_eq!(
+        (report.flushed, report.unflushed, report.released),
+        (1, 0, 1),
+        "{report:?}"
+    );
+    assert_eq!(committed_docs_or_none(&shared), Some(2));
+}
+
+/// Local WAL: writes still buffered at the shutdown deadline are not
+/// flushed, and a restart on the same disk replays every one of them.
+#[test]
+fn writes_left_buffered_at_the_deadline_replay_after_a_same_node_restart() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, store) = state(&shared, role::Role::Ingest, true);
+    let dir = ingest.data_dir.clone();
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+
+    ingest.shutdown.begin();
+    let report = finish_shutdown(&ingest, Instant::now());
+    assert_eq!((report.flushed, report.unflushed), (0, 1), "{report:?}");
+    assert_eq!(committed_docs_or_none(&shared).unwrap_or(0), 0);
+    drop(ingest);
+
+    let restarted = AppState::with_options(
+        dir,
+        StateOptions {
+            control_store: Some(Box::new(store)),
+            role: Some(role::Role::Ingest),
+            writer_lease_ttl: Some(Duration::from_secs(60)),
+            writer_lease: Some(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(status(&flush(&restarted)), 200);
+    assert_eq!(committed_docs_or_none(&shared), Some(2));
+}
+
+/// A namespace a WAL replay left needing recovery hydration is not flushed
+/// at shutdown: that flush would first read every segment's id file (or
+/// download every segment, on S3) inside the grace. Its writes stay in the
+/// WAL, and the next restart replays and publishes all of them.
+#[test]
+fn a_namespace_recovering_a_wal_replay_is_left_to_the_wal_at_shutdown() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, store) = state(&shared, role::Role::Ingest, true);
+    let dir = ingest.data_dir.clone();
+    let restart = || {
+        AppState::with_options(
+            dir.clone(),
+            StateOptions {
+                control_store: Some(Box::new(store.clone())),
+                role: Some(role::Role::Ingest),
+                writer_lease_ttl: Some(Duration::from_secs(60)),
+                writer_lease: Some(true),
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(status(&write(&ingest, &["a"])), 200);
+    assert_eq!(status(&flush(&ingest)), 200);
+    assert_eq!(status(&write(&ingest, &["b", "c"])), 200);
+    ingest.shutdown.begin();
+    let report = finish_shutdown(&ingest, Instant::now());
+    assert_eq!((report.flushed, report.unflushed), (0, 1), "{report:?}");
+    drop(ingest);
+
+    let restarted = restart();
+    assert!(restarted.indexer.needs_recovery_hydration(&ns()));
+    restarted.shutdown.begin();
+    let report = finish_shutdown(
+        &restarted,
+        restarted.shutdown.deadline(Duration::from_secs(30)),
+    );
+    assert_eq!(
+        (report.flushed, report.unflushed, report.recovering),
+        (0, 1, 1),
+        "{report:?}"
+    );
+    assert_eq!(committed_docs(&shared), 1);
+    drop(restarted);
+
+    let again = restart();
+    assert_eq!(status(&flush(&again)), 200);
+    assert_eq!(committed_docs(&shared), 3, "a replayed write was lost");
+}
+
+/// The shutdown flush starts no namespace whose flush and publication, as
+/// measured on this pod, would end past the deadline: it used to start
+/// any flush before the deadline and run past it into the pod's SIGKILL
+/// slack. With room for it, the same flush runs.
+#[test]
+fn shutdown_starts_no_flush_its_measured_time_would_carry_past_the_deadline() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    assert_eq!(status(&write(&ingest, &["a"])), 200);
+    assert_eq!(status(&flush(&ingest)), 200);
+    // This pod measured a 10 s publication of the namespace.
+    ingest.ingest_stats.published(
+        &ns(),
+        Duration::ZERO,
+        Duration::ZERO,
+        Duration::from_secs(10),
+        1,
+    );
+    assert_eq!(status(&write(&ingest, &["b"])), 200);
+    ingest.shutdown.begin();
+
+    let started = Instant::now();
+    let left = flush_buffered_until(&ingest, started + Duration::from_secs(5));
+    assert_eq!(left, (0, 1, 0));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(committed_docs(&shared), 1);
+
+    let roomy = flush_buffered_until(&ingest, Instant::now() + Duration::from_secs(30));
+    assert_eq!(roomy, (1, 0, 0));
+    assert_eq!(committed_docs(&shared), 2);
+}
+
+/// No compaction pass starts once shutdown has begun: the scheduler skips
+/// its tick and the API answers 503 so the caller retries on another pod.
+#[test]
+fn no_compaction_starts_after_sigterm() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    for i in 0..10 {
+        assert_eq!(status(&write(&ingest, &[format!("d{i}").as_str()])), 200);
+        assert_eq!(status(&flush(&ingest)), 200);
+    }
+    let ingest = Arc::new(ingest);
+    ingest.shutdown.begin();
+    assert!(run_compaction_scheduler_tick(&ingest, Instant::now()).is_empty());
+    let mode = kosha_write::CompactMode::Tiered;
+    let opts = compact_options(&ingest, mode, None, None);
+    let refused = compact_one(&ingest, &ns(), mode, opts, false);
+    assert_eq!(
+        refused.as_ref().map_err(|response| status(response)),
+        Err(503),
+        "{refused:?}"
+    );
+    assert_eq!(committed(&shared).segments.len(), 10);
+}
+
+/// A compaction pass running at SIGTERM publishes the merge group in
+/// progress and stops there instead of hydrating and merging the next.
+#[test]
+fn a_compaction_pass_stops_after_the_group_in_progress_on_sigterm() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (ingest, _) = state(&shared, role::Role::Ingest, true);
+    for i in 0..6 {
+        assert_eq!(status(&write(&ingest, &[format!("d{i}").as_str()])), 200);
+        assert_eq!(status(&flush(&ingest)), 200);
+    }
+    let (indexer, _) = state(&shared, role::Role::Indexer, true);
+    let one = local_dir_bytes(&committed(&shared).segment_dir(
+        &ingest.data_dir,
+        &ns(),
+        &committed(&shared).segments[0].segment_id,
+    ))
+    .unwrap();
+    // Groups of two segments: three groups without a shutdown.
+    let opts = compact_options(
+        &indexer,
+        kosha_write::CompactMode::Full,
+        Some(one * 2 + one / 2),
+        None,
+    );
+    let storage = IngestDirStorage {
+        remote: ingest.data_dir.clone(),
+        local: indexer.data_dir.clone(),
+        requested: Mutex::default(),
+        on_hydrate: Mutex::new(Some(Box::new(|| {
+            indexer.shutdown.begin();
+        }))),
+    };
+    let outcome = compaction_pass_with(&indexer, &storage, &ns(), opts, |_| {}).unwrap();
+    assert_eq!(outcome.groups, 1, "{outcome:?}");
+    assert_eq!(committed(&shared).segments.len(), 5);
+    assert_eq!(committed_docs(&shared), 6);
+}
+
+/// SIGTERM on an indexer while a scheduled compaction pass hydrates its
+/// inputs from S3: shutdown waits for the pass, which publishes.
+#[cfg(feature = "s3")]
+#[test]
+fn sigterm_lets_a_scheduled_compaction_in_progress_publish() {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let s3 = FakeS3::start(temp_dir("shutdown-compaction"));
+    let ingest = s3.attach(state(&shared, role::Role::Ingest, true).0);
+    for i in 0..10 {
+        assert_eq!(status(&write(&ingest, &[format!("d{i}").as_str()])), 200);
+        assert_eq!(status(&flush(&ingest)), 200);
+    }
+    assert_eq!(committed(&shared).segments.len(), 10);
+    let indexer = Arc::new(s3.attach(state(&shared, role::Role::Indexer, true).0));
+    s3.slow
+        .lock()
+        .unwrap()
+        .push(("doc_store.bin".into(), Duration::from_millis(300)));
+    s3.gets.lock().unwrap().clear();
+
+    let started = run_compaction_scheduler_tick(&indexer, Instant::now());
+    assert_eq!(started, vec![ns()]);
+    // The pass is hydrating its first group when SIGTERM arrives.
+    let waited = Instant::now();
+    while !s3
+        .gets
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|k| k.ends_with("doc_store.bin"))
+    {
+        assert!(
+            waited.elapsed() < Duration::from_secs(20),
+            "pass never hydrated"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    indexer.shutdown.begin();
+    let report = finish_shutdown(&indexer, indexer.shutdown.deadline(Duration::from_secs(30)));
+
+    assert_eq!(report.abandoned_builds, 0, "{report:?}");
+    let after = committed(&shared);
+    assert!(
+        after.segments.len() < 10,
+        "the pass running at SIGTERM was not published before exit: {:?}",
+        after.segments
+    );
+    assert_eq!(committed_docs(&shared), 10);
+    assert!(indexer.compaction.running_namespaces().is_empty());
+}
+
+/// Split mode: the ingest's refresher cannot install the indexer's newer
+/// version (a deletion vector it names cannot be read). It must not retry
+/// every tick (500 ms), re-reading every deletion vector and logging a
+/// warning each time: it backs off, and serves the version it has.
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_refresher_backs_off_an_install_it_cannot_complete() {
+    let (shared, s3, ingest, indexer) = split_pair("split-backoff-bucket");
+    assert_eq!(status(&write_keyed(&ingest, &["a", "b"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    ingest.run_manifest_refresh_tick();
+    let adopted = ingest.indexer.published_version(&ns());
+    // An upsert: the indexer's next version carries a new deletion vector.
+    assert_eq!(status(&write_keyed(&ingest, &["a"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    assert!(!committed(&shared).deletion_vectors.is_empty());
+    fn remove_deletes(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                remove_deletes(&path);
+            } else if name.starts_with("deletes-") || name.ends_with(".snapshot") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+    remove_deletes(&s3.root);
+    let deletion_reads = || {
+        s3.gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|k| k.contains("deletes-") || k.ends_with(".snapshot"))
+            .count()
+    };
+
+    ingest.run_manifest_refresh_tick();
+    let first = deletion_reads();
+    assert!(first > 0, "the install read the deletion vectors");
+    for _ in 0..5 {
+        ingest.run_manifest_refresh_tick();
+    }
+    assert_eq!(
+        deletion_reads(),
+        first,
+        "every tick re-read the deletion vectors of an install that cannot complete"
+    );
+    assert_eq!(ingest.indexer.published_version(&ns()), adopted);
+}
+
+/// Split mode: the refresher backs off a version it cannot install (a
+/// deletion vector it names cannot be read), but the backoff holds that
+/// version, not the namespace: a newer version that can install is
+/// installed at the next tick instead of after the wait (up to 30 s).
+#[cfg(feature = "s3")]
+#[test]
+fn split_mode_refresher_installs_a_newer_version_without_waiting_out_a_backoff() {
+    let (shared, s3, ingest, indexer) = split_pair("split-backoff-newer-bucket");
+    assert_eq!(status(&write_keyed(&ingest, &["a", "b"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    ingest.run_manifest_refresh_tick();
+    let adopted = ingest.indexer.published_version(&ns());
+    assert_eq!(status(&write_keyed(&ingest, &["a"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    assert!(!committed(&shared).deletion_vectors.is_empty());
+    let failed = committed(&shared).version;
+    fn deletes(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                deletes(&path, out);
+            } else if name.starts_with("deletes-") || name.ends_with(".snapshot") {
+                out.push(path);
+            }
+        }
+    }
+    let mut hidden = Vec::new();
+    deletes(&s3.root, &mut hidden);
+    assert!(!hidden.is_empty());
+    let aside = |path: &std::path::Path| path.with_extension("hidden");
+    for path in &hidden {
+        std::fs::rename(path, aside(path)).unwrap();
+    }
+    ingest.run_manifest_refresh_tick();
+    assert_eq!(ingest.indexer.published_version(&ns()), adopted);
+    // Its regular retry, an hour from now, failed too: the backoff on that
+    // version outlasts this test by far, and the window's early attempt
+    // is not spent.
+    ingest.manifest_follow.record_install_failure(
+        &ns(),
+        failed,
+        Instant::now() + Duration::from_secs(3600),
+    );
+    ingest.run_manifest_refresh_tick();
+    assert_eq!(
+        ingest.indexer.published_version(&ns()),
+        adopted,
+        "backing off"
+    );
+
+    for path in &hidden {
+        std::fs::rename(aside(path), path).unwrap();
+    }
+    assert_eq!(status(&write_keyed(&ingest, &["c"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    let newer = committed(&shared).version;
+    assert!(newer > failed);
+    ingest.run_manifest_refresh_tick();
+    assert_eq!(
+        ingest.indexer.published_version(&ns()),
+        Some(newer),
+        "the newer version waited out the backoff of the one that failed"
+    );
+}
+
+/// Deleting a namespace drops its uploaded deletion-vector generations
+/// from `synced_deletion_vectors` along with its other per-namespace
+/// state; before, they stayed for the life of the process.
+#[cfg(feature = "s3")]
+#[test]
+fn deleting_a_namespace_forgets_its_uploaded_deletion_vectors() {
+    let (shared, _s3, ingest, indexer) = split_pair("split-forget-dv-bucket");
+    assert_eq!(status(&write_keyed(&ingest, &["a", "b"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    assert_eq!(status(&write_keyed(&ingest, &["a"])), 200);
+    assert_eq!(split_tick(&ingest, &indexer).errors, 0);
+    assert!(!committed(&shared).deletion_vectors.is_empty());
+    ingest.run_manifest_refresh_tick();
+    let home = |path: &String| deletion_vector_home(path) == Some(ns().0.as_str());
+    assert!(
+        ingest
+            .synced_deletion_vectors
+            .lock()
+            .unwrap()
+            .iter()
+            .any(home),
+        "the ingest recorded the adopted generations"
+    );
+
+    let deleted = call(
+        &ingest,
+        "DELETE /v1/namespaces/docs",
+        serde_json::Value::Null,
+    );
+    assert_eq!(status(&deleted), 200, "{deleted}");
+    let left: Vec<String> = ingest
+        .synced_deletion_vectors
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| home(p))
+        .cloned()
+        .collect();
+    assert!(left.is_empty(), "left after delete: {left:?}");
+}
+
+// --- WAL indexing in bounded, pipelined rounds -----------------------------
+
+/// Round bound for these tests: about three of [`round_wal`]'s records.
+const ROUND_BYTES: u64 = 60;
+
+/// A WAL stream of single-document records `r00`..`r15`, then an update
+/// of `r03`, a delete of `r05` and `r16`, so rounds cross updates and
+/// deletes of documents earlier rounds committed. Returns the store and
+/// each record's (LSN, ids written, ids deleted).
+type RoundLog = Vec<(u64, Vec<String>, Vec<String>)>;
+fn round_wal() -> (Arc<dyn kosha_write::wal::WalStore>, RoundLog) {
+    use kosha_core::{Document, DocumentId, Field};
+    let store: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(
+            Arc::new(kosha_write::object_wal::MemoryObjectBackend::new()),
+            "ingest-0",
+        )
+        .unwrap(),
+    );
+    let (writer, _) = kosha_write::wal::WalWriter::open(
+        Arc::clone(&store),
+        kosha_write::wal::GroupCommitConfig::default(),
+    )
+    .unwrap();
+    let doc = |id: &str, version: &str| Document {
+        id: DocumentId(id.into()),
+        fields: vec![Field::text("title", format!("doc {id} {version}"))],
+    };
+    let mut log = Vec::new();
+    for i in 0..16 {
+        let id = format!("r{i:02}");
+        let lsn = writer.append(&ns(), &[doc(&id, "v1")]).unwrap();
+        log.push((lsn, vec![id], vec![]));
+    }
+    let lsn = writer.append(&ns(), &[doc("r03", "v2")]).unwrap();
+    log.push((lsn, vec!["r03".into()], vec![]));
+    let lsn = writer
+        .append_delete(&ns(), vec![DocumentId("r05".into())])
+        .unwrap();
+    log.push((lsn, vec![], vec!["r05".into()]));
+    let lsn = writer.append(&ns(), &[doc("r16", "v1")]).unwrap();
+    log.push((lsn, vec!["r16".into()], vec![]));
+    writer.sync_frontier().unwrap();
+    (store, log)
+}
+
+/// An indexer on `wal` whose rounds are [`ROUND_BYTES`], with one segment
+/// writer.
+fn round_indexer(
+    shared: &Arc<Mutex<kosha_control::Controller>>,
+    wal: &Arc<dyn kosha_write::wal::WalStore>,
+) -> (AppState, LeasedStore) {
+    let (state, store) = wal_state_with(
+        shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(wal)),
+        Duration::from_secs(30),
+        StateOptions {
+            wal_round_bytes: Some(ROUND_BYTES),
+            max_concurrent_flush_writers: Some(1),
+            ..Default::default()
+        },
+    );
+    assert_eq!(state.wal_round_bytes, Some(ROUND_BYTES));
+    (state, store)
+}
+
+/// The last LSN of each round a tail read from `after` cuts.
+fn round_ends(wal: &Arc<dyn kosha_write::wal::WalStore>, after: u64) -> Vec<u64> {
+    let reader = kosha_write::wal::WalReader::open(Arc::clone(wal))
+        .unwrap()
+        .unwrap();
+    let mut ends = Vec::new();
+    reader
+        .read_namespace_tail_rounds(&ns(), after, Some(ROUND_BYTES), |round| {
+            ends.push(round.last().unwrap().0);
+            Ok(())
+        })
+        .unwrap();
+    ends
+}
+
+/// Live document ids after the records of `log` through `lsn`.
+fn live_through(log: &RoundLog, lsn: u64) -> std::collections::BTreeSet<String> {
+    let mut live = std::collections::BTreeSet::new();
+    for (_, written, deleted) in log.iter().filter(|(l, _, _)| *l <= lsn) {
+        for id in deleted {
+            live.remove(id);
+        }
+        live.extend(written.iter().cloned());
+    }
+    live
+}
+
+/// What a committed manifest holds, comparable across indexers: per
+/// segment (in order) its doc count, deleted positions and file bytes,
+/// with the per-build values (random segment id, build time) removed from
+/// the footer; and the WAL checkpoint.
+#[derive(Debug, PartialEq)]
+struct Committed {
+    checkpoint: u64,
+    segments: Vec<(u32, Deleted, SegmentFiles)>,
+}
+
+/// A segment's files: (path under the segment, bytes), sorted.
+type SegmentFiles = Vec<(String, Vec<u8>)>;
+
+/// A committed segment's deletes: inline positions, and its deletion
+/// vector's count and generation (a hash of the bitmap).
+type Deleted = (Vec<u32>, Option<(u64, String)>);
+
+/// Live documents of a committed manifest: every segment's documents less
+/// its deletes, inline or in its deletion vector.
+fn committed_live(manifest: &kosha_core::Manifest) -> u64 {
+    manifest
+        .segments
+        .iter()
+        .map(|entry| {
+            let inline = manifest
+                .tombstones
+                .get(&entry.segment_id)
+                .map_or(0, |ids| ids.len() as u64);
+            let vector = manifest
+                .deletion_vectors
+                .get(&entry.segment_id)
+                .map_or(0, |v| v.count);
+            u64::from(entry.doc_count) - inline - vector
+        })
+        .sum()
+}
+
+fn committed_content(state: &AppState, manifest: &kosha_core::Manifest) -> Committed {
+    let segments = manifest
+        .segments
+        .iter()
+        .map(|entry| {
+            let id = &entry.segment_id.0;
+            let dir = manifest.segment_dir(&state.data_dir, &ns(), &entry.segment_id);
+            let mut files = Vec::new();
+            let mut stack = vec![dir.clone()];
+            while let Some(path) = stack.pop() {
+                for item in std::fs::read_dir(&path).unwrap() {
+                    let path = item.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    let name = path
+                        .strip_prefix(&dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string();
+                    let mut bytes = std::fs::read(&path).unwrap();
+                    if name.ends_with("footer.json") {
+                        let mut footer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        let footer = footer.as_object_mut().unwrap();
+                        assert_eq!(footer.remove("segment_id").unwrap(), id.as_str());
+                        footer.remove("created_at").unwrap();
+                        bytes = serde_json::to_vec(footer).unwrap();
+                    }
+                    files.push((name, bytes));
+                }
+            }
+            files.sort();
+            let mut inline: Vec<u32> = manifest
+                .tombstones
+                .get(&entry.segment_id)
+                .map(|ids| ids.iter().copied().collect())
+                .unwrap_or_default();
+            inline.sort_unstable();
+            let vector = manifest
+                .deletion_vectors
+                .get(&entry.segment_id)
+                .map(|v| (v.count, v.generation.clone()));
+            (entry.doc_count, (inline, vector), files)
+        })
+        .collect();
+    Committed {
+        checkpoint: manifest.wal_checkpoint,
+        segments,
+    }
+}
+
+/// The reference: the same WAL indexed by one indexer running each round's
+/// read, build and publish one after the other.
+fn serial_reference(wal: &Arc<dyn kosha_write::wal::WalStore>) -> (Committed, usize) {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (state, store) = round_indexer(&shared, wal);
+    let reader = kosha_write::wal::StripedWalReader::open(std::slice::from_ref(wal)).unwrap();
+    let origin = reader.origin_for(&ns()).unwrap().to_owned();
+    state.writer_leases.token(&ns(), &state.controller).unwrap();
+    let applied =
+        wal_indexer::index_namespace(&state, &reader, &origin, &ns(), wal_indexer::Stages::Serial)
+            .unwrap();
+    let commits = store.committed_log.lock().unwrap().len();
+    (
+        committed_content(&state, &committed(&shared)),
+        applied.max(commits),
+    )
+}
+
+/// Pipelined rounds (D): commits go out one at a time in LSN order, each
+/// one ending exactly at a round's last LSN and holding exactly the
+/// documents of the records through it; round k+1 is built while round k
+/// is being committed; and the committed segments are byte for byte the
+/// serial path's.
+#[test]
+fn pipelined_wal_rounds_commit_in_lsn_order_and_build_what_the_serial_path_builds() {
+    let (wal, log) = round_wal();
+    let ends = round_ends(&wal, 0);
+    assert!(ends.len() >= 5, "the tail takes several rounds: {ends:?}");
+
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (state, store) = round_indexer(&shared, &wal);
+    let state = Arc::new(state);
+    // Each commit waits (up to 2 s) for the indexer to have built a later
+    // round than the one it commits: only a pipeline gets past it at once.
+    let overlapped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (weak, seen) = (Arc::downgrade(&state), Arc::clone(&overlapped));
+    let origin = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap()
+        .origin()
+        .to_owned();
+    *store.on_cas.lock().unwrap() = Some(Box::new(move |_, _, manifest| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            let local = weak
+                .upgrade()
+                .and_then(|state| state.indexer.manifest_shared(&ns()))
+                .map_or(0, |m| m.wal_checkpoint_for(&origin));
+            if local > manifest.wal_checkpoint {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }));
+
+    let report = wal_indexer::run_wal_indexer_tick(&state);
+    assert_eq!(
+        (
+            report.indexed_namespaces,
+            report.indexed_records,
+            report.errors
+        ),
+        (1, log.len(), 0)
+    );
+
+    let commits = store.committed_log.lock().unwrap().clone();
+    // Several commits (a commit can carry more than one round, if the
+    // next round was built before its snapshot was taken).
+    assert!(commits.len() >= ends.len() / 2, "{} commits", commits.len());
+    for pair in commits.windows(2) {
+        assert!(pair[0].version < pair[1].version);
+        assert!(pair[0].wal_checkpoint < pair[1].wal_checkpoint);
+    }
+    for manifest in &commits {
+        let end = manifest.wal_checkpoint;
+        assert!(
+            ends.contains(&end),
+            "commit at {end} ends at a round: {ends:?}"
+        );
+        assert_eq!(
+            committed_live(manifest) as usize,
+            live_through(&log, end).len(),
+            "commit at {end} holds exactly the records through it"
+        );
+    }
+    assert_eq!(
+        commits.last().unwrap().wal_checkpoint,
+        log.last().unwrap().0
+    );
+    // Every commit but the last overlapped the next round's build.
+    assert_eq!(
+        overlapped.load(std::sync::atomic::Ordering::SeqCst),
+        commits.len() - 1,
+        "round k+1 builds while round k commits"
+    );
+
+    let (reference, _) = serial_reference(&wal);
+    assert_eq!(committed_content(&state, &committed(&shared)), reference);
+}
+
+/// A `FakeS3` for the round tests over a fresh bucket directory, removed
+/// when the returned guard drops (also when the test fails).
+#[cfg(feature = "s3")]
+fn rounds_s3(tag: &str) -> (crate::doc_store_fallback_tests::FakeS3, RemoveDirOnDrop) {
+    let dir = crate::doc_store_fallback_tests::temp_dir(tag);
+    (
+        crate::doc_store_fallback_tests::FakeS3::start(dir.clone()),
+        RemoveDirOnDrop(dir),
+    )
+}
+
+#[cfg(feature = "s3")]
+struct RemoveDirOnDrop(std::path::PathBuf);
+
+#[cfg(feature = "s3")]
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The round tests' indexers over one `FakeS3`, so a second indexer reads
+/// the segments the first committed.
+#[cfg(feature = "s3")]
+fn round_indexer_on(
+    s3: &crate::doc_store_fallback_tests::FakeS3,
+    shared: &Arc<Mutex<kosha_control::Controller>>,
+    wal: &Arc<dyn kosha_write::wal::WalStore>,
+) -> (AppState, LeasedStore) {
+    let (state, store) = round_indexer(shared, wal);
+    (s3.attach(state), store)
+}
+
+/// An indexer that dies after committing two rounds (its next commit
+/// fails, its local state is lost) leaves the committed checkpoint at the
+/// second round's last LSN; the next indexer resumes exactly there and
+/// commits what one uninterrupted indexer commits: no record skipped,
+/// none applied twice.
+#[cfg(feature = "s3")]
+#[test]
+fn an_indexer_dying_between_rounds_is_resumed_exactly_at_the_last_committed_round() {
+    let (wal, log) = round_wal();
+    let ends = round_ends(&wal, 0);
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (s3, _bucket) = rounds_s3("rounds-crash-bucket");
+
+    let (a, a_store) = round_indexer_on(&s3, &shared, &wal);
+    *a_store.on_cas.lock().unwrap() = Some(Box::new(|call, _, _| {
+        if call >= 2 {
+            return Err(KoshaError::ControlPlane("indexer killed".into()));
+        }
+        Ok(())
+    }));
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 1);
+    let a_commits = a_store.committed_log.lock().unwrap().clone();
+    assert_eq!(a_commits.len(), 2);
+    let died_at = committed(&shared).wal_checkpoint;
+    assert_eq!(died_at, a_commits[1].wal_checkpoint);
+    let resume = ends.iter().position(|end| *end == died_at).unwrap() + 1;
+    assert!(resume < ends.len(), "A died with rounds left: {ends:?}");
+    drop(a);
+
+    let (b, b_store) = round_indexer_on(&s3, &shared, &wal);
+    let report = wal_indexer::run_wal_indexer_tick(&b);
+    assert_eq!((report.indexed_namespaces, report.errors), (1, 0));
+    let resumed: usize = log.iter().filter(|(lsn, _, _)| *lsn > died_at).count();
+    assert_eq!(
+        report.indexed_records, resumed,
+        "B read from A's checkpoint"
+    );
+    // B commits at round ends of the uninterrupted read, in order (one
+    // commit may carry more than one round).
+    let b_ends: Vec<u64> = b_store
+        .committed_log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| m.wal_checkpoint)
+        .collect();
+    assert!(b_ends.windows(2).all(|w| w[0] < w[1]), "{b_ends:?}");
+    assert!(
+        b_ends.iter().all(|end| ends[resume..].contains(end)),
+        "{b_ends:?} {ends:?}"
+    );
+    let manifest = committed(&shared);
+    assert_eq!(manifest.wal_checkpoint, log.last().unwrap().0);
+    let written: usize = log.iter().map(|(_, w, _)| w.len()).sum();
+    assert_eq!(
+        manifest
+            .segments
+            .iter()
+            .map(|e| e.doc_count as usize)
+            .sum::<usize>(),
+        written,
+        "every written document indexed exactly once"
+    );
+    let (reference, _) = serial_reference(&wal);
+    let got = committed_content(&b, &manifest);
+    assert_eq!(got.checkpoint, reference.checkpoint);
+    assert_eq!(
+        got.segments
+            .iter()
+            .map(|s| (s.0, s.1.clone()))
+            .collect::<Vec<_>>(),
+        reference
+            .segments
+            .iter()
+            .map(|s| (s.0, s.1.clone()))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// The lease is taken over while the first round's successor commits:
+/// that commit is fenced, the rounds being built or read are dropped
+/// without being published or applied to the reloaded state, and the next
+/// holder commits everything exactly once.
+#[cfg(feature = "s3")]
+#[test]
+fn a_lease_fenced_mid_pipeline_drops_the_rounds_in_flight_without_publishing() {
+    let (wal, log) = round_wal();
+    let ends = round_ends(&wal, 0);
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (s3, _bucket) = rounds_s3("rounds-fence-bucket");
+    let origin = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap()
+        .origin()
+        .to_owned();
+
+    let (a, a_store) = round_indexer_on(&s3, &shared, &wal);
+    let holder = a.writer_leases.holder().to_owned();
+    *a_store.on_cas.lock().unwrap() = Some(Box::new(move |call, controller, _| {
+        if call == 1 {
+            let token = controller.writer_lease_token(&ns()).unwrap();
+            controller.release_writer_lease(&ns(), &holder, token);
+            controller
+                .acquire_writer_lease(&ns(), "other-indexer", Duration::from_secs(60))
+                .unwrap();
+        }
+        Ok(())
+    }));
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!((report.fenced, report.errors), (1, 0), "{report:?}");
+    assert_eq!(
+        a_store.cas_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "nothing published after the fence"
+    );
+    assert_eq!(a_store.committed_log.lock().unwrap().len(), 1);
+    let first = committed(&shared).wal_checkpoint;
+    assert!(
+        ends.contains(&first) && first < *ends.last().unwrap(),
+        "{first} {ends:?}"
+    );
+    // A's state of the namespace is the committed one: no round after the
+    // fence was applied to it.
+    let local = a.indexer.manifest_shared(&ns()).unwrap();
+    assert_eq!(local.wal_checkpoint_for(&origin), first);
+
+    {
+        let mut controller = shared.lock().unwrap();
+        let token = controller.writer_lease_token(&ns()).unwrap();
+        controller.release_writer_lease(&ns(), "other-indexer", token);
+    }
+    let (b, _) = round_indexer_on(&s3, &shared, &wal);
+    let report = wal_indexer::run_wal_indexer_tick(&b);
+    assert_eq!((report.indexed_namespaces, report.errors), (1, 0));
+    let manifest = committed(&shared);
+    assert_eq!(manifest.wal_checkpoint, log.last().unwrap().0);
+    let written: usize = log.iter().map(|(_, w, _)| w.len()).sum();
+    assert_eq!(
+        manifest
+            .segments
+            .iter()
+            .map(|e| e.doc_count as usize)
+            .sum::<usize>(),
+        written
+    );
+    assert_eq!(
+        committed_live(&manifest) as usize,
+        live_through(&log, u64::MAX).len()
+    );
+}
+
+/// Every round [`round_wal`]'s tail cuts at [`ROUND_BYTES`], in order.
+fn tail_rounds(
+    wal: &Arc<dyn kosha_write::wal::WalStore>,
+) -> Vec<kosha_write::wal::RecoveredRecords> {
+    let reader = kosha_write::wal::WalReader::open(Arc::clone(wal))
+        .unwrap()
+        .unwrap();
+    let mut rounds = Vec::new();
+    reader
+        .read_namespace_tail_rounds(&ns(), 0, Some(ROUND_BYTES), |round| {
+            rounds.push(round);
+            Ok(())
+        })
+        .unwrap();
+    rounds
+}
+
+/// Wait (up to 10 s) for `done`.
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn local_checkpoint(state: &AppState, origin: &str) -> u64 {
+    state
+        .indexer
+        .manifest_shared(&ns())
+        .map_or(0, |m| m.wal_checkpoint_for(origin))
+}
+
+/// Round sizing (D), default: `KOSHA_WAL_ROUND_BYTES` unset (or not a
+/// number) is 256 MiB, and with no container memory limit it stands as
+/// configured, whatever the concurrency.
+#[test]
+fn wal_rounds_default_to_256_mib_of_records() {
+    let mib = 1u64 << 20;
+    assert_eq!(wal_indexer::wal_round_bytes_from(None), 256 * mib);
+    assert_eq!(wal_indexer::wal_round_bytes_from(Some("lots")), 256 * mib);
+    assert_eq!(wal_indexer::wal_round_bytes_from(Some(" 1048576 ")), mib);
+    assert_eq!(
+        wal_indexer::wal_round_bytes(wal_indexer::wal_round_bytes_from(None), None, 32),
+        Some(256 * mib)
+    );
+    assert_eq!(
+        wal_indexer::wal_round_bytes(64 * mib, None, 4),
+        Some(64 * mib)
+    );
+}
+
+/// Round sizing (D), clamp: with a container memory limit a round is at
+/// most `limit / (6 x concurrency)`; a configured size under that stands.
+#[test]
+fn wal_rounds_are_clamped_to_a_sixth_of_the_memory_limit_per_pass() {
+    let mib = 1u64 << 20;
+    let gib = 1u64 << 30;
+    // 6 GiB / (6 x 4) = 256 MiB: the default exactly fits.
+    assert_eq!(
+        wal_indexer::wal_round_bytes(256 * mib, Some(6 * gib), 4),
+        Some(256 * mib)
+    );
+    // 3 GiB / (6 x 4) = 128 MiB: clamped.
+    assert_eq!(
+        wal_indexer::wal_round_bytes(256 * mib, Some(3 * gib), 4),
+        Some(128 * mib)
+    );
+    // 3 GiB / (6 x 2) = 256 MiB: fewer passes, a larger clamp.
+    assert_eq!(
+        wal_indexer::wal_round_bytes(gib, Some(3 * gib), 2),
+        Some(256 * mib)
+    );
+    // Under the clamp: as configured.
+    assert_eq!(
+        wal_indexer::wal_round_bytes(64 * mib, Some(16 * gib), 4),
+        Some(64 * mib)
+    );
+    // A limit too small to divide still leaves a one-byte round, not none.
+    assert_eq!(wal_indexer::wal_round_bytes(256 * mib, Some(5), 4), Some(1));
+}
+
+/// Round sizing (D), `0`: no rounds -- the whole tail in one -- with or
+/// without a memory limit.
+#[test]
+fn a_wal_round_size_of_zero_indexes_the_whole_tail_in_one_round() {
+    assert_eq!(wal_indexer::wal_round_bytes_from(Some("0")), 0);
+    assert_eq!(wal_indexer::wal_round_bytes(0, None, 4), None);
+    assert_eq!(wal_indexer::wal_round_bytes(0, Some(1 << 30), 4), None);
+}
+
+/// The startup log for the round size: the setting, the clamp and the size
+/// in effect on one line, and a WARN only for an unparsable value or a
+/// clamp that cuts the setting down.
+#[test]
+fn the_round_size_in_effect_is_logged_with_warnings_for_a_bad_value_or_a_clamp() {
+    let mib = 1u64 << 20;
+    let gib = 1u64 << 30;
+    // Default, no limit: no warnings.
+    let (line, warnings) = wal_indexer::wal_round_bytes_log(None, None, 4);
+    assert_eq!(
+        line,
+        format!(
+            "WAL indexer round size: setting {} (default), clamp none (no memory limit), \
+             in effect {} bytes",
+            256 * mib,
+            256 * mib
+        )
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // Default under a clamp that does not bite: no warnings.
+    let (line, warnings) = wal_indexer::wal_round_bytes_log(None, Some(16 * gib), 4);
+    assert!(
+        line.contains(&format!("clamp {} (memory limit / (6 x 4))", 16 * gib / 24)),
+        "{line}"
+    );
+    assert!(
+        line.ends_with(&format!("in effect {} bytes", 256 * mib)),
+        "{line}"
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // A clamp that cuts the setting down: one WARN.
+    let (line, warnings) = wal_indexer::wal_round_bytes_log(None, Some(3 * gib), 4);
+    assert!(
+        line.ends_with(&format!("in effect {} bytes", 128 * mib)),
+        "{line}"
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("WARN: KOSHA_WAL_ROUND_BYTES="),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings[0].contains(&format!("clamped to {}", 128 * mib)),
+        "{warnings:?}"
+    );
+    // Unparsable: one WARN, the default used.
+    let (line, warnings) = wal_indexer::wal_round_bytes_log(Some("lots"), None, 4);
+    assert!(line.contains("(KOSHA_WAL_ROUND_BYTES=\"lots\")"), "{line}");
+    assert!(
+        line.ends_with(&format!("in effect {} bytes", 256 * mib)),
+        "{line}"
+    );
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("not a byte count"), "{warnings:?}");
+    // 0 under a limit: the whole tail, and not a clamp.
+    let (line, warnings) = wal_indexer::wal_round_bytes_log(Some("0"), Some(gib), 4);
+    assert!(line.ends_with("in effect whole tail (no rounds)"), "{line}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// A real fence -- the publisher's commit of round 2 finds the lease taken
+/// over, and `fence_namespace` drops this pod's state of the namespace and
+/// installs the committed one -- landing after round 3 was handed to the
+/// builder and passed its stopped check, before it is applied. The
+/// reloaded state ends at round 1, so round 3 does not follow it: it must
+/// not be applied (that would skip round 2's records), and the pass fails
+/// as fenced.
+#[test]
+fn a_round_handed_over_before_a_fence_is_not_applied_to_the_reloaded_state() {
+    let (wal, _) = round_wal();
+    let rounds = tail_rounds(&wal);
+    let ends: Vec<u64> = rounds.iter().map(|r| r.last().unwrap().0).collect();
+    assert!(ends.len() >= 4, "{ends:?}");
+    let origin = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap()
+        .origin()
+        .to_owned();
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (state, store) = round_indexer(&shared, &wal);
+    state.writer_leases.token(&ns(), &state.controller).unwrap();
+    let holder = state.writer_leases.holder().to_owned();
+
+    // Round 2's commit waits for the builder to hold round 3, then finds
+    // the lease taken over.
+    let at_round_3 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let waiting = Arc::clone(&at_round_3);
+    *store.on_cas.lock().unwrap() = Some(Box::new(move |call, controller, _| {
+        if call == 1 {
+            wait_for("the builder at round 3", || {
+                waiting.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            let token = controller.writer_lease_token(&ns()).unwrap();
+            controller.release_writer_lease(&ns(), &holder, token);
+            controller
+                .acquire_writer_lease(&ns(), "other-indexer", Duration::from_secs(60))
+                .unwrap();
+        }
+        Ok(())
+    }));
+    // The builder, about to apply round 3, waits for the fence's reload.
+    let (round_2_end, round_1_end) = (ends[1], ends[0]);
+    let reloaded = {
+        let state_origin = origin.clone();
+        let shared = Arc::clone(&shared);
+        move |state: &AppState| {
+            committed(&shared).wal_checkpoint == round_1_end
+                && local_checkpoint(state, &state_origin) == round_1_end
+        }
+    };
+    let state = Arc::new(state);
+    let weak = Arc::downgrade(&state);
+    *state.wal_round_hook.lock().unwrap() = Some(Box::new(move |after| {
+        if after == round_2_end {
+            at_round_3.store(true, std::sync::atomic::Ordering::SeqCst);
+            let state = weak.upgrade().unwrap();
+            wait_for("the fence", || reloaded(&state));
+        }
+    }));
+
+    let error = wal_indexer::index_rounds(
+        &state,
+        &ns(),
+        &origin,
+        0,
+        wal_indexer::Stages::Pipelined,
+        |round| {
+            for next in rounds {
+                round(next)?;
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    // The publisher's error goes first; the builder's refusal of round 3
+    // shows in the state it left.
+    assert!(matches!(error.error, KoshaError::Fenced { .. }), "{error}");
+    assert_eq!(
+        local_checkpoint(&state, &origin),
+        round_1_end,
+        "nothing applied on top of the reloaded state"
+    );
+    assert_eq!(committed(&shared).wal_checkpoint, round_1_end);
+    assert_eq!(error.committed, rounds_records(&ends, round_1_end, &wal));
+}
+
+/// The records of the rounds through `end`.
+fn rounds_records(ends: &[u64], end: u64, wal: &Arc<dyn kosha_write::wal::WalStore>) -> usize {
+    let rounds = tail_rounds(wal);
+    ends.iter()
+        .zip(&rounds)
+        .filter(|(e, _)| **e <= end)
+        .map(|(_, round)| round.len())
+        .sum()
+}
+
+/// A commit that fails without a fence (a transient control-plane error)
+/// leaves this pod's state as it was, so nothing but the stopped flag keeps
+/// the builder from building the rounds handed to it after: none is built.
+#[test]
+fn no_round_is_built_after_a_failed_commit() {
+    let (wal, _) = round_wal();
+    let rounds = tail_rounds(&wal);
+    let ends: Vec<u64> = rounds.iter().map(|r| r.last().unwrap().0).collect();
+    let first_round = rounds[0].len();
+    let origin = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap()
+        .origin()
+        .to_owned();
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (state, store) = round_indexer(&shared, &wal);
+    state.writer_leases.token(&ns(), &state.controller).unwrap();
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failing = Arc::clone(&failed);
+    *store.on_cas.lock().unwrap() = Some(Box::new(move |call, _, _| {
+        if call == 1 {
+            failing.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(KoshaError::ControlPlane("transient".into()));
+        }
+        Ok(())
+    }));
+    let built = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&built);
+    *state.wal_round_hook.lock().unwrap() = Some(Box::new(move |after| {
+        log.lock().unwrap().push(after);
+    }));
+    let error = wal_indexer::index_rounds(
+        &state,
+        &ns(),
+        &origin,
+        0,
+        wal_indexer::Stages::Pipelined,
+        |round| {
+            let mut rounds = rounds.into_iter();
+            round(rounds.next().unwrap())?;
+            round(rounds.next().unwrap())?;
+            // Hand round 3 over only once round 2's commit has failed and
+            // the publisher has had time to raise the stopped flag (its
+            // next statement after the failed publish).
+            wait_for("the failed commit", || {
+                failed.load(std::sync::atomic::Ordering::SeqCst)
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            for next in rounds {
+                round(next)?;
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("transient"), "{error}");
+    assert_eq!(
+        *built.lock().unwrap(),
+        vec![0, ends[0]],
+        "only rounds 1 and 2 built"
+    );
+    assert_eq!(local_checkpoint(&state, &origin), ends[1]);
+    assert_eq!(committed(&shared).wal_checkpoint, ends[0]);
+    assert_eq!(error.committed, first_round);
+}
+
+/// REVIEW PROBE (#896): the last commit of a pass fails transiently, so the
+/// local checkpoint is ahead of the committed one and the WAL holds nothing
+/// past it. The next tick publishes it; the failed tick counts the records
+/// of the rounds it did commit.
+#[test]
+fn a_transient_failure_on_the_last_commit_is_published_by_the_next_tick() {
+    let (wal, log) = round_wal();
+    let last = log.last().unwrap().0;
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (state, store) = round_indexer(&shared, &wal);
+    let mut failed = false;
+    *store.on_cas.lock().unwrap() = Some(Box::new(move |_, _, m| {
+        if m.wal_checkpoint == last && !failed {
+            failed = true;
+            return Err(KoshaError::ControlPlane("transient".into()));
+        }
+        Ok(())
+    }));
+    let report = wal_indexer::run_wal_indexer_tick(&state);
+    assert_eq!(report.errors, 1, "{report:?}");
+    let committed_through = committed(&shared).wal_checkpoint;
+    assert!(committed_through < last);
+    let committed_records = log
+        .iter()
+        .filter(|(l, _, _)| *l <= committed_through)
+        .count();
+    assert!(committed_records > 0);
+    assert_eq!(
+        (report.indexed_namespaces, report.indexed_records),
+        (1, committed_records),
+        "{report:?}"
+    );
+
+    let report = wal_indexer::run_wal_indexer_tick(&state);
+    assert_eq!(report.errors, 0, "{report:?}");
+    assert_eq!(committed(&shared).wal_checkpoint, last);
+    assert_eq!(
+        state.indexer.published_version(&ns()),
+        state.indexer.manifest_version(&ns())
+    );
+    let manifest = committed(&shared);
+    assert_eq!(
+        committed_live(&manifest) as usize,
+        live_through(&log, u64::MAX).len()
+    );
+}
+
+/// The namespace's state is dropped between two rounds (what a fence does
+/// before the committed manifest is reloaded): the round handed over next
+/// no longer follows the checkpoint and is not applied, and the pass fails
+/// instead of leaving a gap.
+#[test]
+fn a_round_whose_predecessor_was_dropped_is_not_applied() {
+    let (wal, _) = round_wal();
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (state, _) = round_indexer(&shared, &wal);
+    state.writer_leases.token(&ns(), &state.controller).unwrap();
+    let reader = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap();
+    let origin = reader.origin().to_owned();
+    let mut rounds = Vec::new();
+    reader
+        .read_namespace_tail_rounds(&ns(), 0, Some(ROUND_BYTES), |round| {
+            rounds.push(round);
+            Ok(())
+        })
+        .unwrap();
+    let first_end = rounds[0].last().unwrap().0;
+    let checkpoint = |state: &AppState| {
+        state
+            .indexer
+            .manifest_shared(&ns())
+            .map_or(0, |m| m.wal_checkpoint_for(&origin))
+    };
+    for stages in [wal_indexer::Stages::Serial, wal_indexer::Stages::Pipelined] {
+        state.indexer.forget_namespace(&ns());
+        let mut handed = rounds.clone().into_iter();
+        let state_ref = &state;
+        let error = wal_indexer::index_rounds(&state, &ns(), &origin, 0, stages, |round| {
+            round(handed.next().unwrap())?;
+            // The first round is built and published before the drop.
+            while state_ref.indexer.published_version(&ns()).is_none()
+                || checkpoint(state_ref) != first_end
+                || state_ref.indexer.published_version(&ns())
+                    != state_ref.indexer.manifest_version(&ns())
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            state_ref.indexer.forget_namespace(&ns());
+            for next in handed {
+                round(next)?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("moved"), "{stages:?}: {error}");
+        assert_eq!(
+            checkpoint(&state),
+            0,
+            "{stages:?}: nothing applied after the drop"
+        );
+        assert!(state
+            .indexer
+            .manifest_shared(&ns())
+            .is_none_or(|m| m.segments.is_empty()));
+    }
+}
+
+/// A read that fails after handing over a round: that round is still built
+/// and committed, and the pass returns the read's error.
+#[test]
+fn a_failed_read_commits_the_rounds_before_it_and_fails_the_pass() {
+    let (wal, _) = round_wal();
+    let reader = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap();
+    let origin = reader.origin().to_owned();
+    let mut rounds = Vec::new();
+    reader
+        .read_namespace_tail_rounds(&ns(), 0, Some(ROUND_BYTES), |round| {
+            rounds.push(round);
+            Ok(())
+        })
+        .unwrap();
+    let first_end = rounds[0].last().unwrap().0;
+    for stages in [wal_indexer::Stages::Serial, wal_indexer::Stages::Pipelined] {
+        let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+        let (state, _) = round_indexer(&shared, &wal);
+        state.writer_leases.token(&ns(), &state.controller).unwrap();
+        let first = rounds[0].clone();
+        let error = wal_indexer::index_rounds(&state, &ns(), &origin, 0, stages, |round| {
+            round(first)?;
+            Err(KoshaError::Io(std::io::Error::other(
+                "WAL object read failed",
+            )))
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("read failed"),
+            "{stages:?}: {error}"
+        );
+        assert_eq!(committed(&shared).wal_checkpoint, first_end, "{stages:?}");
+    }
+}
+
+/// The #896 review's case in rounds: A's commit of round 2 fails
+/// transiently, so rounds 2.. stay applied on A, unpublished; B takes the
+/// namespace over and indexes the whole tail from the committed
+/// checkpoint; A's next tick must drop its stale rounds, not rebase them
+/// onto B's commit and publish them a second time.
+#[cfg(feature = "s3")]
+#[test]
+fn a_takeover_after_a_failed_round_commit_does_not_double_index_its_rounds() {
+    let (wal, log) = round_wal();
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (s3, _bucket) = rounds_s3("rounds-takeover-rounds-bucket");
+    let (a, a_store) = round_indexer_on(&s3, &shared, &wal);
+    let mut failed = false;
+    *a_store.on_cas.lock().unwrap() = Some(Box::new(move |call, _, _| {
+        if call == 1 && !failed {
+            failed = true;
+            return Err(KoshaError::ControlPlane("transient".into()));
+        }
+        Ok(())
+    }));
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 1, "{report:?}");
+    assert!(
+        a.publication_behind(&ns()),
+        "A keeps its rounds unpublished"
+    );
+
+    let (b, _) = round_indexer_on(&s3, &shared, &wal);
+    let report = wal_indexer::run_wal_indexer_tick(&b);
+    assert_eq!(report.errors, 0, "{report:?}");
+    drop(b);
+    let written: usize = log.iter().map(|(_, w, _)| w.len()).sum();
+    let live = live_through(&log, u64::MAX).len() as u64;
+
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 0, "{report:?}");
+    let manifest = committed(&shared);
+    let docs: usize = manifest.segments.iter().map(|e| e.doc_count as usize).sum();
+    assert_eq!(committed_live(&manifest), live, "live documents");
+    assert_eq!(docs, written, "every written document indexed exactly once");
+    assert_eq!(manifest.wal_checkpoint, log.last().unwrap().0);
+    assert!(!a.publication_behind(&ns()));
+}
+
+/// After a fence, a failed pass counts only the rounds its own
+/// publications committed, not the ones the committed checkpoint (another
+/// writer's) covers.
+#[test]
+fn a_fenced_pass_counts_only_the_rounds_it_committed() {
+    let (wal, _) = round_wal();
+    let rounds = tail_rounds(&wal);
+    let ends: Vec<u64> = rounds.iter().map(|r| r.last().unwrap().0).collect();
+    assert!(ends.len() >= 3, "{ends:?}");
+    let origin = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap()
+        .origin()
+        .to_owned();
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (state, store) = round_indexer(&shared, &wal);
+    state.writer_leases.token(&ns(), &state.controller).unwrap();
+    let holder = state.writer_leases.holder().to_owned();
+    // Round 2's commit finds the lease taken over by a writer that has
+    // committed the whole tail.
+    let last = *ends.last().unwrap();
+    *store.on_cas.lock().unwrap() = Some(Box::new(move |call, controller, _| {
+        if call == 1 {
+            let token = controller.writer_lease_token(&ns()).unwrap();
+            controller.release_writer_lease(&ns(), &holder, token);
+            controller
+                .acquire_writer_lease(&ns(), "other-indexer", Duration::from_secs(60))
+                .unwrap();
+            let manifest = controller.manifest_mut(&ns()).unwrap();
+            manifest.version += 1;
+            manifest.wal_checkpoint = last;
+        }
+        Ok(())
+    }));
+    let error = wal_indexer::index_rounds(
+        &state,
+        &ns(),
+        &origin,
+        0,
+        wal_indexer::Stages::Serial,
+        |round| {
+            for next in rounds {
+                round(next)?;
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error.error, KoshaError::Fenced { .. }), "{error}");
+    assert_eq!(committed(&shared).wal_checkpoint, last);
+    assert_eq!(error.committed, rounds_records(&ends, ends[0], &wal));
+}
+
+/// Records a round holds at or below the checkpoint are skipped, and not
+/// counted as applied.
+#[test]
+fn records_a_round_skips_are_not_counted_as_applied() {
+    let (wal, _) = round_wal();
+    let rounds = tail_rounds(&wal);
+    assert!(rounds.len() >= 2);
+    let origin = kosha_write::wal::WalReader::open(Arc::clone(&wal))
+        .unwrap()
+        .unwrap()
+        .origin()
+        .to_owned();
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (state, _) = round_indexer(&shared, &wal);
+    state.writer_leases.token(&ns(), &state.controller).unwrap();
+    let pass = |after: u64, round: kosha_write::wal::RecoveredRecords| {
+        wal_indexer::index_rounds(
+            &state,
+            &ns(),
+            &origin,
+            after,
+            wal_indexer::Stages::Serial,
+            |f| f(round),
+        )
+        .unwrap()
+    };
+    let first = rounds[0].clone();
+    let end = first.last().unwrap().0;
+    assert_eq!(pass(0, first.clone()), first.len());
+    // The first round again, with the second: only the second's records.
+    let mut both = first;
+    both.extend(rounds[1].iter().cloned());
+    assert_eq!(pass(end, both), rounds[1].len());
+}
+
+/// A pass after a drop and reload re-indexes from the committed
+/// checkpoint in rounds; its first round must not checkpoint past what it
+/// applied (the namespace's WAL sequence still stood at the rounds applied
+/// before the drop), or the records between are skipped for good. Here A
+/// is fenced mid-pipeline with rounds applied past its last commit, the
+/// other holder releases without committing, and A indexes again.
+#[cfg(feature = "s3")]
+#[test]
+fn a_pass_after_a_fence_indexes_every_record_past_the_committed_checkpoint() {
+    let (wal, log) = round_wal();
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (s3, _bucket) = rounds_s3("rounds-refence-bucket");
+    let (a, a_store) = round_indexer_on(&s3, &shared, &wal);
+    let holder = a.writer_leases.holder().to_owned();
+    *a_store.on_cas.lock().unwrap() = Some(Box::new(move |call, controller, _| {
+        if call == 1 {
+            let token = controller.writer_lease_token(&ns()).unwrap();
+            controller.release_writer_lease(&ns(), &holder, token);
+            controller
+                .acquire_writer_lease(&ns(), "other-indexer", Duration::from_secs(60))
+                .unwrap();
+        }
+        Ok(())
+    }));
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.fenced, 1, "{report:?}");
+    {
+        let mut controller = shared.lock().unwrap();
+        let token = controller.writer_lease_token(&ns()).unwrap();
+        controller.release_writer_lease(&ns(), "other-indexer", token);
+    }
+    for _ in 0..3 {
+        let report = wal_indexer::run_wal_indexer_tick(&a);
+        assert_eq!(report.errors, 0, "{report:?}");
+    }
+    assert_every_record_committed_once(&shared, &log);
+}
+
+/// The overlap drop with a partial overlap and a different round size: A
+/// fails its round-2 commit (rounds 2.. applied locally); B, with
+/// one-record rounds, commits its first round and then fails; A's next
+/// tick drops its state, reloads at B's checkpoint and re-indexes. Round
+/// boundaries that differ between the pods (a rolling change of any input
+/// of the round size) are what put A's stale WAL sequence past its first
+/// new round.
+#[cfg(feature = "s3")]
+#[test]
+fn a_pass_after_an_overlap_drop_indexes_every_record_with_another_round_size() {
+    let (wal, log) = round_wal();
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (s3, _bucket) = rounds_s3("rounds-overlap-size-bucket");
+    let (a, a_store) = round_indexer_on(&s3, &shared, &wal);
+    let mut failed = false;
+    *a_store.on_cas.lock().unwrap() = Some(Box::new(move |call, _, _| {
+        if call == 1 && !failed {
+            failed = true;
+            return Err(KoshaError::ControlPlane("transient".into()));
+        }
+        Ok(())
+    }));
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 1, "{report:?}");
+
+    let (b, b_store) = wal_state_with(
+        &shared,
+        role::Role::Indexer,
+        None,
+        Some(Arc::clone(&wal)),
+        Duration::from_secs(30),
+        StateOptions {
+            wal_round_bytes: Some(1),
+            max_concurrent_flush_writers: Some(1),
+            ..Default::default()
+        },
+    );
+    let b = s3.attach(b);
+    *b_store.on_cas.lock().unwrap() = Some(Box::new(move |call, _, _| {
+        if call >= 1 {
+            return Err(KoshaError::ControlPlane("B dies".into()));
+        }
+        Ok(())
+    }));
+    let report = wal_indexer::run_wal_indexer_tick(&b);
+    assert_eq!(report.errors, 1, "{report:?}");
+    drop(b);
+
+    for _ in 0..3 {
+        let report = wal_indexer::run_wal_indexer_tick(&a);
+        assert_eq!(report.errors, 0, "{report:?}");
+    }
+    assert_every_record_committed_once(&shared, &log);
+}
+
+/// The committed manifest holds every record of `log` exactly once: its
+/// checkpoint is the last LSN, every written document is in a segment
+/// once, and the live ones are what the log leaves live.
+#[cfg(feature = "s3")]
+fn assert_every_record_committed_once(
+    shared: &Arc<Mutex<kosha_control::Controller>>,
+    log: &RoundLog,
+) {
+    let manifest = committed(shared);
+    let docs: usize = manifest.segments.iter().map(|e| e.doc_count as usize).sum();
+    let written: usize = log.iter().map(|(_, w, _)| w.len()).sum();
+    assert_eq!(manifest.wal_checkpoint, log.last().unwrap().0);
+    assert_eq!(docs, written, "every written document indexed exactly once");
+    assert_eq!(
+        committed_live(&manifest) as usize,
+        live_through(log, u64::MAX).len(),
+        "live documents"
+    );
+}
+
+/// Live documents of a committed manifest: segment documents less inline
+/// tombstones and deletion vectors.
+#[cfg(feature = "s3")]
+fn live_after_deletes(manifest: &kosha_core::Manifest) -> u64 {
+    u64::from(live_docs(manifest))
+        - manifest
+            .deletion_vectors
+            .values()
+            .map(|v| v.count)
+            .sum::<u64>()
+}
+
+/// One WAL record per id.
+#[cfg(feature = "s3")]
+fn write_each(ingest: &AppState, ids: &[&str]) {
+    for id in ids {
+        assert_eq!(status(&write(ingest, &[id])), 200);
+    }
+    ingest.indexer.sync_wal_frontier().unwrap();
+}
+
+/// A pass after a drop and reload that reads only part of the tail must
+/// checkpoint only what it applied. The namespace's WAL sequence still
+/// stood at the records applied before the drop; recorded as the
+/// checkpoint, it skipped the rest for good. Here A commits `a`, its pass
+/// over the next four records is fenced at the commit (state dropped,
+/// committed manifest reloaded), the other holder releases without
+/// committing, and A indexes again two records per pass.
+#[cfg(feature = "s3")]
+#[test]
+fn a_partial_pass_after_a_fence_skips_no_records() {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), "ingest-0").unwrap(),
+    );
+    let s3 = FakeS3::start(temp_dir("takeover-capped-fence"));
+    let ttl = Duration::from_secs(30);
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let ingest = s3.attach(ingest);
+    let (a, store_a) = wal_state(&shared, role::Role::Indexer, None, Some(wal), ttl);
+    let a = s3.attach(a);
+    write_each(&ingest, &["a"]);
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 0, "{report:?}");
+    write_each(&ingest, &["b", "c", "a", "d"]);
+    *store_a.takeover_before_next_cas.lock().unwrap() =
+        Some((a.writer_leases.holder().to_owned(), "other".to_owned()));
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.fenced, 1, "{report:?}");
+    {
+        let mut controller = shared.lock().unwrap();
+        let token = controller.writer_lease_token(&ns()).unwrap();
+        controller.release_writer_lease(&ns(), "other", token);
+    }
+    *a.wal_tail_cap.lock().unwrap() = Some(2);
+    for _ in 0..3 {
+        let report = wal_indexer::run_wal_indexer_tick(&a);
+        assert_eq!(report.errors, 0, "{report:?}");
+    }
+    let manifest = committed(&shared);
+    assert_eq!(
+        committed_docs(&shared),
+        5,
+        "every written document indexed once"
+    );
+    assert_eq!(live_after_deletes(&manifest), 4, "live documents");
+}
+
+/// The overlap drop, then a pass that reads only part of the tail: A
+/// applies six records and its commit fails; B, reading an older copy of
+/// the stream (the first three), commits through the third; A drops its
+/// state on the overlap, reloads at the third and indexes the rest two
+/// records per pass. None may be skipped.
+#[cfg(feature = "s3")]
+#[test]
+fn a_partial_pass_after_an_overlap_drop_skips_no_records() {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+    use kosha_write::object_wal::WalObjectBackend;
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend.clone()), "ingest-0")
+            .unwrap(),
+    );
+    let s3 = FakeS3::start(temp_dir("takeover-capped-overlap"));
+    let ttl = Duration::from_secs(30);
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let ingest = s3.attach(ingest);
+    write_each(&ingest, &["a", "b", "c"]);
+    let old = kosha_write::object_wal::MemoryObjectBackend::new();
+    for key in backend.list("").unwrap() {
+        old.put(&key, &backend.get(&key).unwrap().unwrap()).unwrap();
+    }
+    write_each(&ingest, &["a", "d", "e"]);
+    let (a, store_a) = wal_state(&shared, role::Role::Indexer, None, Some(wal), ttl);
+    let a = s3.attach(a);
+    store_a
+        .fail_next_cas
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 1, "{report:?}");
+    let old_wal: Arc<dyn kosha_write::wal::WalStore> =
+        Arc::new(kosha_write::object_wal::ObjectWalStore::new(Arc::new(old), "ingest-0").unwrap());
+    let (b, _) = wal_state(&shared, role::Role::Indexer, None, Some(old_wal), ttl);
+    let b = s3.attach(b);
+    let report = wal_indexer::run_wal_indexer_tick(&b);
+    assert_eq!(report.errors, 0, "{report:?}");
+    assert_eq!(committed_docs(&shared), 3);
+    drop(b);
+    *a.wal_tail_cap.lock().unwrap() = Some(2);
+    for _ in 0..3 {
+        let report = wal_indexer::run_wal_indexer_tick(&a);
+        assert_eq!(report.errors, 0, "{report:?}");
+    }
+    let manifest = committed(&shared);
+    assert_eq!(
+        committed_docs(&shared),
+        6,
+        "every written document indexed once"
+    );
+    assert_eq!(live_after_deletes(&manifest), 5, "live documents");
+}
+
+/// The ingest pod as the other writer: A's commit fails, then the ingest
+/// takes the namespace to delete `a` and commits. A's unpublished copy of
+/// `a` must not be published over that delete.
+#[cfg(feature = "s3")]
+#[test]
+fn a_delete_by_the_ingest_after_a_failed_indexer_commit_stays_deleted() {
+    use crate::doc_store_fallback_tests::{temp_dir, FakeS3};
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let backend = kosha_write::object_wal::MemoryObjectBackend::new();
+    let wal: Arc<dyn kosha_write::wal::WalStore> = Arc::new(
+        kosha_write::object_wal::ObjectWalStore::new(Arc::new(backend), "ingest-0").unwrap(),
+    );
+    let s3 = FakeS3::start(temp_dir("takeover-ingest-delete"));
+    let ttl = Duration::from_secs(30);
+    let (ingest, _) = wal_state(
+        &shared,
+        role::Role::Ingest,
+        Some(Arc::clone(&wal)),
+        None,
+        ttl,
+    );
+    let ingest = s3.attach(ingest);
+    let (a, store_a) = wal_state(&shared, role::Role::Indexer, None, Some(wal), ttl);
+    let a = s3.attach(a);
+    assert_eq!(status(&write(&ingest, &["a", "b"])), 200);
+    ingest.indexer.sync_wal_frontier().unwrap();
+    store_a
+        .fail_next_cas
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let report = wal_indexer::run_wal_indexer_tick(&a);
+    assert_eq!(report.errors, 1, "{report:?}");
+    let deleted = delete_id(&ingest, "a");
+    assert_eq!(status(&deleted), 200, "{deleted}");
+    ingest.indexer.sync_wal_frontier().unwrap();
+    for _ in 0..3 {
+        let report = wal_indexer::run_wal_indexer_tick(&a);
+        assert_eq!(report.errors, 0, "{report:?}");
+    }
+    let manifest = committed(&shared);
+    assert_eq!(live_after_deletes(&manifest), 1, "only `b` is live");
+    assert_eq!(
+        a.indexer.published_version(&ns()),
+        a.indexer.manifest_version(&ns())
+    );
+}
+
+#[path = "delete_gate_tests.rs"]
+mod delete_gate_tests;

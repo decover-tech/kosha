@@ -22,8 +22,9 @@ spec:
   progressDeadlineSeconds: 7800
   template:
     spec:
-      # Above KOSHA_HTTP_SHUTDOWN_GRACE_SECS so the drain and writer-lease
-      # release finish before SIGKILL.
+      # Above KOSHA_HTTP_SHUTDOWN_GRACE_SECS (60) so the drain, the flush of
+      # buffered writes and any running compaction (which share those 60 s)
+      # and then the writer-lease release finish before SIGKILL.
       terminationGracePeriodSeconds: 75
       containers:
         - name: kosha

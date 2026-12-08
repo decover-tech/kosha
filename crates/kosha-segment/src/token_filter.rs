@@ -134,7 +134,7 @@ impl SegmentReader {
 
     /// Every dictionary key starting with `key_prefix`, in order.
     pub(crate) fn keys_with_prefix(&self, key_prefix: &str) -> Result<Vec<String>, KoshaError> {
-        if let crate::InvertedAccess::Split(split) = &self.inverted {
+        if let crate::InvertedAccess::Split(split) = self.inverted_loaded()? {
             if let crate::SplitToc::Blocked(toc) = &split.toc {
                 return match toc.keys_with_prefix_bounded(
                     key_prefix,
@@ -180,7 +180,7 @@ impl SegmentReader {
         limit: usize,
         mut keep: impl FnMut(&str) -> bool,
     ) -> Option<Vec<String>> {
-        if let crate::InvertedAccess::Split(split) = &self.inverted {
+        if let Ok(crate::InvertedAccess::Split(split)) = self.inverted_loaded() {
             if let crate::SplitToc::Blocked(toc) = &split.toc {
                 return match toc.keys_with_prefix_bounded(key_prefix, limit, keep) {
                     Ok(res) => res,

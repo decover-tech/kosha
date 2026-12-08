@@ -65,6 +65,9 @@ pub(super) enum Fault {
     /// A PUT that stores the object and then answers with an S3 error:
     /// a put that landed although its answer says otherwise.
     StoredThen(&'static str, &'static str),
+    /// A GET answered with `200`, a 1 MiB `content-length` and 16 bytes
+    /// of body, then nothing for a minute: a body that stalled.
+    StallBody,
 }
 
 /// `(method, key substring, fault, answers left)`.
@@ -400,6 +403,18 @@ fn serve_one(
         // Dropped unread: the client sees the connection close or reset.
         // An error ends a kept-alive connection too.
         Some(Fault::Reset) => return Err(std::io::ErrorKind::ConnectionReset.into()),
+        Some(Fault::StallBody) => {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\
+                 content-type: application/octet-stream\r\nconnection: {connection}\r\n\r\n",
+                1 << 20
+            )?;
+            stream.write_all(&[0u8; 16])?;
+            stream.flush()?;
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            return Err(std::io::ErrorKind::ConnectionReset.into());
+        }
         Some(fault @ (Fault::Status(status, code) | Fault::StoredThen(status, code))) => {
             if method == "PUT" || method == "POST" {
                 let body = read_body(stream, reader, &headers)?;
@@ -1048,4 +1063,157 @@ fn cold_unfiltered_composite_bm25_collapses_footer_and_scoring_into_one_round() 
     let body: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(status, 200, "{body}");
     assert_eq!(hit_ids(&body), expected_ids("alpha", 6));
+}
+
+/// End-to-end cold S3 proof (#701):
+/// 1. Filter + agg-only (`max_results: 0`) fetches ZERO `inverted.idx` and
+///    ZERO `doc_store.offsets` / `doc_store.bin` from S3.
+/// 2. Filter-only `@timestamp desc` top-k across 4 chronological days fetches
+///    ZERO `inverted.idx` and `doc_store.offsets` ONLY for the 1 newest segment
+///    (skipping the 3 older days), while returning exact `total_hits` and top-k.
+/// 3. A subsequent lexical search on the SAME node cleanly hydrates `inverted.idx`
+///    and the remaining `doc_store.offsets` on demand and returns exact hits.
+#[test]
+fn cold_filter_agg_and_desc_sort_skip_inverted_and_older_doc_offsets() {
+    let bucket_root = temp_dir("bucket-701-cold");
+    let mut manifest = kosha_core::Manifest::empty(1);
+    let mut expected_200: Vec<(String, String)> = Vec::new();
+    let mut expected_timeout = 0usize;
+
+    for day in 1..=4u32 {
+        let seg_id = kosha_core::SegmentId(format!("seg-d{day:02}"));
+        let seg_dir = bucket_root.join(NS).join(&seg_id.0);
+        let mut w = kosha_segment::SegmentWriter::new(seg_id.clone(), seg_dir)
+            .with_filters_write_version(2);
+        for i in 0..30u32 {
+            let id = format!("d{day:02}-{i:03}");
+            let ts = format!("2026-12-0{day}T00:{i:02}:00.000Z");
+            let status = if i % 2 == 0 { 200 } else { 500 };
+            let body = if i % 5 == 0 {
+                expected_timeout += 1;
+                "upstream timeout error"
+            } else {
+                "ok response"
+            };
+            w.add_document(
+                DocumentId(id.clone()),
+                vec![
+                    Field {
+                        name: "@timestamp".into(),
+                        field_type: kosha_core::FieldType::Date,
+                        value: ts.clone(),
+                    },
+                    Field::integer("status", status),
+                    Field::text("request", body),
+                ],
+            );
+            if status == 200 {
+                expected_200.push((ts, id));
+            }
+        }
+        let footer = w.finalize(kosha_core::Bm25Params::default()).unwrap();
+        manifest.segments.push(kosha_core::ManifestEntry {
+            segment_id: seg_id,
+            doc_count: footer.doc_count,
+            time_bounds: footer.time_bounds.as_ref().map(|tb| [tb.min_ms, tb.max_ms]),
+            inverted_prefix_index: footer.inverted_prefix_index,
+        });
+    }
+    // Realistic persisted manifest: no cached footers.
+    manifest.segment_footers.clear();
+
+    let post_json = |state: &AppState, payload: &serde_json::Value| -> (u16, serde_json::Value) {
+        let response = handle_search_post(payload.to_string().as_bytes(), state);
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap();
+        (status, serde_json::from_str(body).unwrap_or_default())
+    };
+
+    // 1. Cold filter + agg-only (`max_results: 0`): zero inverted.idx, zero doc_store.offsets.
+    let s3_agg = FakeS3::start(bucket_root.clone());
+    let state_agg = cold_query_node(&s3_agg, manifest.clone());
+    let q_agg = serde_json::json!({
+        "namespace": NS,
+        "query_text": "",
+        "max_results": 0,
+        "exact_total_hits": true,
+        "no_cache": true,
+        "filter": {"range": {"@timestamp": {"gte": "2026-12-01T00:00:00.000Z", "lte": "2026-12-05T00:00:00.000Z"}}},
+        "aggs": {"by_status": {"terms": {"field": "status", "size": 10}}}
+    });
+    let (status, body) = post_json(&state_agg, &q_agg);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["total_hits"].as_u64(), Some(120));
+    assert!(
+        s3_agg.gets_ending_with("/inverted.idx").is_empty(),
+        "agg-only must not fetch inverted.idx: {:?}",
+        s3_agg.gets_ending_with("/inverted.idx")
+    );
+    assert!(
+        s3_agg.gets_ending_with("/doc_store.offsets").is_empty(),
+        "agg-only must not fetch doc_store.offsets: {:?}",
+        s3_agg.gets_ending_with("/doc_store.offsets")
+    );
+    assert!(
+        s3_agg.gets_ending_with("/doc_store.bin").is_empty(),
+        "agg-only must not fetch doc_store.bin"
+    );
+
+    // 2. Cold `@timestamp desc` top-5 (`status=200`): zero inverted.idx, doc_store.offsets ONLY for seg-d04.
+    let s3_sort = FakeS3::start(bucket_root.clone());
+    let state_sort = cold_query_node(&s3_sort, manifest.clone());
+    let q_sort = serde_json::json!({
+        "namespace": NS,
+        "query_text": "",
+        "max_results": 5,
+        "exact_total_hits": true,
+        "no_cache": true,
+        "filter": {"term": {"status": "200"}},
+        "sort": [{"@timestamp": {"order": "desc"}}]
+    });
+    let (status, body) = post_json(&state_sort, &q_sort);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["total_hits"].as_u64(), Some(expected_200.len() as u64));
+    expected_200.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let got_ids: Vec<String> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["doc_id"].as_str().unwrap().to_string())
+        .collect();
+    let want_ids: Vec<String> = expected_200.iter().take(5).map(|x| x.1.clone()).collect();
+    assert_eq!(got_ids, want_ids);
+    assert!(
+        s3_sort.gets_ending_with("/inverted.idx").is_empty(),
+        "sorted filter-only must not fetch inverted.idx: {:?}",
+        s3_sort.gets_ending_with("/inverted.idx")
+    );
+    let offset_gets = s3_sort.gets_ending_with("/doc_store.offsets");
+    assert_eq!(
+        offset_gets.len(),
+        1,
+        "only the 1 newest segment should fetch doc_store.offsets, got: {offset_gets:?}"
+    );
+    assert!(
+        offset_gets[0].contains("/seg-d04/"),
+        "expected seg-d04 doc_store.offsets, got: {offset_gets:?}"
+    );
+
+    // 3. Follow-up lexical search on the SAME node must cleanly hydrate the
+    //    previously-skipped inverted.idx and older doc_store.offsets.
+    let q_lex = serde_json::json!({
+        "namespace": NS,
+        "query_text": "timeout",
+        "max_results": 50,
+        "exact_total_hits": true,
+        "no_cache": true
+    });
+    let (status, body) = post_json(&state_sort, &q_lex);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["total_hits"].as_u64(), Some(expected_timeout as u64));
+    assert_eq!(s3_sort.gets_ending_with("/doc_store.offsets").len(), 4);
 }

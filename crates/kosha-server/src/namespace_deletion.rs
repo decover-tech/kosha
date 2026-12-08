@@ -79,7 +79,8 @@ impl RemotePrefixStore for s3_storage::S3Storage {
 }
 
 /// Why a pending namespace deletion cannot be finished right now.
-const RECREATED: &str = "the namespace was re-created before the storage of its deleted \
+pub(crate) const RECREATED: &str =
+    "the namespace was re-created before the storage of its deleted \
      incarnation was reclaimed, and both now share one prefix; deleting the namespace again \
      reclaims everything and lets this record complete";
 
@@ -101,7 +102,16 @@ pub(crate) struct TenantDeleted {
     pub errors: Vec<String>,
 }
 
-fn short_name(id: &NamespaceId) -> &str {
+/// Whether `ns` is a shard of `root` (`{root}/_shard-NNNN`).
+fn is_shard_of(root: &NamespaceId, ns: &NamespaceId) -> bool {
+    kosha_core::sharding::shard_index_of(ns).is_some()
+        && ns
+            .0
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| parent == root.0)
+}
+
+pub(crate) fn short_name(id: &NamespaceId) -> &str {
     id.0.split_once('/').map_or(id.0.as_str(), |(_, name)| name)
 }
 
@@ -203,10 +213,24 @@ impl AppState {
     }
 
     /// Drop a deleted root's shard namespaces from the control store and
-    /// the writer. Keeps going past a failure and returns the first one.
-    fn drop_deleted_shards(&self, root: &NamespaceId, shards: &[NamespaceId]) -> Option<String> {
+    /// the writer, and remove each one's local files. Each shard goes under
+    /// its own publication lock and its own writer locks, so a publication
+    /// of the shard (a flush worker's, queued by a write before the delete)
+    /// either commits before its rows go, and they go with it, or finds
+    /// nothing left to publish; it never re-creates the rows. Keeps going
+    /// past a failure. Returns the first failure to drop a shard, and the
+    /// first failure to remove a shard's local files (a storage error: the
+    /// deletion record stays pending with it).
+    fn drop_deleted_shards(
+        &self,
+        root: &NamespaceId,
+        shards: &[NamespaceId],
+    ) -> (Option<String>, Option<String>) {
         let mut failure = None;
+        let mut local_error = None;
         for shard in shards {
+            let lock = self.publication_lock(shard);
+            let _guard = lock.lock().unwrap();
             let shard_local = self.indexer.manifest_version(shard);
             let shard_deleted = self
                 .controller
@@ -225,16 +249,49 @@ impl AppState {
             let shard_next = kosha_core::initial_manifest_version(Some(
                 shard_retired.max(shard_local.unwrap_or(0)),
             ));
-            if let Err(e) = self.indexer.drop_namespace(shard, shard_next, || {}) {
+            let mut local_cleanup = Ok(());
+            let dropped = self.indexer.drop_namespace(shard, shard_next, || {
+                local_cleanup = self.cache.evict_prefix(&shard.0);
+            });
+            if let Err(e) = dropped {
                 failure.get_or_insert(format!(
                     "namespace '{}': discarding the write-ahead log of shard {} failed: {e}",
                     short_name(root),
                     shard.0
                 ));
             }
+            if let Err(e) = local_cleanup {
+                local_error.get_or_insert(format!("shard {}: {e}", shard.0));
+            }
             self.forget_namespace_caches(shard);
+            // The delete revoked its lease (`ControlStore::delete_namespace`).
+            self.writer_leases.forget(shard);
         }
-        failure
+        (failure, local_error)
+    }
+
+    /// Every shard namespace of `root` the control store or this writer
+    /// holds, whatever the root's manifest lists: `listed` (the deleted
+    /// root's shard count), every stored `{root}/_shard-NNNN` row (orphans
+    /// an earlier delete left, #W1R8), and every shard this writer holds
+    /// state for. `Err`: the control store could not be listed.
+    pub(crate) fn shards_of(
+        &self,
+        root: &NamespaceId,
+        listed: Vec<NamespaceId>,
+    ) -> Result<Vec<NamespaceId>, KoshaError> {
+        let stored = self.controller.lock().unwrap().manifest_versions()?;
+        let mut shards = listed;
+        shards.extend(
+            stored
+                .into_iter()
+                .map(|(ns, _)| ns)
+                .chain(self.indexer.namespaces())
+                .filter(|ns| is_shard_of(root, ns)),
+        );
+        shards.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        shards.dedup();
+        Ok(shards)
     }
 
     /// Delete namespace `id` and record it. See `handle_delete_namespace`
@@ -250,6 +307,12 @@ impl AppState {
     ) -> Result<NamespaceDeleted, String> {
         let name = short_name(id);
         let started = Instant::now();
+        // No write to this namespace (or a shard of it) runs, or starts,
+        // until the delete is finished: writes create a missing namespace,
+        // and one applied mid-delete would re-create it inside the prefix
+        // this erases (`delete_gate`). First, before any lock a write may
+        // wait for, so the writes already inside can finish.
+        let _gate = self.delete_gate.begin_delete(id);
         // No branch is created from (or deleted under) this namespace while it
         // goes (#208).
         let _lineage = self.branch_lock.lock().unwrap();
@@ -272,11 +335,7 @@ impl AppState {
                     ),
                 ))
             }
-            Err(e) => {
-                return Err(crate::control_store_unavailable(&format!(
-                    "control store: {e}"
-                )))
-            }
+            Err(e) => return Err(crate::server_error("control store", &e)),
         }
         // A branch goes through DELETE .../branch, which also reclaims the
         // prefixes of deleted ancestor branches only it kept alive; deleting
@@ -292,11 +351,7 @@ impl AppState {
                 ))
             }
             Ok(_) => {}
-            Err(e) => {
-                return Err(crate::control_store_unavailable(&format!(
-                    "control store: {e}"
-                )))
-            }
+            Err(e) => return Err(crate::server_error("control store", &e)),
         }
         let lock = self.publication_lock(id);
         let _guard = lock.lock().unwrap();
@@ -320,9 +375,7 @@ impl AppState {
                     .lock()
                     .unwrap()
                     .begin_deletion(&request, last)
-                    .map_err(|e| {
-                        crate::control_store_unavailable(&format!("control store: {e}"))
-                    })?;
+                    .map_err(|e| crate::server_error("control store", &e))?;
                 (
                     self.indexer
                         .manifest_cloned(id)
@@ -344,44 +397,72 @@ impl AppState {
         // failed, so the writer never keeps serving the deleted namespace;
         // the first failure is reported and kept on the record.
         //
+        // The root's writer state goes first, so nothing routes to its
+        // shards any more. Its local files go after the shards', below: the
+        // shards' directories are nested under the root's, and each goes
+        // under that shard's own locks.
+        let next_version =
+            kosha_core::initial_manifest_version(Some(retired.max(local_version.unwrap_or(0))));
+        let phase = Instant::now();
+        let dropped = self.indexer.drop_namespace(id, next_version, || {});
+        let mut failure = match dropped {
+            Ok(0) => None,
+            Ok(shared) => {
+                println!(
+                    "namespace {} deleted: {shared} WAL file(s) shared with other namespaces are \
+                     kept until those flush; recovery skips this namespace's records in them",
+                    id.0
+                );
+                None
+            }
+            Err(e) => Some(format!(
+                "namespace '{name}' was removed from the control store, but discarding its \
+                 write-ahead log failed: {e}"
+            )),
+        };
         // A sharded namespace (#207): its shards are namespaces of their own,
-        // nested under its prefix (so the local and S3 cleanup below covers
-        // their files). Drop them from the control store and the writer too,
-        // or their manifests, buffers and WAL records would outlive the root.
-        let shard_ids = manifest
+        // nested under its prefix (so the S3 erase below covers their
+        // objects). Every one goes from the control store and the writer,
+        // not only those the root's manifest lists: shard rows an earlier
+        // delete left behind (orphans) are found by name, or a later
+        // re-shard of this name would adopt their erased segments.
+        let listed = manifest
             .shards
             .filter(|&n| n > 1)
             .map(|n| kosha_core::sharding::shard_namespaces(id, n))
             .unwrap_or_default();
-        let mut failure = self.drop_deleted_shards(id, &shard_ids);
-        let next_version =
-            kosha_core::initial_manifest_version(Some(retired.max(local_version.unwrap_or(0))));
-        // Local segment files go while the writer still holds the namespace's
-        // locks, so a write to the new incarnation cannot lose its fresh segment.
-        let mut local_cleanup = Ok(());
-        let mut local_evict_ms = 0;
-        let phase = Instant::now();
-        let dropped = self.indexer.drop_namespace(id, next_version, || {
-            let evicting = Instant::now();
-            local_cleanup = self.cache.evict_prefix(&id.0);
-            local_evict_ms = evicting.elapsed().as_millis();
-        });
-        let drop_ms = phase.elapsed().as_millis();
-        match dropped {
-            Ok(0) => {}
-            Ok(shared) => println!(
-                "namespace {} deleted: {shared} WAL file(s) shared with other namespaces are kept \
-                 until those flush; recovery skips this namespace's records in them",
-                id.0
-            ),
+        let shard_ids = match self.shards_of(id, listed.clone()) {
+            Ok(shard_ids) => shard_ids,
             Err(e) => {
                 failure.get_or_insert(format!(
-                    "namespace '{name}' was removed from the control store, but discarding its \
-                     write-ahead log failed: {e}"
+                    "namespace '{name}': listing its shard namespaces failed: {e}"
                 ));
+                listed
             }
+        };
+        let (shard_failure, shard_cleanup) = self.drop_deleted_shards(id, &shard_ids);
+        // A shard row that could not be dropped still sits under the
+        // prefix; the erase below waits for it, and the record names why.
+        let shards_left = shard_failure.clone();
+        if let Some(e) = shard_failure {
+            failure.get_or_insert(e);
         }
+        // Still under the root's publication lock, and no write can reach
+        // the namespace (`delete_gate`), so nothing writes into the
+        // directory while it goes.
+        let evicting = Instant::now();
+        let local_cleanup = self
+            .cache
+            .evict_prefix(&id.0)
+            .map_err(|e| e.to_string())
+            .and(shard_cleanup.map_or(Ok(()), Err));
+        let local_evict_ms = evicting.elapsed().as_millis();
+        let drop_ms = phase.elapsed().as_millis();
         self.forget_namespace_caches(id);
+        // The delete revoked its lease (`ControlStore::delete_namespace`):
+        // this pod's next write to the name takes one afresh rather than
+        // presenting the revoked token and being fenced.
+        self.writer_leases.forget(id);
         // Parsed segments, corpus statistics and score ceilings go now on
         // this pod, not at its next purge pass (#347). Other pods purge
         // theirs from the record.
@@ -395,7 +476,27 @@ impl AppState {
             storage_error = Some(format!("local segment cleanup failed: {e}"));
         }
         let phase = Instant::now();
-        let (objects, remote_error) = self.reclaim_remote_prefix(&id.0);
+        // As a resume does (`retry_namespace_reclaim`): a name that exists
+        // again (re-created by another pod, which this pod's gate does not
+        // cover) shares the prefix, and erasing it would delete the new
+        // incarnation's objects. The record stays pending instead.
+        let (objects, remote_error) = match (&shards_left, self.recreated_under(id)) {
+            (Some(e), _) => (
+                0,
+                Some(format!(
+                    "its storage is kept because a shard could not be deleted: {e}"
+                )),
+            ),
+            (None, Ok(false)) => self.reclaim_remote_prefix(&id.0),
+            (None, Ok(true)) => (0, Some(RECREATED.to_string())),
+            (None, Err(e)) => (
+                0,
+                Some(format!(
+                    "could not check that the namespace was not re-created before erasing its \
+                     storage: {e}"
+                )),
+            ),
+        };
         let s3_erase_ms = phase.elapsed().as_millis();
         if let Some(e) = &remote_error {
             eprintln!("WARN: namespace {} deleted, but {e}", id.0);
@@ -434,6 +535,14 @@ impl AppState {
         })
     }
 
+    /// Whether the control store holds `root`, or a shard of it, again.
+    pub(crate) fn recreated_under(&self, root: &NamespaceId) -> Result<bool, KoshaError> {
+        let stored = self.controller.lock().unwrap().manifest_versions()?;
+        Ok(stored
+            .iter()
+            .any(|(ns, _)| ns == root || is_shard_of(root, ns)))
+    }
+
     /// Retry the storage reclaim of a pending namespace deletion.
     ///
     /// Refused (the record stays pending, with the reason) when the
@@ -443,6 +552,7 @@ impl AppState {
     /// the writer's namespace locks, so no write can slip in between.
     pub(crate) fn resume_namespace_deletion(&self, record: &DeletionRecord) -> DeletionRecord {
         let id = NamespaceId(record.subject.clone());
+        let _gate = self.delete_gate.begin_delete(&id);
         let _lineage = self.branch_lock.lock().unwrap();
         let lock = self.publication_lock(&id);
         let _guard = lock.lock().unwrap();
@@ -505,16 +615,16 @@ impl AppState {
         self.forget_namespace_caches(id);
         // Shard rows the interrupted delete left behind. The root is gone
         // and unwritten, so they belong to the deleted incarnation.
-        let below = format!("{}/", id.0);
         let leftover: Vec<NamespaceId> = stored
             .into_iter()
             .map(|(ns, _)| ns)
-            .filter(|ns| {
-                ns.0.starts_with(&below) && kosha_core::sharding::shard_index_of(ns).is_some()
-            })
+            .filter(|ns| is_shard_of(id, ns))
             .collect();
-        let mut error = self.drop_deleted_shards(id, &leftover);
+        let (mut error, shard_cleanup) = self.drop_deleted_shards(id, &leftover);
         if let Err(e) = local_cleanup {
+            error.get_or_insert(format!("local segment cleanup failed: {e}"));
+        }
+        if let Some(e) = shard_cleanup {
             error.get_or_insert(format!("local segment cleanup failed: {e}"));
         }
         let (objects, remote_error) = self.reclaim_remote_prefix(&id.0);
@@ -875,7 +985,7 @@ pub(crate) fn handle_delete_tenant(
                 ),
             )
         }
-        Err(e) => return crate::control_store_unavailable(&format!("control store: {e}")),
+        Err(e) => return crate::server_error("control store", &e),
     }
     // A retry of an unfinished deletion continues its record.
     let pending = state.controller.lock().unwrap().deletions(&DeletionFilter {
@@ -887,7 +997,7 @@ pub(crate) fn handle_delete_tenant(
         Ok(records) => records
             .into_iter()
             .find(|r| r.scope == DeletionScope::Tenant && r.subject == tenant),
-        Err(e) => return crate::control_store_unavailable(&format!("control store: {e}")),
+        Err(e) => return crate::server_error("control store", &e),
     };
     let record = match existing {
         Some(record) => record,
@@ -899,7 +1009,7 @@ pub(crate) fn handle_delete_tenant(
                 .begin_deletion(&NewDeletion::tenant(tenant), 0);
             match begun {
                 Ok(record) => record,
-                Err(e) => return crate::control_store_unavailable(&format!("control store: {e}")),
+                Err(e) => return crate::server_error("control store", &e),
             }
         }
     };
@@ -950,7 +1060,7 @@ pub(crate) fn handle_resume_deletions(body: &[u8], state: &AppState, auth: &auth
             Ok(None) => {
                 return api_error(ErrorCode::NotFound, &format!("deletion '{id}' not found"))
             }
-            Err(e) => return crate::control_store_unavailable(&format!("control store: {e}")),
+            Err(e) => return crate::server_error("control store", &e),
         },
         None => {
             let listed = state
@@ -960,7 +1070,7 @@ pub(crate) fn handle_resume_deletions(body: &[u8], state: &AppState, auth: &auth
                 .deletions(&DeletionFilter::pending());
             match listed {
                 Ok(records) => records,
-                Err(e) => return crate::control_store_unavailable(&format!("control store: {e}")),
+                Err(e) => return crate::server_error("control store", &e),
             }
         }
     };

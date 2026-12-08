@@ -247,15 +247,17 @@ Why each role has it:
 - **Ingest** is the single writer: a move stops writes until the pod is
   back, and with the default local WAL loses acknowledged but unflushed
   writes along with the old node.
-- **Indexer**: each eviction abandons the segment build or merge in flight
-  (SIGTERM releases the leases and exits; the next pod starts the work
-  again) and reopens the Postgres pools. Staging evicted it four times in
+- **Indexer**: each eviction stops the pod. SIGTERM lets the segment build
+  or merge group in flight finish within `KOSHA_HTTP_SHUTDOWN_GRACE_SECS`
+  (25 s by default, inside the default 30 s `terminationGracePeriodSeconds`)
+  and starts no other; a build that cannot finish in time is abandoned and
+  the next pod starts it again. The Postgres pools reopen. Staging evicted it four times in
   about an hour for `Underutilized` before this. Nothing acknowledged is
   lost: its inputs are S3 segments and the S3 WAL. A PodDisruptionBudget
   does not prevent this: it limits how many indexer pods are evicted at
   once, not which, so with any replica count (the HPA runs 1 to 4; prod's
   floor is 4) Karpenter still evicts them one by one and each eviction
-  still discards that pod's build.
+  still stops that pod's builds.
 - **Query**: a replacement pod starts with an empty cache.
 
 Cost: the node under each such pod is never consolidated, so it stays even

@@ -468,3 +468,226 @@ fn a_transient_sidecar_failure_does_not_fall_back_to_the_whole_doc_store() {
     let response = handle_search_post(request.as_bytes(), &state);
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 }
+
+/// An object at `key` in the fake bucket.
+fn put_object(s3: &FakeS3, key: &str, bytes: &[u8]) {
+    let path = s3.root.join(key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A store on `s3` whose SDK makes 2 attempts 1 ms apart.
+fn fast_store(s3: &FakeS3) -> s3_storage::S3Storage {
+    s3.storage(&temp_dir("get-timeouts-cache")).with_sdk_retry(
+        aws_sdk_s3::config::retry::RetryConfig::standard()
+            .with_max_attempts(2)
+            .with_initial_backoff(Duration::from_millis(1)),
+    )
+}
+
+/// A GET whose response headers never come used to hang its caller (the
+/// SDK bounds only the connect): a hydration fan-out slot and its budget
+/// reservation, forever. With the default deadlines (5 s per attempt) it
+/// fails as a transient store failure after the SDK's attempts, on every
+/// GET path.
+#[test]
+fn a_get_whose_headers_never_arrive_fails_in_bounded_time() {
+    let s3 = FakeS3::start(temp_dir("stalled-headers-bucket"));
+    put_object(&s3, "stall/a.bin", b"payload");
+    s3.slow
+        .lock()
+        .unwrap()
+        .push(("a.bin".into(), Duration::from_secs(40)));
+    let store = fast_store(&s3);
+    let started = std::time::Instant::now();
+    let error = store.read_remote("stall/a.bin").unwrap_err();
+    assert!(
+        matches!(error, KoshaError::StorageUnavailable { .. }),
+        "{error:?}"
+    );
+    let waited = started.elapsed();
+    // 2 attempts of 5 s each.
+    assert!(
+        waited < Duration::from_secs(20),
+        "a stalled GET held its caller {waited:?}"
+    );
+}
+
+/// The same for the hydration and ranged-read paths, and for a body that
+/// stops arriving after its headers, with short deadlines.
+#[test]
+fn stalled_gets_fail_in_bounded_time_on_every_path() {
+    let timeouts = s3_storage::GetTimeouts {
+        first_byte: Duration::from_millis(200),
+        min_bytes_per_sec: 1 << 20,
+    };
+    let request = RequestHydration::unlimited;
+    let s3 = FakeS3::start(temp_dir("stalled-bucket"));
+    for key in ["h/a.bin", "h/b.bin", "h/c.bin"] {
+        put_object(&s3, key, b"payload");
+    }
+    s3.slow
+        .lock()
+        .unwrap()
+        .push(("a.bin".into(), Duration::from_secs(40)));
+    s3.fail("GET", "b.bin", Fault::StallBody, ALWAYS);
+    let store = fast_store(&s3).with_get_timeouts(timeouts);
+    let started = std::time::Instant::now();
+
+    // Headers stall: hydration (parts) and a ranged read.
+    let fetched = store.read_many(&["h/a.bin".into()], 4, None, &request());
+    assert!(
+        matches!(fetched[0].1, Err(KoshaError::StorageUnavailable { .. })),
+        "{fetched:?}"
+    );
+    let ranged = store.read_ranges(&[("h/a.bin".into(), 0, 4)], 4, None, &request());
+    assert!(
+        matches!(ranged[0], Err(KoshaError::StorageUnavailable { .. })),
+        "{ranged:?}"
+    );
+    // Body stall: a whole-object read and hydration.
+    let error = store.read_remote("h/b.bin").unwrap_err();
+    assert!(
+        matches!(error, KoshaError::StorageUnavailable { .. }),
+        "{error:?}"
+    );
+    let fetched = store.read_many(&["h/b.bin".into()], 4, None, &request());
+    assert!(
+        matches!(fetched[0].1, Err(KoshaError::StorageUnavailable { .. })),
+        "{fetched:?}"
+    );
+    // Each path: 4 outer attempts at most, each bounded (headers 2 x 0.2 s,
+    // a 1 MiB body 1.2 s).
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(30), "{waited:?}");
+
+    // A healthy object still reads.
+    assert_eq!(store.read_remote("h/c.bin").unwrap(), b"payload");
+}
+
+/// A permanent answer (403, a missing key) is the same on every attempt:
+/// each GET path asks once instead of four times.
+#[test]
+fn a_permanent_get_failure_is_not_retried() {
+    let request = RequestHydration::unlimited;
+    let s3 = FakeS3::start(temp_dir("permanent-get-bucket"));
+    put_object(&s3, "p/denied.bin", b"payload");
+    s3.fail("GET", "denied.bin", DENIED, ALWAYS);
+    let store = fast_store(&s3);
+    let requests = || s3.requests.load(std::sync::atomic::Ordering::SeqCst);
+
+    for path in ["p/denied.bin", "p/missing.bin"] {
+        let before = requests();
+        let fetched = store.read_many(&[path.into()], 4, None, &request());
+        assert!(fetched[0].1.is_err(), "{fetched:?}");
+        assert_eq!(requests() - before, 1, "{path}: hydration GETs");
+
+        let before = requests();
+        let ranged = store.read_ranges(&[(path.into(), 0, 4)], 4, None, &request());
+        assert!(ranged[0].is_err(), "{ranged:?}");
+        assert_eq!(requests() - before, 1, "{path}: ranged GETs");
+    }
+}
+
+#[test]
+fn get_timeouts_read_their_variables() {
+    let defaults = s3_storage::GetTimeouts::from_values(None, Some("")).unwrap();
+    assert_eq!(defaults.first_byte, Duration::from_secs(5));
+    assert_eq!(defaults.min_bytes_per_sec, 256 << 10);
+    // A 16 MiB download part: 5 s + 64 s.
+    assert_eq!(defaults.body(16 << 20), Duration::from_secs(69));
+    let set = s3_storage::GetTimeouts::from_values(Some("750"), Some("2048")).unwrap();
+    assert_eq!(set.first_byte, Duration::from_millis(750));
+    assert_eq!(set.body(4096), Duration::from_millis(2750));
+    for bad in ["0", "-1", "5s"] {
+        assert!(s3_storage::GetTimeouts::from_values(Some(bad), None).is_err());
+        assert!(s3_storage::GetTimeouts::from_values(None, Some(bad)).is_err());
+    }
+}
+
+/// `n` one-document segments of [`NS`] in a fresh fake bucket, and their
+/// manifest (as [`uploaded_namespace`], with a chosen segment count).
+fn uploaded_segments(n: usize) -> (FakeS3, kosha_core::Manifest) {
+    let writer_dir = temp_dir("sizing-writer");
+    let state = AppState::new(writer_dir.clone());
+    let ns = NamespaceId(NS.into());
+    for i in 0..n {
+        let doc = kosha_core::Document {
+            id: kosha_core::DocumentId(format!("d{i}")),
+            fields: vec![kosha_core::Field::text(
+                "text",
+                format!("document number {i}"),
+            )],
+        };
+        state
+            .indexer
+            .index_documents(ns.clone(), vec![doc])
+            .unwrap();
+        state.indexer.flush_namespace(&ns).unwrap();
+    }
+    let manifest = state.indexer.manifest_cloned(&ns).unwrap();
+    assert_eq!(manifest.segments.len(), n);
+    let bucket_root = temp_dir("sizing-bucket");
+    for entry in &manifest.segments {
+        let src = writer_dir.join(NS).join(&entry.segment_id.0);
+        let dst = bucket_root.join(NS).join(&entry.segment_id.0);
+        std::fs::create_dir_all(&dst).unwrap();
+        for file in std::fs::read_dir(&src).unwrap().flatten() {
+            std::fs::copy(file.path(), dst.join(file.file_name())).unwrap();
+        }
+    }
+    (FakeS3::start(bucket_root), manifest)
+}
+
+/// #934 review: a compaction size LIST that fails transiently, on the
+/// per-segment path (a warm size cache: <= 64 segments to size) and the
+/// bulk path (a cold one), is reported as an incomplete listing. A pass
+/// that then plans nothing fails retryably (the API's 503) instead of
+/// reporting "nothing to merge", which parks the namespace. A permanent
+/// refusal (403) is not retried forever: those segments stay unknown-size
+/// and the pass is the no-op it was.
+#[test]
+fn a_transient_size_listing_failure_fails_the_compaction_pass() {
+    for segments in [2, 65] {
+        let (s3, manifest) = uploaded_segments(segments);
+        let ns = NamespaceId(NS.into());
+        let node = |name: &str| {
+            let state = s3.attach_fast_retry(AppState::new(temp_dir(name)));
+            state.indexer.restore_manifest(ns.clone(), manifest.clone());
+            state
+        };
+        let healthy = node("sizing-ok");
+        let (sizes, error) = CompactionStorage::segment_sizes(&healthy, &ns, &manifest);
+        assert_eq!((sizes.len(), error), (segments, None));
+
+        let state = node("sizing-throttled");
+        s3.fail("GET", "", SLOW_DOWN, ALWAYS);
+        let (sizes, error) = CompactionStorage::segment_sizes(&state, &ns, &manifest);
+        assert!(sizes.is_empty(), "{segments}: {sizes:?}");
+        assert!(
+            error.is_some(),
+            "{segments} segments: listing failure not reported"
+        );
+        let opts = compact_options(&state, kosha_write::CompactMode::Tiered, None, None);
+        let pass = compaction_pass_with(&state, &state, &ns, opts, |_| {});
+        assert!(
+            pass.as_ref()
+                .is_err_and(|e| e.reason == Some("object_store")),
+            "{segments} segments: {pass:?}"
+        );
+        assert_storage_unavailable(&handle_compact_namespace(
+            format!(r#"{{"namespace":"{NS}"}}"#).as_bytes(),
+            "",
+            &state,
+        ));
+
+        let state = node("sizing-denied");
+        s3.clear_faults();
+        s3.fail("GET", "", DENIED, ALWAYS);
+        let (sizes, error) = CompactionStorage::segment_sizes(&state, &ns, &manifest);
+        assert!(sizes.is_empty() && error.is_none(), "{sizes:?} {error:?}");
+        let opts = compact_options(&state, kosha_write::CompactMode::Tiered, None, None);
+        let pass = compaction_pass_with(&state, &state, &ns, opts, |_| {}).unwrap();
+        assert!(!pass.merged, "{pass:?}");
+    }
+}

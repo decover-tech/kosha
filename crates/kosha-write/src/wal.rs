@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use kosha_core::{Document, DocumentId, Field, FieldType, KoshaError, NamespaceId, WalRecord};
 
@@ -103,18 +103,79 @@ pub trait WalStore: Send + Sync + std::fmt::Debug {
     fn delete_meta(&self, _names: &[String]) -> Result<(), KoshaError> {
         Ok(())
     }
+    /// Whether this store writes directly to `dir` on local disk (so
+    /// `Indexer::with_wal_stores` does not attempt to migrate `dir` into itself).
+    fn is_local_dir(&self, _dir: &Path) -> bool {
+        false
+    }
 }
 
-/// WAL files in one local directory: `wal-{first_lsn:020x}.wal`, written
-/// to a temporary file, fsynced, renamed, and the directory fsynced.
+/// Default roll size (64 MiB) for append-only [`LocalWalStore`] files
+/// (`KOSHA_LOCAL_WAL_ROLL_BYTES`). Setting `0` reverts to one file per group
+/// commit (`durable_write` with temp + rename + dir fsync).
+pub const DEFAULT_LOCAL_WAL_ROLL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Parse `KOSHA_LOCAL_WAL_ROLL_BYTES` (default 64 MiB; `0` disables append-only
+/// coalescing and writes one file per group commit).
+pub fn local_wal_roll_bytes_from_env() -> u64 {
+    parse_local_wal_roll_bytes(std::env::var("KOSHA_LOCAL_WAL_ROLL_BYTES").ok().as_deref())
+}
+
+fn parse_local_wal_roll_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_LOCAL_WAL_ROLL_BYTES)
+}
+
+#[derive(Debug)]
+struct ActiveWalFile {
+    file_lsn: u64,
+    last_key: u64,
+    bytes_written: u64,
+    file: std::fs::File,
+}
+
+#[derive(Debug, Default)]
+struct AppendState {
+    active: Option<ActiveWalFile>,
+    /// Logical batch key (`first_lsn`) -> physical file key (`file_lsn`).
+    key_to_file: HashMap<u64, u64>,
+    /// Physical file key -> logical batch keys still live (not yet deleted).
+    live_keys: HashMap<u64, std::collections::HashSet<u64>>,
+}
+
+/// WAL files in one local directory: `wal-{first_lsn:020x}.wal`.
+///
+/// With `roll_bytes == 0` ([`Self::new`]), every group commit writes a
+/// separate file via [`durable_write`] (temp + fsync + rename + dir fsync).
+/// With `roll_bytes > 0` ([`Self::append_only`]), consecutive group commits
+/// append CRC32C-checked v3/v4 frames to one open `.wal` file with a single
+/// `sync_data()` per commit, rolling (with one dir fsync) every `roll_bytes`.
 #[derive(Debug, Clone)]
 pub struct LocalWalStore {
     dir: PathBuf,
+    roll_bytes: u64,
+    append: Arc<Mutex<AppendState>>,
 }
 
 impl LocalWalStore {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            roll_bytes: 0,
+            append: Arc::new(Mutex::new(AppendState::default())),
+        }
+    }
+
+    /// Append-only local WAL store: coalesces consecutive group commits into an
+    /// open `wal-{file_lsn:020x}.wal` file using `sync_data()`, rolling to a
+    /// new file once `bytes_written >= roll_bytes` (or falling back to
+    /// [`durable_write`] when `roll_bytes == 0`).
+    pub fn append_only(dir: PathBuf, roll_bytes: u64) -> Self {
+        Self {
+            dir,
+            roll_bytes,
+            append: Arc::new(Mutex::new(AppendState::default())),
+        }
     }
 
     fn path(&self, first_lsn: u64) -> PathBuf {
@@ -123,9 +184,70 @@ impl LocalWalStore {
 }
 
 impl WalStore for LocalWalStore {
+    fn is_local_dir(&self, dir: &Path) -> bool {
+        self.dir == dir
+    }
+
     fn append_batch(&self, first_lsn: u64, bytes: &[u8]) -> Result<(), KoshaError> {
+        if self.roll_bytes == 0 {
+            kosha_core::create_dir_named(&self.dir)?;
+            return durable_write(&self.path(first_lsn), bytes);
+        }
+        use std::io::Write;
+        let mut st = self.append.lock().unwrap();
+        // Sentinel keys (e.g. GATE_KEY / seal markers) always get their own file.
+        if first_lsn >= u64::MAX - 1024 {
+            st.active = None;
+            kosha_core::create_dir_named(&self.dir)?;
+            return durable_write(&self.path(first_lsn), bytes);
+        }
+        let can_append = st.active.as_ref().is_some_and(|act| {
+            first_lsn > act.last_key
+                && act.bytes_written.saturating_add(bytes.len() as u64) <= self.roll_bytes
+        });
+        if can_append {
+            let file_lsn = {
+                let act = st.active.as_mut().expect("checked above");
+                if let Err(err) = act
+                    .file
+                    .write_all(bytes)
+                    .and_then(|()| act.file.sync_data())
+                {
+                    // Drop the active handle so the next attempt rolls a clean file
+                    // instead of appending past a partial write.
+                    st.active = None;
+                    return Err(err.into());
+                }
+                act.last_key = first_lsn;
+                act.bytes_written = act.bytes_written.saturating_add(bytes.len() as u64);
+                act.file_lsn
+            };
+            st.key_to_file.insert(first_lsn, file_lsn);
+            st.live_keys.entry(file_lsn).or_default().insert(first_lsn);
+            return Ok(());
+        }
+
+        // Roll to a fresh file (one create + dir fsync per `roll_bytes`).
+        st.active = None;
         kosha_core::create_dir_named(&self.dir)?;
-        durable_write(&self.path(first_lsn), bytes)
+        let path = self.path(first_lsn);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::File::open(&self.dir)?.sync_all()?;
+        st.active = Some(ActiveWalFile {
+            file_lsn: first_lsn,
+            last_key: first_lsn,
+            bytes_written: bytes.len() as u64,
+            file,
+        });
+        st.key_to_file.insert(first_lsn, first_lsn);
+        st.live_keys.entry(first_lsn).or_default().insert(first_lsn);
+        Ok(())
     }
 
     fn list(&self) -> Result<Vec<u64>, KoshaError> {
@@ -152,12 +274,59 @@ impl WalStore for LocalWalStore {
     }
 
     fn read(&self, first_lsn: u64) -> Result<Vec<u8>, KoshaError> {
-        Ok(std::fs::read(self.path(first_lsn))?)
+        let file_lsn = if self.roll_bytes > 0 {
+            self.append
+                .lock()
+                .unwrap()
+                .key_to_file
+                .get(&first_lsn)
+                .copied()
+                .unwrap_or(first_lsn)
+        } else {
+            first_lsn
+        };
+        Ok(std::fs::read(self.path(file_lsn))?)
     }
 
     fn delete(&self, first_lsns: &[u64]) -> Result<(), KoshaError> {
+        if self.roll_bytes == 0 {
+            for lsn in first_lsns {
+                match std::fs::remove_file(self.path(*lsn)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            return Ok(());
+        }
+        let mut st = self.append.lock().unwrap();
+        let mut to_remove = Vec::new();
         for lsn in first_lsns {
-            match std::fs::remove_file(self.path(*lsn)) {
+            if let Some(file_lsn) = st.key_to_file.remove(lsn) {
+                let empty = if let Some(keys) = st.live_keys.get_mut(&file_lsn) {
+                    keys.remove(lsn);
+                    keys.is_empty()
+                } else {
+                    true
+                };
+                if empty {
+                    st.live_keys.remove(&file_lsn);
+                    if st.active.as_ref().is_some_and(|a| a.file_lsn == file_lsn) {
+                        st.active = None;
+                    }
+                    to_remove.push(file_lsn);
+                }
+            } else {
+                // Recovered file from before this process started.
+                if st.active.as_ref().is_some_and(|a| a.file_lsn == *lsn) {
+                    st.active = None;
+                }
+                to_remove.push(*lsn);
+            }
+        }
+        drop(st);
+        for file_lsn in to_remove {
+            match std::fs::remove_file(self.path(file_lsn)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
@@ -167,6 +336,12 @@ impl WalStore for LocalWalStore {
     }
 
     fn truncate_torn_tail(&self, first_lsn: u64, complete_len: usize) -> Result<(), KoshaError> {
+        if self.roll_bytes > 0 {
+            let mut st = self.append.lock().unwrap();
+            if st.active.as_ref().is_some_and(|a| a.file_lsn == first_lsn) {
+                st.active = None;
+            }
+        }
         let path = self.path(first_lsn);
         let torn = path.with_extension("torn");
         if complete_len == 0 {
@@ -189,6 +364,7 @@ impl WalStore for LocalWalStore {
     }
 
     fn write_meta(&self, name: &str, bytes: &[u8]) -> Result<(), KoshaError> {
+        kosha_core::create_dir_named(&self.dir)?;
         durable_write(&self.dir.join(name), bytes)
     }
 }
@@ -383,6 +559,14 @@ struct WriterState {
     /// After a group failed while later groups were in flight: the last
     /// LSN of those later groups, which fail too, and the error.
     cascade: Option<(u64, KoshaError)>,
+    /// Conditional stores: a moment before which no successor had claimed
+    /// its epoch (the start of this writer's own claim, then the start of
+    /// its latest epoch read that found none), on both clocks. A lone group
+    /// skips the epoch check only within [`LONE_GROUP_TRUST`] of it.
+    fresh_since: Option<(Instant, SystemTime)>,
+    /// When this writer finished opening the stream: it holds seals until
+    /// [`SEAL_HOLD`] after it.
+    opened_at: Instant,
 }
 
 /// A group cut from `pending`, being put or waiting for the groups before
@@ -398,7 +582,10 @@ struct Slot {
     /// listed this group's object therefore takes its key first, and this
     /// writer's put conflicts. Such a group needs no epoch check, unless
     /// another group was cut before it resolved (`overtaken`): that group's
-    /// object could land first and move the key an opener seals.
+    /// object could land first and move the key an opener seals. Nor when
+    /// it lands more than [`LONE_GROUP_TRUST`] after this writer last knew
+    /// no successor existed: the successor's seal at that key may have been
+    /// reclaimed since (see [`SEAL_HOLD`]).
     serial_safe: bool,
     overtaken: bool,
     done: Option<SlotDone>,
@@ -456,6 +643,36 @@ fn live_discards(
 /// Every reader, old or new, decodes it as an empty, untorn file. Openers
 /// put one at the key they fence (see [`WalWriter::open`]).
 const SEAL: [u8; 12] = [0x4C, 0x41, 0x57, 0x4B, 1, 0, 0, 0, 0, 0, 0, 0];
+
+/// How long a writer keeps every seal it knows (placed or listed when it
+/// opened) before it may reclaim one. A seal sits at the key the writer it
+/// fenced puts its next lone group at; once it is gone that group lands
+/// unseen, below what readers have already passed. That writer checks the
+/// epoch instead once [`LONE_GROUP_TRUST`] has passed since it last knew
+/// no successor existed, which is before the seal existed. Four times the
+/// trust window.
+///
+/// Clock assumption: safe while the old writer's clocks measure at least a
+/// quarter of the real time that passes. A suspended host is caught (its
+/// wall clock advances while its monotonic clock stops; a group is trusted
+/// only when both say the window is open). Not caught: a pause that
+/// restores both clocks afterwards (a hypervisor resuming a guest with
+/// kvmclock compensation hidden), longer than `SEAL_HOLD` and with the old
+/// writer idle across it: its next lone group can then land on a reclaimed
+/// seal and be acknowledged unseen. The clock-free alternative considered
+/// was never reclaiming seals (12 bytes per writer open, but one more
+/// object in every LIST and recovery/indexer GET pass, forever).
+const SEAL_HOLD: Duration = Duration::from_secs(120);
+
+/// How long after [`WriterState::fresh_since`] a lone group may still be
+/// acknowledged on its key alone (see [`Slot::serial_safe`]). Past it the
+/// group is checked against the epoch like an overlapped one: one GET, at
+/// most once per window for a writer that keeps writing (a check that finds
+/// no successor renews the window). Cost: at most one epoch GET per 30 s
+/// per active stripe; a writer that acknowledges less often than every 30 s
+/// pays one S3 GET per acknowledgement. See [`SEAL_HOLD`] for the clock
+/// assumption.
+const LONE_GROUP_TRUST: Duration = Duration::from_secs(30);
 
 /// Times an opener lists the stream again because an object landed at the
 /// key it was sealing. Each retry means a predecessor is still landing
@@ -792,7 +1009,9 @@ const MAX_AMBIGUOUS_PUTS: usize = 8;
 ///   nothing: a successor claims its epoch before listing, so it either
 ///   lists that group or the old writer sees the epoch and stops. A group
 ///   put alone is fenced by its key instead, as before (see
-///   [`Slot::serial_safe`]).
+///   [`Slot::serial_safe`]), while the successor's seal there is certain to
+///   exist: within [`LONE_GROUP_TRUST`] of the last moment this writer knew
+///   no successor existed, as seals are kept [`SEAL_HOLD`].
 pub struct WalWriter {
     store: Arc<dyn WalStore>,
     origin: String,
@@ -962,27 +1181,45 @@ impl WalReader {
         after: u64,
         through: u64,
     ) -> Result<RecoveredRecords, KoshaError> {
+        let mut records = Vec::new();
+        self.read_range_each(files, namespace, after, through, |mut found| {
+            records.append(&mut found);
+            Ok(())
+        })?;
+        Ok(records)
+    }
+
+    /// [`Self::read_range`], handing each object's records to `consume`
+    /// in LSN order as they arrive instead of collecting them.
+    fn read_range_each(
+        &self,
+        files: &[u64],
+        namespace: &NamespaceId,
+        after: u64,
+        through: u64,
+        mut consume: impl FnMut(RecoveredRecords) -> Result<(), KoshaError>,
+    ) -> Result<(), KoshaError> {
         // The file that starts at or immediately before `after` can still
         // contain later records if the checkpoint falls inside a group.
         let start = files.partition_point(|key| *key <= after).saturating_sub(1);
         let end = files.partition_point(|key| *key <= through).max(start);
-        let mut records = Vec::new();
         read_ordered(
             self.store.as_ref(),
             &files[start..end],
             self.window,
             |key, bytes| namespace_records(bytes, key, namespace, after, through),
-            |i, (last, mut found)| {
+            |i, (last, found)| {
                 if let (Some(last), Some(next_key)) = (last, files.get(start + i + 1)) {
                     if last >= *next_key {
                         return Err(invalid("overlapping WAL groups"));
                     }
                 }
-                records.append(&mut found);
-                Ok(())
+                if found.is_empty() {
+                    return Ok(());
+                }
+                consume(found)
             },
-        )?;
-        Ok(records)
+        )
     }
 
     /// Scan the durable WAL stream, below its frontier (see [`WalWriter`]),
@@ -1110,6 +1347,62 @@ impl WalReader {
         let max_lsn = records.last().map_or(effective_after, |(lsn, _)| *lsn);
         Ok((max_lsn.max(effective_after), records))
     }
+
+    /// [`Self::read_namespace_tail`] in rounds: hands `round` the tail's
+    /// records in LSN order, in consecutive runs of at least `round_bytes`
+    /// approximate bytes ([`wal_record_bytes`]; the last run may be
+    /// smaller, and one record larger than that is a run alone). A run
+    /// ends at a record boundary, so a run's last LSN is the checkpoint
+    /// the next run starts after. The fetch window keeps reading while
+    /// `round` runs, and a run is cut as soon as it is full: at most one
+    /// run plus the window's objects are held here at once. `None` hands
+    /// over the whole tail as one run. An error from `round` stops the
+    /// read and is returned.
+    pub fn read_namespace_tail_rounds(
+        &self,
+        namespace: &NamespaceId,
+        after: u64,
+        round_bytes: Option<u64>,
+        mut round: impl FnMut(RecoveredRecords) -> Result<(), KoshaError>,
+    ) -> Result<(), KoshaError> {
+        let (files, frontier) = list_for_read(self.store.as_ref())?;
+        if files.is_empty() {
+            return Ok(());
+        }
+        let discarded = read_discarded(self.store.as_ref())?;
+        let effective_after = after.max(discarded.get(&namespace.0).copied().unwrap_or(0));
+        let through = frontier.map_or(u64::MAX, |f| f.saturating_sub(1));
+        let limit = round_bytes.unwrap_or(u64::MAX).max(1);
+        let (mut run, mut bytes) = (Vec::new(), 0u64);
+        self.read_range_each(&files, namespace, effective_after, through, |found| {
+            for record in found {
+                bytes = bytes.saturating_add(wal_record_bytes(&record.1));
+                run.push(record);
+                if bytes >= limit {
+                    bytes = 0;
+                    round(std::mem::take(&mut run))?;
+                }
+            }
+            Ok(())
+        })?;
+        if !run.is_empty() {
+            round(run)?;
+        }
+        Ok(())
+    }
+}
+
+/// Approximate in-memory size of a WAL record, in the unit of
+/// `KOSHA_FLUSH_BYTES` ([`crate::approx_document_bytes`]): its documents
+/// plus the ids it deletes.
+pub fn wal_record_bytes(record: &WalRecord) -> u64 {
+    let documents: u64 = record
+        .documents
+        .iter()
+        .map(crate::approx_document_bytes)
+        .sum();
+    let deletes: u64 = record.deleted_ids.iter().map(|id| id.0.len() as u64).sum();
+    documents + deletes
 }
 
 fn read_origin(store: &dyn WalStore) -> Result<Option<String>, KoshaError> {
@@ -1399,7 +1692,9 @@ impl WalWriter {
         let origin = read_origin(store.as_ref())?
             .ok_or_else(|| invalid("WAL origin missing after creation"))?;
         let conditional = store.conditional();
-        // Claimed before the stream is listed: see `WalWriter`.
+        // Claimed before the stream is listed: see `WalWriter`. No successor
+        // can claim the next epoch before this claim lands.
+        let claim_started = (Instant::now(), SystemTime::now());
         let epoch = if conditional {
             Some(claim_epoch(store.as_ref())?)
         } else {
@@ -1541,6 +1836,8 @@ impl WalWriter {
                 anchor_key: seal,
                 anchor_next,
                 cascade: None,
+                fresh_since: conditional.then_some(claim_started),
+                opened_at: Instant::now(),
             }),
             wake: Condvar::new(),
             reclaim: Mutex::new(()),
@@ -1606,10 +1903,10 @@ impl WalWriter {
                 .range(..=checkpoint)
                 // Not the anchor while a group is in flight: an opener must
                 // list it (see `Slot::serial_safe`). A seal (no records)
-                // goes with the files before it.
+                // goes with the files before it, once held for `SEAL_HOLD`.
                 .filter(|(file, _)| state.anchor_key != Some(**file) || state.window.is_empty())
                 .filter(|(_, namespaces)| {
-                    namespaces.is_empty()
+                    namespaces.is_empty() && state.opened_at.elapsed() >= SEAL_HOLD
                         || namespaces.contains_key(namespace)
                             && namespaces.iter().all(|(ns, max)| {
                                 state.checkpoints.get(ns).is_some_and(|cp| cp >= max)
@@ -1988,6 +2285,8 @@ impl WalWriter {
                     .map_err(GroupFailure::Failed),
             },
         };
+        // At or after the landing, on both clocks.
+        let returned = (Instant::now(), SystemTime::now());
 
         if let Some(observer) = self.observer.get() {
             observer.wal_group(&crate::write_stats::WalGroup {
@@ -2012,12 +2311,21 @@ impl WalWriter {
                 .expect("an unresolved group stays in the window");
             // Decided under the lock: a lone group not overtaken by now is
             // resolved before any other group can be cut.
-            if !slot.serial_safe || slot.overtaken {
+            if !slot.serial_safe || slot.overtaken || !lone_key_trusted(&state, returned) {
                 drop(state);
-                if let Err(failure) = self.check_epoch(epoch) {
-                    outcome.result = Err(failure);
-                }
+                let checking = (Instant::now(), SystemTime::now());
+                let checked = self.check_epoch(epoch);
                 state = self.state.lock().unwrap();
+                match checked {
+                    // No successor had claimed its epoch when this read
+                    // started.
+                    Ok(()) => {
+                        if state.fresh_since.is_none_or(|(at, _)| at < checking.0) {
+                            state.fresh_since = Some(checking);
+                        }
+                    }
+                    Err(failure) => outcome.result = Err(failure),
+                }
             }
         }
         let attempt =
@@ -2038,7 +2346,8 @@ impl WalWriter {
         state
     }
 
-    /// After a group landed while it was not alone: succeed only if no
+    /// After a group landed while it was not alone (or alone, past
+    /// [`LONE_GROUP_TRUST`]): succeed only if no
     /// writer of a later epoch has opened the stream. Started after the
     /// landing, so a successor that claimed its epoch before this read
     /// listed the stream after it, and lists this group's object.
@@ -2340,6 +2649,32 @@ impl WalWriter {
     fn pending_len(&self) -> usize {
         self.state.lock().unwrap().pending.len()
     }
+
+    /// Move only the wall clock of [`WriterState::fresh_since`] `by` into
+    /// the past: as if the host was suspended that long (the monotonic
+    /// clock stops while suspended).
+    #[cfg(test)]
+    pub(crate) fn rewind_wall_clock(&self, by: Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.fresh_since = state.fresh_since.map(|(at, wall)| (at, wall - by));
+    }
+
+    /// Move this writer's clocks `by` into the past: as if it opened, and
+    /// last knew no successor existed, that much earlier.
+    #[cfg(test)]
+    pub(crate) fn rewind_clocks(&self, by: Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.opened_at = state
+            .opened_at
+            .checked_sub(by)
+            .expect("uptime covers the rewind");
+        state.fresh_since = state.fresh_since.map(|(at, wall)| {
+            (
+                at.checked_sub(by).expect("uptime covers the rewind"),
+                wall - by,
+            )
+        });
+    }
 }
 
 /// Deterministic namespace-to-stripe mapping (FNV-1a 64-bit, Phase V.2).
@@ -2582,6 +2917,21 @@ impl StripedWalReader {
             None => Ok((after, Vec::new())),
         }
     }
+
+    /// [`WalReader::read_namespace_tail_rounds`] on `namespace`'s stripe.
+    pub fn read_namespace_tail_rounds(
+        &self,
+        namespace: &NamespaceId,
+        after: u64,
+        round_bytes: Option<u64>,
+        round: impl FnMut(RecoveredRecords) -> Result<(), KoshaError>,
+    ) -> Result<(), KoshaError> {
+        let idx = stripe_for_namespace(namespace, self.stripes.len());
+        match self.stripes.get(idx).and_then(Option::as_ref) {
+            Some(reader) => reader.read_namespace_tail_rounds(namespace, after, round_bytes, round),
+            None => Ok(()),
+        }
+    }
 }
 
 /// An earlier put of this writer that landed although it reported a
@@ -2609,6 +2959,24 @@ enum GroupFailure {
     /// The object landed but the epoch check could not be read, so the
     /// group is not acknowledged. The key is taken, so it is not retried.
     Unverified(KoshaError),
+}
+
+/// Whether a lone group whose put returned at `returned` may rely on its
+/// key alone (see [`Slot::serial_safe`]): only within [`LONE_GROUP_TRUST`]
+/// of the last moment no successor existed, on both clocks. A successor's
+/// seal is newer than that moment and is kept [`SEAL_HOLD`] after it was
+/// placed, so it still fences the key. The monotonic clock stops while
+/// the host is suspended and the wall clock can step; a group counts as
+/// trusted only when neither says the window passed (a wall clock that
+/// went backwards counts as passed).
+fn lone_key_trusted(state: &WriterState, returned: (Instant, SystemTime)) -> bool {
+    state.fresh_since.is_some_and(|(at, wall)| {
+        returned.0.saturating_duration_since(at) < LONE_GROUP_TRUST
+            && returned
+                .1
+                .duration_since(wall)
+                .is_ok_and(|passed| passed < LONE_GROUP_TRUST)
+    })
 }
 
 /// The anchor is about to be deleted: until the next object lands, a lone
@@ -4288,6 +4656,77 @@ mod tests {
             .collect()
     }
 
+    /// A tail read in rounds hands over exactly the records of the whole
+    /// read, in order, cut at record boundaries: every round but the last
+    /// reaches the bound and would not without its last record. An error
+    /// from a round stops the read.
+    #[test]
+    fn tail_rounds_partition_the_tail_at_record_boundaries_within_the_bound() {
+        let store: Arc<dyn WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(MemoryObjectBackend::new()), "w").unwrap());
+        let names = mixed_stream(store.as_ref());
+        let lsns = |records: &RecoveredRecords| -> Vec<(u64, String)> {
+            records
+                .iter()
+                .map(|(lsn, r)| (*lsn, r.documents[0].id.0.clone()))
+                .collect()
+        };
+        let bytes = |records: &[(u64, WalRecord)]| -> u64 {
+            records.iter().map(|(_, r)| wal_record_bytes(r)).sum()
+        };
+        let mut multi_round = 0;
+        for groups in [1, 4] {
+            let reader = reader_with(Arc::clone(&store), groups);
+            for ns in &names {
+                for after in [0, 7, 20] {
+                    let (_, whole) = reader.read_namespace_tail(ns, after).unwrap();
+                    let one = whole.first().map_or(1, |(_, r)| wal_record_bytes(r));
+                    for bound in [Some(1), Some(one * 5 / 2), Some(u64::MAX), None] {
+                        let mut rounds: Vec<RecoveredRecords> = Vec::new();
+                        reader
+                            .read_namespace_tail_rounds(ns, after, bound, |round| {
+                                rounds.push(round);
+                                Ok(())
+                            })
+                            .unwrap();
+                        let joined: RecoveredRecords = rounds.iter().flatten().cloned().collect();
+                        assert_eq!(
+                            lsns(&joined),
+                            lsns(&whole),
+                            "{ns:?} after {after} {bound:?}"
+                        );
+                        let limit = bound.unwrap_or(u64::MAX);
+                        for (i, round) in rounds.iter().enumerate() {
+                            assert!(!round.is_empty());
+                            if i + 1 < rounds.len() {
+                                assert!(bytes(round) >= limit, "round {i} under the bound");
+                                assert!(bytes(&round[..round.len() - 1]) < limit, "round {i} over");
+                            }
+                        }
+                        if rounds.len() > 2 {
+                            multi_round += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(multi_round > 0, "some reads took several rounds");
+
+        let reader = reader_with(Arc::clone(&store), 4);
+        let mut calls = 0;
+        let error = reader
+            .read_namespace_tail_rounds(&names[0], 0, Some(1), |_| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(invalid("stop"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("stop"), "{error}");
+        assert_eq!(calls, 2, "no round is handed over after an error");
+    }
+
     /// The segments an indexer builds from a windowed tail read are byte for
     /// byte the ones it builds from the sequential read.
     #[test]
@@ -4303,7 +4742,9 @@ mod tests {
         let build = |records: &RecoveredRecords, ns: &NamespaceId| {
             let dir = temp_dir("segments-identical");
             let indexer = crate::Indexer::new(dir.clone());
-            assert!(indexer.index_wal_records(ns, &origin, records).unwrap());
+            assert!(indexer
+                .index_wal_records(ns, &origin, records.clone())
+                .unwrap());
             let manifest = indexer.manifest(ns).unwrap();
             let mut files = Vec::new();
             for (n, segment) in manifest.segments.iter().enumerate() {
@@ -4677,5 +5118,82 @@ mod tests {
         assert_eq!(window(64, 1024 * mib, 16 * mib), 64);
         assert_eq!(window(4, 1, 16 * mib), 1);
         assert_eq!(window(1, 64 * mib, 1), 1);
+    }
+
+    #[test]
+    fn append_only_local_wal_coalesces_rolls_recovers_and_gcs() {
+        let dir = temp_dir("append-only");
+        let store = Arc::new(LocalWalStore::append_only(dir.clone(), 4096));
+        let (wal, recovered) =
+            WalWriter::open(store.clone(), GroupCommitConfig::default()).unwrap();
+        assert!(recovered.is_empty());
+
+        let ns_a = NamespaceId("t/a".into());
+        let ns_b = NamespaceId("t/b".into());
+        let lsn1 = wal.append(&ns_a, &[doc("a1")]).unwrap();
+        let lsn2 = wal.append(&ns_b, &[doc("b1")]).unwrap();
+        let lsn3 = wal.append(&ns_a, &[doc("a2")]).unwrap();
+
+        // All three sequential commits coalesced into ONE physical file.
+        assert_eq!(wal_files(&dir).len(), 1, "expected 1 coalesced WAL file");
+
+        // Fresh recovery replays every coalesced record in order.
+        let replayed = WalWriter::recover(&dir).unwrap();
+        assert_eq!(ids(&replayed), vec!["a1", "b1", "a2"]);
+
+        // Clearing only ns_a keeps the coalesced file alive because ns_b still needs it.
+        wal.clear_through(&ns_a, lsn3).unwrap();
+        assert_eq!(
+            wal_files(&dir).len(),
+            1,
+            "ns_b still live in coalesced file"
+        );
+
+        // Clearing ns_b deletes the now-empty coalesced file.
+        wal.clear_through(&ns_b, lsn2).unwrap();
+        assert!(
+            wal_files(&dir).is_empty(),
+            "fully checkpointed file deleted"
+        );
+
+        // Rolling past roll_bytes creates multiple physical files and recovers all records.
+        // Use incompressible text so zstd-compressed WAL frames exceed the 4 KiB roll size.
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        let payload: String = (0..6000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (b'a' + (x % 26) as u8) as char
+            })
+            .collect();
+        let big = Document {
+            id: DocumentId("big".into()),
+            fields: vec![Field::text("body", payload)],
+        };
+        let lsn4 = wal.append(&ns_a, std::slice::from_ref(&big)).unwrap();
+        let lsn5 = wal.append(&ns_a, &[big]).unwrap();
+        assert!(lsn5 > lsn4 && lsn4 > lsn1);
+        assert_eq!(wal_files(&dir).len(), 2, "roll_bytes triggered second file");
+
+        // Corrupt the tail of the second file with torn bytes and verify crash recovery.
+        let files = wal_files(&dir);
+        let tail = file_path(&dir, *files.last().unwrap());
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&tail)
+                .unwrap();
+            f.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01]).unwrap();
+        }
+        let (_reopened, replayed2) = WalWriter::open(
+            Arc::new(LocalWalStore::append_only(dir.clone(), 4096)),
+            GroupCommitConfig::default(),
+        )
+        .unwrap();
+        let recs: Vec<WalRecord> = replayed2.into_iter().map(|(_, r)| r).collect();
+        assert_eq!(ids(&recs), vec!["big", "big"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

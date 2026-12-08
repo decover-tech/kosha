@@ -22,8 +22,8 @@ use kosha_core::{
 use crate::{
     api_error, apply_condition_in, check_document_write, check_embedded_dims,
     conditional_write_mutex, delete_in, embed_documents, existing_ids_in, flush_and_publish_local,
-    index_into_with, json_ok, placement, read_only_rejection, replace_into, usage, AppState,
-    ErrorCode, WriteFailure, WriteMode,
+    index_into_with, json_ok, placement, read_only_rejection, replace_into, usage, ApiError,
+    AppState, ErrorCode, WriteFailure, WriteMode,
 };
 
 /// Single-hop guard header placed on forwarded shard requests.
@@ -120,6 +120,36 @@ impl InternalShardRequest {
             | Self::Flush { shard, .. } => shard,
         }
     }
+
+    /// For a request that changes the shard, whether replaying it after it
+    /// took effect is harmless ([`WriteMode::replay_safe`]); `None` for a
+    /// read.
+    fn replay_safe(&self) -> Option<bool> {
+        match self {
+            Self::Write { replay_safe, .. } => Some(*replay_safe),
+            Self::Delete { .. } | Self::Flush { .. } => Some(true),
+            Self::Exists { .. } => None,
+        }
+    }
+}
+
+/// The 503 for a forwarded request whose peer did not answer. Once the
+/// request may have reached the peer (anything but a failed connect), a
+/// write may have been applied there: `outcome: "unknown"`, retryable only
+/// when replaying it is harmless, like a write forwarded to the ingest pod.
+fn forward_failed(req: &InternalShardRequest, message: String, maybe_reached: bool) -> String {
+    let error = ApiError::new(ErrorCode::Unavailable, message);
+    match req.replay_safe() {
+        Some(replay_safe) if maybe_reached => {
+            let error = error.detail("outcome", "unknown");
+            if replay_safe {
+                error.into_raw()
+            } else {
+                error.not_retryable().into_raw()
+            }
+        }
+        _ => error.into_raw(),
+    }
 }
 
 /// Internal pod-to-pod response payload from `POST /internal/v1/shard-write`.
@@ -166,6 +196,17 @@ fn same_address(a: &str, b: Option<&str>) -> bool {
         return false;
     };
     a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+/// Whether this pod writes `shard` itself, known without a control-store
+/// call: forwarding is off, `shard` is not a shard, or this pod holds its
+/// live writer lease. `false` can still mean local
+/// ([`resolve_peer_address`] decides); used only to skip a local check
+/// that would read another pod's shard from this pod's state.
+pub(crate) fn surely_local(state: &AppState, shard: &NamespaceId) -> bool {
+    !state.shard_forward.enabled
+        || !placement::is_managed_shard(shard)
+        || (state.writer_leases.enabled() && state.writer_leases.holds_live(shard))
 }
 
 /// Resolve the remote pod base URL that owns `shard`, or `None` if this pod
@@ -234,9 +275,10 @@ fn forward_request(
         let response = match builder.send() {
             Ok(resp) => resp,
             Err(e) => {
-                return ForwardOutcome::Forwarded(Err(api_error(
-                    ErrorCode::Unavailable,
-                    &format!("shard peer ({peer}) unreachable: {e}"),
+                return ForwardOutcome::Forwarded(Err(forward_failed(
+                    req,
+                    format!("shard peer ({peer}) unreachable: {e}"),
+                    !e.is_connect(),
                 )));
             }
         };
@@ -244,9 +286,12 @@ fn forward_request(
         let body = match response.text() {
             Ok(b) => b,
             Err(e) => {
-                return ForwardOutcome::Forwarded(Err(api_error(
-                    ErrorCode::Unavailable,
-                    &format!("reading shard peer ({peer}) answer: {e}"),
+                // The peer answered: an error status it sent applied
+                // nothing, a success did.
+                return ForwardOutcome::Forwarded(Err(forward_failed(
+                    req,
+                    format!("reading shard peer ({peer}) answer: {e}"),
+                    status.is_success(),
                 )));
             }
         };
@@ -579,11 +624,19 @@ pub(crate) fn handle_internal_shard_write(
             if let Some(response) = read_only_rejection(state, &root) {
                 return response;
             }
+            // Before the schema seed, which writes the shard's state: a
+            // shard of a root being deleted here is not touched
+            // (`delete_gate`). The write below re-enters under its token.
+            let _gate = match state.enter_write(&shard) {
+                Ok(gate) => gate,
+                Err(response) => return response,
+            };
             seed_shard_schema_from_root(state, &root, &shard);
             let mode = WriteMode {
                 skip_backpressure,
                 replay_safe,
                 append_only: false,
+                entered: Some(_gate.token()),
             };
             let run_local_write = |docs: Vec<Document>| -> Result<usize, WriteFailure> {
                 if replace {
@@ -666,7 +719,7 @@ pub(crate) fn handle_internal_shard_write(
             if let Some(response) = read_only_rejection(state, &root) {
                 return response;
             }
-            match delete_in(state, &shard, &root, &filter) {
+            match delete_in(state, &shard, &root, &filter, None) {
                 Ok((deleted, bytes)) => json_ok(&InternalShardResponse::Delete { deleted, bytes }),
                 Err(resp) => resp,
             }
@@ -691,6 +744,64 @@ mod tests {
 
     use crate::tests::{test_dir, SharedManifestStore};
     use crate::{auth, http, http_routes, role, serve_until, writer_lease, StateOptions};
+
+    /// A forwarded request whose peer took it and then never answered may
+    /// have been applied there: a write says `outcome: "unknown"`, and is
+    /// retryable only when replay-safe. One that never connected applied
+    /// nothing and stays the plain retryable 503, as does a read.
+    #[test]
+    fn a_forward_the_peer_may_have_applied_says_outcome_unknown() {
+        // Accepts, reads the request, closes without answering.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut &stream, &mut buf);
+            }
+        });
+        // Nothing listens: the connect fails.
+        let refused = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let send_error = |url: &str| client.post(url).body("{}").send().unwrap_err();
+        let write = |replay_safe| InternalShardRequest::Write {
+            root: NamespaceId("acme/ns".into()),
+            shard: NamespaceId("acme/ns/_shard-0000".into()),
+            documents: Vec::new(),
+            replace: false,
+            skip_backpressure: false,
+            replay_safe,
+            condition: None,
+        };
+        let exists = InternalShardRequest::Exists {
+            shard: NamespaceId("acme/ns/_shard-0000".into()),
+            ids: Vec::new(),
+        };
+        let body = |req: &InternalShardRequest, url: &str| -> serde_json::Value {
+            let e = send_error(url);
+            let raw = forward_failed(req, format!("shard peer unreachable: {e}"), !e.is_connect());
+            assert!(raw.starts_with("HTTP/1.1 503"), "{raw}");
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+
+        let scripted = body(&write(false), &taken);
+        assert_eq!(scripted["details"]["outcome"], "unknown", "{scripted}");
+        assert_eq!(scripted["retryable"], false, "{scripted}");
+        let plain = body(&write(true), &taken);
+        assert_eq!(plain["details"]["outcome"], "unknown", "{plain}");
+        assert_eq!(plain["retryable"], true, "{plain}");
+        for (req, url) in [(&write(false), &refused), (&exists, &taken)] {
+            let answer = body(req, url);
+            assert!(answer.get("details").is_none(), "{answer}");
+            assert_eq!(answer["retryable"], true, "{answer}");
+        }
+    }
 
     fn pod_state(
         shared: &Arc<Mutex<kosha_control::Controller>>,
@@ -1119,5 +1230,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&pod_a.data_dir);
         let _ = std::fs::remove_dir_all(&pod_b.data_dir);
         let _ = std::fs::remove_dir_all(&query.data_dir);
+    }
+
+    /// Cross-pod (review #936 R3-N1): a sharded write whose shard on this
+    /// pod applies and whose shard forwarded to a peer is refused there,
+    /// because a delete of the namespace runs on the peer. The answer keeps
+    /// the `namespace_deleting` reason but says the outcome is unknown, not
+    /// that nothing was applied; a plain upsert stays retryable, a
+    /// `not_exists` write does not.
+    #[test]
+    fn a_forwarded_shard_refused_by_a_delete_on_its_pod_says_outcome_unknown() {
+        let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+        let key = "test-internal-shard-key";
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_b = format!("http://{}", listener_b.local_addr().unwrap());
+        let pod_b = pod_state(&shared, key, role::Role::Ingest, Some(addr_b.clone()));
+        let pod_b_srv = Arc::clone(&pod_b);
+        std::thread::spawn(move || {
+            let config = http::Config::new(Duration::from_secs(30), auth::max_body_bytes());
+            serve_until(listener_b, pod_b_srv, config, std::future::pending()).unwrap();
+        });
+        let pod_a = pod_state(
+            &shared,
+            key,
+            role::Role::Ingest,
+            Some("http://127.0.0.1:1".into()),
+        );
+        let root = NamespaceId("acme/fwdel".into());
+        let shard0 = shard_namespace(&root, 0);
+        let shard1 = shard_namespace(&root, 1);
+        let (st, body) = call_v1(
+            &pod_a,
+            "POST /v1/namespaces/fwdel/shards",
+            serde_json::json!({"shards": 2}),
+        );
+        assert_eq!(st, 200, "{body}");
+        assert!(pod_a
+            .writer_leases
+            .token(&shard0, &pod_a.controller)
+            .unwrap()
+            .is_some());
+        assert!(pod_b
+            .writer_leases
+            .token(&shard1, &pod_b.controller)
+            .unwrap()
+            .is_some());
+        // A delete of the namespace holds pod B's gate.
+        let deleting = pod_b.delete_gate.begin_delete(&root);
+
+        for (condition, replay_safe) in [(None, true), (Some(true), false)] {
+            let id0 = doc_id_for_shard(0, 2, &format!("a{replay_safe}"));
+            let id1 = doc_id_for_shard(1, 2, &format!("b{replay_safe}"));
+            let mut request = serde_json::json!({
+                "documents": [
+                    {"id": id0, "fields": [{"name": "title", "field_type": "Text", "value": "a"}]},
+                    {"id": id1, "fields": [{"name": "title", "field_type": "Text", "value": "b"}]},
+                ]
+            });
+            if condition.is_some() {
+                request["condition"] = serde_json::json!({"not_exists": true});
+            }
+            let (st, body) = call_v1(&pod_a, "POST /v1/namespaces/fwdel/documents", request);
+            assert_eq!(st, 503, "{body}");
+            assert_eq!(body["details"]["reason"], "namespace_deleting", "{body}");
+            assert_eq!(body["details"]["outcome"], "unknown", "{body}");
+            assert_eq!(body["retryable"], replay_safe, "{body}");
+            let message = body["error"].as_str().unwrap_or_default();
+            assert!(!message.contains("none of this write"), "{body}");
+            // Why: shard 0's part was applied on pod A.
+            assert!(pod_a
+                .indexer
+                .existing_ids(&shard0, &[DocumentId(id0.clone())])
+                .unwrap()
+                .contains(&DocumentId(id0.clone())));
+        }
+        drop(deleting);
+        let _ = std::fs::remove_dir_all(&pod_a.data_dir);
+        let _ = std::fs::remove_dir_all(&pod_b.data_dir);
     }
 }

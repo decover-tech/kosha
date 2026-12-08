@@ -670,7 +670,14 @@ class Suite:
             self.verify(name, w, killed, rec)
             # Compaction works again on the recovered pod, and the answers
             # are still exact after it.
-            status, out = http_json("POST", a.ingest.rstrip("/") + "/v1/admin/compact-namespace", {"namespace": "default/" + w.ns, "mode": "full"}, a.admin_key, 300)
+            # A pass that cannot tell whether there is work to merge (a
+            # throttled size listing, a failed hydration) answers a
+            # retryable 503 with retry_after_ms; retry those a few times.
+            for _ in range(5):
+                status, out = http_json("POST", a.ingest.rstrip("/") + "/v1/admin/compact-namespace", {"namespace": "default/" + w.ns, "mode": "full"}, a.admin_key, 300)
+                if status != 503 or not isinstance(out, dict) or not out.get("retryable"):
+                    break
+                time.sleep(out.get("retry_after_ms", 1000) / 1000.0)
             self.record("%s:compaction-after-recovery" % name, status == 200, "HTTP %s %s" % (status, json.dumps(out)[:200]))
             got = self.total(a.ingest, w, "strong")
             self.record("%s:doc-count-after-compaction" % name, got == len(w.all_ids()), "total_hits %s, want %d" % (got, len(w.all_ids())))

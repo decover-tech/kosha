@@ -43,9 +43,43 @@ enum OpenError {
     Other(String),
 }
 
-fn control_plane_error(e: sqlx::Error) -> KoshaError {
-    KoshaError::ControlPlane(e.to_string())
+/// A Postgres failure as a [`KoshaError`] of the right class, the
+/// control-store counterpart of the object store's `s3_error`; every
+/// conversion of a `sqlx::Error` in this crate goes through it:
+/// - transient ([`transient_pg_error`]: no connection, a pool timeout, too
+///   many connections, starting up, a read-only endpoint mid-failover):
+///   [`KoshaError::ControlPlane`], which the API answers with a retryable
+///   503 (`details.reason: "control_store"`);
+/// - a row that is not there (`RowNotFound`): [`KoshaError::NotFound`];
+/// - anything else (a constraint, a type or schema mismatch, bad SQL) is
+///   permanent: an I/O error, a 500. The identical request fails the same
+///   way, so it must not be advertised as retryable.
+///
+/// Before, these were `ControlPlane` at most sites and `NotFound` at
+/// others, so a Postgres outage reached clients as a 404 or a 500 and a
+/// constraint violation as a retryable 503.
+pub(crate) fn control_plane_error(e: sqlx::Error) -> KoshaError {
+    if transient_pg_error(&e) {
+        KoshaError::ControlPlane(e.to_string())
+    } else if matches!(e, sqlx::Error::RowNotFound) {
+        KoshaError::NotFound(e.to_string())
+    } else {
+        KoshaError::Io(std::io::Error::other(format!("control store: {e}")))
+    }
 }
+
+/// A stored row this build cannot read (an unknown enum value, bad JSON):
+/// permanent, like [`control_plane_error`]'s non-transient class.
+pub(crate) fn corrupt_row(message: String) -> KoshaError {
+    KoshaError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        message,
+    ))
+}
+
+/// What a pooled connection's `after_connect` check says when the endpoint
+/// it reached is read-only ([`writer_pool_options`]).
+const READ_ONLY_ENDPOINT: &str = "Postgres endpoint is read-only";
 
 pub(crate) async fn is_writable(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
@@ -60,9 +94,7 @@ async fn init_writer_connection(
     apply_sql: String,
 ) -> Result<(), sqlx::Error> {
     if !is_writable(conn).await? {
-        return Err(sqlx::Error::Protocol(
-            "Postgres endpoint is read-only".into(),
-        ));
+        return Err(sqlx::Error::Protocol(READ_ONLY_ENDPOINT.into()));
     }
     sqlx::Executor::execute(conn, apply_sql.as_str()).await?;
     Ok(())
@@ -85,15 +117,28 @@ pub(crate) fn writer_pool_options_with_timeouts(
 
 fn transient_pg_sqlstate(code: &str) -> bool {
     code.starts_with("08")
+        || crate::pg_pool::busy_sqlstate(code)
         || matches!(
             code,
-            "57P01" | "57P02" | "57P03" | "25006" | "40001" | "40P01"
+            "57P01" | "57P02" | "25006" | "40001" | "40P01" | "58030"
         )
 }
 
-fn transient_pg_error(error: &sqlx::Error) -> bool {
+/// Whether the identical statement may succeed later: the connection
+/// failed or could not be had (`08xxx`, an I/O error, a pool timeout, a
+/// connection the pool or its worker dropped, a read-only endpoint), the
+/// server is busy or starting ([`crate::pg_pool::busy_sqlstate`]:
+/// `53xxx`, `57P03`), shutting down (`57P01`, `57P02`), read-only
+/// (`25006`), the transaction lost a race (`40001`, `40P01`), or the
+/// server hit an I/O error (`58030`). A statement or lock timeout
+/// (`57014`, `55P03`) is not: retrying it multiplies the latency.
+pub(crate) fn transient_pg_error(error: &sqlx::Error) -> bool {
     match error {
-        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Io(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed => true,
+        sqlx::Error::Protocol(message) => message == READ_ONLY_ENDPOINT,
         sqlx::Error::Database(error) => error
             .code()
             .is_some_and(|code| transient_pg_sqlstate(code.as_ref())),
@@ -115,13 +160,20 @@ async fn retry_pg<T, F: Future<Output = Result<T, sqlx::Error>>>(
     operation().await
 }
 
+/// A manifest read, retried on transient errors within 2 s. Every failure
+/// is [`KoshaError::ControlPlane`], whatever its class: the query
+/// replicas' callers (`follow_for_query`, the refresher) serve the last
+/// manifest they loaded on `ControlPlane`, and a read that fails for any
+/// reason (a TLS or protocol error, a cancelled statement, an internal
+/// error) must not turn searches of a namespace already loaded into
+/// failures.
 async fn retry_manifest_read<T, F: Future<Output = Result<T, sqlx::Error>>>(
     operation: impl FnMut() -> F,
 ) -> Result<T, KoshaError> {
     tokio::time::timeout(Duration::from_secs(2), retry_pg(operation))
         .await
         .map_err(|_| KoshaError::ControlPlane("Postgres manifest read timed out".into()))?
-        .map_err(control_plane_error)
+        .map_err(|e| KoshaError::ControlPlane(e.to_string()))
 }
 
 fn decode_manifest(version: u64, segments_json: &str) -> Option<Manifest> {
@@ -193,18 +245,182 @@ fn is_migration_race(e: &sqlx::Error) -> bool {
         .is_some_and(|code| MIGRATION_RACE_SQLSTATES.contains(&code.as_ref()))
 }
 
-/// Apply the embedded migrations in one transaction on one
-/// connection, holding a transaction-scoped advisory lock for its duration.
+/// One embedded schema migration: its file under `migrations/`, the prefix
+/// of the error its failure reports, and its SQL.
+struct Migration {
+    name: &'static str,
+    failed: &'static str,
+    sql: &'static str,
+}
+
+macro_rules! migration {
+    ($file:literal, $failed:literal) => {
+        Migration {
+            name: $file,
+            failed: $failed,
+            sql: include_str!(concat!("../migrations/", $file)),
+        }
+    };
+}
+
+/// The schema migrations the server applies, in order. `make db-migrate`
+/// applies the same files in the same order (`tests/migration_lists.rs`).
+/// Each is additive and idempotent, and guards every statement that would
+/// lock an existing table (a no-op `CREATE INDEX IF NOT EXISTS` takes a
+/// SHARE lock and a no-op `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` an
+/// ACCESS EXCLUSIVE one before they look), because a file runs again
+/// whenever [`SCHEMA_MIGRATIONS_TABLE`] does not record its checksum.
+const MIGRATIONS: &[Migration] = &[
+    migration!("001_create_kosha_tables.sql", "migration failed"),
+    // Writer leases (#254).
+    migration!("003_writer_leases.sql", "migration 003 failed"),
+    // Scoped, hashed API keys (#346): additive columns on kosha.api_keys.
+    migration!(
+        "003_scoped_api_keys.sql",
+        "migration 003_scoped_api_keys failed"
+    ),
+    // Deletion records (#347).
+    migration!("004_deletion_records.sql", "migration 004 failed"),
+    // Usage events (#348).
+    migration!("005_usage_events.sql", "migration 005 failed"),
+    // Organizations, users, projects, audit log (#345).
+    migration!("006_orgs_users_projects.sql", "migration 006 failed"),
+    // Billing accounts and invoices (#349).
+    migration!("007_billing.sql", "migration 007 failed"),
+    migration!("008_tenant_kms_keys.sql", "migration 008 failed"),
+    // Sign-up, sessions, identities, SSO (#345 part 2).
+    migration!("008_identity_sessions.sql", "migration 008 failed"),
+    // Automatic plaintext scrub of API keys (#346).
+    migration!("009_api_key_scrub.sql", "migration 009 failed"),
+    // Namespace lifecycle (#347): branch / migrated deletion scopes, pod
+    // registry and acknowledgements, exports.
+    migration!("010_namespace_lifecycle.sql", "migration 010 failed"),
+    // Billing ledger (#349): plan changes, webhook events, dunning.
+    migration!("011_billing_ledger.sql", "migration 011 failed"),
+    // Idempotency keys for admin provisioning (#622).
+    migration!("012_admin_idempotency.sql", "migration 012 failed"),
+    // SAML 2.0 SSO, replay protection, and verified domains (#546).
+    migration!("013_saml_and_verified_domains.sql", "migration 013 failed"),
+    // Per-tenant and per-key client IP allowlists (#812).
+    migration!("014_ip_allowlists.sql", "migration 014 failed"),
+    // Multi-pod ingest placement and lease holder addresses (sharding v2 P2-1).
+    migration!("015_ingest_placement.sql", "migration 015 failed"),
+    // Tenant-scoped namespace aliases (#707).
+    migration!("016_namespace_aliases.sql", "migration 016 failed"),
+];
+
+/// The migrator's own bookkeeping: one row per embedded migration file
+/// this server applied, with the SHA-256 of the text it applied. Not a
+/// migration file of its own: the server creates it (it owns schema
+/// `kosha`, which `CREATE TABLE IF NOT EXISTS` already requires of it) the
+/// first time it applies anything, and `make db-migrate` neither needs nor
+/// writes it. Builds without it ignore it, so a rollback leaves it
+/// unread, and the next roll forward re-runs only files whose text
+/// changed since.
+const SCHEMA_MIGRATIONS_TABLE: &str = "kosha.schema_migrations";
+
+const CREATE_SCHEMA_MIGRATIONS: &str = "CREATE TABLE IF NOT EXISTS kosha.schema_migrations (\
+     name TEXT PRIMARY KEY, \
+     checksum TEXT NOT NULL, \
+     applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())";
+
+/// Whether [`SCHEMA_MIGRATIONS_TABLE`] exists (`Some(usable)`), and if so
+/// whether this role can read and write it. `to_regclass` takes no lock
+/// and is NULL while schema `kosha` does not exist either. One
+/// `has_table_privilege` per privilege: given a list, it is true when the
+/// role holds *any* of them.
+const SCHEMA_MIGRATIONS_STATE: &str = "SELECT CASE \
+     WHEN to_regclass('kosha.schema_migrations') IS NULL THEN NULL \
+     ELSE has_table_privilege(to_regclass('kosha.schema_migrations'), 'SELECT') \
+      AND has_table_privilege(to_regclass('kosha.schema_migrations'), 'INSERT') \
+      AND has_table_privilege(to_regclass('kosha.schema_migrations'), 'UPDATE') \
+     END";
+
+/// The statement an admin runs so this role can keep the record. A GRANT
+/// on this one table: it locks nothing the server uses, unlike
+/// `002_grant_kosha_role.sql`, whose `ALTER TABLE ... OWNER TO` takes an
+/// ACCESS EXCLUSIVE lock on every table it names (manifests included).
+fn schema_migrations_grant(role: &str) -> String {
+    format!(
+        "GRANT SELECT, INSERT, UPDATE ON {SCHEMA_MIGRATIONS_TABLE} TO \"{}\"",
+        role.replace('"', "\"\"")
+    )
+}
+
+const RECORD_MIGRATION: &str = "INSERT INTO kosha.schema_migrations (name, checksum) \
+     VALUES ($1, $2) \
+     ON CONFLICT (name) DO UPDATE SET checksum = EXCLUDED.checksum, applied_at = NOW()";
+
+fn migration_checksum(sql: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(sql.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// What [`SCHEMA_MIGRATIONS_TABLE`] says about the embedded migrations.
+struct Applied {
+    /// `None`: no usable table (a database no build of this kind migrated
+    /// yet, or one whose table this role cannot write).
+    usable: Option<bool>,
+    /// Indexes into [`MIGRATIONS`] of the files not recorded with their
+    /// current checksum, in order.
+    pending: Vec<usize>,
+}
+
+async fn applied_migrations(conn: &mut PgConnection) -> Result<Applied, sqlx::Error> {
+    let usable: Option<bool> = sqlx::query_scalar(SCHEMA_MIGRATIONS_STATE)
+        .fetch_one(&mut *conn)
+        .await?;
+    let recorded: std::collections::HashMap<String, String> = if usable == Some(true) {
+        sqlx::query_as("SELECT name, checksum FROM kosha.schema_migrations")
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        Default::default()
+    };
+    let pending = MIGRATIONS
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| recorded.get(m.name) != Some(&migration_checksum(m.sql)))
+        .map(|(i, _)| i)
+        .collect();
+    Ok(Applied { usable, pending })
+}
+
+/// Apply the embedded migrations a database lacks, in one transaction on
+/// one connection, holding a transaction-scoped advisory lock while it
+/// changes anything.
 ///
-/// Concurrent constructors against a fresh database (several pods booting
-/// at once, or the API-key loader and the manifest store in one pod) used
-/// to race inside `CREATE SCHEMA IF NOT EXISTS` and fail with a duplicate
-/// key on `pg_namespace` (#330). With the lock they queue up: the first
-/// creates everything and commits (which releases the lock), the rest find
-/// it all present and their statements are no-ops. Every statement in
-/// these files is valid inside a transaction (no `CREATE INDEX CONCURRENTLY`,
-/// no `VACUUM`), and running them in one transaction also means a failure
-/// leaves no half-applied schema behind.
+/// When [`SCHEMA_MIGRATIONS_TABLE`] records every file at its current
+/// checksum, which is every boot after the first on a current schema, the
+/// transaction reads that table and commits: no advisory lock and no lock
+/// on any other table. Before it existed every boot re-ran every file, and
+/// the no-op `CREATE INDEX IF NOT EXISTS` / `ALTER TABLE ... IF NOT EXISTS`
+/// statements in them took SHARE / ACCESS EXCLUSIVE locks held to commit,
+/// each waiting behind any open transaction on its table: a pod booting
+/// next to a usage flush blocked every manifest CAS in the cluster for as
+/// long (23.6 s on staging when the indexer scaled from 1 to 4 pods).
+///
+/// Otherwise it takes the advisory lock, reads the table again (another
+/// migrator may have committed meanwhile), runs the files still pending
+/// and records them. Concurrent constructors against a fresh database
+/// (several pods booting at once, or the API-key loader and the manifest
+/// store in one pod) used to race inside `CREATE SCHEMA IF NOT EXISTS` and
+/// fail with a duplicate key on `pg_namespace` (#330). With the lock they
+/// queue up: the first creates everything and commits (which releases the
+/// lock), the rest find it all recorded. Every statement in these files is
+/// valid inside a transaction (no `CREATE INDEX CONCURRENTLY`, no
+/// `VACUUM`), and running them in one transaction also means a failure
+/// leaves no half-applied schema behind, nor a record of it.
+///
+/// A database without the table (the first boot of this build on an
+/// existing schema) runs every file once more; their guards keep that
+/// catalog-only on a current schema. So does a database whose table this
+/// role cannot write; it is not recorded, and says so.
 ///
 /// A migrator that does not take the lock can still race with us, so a
 /// failure with one of `MIGRATION_RACE_SQLSTATES` is retried once: by then
@@ -272,14 +488,10 @@ fn parse_migration_lock_timeout(value: Option<&str>) -> Duration {
     }
 }
 
-/// One locked migration attempt. The error carries the message prefix the
-/// caller reports: "migration failed" for 001 and the lock/transaction
-/// plumbing, "migration 003 failed" for 003_writer_leases,
-/// "migration 003_scoped_api_keys failed" for 003_scoped_api_keys,
-/// "migration 004 failed" for 004, "migration 005 failed" for 005,
-/// "migration 006 failed" for 006, "migration 007 failed" for 007,
-/// "migration 008 failed" for 008, "migration 009 failed" for 009,
-/// "migration 010 failed" for 010, "migration 011 failed" for 011.
+/// One migration attempt (see [`run_migrations`]). The error carries the
+/// message prefix the caller reports: "migration failed" for 001 and the
+/// lock/transaction plumbing, otherwise the `failed` of the file's
+/// [`MIGRATIONS`] entry ("migration 003 failed" for 003_writer_leases, ...).
 async fn migrate_once(
     pool: &sqlx::PgPool,
     lock_timeout: Duration,
@@ -298,111 +510,61 @@ async fn migrate_once(
     .execute(&mut *tx)
     .await
     .map_err(|e| (e, FAILED))?;
+    // A current schema: nothing to apply, nothing locked.
+    if applied_migrations(&mut tx)
+        .await
+        .map_err(|e| (e, FAILED))?
+        .pending
+        .is_empty()
+    {
+        return tx.commit().await.map_err(|e| (e, FAILED));
+    }
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(MIGRATION_LOCK_KEY)
         .execute(&mut *tx)
         .await
         .map_err(|e| (e, FAILED))?;
-    let migration = include_str!("../migrations/001_create_kosha_tables.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, FAILED))?;
-    // Writer leases (#254): additive, idempotent, same pattern as 001.
-    let migration = include_str!("../migrations/003_writer_leases.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 003 failed"))?;
-    // Scoped, hashed API keys (#346): additive columns on kosha.api_keys.
-    let migration = include_str!("../migrations/003_scoped_api_keys.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 003_scoped_api_keys failed"))?;
-    // Deletion records (#347): additive, idempotent, same pattern as 003.
-    let migration = include_str!("../migrations/004_deletion_records.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 004 failed"))?;
-    // Usage events (#348): additive, idempotent, same pattern as 001.
-    let migration = include_str!("../migrations/005_usage_events.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 005 failed"))?;
-    // Organizations, users, projects, audit log (#345): additive, idempotent.
-    let migration = include_str!("../migrations/006_orgs_users_projects.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 006 failed"))?;
-    // Billing accounts and invoices (#349): additive, idempotent.
-    let migration = include_str!("../migrations/007_billing.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 007 failed"))?;
-    sqlx::raw_sql(include_str!("../migrations/008_tenant_kms_keys.sql"))
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 008 failed"))?;
-    // Sign-up, sessions, identities, SSO (#345 part 2): additive, idempotent.
-    let migration = include_str!("../migrations/008_identity_sessions.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 008 failed"))?;
-    // Automatic plaintext scrub of API keys (#346): one additive table.
-    let migration = include_str!("../migrations/009_api_key_scrub.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 009 failed"))?;
-    // Namespace lifecycle (#347): branch / migrated deletion scopes, pod
-    // registry and acknowledgements, exports. Additive, idempotent.
-    let migration = include_str!("../migrations/010_namespace_lifecycle.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 010 failed"))?;
-    // Billing ledger (#349): plan changes, webhook events, dunning; additive.
-    let migration = include_str!("../migrations/011_billing_ledger.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 011 failed"))?;
-    // Idempotency keys for admin provisioning (#622); additive.
-    let migration = include_str!("../migrations/012_admin_idempotency.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 012 failed"))?;
-    // SAML 2.0 SSO, replay protection, and verified domains (#546); additive.
-    let migration = include_str!("../migrations/013_saml_and_verified_domains.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 013 failed"))?;
-    // Per-tenant and per-key client IP allowlists (#812); additive.
-    let migration = include_str!("../migrations/014_ip_allowlists.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 014 failed"))?;
-    // Multi-pod ingest placement and lease holder addresses (sharding v2 P2-1); additive.
-    let migration = include_str!("../migrations/015_ingest_placement.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 015 failed"))?;
-    // Tenant-scoped namespace aliases (#707); additive.
-    let migration = include_str!("../migrations/016_namespace_aliases.sql");
-    sqlx::raw_sql(migration)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| (e, "migration 016 failed"))?;
+    let applied = applied_migrations(&mut tx).await.map_err(|e| (e, FAILED))?;
+    for &i in &applied.pending {
+        let migration = &MIGRATIONS[i];
+        sqlx::raw_sql(migration.sql)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| (e, migration.failed))?;
+    }
+    match applied.usable {
+        Some(false) => {
+            let role: String = sqlx::query_scalar("SELECT current_user::text")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| (e, FAILED))?;
+            eprintln!(
+                "WARN: the database role this server connects as ({role}) cannot read and \
+                 write {SCHEMA_MIGRATIONS_TABLE}, so every boot re-runs every schema migration \
+                 under the migration lock (each is a catalog-only no-op on a current schema). A database admin can let it keep the \
+                 record with: {};",
+                schema_migrations_grant(&role)
+            );
+        }
+        usable => {
+            // No table yet: schema `kosha` exists now (001 ran).
+            if usable.is_none() {
+                sqlx::query(CREATE_SCHEMA_MIGRATIONS)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| (e, FAILED))?;
+            }
+            for &i in &applied.pending {
+                let migration = &MIGRATIONS[i];
+                sqlx::query(RECORD_MIGRATION)
+                    .bind(migration.name)
+                    .bind(migration_checksum(migration.sql))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| (e, FAILED))?;
+            }
+        }
+    }
     tx.commit().await.map_err(|e| (e, FAILED))
 }
 
@@ -466,6 +628,13 @@ async fn warn_about_unusable_relations(pool: &sqlx::PgPool) {
     }
 }
 
+/// Expire a namespace's writer lease and raise its token, holder cleared:
+/// the holder's renewal and every CAS under its token now fail, and the
+/// next holder takes the lease over at once, above that token.
+pub(crate) const REVOKE_WRITER_LEASE: &str = "UPDATE kosha.writer_leases \
+     SET token = token + 1, holder = '', holder_address = NULL, expires_at = now() \
+     WHERE namespace_id = $1";
+
 /// Remove a namespace's manifest and registry rows inside `tx` and raise its
 /// retired version (see [`ControlStore::delete_namespace`]). The caller
 /// commits. `NamespaceNotFound` when there is no such namespace; the caller
@@ -476,7 +645,17 @@ async fn delete_namespace_rows(
     retire_at_least: u64,
 ) -> Result<(Manifest, u64), KoshaError> {
     let id_str = id.0.clone();
-    let io_error = |e: sqlx::Error| KoshaError::NotFound(e.to_string());
+    let io_error = control_plane_error;
+    // Revoke the writer lease: a writer on another pod holding it fails
+    // its next renewal and learns of the delete then, instead of
+    // acknowledging writes into the deleted incarnation until its next
+    // publication (see `kosha_core::ControlStore::delete_namespace`).
+    // Before the manifest row, the order a fenced CAS locks them in.
+    sqlx::query(REVOKE_WRITER_LEASE)
+        .bind(&id_str)
+        .execute(&mut **tx)
+        .await
+        .map_err(io_error)?;
     // Lock the manifest row first so a concurrent CAS either lands
     // before the delete (and its segments are reclaimed with the
     // rest) or finds no row afterwards.
@@ -554,14 +733,19 @@ impl PgStore {
             .map_err(OpenError::Connect)?;
 
         // Run migrations inline (no external migrator dependency), serialized
-        // across processes by an advisory lock (#330), and within this one
-        // by `migrations`, so stores built at once do not each hold a
-        // connection of the shared pool while waiting for that lock.
+        // across processes by an advisory lock (#330), and once per process
+        // and database by `migrated`: a pod builds several stores, and
+        // stores built at once wait here instead of each holding a
+        // connection of the shared pool while waiting for that lock. A
+        // failed attempt leaves it unset, so the next store tries again.
         {
-            let _one_at_a_time = pg.migrations.lock().unwrap_or_else(|e| e.into_inner());
-            pg.rt
-                .block_on(run_migrations(pool))
-                .map_err(OpenError::Other)?;
+            let mut migrated = pg.migrated.lock().unwrap_or_else(|e| e.into_inner());
+            if !*migrated {
+                pg.rt
+                    .block_on(run_migrations(pool))
+                    .map_err(OpenError::Other)?;
+                *migrated = true;
+            }
         }
         // The migrations cannot fix ownership (002 is the admin's); say so
         // now if a table is out of this role's reach.
@@ -732,7 +916,7 @@ impl ControlStore for PgStore {
     fn create_namespace(&mut self, id: NamespaceId) -> Result<(), KoshaError> {
         let id_str = id.0.clone();
         self.pg.rt.block_on(async {
-            let io_error = |e: sqlx::Error| KoshaError::NotFound(e.to_string());
+            let io_error = control_plane_error;
             let mut tx = self.pg.pool.begin().await.map_err(io_error)?;
             let inserted =
                 sqlx::query("INSERT INTO kosha.namespaces (id) VALUES ($1) ON CONFLICT DO NOTHING")
@@ -821,6 +1005,19 @@ impl ControlStore for PgStore {
         })
     }
 
+    fn retired_version(&self, id: &NamespaceId) -> Result<Option<u64>, KoshaError> {
+        let id_str = id.0.clone();
+        self.pg.rt.block_on(async {
+            let row: Option<(i64,)> = retry_manifest_read(|| {
+                sqlx::query_as("SELECT last_version FROM kosha.retired_namespaces WHERE id = $1")
+                    .bind(&id_str)
+                    .fetch_optional(&self.pg.pool)
+            })
+            .await?;
+            Ok(row.map(|(version,)| version as u64))
+        })
+    }
+
     /// The query replicas' refresher poll: one small query for every
     /// namespace, independent of how many namespaces the pod serves.
     fn manifest_versions(&self) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
@@ -878,7 +1075,7 @@ impl ControlStore for PgStore {
                 .bind(&id_str)
                 .execute(&self.pg.pool)
                 .await
-                .map_err(|e| KoshaError::NotFound(e.to_string()))?;
+                .map_err(control_plane_error)?;
 
             sqlx::query(
                 "INSERT INTO kosha.manifests (namespace_id, version, segments_json) \
@@ -891,7 +1088,7 @@ impl ControlStore for PgStore {
             .bind(&segments_json)
             .execute(&self.pg.pool)
             .await
-            .map_err(|e| KoshaError::NotFound(e.to_string()))?;
+            .map_err(control_plane_error)?;
 
             Ok(())
         })
@@ -1198,7 +1395,7 @@ impl ControlStore for PgStore {
         retire_at_least: u64,
     ) -> Result<(Manifest, u64), KoshaError> {
         self.pg.rt.block_on(async {
-            let io_error = |e: sqlx::Error| KoshaError::NotFound(e.to_string());
+            let io_error = control_plane_error;
             let mut tx = self.pg.pool.begin().await.map_err(io_error)?;
             let deleted = delete_namespace_rows(&mut tx, id, retire_at_least).await?;
             tx.commit().await.map_err(io_error)?;
@@ -1505,6 +1702,10 @@ impl PgStore {
         (&self.pg.pool, &self.pg.rt)
     }
 }
+
+#[cfg(test)]
+#[path = "postgres_boot_migration_tests.rs"]
+mod boot_migration_tests;
 
 #[cfg(test)]
 mod retry_tests {
@@ -1889,5 +2090,127 @@ mod manifest_encoding_tests {
         assert_eq!(decoded.version, 8);
         assert_eq!(decoded.wal_checkpoint, 42);
         assert_eq!(decoded.tombstones, durable.tombstones);
+    }
+}
+
+#[cfg(test)]
+mod error_class_tests {
+    use super::*;
+
+    /// A server error answer with SQLSTATE `code`.
+    #[derive(Debug)]
+    struct Sqlstate(&'static str);
+    impl std::fmt::Display for Sqlstate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "sqlstate {}", self.0)
+        }
+    }
+    impl std::error::Error for Sqlstate {}
+    impl sqlx::error::DatabaseError for Sqlstate {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn database(code: &'static str) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(Sqlstate(code)))
+    }
+
+    /// An outage (no connection, a pool timeout, too many connections,
+    /// starting up, a read-only endpoint) is the retryable `ControlPlane`;
+    /// a missing row `NotFound`; a constraint or schema error permanent.
+    #[test]
+    fn postgres_errors_are_classified_once() {
+        let transient = [
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Io(std::io::ErrorKind::ConnectionRefused.into()),
+            sqlx::Error::Protocol(READ_ONLY_ENDPOINT.into()),
+            database("08006"),
+            database("53300"),
+            database("57P03"),
+            database("57P01"),
+            database("25006"),
+            database("40001"),
+            database("58030"),
+        ];
+        for error in transient {
+            let text = error.to_string();
+            assert!(
+                matches!(control_plane_error(error), KoshaError::ControlPlane(_)),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            control_plane_error(sqlx::Error::RowNotFound),
+            KoshaError::NotFound(_)
+        ));
+        for error in [
+            database("23505"),
+            database("23503"),
+            database("42P01"),
+            sqlx::Error::Protocol("unexpected message".into()),
+            sqlx::Error::ColumnNotFound("version".into()),
+        ] {
+            let text = error.to_string();
+            assert!(
+                matches!(control_plane_error(error), KoshaError::Io(_)),
+                "{text}"
+            );
+        }
+    }
+
+    /// A manifest read that fails for any reason, permanent classes
+    /// included, is `ControlPlane`: query replicas serve the last manifest
+    /// they loaded on it instead of failing searches of a loaded namespace.
+    #[test]
+    fn a_failed_manifest_read_is_always_a_control_plane_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for code in ["XX000", "42P01", "57014"] {
+            let read = rt.block_on(retry_manifest_read(|| async {
+                Err::<(), _>(database(code))
+            }));
+            assert!(matches!(read, Err(KoshaError::ControlPlane(_))), "{code}");
+        }
+        let read = rt.block_on(retry_manifest_read(|| async {
+            Err::<(), _>(sqlx::Error::Tls("handshake".into()))
+        }));
+        assert!(matches!(read, Err(KoshaError::ControlPlane(_))));
+    }
+
+    /// A Postgres that cannot be reached: creating, saving or deleting a
+    /// namespace used to fail as `NotFound` (the API's 404 / 500), not as
+    /// the retryable `ControlPlane` every other control-store call returns.
+    #[test]
+    fn an_unreachable_store_reports_an_outage_not_a_missing_namespace() {
+        // `connect_lazy`: nothing listens on port 1, every call fails to
+        // connect and the pool gives up after its acquire timeout.
+        let mut store = PgStore {
+            pg: crate::pg_pool::shared("postgres://kosha:x@127.0.0.1:1/outage-test").unwrap(),
+        };
+        let id = NamespaceId("acme/docs".into());
+        let created = store.create_namespace(id.clone()).unwrap_err();
+        assert!(
+            matches!(created, KoshaError::ControlPlane(_)),
+            "{created:?}"
+        );
     }
 }

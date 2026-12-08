@@ -248,10 +248,12 @@ pub(crate) struct PgPools {
     pub(crate) leases: sqlx::PgPool,
     /// Reserved for hydration leases.
     pub(crate) hydration: sqlx::PgPool,
-    /// Serializes this process's schema migrations (`PgStore::new`), so
-    /// stores built at once wait here rather than each holding a pool
-    /// connection while waiting for the cross-process advisory lock.
-    pub(crate) migrations: Mutex<()>,
+    /// Whether this process migrated the schema of this database
+    /// (`PgStore::new`), so later stores skip it. Also serializes that
+    /// migration, so stores built at once wait here rather than each
+    /// holding a pool connection while waiting for the cross-process
+    /// advisory lock.
+    pub(crate) migrated: Mutex<bool>,
     /// Drives the pools' connections. Declared last: the pools close
     /// before the runtime that owns their sockets goes away.
     pub(crate) rt: tokio::runtime::Runtime,
@@ -297,7 +299,7 @@ impl PgPools {
             pool,
             leases,
             hydration,
-            migrations: Mutex::new(()),
+            migrated: Mutex::new(false),
             rt,
         })
     }

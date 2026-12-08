@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use kosha_core::NamespaceId;
+use kosha_core::{KoshaError, NamespaceId};
 use kosha_write::write_stats::{FlushPass, WalGroup, WriteObserver, WriteStage};
 use prometheus_client::metrics::counter::Counter;
 use prometheus_client::metrics::family::Family;
@@ -57,6 +57,7 @@ pub(crate) struct WriteMetrics {
     flushed_segments: Counter,
     flushed_documents: Counter,
     publish_phases: [AtomicHistogram; 4],
+    manifest_cas: [AtomicHistogram; CasOutcome::ALL.len()],
 }
 
 fn label(name: &'static str, value: &str) -> Vec<(&'static str, String)> {
@@ -133,6 +134,18 @@ impl WriteMetrics {
         let publish_phases = ["upload_ahead", "upload", "cas", "total"]
             .map(|p| phases.get_or_create(&label("phase", p)).clone());
 
+        let cas = Family::<Vec<(&'static str, String)>, AtomicHistogram>::default();
+        registry.register(
+            "kosha_manifest_cas_seconds",
+            "Time of every manifest compare-and-swap attempt of a publication, the control-store \
+             call alone, by outcome: committed, conflict, fenced, error \
+             (kosha_publish_phase_seconds{phase=\"cas\"} counts committed ones only, and \
+             includes the wait for the control store)",
+            cas.clone(),
+        );
+        let manifest_cas =
+            CasOutcome::ALL.map(|o| cas.get_or_create(&label("outcome", o.as_str())).clone());
+
         Self {
             lib_stages,
             server_stages,
@@ -144,11 +157,47 @@ impl WriteMetrics {
             flushed_segments,
             flushed_documents,
             publish_phases,
+            manifest_cas,
         }
     }
 
     pub(crate) fn server_stage(&self, stage: ServerStage, elapsed: Duration) {
         self.server_stages[stage as usize].observe_secs(elapsed.as_secs_f64());
+    }
+}
+
+/// How one manifest compare-and-swap attempt of a publication ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CasOutcome {
+    Committed,
+    /// Another writer committed first (rebased and retried, or 409).
+    Conflict,
+    /// Another writer holds the namespace's lease.
+    Fenced,
+    /// Anything else (the control plane failed).
+    Error,
+}
+
+impl CasOutcome {
+    pub(crate) const ALL: [CasOutcome; 4] =
+        [Self::Committed, Self::Conflict, Self::Fenced, Self::Error];
+
+    pub(crate) fn of(result: &Result<(), KoshaError>) -> Self {
+        match result {
+            Ok(()) => Self::Committed,
+            Err(KoshaError::ManifestConflict { .. }) => Self::Conflict,
+            Err(KoshaError::Fenced { .. }) => Self::Fenced,
+            Err(_) => Self::Error,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::Conflict => "conflict",
+            Self::Fenced => "fenced",
+            Self::Error => "error",
+        }
     }
 }
 
@@ -214,9 +263,35 @@ impl IngestStats {
         });
     }
 
+    /// One manifest CAS attempt of a publication ended with `outcome`
+    /// after `elapsed`: the control-store call alone, without the wait for
+    /// the controller mutex (which `kosha_publish_phase_seconds{phase="cas"}`
+    /// includes).
+    pub(crate) fn cas_attempt(&self, outcome: CasOutcome, elapsed: Duration) {
+        self.metrics.manifest_cas[outcome as usize].observe_secs(elapsed.as_secs_f64());
+    }
+
     /// This process's figures for `namespace`, if it wrote any.
     pub(crate) fn namespace(&self, namespace: &NamespaceId) -> Option<NamespaceIngest> {
         self.lock().get(namespace).cloned()
+    }
+
+    /// How long flushing and publishing `namespace` takes on this pod, as
+    /// last measured: its last flush pass plus its last publication. The
+    /// last ones, not the slowest: they reflect the namespace's present
+    /// size and the store's present latency, and one slow publication (an
+    /// S3 brownout) is replaced by the next instead of standing for the
+    /// life of the process. For a namespace with neither yet, the longest
+    /// such figure of any namespace; `None` while nothing has been
+    /// measured.
+    pub(crate) fn flush_and_publish_estimate(&self, namespace: &NamespaceId) -> Option<Duration> {
+        let took = |ns: &NamespaceIngest| ns.last_flush_ms + ns.last_publish_ms;
+        let map = self.lock();
+        let ms = match map.get(namespace).map(took) {
+            Some(ms) if ms > 0.0 => ms,
+            _ => map.values().map(took).reduce(f64::max)?,
+        };
+        Some(Duration::from_micros((ms.max(0.0) * 1e3).round() as u64))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<NamespaceId, NamespaceIngest>> {
@@ -312,6 +387,30 @@ mod tests {
     }
 
     #[test]
+    fn the_flush_estimate_is_the_namespaces_own_else_the_longest_measured() {
+        let (stats, _) = stats();
+        let (a, b) = (NamespaceId("a".into()), NamespaceId("b".into()));
+        assert_eq!(stats.flush_and_publish_estimate(&a), None);
+        let ms = Duration::from_millis;
+        let pass = |elapsed| FlushPass {
+            segments: 1,
+            documents: 1,
+            elapsed,
+        };
+        stats.flush_pass(&a, &pass(ms(40)));
+        stats.published(&a, ms(0), ms(500), ms(100), 1);
+        stats.published(&a, ms(0), ms(10), ms(10), 1);
+        stats.flush_pass(&b, &pass(ms(5)));
+        stats.published(&b, ms(0), ms(10), ms(5), 1);
+        // Its last flush plus its last publication: the slow 600 ms one is
+        // superseded by the 20 ms one after it.
+        assert_eq!(stats.flush_and_publish_estimate(&a), Some(ms(60)));
+        assert_eq!(stats.flush_and_publish_estimate(&b), Some(ms(20)));
+        let c = NamespaceId("c".into());
+        assert_eq!(stats.flush_and_publish_estimate(&c), Some(ms(60)));
+    }
+
+    #[test]
     fn every_series_is_exported_and_counts_land() {
         let (stats, registry) = stats();
         let ns = NamespaceId("a".into());
@@ -358,5 +457,38 @@ mod tests {
                 "kosha_publish_phase_seconds_count{{phase=\"{phase}\"}}"
             )));
         }
+    }
+
+    /// Every CAS attempt is timed by outcome, failed ones included; the
+    /// publish phases still count committed publications only.
+    #[test]
+    fn cas_attempts_are_timed_by_outcome() {
+        let mut registry = Registry::default();
+        let stats = IngestStats::new(WriteMetrics::register(&mut registry));
+        let conflict = Err(KoshaError::ManifestConflict {
+            namespace: NamespaceId("ns".into()),
+            expected: 1,
+            actual: Some(2),
+        });
+        assert_eq!(CasOutcome::of(&Ok(())), CasOutcome::Committed);
+        assert_eq!(CasOutcome::of(&conflict), CasOutcome::Conflict);
+        assert_eq!(
+            CasOutcome::of(&Err(KoshaError::ControlPlane("down".into()))),
+            CasOutcome::Error
+        );
+        stats.cas_attempt(CasOutcome::of(&conflict), Duration::from_secs(12));
+        stats.cas_attempt(CasOutcome::Fenced, Duration::from_millis(3));
+        let text = render(&registry);
+        assert!(
+            text.contains("kosha_manifest_cas_seconds_count{outcome=\"conflict\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("kosha_manifest_cas_seconds_sum{outcome=\"conflict\"} 12"),
+            "{text}"
+        );
+        assert!(text.contains("kosha_manifest_cas_seconds_count{outcome=\"fenced\"} 1"));
+        assert!(text.contains("kosha_manifest_cas_seconds_count{outcome=\"committed\"} 0"));
+        assert!(text.contains("kosha_publish_phase_seconds_count{phase=\"cas\"} 0"));
     }
 }

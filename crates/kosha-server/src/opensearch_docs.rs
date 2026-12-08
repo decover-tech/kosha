@@ -349,7 +349,7 @@ fn write_docs(
     create: bool,
     tenant: &str,
     state: &AppState,
-) -> Result<Vec<Option<&'static str>>, OsError> {
+) -> Result<Vec<Result<&'static str, OsError>>, OsError> {
     let skip_lookup = create || bulk_fast_index_enabled();
     let existing = if skip_lookup {
         HashMap::new()
@@ -398,16 +398,36 @@ fn write_docs(
         reference: None,
         not_exists: true,
     });
+    let os_error = |raw: &str| match native(raw) {
+        Err(e) => e,
+        Ok(_) => OsError {
+            status: 500,
+            kind: "internal_error",
+            reason: "indexing failed".into(),
+        },
+    };
     let response =
-        crate::index_documents_direct(ns, documents, condition, false, all_generated, state)
-            .map_err(|raw_err| match native(&raw_err) {
-                Err(e) => e,
-                Ok(_) => OsError {
-                    status: 500,
-                    kind: "internal_error",
-                    reason: "indexing failed".into(),
-                },
-            })?;
+        match crate::index_documents(ns, documents, condition, false, all_generated, state) {
+            Ok(response) => response,
+            // A sharded write that failed on some shard: each document's own
+            // shard answers for it, as OpenSearch answers each item.
+            Err(error) => {
+                let ids: Vec<&str> = docs.iter().map(|(id, _, _)| id.as_str()).collect();
+                let (outcomes, failures) =
+                    error.per_document(&ids).map_err(|raw| os_error(&raw))?;
+                let failures: Vec<OsError> = failures.iter().map(|raw| os_error(raw)).collect();
+                return Ok(ids
+                    .iter()
+                    .zip(outcomes)
+                    .map(|(id, outcome)| match outcome {
+                        Err(shard) => Err(failures[shard].clone()),
+                        Ok(Some(item)) if item.status == "skipped" => Err(conflict(id)),
+                        Ok(_) if existing.contains_key(*id) => Ok("updated"),
+                        Ok(_) => Ok("created"),
+                    })
+                    .collect());
+            }
+        };
     let skipped: HashSet<&str> = response
         .results
         .as_deref()
@@ -419,9 +439,9 @@ fn write_docs(
     Ok(docs
         .iter()
         .map(|(id, _, _)| match id.as_str() {
-            id if skipped.contains(id) => None,
-            id if existing.contains_key(id) => Some("updated"),
-            _ => Some("created"),
+            id if skipped.contains(id) => Err(conflict(id)),
+            id if existing.contains_key(id) => Ok("updated"),
+            _ => Ok("created"),
         })
         .collect())
 }
@@ -444,9 +464,7 @@ pub(crate) fn index_doc(
         tenant,
         state,
     )?;
-    let Some(result) = written[0] else {
-        return Err(conflict(&id));
-    };
+    let result = written.into_iter().next().ok_or_else(|| conflict(&id))??;
     if wants_refresh(params) {
         flush(index, tenant, state)?;
     }
@@ -787,78 +805,31 @@ fn parse_bulk(default_index: &str, body: &[u8]) -> Result<Vec<Action>, OsError> 
     let text = std::str::from_utf8(body).map_err(|_| bad_request("_bulk body is not UTF-8"))?;
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
     let mut actions = Vec::new();
+    // Log shippers repeat the exact same id-less action line (`{"index":{}}` or
+    // `{"index":{"_index":"..."}}`) for every doc in a batch; cache the last
+    // validated id-less header line so we don't re-parse 5,000 identical JSON maps.
+    let mut last_idless_header: Option<(&str, &'static str, String)> = None;
     while let Some(line) = lines.next() {
-        let header = body_json(line.as_bytes())?;
-        let (op, meta) = match header.iter().next() {
-            Some((op, Value::Object(meta))) if header.len() == 1 => (op.as_str(), meta),
-            _ => {
-                return Err(bad_request(format!(
-                    "Malformed action/metadata line [{}], expected one of [index, create, update, delete]",
-                    actions.len() + 1
-                )))
-            }
-        };
-        let op = match op {
-            "index" => "index",
-            "create" => "create",
-            "update" => "update",
-            "delete" => "delete",
-            other => {
-                return Err(bad_request(format!(
-                    "Malformed action/metadata line [{}], expected one of [index, create, update, delete] but found [{other}]",
-                    actions.len() + 1
-                )))
-            }
-        };
-        // Tolerate benign log-shipper metadata keys (`_type: "_doc"`,
-        // `require_alias`, `op_type`, `version`, `version_type`, `_routing`,
-        // `dynamic_templates`) emitted by Fluent Bit, Vector and Logstash (#705).
-        // Still reject unsupported mutating options like `pipeline`.
-        if let Some(key) = meta.keys().find(|k| {
-            !matches!(
-                k.as_str(),
-                "_index"
-                    | "_id"
-                    | "_type"
-                    | "_routing"
-                    | "routing"
-                    | "retry_on_conflict"
-                    | "require_alias"
-                    | "op_type"
-                    | "version"
-                    | "version_type"
-                    | "dynamic_templates"
-            )
-        }) {
-            return Err(bad_request(format!(
-                "unsupported by Kosha: [{key}] in a bulk {op} action; nothing was written"
-            )));
-        }
-        let op = if op == "index"
-            && meta
-                .get("op_type")
-                .and_then(Value::as_str)
-                .is_some_and(|v| v == "create")
-        {
-            "create"
-        } else {
-            op
-        };
-        let index = meta
-            .get("_index")
-            .and_then(Value::as_str)
-            .unwrap_or(default_index)
-            .to_string();
-        let id = match meta.get("_id") {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Number(n)) => n.to_string(),
-            _ => String::new(),
-        };
-        if id.is_empty() && matches!(op, "update" | "delete") {
-            return Err(bad_request(format!(
-                "Validation Failed: 1: id is missing for {op};"
-            )));
-        }
+        let (op, index, id) =
+            if let Some((prev_line, prev_op, prev_index)) = last_idless_header.as_ref() {
+                if *prev_line == line {
+                    (*prev_op, prev_index.clone(), String::new())
+                } else {
+                    parse_bulk_header(
+                        line,
+                        default_index,
+                        actions.len() + 1,
+                        &mut last_idless_header,
+                    )?
+                }
+            } else {
+                parse_bulk_header(
+                    line,
+                    default_index,
+                    actions.len() + 1,
+                    &mut last_idless_header,
+                )?
+            };
         let source = if op == "delete" {
             Map::new()
         } else {
@@ -880,6 +851,87 @@ fn parse_bulk(default_index: &str, body: &[u8]) -> Result<Vec<Action>, OsError> 
     Ok(actions)
 }
 
+fn parse_bulk_header<'a>(
+    line: &'a str,
+    default_index: &str,
+    action_num: usize,
+    last_idless_header: &mut Option<(&'a str, &'static str, String)>,
+) -> Result<(&'static str, String, String), OsError> {
+    let header = body_json(line.as_bytes())?;
+    let (op, meta) = match header.iter().next() {
+        Some((op, Value::Object(meta))) if header.len() == 1 => (op.as_str(), meta),
+        _ => {
+            return Err(bad_request(format!(
+                "Malformed action/metadata line [{action_num}], expected one of [index, create, update, delete]",
+            )))
+        }
+    };
+    let op = match op {
+        "index" => "index",
+        "create" => "create",
+        "update" => "update",
+        "delete" => "delete",
+        other => {
+            return Err(bad_request(format!(
+                "Malformed action/metadata line [{action_num}], expected one of [index, create, update, delete] but found [{other}]",
+            )))
+        }
+    };
+    // Tolerate benign log-shipper metadata keys (`_type: "_doc"`,
+    // `require_alias`, `op_type`, `version`, `version_type`, `_routing`,
+    // `dynamic_templates`) emitted by Fluent Bit, Vector and Logstash (#705).
+    // Still reject unsupported mutating options like `pipeline`.
+    if let Some(key) = meta.keys().find(|k| {
+        !matches!(
+            k.as_str(),
+            "_index"
+                | "_id"
+                | "_type"
+                | "_routing"
+                | "routing"
+                | "retry_on_conflict"
+                | "require_alias"
+                | "op_type"
+                | "version"
+                | "version_type"
+                | "dynamic_templates"
+        )
+    }) {
+        return Err(bad_request(format!(
+            "unsupported by Kosha: [{key}] in a bulk {op} action; nothing was written"
+        )));
+    }
+    let op = if op == "index"
+        && meta
+            .get("op_type")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v == "create")
+    {
+        "create"
+    } else {
+        op
+    };
+    let index = meta
+        .get("_index")
+        .and_then(Value::as_str)
+        .unwrap_or(default_index)
+        .to_string();
+    let id = match meta.get("_id") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    if id.is_empty() && matches!(op, "update" | "delete") {
+        return Err(bad_request(format!(
+            "Validation Failed: 1: id is missing for {op};"
+        )));
+    }
+    if id.is_empty() {
+        *last_idless_header = Some((line, op, index.clone()));
+    }
+    Ok((op, index, id))
+}
+
 fn bulk_item(op: &str, status: u16, body: Value) -> Value {
     let mut body = body;
     body["status"] = json!(status);
@@ -894,30 +946,98 @@ fn bulk_error(op: &str, index: &str, id: &str, e: &OsError) -> Value {
     )
 }
 
+fn write_json_str(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20) {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    } else {
+        out.push_str(&serde_json::to_string(s).expect("string JSON encoding"));
+    }
+}
+
+fn push_bulk_success(
+    out: &mut String,
+    first: &mut bool,
+    op: &str,
+    index: &str,
+    id: &str,
+    result: &str,
+    status: u16,
+) {
+    use std::fmt::Write as _;
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    out.push_str("{\"");
+    out.push_str(op);
+    out.push_str("\":{\"_index\":");
+    write_json_str(out, index);
+    out.push_str(",\"_id\":");
+    write_json_str(out, id);
+    let _ = write!(
+        out,
+        ",\"_version\":1,\"result\":\"{result}\",\"_shards\":{{\"total\":1,\"successful\":1,\"failed\":0}},\"_seq_no\":0,\"_primary_term\":1,\"status\":{status}}}}}"
+    );
+}
+
+fn push_bulk_error(
+    out: &mut String,
+    first: &mut bool,
+    op: &str,
+    index: &str,
+    id: &str,
+    e: &OsError,
+) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    out.push_str(&bulk_error(op, index, id, e).to_string());
+}
+
 /// `_bulk`: actions run in request order; consecutive `index` (or
-/// `create`) actions on one index are written together, all or nothing.
-pub(crate) fn bulk(
+/// `create`) actions on one index are written together, all or nothing,
+/// except on a sharded index, where each item's status is its own
+/// shard's: a run that failed on one shard reports the items the other
+/// shards applied as written (200/201), as OpenSearch does.
+/// Serializes the response directly into a JSON buffer to avoid allocating
+/// three `serde_json::Map`s per item on large bulk batches.
+pub(crate) fn bulk_raw(
     default_index: &str,
     body: &[u8],
     params: &Map<String, Value>,
     tenant: &str,
     state: &AppState,
-) -> Done {
+) -> Result<(u16, String), OsError> {
+    use base64::Engine;
     let started = std::time::Instant::now();
     let mut actions = parse_bulk(default_index, body)?;
-    for a in &mut actions {
-        if a.id.is_empty() {
-            a.id = new_id();
-            a.generated_id = true;
+    let missing_ids = actions.iter().filter(|a| a.id.is_empty()).count();
+    if missing_ids > 0 {
+        // Fill all random bytes in one call rather than 5,000 separate CSPRNG fills.
+        let mut rand_buf = vec![0u8; missing_ids * 15];
+        aws_lc_rs::rand::fill(&mut rand_buf).expect("system randomness");
+        let mut chunks = rand_buf.as_chunks::<15>().0.iter();
+        for a in &mut actions {
+            if a.id.is_empty() {
+                a.id = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(chunks.next().expect("random chunk"));
+                a.generated_id = true;
+            }
         }
     }
-    let mut items: Vec<Value> = Vec::with_capacity(actions.len());
+    let mut items_json = String::with_capacity(actions.len() * 192);
+    let mut first_item = true;
+    let mut has_errors = false;
     let mut touched: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < actions.len() {
         let a = &actions[i];
         if let Err(e) = check_index(&a.index, tenant, state) {
-            items.push(bulk_error(a.op, &a.index, &a.id, &e));
+            push_bulk_error(&mut items_json, &mut first_item, a.op, &a.index, &a.id, &e);
+            has_errors = true;
             i += 1;
             continue;
         }
@@ -940,36 +1060,100 @@ pub(crate) fn bulk(
                 match write_docs(&a.index, &batch, a.op == "create", tenant, state) {
                     Ok(written) => {
                         for ((id, _, _), result) in batch.iter().zip(written) {
-                            items.push(match result {
-                                Some(r) => {
-                                    bulk_item(a.op, status_of(r), write_result(&a.index, id, r))
+                            match result {
+                                Ok(r) => push_bulk_success(
+                                    &mut items_json,
+                                    &mut first_item,
+                                    a.op,
+                                    &a.index,
+                                    id,
+                                    r,
+                                    status_of(r),
+                                ),
+                                Err(e) => {
+                                    push_bulk_error(
+                                        &mut items_json,
+                                        &mut first_item,
+                                        a.op,
+                                        &a.index,
+                                        id,
+                                        &e,
+                                    );
+                                    has_errors = true;
                                 }
-                                None => bulk_error(a.op, &a.index, id, &conflict(id)),
-                            });
+                            }
                         }
                     }
                     Err(e) => {
                         for (id, _, _) in &batch {
-                            items.push(bulk_error(a.op, &a.index, id, &e));
+                            push_bulk_error(
+                                &mut items_json,
+                                &mut first_item,
+                                a.op,
+                                &a.index,
+                                id,
+                                &e,
+                            );
                         }
+                        has_errors = true;
                     }
                 }
                 i += run;
                 continue;
             }
-            "update" => items.push(
-                match update_one(&a.index, &a.id, a.source.clone(), tenant, state) {
-                    Ok((status, result)) => {
-                        bulk_item("update", status, write_result(&a.index, &a.id, result))
-                    }
-                    Err(e) => bulk_error("update", &a.index, &a.id, &e),
-                },
-            ),
-            _ => items.push(match delete_one(&a.index, &a.id, tenant, state) {
-                Ok(true) => bulk_item("delete", 200, write_result(&a.index, &a.id, "deleted")),
-                Ok(false) => bulk_item("delete", 404, write_result(&a.index, &a.id, "not_found")),
-                Err(e) => bulk_error("delete", &a.index, &a.id, &e),
-            }),
+            "update" => match update_one(&a.index, &a.id, a.source.clone(), tenant, state) {
+                Ok((status, result)) => push_bulk_success(
+                    &mut items_json,
+                    &mut first_item,
+                    "update",
+                    &a.index,
+                    &a.id,
+                    result,
+                    status,
+                ),
+                Err(e) => {
+                    push_bulk_error(
+                        &mut items_json,
+                        &mut first_item,
+                        "update",
+                        &a.index,
+                        &a.id,
+                        &e,
+                    );
+                    has_errors = true;
+                }
+            },
+            _ => match delete_one(&a.index, &a.id, tenant, state) {
+                Ok(true) => push_bulk_success(
+                    &mut items_json,
+                    &mut first_item,
+                    "delete",
+                    &a.index,
+                    &a.id,
+                    "deleted",
+                    200,
+                ),
+                Ok(false) => push_bulk_success(
+                    &mut items_json,
+                    &mut first_item,
+                    "delete",
+                    &a.index,
+                    &a.id,
+                    "not_found",
+                    404,
+                ),
+                Err(e) => {
+                    push_bulk_error(
+                        &mut items_json,
+                        &mut first_item,
+                        "delete",
+                        &a.index,
+                        &a.id,
+                        &e,
+                    );
+                    has_errors = true;
+                }
+            },
         }
         i += 1;
     }
@@ -978,15 +1162,17 @@ pub(crate) fn bulk(
             flush(index, tenant, state)?;
         }
     }
-    let errors = items.iter().any(|item| {
-        item.as_object()
-            .and_then(|o| o.values().next())
-            .is_some_and(|v| v.get("error").is_some())
-    });
-    Ok((
-        200,
-        json!({"took": started.elapsed().as_millis() as u64, "errors": errors, "items": items}),
-    ))
+    let mut resp = String::with_capacity(items_json.len() + 48);
+    let _ = std::fmt::Write::write_fmt(
+        &mut resp,
+        format_args!(
+            r#"{{"took":{},"errors":{},"items":[{}]}}"#,
+            started.elapsed().as_millis() as u64,
+            has_errors,
+            items_json
+        ),
+    );
+    Ok((200, resp))
 }
 
 #[cfg(test)]

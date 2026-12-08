@@ -594,10 +594,11 @@ jobs:
             # http_logs (#701): disable boot usage warming so cold restarts stay
             # strictly cold from S3, use columnar filter index (v2), sized posting
             # shards, zstd dictionary-compressed doc_store (level 1, 16 KiB dict),
-            # 16 pipelined flush/publish workers across 8 shards, backlog factor 4,
-            # and upload concurrency 32 on 32 vCPU.
+            # 8 striped append-only local WAL files (one per shard), 16 pipelined
+            # flush/publish workers across 8 shards, backlog factor 4, and upload
+            # concurrency 32 on 32 vCPU.
             if [ "${{ inputs.suite }}" = http_logs ]; then
-              WARMUP_ARGS="$WARMUP_ARGS -e KOSHA_WARMUP_USAGE=off -e KOSHA_FILTERS_WRITE_VERSION=2 -e KOSHA_POSTING_SHARD_LAYOUT=sized -e KOSHA_DOC_STORE_COMPRESSION=zstd -e KOSHA_DOC_STORE_ZSTD_LEVEL=1 -e KOSHA_DOC_STORE_ZSTD_DICT_BYTES=16384 -e KOSHA_FLUSH_WORKERS=16 -e KOSHA_MAX_CONCURRENT_FLUSH_WRITERS=4 -e KOSHA_FLUSH_BACKLOG_FACTOR=4 -e KOSHA_UPLOAD_CONCURRENCY=32"
+              WARMUP_ARGS="$WARMUP_ARGS -e KOSHA_WARMUP_USAGE=off -e KOSHA_FILTERS_WRITE_VERSION=2 -e KOSHA_POSTING_SHARD_LAYOUT=sized -e KOSHA_DOC_STORE_COMPRESSION=zstd -e KOSHA_DOC_STORE_ZSTD_LEVEL=1 -e KOSHA_DOC_STORE_ZSTD_DICT_BYTES=16384 -e KOSHA_WAL_STRIPES=8 -e KOSHA_FLUSH_WORKERS=16 -e KOSHA_MAX_CONCURRENT_FLUSH_WRITERS=4 -e KOSHA_FLUSH_BACKLOG_FACTOR=4 -e KOSHA_UPLOAD_CONCURRENCY=32"
             fi
             echo "warm gate: ${{ env.WARM_GATE }} (container args: ${WARMUP_ARGS:-none})"
             # Research #389 disk-cache knobs. Defaults add nothing, so the
