@@ -257,6 +257,7 @@ fn apply_update_target(
     scripted_upsert: bool,
     doc_as_upsert: bool,
     params: &Value,
+    entered: Option<crate::delete_gate::Entered>,
 ) -> Result<Vec<(usize, UpdateItem)>, String> {
     let invalid = |msg: String| api_error(ErrorCode::InvalidArgument, &msg);
     let script = match script_source {
@@ -390,6 +391,7 @@ fn apply_update_target(
             skip_backpressure: false,
             replay_safe: script.is_none(),
             append_only: false,
+            entered,
         };
         let n = crate::write_into_target(state, root, target, documents, false, mode)?;
         state.metrics.record_indexed(n as u64);
@@ -449,7 +451,8 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
     }
     // The root's delete gate (`delete_gate`), held across the routing (the
     // shard count is read below), the reads and the fan-out: an update
-    // routed before a DELETE cannot land after it.
+    // routed before a DELETE cannot land after it. Its per-shard writes
+    // carry the token, so a refusal means nothing was applied.
     let _gate = match state.enter_write(&ns) {
         Ok(gate) => gate,
         Err(response) => return response,
@@ -475,6 +478,7 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                 request.scripted_upsert,
                 request.doc_as_upsert,
                 &params,
+                Some(_gate.token()),
             ),
             Some(shards) => {
                 // Sharding v2 (P1-2): group ids by shard, acquire each shard's
@@ -502,6 +506,7 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                         request.scripted_upsert,
                         request.doc_as_upsert,
                         &params,
+                        Some(_gate.token()),
                     )
                 });
                 let mut combined = Vec::with_capacity(request.ids.len());

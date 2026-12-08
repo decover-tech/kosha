@@ -94,8 +94,13 @@ delete started and is deleted with the namespace, or was refused, or
 started after the delete answered and lands in a new, empty incarnation
 holding only what is written from then on. A new incarnation of a sharded
 namespace is unsharded until it is sharded again. A refused write was not
-applied; retrying it after the delete is safe. Refused writes are held in
-no queue: the 503 is immediate, whatever the size of the request.
+applied, not even in part: the per-shard writes of a sharded write that
+got in pass the gate under that write's entry, so the gate refuses a write
+whole or lets it in whole, whether the delete then goes through or ends
+`409`, `404` or `503` (a delete that does not go through leaves the writes
+that got in before it). Retrying a refused write after the delete answered
+is safe. Refused writes are held in no queue: the 503 is immediate,
+whatever the size of the request.
 
 A delete removes every shard of the namespace the control store or the
 writer holds (`{ns}/_shard-NNNN`), whether or not the namespace's manifest

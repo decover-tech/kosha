@@ -10,7 +10,7 @@
 //! The gate is keyed by the *root* namespace (a shard `{root}/_shard-NNNN`
 //! and the split/reshard namespaces under a root share the root's entry):
 //!
-//! - every write takes it shared ([`DeleteGate::enter_write`]) before it
+//! - every write takes it shared ([`DeleteGate::enter_within`]) before it
 //!   touches the namespace and holds it until it answers;
 //! - a namespace, branch or tenant delete takes it exclusive
 //!   ([`DeleteGate::begin_delete`]) before it drops anything, waits for the
@@ -18,7 +18,9 @@
 //!   erased and the deletion record written.
 //!
 //! A write that meets a delete is refused at once (503 + `Retry-After`,
-//! reason `namespace_deleting`); it never waits, so no request body is held
+//! reason `namespace_deleting`), before it applied anything; the parts of
+//! a write that already got in (a sharded write's per-shard writes) carry
+//! its [`Entered`] token and are not refused. It never waits, so no request body is held
 //! in memory for the length of a delete. A write therefore applies either
 //! wholly before the delete (and is deleted with the namespace) or after it
 //! finished (a new, empty incarnation).
@@ -87,6 +89,35 @@ pub(crate) struct WriteGuard<'a> {
     root: NamespaceId,
 }
 
+/// Proof, passed down a write's call chain (in `WriteMode`, which crosses
+/// the shard fan-out's threads), that the caller holds a [`WriteGuard`] on
+/// a root. A nested entry to the same root with it is let in even when a
+/// delete is waiting: that delete cannot start before the caller's guard
+/// drops, so refusing the nested entry would protect nothing and would
+/// leave the shards that entered earlier applied under a 503. With it, a
+/// write that got in applies wholly, and a refusal means nothing applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Entered {
+    root_hash: u64,
+}
+
+fn root_hash(root: &NamespaceId) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl WriteGuard<'_> {
+    /// The token nested writes under this guard pass to
+    /// [`DeleteGate::enter_within`].
+    pub(crate) fn token(&self) -> Entered {
+        Entered {
+            root_hash: root_hash(&self.root),
+        }
+    }
+}
+
 /// A delete holding the gate exclusively; releases on drop.
 #[must_use = "the delete is only exclusive while the guard is held"]
 pub(crate) struct DeleteGuard<'a> {
@@ -100,11 +131,26 @@ impl DeleteGate {
     }
 
     /// Let a write to `ns` in, unless a delete of its root is running.
+    /// (The server enters through [`Self::enter_within`].)
+    #[cfg(test)]
     pub(crate) fn enter_write(&self, ns: &NamespaceId) -> Result<WriteGuard<'_>, Deleting> {
+        self.enter_within(ns, None)
+    }
+
+    /// [`Self::enter_write`] for a write nested in one that holds `entered`
+    /// (see [`Entered`]): let in even while a delete waits, when `entered`
+    /// is for `ns`'s root and a write still holds that root. Otherwise
+    /// (no token, another root's, or a stale one) the plain check.
+    pub(crate) fn enter_within(
+        &self,
+        ns: &NamespaceId,
+        entered: Option<Entered>,
+    ) -> Result<WriteGuard<'_>, Deleting> {
         let root = gate_key(ns);
         let mut entries = self.lock();
         let entry = entries.entry(root.clone()).or_default();
-        if entry.deleting {
+        let nested = entered.is_some_and(|t| t.root_hash == root_hash(&root)) && entry.writers > 0;
+        if entry.deleting && !nested {
             return Err(Deleting { root });
         }
         entry.writers += 1;
@@ -242,6 +288,42 @@ mod tests {
         assert_eq!(gate.len(), 0);
         drop(gate.enter_write(&ns("t/a")).unwrap());
         assert_eq!(gate.len(), 0);
+    }
+
+    #[test]
+    fn a_nested_write_is_let_in_while_a_delete_waits_for_its_caller() {
+        let gate = Arc::new(DeleteGate::default());
+        let outer = gate.enter_write(&ns("t/a")).unwrap();
+        let token = outer.token();
+        let other = gate.enter_write(&ns("t/b")).unwrap().token();
+        let deleting = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || drop(gate.begin_delete(&ns("t/a"))))
+        };
+        let closing = Instant::now();
+        while !gate.deleting(&ns("t/a")) {
+            assert!(
+                closing.elapsed() < Duration::from_secs(5),
+                "the delete did not wait for the caller"
+            );
+            std::thread::yield_now();
+        }
+        // The caller's shard writes get in; anything else is refused.
+        let inner = gate
+            .enter_within(&ns("t/a/_shard-0001"), Some(token))
+            .unwrap();
+        assert!(gate.enter_write(&ns("t/a/_shard-0000")).is_err());
+        assert!(gate
+            .enter_within(&ns("t/a/_shard-0000"), Some(other))
+            .is_err());
+        drop(inner);
+        assert!(!deleting.is_finished(), "the delete went on under a write");
+        drop(outer);
+        deleting.join().unwrap();
+        // A token whose guard is gone lets nothing past a delete.
+        let d = gate.begin_delete(&ns("t/a"));
+        assert!(gate.enter_within(&ns("t/a"), Some(token)).is_err());
+        drop(d);
     }
 
     #[test]

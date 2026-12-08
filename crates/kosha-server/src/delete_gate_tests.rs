@@ -626,14 +626,10 @@ fn a_stalled_sharded_write_goes_with_the_delete(
             "the DELETE finished while a write routed before it was stalled"
         );
         drop(held);
-        // Its shard writes re-enter the gate, which the waiting DELETE has
-        // closed to new entries: refused, or applied and then deleted.
+        // Its shard writes pass under its entry token: it got in, so it
+        // applies wholly, and goes with the namespace.
         let written = written_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert!(
-            status(&written) == 200
-                || (status(&written) == 503 && written.contains("namespace_deleting")),
-            "{written}"
-        );
+        assert_eq!(status(&written), 200, "{written}");
         let deleted = deleted_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(status(&deleted), 200, "{deleted}");
     });
@@ -718,6 +714,11 @@ fn schema_and_internal_shard_writes_are_refused_mid_delete() {
         "POST /v1/namespaces/docs/schema",
         serde_json::json!({ "read_only": true }),
     );
+    assert_eq!(status(&r), 503, "{r}");
+    assert!(r.contains("namespace_deleting"), "{r}");
+
+    // Delete-by-query is refused at its entry, before it reads its body.
+    let r = call(&a, "POST /v1/namespaces/docs/delete", serde_json::json!({}));
     assert_eq!(status(&r), 503, "{r}");
     assert!(r.contains("namespace_deleting"), "{r}");
 
@@ -892,4 +893,134 @@ fn a_branch_delete_removes_orphan_shard_rows() {
     assert_eq!(status(&r), 200, "{r}");
     assert_eq!(shard_rows(&shared), Vec::<NamespaceId>::new(), "{r}");
     assert!(!r.contains("re-created"), "{r}");
+}
+
+/// Live documents of the root's shards whose id starts with `prefix`.
+fn shard_ids_with(a: &AppState, prefix: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for shard in kosha_core::sharding::shard_namespaces(&ns(), 2) {
+        if let Some(m) = a.indexer.manifest_cloned(&shard) {
+            found.extend(
+                ids_in(a, &shard, &m)
+                    .into_iter()
+                    .filter(|i| i.starts_with(prefix)),
+            );
+        }
+    }
+    found.sort();
+    found
+}
+
+/// A sharded write that one shard applied before a DELETE closed the gate,
+/// and whose other shard reaches the gate after it (stalled on that shard's
+/// conditional-write mutex), then a DELETE that does not go through (409:
+/// the namespace has a branch). The write is applied wholly (its shard
+/// writes re-enter under its entry token), or refused with nothing applied:
+/// never a 503 that left part of it (review #936 R2-B1).
+fn a_sharded_write_is_all_or_nothing_around_a_failed_delete(
+    route: &'static str,
+    request: serde_json::Value,
+    prefix: &str,
+    expect: &dyn Fn(&[String]) -> bool,
+) {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (a, _) = state(&shared, role::Role::Ingest, true);
+    let r = call(
+        &a,
+        "POST /v1/namespaces/docs/shards",
+        serde_json::json!({ "shards": 2 }),
+    );
+    assert_eq!(status(&r), 200, "{r}");
+    assert_eq!(status(&write(&a, &refs(&ids("seed", 16)))), 200);
+    assert_eq!(status(&flush(&a)), 200);
+    let before = shard_ids_with(&a, prefix);
+    let r = call(
+        &a,
+        "POST /v1/namespaces/docs/branch",
+        serde_json::json!({ "name": "br" }),
+    );
+    assert_eq!(status(&r), 200, "{r}");
+    let shards = kosha_core::sharding::shard_namespaces(&ns(), 2);
+    let stalled = conditional_write_mutex(&shards[1]);
+    let held = stalled.lock().unwrap();
+    let (written_tx, written_rx) = mpsc::channel::<String>();
+    let (deleted_tx, deleted_rx) = mpsc::channel::<String>();
+    let (written, deleted) = std::thread::scope(|s| {
+        let a = &a;
+        s.spawn(move || written_tx.send(call(a, route, request)).unwrap());
+        let entering = Instant::now();
+        while a.delete_gate.len() == 0 {
+            assert!(
+                entering.elapsed() < Duration::from_secs(5),
+                "write never entered"
+            );
+            std::thread::yield_now();
+        }
+        // Shard 0 applies meanwhile; shard 1 waits on its mutex.
+        std::thread::sleep(Duration::from_millis(300));
+        s.spawn(move || deleted_tx.send(delete(a)).unwrap());
+        let closing = Instant::now();
+        while !a.delete_gate.deleting(&ns()) {
+            assert!(closing.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        drop(held);
+        (
+            written_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
+            deleted_rx.recv_timeout(Duration::from_secs(30)).unwrap(),
+        )
+    });
+    assert_eq!(status(&deleted), 409, "{deleted}");
+    assert_eq!(status(&flush(&a)), 200);
+    let after = shard_ids_with(&a, prefix);
+    if status(&written) == 200 {
+        assert!(
+            expect(&after),
+            "a 200 write is not wholly applied: {after:?}"
+        );
+    } else {
+        assert!(
+            status(&written) == 503 && written.contains("namespace_deleting"),
+            "{written}"
+        );
+        assert_eq!(after, before, "a refused write left part of itself");
+    }
+    assert_eq!(a.delete_gate.len(), 0);
+}
+
+#[test]
+fn a_sharded_conditional_write_is_all_or_nothing_around_a_failed_delete() {
+    a_sharded_write_is_all_or_nothing_around_a_failed_delete(
+        "POST /v1/namespaces/docs/documents",
+        serde_json::json!({
+            "documents": documents_with(&ids("late", 16), serde_json::Value::Null),
+            "condition": {"not_exists": true},
+        }),
+        "late",
+        &|after| after.len() == 16,
+    );
+}
+
+#[test]
+fn a_sharded_replace_or_update_is_all_or_nothing_around_a_failed_delete() {
+    a_sharded_write_is_all_or_nothing_around_a_failed_delete(
+        "POST /v1/namespaces/docs/replace",
+        serde_json::json!({
+            "documents": documents_with(&ids("rep", 16), serde_json::Value::Null),
+            "condition": {"not_exists": true},
+        }),
+        "rep",
+        &|after| after.len() == 16,
+    );
+    // An upsert creating 16 new documents: all of them or none.
+    a_sharded_write_is_all_or_nothing_around_a_failed_delete(
+        "POST /v1/namespaces/docs/update",
+        serde_json::json!({
+            "ids": ids("upd", 16),
+            "doc": {"title": "u"},
+            "doc_as_upsert": true,
+        }),
+        "upd",
+        &|after| after.len() == 16,
+    );
 }
