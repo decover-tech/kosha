@@ -90,6 +90,12 @@ pub trait WalStore: Send + Sync + std::fmt::Debug {
     /// Delete files fully covered by published checkpoints. Missing files
     /// are not an error.
     fn delete(&self, first_lsns: &[u64]) -> Result<(), KoshaError>;
+    /// Whether [`Self::delete`] of a key removes that key's records. False
+    /// when keys share a physical file (append-only local files): the
+    /// records stay until every key of the file is deleted.
+    fn delete_removes_records(&self) -> bool {
+        true
+    }
     /// Keep only the first `complete_len` bytes (whole frames) of a final
     /// file that ends in a torn frame, preserving the original bytes out of
     /// the replay set, so later appends cannot turn the torn frame into a
@@ -184,6 +190,10 @@ impl LocalWalStore {
 }
 
 impl WalStore for LocalWalStore {
+    fn delete_removes_records(&self) -> bool {
+        self.roll_bytes == 0
+    }
+
     fn is_local_dir(&self, dir: &Path) -> bool {
         self.dir == dir
     }
@@ -1994,7 +2004,7 @@ impl WalWriter {
                 // `clear_through`); its records are then skipped like
                 // those of a shared file.
                 let anchored = state.anchor_key == Some(*file) && !state.window.is_empty();
-                if namespaces.len() == 1 && !anchored {
+                if namespaces.len() == 1 && !anchored && self.store.delete_removes_records() {
                     eligible.push(*file);
                 } else {
                     shared += 1;
