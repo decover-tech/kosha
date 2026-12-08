@@ -998,7 +998,7 @@ pub(crate) fn bulk_raw(
         // Fill all random bytes in one call rather than 5,000 separate CSPRNG fills.
         let mut rand_buf = vec![0u8; missing_ids * 15];
         aws_lc_rs::rand::fill(&mut rand_buf).expect("system randomness");
-        let mut chunks = rand_buf.chunks_exact(15);
+        let mut chunks = rand_buf.as_chunks::<15>().0.iter();
         for a in &mut actions {
             if a.id.is_empty() {
                 a.id = base64::engine::general_purpose::URL_SAFE_NO_PAD
