@@ -70,7 +70,7 @@ fn boot_reads_no_deletes_and_first_searches_share_one_snapshot_read() {
     let ns = NamespaceId("t/lazy".into());
     {
         let first = node(&s3, dir.clone(), &control);
-        first.ensure_writable(&ns).unwrap();
+        drop(first.ensure_writable(&ns).unwrap());
         index(&first, &ns, &["a", "b", "c"]);
         index(&first, &ns, &["d", "e"]);
         for id in ["b", "e"] {
@@ -147,7 +147,7 @@ fn a_first_write_loads_the_deletes_and_old_manifests_fall_back_to_bitmaps() {
     let ns = NamespaceId("t/lazy-write".into());
     {
         let first = node(&s3, dir.clone(), &control);
-        first.ensure_writable(&ns).unwrap();
+        drop(first.ensure_writable(&ns).unwrap());
         index(&first, &ns, &["a", "b", "c"]);
         let body = format!(
             r#"{{"namespace":"{}","filter":{{"term":{{"id":"b"}}}}}}"#,
@@ -171,7 +171,7 @@ fn a_first_write_loads_the_deletes_and_old_manifests_fall_back_to_bitmaps() {
     s3.gets.lock().unwrap().clear();
     let second = node(&s3, dir, &control);
     assert!(second.indexer.deletes_pending(&ns));
-    second.ensure_writable(&ns).unwrap();
+    drop(second.ensure_writable(&ns).unwrap());
     assert_eq!(deletion_reads(&s3), (0, 1), "the old manifest's one bitmap");
     assert_eq!(second.metrics.deletion_load_counts(), (0, 1, 1));
     index(&second, &ns, &["d"]);
@@ -192,7 +192,7 @@ fn a_corrupt_snapshot_falls_back_to_each_bitmap() {
     let ns = NamespaceId("t/lazy-corrupt".into());
     {
         let first = node(&s3, dir.clone(), &control);
-        first.ensure_writable(&ns).unwrap();
+        drop(first.ensure_writable(&ns).unwrap());
         index(&first, &ns, &["a", "b", "c"]);
         index(&first, &ns, &["d", "e"]);
         for id in ["b", "e"] {

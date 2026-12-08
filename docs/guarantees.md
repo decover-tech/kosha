@@ -79,38 +79,95 @@ fsync per 16 appends. They are not production numbers.
 
 ### Writes that race a namespace delete
 
-A delete wins over the writes it races, on a writer that holds the
-namespace's writer lease (#254). When a namespace (or its tenant) is
-deleted by another pod while this writer still holds acknowledged writes
-to it that it has not published, those writes are discarded, not
-published into a new incarnation. The writer drops its whole state of the
-deleted incarnation (write buffer, unpublished segments, WAL records,
-local segment files) and logs a WARN naming the namespace and how many
-acknowledged documents it discarded, at the first of:
+**On the pod that runs the delete** (in the reference deployment, the one
+ingest pod; query pods forward writes and deletes to it): a delete and the
+writes to that namespace do not overlap. From the moment
+`DELETE /v1/namespaces/{ns}` (or a branch or tenant delete) starts until it
+answers, every write that could create or change the namespace or one of
+its shards is refused at once with a retryable `503 unavailable`,
+`details.reason: "namespace_deleting"` and `Retry-After: 1`: documents
+(`/index`, `/documents`, `/replace`, `_bulk`, conditional and scripted
+updates, update- and delete-by-query), schema, metadata, shards, split,
+create, branch create and import. The delete first waits for the writes
+already in progress to answer. So each write either completed before the
+delete started and is deleted with the namespace, or was refused, or
+started after the delete answered and lands in a new, empty incarnation
+holding only what is written from then on. A new incarnation of a sharded
+namespace is unsharded until it is sharded again. A refused write was not
+applied, not even in part: the per-shard writes of a sharded write that
+got in pass the gate under that write's entry, so the gate refuses a write
+whole or lets it in whole, whether the delete then goes through or ends
+`409`, `404` or `503` (a delete that does not go through leaves the writes
+that got in before it). Retrying a refused write after the delete answered
+is safe. Refused writes are held in no queue: the 503 is immediate,
+whatever the size of the request.
+
+A delete removes every shard of the namespace the control store or the
+writer holds (`{ns}/_shard-NNNN`), whether or not the namespace's manifest
+lists it, so shard rows an earlier delete left behind go too. If the
+namespace exists again when the delete is about to erase its storage
+(another pod re-created it), the erase is skipped: the response says
+`"storage_reclaimed": false` and the deletion record stays pending with the
+reason, as a resume does; deleting the namespace again completes it.
+
+**When the delete runs on another pod** than the one holding the
+namespace's writer lease (#254), this pod does not see it until it next
+talks to the control store about the namespace. Writes this writer
+acknowledged and had not published are then discarded, not published into a
+new incarnation. The writer drops its whole state of the deleted
+incarnation (write buffer, unpublished segments, WAL records, local segment
+files) and logs a WARN naming the namespace and how many acknowledged
+documents it discarded, at the first of:
 
 - its next publication of the namespace, which finds no stored manifest;
 - its next write to the namespace after it has forgotten that the
-  namespace is registered, which then finds that the write re-created it.
-  The writer forgets this when it purges the deletion record
+  namespace is registered, which then finds that the write re-created it,
+  and finds its own copy older than the re-created rows. The copy a
+  writer's own delete left behind is never discarded this way. The writer
+  forgets the registration when it purges the deletion record
   (`KOSHA_DELETION_PURGE_INTERVAL_MS`); the purge itself drops nothing.
 
-Until then, writes to the namespace are still acknowledged, and they are
-discarded too. A write after the drop starts a new incarnation holding only
-what is written from then on.
+Until then, writes to the namespace on that pod are still acknowledged, and
+they are discarded too.
 
-This is a change from earlier releases for deployments with more than one
-writer pod: there, every write re-created the deleted namespace in the
-control store, so writes acknowledged after a delete on another pod (and,
-on that writer's next publication, writes acknowledged before it) were
-published into a new incarnation. In the reference deployment (one ingest
-pod; query pods forward writes and deletes to it) the window does not
-exist: the namespace's own writer handles the delete and drops its state
-in the delete request itself.
+The all-or-nothing refusal above also holds only on one pod. A sharded
+write (or delete-by-query) whose shards are owned by several pods
+(`KOSHA_WRITE_FORWARDING=on`) can have its local shards applied while a
+shard forwarded to a pod where a delete of the namespace runs is refused
+there. The write then answers `503` with `details.reason:
+"namespace_deleting"` and `details.outcome: "unknown"`: part of it may have
+been applied. It is retryable (`Retry-After: 1`) only when replaying it is
+harmless (a plain upsert, a delete-by-query); a scripted update or a
+`not_exists`/`lt` conditional write says `retryable: false`.
 
-Not covered: with `KOSHA_WAL_INDEXING=indexer`, an indexer pod registers a
-namespace before it indexes WAL records for it and does not check whether
-that registration re-created it, so WAL records written before a delete
-can re-create the namespace. That is unchanged from earlier releases.
+Not covered:
+
+- With `KOSHA_WAL_INDEXING=indexer`, an indexer pod registers a namespace
+  before it indexes WAL records for it and does not check whether that
+  registration re-created it, so WAL records written before a delete can
+  re-create the namespace. That is unchanged from earlier releases.
+- The offline tools (`kosha-server migrate`, `kosha-server
+  migrate-namespace`) write the control store directly and are not
+  serialized against a delete; do not run them against a namespace being
+  deleted.
+
+What the gate costs:
+
+- The delete waits, with no bound, for the writes already inside. A slow
+  write (a large batch that flushes inline, a namespace that must first be
+  hydrated from S3) holds the delete, and while it waits every new write to
+  the namespace gets the 503. The pod logs a WARN naming the namespace every
+  10 seconds of waiting. Deletes of one namespace take turns.
+- The gate closes before the delete checks that the namespace exists and has
+  no branches. A delete that ends `404` or `409` also refuses writes to that
+  name, and waits for the writes inside, for as long as those checks take
+  (they read every manifest in the control store). The checks run under the
+  branch lock, and a branch create holds the gate while it waits for that
+  lock, so the gate has to close first.
+
+A branch delete (`DELETE /v1/namespaces/{ns}/branch`) and a resumed
+deletion (namespace or branch) hold the same gate, remove the branch's shard
+rows by name the same way, and keep the storage of a name that exists again.
 
 ### Consistency
 

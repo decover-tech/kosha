@@ -257,6 +257,7 @@ fn apply_update_target(
     scripted_upsert: bool,
     doc_as_upsert: bool,
     params: &Value,
+    entered: Option<crate::delete_gate::Entered>,
 ) -> Result<Vec<(usize, UpdateItem)>, String> {
     let invalid = |msg: String| api_error(ErrorCode::InvalidArgument, &msg);
     let script = match script_source {
@@ -384,7 +385,7 @@ fn apply_update_target(
             .usage
             .as_ref()
             .map_or(0, |_| crate::usage::documents_vector_dimensions(&documents));
-        let mode = update_mode(script.is_some());
+        let mode = update_mode(script.is_some(), entered);
         let n = crate::write_into_target(state, root, target, documents, false, mode)?;
         state.metrics.record_indexed(n as u64);
         if let Some(meter) = state.usage.as_ref() {
@@ -441,6 +442,14 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
     if let Some(response) = crate::read_only_rejection(state, &ns) {
         return response;
     }
+    // The root's delete gate (`delete_gate`), held across the routing (the
+    // shard count is read below), the reads and the fan-out: an update
+    // routed before a DELETE cannot land after it. Its per-shard writes
+    // carry the token, so a refusal means nothing was applied.
+    let _gate = match state.enter_write(&ns) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
     let indexed_ids: Vec<(usize, DocumentId)> = request
         .ids
         .iter()
@@ -462,6 +471,7 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                 request.scripted_upsert,
                 request.doc_as_upsert,
                 &params,
+                Some(_gate.token()),
             ),
             Some(shards) => {
                 // Sharding v2 (P1-2): group ids by shard, acquire each shard's
@@ -497,9 +507,10 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                         request.scripted_upsert,
                         request.doc_as_upsert,
                         &params,
+                        Some(_gate.token()),
                     )
                 });
-                let mode = update_mode(script_source.is_some());
+                let mode = update_mode(script_source.is_some(), None);
                 let applied = |items: &Vec<(usize, UpdateItem)>| {
                     items
                         .iter()
@@ -530,11 +541,12 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
 
 /// The [`crate::WriteMode`] of an update: a script replayed after it took
 /// effect applies twice; merging the same `doc` again changes nothing.
-fn update_mode(scripted: bool) -> crate::WriteMode {
+fn update_mode(scripted: bool, entered: Option<crate::delete_gate::Entered>) -> crate::WriteMode {
     crate::WriteMode {
         skip_backpressure: false,
         replay_safe: !scripted,
         append_only: false,
+        entered,
     }
 }
 

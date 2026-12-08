@@ -23,6 +23,12 @@ struct LeasedStore {
     /// Every manifest a fenced CAS committed, in order.
     committed_log: Arc<Mutex<Vec<kosha_core::Manifest>>>,
     cas_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Runs once, at the start of the next `manifest_versions`: something
+    /// another process does while a delete lists the store.
+    on_versions: Arc<Mutex<Option<Hook>>>,
+    /// Runs once, inside the next `writer_lease_info` of that namespace
+    /// (a shard routed by a pod with write forwarding on).
+    on_lease_info: Arc<Mutex<Option<(NamespaceId, Hook)>>>,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -45,6 +51,8 @@ impl LeasedStore {
             on_cas: Default::default(),
             committed_log: Default::default(),
             cas_calls: Default::default(),
+            on_versions: Default::default(),
+            on_lease_info: Default::default(),
         }
     }
 }
@@ -95,8 +103,31 @@ impl ControlStore for LeasedStore {
     fn list_namespaces(&self) -> Vec<NamespaceId> {
         self.inner.lock().unwrap().list_namespaces().to_vec()
     }
+    fn manifest_versions(&self) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
+        if let Some(hook) = self.on_versions.lock().unwrap().take() {
+            hook();
+        }
+        self.inner.lock().unwrap().manifest_versions()
+    }
     fn namespace_count(&self) -> usize {
         self.inner.lock().unwrap().namespace_count()
+    }
+    fn writer_lease_info(
+        &self,
+        id: &NamespaceId,
+    ) -> Result<Option<kosha_core::WriterLeaseInfo>, KoshaError> {
+        let hook = {
+            let mut slot = self.on_lease_info.lock().unwrap();
+            match slot.as_ref() {
+                Some((ns, _)) if ns == id => slot.take().map(|(_, hook)| hook),
+                _ => None,
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        // As the trait's default: no lease row is reported.
+        Ok(None)
     }
     fn delete_namespace(
         &mut self,
@@ -5035,3 +5066,6 @@ fn a_delete_by_the_ingest_after_a_failed_indexer_commit_stays_deleted() {
         a.indexer.manifest_version(&ns())
     );
 }
+
+#[path = "delete_gate_tests.rs"]
+mod delete_gate_tests;

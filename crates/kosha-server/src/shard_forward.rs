@@ -624,11 +624,19 @@ pub(crate) fn handle_internal_shard_write(
             if let Some(response) = read_only_rejection(state, &root) {
                 return response;
             }
+            // Before the schema seed, which writes the shard's state: a
+            // shard of a root being deleted here is not touched
+            // (`delete_gate`). The write below re-enters under its token.
+            let _gate = match state.enter_write(&shard) {
+                Ok(gate) => gate,
+                Err(response) => return response,
+            };
             seed_shard_schema_from_root(state, &root, &shard);
             let mode = WriteMode {
                 skip_backpressure,
                 replay_safe,
                 append_only: false,
+                entered: Some(_gate.token()),
             };
             let run_local_write = |docs: Vec<Document>| -> Result<usize, WriteFailure> {
                 if replace {
@@ -711,7 +719,7 @@ pub(crate) fn handle_internal_shard_write(
             if let Some(response) = read_only_rejection(state, &root) {
                 return response;
             }
-            match delete_in(state, &shard, &root, &filter) {
+            match delete_in(state, &shard, &root, &filter, None) {
                 Ok((deleted, bytes)) => json_ok(&InternalShardResponse::Delete { deleted, bytes }),
                 Err(resp) => resp,
             }
@@ -1222,5 +1230,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&pod_a.data_dir);
         let _ = std::fs::remove_dir_all(&pod_b.data_dir);
         let _ = std::fs::remove_dir_all(&query.data_dir);
+    }
+
+    /// Cross-pod (review #936 R3-N1): a sharded write whose shard on this
+    /// pod applies and whose shard forwarded to a peer is refused there,
+    /// because a delete of the namespace runs on the peer. The answer keeps
+    /// the `namespace_deleting` reason but says the outcome is unknown, not
+    /// that nothing was applied; a plain upsert stays retryable, a
+    /// `not_exists` write does not.
+    #[test]
+    fn a_forwarded_shard_refused_by_a_delete_on_its_pod_says_outcome_unknown() {
+        let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+        let key = "test-internal-shard-key";
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_b = format!("http://{}", listener_b.local_addr().unwrap());
+        let pod_b = pod_state(&shared, key, role::Role::Ingest, Some(addr_b.clone()));
+        let pod_b_srv = Arc::clone(&pod_b);
+        std::thread::spawn(move || {
+            let config = http::Config::new(Duration::from_secs(30), auth::max_body_bytes());
+            serve_until(listener_b, pod_b_srv, config, std::future::pending()).unwrap();
+        });
+        let pod_a = pod_state(
+            &shared,
+            key,
+            role::Role::Ingest,
+            Some("http://127.0.0.1:1".into()),
+        );
+        let root = NamespaceId("acme/fwdel".into());
+        let shard0 = shard_namespace(&root, 0);
+        let shard1 = shard_namespace(&root, 1);
+        let (st, body) = call_v1(
+            &pod_a,
+            "POST /v1/namespaces/fwdel/shards",
+            serde_json::json!({"shards": 2}),
+        );
+        assert_eq!(st, 200, "{body}");
+        assert!(pod_a
+            .writer_leases
+            .token(&shard0, &pod_a.controller)
+            .unwrap()
+            .is_some());
+        assert!(pod_b
+            .writer_leases
+            .token(&shard1, &pod_b.controller)
+            .unwrap()
+            .is_some());
+        // A delete of the namespace holds pod B's gate.
+        let deleting = pod_b.delete_gate.begin_delete(&root);
+
+        for (condition, replay_safe) in [(None, true), (Some(true), false)] {
+            let id0 = doc_id_for_shard(0, 2, &format!("a{replay_safe}"));
+            let id1 = doc_id_for_shard(1, 2, &format!("b{replay_safe}"));
+            let mut request = serde_json::json!({
+                "documents": [
+                    {"id": id0, "fields": [{"name": "title", "field_type": "Text", "value": "a"}]},
+                    {"id": id1, "fields": [{"name": "title", "field_type": "Text", "value": "b"}]},
+                ]
+            });
+            if condition.is_some() {
+                request["condition"] = serde_json::json!({"not_exists": true});
+            }
+            let (st, body) = call_v1(&pod_a, "POST /v1/namespaces/fwdel/documents", request);
+            assert_eq!(st, 503, "{body}");
+            assert_eq!(body["details"]["reason"], "namespace_deleting", "{body}");
+            assert_eq!(body["details"]["outcome"], "unknown", "{body}");
+            assert_eq!(body["retryable"], replay_safe, "{body}");
+            let message = body["error"].as_str().unwrap_or_default();
+            assert!(!message.contains("none of this write"), "{body}");
+            // Why: shard 0's part was applied on pod A.
+            assert!(pod_a
+                .indexer
+                .existing_ids(&shard0, &[DocumentId(id0.clone())])
+                .unwrap()
+                .contains(&DocumentId(id0.clone())));
+        }
+        drop(deleting);
+        let _ = std::fs::remove_dir_all(&pod_a.data_dir);
+        let _ = std::fs::remove_dir_all(&pod_b.data_dir);
     }
 }

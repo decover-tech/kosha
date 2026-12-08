@@ -123,7 +123,7 @@ fn synced(state: &AppState) -> HashSet<upload_journal::Key> {
 fn a_restart_after_clean_publishes_probes_no_segment() {
     let node = Node::new();
     let first = node.open(SweepMode::Journal);
-    first.ensure_writable(&ns()).unwrap();
+    drop(first.ensure_writable(&ns()).unwrap());
     for round in 0..3 {
         flush(&first, round, 5);
         first.publish_namespace(&ns()).unwrap();
@@ -156,7 +156,7 @@ fn a_restart_after_clean_publishes_probes_no_segment() {
 fn a_missing_journal_falls_back_to_checking_every_segment() {
     let node = Node::new();
     let first = node.open(SweepMode::Journal);
-    first.ensure_writable(&ns()).unwrap();
+    drop(first.ensure_writable(&ns()).unwrap());
     for round in 0..2 {
         flush(&first, round, 4);
     }
@@ -185,7 +185,7 @@ fn a_missing_journal_falls_back_to_checking_every_segment() {
 fn an_unreadable_or_foreign_journal_is_not_trusted() {
     let node = Node::new();
     let first = node.open(SweepMode::Journal);
-    first.ensure_writable(&ns()).unwrap();
+    drop(first.ensure_writable(&ns()).unwrap());
     flush(&first, 0, 4);
     first.publish_namespace(&ns()).unwrap();
     let keys: HashSet<_> = committed(&node).into_iter().map(|(k, _)| k).collect();
@@ -216,7 +216,7 @@ fn an_unreadable_or_foreign_journal_is_not_trusted() {
 fn an_unconfirmed_segment_is_checked_and_reuploaded_at_boot() {
     let node = Node::new();
     let first = node.open(SweepMode::Journal);
-    first.ensure_writable(&ns()).unwrap();
+    drop(first.ensure_writable(&ns()).unwrap());
     for round in 0..3 {
         flush(&first, round, 5);
         first.publish_namespace(&ns()).unwrap();
@@ -263,7 +263,7 @@ fn an_unconfirmed_segment_is_checked_and_reuploaded_at_boot() {
 fn a_segment_whose_upload_never_confirmed_is_not_synced_after_a_restart() {
     let node = Node::new();
     let first = node.open(SweepMode::Journal);
-    first.ensure_writable(&ns()).unwrap();
+    drop(first.ensure_writable(&ns()).unwrap());
     flush(&first, 0, 5);
     first.publish_namespace(&ns()).unwrap();
     let published: HashSet<_> = committed(&node).into_iter().map(|(k, _)| k).collect();

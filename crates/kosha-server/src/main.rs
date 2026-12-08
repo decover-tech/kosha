@@ -71,6 +71,7 @@ mod console_net;
 mod console_oauth;
 mod console_saml;
 mod dashboard;
+mod delete_gate;
 mod deletion_purge;
 mod dict_spans;
 mod doc_read;
@@ -268,6 +269,9 @@ struct AppState {
     orgs: org_admin::OrgBackend,
     internal_service_key: Option<String>,
     publication_locks: Mutex<HashMap<NamespaceId, Arc<Mutex<()>>>>,
+    /// Writes against a namespace DELETE on this process
+    /// ([`delete_gate`]): writes take it shared, a delete exclusive.
+    delete_gate: delete_gate::DeleteGate,
     /// Serializes namespace branch creation and deletion (#208), so a
     /// deletion's reference set cannot miss a branch being created from
     /// the namespace it deletes.
@@ -1926,6 +1930,40 @@ fn write_publication_failure(context: &str, error: &KoshaError) -> WriteFailure 
     }
 }
 
+/// `response`, from the pod a shard write or delete was forwarded to, when
+/// that pod refused it because a delete of the namespace runs there
+/// (`namespace_deleting`). The delete gate covers one pod (`delete_gate`),
+/// so other shards of the same request may have been applied here: the
+/// answer must not say none was. It keeps the reason, says
+/// `details.outcome: "unknown"` (a write that may have taken effect), and
+/// is retryable only when replaying the request is harmless (`replay_safe`,
+/// [`WriteMode::replay_safe`]). Any other response is returned unchanged.
+fn forwarded_refusal(root: &NamespaceId, response: String, replay_safe: bool) -> String {
+    let deleting = response
+        .split_once("\r\n\r\n")
+        .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+        .is_some_and(|body| body["details"]["reason"] == "namespace_deleting");
+    if !deleting {
+        return response;
+    }
+    let error = ApiError::new(
+        ErrorCode::Unavailable,
+        format!(
+            "write refused by the pod that owns a shard of namespace '{}': a delete of the \
+             namespace runs there. Other shards of this write may have been applied (outcome \
+             unknown)",
+            namespace_deletion::short_name(root)
+        ),
+    )
+    .detail("reason", "namespace_deleting")
+    .detail("outcome", "unknown");
+    if replay_safe {
+        error.retry_after(Duration::from_secs(1)).into_raw()
+    } else {
+        error.not_retryable().into_raw()
+    }
+}
+
 /// One answer for a write fanned out over shards. A failure on one shard
 /// while another shard applied its part (or may have) leaves the write as
 /// a whole possibly applied, whatever the failing shard's own answer was
@@ -2026,6 +2064,11 @@ pub(crate) struct WriteMode {
     /// Caller guarantees every document id in this batch is globally fresh
     /// (e.g. auto-generated `_bulk` log ids, #703): skips `IdIndex` lookups.
     pub(crate) append_only: bool,
+    /// The entry point's delete-gate token: set by a handler that holds its
+    /// root's guard across a fan-out, so the per-shard writes under it are
+    /// not refused by a delete waiting for that handler
+    /// ([`delete_gate::Entered`]).
+    pub(crate) entered: Option<delete_gate::Entered>,
 }
 
 impl WriteMode {
@@ -2034,6 +2077,7 @@ impl WriteMode {
         skip_backpressure: false,
         replay_safe: true,
         append_only: false,
+        entered: None,
     };
 }
 
@@ -2079,6 +2123,7 @@ fn write_mode(
         replay_safe: !condition
             .is_some_and(|c| c.not_exists || c.op == Some(kosha_core::ConditionOp::Lt)),
         append_only: false,
+        entered: None,
     }
 }
 
@@ -3273,6 +3318,7 @@ impl AppState {
                 .ok()
                 .filter(|k| !k.is_empty()),
             publication_locks: Mutex::new(HashMap::new()),
+            delete_gate: delete_gate::DeleteGate::default(),
             branch_lock: Mutex::new(()),
             metrics,
             ingest_stats,
@@ -3917,10 +3963,27 @@ impl AppState {
         }
     }
 
-    /// Refuse a write to `ns` this writer does not own (#254): `Err` is a
-    /// ready-to-send 503 + `Retry-After`. Takes the lease when it is free,
-    /// so the first write to a namespace claims it.
-    fn ensure_writable(&self, ns: &NamespaceId) -> Result<(), String> {
+    /// Refuse a write to `ns` this writer does not own (#254), or one that
+    /// meets a delete of its namespace on this process ([`delete_gate`]):
+    /// `Err` is a ready-to-send 503 + `Retry-After`. Takes the lease when
+    /// it is free, so the first write to a namespace claims it.
+    ///
+    /// The guard keeps a delete of `ns` (or of its root) out until the
+    /// write answers: hold it to the end of the write.
+    fn ensure_writable(&self, ns: &NamespaceId) -> Result<delete_gate::WriteGuard<'_>, String> {
+        self.ensure_writable_within(ns, None)
+    }
+
+    /// [`Self::ensure_writable`] for a write nested in one holding
+    /// `entered` (its entry point's guard, [`delete_gate::Entered`]): not
+    /// refused by a delete waiting for that caller.
+    fn ensure_writable_within(
+        &self,
+        ns: &NamespaceId,
+        entered: Option<delete_gate::Entered>,
+    ) -> Result<delete_gate::WriteGuard<'_>, String> {
+        // Before the lease: a write refused here takes nothing.
+        let gate = self.enter_within(ns, entered)?;
         if let Err(error) = self.writer_token(ns) {
             return Err(self.write_refusal(&error));
         }
@@ -3932,7 +3995,40 @@ impl AppState {
             )
             .retry_after(Duration::from_secs(1))
             .into_raw()
-        })
+        })?;
+        Ok(gate)
+    }
+
+    /// Let a write that can create or change `ns` in past the delete gate
+    /// ([`delete_gate`]); `Err` is a ready-to-send 503 + `Retry-After`
+    /// while a delete of its root runs on this process. Hold the guard
+    /// until the write answers.
+    fn enter_write(&self, ns: &NamespaceId) -> Result<delete_gate::WriteGuard<'_>, String> {
+        self.enter_within(ns, None)
+    }
+
+    /// [`Self::enter_write`], let in under the caller's `entered` token.
+    fn enter_within(
+        &self,
+        ns: &NamespaceId,
+        entered: Option<delete_gate::Entered>,
+    ) -> Result<delete_gate::WriteGuard<'_>, String> {
+        self.delete_gate
+            .enter_within(ns, entered)
+            .map_err(|deleting| {
+                ApiError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "write refused: namespace '{}' is being deleted; none of this write was \
+                     applied. Retry once the delete answered (if it deleted the namespace, \
+                     the retry writes into a new, empty one)",
+                        namespace_deletion::short_name(&deleting.root)
+                    ),
+                )
+                .detail("reason", "namespace_deleting")
+                .retry_after(Duration::from_secs(1))
+                .into_raw()
+            })
     }
 
     fn control_store_write_refusal(&self, request_line: &str) -> Option<String> {
@@ -5423,6 +5519,46 @@ impl AppState {
                 "; local segment cleanup failed: {e}"
             )),
         );
+    }
+
+    /// A write's registration just created `ns`'s rows while this writer
+    /// holds a published copy of it: discard that copy if it is the
+    /// incarnation another process deleted, keep it if it is the new one.
+    /// Returns whether it discarded. The caller holds `ns`'s publication
+    /// lock.
+    ///
+    /// The versions tell them apart. A deleted incarnation's published
+    /// version is at most the version the store retired it at, and the
+    /// rows a registration creates start above that
+    /// ([`kosha_core::initial_manifest_version`]). The copy this writer's
+    /// own delete left (`delete_namespace_recorded` drops it at the next
+    /// incarnation's first version) starts at or above it: discarding that
+    /// one would drop writes acknowledged after the delete.
+    fn discard_if_deleted_elsewhere(&self, ns: &NamespaceId) -> bool {
+        let Some(held) = self.indexer.published_version(ns).filter(|&v| v > 0) else {
+            return false;
+        };
+        let stored = self.controller.lock().unwrap().manifest_version(ns);
+        let why = match stored {
+            Ok(Some(created)) if held >= created => return false,
+            Ok(Some(created)) => format!(
+                "a write re-created it at version {created}; this writer's copy, published at \
+                 version {held}, is the deleted incarnation"
+            ),
+            Ok(None) => format!(
+                "a write re-created it, and it is gone again; this writer's copy was published at \
+                 version {held}"
+            ),
+            // Unknown which copy this is: the delete wins, as it did before
+            // the versions were compared. Keeping a deleted incarnation
+            // would publish deleted documents into the new one.
+            Err(error) => format!(
+                "a write re-created it; the stored version could not be read ({error}), so this \
+                 writer's copy published at version {held} is treated as the deleted incarnation"
+            ),
+        };
+        self.discard_deleted_incarnation(ns, &why);
+        true
     }
 
     /// Register `ns` in the control store the first time this process
@@ -12863,6 +12999,11 @@ fn handle_create_namespace(body: &[u8], tenant: &str, state: &AppState) -> Strin
     if let Err(response) = check_namespace_quota(state, &id) {
         return response;
     }
+    // Refused while a delete of it runs here (`delete_gate`); held to the answer.
+    let _gate = match state.enter_write(&id) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
 
     let lock = state.publication_lock(&id);
     let guard = lock.lock().unwrap();
@@ -13176,8 +13317,15 @@ pub(crate) fn index_documents(
         return Err(api_error(ErrorCode::InvalidArgument, &e).into());
     }
     check_field_values(&documents)?;
+    // The root's delete gate (`delete_gate`), held across the routing (the
+    // shard count is read below), the vector-dims pin, any condition check
+    // and the fan-out: a write routed before a DELETE cannot land after it.
+    // Its per-shard writes carry the token (`mode.entered`), so once in,
+    // the write applies wholly; a refusal means none of it applied.
+    let _gate = state.enter_write(&ns)?;
 
     let mut mode = write_mode(disable_backpressure, condition.as_ref());
+    mode.entered = Some(_gate.token());
     if append_only && condition.is_none() {
         mode.append_only = true;
     }
@@ -13568,7 +13716,7 @@ pub(crate) fn write_into_target(
     if let shard_forward::ForwardOutcome::Forwarded(res) =
         shard_forward::try_forward_write(state, root, target, &documents, replace, mode)
     {
-        return res;
+        return res.map_err(|response| forwarded_refusal(root, response, mode.replay_safe));
     }
     let write = if replace {
         replace_into
@@ -13634,7 +13782,9 @@ fn write_to_shards(
         let result = match shard_forward::try_forward_write(state, ns, &shard, &docs, replace, mode)
         {
             shard_forward::ForwardOutcome::Forwarded(Ok(n)) => Ok(n),
-            shard_forward::ForwardOutcome::Forwarded(Err(resp)) => Err(WriteFailure::from(resp)),
+            shard_forward::ForwardOutcome::Forwarded(Err(resp)) => Err(WriteFailure::from(
+                forwarded_refusal(ns, resp, mode.replay_safe),
+            )),
             shard_forward::ForwardOutcome::Local => write(state, &shard, docs, mode),
         };
         (shard, result.map(ShardWrite::plain))
@@ -13908,7 +14058,10 @@ fn index_into_with(
     let write_metrics = state.ingest_stats.metrics();
     let ns = ns.clone();
     // Only the namespace's writer-lease holder accepts writes (#254).
-    state.ensure_writable(&ns)?;
+    // Held to the answer: a delete of the namespace waits for this write
+    // or refuses it, never runs through it (`delete_gate`); not refused
+    // under the entry point's token (`mode.entered`).
+    let _gate = state.ensure_writable_within(&ns, mode.entered)?;
     // Unindexed backlog at its cap (#255): refuse before buffering more.
     // Per written namespace, so a sharded namespace caps each shard.
     if let Some(response) = state
@@ -13928,10 +14081,11 @@ fn index_into_with(
     {
         let lock = state.publication_lock(&ns);
         let _guard = lock.lock().unwrap();
-        state.discard_deleted_incarnation(&ns, "a write re-created it");
-        // The discard forgot the registration with the rest; the rows this
-        // write created exist.
-        state.ensure_namespace_registered(&ns);
+        if state.discard_if_deleted_elsewhere(&ns) {
+            // The discard forgot the registration with the rest; the rows
+            // this write created exist.
+            state.ensure_namespace_registered(&ns);
+        }
     }
 
     // Upsert may rewrite immutable segments that hold prior versions of the
@@ -14313,7 +14467,8 @@ fn write_conditional_sharded(
                 condition,
             )
         {
-            let (count, item_results) = res?;
+            let (count, item_results) =
+                res.map_err(|response| forwarded_refusal(root, response, mode.replay_safe))?;
             let paired: Vec<(usize, kosha_core::WriteItemResult)> =
                 indices.into_iter().zip(item_results).collect();
             return Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((
@@ -14455,7 +14610,16 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     if let Err(e) = normalize_base64_vectors(&mut documents) {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
-    let mode = write_mode(request.disable_backpressure, request.condition.as_ref());
+    let mut mode = write_mode(request.disable_backpressure, request.condition.as_ref());
+    // The root's delete gate (`delete_gate`), held across the routing (the
+    // shard count is read below), the vector-dims pin, any condition check
+    // and the fan-out: a write routed before a DELETE cannot land after it.
+    // Its per-shard writes carry the token (`mode.entered`).
+    let _gate = match state.enter_write(&namespace) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
+    mode.entered = Some(_gate.token());
     if let (Some(ref condition), Some(shards)) =
         (&request.condition, state.indexer.shard_count(&namespace))
     {
@@ -14535,7 +14699,7 @@ fn replace_into(
     mode: WriteMode,
 ) -> Result<usize, WriteFailure> {
     let namespace = namespace.clone();
-    state.ensure_writable(&namespace)?;
+    let _gate = state.ensure_writable_within(&namespace, mode.entered)?;
     if let Some(response) = state
         .unindexed_backpressure(&namespace)
         .filter(|_| !mode.skip_backpressure)
@@ -14864,6 +15028,14 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
     if let Some(response) = read_only_rejection(state, &ns) {
         return response;
     }
+    // The root's delete gate (`delete_gate`), held across the routing (the
+    // shard count is read below) and the fan-out: a delete routed
+    // before a DELETE cannot land after it. The per-shard deletes carry
+    // its token, so once in, it applies on every shard.
+    let _gate = match state.enter_write(&ns) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
 
     // Extract filter from body — supports ES-style "query" field.
     let filter_val = body_val.get("filter").or_else(|| body_val.get("query"));
@@ -14881,7 +15053,7 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
     // applied (#348), so a later publish failure or another shard's error
     // cannot drop deletes that did happen.
     let deleted = match state.indexer.shard_count(&ns) {
-        None => delete_in(state, &ns, &ns, &filter),
+        None => delete_in(state, &ns, &ns, &filter, Some(_gate.token())),
         // A sharded namespace (#207, sharding v2 P1-1 / P2-3): delete across all
         // existing or peer-owned shards in parallel and sum counts.
         Some(shards) => {
@@ -14894,8 +15066,13 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
                 .collect();
             let results = fan_out_shards(active, |shard| {
                 match shard_forward::try_forward_delete(state, &ns, &shard, &filter) {
-                    shard_forward::ForwardOutcome::Forwarded(res) => res,
-                    shard_forward::ForwardOutcome::Local => delete_in(state, &shard, &ns, &filter),
+                    // A delete by filter is harmless to replay.
+                    shard_forward::ForwardOutcome::Forwarded(res) => {
+                        res.map_err(|response| forwarded_refusal(&ns, response, true))
+                    }
+                    shard_forward::ForwardOutcome::Local => {
+                        delete_in(state, &shard, &ns, &filter, Some(_gate.token()))
+                    }
                 }
             });
             // A delete by filter is replay-safe: a retry deletes what is
@@ -14925,13 +15102,17 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
 /// carries a ready-to-send error response. The deletes are metered under
 /// `metered_as` (the namespace the client named, the root of a shard) as
 /// soon as they are applied, before the publish, which can fail after.
+///
+/// `entered`: the token of the caller's delete-gate guard, if it holds one
+/// on `ns`'s root ([`delete_gate::Entered`]).
 fn delete_in(
     state: &AppState,
     ns: &NamespaceId,
     metered_as: &NamespaceId,
     filter: &kosha_core::FilterClause,
+    entered: Option<delete_gate::Entered>,
 ) -> Result<(usize, u64), String> {
-    state.ensure_writable(ns)?;
+    let _gate = state.ensure_writable_within(ns, entered)?;
     #[cfg(feature = "s3")]
     if let Some(manifest) = state.indexer.manifest_cloned(ns) {
         let time_field = manifest.effective_time_field();
@@ -16810,6 +16991,11 @@ fn handle_put_schema_with_ns(
     ) {
         return api_error(ErrorCode::InvalidArgument, &e);
     }
+    // Refused while a delete of it runs here (`delete_gate`); held to the answer.
+    let _gate = match state.enter_write(&ns) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
     let changed = match state.indexer.set_schema(&ns, schema.clone()) {
         Ok(changed) => changed,
         Err(KoshaError::InvalidQuery(message)) if schema_rules::is_reindex_refusal(&message) => {
@@ -16951,6 +17137,12 @@ fn handle_put_shards_with_ns(
             };
         }
     }
+    // The split and grow above take it themselves (`ensure_writable`).
+    // Refused while a delete of it runs here (`delete_gate`); held to the answer.
+    let _gate = match state.enter_write(&ns) {
+        Ok(gate) => gate,
+        Err(response) => return response,
+    };
     let changed = match state.indexer.set_shard_count(&ns, shards) {
         Ok(changed) => changed,
         Err(KoshaError::InvalidQuery(message)) => {
@@ -17060,6 +17252,11 @@ fn handle_put_metadata_with_ns(
     let pinning = match parse_pinning(&value) {
         Ok(pinning) => pinning,
         Err(e) => return api_error(ErrorCode::InvalidArgument, &e),
+    };
+    // Refused while a delete of it runs here (`delete_gate`); held to the answer.
+    let _gate = match state.enter_write(&ns) {
+        Ok(gate) => gate,
+        Err(response) => return response,
     };
     let Some(manifest) = state.indexer.manifest_shared(&ns) else {
         return namespace_not_found(&ns.0);
@@ -19709,6 +19906,12 @@ fn handle_import_namespace(body: &[u8], _tenant: &str, state: &AppState) -> Stri
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let ns = NamespaceId(ns_raw.to_string());
+        // Refused while a delete of it runs here (`delete_gate`): the import
+        // would re-create it inside the prefix the delete erases.
+        let _gate = match state.enter_write(&ns) {
+            Ok(gate) => gate,
+            Err(response) => return response,
+        };
 
         if !overwrite {
             let published = state.controller.lock().unwrap().manifest_cloned(&ns);
