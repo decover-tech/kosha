@@ -195,7 +195,9 @@ A document written while older ones are pending is published sooner.
 How far publication may fall behind is bounded by
 `KOSHA_MAX_PUBLICATION_LAG_MS` (default 30 s; see Limits): past it, writes to
 the namespace get a retryable 429 until it catches up, instead of being
-acknowledged while query pods fall further behind.
+acknowledged while query pods fall further behind. On a sharded namespace the
+bound is per shard, and a write is refused whole when any shard it touches is
+past it, so one lagging shard holds up every write that touches it.
 
 | Measurement | p50 | p99 | Result file |
 | --- | --- | --- | --- |
@@ -290,6 +292,16 @@ the term filter columns.
 Each pod sheds load rather than queueing without bound. Over these limits a
 request gets a retryable 503, 429 or 408 with `Retry-After`. The server did
 not apply it, so it is safe to retry.
+
+A write to a sharded namespace (index, replace, conditional write, update,
+`_update_by_query`, `_bulk`) is checked against the unindexed and publication
+backlog of every shard it touches before any shard applies its part, so its
+429 also means nothing was applied. The exception is a shard another ingest
+pod writes (`KOSHA_WRITE_FORWARDING=on`): that pod checks it when its part
+arrives, after the other shards may have applied theirs. A 429 for such a
+write can leave part of it applied. Replaying a plain upsert converges (it is
+keyed by id), and `_bulk` reports each item's own status: 200/201 for an item
+whose shard applied it, 429 for one whose shard refused it.
 
 | Limit | Value | When exceeded | Source |
 | --- | --- | --- | --- |

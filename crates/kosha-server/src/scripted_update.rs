@@ -476,6 +476,14 @@ pub(crate) fn handle_update(body: &[u8], state: &AppState) -> String {
                     .into_iter()
                     .map(|(s, items)| (kosha_core::sharding::shard_namespace(&ns, s), items))
                     .collect();
+                // Refused as a whole before any shard applies its part.
+                if let Some(response) = crate::sharded_write_backpressure(
+                    state,
+                    groups.iter().map(|(s, _)| s),
+                    crate::WriteMode::PLAIN,
+                ) {
+                    return response;
+                }
                 let per_shard = crate::fan_out_shards(groups, |(shard_ns, items)| {
                     apply_update_target(
                         state,

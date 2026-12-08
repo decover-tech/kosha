@@ -926,21 +926,8 @@ impl AppState {
     /// the not-yet-uploaded segments are counted once per manifest version.
     fn publication_backpressure(&self, namespace: &NamespaceId) -> Option<String> {
         let bound = self.publication_lag.bound()?;
-        let (Some(published), Some(local)) = (
-            self.indexer.published_version(namespace),
-            self.indexer.manifest_version(namespace),
-        ) else {
-            return None;
-        };
-        let behind = local > published;
+        let (local, published, why) = self.publication_over_bound(namespace, true)?;
         let now = std::time::Instant::now();
-        let age = self.publication_lag.observe(namespace, behind, now);
-        if !behind {
-            return None;
-        }
-        let unsynced = self.unsynced_segments(namespace, local);
-        let rate = self.publication_lag.rate(namespace);
-        let why = crate::publish_lag::over_limit(Some(bound), age, unsynced, rate)?;
         if self.flush_queue.active() {
             self.flush_queue.push_publish(namespace);
         } else if let Err(error) = self.try_publish_namespace(namespace) {
@@ -988,6 +975,49 @@ impl AppState {
             .retry_after(Duration::from_secs(BACKPRESSURE_RETRY_AFTER_SECS))
             .into_raw();
         Some(response)
+    }
+
+    /// Whether [`Self::unindexed_backpressure`] would refuse a write to
+    /// `namespace` now, without what refusing does: no gap age recorded, no
+    /// publication queued, no refusal logged (only the unsynced-segment
+    /// count is memoized, as the real check does). A sharded write asks it of
+    /// every shard it touches before any shard applies its part.
+    pub fn write_backlogged(&self, namespace: &NamespaceId) -> bool {
+        let (docs, bytes) = self.indexer.unindexed_usage(namespace);
+        self.unindexed_cap.exceeded(docs, bytes)
+            || self.publication_over_bound(namespace, false).is_some()
+    }
+
+    /// `(local version, published version, why)` when `namespace`'s
+    /// publication is past `KOSHA_MAX_PUBLICATION_LAG_MS`. `record`: track
+    /// the gap's age ([`crate::publish_lag::PublicationLag::observe`]);
+    /// otherwise only read it.
+    fn publication_over_bound(
+        &self,
+        namespace: &NamespaceId,
+        record: bool,
+    ) -> Option<(u64, u64, crate::publish_lag::Behind)> {
+        let bound = self.publication_lag.bound()?;
+        let (Some(published), Some(local)) = (
+            self.indexer.published_version(namespace),
+            self.indexer.manifest_version(namespace),
+        ) else {
+            return None;
+        };
+        let behind = local > published;
+        let now = std::time::Instant::now();
+        let age = if record {
+            self.publication_lag.observe(namespace, behind, now)
+        } else {
+            self.publication_lag.peek(namespace, behind, now)
+        };
+        if !behind {
+            return None;
+        }
+        let unsynced = self.unsynced_segments(namespace, local);
+        let rate = self.publication_lag.rate(namespace);
+        let why = crate::publish_lag::over_limit(Some(bound), age, unsynced, rate)?;
+        Some((local, published, why))
     }
 
     /// Segments of `namespace`'s local manifest (at `version`) not yet

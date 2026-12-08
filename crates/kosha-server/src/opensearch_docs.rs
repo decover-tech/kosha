@@ -349,7 +349,7 @@ fn write_docs(
     create: bool,
     tenant: &str,
     state: &AppState,
-) -> Result<Vec<Option<&'static str>>, OsError> {
+) -> Result<Vec<Result<&'static str, OsError>>, OsError> {
     let skip_lookup = create || bulk_fast_index_enabled();
     let existing = if skip_lookup {
         HashMap::new()
@@ -398,16 +398,36 @@ fn write_docs(
         reference: None,
         not_exists: true,
     });
+    let os_error = |raw: &str| match native(raw) {
+        Err(e) => e,
+        Ok(_) => OsError {
+            status: 500,
+            kind: "internal_error",
+            reason: "indexing failed".into(),
+        },
+    };
     let response =
-        crate::index_documents_direct(ns, documents, condition, false, all_generated, state)
-            .map_err(|raw_err| match native(&raw_err) {
-                Err(e) => e,
-                Ok(_) => OsError {
-                    status: 500,
-                    kind: "internal_error",
-                    reason: "indexing failed".into(),
-                },
-            })?;
+        match crate::index_documents(ns, documents, condition, false, all_generated, state) {
+            Ok(response) => response,
+            // A sharded write that failed on some shard: each document's own
+            // shard answers for it, as OpenSearch answers each item.
+            Err(error) => {
+                let ids: Vec<&str> = docs.iter().map(|(id, _, _)| id.as_str()).collect();
+                let (outcomes, failures) =
+                    error.per_document(&ids).map_err(|raw| os_error(&raw))?;
+                let failures: Vec<OsError> = failures.iter().map(|raw| os_error(raw)).collect();
+                return Ok(ids
+                    .iter()
+                    .zip(outcomes)
+                    .map(|(id, outcome)| match outcome {
+                        Err(shard) => Err(failures[shard].clone()),
+                        Ok(Some(item)) if item.status == "skipped" => Err(conflict(id)),
+                        Ok(_) if existing.contains_key(*id) => Ok("updated"),
+                        Ok(_) => Ok("created"),
+                    })
+                    .collect());
+            }
+        };
     let skipped: HashSet<&str> = response
         .results
         .as_deref()
@@ -419,9 +439,9 @@ fn write_docs(
     Ok(docs
         .iter()
         .map(|(id, _, _)| match id.as_str() {
-            id if skipped.contains(id) => None,
-            id if existing.contains_key(id) => Some("updated"),
-            _ => Some("created"),
+            id if skipped.contains(id) => Err(conflict(id)),
+            id if existing.contains_key(id) => Ok("updated"),
+            _ => Ok("created"),
         })
         .collect())
 }
@@ -444,9 +464,7 @@ pub(crate) fn index_doc(
         tenant,
         state,
     )?;
-    let Some(result) = written[0] else {
-        return Err(conflict(&id));
-    };
+    let result = written.into_iter().next().ok_or_else(|| conflict(&id))??;
     if wants_refresh(params) {
         flush(index, tenant, state)?;
     }
@@ -895,7 +913,10 @@ fn bulk_error(op: &str, index: &str, id: &str, e: &OsError) -> Value {
 }
 
 /// `_bulk`: actions run in request order; consecutive `index` (or
-/// `create`) actions on one index are written together, all or nothing.
+/// `create`) actions on one index are written together, all or nothing,
+/// except on a sharded index, where each item's status is its own
+/// shard's: a run that failed on one shard reports the items the other
+/// shards applied as written (200/201), as OpenSearch does.
 pub(crate) fn bulk(
     default_index: &str,
     body: &[u8],
@@ -941,10 +962,10 @@ pub(crate) fn bulk(
                     Ok(written) => {
                         for ((id, _, _), result) in batch.iter().zip(written) {
                             items.push(match result {
-                                Some(r) => {
+                                Ok(r) => {
                                     bulk_item(a.op, status_of(r), write_result(&a.index, id, r))
                                 }
-                                None => bulk_error(a.op, &a.index, id, &conflict(id)),
+                                Err(e) => bulk_error(a.op, &a.index, id, &e),
                             });
                         }
                     }

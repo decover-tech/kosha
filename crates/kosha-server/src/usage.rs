@@ -666,9 +666,11 @@ fn shard_root(ns: &NamespaceId) -> &str {
 
 /// Logical bytes of a write as the client submitted it: each document's id
 /// plus every field's name and value.
-pub(crate) fn documents_logical_bytes(documents: &[kosha_core::Document]) -> u64 {
+pub(crate) fn documents_logical_bytes<'a>(
+    documents: impl IntoIterator<Item = &'a kosha_core::Document>,
+) -> u64 {
     documents
-        .iter()
+        .into_iter()
         .map(|doc| {
             doc.id.0.len() as u64
                 + doc
@@ -685,7 +687,9 @@ pub(crate) fn documents_logical_bytes(documents: &[kosha_core::Document]) -> u64
 /// that is not a JSON number array (or array of them) counts 0. A doc id
 /// repeated in the batch counts once, as its last copy: the writer keeps
 /// only that one.
-pub(crate) fn documents_vector_dimensions(documents: &[kosha_core::Document]) -> u64 {
+pub(crate) fn documents_vector_dimensions<'a>(
+    documents: impl IntoIterator<Item = &'a kosha_core::Document>,
+) -> u64 {
     let mut last: HashMap<&str, &kosha_core::Document> = HashMap::new();
     for doc in documents {
         last.insert(doc.id.0.as_str(), doc);
