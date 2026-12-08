@@ -36143,7 +36143,7 @@ mod tests {
     /// retryable. A plain upsert stays retryable (replay-safe). Before, the
     /// shed shard's own retryable 429 answered for the whole write.
     #[test]
-    fn a_sharded_write_partly_applied_says_outcome_unknown() {
+    fn a_sharded_write_with_a_backlogged_shard_is_refused_whole() {
         let mut state = test_state();
         shard_v1(
             &state,
@@ -36204,40 +36204,34 @@ mod tests {
             (json_body(&response), retry_after)
         };
 
-        // Scripted update: applied on shard 0, shed on shard 1.
+        // The backlog pre-check refuses each write whole before any shard
+        // applies it, so even writes that are not replay-safe stay
+        // retryable and report no unknown outcome.
         let script = serde_json::json!({"source": "ctx._source.rank += 1"});
-        let (body, retry_after) = call(
-            "POST /v1/namespaces/split/update",
-            serde_json::json!({"ids": [a, b], "script": script}),
-        );
-        assert_eq!(body["code"], "overloaded", "{body}");
-        assert_eq!(body["details"]["reason"], "unindexed_backlog", "{body}");
-        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
-        assert_eq!(body["retryable"], false, "{body}");
-        assert!(
-            !retry_after && body.get("retry_after_ms").is_none(),
-            "{body}"
-        );
-
-        // A `not_exists` conditional write is not replay-safe either.
-        let (body, _) = call(
-            "POST /v1/namespaces/split/documents",
-            serde_json::json!({
-                "documents": [doc(&on_shard(0, 1)), doc(&on_shard(1, 2))],
-                "condition": {"not_exists": true},
-            }),
-        );
-        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
-        assert_eq!(body["retryable"], false, "{body}");
-
-        // A plain upsert is: still retryable, outcome no longer hidden.
-        let (body, retry_after) = call(
-            "POST /v1/namespaces/split/documents",
-            serde_json::json!({"documents": [doc(&on_shard(0, 2)), doc(&on_shard(1, 3))]}),
-        );
-        assert_eq!(body["details"]["outcome"], "unknown", "{body}");
-        assert_eq!(body["retryable"], true, "{body}");
-        assert!(retry_after, "{body}");
+        for (line, body) in [
+            (
+                "POST /v1/namespaces/split/update",
+                serde_json::json!({"ids": [a, b], "script": script}),
+            ),
+            (
+                "POST /v1/namespaces/split/documents",
+                serde_json::json!({
+                    "documents": [doc(&on_shard(0, 1)), doc(&on_shard(1, 2))],
+                    "condition": {"not_exists": true},
+                }),
+            ),
+            (
+                "POST /v1/namespaces/split/documents",
+                serde_json::json!({"documents": [doc(&on_shard(0, 2)), doc(&on_shard(1, 3))]}),
+            ),
+        ] {
+            let (body, retry_after) = call(line, body);
+            assert_eq!(body["code"], "overloaded", "{body}");
+            assert_eq!(body["details"]["reason"], "unindexed_backlog", "{body}");
+            assert!(body["details"].get("outcome").is_none(), "{body}");
+            assert_eq!(body["retryable"], true, "{body}");
+            assert!(retry_after, "{body}");
+        }
 
         // Nothing applied anywhere: the shard's own answer, unchanged.
         let (body, retry_after) = call(
