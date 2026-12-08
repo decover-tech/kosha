@@ -3414,11 +3414,57 @@ impl Indexer {
         records: Vec<(u64, kosha_core::WalRecord)>,
     ) -> Result<bool, KoshaError> {
         let handle = self.ns_handle(namespace);
-        let _writes = Self::lock_writes(&handle);
-        Self::refuse_sharded_root(&handle, namespace)?;
-        let through = {
+        self.index_wal_records_in(&handle, namespace, wal_origin, None, records)
+            .map(|applied| applied.is_some_and(|count| count > 0))
+    }
+
+    /// One round of a WAL tail read in rounds: [`Self::index_wal_records`]
+    /// for `records`, the namespace's next records past `after`, only if
+    /// its checkpoint for `wal_origin` is still `after` -- the checkpoint
+    /// the round before it left (or the one the read started from).
+    /// Returns the checkpoint this round leaves and how many records it
+    /// applied, or `None`, applying nothing, when the checkpoint is not
+    /// `after`: the namespace was replaced under the caller (a fenced
+    /// writer's state is dropped and the committed manifest installed), so
+    /// these records no longer directly follow its state.
+    pub fn index_wal_round(
+        &self,
+        namespace: &NamespaceId,
+        wal_origin: &str,
+        after: u64,
+        records: Vec<(u64, kosha_core::WalRecord)>,
+    ) -> Result<Option<(u64, usize)>, KoshaError> {
+        let handle = self.ns_handle(namespace);
+        let Some(applied) =
+            self.index_wal_records_in(&handle, namespace, wal_origin, Some(after), records)?
+        else {
+            return Ok(None);
+        };
+        let state = handle.state.lock().unwrap();
+        Ok(Some((
+            state.manifest.wal_checkpoint_for(wal_origin),
+            applied,
+        )))
+    }
+
+    /// `Some(records applied)`, or `None` when `after` is given and is not
+    /// the namespace's checkpoint for `wal_origin`.
+    fn index_wal_records_in(
+        &self,
+        handle: &NamespaceHandle,
+        namespace: &NamespaceId,
+        wal_origin: &str,
+        after: Option<u64>,
+        records: Vec<(u64, kosha_core::WalRecord)>,
+    ) -> Result<Option<usize>, KoshaError> {
+        let _writes = Self::lock_writes(handle);
+        Self::refuse_sharded_root(handle, namespace)?;
+        let count = {
             let mut state = handle.state.lock().unwrap();
             let checkpoint = state.manifest.wal_checkpoint_for(wal_origin);
+            if after.is_some_and(|after| after != checkpoint) {
+                return Ok(None);
+            }
             let mut through = checkpoint;
             let pending = records
                 .into_iter()
@@ -3426,7 +3472,7 @@ impl Indexer {
                 .inspect(|(seq, _)| through = through.max(*seq));
             let count = self.apply_recovered_records(&mut state, pending);
             if count == 0 {
-                return Ok(false);
+                return Ok(Some(0));
             }
             let has_docs = state
                 .buffer
@@ -3434,11 +3480,12 @@ impl Indexer {
                 .is_some_and(|b| !b.documents.is_empty());
             state.replay_required = has_docs && !state.manifest.segments.is_empty();
             state.known = true;
-            through
+            (count, through)
         };
+        let (count, through) = count;
         // The checkpoint this flush records is the last LSN applied here.
-        self.run_one_flush_pass_with_origin(namespace, &handle, Some((wal_origin, through)))?;
-        Ok(true)
+        self.run_one_flush_pass_with_origin(namespace, handle, Some((wal_origin, through)))?;
+        Ok(Some(count))
     }
 
     /// Safe shard takeover WAL handoff (sharding v2 P2-4):
@@ -13846,6 +13893,58 @@ mod tests {
                 "{through}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A round after a drop and reload: the namespace's `wal_sequence` can
+    /// stand past the reloaded checkpoint (records applied before the
+    /// drop, never committed). The round's checkpoint is the last LSN it
+    /// applied, not that counter, so the records between stay to be read.
+    #[test]
+    fn a_round_checkpoints_the_last_lsn_it_applied_not_a_stale_wal_sequence() {
+        let dir = std::env::temp_dir().join(format!("kosha-wal-through-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("docs".into());
+        let record = |id: &str| {
+            kosha_core::WalRecord::new(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId(id.into()),
+                    fields: vec![Field::text("text", id)],
+                }],
+            )
+        };
+        let idx = Indexer::new(dir.clone());
+        assert!(idx
+            .index_wal_records(&ns, "ingest-0", vec![(1, record("a")), (2, record("b"))])
+            .unwrap());
+        let committed = publish(&idx, &ns);
+        assert!(idx
+            .index_wal_records(&ns, "ingest-0", vec![(3, record("c")), (4, record("d"))])
+            .unwrap());
+        assert_eq!(wal_sequence(&idx, &ns), 4);
+
+        // An ingest writer's forget keeps its sequence; a round applied on
+        // the reloaded state must still checkpoint only what it applied.
+        assert!(idx.forget_namespace(&ns));
+        idx.restore_manifest(ns.clone(), committed.clone());
+        assert_eq!(
+            wal_sequence(&idx, &ns),
+            4,
+            "the stale counter this guards against"
+        );
+        let round = idx
+            .index_wal_round(&ns, "ingest-0", 2, vec![(3, record("c"))])
+            .unwrap();
+        assert_eq!(
+            round,
+            Some((3, 1)),
+            "checkpoint 3, not 4: record 4 is still to read"
+        );
+
+        // An indexer's forget drops it: the reload sets it to the checkpoint.
+        assert!(idx.forget_indexed_namespace(&ns));
+        idx.restore_manifest(ns.clone(), committed);
+        assert_eq!(wal_sequence(&idx, &ns), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
