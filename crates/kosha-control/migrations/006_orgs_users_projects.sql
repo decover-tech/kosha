@@ -7,8 +7,9 @@
 -- this migration) keeps working, and request authentication never reads
 -- these tables.
 --
--- Embedded in the server binary and re-run on every startup after 001/003
--- (see kosha-control/src/postgres.rs), so every statement is idempotent.
+-- Embedded in the server binary and run at boot after 001/003, again
+-- whenever kosha.schema_migrations lacks its current text (see
+-- kosha-control/src/postgres.rs), so every statement is idempotent.
 -- `make db-migrate` also runs it as the RDS admin before 002 hands
 -- ownership of the tables to the `kosha` role.
 
@@ -38,8 +39,16 @@ CREATE TABLE IF NOT EXISTS kosha.org_members (
 );
 
 -- "Which organizations is this user in".
-CREATE INDEX IF NOT EXISTS idx_org_members_user
-    ON kosha.org_members (user_id);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_org_members_user')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_org_members_user
+            ON kosha.org_members (user_id);
+    END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS kosha.projects (
     id         TEXT PRIMARY KEY,            -- "prj_<uuid>"
@@ -60,8 +69,16 @@ CREATE TABLE IF NOT EXISTS kosha.tenants (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_tenants_org
-    ON kosha.tenants (org_id);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_tenants_org')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_tenants_org
+            ON kosha.tenants (org_id);
+    END IF;
+END
+$$;
 
 -- Append-only log of control-plane actions. Written in the same
 -- transaction as the action it records. `org_id` is NULL for actions
@@ -80,5 +97,13 @@ CREATE TABLE IF NOT EXISTS kosha.audit_log (
 );
 
 -- One organization's log, newest first.
-CREATE INDEX IF NOT EXISTS idx_audit_log_org
-    ON kosha.audit_log (org_id, id DESC);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_audit_log_org')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_audit_log_org
+            ON kosha.audit_log (org_id, id DESC);
+    END IF;
+END
+$$;

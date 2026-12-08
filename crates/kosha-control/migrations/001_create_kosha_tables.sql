@@ -34,8 +34,16 @@ CREATE TABLE IF NOT EXISTS kosha.retired_namespaces (
 );
 
 -- Index for listing recently-active namespaces.
-CREATE INDEX IF NOT EXISTS idx_manifests_updated_at
-    ON kosha.manifests (updated_at DESC);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_manifests_updated_at')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_manifests_updated_at
+            ON kosha.manifests (updated_at DESC);
+    END IF;
+END
+$$;
 
 -- ── API keys (customer/tenant auth) ─────────────────────────────────────────
 -- Each customer gets one or more API keys that map to a tenant id.
@@ -49,8 +57,16 @@ CREATE TABLE IF NOT EXISTS kosha.api_keys (
 );
 
 -- Index for looking up keys by tenant (admin listings).
-CREATE INDEX IF NOT EXISTS idx_api_keys_tenant
-    ON kosha.api_keys (tenant_id);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                   WHERE schemaname = 'kosha' AND indexname = 'idx_api_keys_tenant')
+    THEN
+        CREATE INDEX IF NOT EXISTS idx_api_keys_tenant
+            ON kosha.api_keys (tenant_id);
+    END IF;
+END
+$$;
 
 -- ── Cross-replica segment hydration leases ──────────────────────────────────
 -- One row per segment file currently being hydrated from S3 by some query
