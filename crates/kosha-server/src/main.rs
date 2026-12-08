@@ -73,6 +73,7 @@ mod console_saml;
 mod dashboard;
 mod delete_gate;
 mod deletion_purge;
+#[cfg(feature = "s3")]
 mod dict_spans;
 mod doc_read;
 mod doc_spans;
