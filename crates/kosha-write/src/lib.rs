@@ -351,6 +351,10 @@ struct PublishedBase {
     /// The namespace schema as published (#220), so a rebase can tell a
     /// local, unpublished schema change from the remote's.
     schema: Option<kosha_core::NamespaceSchema>,
+    /// The published WAL checkpoint of each origin, so the caller can tell
+    /// whether a remote commit indexed WAL records this writer applied but
+    /// has not published ([`Indexer::unpublished_wal_overlap`]).
+    wal_checkpoints: std::collections::BTreeMap<String, u64>,
 }
 
 impl PublishedBase {
@@ -365,10 +369,15 @@ impl PublishedBase {
             .filter(|(segment, ids)| segments.contains(*segment) && !ids.is_empty())
             .map(|(segment, ids)| (segment.clone(), ids.clone()))
             .collect();
+        let mut wal_checkpoints = manifest.wal_checkpoints.clone();
+        if let Some(origin) = &manifest.wal_origin {
+            wal_checkpoints.insert(origin.clone(), manifest.wal_checkpoint_for(origin));
+        }
         Self {
             segments,
             tombstones,
             schema: manifest.schema.clone(),
+            wal_checkpoints,
         }
     }
 
@@ -3352,16 +3361,18 @@ impl Indexer {
         let handle = self.ns_handle(namespace);
         let _writes = Self::lock_writes(&handle);
         Self::refuse_sharded_root(&handle, namespace)?;
-        let applied = {
+        let through = {
             let mut state = handle.state.lock().unwrap();
             let checkpoint = state.manifest.wal_checkpoint_for(wal_origin);
             let mut count = 0usize;
+            let mut through = checkpoint;
             for (seq, record) in records {
                 if *seq <= checkpoint || &record.namespace != namespace {
                     continue;
                 }
                 self.apply_recovered_record(&mut state, *seq, record);
                 state.wal_sequence = state.wal_sequence.max(*seq);
+                through = through.max(*seq);
                 count += 1;
             }
             if count == 0 {
@@ -3373,12 +3384,11 @@ impl Indexer {
                 .is_some_and(|b| !b.documents.is_empty());
             state.replay_required = has_docs && !state.manifest.segments.is_empty();
             state.known = true;
-            true
+            through
         };
-        if applied {
-            self.run_one_flush_pass_with_origin(namespace, &handle, Some(wal_origin))?;
-        }
-        Ok(applied)
+        // The checkpoint this flush records is the last LSN applied here.
+        self.run_one_flush_pass_with_origin(namespace, &handle, Some((wal_origin, through)))?;
+        Ok(true)
     }
 
     /// Safe shard takeover WAL handoff (sharding v2 P2-4):
@@ -3470,15 +3480,19 @@ impl Indexer {
         self.run_one_flush_pass_with_origin(namespace, handle, None)
     }
 
+    /// `wal_through`: the buffer holds another origin's WAL records (an
+    /// indexer, or a shard handoff) through this LSN; the flush records
+    /// that origin's checkpoint as exactly that. Without it, the pod's own
+    /// origin and its own WAL sequence.
     fn run_one_flush_pass_with_origin(
         &self,
         namespace: &NamespaceId,
         handle: &NamespaceHandle,
-        wal_origin_override: Option<&str>,
+        wal_through: Option<(&str, u64)>,
     ) -> Result<(), KoshaError> {
         let started = Instant::now();
         let mut planned = (0usize, 0usize);
-        let result = self.flush_pass_inner(namespace, handle, wal_origin_override, &mut planned);
+        let result = self.flush_pass_inner(namespace, handle, wal_through, &mut planned);
         if let (Ok(()), Some(observer)) = (&result, self.observer.get()) {
             let (segments, documents) = planned;
             if segments > 0 {
@@ -3501,7 +3515,7 @@ impl Indexer {
         &self,
         namespace: &NamespaceId,
         handle: &NamespaceHandle,
-        wal_origin_override: Option<&str>,
+        wal_through: Option<(&str, u64)>,
         planned: &mut (usize, usize),
     ) -> Result<(), KoshaError> {
         // Lock order is always `compact` -> `mutation` -> `state`. Acquire
@@ -3529,8 +3543,8 @@ impl Indexer {
             self.ensure_id_index(namespace, handle)?;
         }
         let recovery = self.prepare_recovery(namespace, handle)?;
-        let origin = wal_origin_override
-            .map(str::to_owned)
+        let origin = wal_through
+            .map(|(origin, _)| origin.to_owned())
             .unwrap_or_else(|| self.wal.origin_for(namespace).to_owned());
         // Phase 1 (state locked, cheap): snapshot whatever's buffered and
         // split it into chunks, each with its own reserved SegmentId.
@@ -3542,7 +3556,10 @@ impl Indexer {
         // distinct, already-incremented counter value.
         let (chunks, chunk_seqs, checkpoint, analysis, time_field, upsert_tombstones) = {
             let mut state = handle.state.lock().unwrap();
-            let checkpoint = state.wal_sequence;
+            // Another origin's records: the last LSN applied into this
+            // buffer, never `wal_sequence`, a process-wide counter that can
+            // stand past them (records applied before a drop and reload).
+            let checkpoint = wal_through.map_or(state.wal_sequence, |(_, through)| through);
             let analysis = state.manifest.analysis_config();
             let time_field = state.manifest.effective_time_field().to_string();
             state.flushing_ids = state
@@ -5489,6 +5506,19 @@ impl Indexer {
     /// manifest is restored for it again. Leaves the WAL alone, unlike
     /// [`Self::drop_namespace`]. Returns whether it was known.
     pub fn forget_namespace(&self, namespace: &NamespaceId) -> bool {
+        self.forget_namespace_keeping(namespace, true)
+    }
+
+    /// [`Self::forget_namespace`] on a pod that indexes another pod's WAL
+    /// and appends none of its own (an indexer): its `wal_sequence` is the
+    /// highest LSN it applied, uncommitted work included, not a sequence it
+    /// hands out, so it goes too; the manifest restored next sets it to
+    /// the committed checkpoint.
+    pub fn forget_indexed_namespace(&self, namespace: &NamespaceId) -> bool {
+        self.forget_namespace_keeping(namespace, false)
+    }
+
+    fn forget_namespace_keeping(&self, namespace: &NamespaceId, keep_wal_sequence: bool) -> bool {
         let handle = {
             let map = self.namespaces.lock().unwrap();
             match map.get(namespace) {
@@ -5507,7 +5537,9 @@ impl Indexer {
         // Versions never go backwards on this node.
         fresh.manifest.version = state.manifest.version;
         fresh.published_version = state.published_version;
-        fresh.wal_sequence = state.wal_sequence;
+        if keep_wal_sequence {
+            fresh.wal_sequence = state.wal_sequence;
+        }
         *state = fresh;
         true
     }
@@ -5729,6 +5761,36 @@ impl Indexer {
         let handle = self.namespaces.lock().unwrap().get(namespace).cloned()?;
         let state = handle.state.lock().unwrap();
         state.known.then_some(state.published_version)
+    }
+
+    /// A WAL origin whose records `namespace`'s local manifest applied past
+    /// its published checkpoint while `remote` also covers records of it
+    /// past that checkpoint: both indexed some of the same records, so a
+    /// rebase of the local state onto `remote` would hold them twice. `None`
+    /// when there is no such origin or the namespace is unknown here.
+    pub fn unpublished_wal_overlap(
+        &self,
+        namespace: &NamespaceId,
+        remote: &Manifest,
+    ) -> Option<String> {
+        let handle = self.namespaces.lock().unwrap().get(namespace).cloned()?;
+        let state = handle.state.lock().unwrap();
+        if !state.known {
+            return None;
+        }
+        let local = &state.manifest;
+        let base = &state.published_base.wal_checkpoints;
+        let origins: BTreeSet<&String> = local
+            .wal_checkpoints
+            .keys()
+            .chain(&local.wal_origin)
+            .collect();
+        let overlap = origins.into_iter().find(|origin| {
+            let published = base.get(*origin).copied().unwrap_or(0);
+            local.wal_checkpoint_for(origin) > published
+                && remote.wal_checkpoint_for(origin) > published
+        });
+        overlap.cloned()
     }
 
     /// Capture the CAS anchor and candidate under one namespace lock. The
@@ -13459,6 +13521,120 @@ mod tests {
             "adaptive flush should avoid 30 tiny segments, got {}",
             manifest.segments.len()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The overlap a takeover after a failed commit leaves: this writer
+    /// applied WAL records past its published checkpoint, and a remote
+    /// commit covers records past that checkpoint too, all of them or some.
+    /// A remote that did not index past it (a compaction), or indexed
+    /// another origin, is no overlap.
+    #[test]
+    fn unpublished_wal_overlap_is_any_remote_progress_past_the_published_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("kosha-wal-overlap-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("docs".into());
+        let record = |id: &str| {
+            kosha_core::WalRecord::new(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId(id.into()),
+                    fields: vec![Field::text("text", id)],
+                }],
+            )
+        };
+        let idx = Indexer::new(dir.clone());
+        assert!(idx
+            .index_wal_records(&ns, "ingest-0", &[(1, record("a")), (2, record("b"))])
+            .unwrap());
+        let published = publish(&idx, &ns);
+        assert_eq!(published.wal_checkpoint_for("ingest-0"), 2);
+        let remote = |origin: &str, through: u64| {
+            let mut remote = published.clone();
+            remote.version += 1;
+            remote.record_wal_checkpoint(origin, through);
+            remote
+        };
+        assert_eq!(
+            idx.unpublished_wal_overlap(&ns, &remote("ingest-0", 4)),
+            None,
+            "nothing unpublished"
+        );
+
+        assert!(idx
+            .index_wal_records(
+                &ns,
+                "ingest-0",
+                &[(3, record("c")), (4, record("d")), (5, record("e"))]
+            )
+            .unwrap());
+        let overlap = |remote: &Manifest| idx.unpublished_wal_overlap(&ns, remote);
+        assert_eq!(
+            overlap(&remote("ingest-0", 2)),
+            None,
+            "the remote indexed nothing new"
+        );
+        assert_eq!(overlap(&remote("ingest-1", 9)), None, "another origin");
+        for through in [3, 5, 7] {
+            assert_eq!(
+                overlap(&remote("ingest-0", through)).as_deref(),
+                Some("ingest-0"),
+                "{through}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pass after a drop and reload: the namespace's `wal_sequence` can
+    /// stand past the reloaded checkpoint (records applied before the
+    /// drop, never committed). Records applied from part of the tail
+    /// checkpoint the last LSN applied, not that counter, so the records
+    /// past it stay to be read.
+    #[test]
+    fn wal_records_checkpoint_the_last_lsn_applied_not_a_stale_wal_sequence() {
+        let dir = std::env::temp_dir().join(format!("kosha-wal-through-{}", uuid::Uuid::new_v4()));
+        let ns = NamespaceId("docs".into());
+        let record = |id: &str| {
+            kosha_core::WalRecord::new(
+                ns.clone(),
+                vec![Document {
+                    id: DocumentId(id.into()),
+                    fields: vec![Field::text("text", id)],
+                }],
+            )
+        };
+        let idx = Indexer::new(dir.clone());
+        assert!(idx
+            .index_wal_records(&ns, "ingest-0", &[(1, record("a")), (2, record("b"))])
+            .unwrap());
+        let committed = publish(&idx, &ns);
+        assert!(idx
+            .index_wal_records(&ns, "ingest-0", &[(3, record("c")), (4, record("d"))])
+            .unwrap());
+        assert_eq!(wal_sequence(&idx, &ns), 4);
+
+        // An ingest writer's forget keeps its sequence; records applied on
+        // the reloaded state must still checkpoint only what was applied.
+        assert!(idx.forget_namespace(&ns));
+        idx.restore_manifest(ns.clone(), committed.clone());
+        assert_eq!(
+            wal_sequence(&idx, &ns),
+            4,
+            "the stale counter this guards against"
+        );
+        assert!(idx
+            .index_wal_records(&ns, "ingest-0", &[(3, record("c"))])
+            .unwrap());
+        let manifest = idx.manifest(&ns).unwrap();
+        assert_eq!(
+            manifest.wal_checkpoint_for("ingest-0"),
+            3,
+            "record 4 is still to read"
+        );
+
+        // An indexer's forget drops it: the reload sets it to the checkpoint.
+        assert!(idx.forget_indexed_namespace(&ns));
+        idx.restore_manifest(ns.clone(), committed);
+        assert_eq!(wal_sequence(&idx, &ns), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
