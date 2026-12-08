@@ -1811,6 +1811,40 @@ fn write_publication_failure(context: &str, error: &KoshaError) -> WriteFailure 
 /// have) leaves the write as a whole possibly applied: its outcome is
 /// `unknown`, whatever the failing shard's own was. Otherwise the first
 /// failure answers, as before.
+/// `response`, from the pod a shard write or delete was forwarded to, when
+/// that pod refused it because a delete of the namespace runs there
+/// (`namespace_deleting`). The delete gate covers one pod (`delete_gate`),
+/// so other shards of the same request may have been applied here: the
+/// answer must not say none was. It keeps the reason, says
+/// `details.outcome: "unknown"` (a write that may have taken effect), and
+/// is retryable only when replaying the request is harmless (`replay_safe`,
+/// [`WriteMode::replay_safe`]). Any other response is returned unchanged.
+fn forwarded_refusal(root: &NamespaceId, response: String, replay_safe: bool) -> String {
+    let deleting = response
+        .split_once("\r\n\r\n")
+        .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+        .is_some_and(|body| body["details"]["reason"] == "namespace_deleting");
+    if !deleting {
+        return response;
+    }
+    let error = ApiError::new(
+        ErrorCode::Unavailable,
+        format!(
+            "write refused by the pod that owns a shard of namespace '{}': a delete of the \
+             namespace runs there. Other shards of this write may have been applied (outcome \
+             unknown)",
+            namespace_deletion::short_name(root)
+        ),
+    )
+    .detail("reason", "namespace_deleting")
+    .detail("outcome", "unknown");
+    if replay_safe {
+        error.retry_after(Duration::from_secs(1)).into_raw()
+    } else {
+        error.not_retryable().into_raw()
+    }
+}
+
 fn combine_shard_writes(results: Vec<Result<usize, WriteFailure>>) -> Result<usize, WriteFailure> {
     let partly_applied = results.iter().any(|r| {
         matches!(
@@ -13011,7 +13045,7 @@ pub(crate) fn write_into_target(
     if let shard_forward::ForwardOutcome::Forwarded(res) =
         shard_forward::try_forward_write(state, root, target, &documents, replace, mode)
     {
-        return res;
+        return res.map_err(|response| forwarded_refusal(root, response, mode.replay_safe));
     }
     let write = if replace {
         replace_into
@@ -13076,7 +13110,9 @@ fn write_to_shards(
             state, ns, &shard, &docs, replace, mode,
         ) {
             shard_forward::ForwardOutcome::Forwarded(Ok(n)) => Ok(n),
-            shard_forward::ForwardOutcome::Forwarded(Err(resp)) => Err(WriteFailure::from(resp)),
+            shard_forward::ForwardOutcome::Forwarded(Err(resp)) => Err(WriteFailure::from(
+                forwarded_refusal(ns, resp, mode.replay_safe),
+            )),
             shard_forward::ForwardOutcome::Local => write(state, &shard, docs, mode),
         },
     );
@@ -13524,7 +13560,8 @@ fn write_conditional_sharded(
                 condition,
             )
         {
-            let (count, item_results) = res?;
+            let (count, item_results) =
+                res.map_err(|response| forwarded_refusal(root, response, mode.replay_safe))?;
             let paired: Vec<(usize, kosha_core::WriteItemResult)> =
                 indices.into_iter().zip(item_results).collect();
             return Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((
@@ -14122,7 +14159,10 @@ fn handle_delete(body: &[u8], state: &AppState) -> String {
                 .collect();
             let results = fan_out_shards(active, |shard| {
                 match shard_forward::try_forward_delete(state, &ns, &shard, &filter) {
-                    shard_forward::ForwardOutcome::Forwarded(res) => res,
+                    // A delete by filter is harmless to replay.
+                    shard_forward::ForwardOutcome::Forwarded(res) => {
+                        res.map_err(|response| forwarded_refusal(&ns, response, true))
+                    }
                     shard_forward::ForwardOutcome::Local => {
                         delete_in(state, &shard, &ns, &filter, Some(_gate.token()))
                     }

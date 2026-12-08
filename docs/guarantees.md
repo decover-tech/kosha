@@ -130,6 +130,16 @@ documents it discarded, at the first of:
 Until then, writes to the namespace on that pod are still acknowledged, and
 they are discarded too.
 
+The all-or-nothing refusal above also holds only on one pod. A sharded
+write (or delete-by-query) whose shards are owned by several pods
+(`KOSHA_WRITE_FORWARDING=on`) can have its local shards applied while a
+shard forwarded to a pod where a delete of the namespace runs is refused
+there. The write then answers `503` with `details.reason:
+"namespace_deleting"` and `details.outcome: "unknown"`: part of it may have
+been applied. It is retryable (`Retry-After: 1`) only when replaying it is
+harmless (a plain upsert, a delete-by-query); a scripted update or a
+`not_exists`/`lt` conditional write says `retryable: false`.
+
 Not covered:
 
 - With `KOSHA_WAL_INDEXING=indexer`, an indexer pod registers a namespace

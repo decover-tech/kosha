@@ -1024,3 +1024,98 @@ fn a_sharded_replace_or_update_is_all_or_nothing_around_a_failed_delete() {
         &|after| after.len() == 16,
     );
 }
+
+/// R3-N2: a sharded delete-by-query is all-or-nothing around a delete
+/// that closes the gate and then drops nothing (as a DELETE that ends 409
+/// does after its drain). Shard 1's delete is held before its own gate
+/// entry: its lease is released, so routing it reads the lease row through
+/// the control store, where a hook holds it (with the store locked, which
+/// is why the delete here is the gate step alone, `begin_delete`: the
+/// DELETE handler reads the store before it). Shard 0's delete gets in
+/// meanwhile. Then the gate closes and waits, and the hook lets go. Shard
+/// 1's delete, under the entry token, is let in, and the request deletes on
+/// both shards; without the token it would be refused after shard 0 had
+/// applied.
+#[test]
+fn a_sharded_delete_by_query_is_all_or_nothing_around_a_failed_delete() {
+    let shared = Arc::new(Mutex::new(kosha_control::Controller::new()));
+    let (mut a, store) = state(&shared, role::Role::Ingest, true);
+    a.shard_forward = shard_forward::ShardForwarder::enabled_for_test();
+    let r = call(
+        &a,
+        "POST /v1/namespaces/docs/shards",
+        serde_json::json!({ "shards": 2 }),
+    );
+    assert_eq!(status(&r), 200, "{r}");
+    let documents = documents_with(
+        &ids("old", 16),
+        serde_json::json!({"name": "kind", "field_type": "Keyword", "value": "old"}),
+    );
+    let r = call(
+        &a,
+        "POST /v1/namespaces/docs/documents",
+        serde_json::json!({ "documents": documents }),
+    );
+    assert_eq!(status(&r), 200, "{r}");
+    assert_eq!(status(&flush(&a)), 200);
+    let before = shard_ids_with(&a, "old");
+    assert_eq!(before.len(), 16);
+    let shards = kosha_core::sharding::shard_namespaces(&ns(), 2);
+    a.writer_leases.release(&shards[1], &a.controller);
+    assert!(!a.writer_leases.holds_live(&shards[1]));
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (routing_tx, routing_rx) = mpsc::channel::<()>();
+    *store.on_lease_info.lock().unwrap() = Some((
+        shards[1].clone(),
+        Box::new(move || {
+            routing_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        }),
+    ));
+    let (deleted_tx, deleted_rx) = mpsc::channel::<String>();
+    let (drained_tx, drained_rx) = mpsc::channel::<()>();
+    let (finish_tx, finish_rx) = mpsc::channel::<()>();
+    let deleted = std::thread::scope(|s| {
+        let a = &a;
+        s.spawn(move || {
+            let r = call(
+                a,
+                "POST /v1/namespaces/docs/delete",
+                serde_json::json!({"filter": {"term": {"kind": "old"}}}),
+            );
+            deleted_tx.send(r).unwrap();
+        });
+        routing_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("shard 1 was not routed through the lease row");
+        // Shard 0's delete is inside its gate by now.
+        std::thread::sleep(Duration::from_millis(300));
+        s.spawn(move || {
+            let _closed = a.delete_gate.begin_delete(&ns());
+            drained_tx.send(()).unwrap();
+            let _ = finish_rx.recv_timeout(Duration::from_secs(30));
+        });
+        let closing = Instant::now();
+        while !a.delete_gate.deleting(&ns()) {
+            assert!(closing.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        release_tx.send(()).unwrap();
+        let deleted = deleted_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        drained_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        finish_tx.send(()).unwrap();
+        deleted
+    });
+    assert_eq!(status(&flush(&a)), 200);
+    let after = shard_ids_with(&a, "old");
+    if status(&deleted) == 200 {
+        assert!(after.is_empty(), "a 200 delete-by-query left {after:?}");
+    } else {
+        assert!(
+            status(&deleted) == 503 && deleted.contains("namespace_deleting"),
+            "{deleted}"
+        );
+        assert_eq!(after, before, "a refused delete-by-query deleted part");
+    }
+    assert_eq!(a.delete_gate.len(), 0);
+}

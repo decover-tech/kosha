@@ -18,6 +18,9 @@ struct LeasedStore {
     /// Runs once, at the start of the next `manifest_versions`: something
     /// another process does while a delete lists the store.
     on_versions: Arc<Mutex<Option<Hook>>>,
+    /// Runs once, inside the next `writer_lease_info` of that namespace
+    /// (a shard routed by a pod with write forwarding on).
+    on_lease_info: Arc<Mutex<Option<(NamespaceId, Hook)>>>,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -29,6 +32,7 @@ impl LeasedStore {
             takeover_before_next_cas: Default::default(),
             on_ensure: Default::default(),
             on_versions: Default::default(),
+            on_lease_info: Default::default(),
         }
     }
 }
@@ -87,6 +91,23 @@ impl ControlStore for LeasedStore {
     }
     fn namespace_count(&self) -> usize {
         self.inner.lock().unwrap().namespace_count()
+    }
+    fn writer_lease_info(
+        &self,
+        id: &NamespaceId,
+    ) -> Result<Option<kosha_core::WriterLeaseInfo>, KoshaError> {
+        let hook = {
+            let mut slot = self.on_lease_info.lock().unwrap();
+            match slot.as_ref() {
+                Some((ns, _)) if ns == id => slot.take().map(|(_, hook)| hook),
+                _ => None,
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        // As the trait's default: no lease row is reported.
+        Ok(None)
     }
     fn delete_namespace(
         &mut self,
