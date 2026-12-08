@@ -43,9 +43,43 @@ enum OpenError {
     Other(String),
 }
 
-fn control_plane_error(e: sqlx::Error) -> KoshaError {
-    KoshaError::ControlPlane(e.to_string())
+/// A Postgres failure as a [`KoshaError`] of the right class, the
+/// control-store counterpart of the object store's `s3_error`; every
+/// conversion of a `sqlx::Error` in this crate goes through it:
+/// - transient ([`transient_pg_error`]: no connection, a pool timeout, too
+///   many connections, starting up, a read-only endpoint mid-failover):
+///   [`KoshaError::ControlPlane`], which the API answers with a retryable
+///   503 (`details.reason: "control_store"`);
+/// - a row that is not there (`RowNotFound`): [`KoshaError::NotFound`];
+/// - anything else (a constraint, a type or schema mismatch, bad SQL) is
+///   permanent: an I/O error, a 500. The identical request fails the same
+///   way, so it must not be advertised as retryable.
+///
+/// Before, these were `ControlPlane` at most sites and `NotFound` at
+/// others, so a Postgres outage reached clients as a 404 or a 500 and a
+/// constraint violation as a retryable 503.
+pub(crate) fn control_plane_error(e: sqlx::Error) -> KoshaError {
+    if transient_pg_error(&e) {
+        KoshaError::ControlPlane(e.to_string())
+    } else if matches!(e, sqlx::Error::RowNotFound) {
+        KoshaError::NotFound(e.to_string())
+    } else {
+        KoshaError::Io(std::io::Error::other(format!("control store: {e}")))
+    }
 }
+
+/// A stored row this build cannot read (an unknown enum value, bad JSON):
+/// permanent, like [`control_plane_error`]'s non-transient class.
+pub(crate) fn corrupt_row(message: String) -> KoshaError {
+    KoshaError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        message,
+    ))
+}
+
+/// What a pooled connection's `after_connect` check says when the endpoint
+/// it reached is read-only ([`writer_pool_options`]).
+const READ_ONLY_ENDPOINT: &str = "Postgres endpoint is read-only";
 
 pub(crate) async fn is_writable(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
@@ -60,9 +94,7 @@ async fn init_writer_connection(
     apply_sql: String,
 ) -> Result<(), sqlx::Error> {
     if !is_writable(conn).await? {
-        return Err(sqlx::Error::Protocol(
-            "Postgres endpoint is read-only".into(),
-        ));
+        return Err(sqlx::Error::Protocol(READ_ONLY_ENDPOINT.into()));
     }
     sqlx::Executor::execute(conn, apply_sql.as_str()).await?;
     Ok(())
@@ -85,15 +117,28 @@ pub(crate) fn writer_pool_options_with_timeouts(
 
 fn transient_pg_sqlstate(code: &str) -> bool {
     code.starts_with("08")
+        || crate::pg_pool::busy_sqlstate(code)
         || matches!(
             code,
-            "57P01" | "57P02" | "57P03" | "25006" | "40001" | "40P01"
+            "57P01" | "57P02" | "25006" | "40001" | "40P01" | "58030"
         )
 }
 
-fn transient_pg_error(error: &sqlx::Error) -> bool {
+/// Whether the identical statement may succeed later: the connection
+/// failed or could not be had (`08xxx`, an I/O error, a pool timeout, a
+/// connection the pool or its worker dropped, a read-only endpoint), the
+/// server is busy or starting ([`crate::pg_pool::busy_sqlstate`]:
+/// `53xxx`, `57P03`), shutting down (`57P01`, `57P02`), read-only
+/// (`25006`), the transaction lost a race (`40001`, `40P01`), or the
+/// server hit an I/O error (`58030`). A statement or lock timeout
+/// (`57014`, `55P03`) is not: retrying it multiplies the latency.
+pub(crate) fn transient_pg_error(error: &sqlx::Error) -> bool {
     match error {
-        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Io(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed => true,
+        sqlx::Error::Protocol(message) => message == READ_ONLY_ENDPOINT,
         sqlx::Error::Database(error) => error
             .code()
             .is_some_and(|code| transient_pg_sqlstate(code.as_ref())),
@@ -115,13 +160,20 @@ async fn retry_pg<T, F: Future<Output = Result<T, sqlx::Error>>>(
     operation().await
 }
 
+/// A manifest read, retried on transient errors within 2 s. Every failure
+/// is [`KoshaError::ControlPlane`], whatever its class: the query
+/// replicas' callers (`follow_for_query`, the refresher) serve the last
+/// manifest they loaded on `ControlPlane`, and a read that fails for any
+/// reason (a TLS or protocol error, a cancelled statement, an internal
+/// error) must not turn searches of a namespace already loaded into
+/// failures.
 async fn retry_manifest_read<T, F: Future<Output = Result<T, sqlx::Error>>>(
     operation: impl FnMut() -> F,
 ) -> Result<T, KoshaError> {
     tokio::time::timeout(Duration::from_secs(2), retry_pg(operation))
         .await
         .map_err(|_| KoshaError::ControlPlane("Postgres manifest read timed out".into()))?
-        .map_err(control_plane_error)
+        .map_err(|e| KoshaError::ControlPlane(e.to_string()))
 }
 
 fn decode_manifest(version: u64, segments_json: &str) -> Option<Manifest> {
@@ -483,7 +535,7 @@ async fn delete_namespace_rows(
     retire_at_least: u64,
 ) -> Result<(Manifest, u64), KoshaError> {
     let id_str = id.0.clone();
-    let io_error = |e: sqlx::Error| KoshaError::NotFound(e.to_string());
+    let io_error = control_plane_error;
     // Revoke the writer lease: a writer on another pod holding it fails
     // its next renewal and learns of the delete then, instead of
     // acknowledging writes into the deleted incarnation until its next
@@ -749,7 +801,7 @@ impl ControlStore for PgStore {
     fn create_namespace(&mut self, id: NamespaceId) -> Result<(), KoshaError> {
         let id_str = id.0.clone();
         self.pg.rt.block_on(async {
-            let io_error = |e: sqlx::Error| KoshaError::NotFound(e.to_string());
+            let io_error = control_plane_error;
             let mut tx = self.pg.pool.begin().await.map_err(io_error)?;
             let inserted =
                 sqlx::query("INSERT INTO kosha.namespaces (id) VALUES ($1) ON CONFLICT DO NOTHING")
@@ -908,7 +960,7 @@ impl ControlStore for PgStore {
                 .bind(&id_str)
                 .execute(&self.pg.pool)
                 .await
-                .map_err(|e| KoshaError::NotFound(e.to_string()))?;
+                .map_err(control_plane_error)?;
 
             sqlx::query(
                 "INSERT INTO kosha.manifests (namespace_id, version, segments_json) \
@@ -921,7 +973,7 @@ impl ControlStore for PgStore {
             .bind(&segments_json)
             .execute(&self.pg.pool)
             .await
-            .map_err(|e| KoshaError::NotFound(e.to_string()))?;
+            .map_err(control_plane_error)?;
 
             Ok(())
         })
@@ -1228,7 +1280,7 @@ impl ControlStore for PgStore {
         retire_at_least: u64,
     ) -> Result<(Manifest, u64), KoshaError> {
         self.pg.rt.block_on(async {
-            let io_error = |e: sqlx::Error| KoshaError::NotFound(e.to_string());
+            let io_error = control_plane_error;
             let mut tx = self.pg.pool.begin().await.map_err(io_error)?;
             let deleted = delete_namespace_rows(&mut tx, id, retire_at_least).await?;
             tx.commit().await.map_err(io_error)?;
@@ -1919,5 +1971,127 @@ mod manifest_encoding_tests {
         assert_eq!(decoded.version, 8);
         assert_eq!(decoded.wal_checkpoint, 42);
         assert_eq!(decoded.tombstones, durable.tombstones);
+    }
+}
+
+#[cfg(test)]
+mod error_class_tests {
+    use super::*;
+
+    /// A server error answer with SQLSTATE `code`.
+    #[derive(Debug)]
+    struct Sqlstate(&'static str);
+    impl std::fmt::Display for Sqlstate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "sqlstate {}", self.0)
+        }
+    }
+    impl std::error::Error for Sqlstate {}
+    impl sqlx::error::DatabaseError for Sqlstate {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn database(code: &'static str) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(Sqlstate(code)))
+    }
+
+    /// An outage (no connection, a pool timeout, too many connections,
+    /// starting up, a read-only endpoint) is the retryable `ControlPlane`;
+    /// a missing row `NotFound`; a constraint or schema error permanent.
+    #[test]
+    fn postgres_errors_are_classified_once() {
+        let transient = [
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Io(std::io::ErrorKind::ConnectionRefused.into()),
+            sqlx::Error::Protocol(READ_ONLY_ENDPOINT.into()),
+            database("08006"),
+            database("53300"),
+            database("57P03"),
+            database("57P01"),
+            database("25006"),
+            database("40001"),
+            database("58030"),
+        ];
+        for error in transient {
+            let text = error.to_string();
+            assert!(
+                matches!(control_plane_error(error), KoshaError::ControlPlane(_)),
+                "{text}"
+            );
+        }
+        assert!(matches!(
+            control_plane_error(sqlx::Error::RowNotFound),
+            KoshaError::NotFound(_)
+        ));
+        for error in [
+            database("23505"),
+            database("23503"),
+            database("42P01"),
+            sqlx::Error::Protocol("unexpected message".into()),
+            sqlx::Error::ColumnNotFound("version".into()),
+        ] {
+            let text = error.to_string();
+            assert!(
+                matches!(control_plane_error(error), KoshaError::Io(_)),
+                "{text}"
+            );
+        }
+    }
+
+    /// A manifest read that fails for any reason, permanent classes
+    /// included, is `ControlPlane`: query replicas serve the last manifest
+    /// they loaded on it instead of failing searches of a loaded namespace.
+    #[test]
+    fn a_failed_manifest_read_is_always_a_control_plane_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for code in ["XX000", "42P01", "57014"] {
+            let read = rt.block_on(retry_manifest_read(|| async {
+                Err::<(), _>(database(code))
+            }));
+            assert!(matches!(read, Err(KoshaError::ControlPlane(_))), "{code}");
+        }
+        let read = rt.block_on(retry_manifest_read(|| async {
+            Err::<(), _>(sqlx::Error::Tls("handshake".into()))
+        }));
+        assert!(matches!(read, Err(KoshaError::ControlPlane(_))));
+    }
+
+    /// A Postgres that cannot be reached: creating, saving or deleting a
+    /// namespace used to fail as `NotFound` (the API's 404 / 500), not as
+    /// the retryable `ControlPlane` every other control-store call returns.
+    #[test]
+    fn an_unreachable_store_reports_an_outage_not_a_missing_namespace() {
+        // `connect_lazy`: nothing listens on port 1, every call fails to
+        // connect and the pool gives up after its acquire timeout.
+        let mut store = PgStore {
+            pg: crate::pg_pool::shared("postgres://kosha:x@127.0.0.1:1/outage-test").unwrap(),
+        };
+        let id = NamespaceId("acme/docs".into());
+        let created = store.create_namespace(id.clone()).unwrap_err();
+        assert!(
+            matches!(created, KoshaError::ControlPlane(_)),
+            "{created:?}"
+        );
     }
 }

@@ -2004,9 +2004,7 @@ mod pg {
     use super::{BillingAccount, BillingStore, Invoice, InvoiceStatus, LineItem};
     use kosha_core::KoshaError;
 
-    fn control_plane_error(e: sqlx::Error) -> KoshaError {
-        KoshaError::ControlPlane(e.to_string())
-    }
+    use crate::postgres::control_plane_error;
 
     /// Postgres clamps: amounts and times are `BIGINT`.
     fn to_i64(value: u64) -> i64 {
@@ -2048,7 +2046,7 @@ mod pg {
 
     fn invoice_from(row: InvoiceRow) -> Result<Invoice, KoshaError> {
         let corrupt = |what: &str| {
-            KoshaError::ControlPlane(format!(
+            crate::postgres::corrupt_row(format!(
                 "kosha.billing_invoices {:?}: {what}",
                 row.invoice_id
             ))

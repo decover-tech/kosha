@@ -544,9 +544,7 @@ mod pg {
     /// the batch size, so this only bounds the statement's memory.
     const INSERT_CHUNK_ROWS: usize = 5_000;
 
-    fn control_plane_error(e: sqlx::Error) -> KoshaError {
-        KoshaError::ControlPlane(e.to_string())
-    }
+    use crate::postgres::control_plane_error;
 
     /// Postgres clamps: quantities and times are `BIGINT`.
     fn to_i64(value: u64) -> i64 {

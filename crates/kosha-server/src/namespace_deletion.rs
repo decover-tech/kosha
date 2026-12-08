@@ -274,11 +274,7 @@ impl AppState {
                     ),
                 ))
             }
-            Err(e) => {
-                return Err(crate::control_store_unavailable(&format!(
-                    "control store: {e}"
-                )))
-            }
+            Err(e) => return Err(crate::server_error("control store", &e)),
         }
         // A branch goes through DELETE .../branch, which also reclaims the
         // prefixes of deleted ancestor branches only it kept alive; deleting
@@ -294,11 +290,7 @@ impl AppState {
                 ))
             }
             Ok(_) => {}
-            Err(e) => {
-                return Err(crate::control_store_unavailable(&format!(
-                    "control store: {e}"
-                )))
-            }
+            Err(e) => return Err(crate::server_error("control store", &e)),
         }
         let lock = self.publication_lock(id);
         let _guard = lock.lock().unwrap();
@@ -322,9 +314,7 @@ impl AppState {
                     .lock()
                     .unwrap()
                     .begin_deletion(&request, last)
-                    .map_err(|e| {
-                        crate::control_store_unavailable(&format!("control store: {e}"))
-                    })?;
+                    .map_err(|e| crate::server_error("control store", &e))?;
                 (
                     self.indexer
                         .manifest_cloned(id)
@@ -881,7 +871,7 @@ pub(crate) fn handle_delete_tenant(
                 ),
             )
         }
-        Err(e) => return crate::control_store_unavailable(&format!("control store: {e}")),
+        Err(e) => return crate::server_error("control store", &e),
     }
     // A retry of an unfinished deletion continues its record.
     let pending = state.controller.lock().unwrap().deletions(&DeletionFilter {
@@ -893,7 +883,7 @@ pub(crate) fn handle_delete_tenant(
         Ok(records) => records
             .into_iter()
             .find(|r| r.scope == DeletionScope::Tenant && r.subject == tenant),
-        Err(e) => return crate::control_store_unavailable(&format!("control store: {e}")),
+        Err(e) => return crate::server_error("control store", &e),
     };
     let record = match existing {
         Some(record) => record,
@@ -905,7 +895,7 @@ pub(crate) fn handle_delete_tenant(
                 .begin_deletion(&NewDeletion::tenant(tenant), 0);
             match begun {
                 Ok(record) => record,
-                Err(e) => return crate::control_store_unavailable(&format!("control store: {e}")),
+                Err(e) => return crate::server_error("control store", &e),
             }
         }
     };
@@ -956,7 +946,7 @@ pub(crate) fn handle_resume_deletions(body: &[u8], state: &AppState, auth: &auth
             Ok(None) => {
                 return api_error(ErrorCode::NotFound, &format!("deletion '{id}' not found"))
             }
-            Err(e) => return crate::control_store_unavailable(&format!("control store: {e}")),
+            Err(e) => return crate::server_error("control store", &e),
         },
         None => {
             let listed = state
@@ -966,7 +956,7 @@ pub(crate) fn handle_resume_deletions(body: &[u8], state: &AppState, auth: &auth
                 .deletions(&DeletionFilter::pending());
             match listed {
                 Ok(records) => records,
-                Err(e) => return crate::control_store_unavailable(&format!("control store: {e}")),
+                Err(e) => return crate::server_error("control store", &e),
             }
         }
     };
