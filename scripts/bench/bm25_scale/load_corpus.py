@@ -327,12 +327,18 @@ def main() -> None:
                 f"(mode={args.compact_mode}, synchronous, may take a while)..."
             )
             tc0 = time.time()
-            resp = session.post(
-                f"{args.host}/v1/admin/compact-namespace",
-                json={"namespace": args.namespace, "mode": args.compact_mode},
-                headers=headers,
-                timeout=7200,
-            )
+            # A pass that merged nothing because a size listing or a
+            # hydration failed is a retryable 503: retry it a few times.
+            for _ in range(5):
+                resp = session.post(
+                    f"{args.host}/v1/admin/compact-namespace",
+                    json={"namespace": args.namespace, "mode": args.compact_mode},
+                    headers=headers,
+                    timeout=7200,
+                )
+                if resp.status_code != 503 or not resp.json().get("retryable"):
+                    break
+                time.sleep(resp.json().get("retry_after_ms", 1000) / 1000)
             resp.raise_for_status()
             body = resp.json()
             print(f"compaction: {body} ({time.time() - tc0:.1f}s)")
