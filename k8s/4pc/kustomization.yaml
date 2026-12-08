@@ -104,19 +104,21 @@ patches:
                   volumeClaimTemplate:
                     spec:
                       storageClassName: kosha-ebs
-  # Kosha runs on the client cluster's own node group, tainted
-  # dedicated=kosha and labelled kosha.dev/node=true: 2 x r7g.large
-  # (Graviton, 2 vCPU / 16 GiB, ~14 GiB allocatable each; the image is
-  # multi-arch). It was 2 x r6i.xlarge (4 vCPU / 32 GiB), which ran at ~1% CPU
-  # and under 3% of its memory. arm64 pins the pods to the new nodes while
-  # the old r6i group drains (infra terraform/envs/aws/4pumps/kosha), so
-  # apply the infra node group before deploying this.
+  # Kosha runs on the client cluster's own nodes, tainted dedicated=kosha and
+  # labelled kosha.dev/node=true. Two groups carry that label: 2 x r6i.xlarge
+  # (amd64, 4 vCPU / 32 GiB), where Kosha runs today, and 2 x r7g.large
+  # (arm64, 2 vCPU / 16 GiB) from infra terraform/envs/aws/4pumps/kosha.
+  # Pinned to amd64 so a deploy changes the version, not the nodes and sizes
+  # as well: only v* tags build an arm64 image (release.yml build-arm64), so
+  # a main@sha256 image would not start on the arm nodes, and on 12-08 a
+  # query pod peaked at 13.8 GiB and 3.6 cores under load, above what the
+  # r7g.large sizing allows. Move to arm64 as its own change, on a tagged
+  # release, once it is measured.
   #
-  # Placement, by requests: ingest 3 GiB + one query 4 GiB on one node,
-  # indexer 2 GiB + the other query 4 GiB on the other, so a third query pod
-  # (HPA max 3, or a surge rollout) still fits beside either pair (11 GiB of
-  # ~14). Limits sum to at most 13 GiB per node. CPU requests (500m/250m)
-  # leave room the same way on 2 vCPU.
+  # Placement, by requests: ingest 2 CPU / 12 GiB + one query 1 / 10 GiB on
+  # one node, indexer 1 / 4 GiB + the other query on the other, so a third
+  # query pod (HPA max 3, or a surge rollout) fits beside the indexer pair
+  # (24 of ~29.8 GiB allocatable).
   - target:
       kind: Deployment
       name: kosha(-query|-indexer)?
@@ -125,7 +127,7 @@ patches:
         path: /spec/template/spec/nodeSelector
         value:
           kosha.dev/node: "true"
-          kubernetes.io/arch: arm64
+          kubernetes.io/arch: amd64
       - op: add
         path: /spec/template/spec/tolerations
         value:
@@ -144,19 +146,18 @@ patches:
           spec:
             containers:
               - name: kosha
-                # Peak RSS (VmHWM) was ~160 MB in the first hour after the
-                # 2026-12-03 restart, under live 4PC traffic; the cut-over is
-                # gated on a day's VmHWM (PR description). The in-memory id
-                # index is ~200-280 B per document (#785), about 0.8 GiB for
-                # this ~3M-chunk corpus if every namespace is written to.
-                # 6 GiB leaves room for segment builds in flight.
+                # The sizes 4PC has run since 2026-12-03 (0.5.3). The in-memory
+                # id index is ~200-280 B per document (#785), about 0.8 GiB
+                # for this ~3M-chunk corpus; the rest is the segment caches
+                # (binary defaults: 4 GiB cache, 8 GiB live watermark) and
+                # segment builds in flight.
                 resources:
                   requests:
-                    cpu: "500m"
-                    memory: "3Gi"
-                  limits:
                     cpu: "2"
-                    memory: "6Gi"
+                    memory: "12Gi"
+                  limits:
+                    cpu: "6"
+                    memory: "20Gi"
   - patch: |-
       apiVersion: apps/v1
       kind: Deployment
@@ -170,68 +171,21 @@ patches:
               - name: kosha
                 resources:
                   requests:
-                    cpu: "250m"
-                    memory: "2Gi"
+                    cpu: "1"
+                    memory: "4Gi"
                   limits:
-                    cpu: "2"
-                    memory: "5Gi"
-  # In-memory segment caches for ingest and indexer. Unset, they take the
-  # binary's defaults: 4 GiB segment cache and a live watermark of twice that
-  # (8 GiB), which sat under the old 20/12 GiB limits but is above the 6/5 GiB
-  # ones here (the staging OOM in k8s/stage/deployment-query-resources-patch.yaml
-  # was this: a cache budget sized for a bigger pod). Same rule as the query
-  # pods: segment + postings cache = live watermark, well under the limit.
-  - patch: |-
-      apiVersion: apps/v1
-      kind: Deployment
-      metadata:
-        name: kosha
-        namespace: kosha
-      spec:
-        template:
-          spec:
-            containers:
-              - name: kosha
-                env:
-                  - name: KOSHA_SEGMENT_CACHE_MAX_BYTES
-                    value: "1610612736"
-                  - name: KOSHA_VECTOR_POSTINGS_CACHE_MAX_BYTES
-                    value: "536870912"
-                  - name: KOSHA_SEGMENT_LIVE_MAX_BYTES
-                    value: "2147483648"
-  - patch: |-
-      apiVersion: apps/v1
-      kind: Deployment
-      metadata:
-        name: kosha-indexer
-        namespace: kosha
-      spec:
-        template:
-          spec:
-            containers:
-              - name: kosha
-                env:
-                  - name: KOSHA_SEGMENT_CACHE_MAX_BYTES
-                    value: "1073741824"
-                  - name: KOSHA_VECTOR_POSTINGS_CACHE_MAX_BYTES
-                    value: "536870912"
-                  - name: KOSHA_SEGMENT_LIVE_MAX_BYTES
-                    value: "1610612736"
-  # Query pods: prod's cache budget scaled to a 7 GiB limit by the same rule
-  # (segment cache + vector postings cache = live-bytes watermark < limit),
-  # keeping its ratio: 4 GiB live under 7 GiB, as 8 under 14 before. The
-  # live gate (MemoryLedger) queues, then 429s, a search that would pin more
-  # than that, so a smaller watermark trades memory for more cache misses
-  # and more queueing on the largest matters, not for OOMKills. The disk
-  # budgets (cache, hydrate request) and the 50Gi kosha-ebs volume are
-  # unchanged.
+                    cpu: "4"
+                    memory: "12Gi"
+  # Ingest and indexer segment caches: binary defaults (4 GiB segment cache,
+  # 8 GiB live watermark), which sit under the 20/12 GiB limits above, as on
+  # the running cell. Shrink them only with the limits (the staging OOM in
+  # k8s/stage/deployment-query-resources-patch.yaml was a cache budget sized
+  # for a bigger pod).
+  # Query pods: the budget 4PC runs today (segment cache 6 GiB + vector
+  # postings 2 GiB = 8 GiB live watermark, under the 14 GiB limit). On 12-08
+  # a load test peaked at 13.8 GiB per pod at that budget; the live gate
+  # (MemoryLedger) queues, then 429s, a search that would pin more.
   #
-  # KOSHA_SEARCH_THREADS_PER_QUERY: on 2 vCPU the shared rayon pool has 2
-  # threads, so an msearch of 2+ queries waiting for scoring permits can hold
-  # every pool thread while the permit holders need that pool for their BM25
-  # stats pass: a deadlock until the 10 s admission timeout (kosha#835). A
-  # private per-search pool keeps permit holders off the shared pool. Remove
-  # once #835 is fixed.
   - patch: |-
       apiVersion: apps/v1
       kind: Deployment
@@ -245,13 +199,11 @@ patches:
               - name: kosha
                 env:
                   - name: KOSHA_SEGMENT_CACHE_MAX_BYTES
-                    value: "3221225472"
+                    value: "6442450944"
                   - name: KOSHA_VECTOR_POSTINGS_CACHE_MAX_BYTES
-                    value: "1073741824"
+                    value: "2147483648"
                   - name: KOSHA_SEGMENT_LIVE_MAX_BYTES
-                    value: "4294967296"
-                  - name: KOSHA_SEARCH_THREADS_PER_QUERY
-                    value: "2"
+                    value: "8589934592"
                   - name: KOSHA_CACHE_MAX_BYTES
                     value: "42949672960"
                   # 12 GiB, not 3: the largest 4PC matter (~149K long
@@ -265,11 +217,11 @@ patches:
                     value: "6G"
                 resources:
                   requests:
-                    cpu: "500m"
-                    memory: "4Gi"
+                    cpu: "1"
+                    memory: "10Gi"
                   limits:
-                    cpu: "2"
-                    memory: "7Gi"
+                    cpu: "4"
+                    memory: "14Gi"
             volumes:
               - name: cache
                 ephemeral:
