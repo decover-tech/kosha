@@ -8,6 +8,76 @@ A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-08
+
+Everything merged to `main` since 0.7.0. It includes the four `0.7.x` hotfixes
+(0.7.1–0.7.4; #923, #926, #929, #932), which were built from `main`'s PRs and
+are listed under their own headings below. The new work is: write-path and
+namespace-deletion durability fixes, retryable error classification, graceful
+shutdown, split-mode indexer throughput, `http_logs` ingest and scan
+performance, Postgres session and migration timeouts, and opt-in f16 vector
+postings. The public HTTP API contract stays at 1.10.1. The admin API adds
+`POST /v1/admin/backfill-inverted-prefix`.
+
+### Upgrade notes
+
+- Boot migrations are now recorded in `kosha.schema_migrations`. A migration
+  runs again only when its recorded text differs. A current schema takes no
+  table lock at boot (#895).
+- Postgres sessions now set bounded `statement_timeout`, `lock_timeout` and
+  `idle_in_transaction_session_timeout` (`KOSHA_PG_STATEMENT_TIMEOUT_MS`,
+  `KOSHA_PG_LOCK_TIMEOUT_MS`, `KOSHA_PG_IDLE_IN_TRANSACTION_TIMEOUT_MS`;
+  #920). `KOSHA_PG_MIGRATION_LOCK_TIMEOUT_SECS` bounds the boot migration
+  lock wait (#895).
+- `k8s/prod` sizes ingest for an i4i.4xlarge node: 4 CPU / 64Gi requests,
+  13 CPU / 110Gi limits, and a 3 TB cache bound (#884). Deploy only after
+  the prod ingest node group runs i4i.4xlarge.
+- `KOSHA_VECTOR_QUANTIZATION=f16` (opt-in, #888) writes vector index
+  version 9 (10 at `KOSHA_VECTOR_WRITE_VERSION=5`). Releases before 0.8.0
+  cannot read it, so set it only after every pod runs 0.8.0.
+
+### Writes, WAL and namespace deletion
+
+- WAL writer and delete races (#886):
+  - An idle old writer's lone write can no longer land after a replacement
+    writer's seal is reclaimed.
+  - A multi-writer delete window is bounded.
+  - A split-mode indexer never resurrects a deleted namespace.
+- Writes are serialized against `DELETE /v1/namespaces/{ns}`. A write that
+  arrives during a delete no longer re-creates the namespace or its shards
+  inside the delete. A sharded delete also sweeps orphan shard rows (#936).
+- A sharded write that one touched shard's backlog refuses (429
+  `overloaded`, `publication_backlog` or `unindexed_backlog`) is refused
+  whole, before any shard applies its part. `_bulk` reports each item's own
+  shard status (#935).
+- A sharded write, conditional write, scripted update or delete-by-filter
+  that partly applied answers `outcome: "unknown"` instead of one shard's
+  retryable error, so it is not replayed twice (#887).
+- Split mode: an adopted indexer commit no longer gets a second copy of
+  writes held by a flush round or by restored documents (#890).
+- Split-mode WAL indexer:
+  - Records that a failed commit left applied are published on the next
+    tick. They are never committed twice after another indexer takes the
+    namespace over (#912).
+  - A round's WAL records are applied in one pass instead of
+    O(records × buffer) (#891).
+  - A WAL tail is indexed in pipelined rounds sized by
+    `KOSHA_WAL_ROUND_BYTES` (#896).
+  - A takeover reads segment id files only, not whole segments (#894).
+
+### Errors, timeouts and shutdown
+
+- S3 GETs, including ranged reads, have deadlines
+  (`KOSHA_S3_GET_FIRST_BYTE_TIMEOUT_MS`, `KOSHA_S3_GET_MIN_BYTES_PER_SEC`).
+  Control-store failures are classified as retryable 503 `control_store`
+  (#887).
+- On SIGTERM, builds in progress (flush, compaction, WAL indexer) can
+  publish within `KOSHA_HTTP_SHUTDOWN_GRACE_SECS`, instead of dying with the
+  process (#889).
+- Two #852 follow-ups (#889):
+  - The manifest refresher backs off on failures.
+  - A delete forgets deletion vectors it already uploaded.
+
 ### Compaction
 
 - A compaction pass that merged nothing because a transient S3 size listing
@@ -25,6 +95,161 @@ A `v*` tag publishes `decoverai/kosha:X.Y.Z`, `:X.Y` and `:latest`
   `manifest_changed`, `input_evicted`, `namespace_not_loaded`) instead of
   `200` with `merged: false`; an async job ends `failed` with the
   error. Retry it. A pass that merged at least one group is still a `200`.
+- Multiple indexer replicas no longer starve each other at
+  `KOSHA_COMPACTION_MAX_CONCURRENT=1`. A replica that cannot take the lease
+  on its first due namespace tries the next one (#919).
+
+### Ingest and query performance
+
+- `http_logs` ingest (#922):
+  - Local flush and S3 publication pipeline per namespace
+    (`KOSHA_FLUSH_WORKERS`, `KOSHA_FLUSH_BACKLOG_FACTOR`).
+  - Direct `_bulk` and `append_only` `/documents` paths.
+  - zstd and 8-shard `http_logs`.
+- `http_logs` ingest and scans (#927):
+  - O(1) `unindexed_usage`.
+  - A `RwLock` namespace map.
+  - A striped append-only local WAL (`KOSHA_WAL_STRIPES`,
+    `KOSHA_LOCAL_WAL_ROLL_BYTES`).
+  - A faster `_bulk` response path.
+  - Faster 7-day scans and selective cold S3 hydration.
+- Segment-cache hits are O(1) via recency stamps and take a shared lock
+  (#931).
+- Posting spans are read with one positional read, and a one-off full decode
+  borrows its bytes (#921).
+- Opt-in f16 vector posting entries (`KOSHA_VECTOR_QUANTIZATION=f16`): -24%
+  per 1536-d segment (#888).
+- The v9 blocked inverted dictionary and `inverted.prefix`, with online
+  backfill (#923, #925). Unseen BM25 and composite-query latency (#926).
+  Hot-NVMe warm-up (#929, #932). See 0.7.1–0.7.4.
+
+### Operations
+
+- `k8s/stage` writers use sized posting shards
+  (`KOSHA_POSTING_SHARD_LAYOUT=sized`, #881).
+- A staging test run can hold the automatic deploy from `main` (#882).
+- CI runs on Tachyon runners (#878).
+- Docs: the #913 build-cap comments are corrected (#917). The `http_logs`
+  benchmark results and harness fixes are in (#918).
+
+## [0.7.4] - 2026-12-06
+
+Hotfix on the `0.7.x` line carrying PR #932 (Hot-NVMe `posting_blob_presence` fast path & zero-clone cache updates, plus class-first `warm::plan` ordering):
+
+- **Eliminate `22–40 ms` Hot-NVMe per-query `hydrate` overhead (#932)**:
+  - `ensure_query_dict_and_postings` now records `"inverted.idx"` alongside
+    confirmed local posting shards and short-circuits cached whole-file
+    segments at the top of the loop with zero disk `stat()` syscalls and zero
+    S3 GETs (previously 0% presence hits on v9 blocked Hot-NVMe segments).
+  - Unseen terms on whole-file segments skip re-statting already-cached files
+    and only verify newly touched shards.
+  - `ensure_query_dict_and_postings`, `ensure_query_postings`, and
+    `ensure_posting_blobs_local` drop their `Arc` read snapshot before locking
+    `posting_blob_presence`, so `Arc::make_mut` mutates in place instead of
+    deep-cloning the entire namespace presence `HashMap` on every miss.
+- **Class-first tie-breaking in `warm::plan` (#932)**:
+  - Changes tie-break ordering from `(candidate, segment, class)` to
+    `(candidate, class, segment)` so `warm_run` batches `Postings` across all
+    segments at full `batch_len` concurrency and completes BM25 warming before
+    downloading bulk `DocStore`/`Vectors` files.
+
+## [0.7.3] - 2026-12-06
+
+Hotfix on the `0.7.x` line carrying PR #929 (bloom short-circuit fix, parallel
+span writers, fast two-stage background warmup, and opt-in hot-NVMe pinned pool):
+
+- **Fix multi-word OR rare-term `500 CorruptSegment` on v9 blocked segments (#929)**:
+  `SegmentReader` (`contains_term`, `postings`, `read_postings`,
+  `postings_for_terms`, `scoring_postings_for_terms`, `posting_span_len`,
+  `dict_block_spans`, `posting_term_spans`, and `field_lengths`) now
+  short-circuits on `term_may_exist_in_footer` before probing
+  `SplitToc::Blocked`, matching `ensure_query_dict_and_postings`'s per-term
+  pruning so bloom/field-index-rejected terms never touch unfetched dictionary
+  blocks or set `blob_read_failure`.
+- **Parallel `SpanWriteQueue` workers + configurable queue cap (#929)**: spawns
+  a bounded pool of background span-writer threads (`KOSHA_SPAN_WRITE_WORKERS`,
+  default `4`, max `16`) and raises default `SPAN_WRITE_QUEUE_BYTES` to
+  `512 MiB` (override via `KOSHA_SPAN_WRITE_QUEUE_BYTES`), preventing span
+  drops under `KOSHA_RANGED_GET_CONCURRENCY=256` bursts so warm repeats stay on
+  local disk (`~30 ms` vs re-fetching dropped spans from S3).
+- **Fast active-segment warmup listing, blocked-dict budget accounting &
+  two-stage background deep-warm (#929)**:
+  - `WarmStorage::list_objects` lists only active manifest segment prefixes in
+    parallel (`s3.list_many_with_sizes`) instead of paginating the entire
+    namespace prefix (cutting Haven Health boot listing from `18 min` to `~3 s`).
+  - Whole `inverted.idx` on v9 blocked segments in ranged dict mode moves from
+    `FileClass::Scoring` into `FileClass::Postings` so boot scoring stays lean
+    (`footer.json` + `doc_store.offsets` + `inverted.prefix`) while deep-warm
+    promotes whole `inverted.idx` + `postings-*.bin` onto local NVMe.
+  - Two-stage boot warm-up (`KOSHA_WARMUP_BACKGROUND_DEEP`, default `on`) gates
+    `/v1/readyz` only on `FileClass::Scoring` and runs `Postings`/`DocStore`/
+    `Vectors` asynchronously in the background (`deep_boot` in
+    `GET /v1/admin/warmup-status`). Newly pinned namespaces also trigger
+    full-namespace re-warming on `KOSHA_QUERY_POOL=pinned` without a pod
+    restart.
+- **Hot-NVMe pinned-pool Kustomize component (#929)**: adds opt-in
+  `k8s/components/pinned-pool-nvme` (composing on `k8s/components/pinned-pool`)
+  with dedicated query-NVMe scheduling, strict per-host anti-affinity,
+  `/var/lib/kosha-cache` hostPath, and a Karpenter v1 `NodePool`/`EC2NodeClass`
+  example.
+
+## [0.7.2] - 2026-12-06
+
+Hotfix on the `0.7.x` line carrying PR #926 (unseen 1-word & 3-word composite
+BM25 latency optimizations):
+
+- **Eliminate unused `_all` double-fetching on field-restricted queries (#926)**:
+  `union_terms_for_segments`, `namespace_stats_terms_for_segments`, and
+  `posting_terms_for_segments` omit bare `_all` keys when `fields` /
+  `match_phrase.field` restricts the query and every segment has a per-field
+  index (`footer.field_index`), cutting unseen S3 GETs and bytes by `2×` and
+  skipping redundant `_all` dictionary probes in `missing_required_term` and
+  namespace `df`.
+- **Composite `rank_by` & per-term bloom/field pruning (#926)**: extends
+  `term_bloom_prune_mode` / `segment_may_match_query_terms` to pure-BM25
+  composite `rank_by` queries (`TermBloomMode::Or`) while preserving 1-round
+  cold-pod footer+scaffolding collapse when footers are not yet local, and
+  prunes absent `(segment, term)` pairs against `footer.term_bloom` and
+  `footer.field_index` before issuing ranged S3 GETs.
+- **Pipelined dict→posting hydration + `KOSHA_RANGED_GET_CONCURRENCY` (#926)**:
+  decouples sub-object ranged GET fan-out (`KOSHA_RANGED_GET_CONCURRENCY`,
+  default `256`) from whole-file `KOSHA_SCORING_HYDRATE_CONCURRENCY` (`64`),
+  pipelines `dict_block → decode → posting_span` per segment on one shared
+  Tokio semaphore (`dict_spans::hydrate_pipelined`) without a global Round 1 →
+  Round 2 barrier, and skips redundant `tokio::fs::metadata` hops on
+  known-remote ranged reads (`S3RangeClient::fetch_remote`).
+- **Prod ConfigMap**: persists `KOSHA_INVERTED_PREFIX_INDEX: "on"` in
+  `k8s/prod/configmap-patch.yaml` now that all prod pods run `0.7.1+`.
+
+## [0.7.1] - 2026-12-06
+
+Hotfix on the `0.7.0` line carrying only PR #923 (v9 blocked inverted
+dictionary + `inverted.prefix` sparse prefix index):
+
+- **Blocked inverted dictionary + `inverted.prefix` sidecar (#923)**:
+  adds v9 blocked `inverted.idx` (independently zstd-compressed ~32 KiB
+  front-coded sorted dictionary blocks + trailing prefix index) and a tiny
+  standalone `inverted.prefix` sidecar (~10–40 KiB per 30 MiB dictionary,
+  including a 256-bit posting-shard inventory bitmap), plus ranged
+  dictionary-block hydration (`DictSpanHydrator`, `inverted.idx.spans/`,
+  `kosha-dict-promote`) across both cold and cached-verdict search paths.
+  Cold point-lookup BM25 queries across large multi-segment namespaces
+  fetch only `inverted.prefix` + covering dictionary blocks instead of
+  whole ~30 MiB `inverted.idx` files, preventing `search_hydration_limit`
+  429s while keeping wildcard/fuzzy/prefix queries falling back cleanly to
+  whole `inverted.idx`.
+- **Online in-place backfill (`POST /v1/admin/backfill-inverted-prefix`)**:
+  converts existing compacted v6 segments in place across both unsharded
+  and sharded namespaces without re-indexing (`concurrency` parallel
+  workers, downloading only `footer.json` + `inverted.idx`, uploading
+  `inverted.idx` → `inverted.prefix` → `footer.json` + `_COMMIT` in safe
+  reader order, and publishing updated manifests with `ipx: true`).
+- **Rolling-upgrade safe**: `KOSHA_INVERTED_PREFIX_INDEX` defaults to
+  `auto` (fresh flushes keep monolithic v6 while compaction preserves v9);
+  flip `KOSHA_INVERTED_PREFIX_INDEX=on` once every pod runs `0.7.1+`.
+  Also adds `KOSHA_DICT_BLOCK_CACHE_MAX_BYTES`,
+  `KOSHA_INVERTED_DICT_READ_MODE`, and
+  `KOSHA_DICT_SPAN_{COALESCE_GAP_BYTES,PROMOTE_GETS,PROMOTE_BYTES}`.
 
 ## [0.7.0] - 2026-12-06
 
