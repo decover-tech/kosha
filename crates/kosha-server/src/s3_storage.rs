@@ -1091,6 +1091,7 @@ impl S3Storage {
             ))
             .build();
         self.client = aws_sdk_s3::Client::from_conf(config);
+        self.get = GetClient::new(&self.client, self.get.timeouts);
         self
     }
 

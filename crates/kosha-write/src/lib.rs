@@ -7460,16 +7460,12 @@ mod tests {
             &idx.bm25_params,
         );
         buf.retain(|doc, _| !deleted.contains(&doc.id));
-        buf.approx_bytes += record
-            .documents
-            .iter()
-            .map(approx_document_bytes)
-            .sum::<u64>();
         buf.push_write(seq, record.documents.iter().cloned());
         (buf.documents, buf.seqs) = dedupe_buffered_last_wins(
             std::mem::take(&mut buf.documents),
             std::mem::take(&mut buf.seqs),
         );
+        buf.rebuild_metadata();
         state.wal_sequence = state.wal_sequence.max(seq);
     }
 
