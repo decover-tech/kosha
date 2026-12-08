@@ -246,7 +246,11 @@ runs:
           image="${image}@${digest}"
         fi
         echo "::notice title=kosha image::${image}"
-        kustomize edit set image "kosha=${image}"
+        # Also by its renamed name: k8s/4pc builds on ../prod, whose images
+        # entry already renamed kosha to decoverai/kosha:<pinned release>, so
+        # an override of "kosha" alone matched nothing there and every 4pc
+        # deploy ran prod's pinned release whatever image_tag said.
+        kustomize edit set image "kosha=${image}" "decoverai/kosha=${image}"
         secret_args=(
           --from-literal=database-url="$DATABASE_URL"
           --from-literal=bootstrap-api-key="$KOSHA_API_KEY"
