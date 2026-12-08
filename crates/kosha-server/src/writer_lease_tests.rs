@@ -23,6 +23,9 @@ struct LeasedStore {
     /// Every manifest a fenced CAS committed, in order.
     committed_log: Arc<Mutex<Vec<kosha_core::Manifest>>>,
     cas_calls: Arc<std::sync::atomic::AtomicUsize>,
+    /// Runs once, at the start of the next `manifest_versions`: something
+    /// another process does while a delete lists the store.
+    on_versions: Arc<Mutex<Option<Hook>>>,
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
@@ -45,6 +48,7 @@ impl LeasedStore {
             on_cas: Default::default(),
             committed_log: Default::default(),
             cas_calls: Default::default(),
+            on_versions: Default::default(),
         }
     }
 }
@@ -94,6 +98,12 @@ impl ControlStore for LeasedStore {
     }
     fn list_namespaces(&self) -> Vec<NamespaceId> {
         self.inner.lock().unwrap().list_namespaces().to_vec()
+    }
+    fn manifest_versions(&self) -> Result<Vec<(NamespaceId, u64)>, KoshaError> {
+        if let Some(hook) = self.on_versions.lock().unwrap().take() {
+            hook();
+        }
+        self.inner.lock().unwrap().manifest_versions()
     }
     fn namespace_count(&self) -> usize {
         self.inner.lock().unwrap().namespace_count()
@@ -5035,3 +5045,6 @@ fn a_delete_by_the_ingest_after_a_failed_indexer_commit_stays_deleted() {
         a.indexer.manifest_version(&ns())
     );
 }
+
+#[path = "delete_gate_tests.rs"]
+mod delete_gate_tests;

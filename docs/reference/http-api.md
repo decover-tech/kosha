@@ -44,7 +44,11 @@ and `GET /readyz` (unauthenticated probes, also served as `/v1/healthz` and
 Elasticsearch handshake `GET /` and `GET /_cluster/health` for log shippers.
 
 **Deleting a namespace** (`DELETE /v1/namespaces/{ns}`) runs on the ingest pod
-under the namespace's publication lock:
+under the namespace's publication lock. While it runs, writes to the namespace
+and its shards on that pod are refused with a retryable 503
+(`details.reason: "namespace_deleting"`, `Retry-After: 1`); the delete first
+waits for writes already in progress to answer (see
+[guarantees](../guarantees.md#writes-that-race-a-namespace-delete)).
 
 1. The control store drops the namespace and its manifest. It keeps the highest
    manifest version the namespace reached (`kosha.retired_namespaces` in
@@ -57,8 +61,14 @@ under the namespace's publication lock:
    records is kept until those flush, and the deletion is recorded durably in
    the WAL stream (`discarded`), so recovery skips the deleted namespace's
    records in it.
-3. Its local segment directory and per-namespace caches are removed.
-4. With S3 configured, every object under the namespace's prefix
+3. Every shard namespace of it (`{ns}/_shard-NNNN`) the control store or the
+   writer holds goes the same way, each under its own locks, including shards
+   the namespace's manifest no longer lists. Then its local segment directory
+   and per-namespace caches are removed.
+4. If the namespace exists again by now (re-created by another pod), or a
+   shard of it could not be dropped, its storage is not erased and the record
+   stays pending (`last_error` says why).
+   Otherwise, with S3 configured, every object under the namespace's prefix
    (`{KOSHA_S3_PREFIX}/{tenant}/{ns}/`) is deleted before the response returns,
    and the prefix is then listed again. If the delete fails or the listing is
    not empty, the namespace is still deleted and the response says

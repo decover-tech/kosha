@@ -207,7 +207,7 @@ pub(crate) fn split_nonempty_namespace(
     if let Some(response) = read_only_rejection(state, root) {
         return Err(response);
     }
-    state.ensure_writable(root)?;
+    let _gate = state.ensure_writable(root)?;
 
     // Serialize split with branch creation/deletion so lineage references stay
     // consistent across the multi-row commit.
@@ -521,7 +521,7 @@ pub(crate) fn grow_sharded_namespace(
     if let Some(response) = read_only_rejection(state, root) {
         return Err(response);
     }
-    state.ensure_writable(root)?;
+    let _gate = state.ensure_writable(root)?;
 
     let _branch_guard = state.branch_lock.lock().unwrap_or_else(|p| p.into_inner());
 
