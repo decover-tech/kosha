@@ -128,6 +128,8 @@ mod s3_storage;
 mod s3_wal;
 mod schema_rules;
 mod scripted_update;
+#[cfg(test)]
+mod shard_backlog_precheck_tests;
 #[cfg(all(test, feature = "s3"))]
 mod storage_unavailable_tests;
 #[cfg(feature = "s3")]
@@ -13143,14 +13145,35 @@ fn handle_index_with_mode(body: &[u8], state: &AppState, append_only: bool) -> S
 /// round-trips. `Err` carries a ready-to-send HTTP error response.
 pub(crate) fn index_documents_direct(
     ns: NamespaceId,
-    mut documents: Vec<kosha_core::Document>,
+    documents: Vec<kosha_core::Document>,
     condition: Option<kosha_core::WriteCondition>,
     disable_backpressure: bool,
     append_only: bool,
     state: &AppState,
 ) -> Result<IndexResponse, String> {
+    index_documents(
+        ns,
+        documents,
+        condition,
+        disable_backpressure,
+        append_only,
+        state,
+    )
+    .map_err(WriteError::into_response)
+}
+
+/// [`index_documents_direct`], keeping a failed sharded write's per-shard
+/// results ([`WriteError`]) for `_bulk`'s per-item statuses.
+pub(crate) fn index_documents(
+    ns: NamespaceId,
+    mut documents: Vec<kosha_core::Document>,
+    condition: Option<kosha_core::WriteCondition>,
+    disable_backpressure: bool,
+    append_only: bool,
+    state: &AppState,
+) -> Result<IndexResponse, WriteError> {
     if let Err(e) = normalize_base64_vectors(&mut documents) {
-        return Err(api_error(ErrorCode::InvalidArgument, &e));
+        return Err(api_error(ErrorCode::InvalidArgument, &e).into());
     }
     check_field_values(&documents)?;
 
@@ -13184,18 +13207,17 @@ pub(crate) fn index_documents_direct(
     }
     check_document_write(state, &ns, &documents)?;
     // Usage (#348) meters what the client sent, before embedding.
-    let logical_bytes = usage::documents_logical_bytes(&documents);
+    let logical_bytes = usage_by_shard(state, &ns, &documents, |docs| {
+        usage::documents_logical_bytes(docs.iter().copied())
+    });
     embed_documents(state, &ns, &mut documents)?;
     check_embedded_dims(state, &ns, &documents)?;
-    let vector_dimensions = state
-        .usage
-        .as_ref()
-        .map_or(0, |_| usage::documents_vector_dimensions(&documents));
-    let count = write_routed(state, &ns, documents, false, mode)?;
-    state.metrics.record_indexed(count as u64);
-    if let Some(meter) = state.usage.as_ref() {
-        meter.record_write(&ns, logical_bytes, count as u64, vector_dimensions);
-    }
+    let vector_dimensions = usage_by_shard(state, &ns, &documents, |docs| {
+        usage::documents_vector_dimensions(docs.iter().copied())
+    });
+    let written = write_routed(state, &ns, documents, false, mode);
+    record_routed_write(state, &ns, &logical_bytes, &vector_dimensions, &written);
+    let count = written?;
     Ok(IndexResponse {
         indexed_count: count,
         namespace: ns,
@@ -13502,9 +13524,9 @@ fn write_routed(
     documents: Vec<kosha_core::Document>,
     replace: bool,
     mode: WriteMode,
-) -> Result<usize, String> {
+) -> Result<usize, WriteError> {
     if let Some(response) = read_only_rejection(state, ns) {
-        return Err(response);
+        return Err(response.into());
     }
     if let Some(shards) = state.indexer.shard_count(ns) {
         pin_sharded_vector_dims(state, ns, shards, &documents)?;
@@ -13519,11 +13541,10 @@ fn write_routed(
             return state.tenant_limits.with_storage_admission(&tenant, || {
                 check_namespace_storage(state, ns, &tenant, max, &documents, replace)?;
                 write_to_shards(state, ns, documents, replace, write, mode)
-                    .map_err(|f| f.render(mode))
             });
         }
     }
-    write_to_shards(state, ns, documents, replace, write, mode).map_err(|f| f.render(mode))
+    write_to_shards(state, ns, documents, replace, write, mode)
 }
 
 /// Apply documents already routed to a single target namespace (an unsharded
@@ -13601,22 +13622,254 @@ fn write_to_shards(
         WriteMode,
     ) -> Result<usize, WriteFailure>,
     mode: WriteMode,
-) -> Result<usize, WriteFailure> {
+) -> Result<usize, WriteError> {
     let Some(shards) = state.indexer.shard_count(ns) else {
-        return write(state, ns, documents, mode);
+        return write(state, ns, documents, mode).map_err(|f| f.render(mode).into());
     };
     let routed = route_to_shards(ns, shards, documents);
-    let results = fan_out_shards(
-        routed,
-        |(shard, docs)| match shard_forward::try_forward_write(
-            state, ns, &shard, &docs, replace, mode,
-        ) {
+    if let Some(response) = sharded_write_backpressure(state, routed.iter().map(|(s, _)| s), mode) {
+        return Err(response.into());
+    }
+    let results = fan_out_shards(routed, |(shard, docs)| {
+        let result = match shard_forward::try_forward_write(state, ns, &shard, &docs, replace, mode)
+        {
             shard_forward::ForwardOutcome::Forwarded(Ok(n)) => Ok(n),
             shard_forward::ForwardOutcome::Forwarded(Err(resp)) => Err(WriteFailure::from(resp)),
             shard_forward::ForwardOutcome::Local => write(state, &shard, docs, mode),
+        };
+        (shard, result.map(ShardWrite::plain))
+    });
+    let written = collect_shard_writes(shards, mode, results)?;
+    Ok(written.iter().map(|w| w.count).sum())
+}
+
+/// The 429 that refuses a write to a sharded namespace as a whole, before
+/// any shard applies its part, when a shard it touches is past its
+/// unindexed or publication backlog bound. Each shard's own check
+/// ([`index_into_with`]) refuses only its own part, after the other shards
+/// applied theirs, and the 429 then said "not applied" for a write that
+/// mostly was. A backlogged shard then takes its write path in the same
+/// order as [`index_into_with`]: [`AppState::ensure_writable`] first (a pod
+/// that may not write the shard answers that, not 429, and queues no
+/// publication for it), then the real check, which queues the shard for
+/// publication and logs the refusal as before. A shard another pod owns is
+/// left to its owner's check: asking it would cost a round trip.
+pub(crate) fn sharded_write_backpressure<'a>(
+    state: &AppState,
+    shards: impl IntoIterator<Item = &'a NamespaceId>,
+    mode: WriteMode,
+) -> Option<String> {
+    if mode.skip_backpressure {
+        return None;
+    }
+    shards
+        .into_iter()
+        .filter(|shard| shard_forward::surely_local(state, shard) && state.write_backlogged(shard))
+        .find_map(|shard| match state.ensure_writable(shard) {
+            Err(response) => Some(response),
+            Ok(_writable) => state.unindexed_backpressure(shard),
+        })
+}
+
+/// One shard's part of a sharded write that it applied: documents written
+/// and, for a conditional write, each document's result with its index in
+/// the request.
+#[derive(Debug, Default)]
+pub(crate) struct ShardWrite {
+    count: usize,
+    items: Vec<(usize, kosha_core::WriteItemResult)>,
+}
+
+impl ShardWrite {
+    fn plain(count: usize) -> Self {
+        Self {
+            count,
+            items: Vec::new(),
+        }
+    }
+}
+
+/// A write that failed, before it is answered. A sharded write that failed
+/// on some shard keeps every shard's own result, so `_bulk` answers each
+/// item from its own shard (OpenSearch semantics) and usage counts the parts
+/// that applied, while the native routes answer the write as a whole
+/// ([`Self::into_response`]), unchanged.
+#[derive(Debug)]
+pub(crate) enum WriteError {
+    /// The answer for the whole write.
+    Response(String),
+    /// Every shard's result, by shard number, at least one a failure.
+    Shards {
+        shards: u32,
+        mode: WriteMode,
+        results: Vec<(NamespaceId, Result<ShardWrite, WriteFailure>)>,
+    },
+}
+
+impl From<String> for WriteError {
+    fn from(response: String) -> Self {
+        Self::Response(response)
+    }
+}
+
+/// A document's own outcome in a sharded write that failed on some shard:
+/// its shard applied its part (with the document's result for a
+/// conditional write), or the index of its shard's error response.
+pub(crate) type DocumentOutcome = Result<Option<kosha_core::WriteItemResult>, usize>;
+
+impl WriteError {
+    /// One answer for the whole write ([`combine_shard_writes`]).
+    pub(crate) fn into_response(self) -> String {
+        match self {
+            Self::Response(response) => response,
+            Self::Shards { mode, results, .. } => {
+                let results = results
+                    .into_iter()
+                    .map(|(_, r)| r.map(|w| w.count))
+                    .collect();
+                match combine_shard_writes(results) {
+                    Err(failure) => failure.render(mode),
+                    Ok(_) => api_error(ErrorCode::Internal, "sharded write failed on no shard"),
+                }
+            }
+        }
+    }
+
+    /// Documents written by the shards that applied their part, and those
+    /// shards' numbers.
+    fn applied(&self) -> (usize, Vec<u32>) {
+        let Self::Shards { results, .. } = self else {
+            return (0, Vec::new());
+        };
+        results
+            .iter()
+            .filter_map(|(shard, r)| Some((r.as_ref().ok()?.count, shard_number(shard))))
+            .fold((0, Vec::new()), |(n, mut shards), (count, shard)| {
+                shards.push(shard);
+                (n + count, shards)
+            })
+    }
+
+    /// Each document's own outcome, in request order, for `ids` (the
+    /// write's document ids, in request order), with the failed shards'
+    /// rendered responses; `Err`: the answer for the whole write, when it
+    /// failed before reaching its shards or the namespace is not sharded.
+    pub(crate) fn per_document(
+        self,
+        ids: &[&str],
+    ) -> Result<(Vec<DocumentOutcome>, Vec<String>), String> {
+        let Self::Shards {
+            shards,
+            mode,
+            results,
+        } = self
+        else {
+            return Err(self.into_response());
+        };
+        let mut failures = Vec::new();
+        let mut by_shard: HashMap<u32, Result<(), usize>> = HashMap::new();
+        let mut items: HashMap<usize, kosha_core::WriteItemResult> = HashMap::new();
+        for (shard, result) in results {
+            let outcome = match result {
+                Ok(written) => {
+                    items.extend(written.items);
+                    Ok(())
+                }
+                Err(failure) => {
+                    failures.push(failure.render(mode));
+                    Err(failures.len() - 1)
+                }
+            };
+            by_shard.insert(shard_number(&shard), outcome);
+        }
+        let outcomes = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let shard = kosha_core::sharding::shard_for_document(id, shards);
+                match by_shard.get(&shard) {
+                    Some(Err(failure)) => Err(*failure),
+                    _ => Ok(items.remove(&i)),
+                }
+            })
+            .collect();
+        Ok((outcomes, failures))
+    }
+}
+
+fn shard_number(shard: &NamespaceId) -> u32 {
+    kosha_core::sharding::shard_index_of(shard).unwrap_or_default()
+}
+
+/// The shards' parts of a sharded write, or, when any shard failed, every
+/// shard's result kept for the caller to answer from
+/// ([`WriteError::Shards`]).
+fn collect_shard_writes(
+    shards: u32,
+    mode: WriteMode,
+    results: Vec<(NamespaceId, Result<ShardWrite, WriteFailure>)>,
+) -> Result<Vec<ShardWrite>, WriteError> {
+    if results.iter().any(|(_, r)| r.is_err()) {
+        return Err(WriteError::Shards {
+            shards,
+            mode,
+            results,
+        });
+    }
+    Ok(results.into_iter().filter_map(|(_, r)| r.ok()).collect())
+}
+
+/// Usage (#348) of a write's documents per shard they route to (one entry
+/// for an unsharded namespace; none without usage metering), so a write
+/// that failed on some shards meters only the parts that applied.
+fn usage_by_shard<'a>(
+    state: &AppState,
+    ns: &NamespaceId,
+    documents: &'a [kosha_core::Document],
+    measure: impl Fn(&[&'a kosha_core::Document]) -> u64,
+) -> Vec<u64> {
+    if state.usage.is_none() {
+        return Vec::new();
+    }
+    let shards = state.indexer.shard_count(ns).unwrap_or(1);
+    let mut groups: Vec<Vec<&kosha_core::Document>> = vec![Vec::new(); shards as usize];
+    for doc in documents {
+        groups[kosha_core::sharding::shard_for_document(&doc.id.0, shards) as usize].push(doc);
+    }
+    groups.iter().map(|group| measure(group)).collect()
+}
+
+/// Count and meter a write that `result` says applied all of `documents`'
+/// usage (`bytes`, `dims` from [`usage_by_shard`]), or, when some shard
+/// failed, only the shards that applied their part.
+fn record_routed_write(
+    state: &AppState,
+    ns: &NamespaceId,
+    bytes: &[u64],
+    dims: &[u64],
+    result: &Result<usize, WriteError>,
+) {
+    let (count, applied) = match result {
+        Ok(count) => (*count, None),
+        Err(error) => match error.applied() {
+            (0, _) => return,
+            (count, shards) => (count, Some(shards)),
         },
-    );
-    combine_shard_writes(results)
+    };
+    state.metrics.record_indexed(count as u64);
+    let Some(meter) = state.usage.as_ref() else {
+        return;
+    };
+    let sum = |per_shard: &[u64]| -> u64 {
+        match &applied {
+            None => per_shard.iter().sum(),
+            Some(shards) => shards
+                .iter()
+                .filter_map(|s| per_shard.get(*s as usize))
+                .sum(),
+        }
+    };
+    meter.record_write(ns, sum(bytes), count as u64, sum(dims));
 }
 
 /// Make `ns` append-ready from its segments' id files and footers alone
@@ -14024,12 +14277,12 @@ fn write_conditional_sharded(
     documents: Vec<kosha_core::Document>,
     replace: bool,
     mode: WriteMode,
-) -> Result<(usize, Vec<kosha_core::WriteItemResult>), String> {
+) -> Result<(usize, Vec<kosha_core::WriteItemResult>), WriteError> {
     condition
         .validate()
         .map_err(|e| api_error(ErrorCode::InvalidArgument, &e))?;
     if let Some(response) = read_only_rejection(state, root) {
-        return Err(response);
+        return Err(response.into());
     }
     let total_docs = documents.len();
     let mut grouped: std::collections::BTreeMap<u32, Vec<(usize, kosha_core::Document)>> =
@@ -14042,6 +14295,10 @@ fn write_conditional_sharded(
         .into_iter()
         .map(|(s, docs)| (kosha_core::sharding::shard_namespace(root, s), docs))
         .collect();
+    if let Some(response) = sharded_write_backpressure(state, groups.iter().map(|(s, _)| s), mode) {
+        return Err(response.into());
+    }
+    let shard_names: Vec<NamespaceId> = groups.iter().map(|(s, _)| s.clone()).collect();
     let per_shard = fan_out_shards(groups, |(shard_ns, items)| {
         let indices: Vec<usize> = items.iter().map(|(i, _)| *i).collect();
         let mut shard_docs: Vec<kosha_core::Document> = items.into_iter().map(|(_, d)| d).collect();
@@ -14088,11 +14345,19 @@ fn write_conditional_sharded(
             indices.into_iter().zip(item_results).collect();
         Ok::<(usize, Vec<(usize, kosha_core::WriteItemResult)>), String>((count, paired))
     });
+    let results = shard_names
+        .into_iter()
+        .zip(per_shard)
+        .map(|(shard, result)| {
+            let result = result.map(|(count, items)| ShardWrite { count, items });
+            (shard, result.map_err(WriteFailure::from))
+        })
+        .collect();
     let mut total_written = 0usize;
     let mut paired = Vec::with_capacity(total_docs);
-    for (count, items) in combine_shard_responses(per_shard, |(count, _)| *count > 0, mode)? {
-        total_written += count;
-        paired.extend(items);
+    for written in collect_shard_writes(shards, mode, results)? {
+        total_written += written.count;
+        paired.extend(written.items);
     }
     paired.sort_by_key(|(idx, _)| *idx);
     let ordered = paired.into_iter().map(|(_, item)| item).collect();
@@ -14202,7 +14467,7 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
                 namespace,
                 results: Some(results),
             }),
-            Err(response) => response,
+            Err(error) => error.into_response(),
         };
     }
     let conditional_mu = request
@@ -14231,30 +14496,33 @@ fn handle_replace(body: &[u8], state: &AppState) -> String {
     if let Err(response) = check_document_write(state, &namespace, &documents) {
         return response;
     }
-    let logical_bytes = usage::documents_logical_bytes(&documents);
+    let logical_bytes = usage_by_shard(state, &namespace, &documents, |docs| {
+        usage::documents_logical_bytes(docs.iter().copied())
+    });
     if let Err(response) = embed_documents(state, &namespace, &mut documents) {
         return response;
     }
     if let Err(response) = check_embedded_dims(state, &namespace, &documents) {
         return response;
     }
-    let vector_dimensions = state
-        .usage
-        .as_ref()
-        .map_or(0, |_| usage::documents_vector_dimensions(&documents));
-    match write_routed(state, &namespace, documents, true, mode) {
-        Ok(count) => {
-            state.metrics.record_indexed(count as u64);
-            if let Some(meter) = state.usage.as_ref() {
-                meter.record_write(&namespace, logical_bytes, count as u64, vector_dimensions);
-            }
-            json_ok(&IndexResponse {
-                indexed_count: count,
-                namespace,
-                results,
-            })
-        }
-        Err(response) => response,
+    let vector_dimensions = usage_by_shard(state, &namespace, &documents, |docs| {
+        usage::documents_vector_dimensions(docs.iter().copied())
+    });
+    let written = write_routed(state, &namespace, documents, true, mode);
+    record_routed_write(
+        state,
+        &namespace,
+        &logical_bytes,
+        &vector_dimensions,
+        &written,
+    );
+    match written {
+        Ok(count) => json_ok(&IndexResponse {
+            indexed_count: count,
+            namespace,
+            results,
+        }),
+        Err(error) => error.into_response(),
     }
 }
 

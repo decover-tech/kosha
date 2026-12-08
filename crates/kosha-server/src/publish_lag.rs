@@ -221,6 +221,16 @@ impl PublicationLag {
         Some(now.saturating_duration_since(since))
     }
 
+    /// [`Self::observe`] without recording anything: the age `observe`
+    /// would return at `now`, an unseen gap counting as just started.
+    pub(crate) fn peek(&self, ns: &NamespaceId, behind: bool, now: Instant) -> Option<Duration> {
+        if !behind {
+            return None;
+        }
+        let since = self.lock().get(ns).and_then(|e| e.since).unwrap_or(now);
+        Some(now.saturating_duration_since(since))
+    }
+
     /// A publication of `ns` committed the manifest it snapshotted at
     /// `snapshot_at`. Whatever is still unpublished (`still_behind`) changed
     /// after that, so its age counts from then at the earliest.
@@ -420,6 +430,24 @@ mod tests {
         assert_eq!(lag.last_error(&a), None, "a commit clears the failure");
         assert_eq!(lag.observe(&a, false, t2), None);
         assert_eq!(lag.observe(&a, true, t2), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_peek_reads_the_age_without_recording_it() {
+        let lag = PublicationLag::new(Some(Duration::from_secs(1)));
+        let a = ns("a");
+        let t0 = Instant::now();
+        // Unseen: the gap counts as just started, and stays unseen.
+        assert_eq!(
+            lag.peek(&a, true, t0 + Duration::from_secs(5)),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(lag.observe(&a, true, t0), Some(Duration::ZERO));
+        let later = t0 + Duration::from_secs(2);
+        assert_eq!(lag.peek(&a, true, later), Some(Duration::from_secs(2)));
+        assert_eq!(lag.peek(&a, false, later), None);
+        // A peek of a caught-up namespace does not end the recorded gap.
+        assert_eq!(lag.observe(&a, true, later), Some(Duration::from_secs(2)));
     }
 
     #[test]

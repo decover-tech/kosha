@@ -198,6 +198,17 @@ fn same_address(a: &str, b: Option<&str>) -> bool {
     a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
+/// Whether this pod writes `shard` itself, known without a control-store
+/// call: forwarding is off, `shard` is not a shard, or this pod holds its
+/// live writer lease. `false` can still mean local
+/// ([`resolve_peer_address`] decides); used only to skip a local check
+/// that would read another pod's shard from this pod's state.
+pub(crate) fn surely_local(state: &AppState, shard: &NamespaceId) -> bool {
+    !state.shard_forward.enabled
+        || !placement::is_managed_shard(shard)
+        || (state.writer_leases.enabled() && state.writer_leases.holds_live(shard))
+}
+
 /// Resolve the remote pod base URL that owns `shard`, or `None` if this pod
 /// should handle `shard` locally.
 pub(crate) fn resolve_peer_address(state: &AppState, shard: &NamespaceId) -> Option<String> {
