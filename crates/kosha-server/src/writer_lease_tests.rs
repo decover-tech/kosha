@@ -4206,6 +4206,20 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// Wait for the commit of round 1 before round 2 is built. Otherwise a
+/// slow publisher reads the local manifest only after round 2 is applied,
+/// commits both rounds at once, and the CAS call a test hooks for round 2's
+/// commit never comes.
+fn wait_for_commit(shared: &Arc<Mutex<kosha_control::Controller>>, through: u64) {
+    wait_for("round 1's commit", || {
+        shared
+            .lock()
+            .unwrap()
+            .manifest(&ns())
+            .is_some_and(|m| m.wal_checkpoint >= through)
+    });
+}
+
 fn local_checkpoint(state: &AppState, origin: &str) -> u64 {
     state
         .indexer
@@ -4383,7 +4397,11 @@ fn a_round_handed_over_before_a_fence_is_not_applied_to_the_reloaded_state() {
     };
     let state = Arc::new(state);
     let weak = Arc::downgrade(&state);
+    let round_1_commit = Arc::clone(&shared);
     *state.wal_round_hook.lock().unwrap() = Some(Box::new(move |after| {
+        if after == round_1_end {
+            wait_for_commit(&round_1_commit, round_1_end);
+        }
         if after == round_2_end {
             at_round_3.store(true, std::sync::atomic::Ordering::SeqCst);
             let state = weak.upgrade().unwrap();
@@ -4455,8 +4473,13 @@ fn no_round_is_built_after_a_failed_commit() {
     }));
     let built = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&built);
+    let round_1_commit = Arc::clone(&shared);
+    let round_1_end = ends[0];
     *state.wal_round_hook.lock().unwrap() = Some(Box::new(move |after| {
         log.lock().unwrap().push(after);
+        if after == round_1_end {
+            wait_for_commit(&round_1_commit, round_1_end);
+        }
     }));
     let error = wal_indexer::index_rounds(
         &state,
