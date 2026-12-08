@@ -133,6 +133,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "crunchy"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -232,6 +238,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "half"
+version = "2.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
+dependencies = [
+ "cfg-if",
+ "crunchy",
+ "zerocopy",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -321,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64",
  "jiff",
@@ -345,10 +362,11 @@ dependencies = [
 
 [[package]]
 name = "kosha-segment"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytemuck",
  "crc32fast",
+ "half",
  "instant-distance",
  "kosha-core",
  "kosha-vector-spfresh",
@@ -364,14 +382,14 @@ dependencies = [
 
 [[package]]
 name = "kosha-vector-spfresh"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "kosha-write"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "crc32c",
  "fail",
