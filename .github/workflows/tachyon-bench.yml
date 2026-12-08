@@ -37,16 +37,18 @@ env:
   EVAL_DNS: 185.12.64.1
   EVAL_FAILURE_DOMAIN: hetzner-hel1
   EVAL_DATA_DEVS: /dev/nvme0n1p5 /dev/nvme1n1p5
-  # Room for all three of Tachyon's 2-vCPU jobs at once, like GitHub-hosted
-  # and Blacksmith, each from a warm VM.
-  EVAL_VCPU: "24"
-  EVAL_MEMORY_GB: "96"
-  # VM sizes the host prepares: 2 vCPU for this benchmark, 4 vCPU for
-  # kosha's CI (tachyon-ubuntu-24.04-4x, the same size as
-  # blacksmith-4vcpu-ubuntu-2404). Each vCPU is one of the AX102's 32
-  # hardware threads, with 4 GB of RAM: 24 vCPU / 96 GB hold six 4x jobs.
+  # The host also runs kosha's CI (decover-tech/kosha#878), so it offers
+  # all it can spare: 28 of the AX102's 32 hardware threads, 4 GB of RAM
+  # each (112 of 128 GB), leaving 4 threads and 16 GB for the host itself
+  # (control plane, cache, ClickHouse, Caddy; ZFS's ARC is capped at 1 GB).
+  # That holds seven 4x jobs, or more with kosha's small jobs on 2x.
+  EVAL_VCPU: "28"
+  EVAL_MEMORY_GB: "112"
+  # VM sizes the host prepares: 2 vCPU for this benchmark and kosha's small
+  # jobs (tachyon-ubuntu-24.04-2x), 4 vCPU for kosha's compiling and Docker
+  # jobs (tachyon-ubuntu-24.04-4x, the size of blacksmith-4vcpu-ubuntu-2404).
   EVAL_SIZES: "[2,4]"
-  EVAL_WARM: "2:3,4:2"
+  EVAL_WARM: "2:4,4:3"
 
 jobs:
   up:
