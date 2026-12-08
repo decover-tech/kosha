@@ -204,6 +204,12 @@ impl Controller {
         if let Some((tenant, ns)) = id.0.split_once('/') {
             self.remove_aliases_for_namespace(tenant, ns);
         }
+        if let Some(lease) = self.writer_leases.get_mut(id) {
+            lease.holder.clear();
+            lease.holder_address = None;
+            lease.token += 1;
+            lease.expires_at = Instant::now();
+        }
         let manifest = self
             .manifests
             .remove(id)
@@ -633,6 +639,9 @@ impl ControlStore for Controller {
     fn remove_namespace(&mut self, id: &NamespaceId) -> Result<Option<Manifest>, KoshaError> {
         Ok(self.remove_namespace(id))
     }
+    fn retired_version(&self, id: &NamespaceId) -> Result<Option<u64>, KoshaError> {
+        Ok(self.retired.get(id).copied())
+    }
     fn delete_namespace_recorded(
         &mut self,
         id: &NamespaceId,
@@ -830,6 +839,37 @@ mod tests {
             inverted_prefix_index: false,
         });
         manifest
+    }
+
+    /// Deleting a namespace revokes its writer lease: the holder can no
+    /// longer renew it or commit under its token, and the next holder takes
+    /// it at once, above that token.
+    #[test]
+    fn deleting_a_namespace_revokes_its_writer_lease() {
+        let mut ctrl = Controller::new();
+        let ns = NamespaceId("leased".into());
+        let ttl = Duration::from_secs(60);
+        let a = ctrl.acquire_writer_lease(&ns, "writer-a", ttl).unwrap();
+        ctrl.compare_and_swap_manifest_fenced(&ns, 0, manifest_at(1, "a1"), Some(a))
+            .unwrap();
+        ctrl.delete_namespace(&ns, 0).unwrap();
+        assert!(!ctrl.renew_writer_lease(&ns, "writer-a", a, ttl));
+        assert!(ctrl.writer_lease_info(&ns).is_none());
+        assert!(matches!(
+            ctrl.compare_and_swap_manifest_fenced(&ns, 0, manifest_at(2, "a2"), Some(a)),
+            Err(KoshaError::Fenced { .. })
+        ));
+        let b = ctrl.acquire_writer_lease(&ns, "writer-b", ttl).unwrap();
+        assert!(
+            b > a + 1,
+            "the next holder's token {b} must exceed the revoked {}",
+            a + 1
+        );
+        // A namespace that was never leased has nothing to revoke.
+        let plain = NamespaceId("plain".into());
+        ctrl.ensure_namespace(plain.clone());
+        ctrl.delete_namespace(&plain, 0).unwrap();
+        assert_eq!(ctrl.writer_lease_token(&plain), None);
     }
 
     /// #254: one holder at a time; a takeover after expiry bumps the token

@@ -29,12 +29,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kosha_core::{KoshaError, NamespaceId};
 use kosha_write::wal::StripedWalReader;
 
 use crate::{role, AppState};
+
+/// How often a skip of a deleted namespace's WAL records is logged.
+const DELETED_SKIP_WARN_EVERY: Duration = Duration::from_secs(300);
 
 /// Summary of one WAL-indexer poll tick (logged and asserted in tests).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -308,9 +311,38 @@ fn index_one_namespace(
     // Re-read the committed manifest after taking the lease in case another
     // indexer published right before we acquired it.
     state.indexer_follow_namespace(ns)?;
-    // Ensure the namespace row exists in the control store so the first
-    // manifest CAS succeeds for a brand-new namespace written to the WAL.
-    state.ensure_namespace_registered(ns);
+    // A namespace with WAL records but no rows is either brand new (its
+    // ingest's registration failed; the ingest pod never publishes in this
+    // mode) or deleted. A brand-new one is registered here so the first
+    // manifest CAS succeeds. A deleted one is not re-created from records
+    // written before the delete (or before their writer learned of it):
+    // the delete wins, as on a writer (`discard_deleted_incarnation`), and
+    // the stream's writer discards them when it learns of the delete. One
+    // that exists is not registered again: a delete after this check
+    // revokes the lease this pass publishes under, so its CAS is fenced
+    // (`ControlStore::delete_namespace`) instead of re-creating the rows.
+    let stored = state.controller.lock().unwrap().manifest_version(ns)?;
+    if stored.is_none() {
+        let retired = state.controller.lock().unwrap().retired_version(ns)?;
+        if let Some(retired) = retired {
+            // Every tick until the stream's writer discards them, so at most
+            // one line per `DELETED_SKIP_WARN_EVERY` for all namespaces.
+            static LAST_WARN: Mutex<Option<Instant>> = Mutex::new(None);
+            let mut last = LAST_WARN.lock().unwrap();
+            if last.is_none_or(|at| at.elapsed() >= DELETED_SKIP_WARN_EVERY) {
+                *last = Some(Instant::now());
+                eprintln!(
+                    "WARN: WAL indexer: ns={} has WAL records but was deleted (retired at \
+                     version {retired}); not re-creating it from them (such skips are logged \
+                     at most every {}s)",
+                    ns.0,
+                    DELETED_SKIP_WARN_EVERY.as_secs()
+                );
+            }
+            return Ok(0);
+        }
+        state.ensure_namespace_registered(ns);
+    }
 
     let after = state
         .indexer
