@@ -3083,7 +3083,13 @@ fn reject_unsupported_histogram_options(
     let Some(obj) = body.as_object() else {
         return Ok(());
     };
+    // `date_histogram` takes `format` (it sets `key_as_string`; see
+    // `AggDateHistogram::format`). A numeric `histogram`'s `format` is a
+    // Java DecimalFormat pattern, which Kosha does not implement.
     for option in ["keyed", "order", "missing", "format"] {
+        if option == "format" && kind == "date_histogram" {
+            continue;
+        }
         if obj.contains_key(option) {
             return Err(format!(
                 "in `{kind}` aggregation: `{option}` is not supported yet (buckets are sorted \
@@ -9501,7 +9507,11 @@ mod aggregation_parsing {
             ),
             (
                 r#"{"date_histogram":{"field":"t","fixed_interval":"1h","format":"yyyy"}}"#,
-                "`format` is not supported yet",
+                "`format` \"yyyy\" is not supported yet",
+            ),
+            (
+                r##"{"histogram":{"field":"n","interval":10,"format":"#.##"}}"##,
+                "in `histogram` aggregation: `format` is not supported yet",
             ),
             (
                 r#"{"date_histogram":{"field":"t","fixed_interval":"1h","offset":"soon"}}"#,

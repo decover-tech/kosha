@@ -1759,7 +1759,9 @@ mod tests {
             },
             "aggs": {
                 "logs_volume": {
-                    "date_histogram": {"field": "@timestamp", "interval": "1m", "min_doc_count": 1},
+                    // Real Grafana sends `format: epoch_millis` on every
+                    // date_histogram; it used to be a 400.
+                    "date_histogram": {"field": "@timestamp", "interval": "1m", "min_doc_count": 1, "format": "epoch_millis"},
                     "aggs": {
                         "by_level": {
                             "terms": {"field": "level", "size": 10},
@@ -1806,10 +1808,20 @@ mod tests {
                 }
             }
         });
+        // Panel 4: what people type in Grafana's search bar, a field clause
+        // next to a bare word (used to fail: `contains_tokens` with field "").
+        let q4 = json!({
+            "size": 10,
+            "query": {"bool": {"filter": [
+                {"range": {"@timestamp": {"gte": t_start, "lte": t_end, "format": "epoch_millis"}}},
+                {"query_string": {"analyze_wildcard": true, "query": "service:api AND timeout"}}
+            ]}}
+        });
         let msearch_body = format!(
             "{{\"index\":\"app-logs\",\"ignore_unavailable\":true,\"search_type\":\"query_then_fetch\"}}\n{q1}\n\
              {{\"index\":\"app-logs\"}}\n{q2}\n\
-             {{\"index\":\"app-logs\"}}\n{q3}\n"
+             {{\"index\":\"app-logs\"}}\n{q3}\n\
+             {{\"index\":\"app-logs\"}}\n{q4}\n"
         );
         let ms_resp = route(
             "POST /_msearch HTTP/1.1",
@@ -1821,7 +1833,7 @@ mod tests {
         assert!(ms_resp.starts_with("HTTP/1.1 200 OK"), "{ms_resp}");
         let ms = crate::response_body_json(&ms_resp);
         let responses = ms["responses"].as_array().unwrap();
-        assert_eq!(responses.len(), 3, "{ms}");
+        assert_eq!(responses.len(), 4, "{ms}");
 
         // Panel 1 assertions: only the two 5xx error logs match, newest first.
         assert_eq!(responses[0]["status"], json!(200), "{}", responses[0]);
@@ -1830,6 +1842,13 @@ mod tests {
         assert_eq!(hits[0]["_id"], json!("2"));
         assert_eq!(hits[1]["_id"], json!("1"));
 
+        // Panel 4 assertions: `service:api AND timeout` -> only doc 1
+        // ("db connection timeout").
+        assert_eq!(responses[3]["status"], json!(200), "{}", responses[3]);
+        let hits4 = responses[3]["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits4.len(), 1, "{}", responses[3]);
+        assert_eq!(hits4[0]["_id"], json!("1"));
+
         // Panel 2 assertions: 2 one-minute buckets, nested `by_level` + `avg_lat`, plus `top_hits` sample.
         assert_eq!(responses[1]["status"], json!(200), "{}", responses[1]);
         let vol_buckets = responses[1]["aggregations"]["logs_volume"]["buckets"]
@@ -1837,6 +1856,14 @@ mod tests {
             .unwrap();
         assert_eq!(vol_buckets.len(), 2, "{}", responses[1]);
         assert_eq!(vol_buckets[0]["doc_count"], json!(3));
+        // `format: epoch_millis`: key_as_string is the key in milliseconds.
+        for b in vol_buckets {
+            assert_eq!(
+                b["key_as_string"],
+                json!(b["key"].as_i64().unwrap().to_string()),
+                "{b}"
+            );
+        }
         assert_eq!(vol_buckets[1]["doc_count"], json!(2));
         let min0_levels = vol_buckets[0]["by_level"]["buckets"].as_array().unwrap();
         let err_bucket = min0_levels.iter().find(|b| b["key"] == "error").unwrap();
