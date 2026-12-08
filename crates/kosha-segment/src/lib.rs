@@ -7139,10 +7139,6 @@ struct PostingsCache<K, V> {
     max_bytes: usize,
     /// Boxed: a segment embeds three text caches, and inline state would
     /// make `InvertedAccess`'s variants lopsided.
-    ///
-    /// A read-write lock: a hit takes it shared and only sets the entry's
-    /// `touched` flag, so the thousands of hits of one warm kNN query (and
-    /// of every other query running) do not queue behind one another.
     state: Box<RwLock<PostingsCacheState<K, V>>>,
     /// Account for [`Self::insert`]; the shared vector cache has none and
     /// takes each segment's account per entry ([`Self::insert_for`]).
@@ -7154,13 +7150,8 @@ struct PostingsCache<K, V> {
 struct CacheEntry<V> {
     value: V,
     bytes: usize,
-    /// This entry's position stamp in [`PostingsCacheState::recency`].
+    /// This entry's latest stamp in [`PostingsCacheState::recency`].
     stamp: u64,
-    /// Hit since it was last (re)stamped. Set by [`PostingsCache::get`]
-    /// under the shared lock; an eviction that reaches a touched entry
-    /// clears the flag and moves it to the recent end instead of evicting
-    /// it (CLOCK / second chance).
-    touched: std::sync::atomic::AtomicBool,
     account: Option<SharedAccount>,
 }
 
@@ -7253,23 +7244,21 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
         }
     }
 
-    /// The cached value for `key`, marking it recently used.
-    ///
-    /// Shared lock only: the hit is recorded in the entry's `touched` flag
-    /// and applied to the eviction order when an eviction next reaches the
-    /// entry. A hit used to take the one exclusive lock and append to the
-    /// recency queue; on the process-wide vector cache that was ~6,000
-    /// exclusive acquisitions per kNN query from every scoring thread, and
-    /// the scan cost three to four times the CPU it needs.
+    /// The cached value for `key`, marking it most recently used.
     fn get(&self, key: K) -> Option<V> {
         if self.max_bytes == 0 {
             return None;
         }
-        let st = self.state.read().unwrap();
-        let entry = st.entries.get(&key)?;
+        let mut guard = self.state.write().unwrap();
+        let st = &mut *guard;
+        let entry = st.entries.get_mut(&key)?;
         self.counters.hits.fetch_add(1, Ordering::Relaxed);
-        entry.touched.store(true, Ordering::Relaxed);
-        Some(entry.value.clone())
+        entry.stamp = st.recency.stamp(key);
+        let hit = entry.value.clone();
+        let entries = &st.entries;
+        st.recency
+            .compact(entries.len(), |k| entries.get(k).map(|e| e.stamp));
+        Some(hit)
     }
 
     /// Whether `key` is cached, without touching its recency. Keeps
@@ -7388,7 +7377,6 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
                 value,
                 bytes,
                 stamp,
-                touched: std::sync::atomic::AtomicBool::new(false),
                 account: account.cloned(),
             };
             if let Some(old) = st.entries.insert(key, entry) {
@@ -7403,20 +7391,6 @@ impl<K: Copy + Eq + std::hash::Hash, V: Clone> PostingsCache<K, V> {
                 else {
                     break;
                 };
-                // Hit since it was stamped: a second chance at the recent
-                // end, flag cleared. No hit can set a flag while this
-                // exclusive lock is held, so the loop ends.
-                if st
-                    .entries
-                    .get(&oldest)
-                    .is_some_and(|e| e.touched.swap(false, std::sync::atomic::Ordering::Relaxed))
-                {
-                    let stamp = st.recency.stamp(oldest);
-                    if let Some(entry) = st.entries.get_mut(&oldest) {
-                        entry.stamp = stamp;
-                    }
-                    continue;
-                }
                 if let Some(evicted) = st.entries.remove(&oldest) {
                     st.total_bytes -= evicted.bytes;
                     gone.push(evicted);
