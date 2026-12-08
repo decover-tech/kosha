@@ -90,6 +90,12 @@ pub trait WalStore: Send + Sync + std::fmt::Debug {
     /// Delete files fully covered by published checkpoints. Missing files
     /// are not an error.
     fn delete(&self, first_lsns: &[u64]) -> Result<(), KoshaError>;
+    /// Whether [`Self::delete`] of a key removes that key's records. False
+    /// when keys share a physical file (append-only local files): the
+    /// records stay until every key of the file is deleted.
+    fn delete_removes_records(&self) -> bool {
+        true
+    }
     /// Keep only the first `complete_len` bytes (whole frames) of a final
     /// file that ends in a torn frame, preserving the original bytes out of
     /// the replay set, so later appends cannot turn the torn frame into a
@@ -184,6 +190,10 @@ impl LocalWalStore {
 }
 
 impl WalStore for LocalWalStore {
+    fn delete_removes_records(&self) -> bool {
+        self.roll_bytes == 0
+    }
+
     fn is_local_dir(&self, dir: &Path) -> bool {
         self.dir == dir
     }
@@ -1935,12 +1945,22 @@ impl WalWriter {
     /// Drop `discarded` entries no remaining file can match. Callers hold
     /// `reclaim`.
     fn prune_discarded(&self) -> Result<(), KoshaError> {
+        if self.state.lock().unwrap().discarded.is_empty() {
+            return Ok(());
+        }
+        // A deleted key's records can outlive it in a shared physical file:
+        // match against the files still on the store.
+        let physical = if self.store.delete_removes_records() {
+            None
+        } else {
+            Some(self.store.list()?)
+        };
         let pruned = {
             let state = self.state.lock().unwrap();
-            if state.discarded.is_empty() {
-                return Ok(());
-            }
-            let pruned = live_discards(&state.discarded, state.files.keys().copied());
+            let pruned = match &physical {
+                Some(files) => live_discards(&state.discarded, files.iter().copied()),
+                None => live_discards(&state.discarded, state.files.keys().copied()),
+            };
             if pruned == state.discarded {
                 return Ok(());
             }
@@ -1994,7 +2014,7 @@ impl WalWriter {
                 // `clear_through`); its records are then skipped like
                 // those of a shared file.
                 let anchored = state.anchor_key == Some(*file) && !state.window.is_empty();
-                if namespaces.len() == 1 && !anchored {
+                if namespaces.len() == 1 && !anchored && self.store.delete_removes_records() {
                     eligible.push(*file);
                 } else {
                     shared += 1;
@@ -2005,10 +2025,16 @@ impl WalWriter {
                 let known = state.checkpoints.entry(namespace.clone()).or_insert(0);
                 *known = (*known).max(through);
             }
+            if !self.store.delete_removes_records() {
+                // Keys already reclaimed may still have records in a file
+                // another namespace keeps: skip everything checkpointed.
+                let checkpointed = state.checkpoints.get(namespace).copied().unwrap_or(0);
+                shared_through = shared_through.max(checkpointed);
+            }
             forget_anchor_in(&mut state, &eligible);
             (eligible, shared, state.next_lsn - 1, shared_through)
         };
-        if shared > 0 {
+        if shared_through > 0 {
             // Durable before the delete is acknowledged: a restart must not
             // replay this namespace's records from the shared files.
             let mut discarded = self.state.lock().unwrap().discarded.clone();
@@ -4112,6 +4138,34 @@ mod tests {
         assert!(WalWriter::new(dir.clone())
             .discarded_namespaces()
             .is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rediscarded_namespace_in_a_shared_append_file_is_not_replayed() {
+        let dir = temp_dir("discard-append-shared");
+        let store = Arc::new(LocalWalStore::append_only(dir.clone(), 1 << 20));
+        let (wal, _) = WalWriter::open(store, GroupCommitConfig::default()).unwrap();
+        let (a, b) = (NamespaceId("a".into()), NamespaceId("b".into()));
+        wal.append(&a, &[doc("a1")]).unwrap();
+        wal.append(&b, &[doc("b1")]).unwrap();
+        assert_eq!(wal_files(&dir).len(), 1, "one shared append file");
+        wal.discard_namespace(&a).unwrap();
+        // A re-created A flushes: its keys are reclaimed, but B still pins
+        // the file holding a1.
+        let a2 = wal.append(&a, &[doc("a2")]).unwrap();
+        wal.clear_through(&a, a2).unwrap();
+        assert_eq!(wal_files(&dir).len(), 1, "B still needs the file");
+        wal.discard_namespace(&a).unwrap();
+        drop(wal);
+
+        let (_reopened, recovered) = WalWriter::open(
+            Arc::new(LocalWalStore::append_only(dir.clone(), 1 << 20)),
+            GroupCommitConfig::default(),
+        )
+        .unwrap();
+        let recovered: Vec<WalRecord> = recovered.into_iter().map(|(_, r)| r).collect();
+        assert_eq!(ids(&recovered), vec!["b1"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

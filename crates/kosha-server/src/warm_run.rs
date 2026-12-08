@@ -885,7 +885,10 @@ impl AppState {
                 .map(|e| e.segment_id.0.clone())
                 .filter(|s| spec.only.as_ref().is_none_or(|only| only.contains(s)))
                 .collect();
+            #[cfg(feature = "s3")]
             let ranged_dict = self.dict_read_mode == doc_spans::ReadMode::Ranged;
+            #[cfg(not(feature = "s3"))]
+            let ranged_dict = false;
             let sizes = match storage.list_objects(&spec.ns, &manifest, &segments) {
                 Ok(objects) => warm_class_sizes_for_mode(objects, &manifest, ranged_dict),
                 Err(e) => {
