@@ -1005,27 +1005,45 @@ impl WalReader {
         after: u64,
         through: u64,
     ) -> Result<RecoveredRecords, KoshaError> {
+        let mut records = Vec::new();
+        self.read_range_each(files, namespace, after, through, |mut found| {
+            records.append(&mut found);
+            Ok(())
+        })?;
+        Ok(records)
+    }
+
+    /// [`Self::read_range`], handing each object's records to `consume`
+    /// in LSN order as they arrive instead of collecting them.
+    fn read_range_each(
+        &self,
+        files: &[u64],
+        namespace: &NamespaceId,
+        after: u64,
+        through: u64,
+        mut consume: impl FnMut(RecoveredRecords) -> Result<(), KoshaError>,
+    ) -> Result<(), KoshaError> {
         // The file that starts at or immediately before `after` can still
         // contain later records if the checkpoint falls inside a group.
         let start = files.partition_point(|key| *key <= after).saturating_sub(1);
         let end = files.partition_point(|key| *key <= through).max(start);
-        let mut records = Vec::new();
         read_ordered(
             self.store.as_ref(),
             &files[start..end],
             self.window,
             |key, bytes| namespace_records(bytes, key, namespace, after, through),
-            |i, (last, mut found)| {
+            |i, (last, found)| {
                 if let (Some(last), Some(next_key)) = (last, files.get(start + i + 1)) {
                     if last >= *next_key {
                         return Err(invalid("overlapping WAL groups"));
                     }
                 }
-                records.append(&mut found);
-                Ok(())
+                if found.is_empty() {
+                    return Ok(());
+                }
+                consume(found)
             },
-        )?;
-        Ok(records)
+        )
     }
 
     /// Scan the durable WAL stream, below its frontier (see [`WalWriter`]),
@@ -1153,6 +1171,62 @@ impl WalReader {
         let max_lsn = records.last().map_or(effective_after, |(lsn, _)| *lsn);
         Ok((max_lsn.max(effective_after), records))
     }
+
+    /// [`Self::read_namespace_tail`] in rounds: hands `round` the tail's
+    /// records in LSN order, in consecutive runs of at least `round_bytes`
+    /// approximate bytes ([`wal_record_bytes`]; the last run may be
+    /// smaller, and one record larger than that is a run alone). A run
+    /// ends at a record boundary, so a run's last LSN is the checkpoint
+    /// the next run starts after. The fetch window keeps reading while
+    /// `round` runs, and a run is cut as soon as it is full: at most one
+    /// run plus the window's objects are held here at once. `None` hands
+    /// over the whole tail as one run. An error from `round` stops the
+    /// read and is returned.
+    pub fn read_namespace_tail_rounds(
+        &self,
+        namespace: &NamespaceId,
+        after: u64,
+        round_bytes: Option<u64>,
+        mut round: impl FnMut(RecoveredRecords) -> Result<(), KoshaError>,
+    ) -> Result<(), KoshaError> {
+        let (files, frontier) = list_for_read(self.store.as_ref())?;
+        if files.is_empty() {
+            return Ok(());
+        }
+        let discarded = read_discarded(self.store.as_ref())?;
+        let effective_after = after.max(discarded.get(&namespace.0).copied().unwrap_or(0));
+        let through = frontier.map_or(u64::MAX, |f| f.saturating_sub(1));
+        let limit = round_bytes.unwrap_or(u64::MAX).max(1);
+        let (mut run, mut bytes) = (Vec::new(), 0u64);
+        self.read_range_each(&files, namespace, effective_after, through, |found| {
+            for record in found {
+                bytes = bytes.saturating_add(wal_record_bytes(&record.1));
+                run.push(record);
+                if bytes >= limit {
+                    bytes = 0;
+                    round(std::mem::take(&mut run))?;
+                }
+            }
+            Ok(())
+        })?;
+        if !run.is_empty() {
+            round(run)?;
+        }
+        Ok(())
+    }
+}
+
+/// Approximate in-memory size of a WAL record, in the unit of
+/// `KOSHA_FLUSH_BYTES` ([`crate::approx_document_bytes`]): its documents
+/// plus the ids it deletes.
+pub fn wal_record_bytes(record: &WalRecord) -> u64 {
+    let documents: u64 = record
+        .documents
+        .iter()
+        .map(crate::approx_document_bytes)
+        .sum();
+    let deletes: u64 = record.deleted_ids.iter().map(|id| id.0.len() as u64).sum();
+    documents + deletes
 }
 
 fn read_origin(store: &dyn WalStore) -> Result<Option<String>, KoshaError> {
@@ -2665,6 +2739,21 @@ impl StripedWalReader {
         match self.stripes.get(idx).and_then(Option::as_ref) {
             Some(reader) => reader.read_namespace_tail(namespace, after),
             None => Ok((after, Vec::new())),
+        }
+    }
+
+    /// [`WalReader::read_namespace_tail_rounds`] on `namespace`'s stripe.
+    pub fn read_namespace_tail_rounds(
+        &self,
+        namespace: &NamespaceId,
+        after: u64,
+        round_bytes: Option<u64>,
+        round: impl FnMut(RecoveredRecords) -> Result<(), KoshaError>,
+    ) -> Result<(), KoshaError> {
+        let idx = stripe_for_namespace(namespace, self.stripes.len());
+        match self.stripes.get(idx).and_then(Option::as_ref) {
+            Some(reader) => reader.read_namespace_tail_rounds(namespace, after, round_bytes, round),
+            None => Ok(()),
         }
     }
 }
@@ -4391,6 +4480,77 @@ mod tests {
             .collect()
     }
 
+    /// A tail read in rounds hands over exactly the records of the whole
+    /// read, in order, cut at record boundaries: every round but the last
+    /// reaches the bound and would not without its last record. An error
+    /// from a round stops the read.
+    #[test]
+    fn tail_rounds_partition_the_tail_at_record_boundaries_within_the_bound() {
+        let store: Arc<dyn WalStore> =
+            Arc::new(ObjectWalStore::new(Arc::new(MemoryObjectBackend::new()), "w").unwrap());
+        let names = mixed_stream(store.as_ref());
+        let lsns = |records: &RecoveredRecords| -> Vec<(u64, String)> {
+            records
+                .iter()
+                .map(|(lsn, r)| (*lsn, r.documents[0].id.0.clone()))
+                .collect()
+        };
+        let bytes = |records: &[(u64, WalRecord)]| -> u64 {
+            records.iter().map(|(_, r)| wal_record_bytes(r)).sum()
+        };
+        let mut multi_round = 0;
+        for groups in [1, 4] {
+            let reader = reader_with(Arc::clone(&store), groups);
+            for ns in &names {
+                for after in [0, 7, 20] {
+                    let (_, whole) = reader.read_namespace_tail(ns, after).unwrap();
+                    let one = whole.first().map_or(1, |(_, r)| wal_record_bytes(r));
+                    for bound in [Some(1), Some(one * 5 / 2), Some(u64::MAX), None] {
+                        let mut rounds: Vec<RecoveredRecords> = Vec::new();
+                        reader
+                            .read_namespace_tail_rounds(ns, after, bound, |round| {
+                                rounds.push(round);
+                                Ok(())
+                            })
+                            .unwrap();
+                        let joined: RecoveredRecords = rounds.iter().flatten().cloned().collect();
+                        assert_eq!(
+                            lsns(&joined),
+                            lsns(&whole),
+                            "{ns:?} after {after} {bound:?}"
+                        );
+                        let limit = bound.unwrap_or(u64::MAX);
+                        for (i, round) in rounds.iter().enumerate() {
+                            assert!(!round.is_empty());
+                            if i + 1 < rounds.len() {
+                                assert!(bytes(round) >= limit, "round {i} under the bound");
+                                assert!(bytes(&round[..round.len() - 1]) < limit, "round {i} over");
+                            }
+                        }
+                        if rounds.len() > 2 {
+                            multi_round += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(multi_round > 0, "some reads took several rounds");
+
+        let reader = reader_with(Arc::clone(&store), 4);
+        let mut calls = 0;
+        let error = reader
+            .read_namespace_tail_rounds(&names[0], 0, Some(1), |_| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(invalid("stop"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("stop"), "{error}");
+        assert_eq!(calls, 2, "no round is handed over after an error");
+    }
+
     /// The segments an indexer builds from a windowed tail read are byte for
     /// byte the ones it builds from the sequential read.
     #[test]
@@ -4406,7 +4566,9 @@ mod tests {
         let build = |records: &RecoveredRecords, ns: &NamespaceId| {
             let dir = temp_dir("segments-identical");
             let indexer = crate::Indexer::new(dir.clone());
-            assert!(indexer.index_wal_records(ns, &origin, records).unwrap());
+            assert!(indexer
+                .index_wal_records(ns, &origin, records.clone())
+                .unwrap());
             let manifest = indexer.manifest(ns).unwrap();
             let mut files = Vec::new();
             for (n, segment) in manifest.segments.iter().enumerate() {
