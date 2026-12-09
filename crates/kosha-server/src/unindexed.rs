@@ -199,6 +199,8 @@ fn filter_can_inline(clause: &kosha_core::FilterClause) -> bool {
         | FilterClause::Ids { .. }
         | FilterClause::Exists { .. }
         | FilterClause::GeoDistance { .. }
+        | FilterClause::GeoBoundingBox { .. }
+        | FilterClause::GeoPolygon { .. }
         | FilterClause::Prefix { .. }
         | FilterClause::Glob { .. }
         | FilterClause::Regex { .. } => true,
@@ -221,22 +223,26 @@ pub fn query_can_inline_tail(query: &kosha_core::SearchQuery) -> bool {
     // If sorting is requested alongside explicit `_source` field filtering,
     // verify every sort field stays present on the materialized hits so
     // `merge_inline_tail` can compare flushed and tail hits accurately.
+    let field_kept = |f: &str| {
+        if f == "_score" || f == "_id" {
+            return true;
+        }
+        let base = kosha_core::base_field_name(f);
+        let inc = query
+            .source_includes
+            .as_deref()
+            .is_none_or(|list| list.iter().any(|p| p == f || p == base));
+        let exc = query
+            .source_excludes
+            .as_deref()
+            .is_some_and(|list| list.iter().any(|p| p == f || p == base));
+        inc && !exc
+    };
     let sort_fields_available = query.sort.iter().all(|spec| {
-        spec.fields.keys().all(|f| {
-            if f == "_score" || f == "_id" {
-                return true;
-            }
-            let base = kosha_core::base_field_name(f);
-            let inc = query
-                .source_includes
-                .as_deref()
-                .is_none_or(|list| list.iter().any(|p| p == f || p == base));
-            let exc = query
-                .source_excludes
-                .as_deref()
-                .is_some_and(|list| list.iter().any(|p| p == f || p == base));
-            inc && !exc
-        })
+        spec.geo_distance
+            .as_ref()
+            .is_none_or(|geo| field_kept(&geo.field))
+            && spec.fields.keys().all(|f| field_kept(f))
     });
     sort_fields_available
         && query.query_text.trim().is_empty()
@@ -505,6 +511,59 @@ fn inline_sort_val(hit: &kosha_core::ScoredDocument, field: &str, desc: bool) ->
     best.unwrap_or(InlineSortVal::Missing)
 }
 
+fn inline_geo_distance(
+    fields: &[kosha_core::Field],
+    geo: &kosha_core::GeoDistanceSort,
+) -> Option<f64> {
+    let base = kosha_core::base_field_name(&geo.field);
+    let pick_max = geo.pick_max();
+    let mut best: Option<f64> = None;
+    for f in fields {
+        if f.name != geo.field && f.name != base {
+            continue;
+        }
+        if let Some((lat, lon)) = kosha_core::rank::parse_geo_str(&f.value) {
+            let d = geo.distance(lat, lon);
+            best = Some(match best {
+                None => d,
+                Some(cur) if pick_max => cur.max(d),
+                Some(cur) => cur.min(d),
+            });
+        }
+    }
+    best
+}
+
+fn inline_hit_sort_values(
+    hit: &kosha_core::ScoredDocument,
+    sort: &[kosha_core::SortSpec],
+) -> Option<Vec<serde_json::Value>> {
+    if sort.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(sort.len());
+    for spec in sort {
+        if let Some(ref geo) = spec.geo_distance {
+            out.push(match inline_geo_distance(&hit.fields, geo) {
+                Some(d) if d.is_finite() => serde_json::json!(d),
+                _ => serde_json::Value::Null,
+            });
+            continue;
+        }
+        for (field, order) in &spec.fields {
+            let desc = order.order.eq_ignore_ascii_case("desc");
+            let v = match inline_sort_val(hit, field, desc) {
+                InlineSortVal::Missing => serde_json::Value::Null,
+                InlineSortVal::Num(n) if n.is_finite() => serde_json::json!(n),
+                InlineSortVal::Num(_) => serde_json::Value::Null,
+                InlineSortVal::Str(s) => serde_json::Value::String(s),
+            };
+            out.push(v);
+        }
+    }
+    Some(out)
+}
+
 fn cmp_inline_hits(
     a: &kosha_core::ScoredDocument,
     b: &kosha_core::ScoredDocument,
@@ -512,6 +571,41 @@ fn cmp_inline_hits(
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering as Ord;
     for spec in sort {
+        if let Some(ref geo) = spec.geo_distance {
+            let desc = geo.is_descending();
+            let missing_first = geo.missing_first();
+            let va = inline_geo_distance(&a.fields, geo);
+            let vb = inline_geo_distance(&b.fields, geo);
+            let ord = match (va, vb) {
+                (None, None) => Ord::Equal,
+                (None, Some(_)) => {
+                    if missing_first {
+                        Ord::Less
+                    } else {
+                        Ord::Greater
+                    }
+                }
+                (Some(_), None) => {
+                    if missing_first {
+                        Ord::Greater
+                    } else {
+                        Ord::Less
+                    }
+                }
+                (Some(x), Some(y)) => {
+                    let c = x.total_cmp(&y);
+                    if desc {
+                        c.reverse()
+                    } else {
+                        c
+                    }
+                }
+            };
+            if ord != Ord::Equal {
+                return ord;
+            }
+            continue;
+        }
         for (field, order) in &spec.fields {
             let desc = order.order.eq_ignore_ascii_case("desc");
             let missing_first = order.missing_first().unwrap_or(!desc);
@@ -591,7 +685,7 @@ pub fn merge_inline_tail(
                 query.source_includes.as_deref(),
                 query.source_excludes.as_deref(),
             );
-            tail_hits.push(kosha_core::ScoredDocument {
+            let mut hit = kosha_core::ScoredDocument {
                 doc_id: doc.id.clone(),
                 score: 1.0,
                 fields,
@@ -600,7 +694,10 @@ pub fn merge_inline_tail(
                 rank_details: None,
                 fused_score: None,
                 rerank_score: None,
-            });
+                sort: None,
+            };
+            hit.sort = inline_hit_sort_values(&hit, &query.sort);
+            tail_hits.push(hit);
         }
     }
     result.total_hits = result.total_hits.saturating_add(tail_matched);
@@ -1635,6 +1732,7 @@ mod tests {
                 rank_details: None,
                 fused_score: None,
                 rerank_score: None,
+                sort: None,
             }],
             total_hits: 1,
             total_hits_relation: TotalHitsRelation::Eq,
@@ -1700,6 +1798,7 @@ mod tests {
                     missing: None,
                 },
             )]),
+            geo_distance: None,
         }];
         assert!(query_can_inline_tail(&q));
         let mut empty = SearchResult {

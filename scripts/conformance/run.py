@@ -299,7 +299,8 @@ def check_query(res: Results, prefix: str, kosha: Kosha, oracle: Oracle, qid: st
     res.record(cid + ":ids", got_ids == want_ids, "" if got_ids == want_ids else _first_diff(got_ids, want_ids))
 
     by_id = {h[0]: h for h in want_all}
-    bad_scores, bad_fields = [], []
+    bad_scores, bad_fields, bad_sort = [], [], []
+    geo_sorts = [(i, spec["_geo_distance"]) for i, spec in enumerate(body.get("sort") or []) if "_geo_distance" in spec]
     for h in got:
         ref = by_id.get(h["doc_id"])
         if ref is None:
@@ -308,8 +309,24 @@ def check_query(res: Results, prefix: str, kosha: Kosha, oracle: Oracle, qid: st
             bad_scores.append("%s got %.9g want %.9g" % (h["doc_id"], h["score"], ref[1]))
         if _fieldset(h.get("fields", [])) != _fieldset(ref[2].fields):
             bad_fields.append(h["doc_id"])
+        if geo_sorts:
+            from oracle import geo_distance_sort_value
+            got_sort = h.get("sort")
+            if not isinstance(got_sort, list):
+                bad_sort.append("%s missing sort array" % h["doc_id"])
+            else:
+                for idx, gspec in geo_sorts:
+                    want_d = geo_distance_sort_value(ref[2], gspec)
+                    got_d = got_sort[idx] if idx < len(got_sort) else "MISSING"
+                    if want_d is None:
+                        if got_d is not None:
+                            bad_sort.append("%s got %r want None" % (h["doc_id"], got_d))
+                    elif not isinstance(got_d, (int, float)) or not _close(float(got_d), want_d):
+                        bad_sort.append("%s got %r want %.9g" % (h["doc_id"], got_d, want_d))
     res.record(cid + ":scores", not bad_scores, "; ".join(bad_scores[:3]) + (" (+%d more)" % (len(bad_scores) - 3) if len(bad_scores) > 3 else ""))
     res.record(cid + ":fields", not bad_fields, "stale/wrong fields for " + ", ".join(bad_fields[:5]) if bad_fields else "")
+    if geo_sorts:
+        res.record(cid + ":sort", not bad_sort, "; ".join(bad_sort[:3]))
 
 
 def check_walk(res: Results, prefix: str, kosha: Kosha, oracle: Oracle, walk: Dict) -> None:
@@ -445,6 +462,7 @@ def run(args, kosha: Kosha, restart) -> Results:
     for flt in (
         {"term": {"status": "withdrawn"}},
         {"bool": {"must": [{"term": {"owner": "owner05"}}, {"range": {"priority": {"gte": "8"}}}]}},
+        {"geo_bounding_box": {"location": {"top": 34.0, "left": 132.0, "bottom": 31.0, "right": 136.0}}},
     ):
         got = kosha.delete(flt)
         want = oracle.delete(flt)

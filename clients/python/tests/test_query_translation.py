@@ -1167,3 +1167,57 @@ def test_top_hits_keep_the_cache_bypass():
     client._request = lambda method, path, body=None, **kw: sent.append(body) or {"results": [], "total_hits": 0}
     client._top_hits({"namespace": "ns", "no_cache": True}, {"size": 1}, None, None, {})
     assert sent[0]["no_cache"] is True
+
+
+def test_geo_filters_and_distance_sort_translation():
+    body = {
+        "query": {
+            "bool": {
+                "must": [{"match": {"title": "coffee"}}],
+                "filter": [
+                    {"geo_bounding_box": {"loc": {"top": 41.0, "left": -74.5, "bottom": 40.5, "right": -73.5}}},
+                    {"geo_polygon": {"loc": {"type": "Polygon", "coordinates": [[[-74.5, 40.5], [-73.5, 40.5], [-73.5, 41.0], [-74.5, 41.0], [-74.5, 40.5]]]}}},
+                    {"geo_distance": {"distance": "5km", "loc": {"lat": 40.71, "lon": -74.0}}},
+                ],
+            }
+        },
+        "sort": [
+            {"_geo_distance": {"loc": {"lat": 40.71, "lon": -74.0}, "order": "asc", "unit": "km"}},
+            {"_id": "asc"},
+        ],
+    }
+    kosha, ctx = KoshaClient._translate_search(body)
+    assert kosha["query_text"] == "coffee"
+    assert kosha["filter"]["bool"]["must"][0] == {
+        "geo_bounding_box": {
+            "loc": {"top_left": {"lat": 41.0, "lon": -74.5}, "bottom_right": {"lat": 40.5, "lon": -73.5}}
+        }
+    }
+    assert len(kosha["filter"]["bool"]["must"][1]["geo_polygon"]["loc"]["points"]) == 4
+    assert kosha["filter"]["bool"]["must"][2] == {
+        "geo_distance": {"distance": "5km", "loc": {"lat": 40.71, "lon": -74.0}}
+    }
+    assert kosha["sort"] == [
+        {"_geo_distance": {"loc": {"lat": 40.71, "lon": -74.0}, "order": "asc", "unit": "km"}},
+        {"_id": {"order": "asc"}},
+    ]
+
+    client = KoshaClient("http://x", namespace="places")
+    resp = client._build_search_response(
+        {"results": [{"doc_id": "d1", "score": 1.0, "fields": [], "sort": [1.25, "d1"]}], "total_hits": 1},
+        context=ctx,
+    )
+    assert resp["hits"]["hits"][0]["sort"] == [1.25, "d1"]
+
+    for bad in [
+        {"query": {"geo_shape": {"loc": {"shape": {"type": "envelope"}}}}},
+        {"query": {"geo_bounding_box": {"loc": {"top": 10, "left": 0, "bottom": 20, "right": 10}}}},
+        {"query": {"geo_polygon": {"loc": {"type": "Polygon", "coordinates": [
+            [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]],
+            [[2, 2], [4, 2], [4, 4], [2, 4], [2, 2]],
+        ]}}}},
+        {"query": {"match_all": {}}, "sort": [{"_geo_distance": {"loc": {"lat": 0, "lon": 0}, "unit": "parsecs"}}]},
+        {"query": {"match_all": {}}, "sort": [{"_geo_distance": {"loc": {"lat": 0, "lon": 0}, "mode": "avg"}}]},
+    ]:
+        with pytest.raises(KoshaRequestError):
+            KoshaClient._translate_search(bad)

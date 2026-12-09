@@ -355,6 +355,8 @@ fn filter_paths<'a>(clause: &'a FilterClause, out: &mut Vec<&'a str>) {
         FilterClause::Range { range } => out.extend(range.keys().map(String::as_str)),
         FilterClause::Exists { exists } => out.push(&exists.field),
         FilterClause::GeoDistance { geo_distance } => out.push(&geo_distance.field),
+        FilterClause::GeoBoundingBox { geo_bounding_box } => out.push(&geo_bounding_box.field),
+        FilterClause::GeoPolygon { geo_polygon } => out.push(&geo_polygon.field),
         FilterClause::Prefix { prefix } => out.push(&prefix.field),
         FilterClause::Glob { glob }
         | FilterClause::Regex {
@@ -413,6 +415,9 @@ impl SearchQuery {
             filter_paths(filter, &mut out);
         }
         for spec in &self.sort {
+            if let Some(ref geo) = spec.geo_distance {
+                out.push(&geo.field);
+            }
             out.extend(spec.fields.keys().map(String::as_str));
         }
         let mut names: Vec<&String> = self.aggs.keys().collect();

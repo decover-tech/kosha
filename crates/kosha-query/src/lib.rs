@@ -3283,7 +3283,9 @@ fn filter_clause_reads_inverted(clause: &FilterClause) -> bool {
         | FilterClause::Prefix { .. }
         | FilterClause::Glob { .. }
         | FilterClause::Regex { .. }
-        | FilterClause::GeoDistance { .. } => false,
+        | FilterClause::GeoDistance { .. }
+        | FilterClause::GeoBoundingBox { .. }
+        | FilterClause::GeoPolygon { .. } => false,
     }
 }
 
@@ -3306,6 +3308,8 @@ fn filter_clause_reads_doc_offsets(clause: &FilterClause) -> bool {
         | FilterClause::Glob { .. }
         | FilterClause::Regex { .. }
         | FilterClause::GeoDistance { .. }
+        | FilterClause::GeoBoundingBox { .. }
+        | FilterClause::GeoPolygon { .. }
         | FilterClause::ContainsTokens { .. }
         | FilterClause::ContainsTokenSequence { .. }
         | FilterClause::Spans { .. } => false,
@@ -9888,6 +9892,7 @@ impl Searcher {
                     rank_details: None,
                     fused_score: None,
                     rerank_score: None,
+                    sort: None,
                 });
                 total_hits += 1;
                 if scored.len() >= keep.max(1) * 2 {
@@ -11318,6 +11323,11 @@ impl Searcher {
         // per segment on first touch — only to drop every field (DEC-3203).
         // A reranked request's first stage puts the rerank field into
         // `source_includes`, so it never takes this path.
+        let sort_value_fields = if query.sort.is_empty() {
+            Vec::new()
+        } else {
+            sort_fields_needing_values(&query.sort)
+        };
         if query.highlight.is_none() && query.source_includes.as_ref().is_some_and(|f| f.is_empty())
         {
             return Ok(candidates
@@ -11331,6 +11341,7 @@ impl Searcher {
                     rank_details: cand.rank_details.clone(),
                     fused_score: None,
                     rerank_score: None,
+                    sort: hit_sort_values(cand, &query.sort, &sort_value_fields),
                 })
                 .collect());
         }
@@ -11441,6 +11452,7 @@ impl Searcher {
                 rank_details: cand.rank_details.clone(),
                 fused_score: None,
                 rerank_score: None,
+                sort: hit_sort_values(cand, &query.sort, &sort_value_fields),
             };
             if let (Some(highlight), Some(query_terms)) = (&query.highlight, &query_terms) {
                 if !query_terms.is_empty() {
@@ -12697,9 +12709,23 @@ fn merge_vector_aggregations<'a>(
     Ok(())
 }
 
+const GEO_SORT_KEY_PREFIX: &str = "\0geo_distance:";
+
+fn geo_sort_key(idx: usize) -> String {
+    format!("{GEO_SORT_KEY_PREFIX}{idx}")
+}
+
+fn parse_geo_sort_key(field: &str) -> Option<usize> {
+    field.strip_prefix(GEO_SORT_KEY_PREFIX)?.parse().ok()
+}
+
 fn sort_fields_needing_values(sort: &[SortSpec]) -> Vec<String> {
     let mut fields = Vec::new();
-    for spec in sort {
+    for (idx, spec) in sort.iter().enumerate() {
+        if spec.geo_distance.is_some() {
+            fields.push(geo_sort_key(idx));
+            continue;
+        }
         for field in spec.fields.keys() {
             if field != "_score" && field != "_id" && !fields.iter().any(|f| f == field) {
                 fields.push(field.clone());
@@ -12707,6 +12733,33 @@ fn sort_fields_needing_values(sort: &[SortSpec]) -> Vec<String> {
         }
     }
     fields
+}
+
+fn hit_sort_values(
+    cand: &HitCandidate,
+    sort: &[SortSpec],
+    sort_value_fields: &[String],
+) -> Option<Vec<serde_json::Value>> {
+    if sort.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(sort.len());
+    for (idx, spec) in sort.iter().enumerate() {
+        if spec.geo_distance.is_some() {
+            let key = geo_sort_key(idx);
+            let value = candidate_sort_value(cand, &key, sort_value_fields);
+            out.push(value.to_json());
+            continue;
+        }
+        for field in spec.fields.keys() {
+            out.push(match field.as_str() {
+                "_id" => serde_json::Value::String(cand.doc_id.0.clone()),
+                "_score" => serde_json::json!(cand.score),
+                _ => candidate_sort_value(cand, field, sort_value_fields).to_json(),
+            });
+        }
+    }
+    Some(out)
 }
 
 /// Build `doc_seq -> value` maps for each requested custom-sort field,
@@ -12737,6 +12790,45 @@ fn build_sort_value_maps(
     fields
         .iter()
         .map(|field| {
+            if let Some(idx) = parse_geo_sort_key(field) {
+                let geo = sort[idx]
+                    .geo_distance
+                    .as_ref()
+                    .expect("geo sort key matches geo_distance sort spec");
+                let pick_max = geo.pick_max();
+                let mut map: HashMap<u32, SortValue> = HashMap::new();
+                if let Some(entries) = kosha_core::lookup_field(&store.string_fields, &geo.field) {
+                    for_each_wanted_entry_by(
+                        entries,
+                        |e| e.0,
+                        wanted,
+                        |_, i| {
+                            let (seq, v) = &entries[i];
+                            if let Some((lat, lon)) = kosha_core::rank::parse_geo_str(v) {
+                                let dist = geo.distance(lat, lon);
+                                let value = SortValue::Number(dist);
+                                match map.entry(*seq) {
+                                    std::collections::hash_map::Entry::Vacant(slot) => {
+                                        slot.insert(value);
+                                    }
+                                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                        let ord = value.compare(slot.get());
+                                        let better = if pick_max {
+                                            ord == std::cmp::Ordering::Greater
+                                        } else {
+                                            ord == std::cmp::Ordering::Less
+                                        };
+                                        if better {
+                                            slot.insert(value);
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    );
+                }
+                return (field.clone(), map);
+            }
             // A multi-valued field (a JSON-list value, or a flattened
             // nested path with several entries per document, #206) sorts
             // by its smallest value ascending and its largest descending,
@@ -12879,6 +12971,15 @@ impl SortValue {
                 Err(_) => Ordering::Greater,
             },
             SortValue::Text(value) => value.as_str().cmp(cursor),
+        }
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            SortValue::Missing => serde_json::Value::Null,
+            SortValue::Number(v) if v.is_finite() => serde_json::json!(*v),
+            SortValue::Number(_) => serde_json::Value::Null,
+            SortValue::Text(s) => serde_json::Value::String(s.clone()),
         }
     }
 }
@@ -15285,6 +15386,45 @@ fn build_sort_value_maps_columnar(
     use kosha_segment::filter_eval::resolve_column;
     let mut out = HashMap::with_capacity(fields.len());
     for field in fields {
+        if let Some(idx) = parse_geo_sort_key(field) {
+            let geo = sort[idx]
+                .geo_distance
+                .as_ref()
+                .expect("geo sort key matches geo_distance sort spec");
+            let pick_max = geo.pick_max();
+            let mut map: HashMap<u32, SortValue> = HashMap::new();
+            if let Some(col) = resolve_column(reader, &geo.field, FilterColumnKind::String)? {
+                if let FilterColumn::String(c) = col.as_ref() {
+                    let gidx = c.geo_index();
+                    if !gidx.ord_coords.is_empty() {
+                        let ords = c.ords();
+                        for_each_wanted_entry(c.docs(), sorted, |wi, i| {
+                            if let Some((lat, lon)) = gidx.coord_for_ord(ords[i]) {
+                                let value = SortValue::Number(geo.distance(lat, lon));
+                                match map.entry(sorted[wi]) {
+                                    std::collections::hash_map::Entry::Vacant(slot) => {
+                                        slot.insert(value);
+                                    }
+                                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                        let ord = value.compare(slot.get());
+                                        let better = if pick_max {
+                                            ord == std::cmp::Ordering::Greater
+                                        } else {
+                                            ord == std::cmp::Ordering::Less
+                                        };
+                                        if better {
+                                            slot.insert(value);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            out.insert(field.clone(), map);
+            continue;
+        }
         let descending = sort_field_is_descending(sort, field);
         let is_sort_key = sort.iter().any(|spec| spec.fields.contains_key(field));
         let mut map: HashMap<u32, SortValue> = HashMap::new();
@@ -15829,7 +15969,36 @@ fn candidate_is_strictly_after_cursor(
     }
 
     let mut idx = 0usize;
-    for spec in sort {
+    for (spec_idx, spec) in sort.iter().enumerate() {
+        if let Some(ref geo) = spec.geo_distance {
+            if idx >= after.len() {
+                return true;
+            }
+            let cursor = &after[idx];
+            let key = geo_sort_key(spec_idx);
+            let value = candidate_sort_value(cand, &key, sort_value_fields);
+            let missing = matches!(value, SortValue::Missing);
+            let first = geo.missing_first();
+            let cmp = match (missing, cursor.is_empty()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => return !first,
+                (false, true) => return first,
+                (false, false) => value.compare_to_cursor(cursor),
+            };
+            let directed = if geo.is_descending() {
+                cmp.reverse()
+            } else {
+                cmp
+            };
+            match directed {
+                std::cmp::Ordering::Greater => return true,
+                std::cmp::Ordering::Less => return false,
+                std::cmp::Ordering::Equal => {
+                    idx += 1;
+                    continue;
+                }
+            }
+        }
         for (field, order) in &spec.fields {
             if idx >= after.len() {
                 return true;
@@ -15884,7 +16053,31 @@ fn compare_candidate_sort_keys(
     sort: &[SortSpec],
     sort_value_fields: &[String],
 ) -> std::cmp::Ordering {
-    for spec in sort {
+    for (spec_idx, spec) in sort.iter().enumerate() {
+        if let Some(ref geo) = spec.geo_distance {
+            let key = geo_sort_key(spec_idx);
+            let a_val = candidate_sort_value(a, &key, sort_value_fields);
+            let b_val = candidate_sort_value(b, &key, sort_value_fields);
+            let a_missing = matches!(a_val, SortValue::Missing);
+            let b_missing = matches!(b_val, SortValue::Missing);
+            if a_missing != b_missing {
+                return if a_missing == geo.missing_first() {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+            }
+            let ord = a_val.compare(b_val);
+            let ord = if geo.is_descending() {
+                ord.reverse()
+            } else {
+                ord
+            };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            continue;
+        }
         for (field, order) in &spec.fields {
             let ord = match field.as_str() {
                 "_score" => a
@@ -15967,6 +16160,7 @@ mod tests {
             rank_details: None,
             fused_score: Default::default(),
             rerank_score: Default::default(),
+            sort: None,
         };
         let terms = vec!["contract".to_string(), "breach".to_string()];
         let config: HighlightConfig = serde_json::from_value(serde_json::json!({
@@ -19315,6 +19509,7 @@ mod tests {
                     missing: None,
                 },
             )]),
+            geo_distance: None,
         };
         let mut query = mk_query("contract", 4);
         query.filter = Some(serde_json::from_str(r#"{"term": {"documentId": "docA"}}"#).unwrap());
@@ -23994,6 +24189,7 @@ mod tests {
                         missing: None,
                     },
                 )]),
+                geo_distance: None,
             }];
             let actual = searcher
                 .search(&ns, &manifest, &query, Some(&tombstones))
@@ -24209,6 +24405,7 @@ mod tests {
                     filter: None,
                     sort: vec![SortSpec {
                         fields: custodian_sort,
+                        geo_distance: None,
                     }],
                     search_after: None,
                     highlight: None,
@@ -24331,6 +24528,7 @@ mod tests {
                     filter: None,
                     sort: vec![SortSpec {
                         fields: custodian_sort,
+                        geo_distance: None,
                     }],
                     search_after: None,
                     highlight: None,
@@ -24428,6 +24626,7 @@ mod tests {
                     filter: None,
                     sort: vec![SortSpec {
                         fields: id_sort.clone(),
+                        geo_distance: None,
                     }],
                     search_after: None,
                     highlight: None,
@@ -24468,7 +24667,10 @@ mod tests {
                     from: 0,
                     bm25_params: Default::default(),
                     filter: None,
-                    sort: vec![SortSpec { fields: id_sort }],
+                    sort: vec![SortSpec {
+                        fields: id_sort,
+                        geo_distance: None,
+                    }],
                     search_after: Some(vec![page1.results[1].doc_id.0.clone()]),
                     highlight: None,
                     aggs: HashMap::new(),
@@ -30989,6 +31191,299 @@ mod rank_by_tests {
                 "{bad}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn geo_bounding_box_polygon_and_distance_sort() {
+        for version in [1u32, 2u32] {
+            let dir = scratch(&format!("geo-map-v{version}"));
+            let ns_dir = dir.join("ns");
+            let seg_dir = ns_dir.join("s0");
+            let mut w = SegmentWriter::new(SegmentId("s0".into()), seg_dir)
+                .with_filters_write_version(version);
+            let items = [
+                (
+                    "paris",
+                    "cafe espresso",
+                    vec![(48.8566, 2.3522)],
+                    [1.0, 0.0, 0.0, 0.0],
+                ),
+                (
+                    "london",
+                    "cafe tea",
+                    vec![(51.5074, -0.1278)],
+                    [0.9, 0.1, 0.0, 0.0],
+                ),
+                (
+                    "berlin",
+                    "cafe pretzel",
+                    vec![(52.5200, 13.4050)],
+                    [0.8, 0.2, 0.0, 0.0],
+                ),
+                (
+                    "nyc",
+                    "cafe bagel",
+                    vec![(40.7128, -74.0060)],
+                    [0.7, 0.3, 0.0, 0.0],
+                ),
+                (
+                    "fiji-e",
+                    "cafe island",
+                    vec![(-18.1416, 178.4419)],
+                    [0.6, 0.4, 0.0, 0.0],
+                ),
+                (
+                    "fiji-w",
+                    "cafe island",
+                    vec![(-17.7134, -178.0650)],
+                    [0.5, 0.5, 0.0, 0.0],
+                ),
+                (
+                    "multi",
+                    "cafe chain",
+                    vec![(48.8566, 2.3522), (40.7128, -74.0060)],
+                    [0.95, 0.05, 0.0, 0.0],
+                ),
+                ("no-loc", "cafe online", vec![], [0.99, 0.01, 0.0, 0.0]),
+            ];
+            for (id, text, coords, vec) in &items {
+                let mut fields = vec![
+                    Field::text("body", *text),
+                    Field::vector("emb", vec.to_vec()),
+                ];
+                for &(lat, lon) in coords {
+                    fields.push(Field::geo_point("loc", lat, lon));
+                }
+                w.add_document(DocumentId((*id).into()), fields);
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            let manifest = Manifest {
+                version: 1,
+                segments: vec![ManifestEntry {
+                    segment_id: SegmentId("s0".into()),
+                    doc_count: items.len() as u32,
+                    time_bounds: None,
+                    inverted_prefix_index: false,
+                }],
+                ..Default::default()
+            };
+            let searcher = Searcher::new(dir.clone());
+
+            for bbox in [
+                json!({"loc": {"top_left": {"lat": 52.0, "lon": -1.0}, "bottom_right": {"lat": 48.0, "lon": 5.0}}}),
+                json!({"loc": {"top": 52.0, "left": -1.0, "bottom": 48.0, "right": 5.0}}),
+            ] {
+                let q = query(json!({
+                    "query_text": "cafe",
+                    "max_results": 20,
+                    "filter": {"geo_bounding_box": bbox}
+                }));
+                let r = searcher.search(&ns(), &manifest, &q, None).unwrap();
+                let mut got = ids(&r);
+                got.sort();
+                assert_eq!(got, vec!["london", "multi", "paris"], "v{version}");
+            }
+
+            let q = query(json!({
+                "query_text": "",
+                "max_results": 20,
+                "filter": {"geo_bounding_box": {"loc": {"top": 0.0, "left": 175.0, "bottom": -25.0, "right": -175.0}}}
+            }));
+            let r = searcher.search(&ns(), &manifest, &q, None).unwrap();
+            let mut got = ids(&r);
+            got.sort();
+            assert_eq!(got, vec!["fiji-e", "fiji-w"], "v{version} antimeridian");
+
+            for poly in [
+                json!({"loc": {"points": [{"lat": 48.0, "lon": -2.0}, {"lat": 48.0, "lon": 14.0}, {"lat": 53.0, "lon": 14.0}, {"lat": 53.0, "lon": -2.0}]}}),
+                json!({"loc": {"type": "Polygon", "coordinates": [[[-2.0, 48.0], [14.0, 48.0], [14.0, 53.0], [-2.0, 53.0], [-2.0, 48.0]]]}}),
+            ] {
+                let q = query(json!({
+                    "query_text": "cafe",
+                    "max_results": 20,
+                    "filter": {"geo_polygon": poly}
+                }));
+                let r = searcher.search(&ns(), &manifest, &q, None).unwrap();
+                let mut got = ids(&r);
+                got.sort();
+                assert_eq!(
+                    got,
+                    vec!["berlin", "london", "multi", "paris"],
+                    "v{version}"
+                );
+            }
+
+            let q = query(json!({
+                "query_text": "cafe",
+                "max_results": 20,
+                "sort": [{"_geo_distance": {"loc": {"lat": 48.8566, "lon": 2.3522}, "order": "asc", "unit": "km"}}, {"_id": {"order": "asc"}}]
+            }));
+            let r = searcher.search(&ns(), &manifest, &q, None).unwrap();
+            assert_eq!(
+                ids(&r),
+                vec!["multi", "paris", "london", "berlin", "nyc", "fiji-w", "fiji-e", "no-loc"],
+                "v{version} asc"
+            );
+            assert!(r.results[0].sort.as_ref().unwrap()[0].as_f64().unwrap() < 1e-6);
+            let london_km = r.results[2].sort.as_ref().unwrap()[0].as_f64().unwrap();
+            assert!(
+                (london_km - 343.5).abs() < 3.0,
+                "Paris->London ~343.5km, got {london_km}"
+            );
+            assert!(
+                r.results[7].sort.as_ref().unwrap()[0].is_null(),
+                "missing doc has null distance"
+            );
+
+            let q_first = query(json!({
+                "query_text": "cafe",
+                "max_results": 20,
+                "sort": [{"_geo_distance": {"loc": {"lat": 48.8566, "lon": 2.3522}, "order": "asc", "unit": "km", "missing": "_first"}}]
+            }));
+            let r_first = searcher.search(&ns(), &manifest, &q_first, None).unwrap();
+            assert_eq!(r_first.results[0].doc_id.0, "no-loc");
+
+            let q_desc = query(json!({
+                "query_text": "cafe",
+                "max_results": 20,
+                "sort": [{"_geo_distance": {"loc": {"lat": 48.8566, "lon": 2.3522}, "order": "desc", "unit": "mi"}}, {"_id": {"order": "asc"}}]
+            }));
+            let r_desc = searcher.search(&ns(), &manifest, &q_desc, None).unwrap();
+            assert_eq!(r_desc.results.last().unwrap().doc_id.0, "no-loc");
+            let first_mi = r_desc.results[0].sort.as_ref().unwrap()[0]
+                .as_f64()
+                .unwrap();
+            assert!(
+                first_mi > 10_000.0,
+                "Paris->Fiji > 10,000 mi, got {first_mi}"
+            );
+
+            let mut walked = Vec::new();
+            let mut cursor: Option<Vec<String>> = None;
+            for _ in 0..10 {
+                let mut page_q = q.clone();
+                page_q.max_results = 3;
+                page_q.search_after = cursor.clone();
+                let page = searcher.search(&ns(), &manifest, &page_q, None).unwrap();
+                if page.results.is_empty() {
+                    break;
+                }
+                walked.extend(ids(&page));
+                let last_sort = page.results.last().unwrap().sort.as_ref().unwrap();
+                cursor = Some(
+                    last_sort
+                        .iter()
+                        .map(|v| match v {
+                            serde_json::Value::Null => String::new(),
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .collect(),
+                );
+            }
+            assert_eq!(walked, ids(&r), "v{version} search_after walk");
+
+            let q_knn = query(json!({
+                "query_text": "",
+                "max_results": 10,
+                "source_includes": [],
+                "knn": {
+                    "field": "emb",
+                    "vector": [1.0, 0.0, 0.0, 0.0],
+                    "k": 10,
+                    "num_candidates": 10,
+                    "filter": {"geo_bounding_box": {"loc": {"top": 53.0, "left": -1.0, "bottom": 48.0, "right": 14.0}}}
+                },
+                "sort": [{"_geo_distance": {"loc": {"lat": 51.5074, "lon": -0.1278}, "order": "asc", "unit": "km"}}]
+            }));
+            let r_knn = searcher.search(&ns(), &manifest, &q_knn, None).unwrap();
+            assert_eq!(
+                ids(&r_knn),
+                vec!["london", "multi", "paris", "berlin"],
+                "v{version} knn"
+            );
+            assert!(r_knn.results[0].sort.as_ref().unwrap()[0].as_f64().unwrap() < 1e-6);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn geo_bounding_box_and_polygon_prune_segments_via_geo_bounds() {
+        let dir = scratch("geo-prune");
+        let ns_dir = dir.join("ns");
+        let regions = [
+            ("s-nyc", 40.7128, -74.0060),
+            ("s-paris", 48.8566, 2.3522),
+            ("s-tokyo", 35.6762, 139.6503),
+            ("s-fiji", -18.1416, 178.4419),
+        ];
+        let mut entries = Vec::new();
+        for (seg_name, base_lat, base_lon) in regions {
+            let mut w = SegmentWriter::new(SegmentId(seg_name.into()), ns_dir.join(seg_name))
+                .with_filters_write_version(2);
+            for i in 0..20 {
+                w.add_document(
+                    DocumentId(format!("{seg_name}-{i}")),
+                    vec![
+                        Field::text("body", "coffee shop"),
+                        Field::geo_point(
+                            "loc",
+                            base_lat + i as f64 * 0.005,
+                            base_lon + i as f64 * 0.005,
+                        ),
+                    ],
+                );
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+            entries.push(ManifestEntry {
+                segment_id: SegmentId(seg_name.into()),
+                doc_count: 20,
+                time_bounds: None,
+                inverted_prefix_index: false,
+            });
+        }
+        let manifest = Manifest {
+            version: 1,
+            segments: entries,
+            ..Default::default()
+        };
+        let searcher = Searcher::new(dir.clone());
+
+        let q_box = query(json!({
+            "query_text": "",
+            "max_results": 50,
+            "filter": {"geo_bounding_box": {"loc": {"top": 40.9, "left": -74.2, "bottom": 40.6, "right": -73.8}}}
+        }));
+        let (r_box, stats_box) = searcher
+            .search_with_stats(&ns(), &manifest, &q_box, None)
+            .unwrap();
+        assert_eq!(r_box.total_hits, 20);
+        assert_eq!(stats_box.segments_pruned_by_range, 3);
+
+        let q_poly = query(json!({
+            "query_text": "coffee",
+            "max_results": 50,
+            "filter": {"geo_polygon": {"loc": {"points": [{"lat": 48.7, "lon": 2.1}, {"lat": 48.7, "lon": 2.6}, {"lat": 49.1, "lon": 2.6}, {"lat": 49.1, "lon": 2.1}]}}}
+        }));
+        let (r_poly, stats_poly) = searcher
+            .search_with_stats(&ns(), &manifest, &q_poly, None)
+            .unwrap();
+        assert_eq!(r_poly.total_hits, 20);
+        assert_eq!(stats_poly.segments_pruned_by_range, 3);
+
+        let q_anti = query(json!({
+            "query_text": "",
+            "max_results": 50,
+            "filter": {"geo_bounding_box": {"loc": {"top": -17.0, "left": 177.0, "bottom": -19.0, "right": -177.0}}}
+        }));
+        let (r_anti, stats_anti) = searcher
+            .search_with_stats(&ns(), &manifest, &q_anti, None)
+            .unwrap();
+        assert_eq!(r_anti.total_hits, 20);
+        assert_eq!(stats_anti.segments_pruned_by_range, 3);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

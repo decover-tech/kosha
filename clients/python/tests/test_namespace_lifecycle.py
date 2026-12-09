@@ -82,6 +82,7 @@ def test_create_translates_plain_mappings_and_ignores_settings(server, client):
                     "embedding": {"type": "knn_vector", "dimension": 4},
                     "internal": {"type": "keyword", "index": False},
                     "location": {"type": "geo_point"},
+                    "shape": {"type": "geo_shape"},
                     "author": {"properties": {"name": {"type": "text"}}},
                 }
             },
@@ -104,8 +105,9 @@ def test_create_translates_plain_mappings_and_ignores_settings(server, client):
     assert fields["active"]["type"] == "FIELD_TYPE_BOOLEAN"
     assert fields["embedding"]["type"] == "FIELD_TYPE_VECTOR"
     assert fields["internal"]["indexed"] is False
+    assert fields["location"]["type"] == "FIELD_TYPE_GEO_POINT"
     # No Kosha equivalent: left out, never guessed.
-    assert "location" not in fields
+    assert "shape" not in fields
     assert fields["author"]["type"] == "FIELD_TYPE_KEYWORD"
 
 

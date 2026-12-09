@@ -378,6 +378,18 @@ pub fn extract_sort(body: &Map<String, Value>) -> Res<Vec<Value>> {
             Value::Object(m) => m,
             _ => continue,
         };
+        if entry.contains_key("_geo_distance") {
+            if entry.len() != 1 {
+                return unsupported(format!(
+                    "_geo_distance sort with sibling fields {}",
+                    repr(&Value::Object(entry))
+                ));
+            }
+            out.push(crate::geo::translate_geo_distance_sort(
+                &entry["_geo_distance"],
+            )?);
+            continue;
+        }
         let mut spec = Map::new();
         for (field, val) in entry {
             let field = if field == "_doc" {

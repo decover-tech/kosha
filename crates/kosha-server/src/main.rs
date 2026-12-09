@@ -24904,11 +24904,47 @@ mod tests {
             r#","rank_by":{"functions":[{"field_value":{"field":"votes"}}],"bogus":1}"#,
             r#","rank_by":{"functions":[{"field_value":{"field":"votes"}}]},"sort":[{"published":{"order":"desc"}}]"#,
             r#","filter":{"geo_distance":{"distance":"far","loc":"0,0"}}"#,
+            r#","filter":{"geo_bounding_box":{"loc":{"top":10,"left":0,"bottom":20,"right":10}}}"#,
+            r#","filter":{"geo_polygon":{"loc":{"points":[{"lat":0,"lon":0},{"lat":1,"lon":1}]}}}"#,
+            r#","filter":{"geo_polygon":{"loc":{"type":"Polygon","coordinates":[[[0,0],[10,0],[10,10],[0,10],[0,0]],[[2,2],[4,2],[4,4],[2,4],[2,2]]]}}}"#,
+            r#","sort":[{"_geo_distance":{"loc":{"lat":0,"lon":0},"unit":"parsecs"}}]"#,
+            r#","sort":[{"_geo_distance":{"loc":{"lat":91,"lon":0}}}]"#,
+            r#","rank_by":{"functions":[{"field_value":{"field":"votes"}}]},"sort":[{"_geo_distance":{"loc":{"lat":48.85,"lon":2.35}}}]"#,
         ] {
             let body = format!(r#"{{"namespace":"rankns","query_text":"breach"{bad}}}"#);
             let resp = handle_search_post(body.as_bytes(), &state);
             assert!(resp.starts_with("HTTP/1.1 400"), "{bad}: {resp}");
         }
+
+        // Issue #944: geo_bounding_box, geo_polygon, _geo_distance sort with
+        // hit sort values, and delete-by-query with geo_bounding_box / geo_polygon.
+        let paris_box = r#","filter":{"geo_bounding_box":{"loc":{"top_left":{"lat":49.5,"lon":1.5},"bottom_right":{"lat":48.0,"lon":3.5}}}}"#;
+        assert_eq!(order(&post(paris_box)), ["recent"]);
+        let berlin_poly = r#","filter":{"geo_polygon":{"loc":{"type":"Polygon","coordinates":[[[12.0,51.5],[15.0,51.5],[15.0,53.5],[12.0,53.5],[12.0,51.5]]]}}}"#;
+        assert_eq!(order(&post(berlin_poly)), ["old"]);
+        let by_dist = post(
+            r#","sort":[{"_geo_distance":{"loc":{"lat":48.8566,"lon":2.3522},"order":"asc","unit":"km"}}]"#,
+        );
+        assert_eq!(order(&by_dist), ["recent", "old"]);
+        let d0 = by_dist["results"][0]["sort"][0].as_f64().unwrap();
+        let d1 = by_dist["results"][1]["sort"][0].as_f64().unwrap();
+        assert!(d0 < 1e-6, "expected ~0km for Paris, got {d0}");
+        assert!(
+            (d1 - 877.5).abs() < 5.0,
+            "expected ~877km for Berlin, got {d1}"
+        );
+
+        // Delete-by-query with geo_bounding_box deletes only the Berlin doc.
+        let del_body = serde_json::json!({
+            "namespace": "rankns",
+            "filter": {"geo_bounding_box": {"loc": {"top": 53.0, "left": 12.5, "bottom": 52.0, "right": 14.0}}}
+        });
+        let del_resp = handle_delete(del_body.to_string().as_bytes(), &state);
+        assert!(del_resp.starts_with("HTTP/1.1 200"), "{del_resp}");
+        let del_json: serde_json::Value =
+            serde_json::from_str(&del_resp[del_resp.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(del_json["deleted"], 1);
+        assert_eq!(order(&post("")), ["recent"]);
     }
 
     /// `_debug/recall` (#805) scores the index against `knn.exact`: an
@@ -30387,6 +30423,7 @@ mod tests {
                     missing: None,
                 },
             )]),
+            geo_distance: None,
         }];
         chunk_lookup.search_after = Some(vec!["0".to_string()]);
         let needs_filters_2 = query_filter_fields(&chunk_lookup);
@@ -30425,6 +30462,7 @@ mod tests {
                     missing: None,
                 },
             )]),
+            geo_distance: None,
         }];
         let needs_filters_3 = query_filter_fields(&sorted_unfiltered);
         let needs_vectors_3 = sorted_unfiltered.knn.as_ref().map(|knn| knn.field.as_str());

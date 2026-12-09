@@ -465,12 +465,12 @@
   es_body: {query: {script_score: {query: {match_all: {}}, script: {source: "1"}}}}
   note: No scripting or similarity queries.
 
-- id: query.geo_distance
+- id: query.geo_shape
   category: query
-  construct: geo_distance, geo_bounding_box, geo_shape
+  construct: geo_shape
   outcome: rejected
-  es_body: {query: {bool: {filter: [{geo_distance: {distance: 10km, location: {lat: 40.0, lon: -70.0}}}]}}}
-  note: Not translated by the client, although the native /v1 filter has geo_distance; send a native body for geo search.
+  es_body: {query: {geo_shape: {location: {shape: {type: envelope, coordinates: [[-10.0, 50.0], [10.0, 40.0]]}}}}}
+  note: Arbitrary `geo_shape` queries are not supported; use `geo_bounding_box`, `geo_polygon`, or `geo_distance`.
 
 # ─── Filters (bool filter context) ──────────────────────────────────────────
 
@@ -629,9 +629,41 @@
   es_body: {query: {bool: {filter: [{bool: {should: [{term: {status: open}}, {term: {status: closed}}], minimum_should_match: "75%"}}]}}}
   note: Only an integer count.
 
+- id: filter.geo_bounding_box
+  category: filter
+  construct: geo_bounding_box (top_left/bottom_right and top/left/bottom/right, incl. antimeridian)
+  kinds: [geo_bounding_box]
+  outcome: supported
+  es_body: {query: {bool: {filter: [{geo_bounding_box: {location: {top: -13.0, left: 175.0, bottom: -21.0, right: -175.0}}}]}}}
+  note: Inclusive bounding box on `GeoPoint` fields; handles antimeridian boxes (`left > right`) and prunes columnar segments via column `geo_bounds`.
+  expect:
+    min_hits: 1
+    translated: {filter.bool.must.0.geo_bounding_box.location: {top_left: {lat: -13.0, lon: 175.0}, bottom_right: {lat: -21.0, lon: -175.0}}}
+
+- id: filter.geo_polygon
+  category: filter
+  construct: geo_polygon (points list or GeoJSON Polygon outer ring)
+  kinds: [geo_polygon]
+  outcome: supported
+  es_body: {query: {bool: {filter: [{geo_polygon: {location: {type: Polygon, coordinates: [[[-76.0, 39.0], [-71.0, 39.0], [-71.0, 42.0], [-73.5, 42.0], [-73.5, 43.5], [-76.0, 43.5], [-76.0, 39.0]]]}}}]}}}
+  note: Simple polygon (point list or GeoJSON `Polygon` outer ring only; holes are refused). Prunes columnar segments via `geo_bounds`.
+  expect:
+    min_hits: 1
+
+- id: filter.geo_distance
+  category: filter
+  construct: geo_distance
+  kinds: [geo_distance]
+  outcome: supported
+  es_body: {query: {bool: {filter: [{geo_distance: {distance: 500km, location: {lat: 48.8566, lon: 2.3522}}}]}}}
+  note: Great-circle (haversine) radius filter on `GeoPoint` fields; prunes columnar segments via `geo_bounds`.
+  expect:
+    min_hits: 1
+    translated: {filter.bool.must.0.geo_distance: {distance: 500km, location: {lat: 48.8566, lon: 2.3522}}}
+
 - id: filter.unsupported
   category: filter
-  construct: regexp, wildcard, script, geo_* as filters
+  construct: regexp, wildcard, script, geo_shape as filters
   outcome: rejected
   es_body: {query: {bool: {filter: [{regexp: {status: "op.*"}}]}}}
   note: Refused, never dropped; dropping a filter would return documents the caller excluded.
@@ -810,6 +842,17 @@
   outcome: supported
   es_body: {query: {multi_match: {query: w0012, fields: ["*"]}}, sort: [{_score: desc}, {_id: asc}]}
   note: "`_score` sorts by BM25; `_id` sorts by document id."
+
+- id: sort.geo_distance
+  category: sort
+  construct: sort by _geo_distance
+  kinds: [sort]
+  outcome: supported
+  es_body: {query: {bool: {filter: [{geo_bounding_box: {location: {top_left: {lat: 54.0, lon: -2.0}, bottom_right: {lat: 46.0, lon: 15.0}}}}]}}, sort: [{_geo_distance: {location: {lat: 48.8566, lon: 2.3522}, order: asc, unit: km}}, {_id: asc}]}
+  note: Exact haversine distance sort in the requested `unit` (`m`, `km`, `mi`, ...); each hit's `sort` array carries its computed distance.
+  expect:
+    min_hits: 1
+    translated: {sort: [{_geo_distance: {location: {lat: 48.8566, lon: 2.3522}, order: asc, unit: km}}, {_id: {order: asc}}]}
 
 - id: sort.doc
   category: sort

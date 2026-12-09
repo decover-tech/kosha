@@ -103,6 +103,32 @@ fn main() {
             ),
         ),
         (
+            "geo    bounding_box (1% city/region)",
+            clause(serde_json::json!({"geo_bounding_box": {"loc": {
+                "top": 42.0, "left": -76.0, "bottom": 38.6, "right": 14.0}}})),
+        ),
+        (
+            "geo    bounding_box (10% region)",
+            clause(serde_json::json!({"geo_bounding_box": {"loc": {
+                "top": 55.0, "left": -90.0, "bottom": 38.0, "right": 90.0}}})),
+        ),
+        (
+            "geo    bounding_box (antimeridian 1%)",
+            clause(serde_json::json!({"geo_bounding_box": {"loc": {
+                "top": 20.0, "left": 170.0, "bottom": -20.0, "right": -170.0}}})),
+        ),
+        (
+            "geo    polygon (1% concave)",
+            clause(serde_json::json!({"geo_polygon": {"loc": {"points": [
+                {"lat": 38.0, "lon": -76.0},
+                {"lat": 38.0, "lon": 14.0},
+                {"lat": 40.0, "lon": 14.0},
+                {"lat": 40.0, "lon": -30.0},
+                {"lat": 42.0, "lon": -30.0},
+                {"lat": 42.0, "lon": -76.0}
+            ]}}})),
+        ),
+        (
             "bool   term & !term & range",
             clause(serde_json::json!({"bool": {
                 "must": [{"term": {"custodian": "custodian-3"}},
@@ -251,7 +277,96 @@ fn main() {
         top_hits_ms[1],
         top_hits_ms[0] / top_hits_ms[1]
     );
+    bench_geo_segment_pruning(&work, docs, iters);
     let _ = std::fs::remove_dir_all(&work);
+}
+
+fn bench_geo_segment_pruning(work: &std::path::Path, total_docs: usize, iters: usize) {
+    let segs = 20usize;
+    let per_seg = (total_docs / segs).max(1);
+    let root = work.join("geo-pruned");
+    let ns_dir = root.join("geo");
+    let mut entries = Vec::with_capacity(segs);
+    for s in 0..segs {
+        let seg_id = format!("s{s:02}");
+        let mut w = SegmentWriter::new(SegmentId(seg_id.clone()), ns_dir.join(&seg_id))
+            .with_filters_write_version(2);
+        // Each segment covers one disjoint 2°×2° regional tile and a disjoint integer range.
+        let base_lat = -50.0 + (s as f64) * 5.0;
+        let base_lon = -160.0 + (s as f64) * 16.0;
+        let base_ts = (s * per_seg) as i64;
+        for i in 0..per_seg {
+            let h = ((s * per_seg + i) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+            let lat = base_lat + (h % 2000) as f64 / 1000.0;
+            let lon = base_lon + ((h / 2000) % 2000) as f64 / 1000.0;
+            w.add_document(
+                DocumentId(format!("{seg_id}-{i}")),
+                vec![
+                    Field::text("t", "place"),
+                    Field::integer("seq", base_ts + i as i64),
+                    Field::geo_point("loc", lat, lon),
+                ],
+            );
+        }
+        w.finalize(Bm25Params::default()).unwrap();
+        entries.push(ManifestEntry {
+            segment_id: SegmentId(seg_id),
+            doc_count: per_seg as u32,
+            time_bounds: None,
+            inverted_prefix_index: false,
+        });
+    }
+    let manifest = Manifest {
+        version: 1,
+        segments: entries,
+        ..Default::default()
+    };
+    let searcher = Searcher::new(root);
+    let ns = NamespaceId("geo".into());
+    // City-sized box inside segment 10 (lat ~ [0..2], lon ~ [0..2]): prunes 19/20 segments.
+    let geo_q: SearchQuery = serde_json::from_value(serde_json::json!({
+        "query_text": "",
+        "max_results": 20,
+        "no_cache": true,
+        "filter": {"geo_bounding_box": {"loc": {"top": 1.0, "left": 0.0, "bottom": 0.0, "right": 1.0}}},
+        "exact_total_hits": true
+    }))
+    .unwrap();
+    let range_q: SearchQuery = serde_json::from_value(serde_json::json!({
+        "query_text": "",
+        "max_results": 20,
+        "no_cache": true,
+        "filter": {"range": {"seq": {
+            "gte": (10 * per_seg).to_string(),
+            "lt": (10 * per_seg + per_seg / 4).to_string()
+        }}},
+        "exact_total_hits": true
+    }))
+    .unwrap();
+    let (gr, gs) = searcher
+        .search_with_stats(&ns, &manifest, &geo_q, None)
+        .unwrap();
+    let (rr, rs) = searcher
+        .search_with_stats(&ns, &manifest, &range_q, None)
+        .unwrap();
+    assert_eq!(gs.segments_pruned_by_range, segs - 1);
+    assert_eq!(rs.segments_pruned_by_range, segs - 1);
+    let geo_ms = time_ms(iters, || {
+        black_box(searcher.search(&ns, &manifest, &geo_q, None).unwrap());
+    });
+    let range_ms = time_ms(iters, || {
+        black_box(searcher.search(&ns, &manifest, &range_q, None).unwrap());
+    });
+    println!(
+        "\n  multi-segment pruned search ({segs} segments, {} docs, {}/{} pruned)",
+        segs * per_seg,
+        gs.segments_pruned_by_range,
+        segs
+    );
+    println!(
+        "  geo_bounding_box [{} hits]: {:.3} ms   vs   range [{} hits]: {:.3} ms",
+        gr.total_hits, geo_ms, rr.total_hits, range_ms
+    );
 }
 
 fn build(seg_dir: &std::path::Path, version: u32, docs: usize) {
@@ -278,6 +393,11 @@ fn build(seg_dir: &std::path::Path, version: u32, docs: usize) {
                 // Ingest-ordered, like a timestamp: zone maps prune it.
                 Field::integer("createdMs", d as i64),
                 Field::float_val("confidence", (h % 1000) as f64 / 1000.0),
+                Field::geo_point(
+                    "loc",
+                    -85.0 + (h % 17_000) as f64 / 100.0,
+                    -180.0 + ((h / 17_000) % 36_000) as f64 / 100.0,
+                ),
             ],
         );
     }

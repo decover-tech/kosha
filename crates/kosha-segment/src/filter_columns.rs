@@ -213,6 +213,10 @@ pub struct StringColumn {
     /// Element index over list-valued terms, built on first use (#244
     /// filter evaluation). Not part of the on-disk format.
     lists: LazyListIndex,
+    /// Parsed latitude-sorted coordinate index over `GeoPoint` terms, built
+    /// lazily on first geo filter or `_geo_distance` sort (#944). Not part of
+    /// the on-disk format.
+    geo: LazyGeoIndex,
 }
 
 /// Which dictionary terms are JSON lists, and what they hold.
@@ -248,6 +252,50 @@ impl Clone for LazyListIndex {
 }
 
 impl PartialEq for LazyListIndex {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// Parsed coordinate index over a `GeoPoint` string column (#944).
+///
+/// Entries are sorted ascending by latitude into parallel SoA arrays with
+/// per-block longitude zone maps so `geo_bounding_box` and `geo_polygon`
+/// binary-search the latitude band and skip disjoint longitude blocks.
+#[derive(Debug, Default)]
+pub struct GeoIndex {
+    /// Latitudes sorted ascending, parallel to `lons` and `docs`.
+    pub lats: Vec<f64>,
+    /// Longitudes parallel to `lats` and `docs`.
+    pub lons: Vec<f64>,
+    /// `doc_seq`s parallel to `lats` and `lons`.
+    pub docs: Vec<u32>,
+    /// `(min_lon, max_lon)` per [`ZONE_BLOCK`] entries in `lats`/`lons`/`docs`.
+    pub lon_zones: Vec<(f64, f64)>,
+    /// Parsed `(lat, lon)` per dictionary ordinal, or `(NaN, NaN)` when that
+    /// term is not a valid geo point.
+    pub ord_coords: Vec<(f64, f64)>,
+}
+
+impl GeoIndex {
+    /// Parsed `(lat, lon)` for dictionary ordinal `ord`, if it is a valid point.
+    #[inline]
+    pub fn coord_for_ord(&self, ord: u32) -> Option<(f64, f64)> {
+        let &(lat, lon) = self.ord_coords.get(ord as usize)?;
+        (!lat.is_nan()).then_some((lat, lon))
+    }
+}
+
+#[derive(Debug, Default)]
+struct LazyGeoIndex(std::sync::OnceLock<Box<GeoIndex>>);
+
+impl Clone for LazyGeoIndex {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for LazyGeoIndex {
     fn eq(&self, _: &Self) -> bool {
         true
     }
@@ -385,6 +433,7 @@ impl StringColumn {
             bitmap_area,
             present,
             lists: LazyListIndex::default(),
+            geo: LazyGeoIndex::default(),
         })
     }
 
@@ -421,6 +470,73 @@ impl StringColumn {
             }
             index
         })
+    }
+
+    /// The parsed geo-coordinate index (see [`GeoIndex`]), built lazily on
+    /// first geo filter or `_geo_distance` sort (#944).
+    pub fn geo_index(&self) -> &GeoIndex {
+        self.geo
+            .0
+            .get_or_init(|| {
+                let term_count = self.term_count();
+                if term_count == 0 {
+                    return Box::default();
+                }
+                let mut ord_coords = Vec::with_capacity(term_count);
+                let mut any_geo = false;
+                for ord in 0..term_count as u32 {
+                    match kosha_core::rank::parse_geo_str(self.term(ord)) {
+                        Some((lat, lon)) => {
+                            any_geo = true;
+                            ord_coords.push((lat, lon));
+                        }
+                        None => ord_coords.push((f64::NAN, f64::NAN)),
+                    }
+                }
+                if !any_geo {
+                    return Box::default();
+                }
+                let mut entries: Vec<(f64, f64, u32)> = Vec::with_capacity(self.docs.len());
+                for (&doc, &ord) in self.docs.iter().zip(&self.ords) {
+                    let (lat, lon) = ord_coords[ord as usize];
+                    if !lat.is_nan() {
+                        entries.push((lat, lon, doc));
+                    }
+                }
+                entries.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut lats = Vec::with_capacity(entries.len());
+                let mut lons = Vec::with_capacity(entries.len());
+                let mut docs = Vec::with_capacity(entries.len());
+                for (lat, lon, doc) in entries {
+                    lats.push(lat);
+                    lons.push(lon);
+                    docs.push(doc);
+                }
+                let lon_zones = lons
+                    .chunks(ZONE_BLOCK)
+                    .map(|chunk| {
+                        let mut lo = f64::INFINITY;
+                        let mut hi = f64::NEG_INFINITY;
+                        for &v in chunk {
+                            if v < lo {
+                                lo = v;
+                            }
+                            if v > hi {
+                                hi = v;
+                            }
+                        }
+                        (lo, hi)
+                    })
+                    .collect();
+                Box::new(GeoIndex {
+                    lats,
+                    lons,
+                    docs,
+                    lon_zones,
+                    ord_coords,
+                })
+            })
+            .as_ref()
     }
 
     /// Dictionary ordinals of terms in `lo..hi` byte order (`None` bounds
@@ -500,6 +616,37 @@ impl StringColumn {
                 max_epoch_ms = None;
             }
         }
+        // Record numeric geo bounding box when every distinct term parses as a
+        // GeoPoint (#944). Non-geo columns bail on term 0 in nanoseconds.
+        let mut geo_bounds: Option<[f64; 4]> = None;
+        if n > 0 && min_epoch_ms.is_none() {
+            let mut min_lat = f64::INFINITY;
+            let mut max_lat = f64::NEG_INFINITY;
+            let mut min_lon = f64::INFINITY;
+            let mut max_lon = f64::NEG_INFINITY;
+            let mut all_geo = true;
+            for ord in 0..n {
+                let Some((lat, lon)) = kosha_core::rank::parse_geo_str(self.term(ord)) else {
+                    all_geo = false;
+                    break;
+                };
+                if lat < min_lat {
+                    min_lat = lat;
+                }
+                if lat > max_lat {
+                    max_lat = lat;
+                }
+                if lon < min_lon {
+                    min_lon = lon;
+                }
+                if lon > max_lon {
+                    max_lon = lon;
+                }
+            }
+            if all_geo {
+                geo_bounds = Some([min_lat, max_lat, min_lon, max_lon]);
+            }
+        }
         FilterColumnStats {
             values: self.docs.len() as u64,
             docs: self.present.len(),
@@ -509,6 +656,7 @@ impl StringColumn {
             non_finite: false,
             min_epoch_ms,
             max_epoch_ms,
+            geo_bounds,
         }
     }
 }
@@ -655,6 +803,7 @@ impl<T: ColumnValue> NumericColumn<T> {
             non_finite,
             min_epoch_ms: None,
             max_epoch_ms: None,
+            geo_bounds: None,
         }
     }
 }
@@ -969,6 +1118,7 @@ fn decode_string(
         bitmap_area,
         present,
         lists: LazyListIndex::default(),
+        geo: LazyGeoIndex::default(),
     };
     for i in 1..column.term_count() {
         if column.term(i as u32 - 1) >= column.term(i as u32) {

@@ -25,6 +25,9 @@ pub const FILTER_KINDS: &[&str] = &[
     "bool",
     "ids",
     "nested",
+    "geo_distance",
+    "geo_bounding_box",
+    "geo_polygon",
     "query_string",
     "simple_query_string",
 ];
@@ -219,6 +222,9 @@ pub fn to_filter(clause: &Value) -> Res<Value> {
             Ok(json!({"exists": {"field": field}}))
         }
         "prefix" => prefix_filter(clause, &spec_map),
+        "geo_distance" => crate::geo::translate_geo_distance(clause, &spec_map),
+        "geo_bounding_box" => crate::geo::translate_geo_bounding_box(clause, &spec_map),
+        "geo_polygon" => crate::geo::translate_geo_polygon(clause, &spec_map),
         "nested" => {
             if let Some(extra) = unknown_keys(
                 &spec_map,

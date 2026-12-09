@@ -7,6 +7,18 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.11.0]
+
+### Added
+
+- `geo_bounding_box` (corner and edge forms, including antimeridian crossing)
+  and `geo_polygon` (point list or GeoJSON `Polygon` outer ring) filters on
+  `GeoPoint` fields, working in `filter`, `knn.filter`, and `/delete` (#944).
+- `_geo_distance` sort (`{"_geo_distance": {"<field>": {lat, lon}, "order": "asc", "unit": "km"}}`),
+  and `sort` values on `ScoredDocument` hits returning each hit's sort key
+  values (including computed distance in the requested unit) whenever `sort`
+  is specified (#944).
+
 ## [1.10.1]
 
 ### Added

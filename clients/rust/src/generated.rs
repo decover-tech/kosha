@@ -172,7 +172,8 @@ pub struct KoshaServiceSearchBody {
     /// explicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
-    /// Kosha-native filter clause (term/terms/range/bool/exists/geo_distance).
+    /// Kosha-native filter clause
+    /// (term/terms/range/bool/exists/geo_distance/geo_bounding_box/geo_polygon/...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<serde_json::Value>,
     /// Offset of the page (default 0).
@@ -226,7 +227,7 @@ pub struct KoshaServiceSearchBody {
     /// page, as strings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_after: Option<Vec<String>>,
-    /// Sort keys, in order: `[{"date": {"order": "desc"}}, {"_score": {...}}]`.
+    /// Sort keys, in order: `[{"date": {"order": "desc"}}, {"_geo_distance": {...}}, {"_score": {...}}]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<Vec<serde_json::Value>>,
     /// Leave out these stored fields.
@@ -1194,6 +1195,11 @@ pub struct V1ScoredDocument {
     /// reranked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+    /// Values this hit sorted by, in `sort` key order (#944). Set whenever the
+    /// request specifies `sort`; for `_geo_distance`, holds the numeric distance
+    /// in the requested `unit` (or `null` when missing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1230,7 +1236,8 @@ pub struct V1SearchRequest {
     /// explicitly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
-    /// Kosha-native filter clause (term/terms/range/bool/exists/geo_distance).
+    /// Kosha-native filter clause
+    /// (term/terms/range/bool/exists/geo_distance/geo_bounding_box/geo_polygon/...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<serde_json::Value>,
     /// Offset of the page (default 0).
@@ -1286,7 +1293,7 @@ pub struct V1SearchRequest {
     /// page, as strings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_after: Option<Vec<String>>,
-    /// Sort keys, in order: `[{"date": {"order": "desc"}}, {"_score": {...}}]`.
+    /// Sort keys, in order: `[{"date": {"order": "desc"}}, {"_geo_distance": {...}}, {"_score": {...}}]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<Vec<serde_json::Value>>,
     /// Leave out these stored fields.

@@ -107,6 +107,26 @@ def make_doc(seed: int, n: int, revision: int = 0) -> Dict:
     # Multi-valued keyword: the same field name repeated, 0-3 times.
     for tag in rng.sample(TAGS, rng.randint(0, 3)):
         fields.append({"name": "tags", "field_type": "Keyword", "value": tag})
+    # GeoPoint field (separate RNG so existing field distributions are unchanged).
+    geo_rng = random.Random("geo/%d/%d/%d" % (seed, n, revision))
+
+    def _geo_point(r: random.Random) -> str:
+        region = r.randrange(4)
+        if region == 0:  # Western Europe
+            lat, lon = r.uniform(46.0, 54.0), r.uniform(-2.0, 15.0)
+        elif region == 1:  # US East
+            lat, lon = r.uniform(38.0, 44.0), r.uniform(-78.0, -70.0)
+        elif region == 2:  # East Asia
+            lat, lon = r.uniform(31.0, 39.0), r.uniform(132.0, 143.0)
+        else:  # Pacific straddling antimeridian
+            lat = r.uniform(-22.0, -12.0)
+            lon = r.uniform(174.0, 180.0) if r.random() < 0.5 else r.uniform(-180.0, -174.0)
+        return "%.4f,%.4f" % (lat, lon)
+
+    if geo_rng.random() >= 0.08:
+        fields.append({"name": "location", "field_type": "GeoPoint", "value": _geo_point(geo_rng)})
+        if geo_rng.random() < 0.10:
+            fields.append({"name": "location", "field_type": "GeoPoint", "value": _geo_point(geo_rng)})
     return {"id": doc_id(n), "fields": fields}
 
 

@@ -275,25 +275,30 @@ pub fn evaluate_filter_columns(
             set
         }
         FilterClause::GeoDistance { geo_distance: geo } => {
-            // `kosha_core::docset`'s rule over the dictionary: `GeoPoint`
-            // values are canonical "lat,lon" strings, so each distinct
-            // point is tested once and its documents taken from the
-            // term's bitmap. Terms that do not parse as a point never
-            // match.
             let mut set = DocSet::empty(doc_count);
             if let Some(column) = string_column(source, &geo.field)? {
                 if let FilterColumn::String(c) = &*column {
-                    for ord in 0..c.term_count() as u32 {
-                        let within = kosha_core::rank::parse_geo_str(c.term(ord)).is_some_and(
-                            |(lat, lon)| {
-                                kosha_core::rank::haversine_meters(geo.lat, geo.lon, lat, lon)
-                                    <= geo.distance
-                            },
-                        );
-                        if within {
-                            c.for_each_doc(ord, |doc| set.insert(doc));
-                        }
-                    }
+                    mark_geo_distance(&mut set, c, geo);
+                }
+            }
+            set
+        }
+        FilterClause::GeoBoundingBox {
+            geo_bounding_box: bbox,
+        } => {
+            let mut set = DocSet::empty(doc_count);
+            if let Some(column) = string_column(source, &bbox.field)? {
+                if let FilterColumn::String(c) = &*column {
+                    mark_geo_bounding_box(&mut set, c, bbox);
+                }
+            }
+            set
+        }
+        FilterClause::GeoPolygon { geo_polygon: poly } => {
+            let mut set = DocSet::empty(doc_count);
+            if let Some(column) = string_column(source, &poly.field)? {
+                if let FilterColumn::String(c) = &*column {
+                    mark_geo_polygon(&mut set, c, poly);
                 }
             }
             set
@@ -604,6 +609,118 @@ fn in_range_str(value: &str, bound: &RangeBound) -> bool {
         && bound.gt.as_deref().is_none_or(|b| value > b)
         && bound.lte.as_deref().is_none_or(|b| value <= b)
         && bound.lt.as_deref().is_none_or(|b| value < b)
+}
+
+fn mark_geo_bounding_box(
+    set: &mut DocSet,
+    column: &StringColumn,
+    bbox: &kosha_core::GeoBoundingBoxFilter,
+) {
+    let idx = column.geo_index();
+    if idx.lats.is_empty() {
+        return;
+    }
+    let lo = idx.lats.partition_point(|&lat| lat < bbox.bottom);
+    let hi = idx.lats.partition_point(|&lat| lat <= bbox.top);
+    if lo >= hi {
+        return;
+    }
+    let first_block = lo / ZONE_BLOCK;
+    let last_block = (hi - 1) / ZONE_BLOCK;
+    let left = bbox.left;
+    let right = bbox.right;
+    let crosses = left > right;
+    for block in first_block..=last_block {
+        let (zmin, zmax) = idx.lon_zones[block];
+        let start = lo.max(block * ZONE_BLOCK);
+        let end = hi.min((block + 1) * ZONE_BLOCK);
+        if !crosses {
+            if zmax < left || zmin > right {
+                continue;
+            }
+            if left <= zmin && zmax <= right {
+                for &doc in &idx.docs[start..end] {
+                    set.insert(doc);
+                }
+                continue;
+            }
+            for i in start..end {
+                let lon = idx.lons[i];
+                if lon >= left && lon <= right {
+                    set.insert(idx.docs[i]);
+                }
+            }
+        } else {
+            if zmax < left && zmin > right {
+                continue;
+            }
+            if zmin >= left || zmax <= right {
+                for &doc in &idx.docs[start..end] {
+                    set.insert(doc);
+                }
+                continue;
+            }
+            for i in start..end {
+                let lon = idx.lons[i];
+                if lon >= left || lon <= right {
+                    set.insert(idx.docs[i]);
+                }
+            }
+        }
+    }
+}
+
+fn mark_geo_polygon(set: &mut DocSet, column: &StringColumn, poly: &kosha_core::GeoPolygonFilter) {
+    let idx = column.geo_index();
+    if idx.lats.is_empty() {
+        return;
+    }
+    let lo = idx.lats.partition_point(|&lat| lat < poly.min_lat);
+    let hi = idx.lats.partition_point(|&lat| lat <= poly.max_lat);
+    if lo >= hi {
+        return;
+    }
+    let first_block = lo / ZONE_BLOCK;
+    let last_block = (hi - 1) / ZONE_BLOCK;
+    for block in first_block..=last_block {
+        let (zmin, zmax) = idx.lon_zones[block];
+        if let Some((left, right)) = poly.lon_bounds {
+            let disjoint = if left <= right {
+                zmax < left || zmin > right
+            } else {
+                zmax < left && zmin > right
+            };
+            if disjoint {
+                continue;
+            }
+        }
+        let start = lo.max(block * ZONE_BLOCK);
+        let end = hi.min((block + 1) * ZONE_BLOCK);
+        for i in start..end {
+            if poly.contains(idx.lats[i], idx.lons[i]) {
+                set.insert(idx.docs[i]);
+            }
+        }
+    }
+}
+
+fn mark_geo_distance(set: &mut DocSet, column: &StringColumn, geo: &kosha_core::GeoDistanceFilter) {
+    let idx = column.geo_index();
+    if idx.lats.is_empty() {
+        return;
+    }
+    let dlat = (geo.distance / kosha_core::rank::EARTH_RADIUS_M).to_degrees() + 1e-6;
+    let lat_lo = (geo.lat - dlat).max(-90.0);
+    let lat_hi = (geo.lat + dlat).min(90.0);
+    let lo = idx.lats.partition_point(|&lat| lat < lat_lo);
+    let hi = idx.lats.partition_point(|&lat| lat <= lat_hi);
+    for i in lo..hi {
+        if kosha_core::rank::haversine_meters(geo.lat, geo.lon, idx.lats[i], idx.lons[i])
+            <= geo.distance
+        {
+            set.insert(idx.docs[i]);
+        }
+    }
 }
 
 /// `must` narrows, `must_not` subtracts, and a non-empty `should` requires
@@ -1096,5 +1213,62 @@ mod tests {
         let mut docs = Vec::new();
         c.for_each_doc(c.ordinal("a").unwrap(), |d| docs.push(d));
         assert_eq!(docs, vec![4]);
+    }
+
+    #[test]
+    fn geo_filters_match_between_columnar_and_filter_store_and_emit_geo_bounds() {
+        let dir_v1 = temp_dir("geo-v1");
+        let dir_v2 = temp_dir("geo-v2");
+        let points: Vec<(f64, f64)> = (0..5_000)
+            .map(|i| {
+                let h = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+                let lat = -85.0 + (h % 17_000) as f64 / 100.0;
+                let lon = -180.0 + ((h / 17_000) % 36_000) as f64 / 100.0;
+                (lat, lon)
+            })
+            .collect();
+
+        for (dir, ver) in [(&dir_v1, 1u32), (&dir_v2, 2u32)] {
+            let mut w = SegmentWriter::new(SegmentId("s0".into()), dir.clone())
+                .with_filters_write_version(ver);
+            for (i, &(lat, lon)) in points.iter().enumerate() {
+                let mut fields = vec![Field::text("t", "x"), Field::geo_point("loc", lat, lon)];
+                // Multi-valued GeoPoint on every 10th doc.
+                if i % 10 == 0 {
+                    fields.push(Field::geo_point("loc", 48.8566, 2.3522));
+                }
+                w.add_document(DocumentId(format!("d{i}")), fields);
+            }
+            w.finalize(Bm25Params::default()).unwrap();
+        }
+
+        let r1 = SegmentReader::open(dir_v1.clone()).unwrap();
+        let r2 = SegmentReader::open(dir_v2.clone()).unwrap();
+        // Verify columnar footer carries exact geo_bounds.
+        let cols = r2.footer().filter_columns.as_ref().unwrap();
+        let loc_meta = cols
+            .iter()
+            .find(|c| c.name == "loc" && c.kind == FilterColumnKind::String)
+            .unwrap();
+        let [min_lat, max_lat, min_lon, max_lon] = loc_meta.stats.geo_bounds.unwrap();
+        assert!(min_lat >= -85.0 && max_lat <= 85.0);
+        assert!(min_lon >= -180.0 && max_lon <= 180.0);
+
+        let clauses = [
+            serde_json::json!({"geo_bounding_box": {"loc": {"top_left": {"lat": 50.0, "lon": -10.0}, "bottom_right": {"lat": 35.0, "lon": 15.0}}}}),
+            serde_json::json!({"geo_bounding_box": {"loc": {"top": 20.0, "left": 170.0, "bottom": -20.0, "right": -170.0}}}),
+            serde_json::json!({"geo_polygon": {"loc": {"points": [{"lat": 0.0, "lon": 0.0}, {"lat": 0.0, "lon": 30.0}, {"lat": 15.0, "lon": 30.0}, {"lat": 15.0, "lon": 15.0}, {"lat": 30.0, "lon": 15.0}, {"lat": 30.0, "lon": 0.0}]}}}),
+            serde_json::json!({"geo_polygon": {"loc": {"type": "Polygon", "coordinates": [[[175.0, -20.0], [-175.0, -20.0], [-175.0, 20.0], [175.0, 20.0], [175.0, -20.0]]]}}}),
+            serde_json::json!({"geo_distance": {"distance": "500km", "loc": {"lat": 48.8566, "lon": 2.3522}}}),
+        ];
+        for raw in clauses {
+            let clause: FilterClause = serde_json::from_value(raw.clone()).unwrap();
+            let s1 = r1.evaluate_filter(&clause).unwrap();
+            let s2 = r2.evaluate_filter(&clause).unwrap();
+            assert_eq!(s1, s2, "v1 vs v2 mismatch for {raw}");
+            assert!(s2.count() > 0, "expected non-empty matches for {raw}");
+        }
+        let _ = std::fs::remove_dir_all(&dir_v1);
+        let _ = std::fs::remove_dir_all(&dir_v2);
     }
 }
