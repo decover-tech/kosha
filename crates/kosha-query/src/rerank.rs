@@ -348,6 +348,7 @@ pub(crate) mod tests {
             knn_filtered_candidates: None,
             exhaustive_search_count: Default::default(),
             consistency_fallback: None,
+            prefix_expansions_truncated: None,
         }
     }
 

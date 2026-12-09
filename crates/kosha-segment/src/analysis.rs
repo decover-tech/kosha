@@ -16,6 +16,10 @@ use unicode_segmentation::UnicodeSegmentation;
 pub struct Analyzer {
     spec: AnalyzerSpec,
     filters: Vec<Filter>,
+    /// True when any filter can emit more than one token per input token
+    /// (e.g. `edge_ngram`, #945). Non-expanding chains stay on the zero-extra-
+    /// allocation `filter` fast path.
+    has_expanding: bool,
 }
 
 enum Filter {
@@ -24,6 +28,11 @@ enum Filter {
     Stem(rust_stemmers::Stemmer),
     AsciiFolding,
     MaxLength(usize),
+    EdgeNgram {
+        min_gram: usize,
+        max_gram: usize,
+        preserve_original: bool,
+    },
 }
 
 impl std::fmt::Debug for Analyzer {
@@ -63,7 +72,7 @@ fn stem_algorithm(language: &str) -> rust_stemmers::Algorithm {
 
 impl Analyzer {
     pub fn new(spec: &AnalyzerSpec) -> Self {
-        let filters = spec
+        let filters: Vec<Filter> = spec
             .filters
             .iter()
             .map(|filter| match filter {
@@ -74,16 +83,34 @@ impl Analyzer {
                     Filter::Stem(rust_stemmers::Stemmer::create(stem_algorithm(language)))
                 }
                 TokenFilterSpec::Length { max } => Filter::MaxLength(*max as usize),
+                TokenFilterSpec::EdgeNgram {
+                    min_gram,
+                    max_gram,
+                    preserve_original,
+                } => Filter::EdgeNgram {
+                    min_gram: *min_gram as usize,
+                    max_gram: *max_gram as usize,
+                    preserve_original: *preserve_original,
+                },
             })
             .collect();
+        let has_expanding = filters
+            .iter()
+            .any(|f| matches!(f, Filter::EdgeNgram { .. }));
         Self {
             spec: spec.clone(),
             filters,
+            has_expanding,
         }
     }
 
     pub fn spec(&self) -> &AnalyzerSpec {
         &self.spec
+    }
+
+    /// True when the chain contains a 1-to-many filter (such as `edge_ngram`).
+    pub fn has_expanding_filters(&self) -> bool {
+        self.has_expanding
     }
 
     /// Tokens with their positions. Positions count tokenizer output, so
@@ -96,7 +123,9 @@ impl Analyzer {
         }
         let mut out = Vec::new();
         let mut emit = |token: &str, position: u32| {
-            if let Some(token) = self.filter(token) {
+            if self.has_expanding {
+                self.filter_into(token, position, &mut out);
+            } else if let Some(token) = self.filter(token) {
                 out.push((token, position));
             }
         };
@@ -186,12 +215,102 @@ impl Analyzer {
                         return None;
                     }
                 }
+                Filter::EdgeNgram { .. } => {
+                    unreachable!("expanding filters route through filter_into")
+                }
             }
             if token.is_empty() {
                 return None;
             }
         }
         Some(token.into_owned())
+    }
+
+    /// 1-to-many filter path for chains that contain an expanding filter such
+    /// as `edge_ngram` (#945). Every token expanded from one input token keeps
+    /// that input token's `position`, so phrase offsets remain intact.
+    fn filter_into(&self, token: &str, position: u32, out: &mut Vec<(String, u32)>) {
+        let mut current: Vec<Cow<'_, str>> = vec![Cow::Borrowed(token)];
+        let mut next: Vec<Cow<'_, str>> = Vec::new();
+        for filter in &self.filters {
+            next.clear();
+            for item in current.drain(..) {
+                match filter {
+                    Filter::Lowercase => {
+                        let unchanged =
+                            item.is_ascii() && !item.bytes().any(|b| b.is_ascii_uppercase());
+                        let lowered = if unchanged {
+                            item
+                        } else {
+                            Cow::Owned(item.to_lowercase())
+                        };
+                        if !lowered.is_empty() {
+                            next.push(lowered);
+                        }
+                    }
+                    Filter::Stop(words) => {
+                        if !words.contains(item.as_ref()) && !item.is_empty() {
+                            next.push(item);
+                        }
+                    }
+                    Filter::Stem(stemmer) => {
+                        let stemmed = match stemmer.stem(&item) {
+                            Cow::Owned(s) => Cow::Owned(s),
+                            Cow::Borrowed(_) => item,
+                        };
+                        if !stemmed.is_empty() {
+                            next.push(stemmed);
+                        }
+                    }
+                    Filter::AsciiFolding => {
+                        let folded = if item.is_ascii() {
+                            item
+                        } else {
+                            Cow::Owned(ascii_fold(&item))
+                        };
+                        if !folded.is_empty() {
+                            next.push(folded);
+                        }
+                    }
+                    Filter::MaxLength(max) => {
+                        if !(item.len() > *max && item.chars().count() > *max) && !item.is_empty() {
+                            next.push(item);
+                        }
+                    }
+                    Filter::EdgeNgram {
+                        min_gram,
+                        max_gram,
+                        preserve_original,
+                    } => {
+                        let s = item.as_ref();
+                        let mut char_ends: Vec<usize> = Vec::new();
+                        for (idx, ch) in s.char_indices() {
+                            char_ends.push(idx + ch.len_utf8());
+                        }
+                        let char_len = char_ends.len();
+                        let lo = (*min_gram).max(1);
+                        let hi = (*max_gram).min(char_len);
+                        if lo <= hi {
+                            for end in &char_ends[lo - 1..hi] {
+                                next.push(Cow::Owned(s[..*end].to_string()));
+                            }
+                        }
+                        if *preserve_original && char_len > 0 && (char_len < lo || char_len > hi) {
+                            next.push(Cow::Owned(s.to_string()));
+                        }
+                    }
+                }
+            }
+            std::mem::swap(&mut current, &mut next);
+            if current.is_empty() {
+                return;
+            }
+        }
+        for item in current {
+            if !item.is_empty() {
+                out.push((item.into_owned(), position));
+            }
+        }
     }
 }
 
@@ -838,5 +957,93 @@ mod max_token_length_tests {
         let json = serde_json::to_string(&spec).unwrap();
         assert!(json.contains(r#"{"type":"length","max":255}"#), "{json}");
         assert_eq!(serde_json::from_str::<AnalyzerSpec>(&json).unwrap(), spec);
+    }
+}
+
+#[cfg(test)]
+mod edge_ngram_tests {
+    use super::*;
+
+    fn analyze(names: &[&str], text: &str) -> Vec<(String, u32)> {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        Analyzer::new(&AnalyzerSpec::resolve(&names, None).unwrap()).analyze_with_positions(text)
+    }
+
+    #[test]
+    fn emits_prefixes_at_same_position_and_strips_on_query() {
+        let names = vec![
+            "standard@2".to_string(),
+            "lowercase".to_string(),
+            "edge_ngram:2:5".to_string(),
+        ];
+        let spec = AnalyzerSpec::resolve(&names, None).unwrap();
+        let index_analyzer = Analyzer::new(&spec);
+        assert!(index_analyzer.has_expanding_filters());
+        assert_eq!(
+            index_analyzer.analyze_with_positions("Chicken Kottu"),
+            vec![
+                ("ch".into(), 0),
+                ("chi".into(), 0),
+                ("chic".into(), 0),
+                ("chick".into(), 0),
+                ("ko".into(), 1),
+                ("kot".into(), 1),
+                ("kott".into(), 1),
+                ("kottu".into(), 1),
+            ]
+        );
+        // Query-time form strips edge_ngram so queries stay exact lookups.
+        let query_analyzer = Analyzer::new(&spec.for_query());
+        assert!(!query_analyzer.has_expanding_filters());
+        assert_eq!(
+            query_analyzer.analyze_with_positions("chicken ko"),
+            vec![("chicken".into(), 0), ("ko".into(), 1)]
+        );
+    }
+
+    #[test]
+    fn handles_unicode_char_boundaries_and_preserve_original() {
+        // Multi-byte accented & South Asian scripts split on char boundaries.
+        assert_eq!(
+            analyze(&["standard@2", "edge_ngram:1:3"], "café කොත්තු"),
+            vec![
+                ("c".into(), 0),
+                ("ca".into(), 0),
+                ("caf".into(), 0),
+                ("ක".into(), 1),
+                ("කො".into(), 1),
+                ("කොත".into(), 1),
+            ]
+        );
+        // preserve_original emits tokens shorter than min_gram or longer than max_gram.
+        assert_eq!(
+            analyze(
+                &["standard@2", "edge_ngram:2:4:preserve_original"],
+                "a kottu"
+            ),
+            vec![
+                ("a".into(), 0),
+                ("ko".into(), 1),
+                ("kot".into(), 1),
+                ("kott".into(), 1),
+                ("kottu".into(), 1),
+            ]
+        );
+        // Without preserve_original, tokens shorter than min_gram are dropped.
+        assert_eq!(
+            analyze(&["standard@2", "edge_ngram:2:4"], "a kottu"),
+            vec![("ko".into(), 1), ("kot".into(), 1), ("kott".into(), 1)]
+        );
+    }
+
+    #[test]
+    fn composes_with_asciifolding_and_stops() {
+        assert_eq!(
+            analyze(
+                &["standard@2", "asciifolding", "stop", "edge_ngram:2:4"],
+                "the Café"
+            ),
+            vec![("ca".into(), 1), ("caf".into(), 1), ("cafe".into(), 1)]
+        );
     }
 }

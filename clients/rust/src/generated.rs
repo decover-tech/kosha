@@ -12,6 +12,35 @@ pub struct KoshaServiceBranchNamespaceBody {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KoshaServiceCompleteBody {
+    /// Match `prefix` case-insensitively (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_insensitive: Option<bool>,
+    /// Read-your-writes consistency: "strong" or "eventual".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistency: Option<String>,
+    /// Keyword or short Text field whose distinct values are completed.
+    pub field: String,
+    /// Optional filter restricting which documents contribute completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<serde_json::Value>,
+    /// Query replicas only: accept a manifest at most this many seconds old.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_staleness_seconds: Option<f64>,
+    /// Prefix to match against the field's values ("" matches all values).
+    pub prefix: String,
+    /// Maximum distinct completions to return (default 10, max 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
+    /// How weights combine across documents with the same value: "max" (default) or "sum".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_agg: Option<String>,
+    /// Optional numeric (Integer/Float) field supplying each document's weight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_field: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KoshaServiceDebugRecallBody {
     /// The vector field to measure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +220,8 @@ pub struct KoshaServiceSearchBody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_per: Option<V1LimitPer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_bool_prefix: Option<V1MatchBoolPrefixQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_phrase: Option<V1MatchPhraseQuery>,
     /// Page size (default 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,6 +371,28 @@ pub struct V1ByteRange {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1CollapseSpec {
     pub field: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1CompleteResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completions: Option<Vec<V1CompletionItem>>,
+    /// Acknowledged-but-unindexed documents scanned under strong consistency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhaustive_search_count: Option<i64>,
+    /// True when at least one segment reached the per-segment distinct-value scan cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1CompletionItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -594,9 +647,11 @@ pub struct V1Field {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1FieldSchema {
     /// Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
-    /// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace", "path_hierarchy".
-    /// Filters: "lowercase", "stop", "stem" (English Snowball). Empty =
-    /// "standard".
+    /// "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace",
+    /// "path_hierarchy", "cjk", or a language analyzer.
+    /// Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
+    /// "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
+    /// (index-time only, #945). Empty = "standard".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyzer: Option<Vec<String>>,
     /// Vector fields only (issue #209): the embedding model the server uses to
@@ -892,6 +947,33 @@ pub struct V1ListedNamespace {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct V1MatchBoolPrefixQuery {
+    /// "", "_all" or "*" = every Text field. Optional boost ("name^2").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// Multiple Text fields with optional boosts (overrides `field` when non-empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
+    /// Optional fuzziness on the last (prefix) token: 0, 1, 2, "auto", or "auto:low,high".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuzziness: Option<serde_json::Value>,
+    /// Maximum dictionary terms the last token expands to per segment (default 50, max 1024).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expansions: Option<i64>,
+    /// How leading terms and the prefix term combine: "and" or "or".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    /// Leading exact characters required when `fuzziness` is set (default 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_length: Option<i64>,
+    /// Leading terms score with BM25; the last term expands as a prefix.
+    pub query: String,
+    /// Count adjacent swaps as one edit when `fuzziness` is set (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transpositions: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct V1MatchPhraseQuery {
     /// The field the phrase must occur in; "", "_all" or "*" = any one field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -899,6 +981,13 @@ pub struct V1MatchPhraseQuery {
     /// Several fields, any one of them (overrides field when non-empty).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
+    /// Expand the last analyzed token of `phrase` as a prefix (#945).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_as_prefix: Option<bool>,
+    /// Maximum dictionary terms the last phrase token expands to per segment
+    /// when `last_as_prefix` is true (default 50, max 1024).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expansions: Option<i64>,
     pub phrase: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slop: Option<i64>,
@@ -1255,6 +1344,8 @@ pub struct V1SearchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_per: Option<V1LimitPer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_bool_prefix: Option<V1MatchBoolPrefixQuery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_phrase: Option<V1MatchPhraseQuery>,
     /// Page size (default 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1340,6 +1431,11 @@ pub struct V1SearchResponse {
     /// `"explain": true` requests (#821).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<serde_json::Value>,
+    /// Prefix-expanding queries (`match_bool_prefix`, `match_phrase` with
+    /// `last_as_prefix: true`, #945): true when at least one segment capped
+    /// prefix term expansion at `max_expansions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_expansions_truncated: Option<bool>,
     /// Reranked requests only: true when the provider timed out or failed and
     /// results are in first-stage order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1496,6 +1592,10 @@ pub struct V1WriteItemResult {
 }
 
 // Wire enum string constants from the OpenAPI specification.
+pub const KOSHA_SERVICE_COMPLETE_BODY_CONSISTENCY_STRONG: &str = "strong";
+pub const KOSHA_SERVICE_COMPLETE_BODY_CONSISTENCY_EVENTUAL: &str = "eventual";
+pub const KOSHA_SERVICE_COMPLETE_BODY_WEIGHT_AGG_MAX: &str = "max";
+pub const KOSHA_SERVICE_COMPLETE_BODY_WEIGHT_AGG_SUM: &str = "sum";
 pub const KOSHA_SERVICE_MULTI_SEARCH_BODY_CONSISTENCY_STRONG: &str = "strong";
 pub const KOSHA_SERVICE_MULTI_SEARCH_BODY_CONSISTENCY_EVENTUAL: &str = "eventual";
 pub const KOSHA_SERVICE_SEARCH_BODY_CONSISTENCY_STRONG: &str = "strong";
@@ -1552,6 +1652,8 @@ pub const V1_FIELD_FIELD_TYPE_UUID: &str = "Uuid";
 pub const V1_KNN_QUERY_SCORING_COSINE: &str = "cosine";
 pub const V1_KNN_QUERY_SCORING_LATE_INTERACTION: &str = "late_interaction";
 pub const V1_KNN_QUERY_SCORING_EUCLIDEAN_SQUARED: &str = "euclidean_squared";
+pub const V1_MATCH_BOOL_PREFIX_QUERY_OPERATOR_AND: &str = "and";
+pub const V1_MATCH_BOOL_PREFIX_QUERY_OPERATOR_OR: &str = "or";
 pub const V1_NAMESPACE_SCHEMA_DEFAULT_OPERATOR_AND: &str = "and";
 pub const V1_NAMESPACE_SCHEMA_DEFAULT_OPERATOR_OR: &str = "or";
 pub const V1_SEARCH_REQUEST_CONSISTENCY_STRONG: &str = "strong";

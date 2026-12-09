@@ -394,9 +394,10 @@ type SearchDiagnostics struct {
 	ConsistencyFallback   *string        `json:"consistency_fallback,omitempty"`
 	ExhaustiveSearchCount *int64         `json:"exhaustive_search_count,omitempty"`
 	KnnDegradedSegments   *int64         `json:"knn_degraded_segments,omitempty"`
-	KnnFilteredCandidates *int64         `json:"knn_filtered_candidates,omitempty"`
-	KnnMode               *string        `json:"knn_mode,omitempty"`
-	RerankDegraded        *bool          `json:"rerank_degraded,omitempty"`
+	KnnFilteredCandidates     *int64         `json:"knn_filtered_candidates,omitempty"`
+	KnnMode                   *string        `json:"knn_mode,omitempty"`
+	PrefixExpansionsTruncated *bool          `json:"prefix_expansions_truncated,omitempty"`
+	RerankDegraded            *bool          `json:"rerank_degraded,omitempty"`
 	RerankDegradedReason  *string        `json:"rerank_degraded_reason,omitempty"`
 	Timings               map[string]any `json:"timings,omitempty"`
 }

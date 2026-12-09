@@ -30,6 +30,7 @@ EXCLUDED = {
     "KoshaService_DeleteBranch": "no typed SDK method in 0.x; reachable through request()",
     "KoshaService_ListBranches": "no typed SDK method in 0.x; reachable through request()",
     "KoshaService_MultiSearch": "no typed SDK method in 0.x (#730); reachable through request()",
+    "KoshaService_Complete": "no typed SDK method in 0.x (#945); reachable through request()",
     "KoshaService_ReadDocument": "no typed SDK method yet (#584); reachable through request()",
     "KoshaService_HintCacheWarm": "no typed SDK method in 0.x (#770); reachable through request()",
     "KoshaService_DebugRecall": "debug endpoint, no typed SDK method (#805); reachable through request()",

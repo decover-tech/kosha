@@ -291,6 +291,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/namespaces/{namespace}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Top-N distinct field value completions for a prefix, ranked by an optional
+         *     numeric weight field (#945).
+         */
+        post: operations["KoshaService_Complete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/namespaces/{namespace}/delete": {
         parameters: {
             query?: never;
@@ -678,6 +698,38 @@ export interface components {
             /** @description The new branch. */
             name: string;
         };
+        KoshaServiceCompleteBody: {
+            /** @description Match `prefix` case-insensitively (default true). */
+            case_insensitive?: boolean;
+            /**
+             * @description Read-your-writes consistency: "strong" or "eventual".
+             * @enum {string}
+             */
+            consistency?: "strong" | "eventual";
+            /** @description Keyword or short Text field whose distinct values are completed. */
+            field: string;
+            /** @description Optional filter restricting which documents contribute completions. */
+            filter?: Record<string, unknown>;
+            /**
+             * Format: double
+             * @description Query replicas only: accept a manifest at most this many seconds old.
+             */
+            max_staleness_seconds?: number;
+            /** @description Prefix to match against the field's values ("" matches all values). */
+            prefix: string;
+            /**
+             * Format: int64
+             * @description Maximum distinct completions to return (default 10, max 100).
+             */
+            size?: number;
+            /**
+             * @description How weights combine across documents with the same value: "max" (default) or "sum".
+             * @enum {string}
+             */
+            weight_agg?: "max" | "sum";
+            /** @description Optional numeric (Integer/Float) field supplying each document's weight. */
+            weight_field?: string;
+        };
         KoshaServiceDebugRecallBody: {
             /** @description The vector field to measure. */
             field?: string;
@@ -847,6 +899,7 @@ export interface components {
             highlight?: Record<string, unknown>;
             knn?: components["schemas"]["v1KnnQuery"];
             limit_per?: components["schemas"]["v1LimitPer"];
+            match_bool_prefix?: components["schemas"]["v1MatchBoolPrefixQuery"];
             match_phrase?: components["schemas"]["v1MatchPhraseQuery"];
             /**
              * Format: int64
@@ -988,6 +1041,23 @@ export interface components {
         };
         v1CollapseSpec: {
             field: string;
+        };
+        v1CompleteResponse: {
+            completions?: components["schemas"]["v1CompletionItem"][];
+            /**
+             * Format: int64
+             * @description Acknowledged-but-unindexed documents scanned under strong consistency.
+             */
+            exhaustive_search_count?: number;
+            /** @description True when at least one segment reached the per-segment distinct-value scan cap. */
+            truncated?: boolean;
+        };
+        v1CompletionItem: {
+            /** Format: int64 */
+            doc_count?: number;
+            value?: string;
+            /** Format: double */
+            weight?: number;
         };
         v1CreateBillingPortalSessionResponse: {
             /** @description The JSON response body. */
@@ -1208,9 +1278,11 @@ export interface components {
         v1FieldSchema: {
             /**
              * @description Analyzer, then token filters. Analyzers: "standard" (legacy tokenizer),
-             *     "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace", "path_hierarchy".
-             *     Filters: "lowercase", "stop", "stem" (English Snowball). Empty =
-             *     "standard".
+             *     "standard@2" (Unicode UAX #29), "keyword", "lowercase", "whitespace",
+             *     "path_hierarchy", "cjk", or a language analyzer.
+             *     Filters: "lowercase", "asciifolding", "stop", "stem", "stop_<lang>",
+             *     "stem_<lang>", "max_token_length:N", "edge_ngram[:MIN:MAX[:preserve_original]]"
+             *     (index-time only, #945). Empty = "standard".
              */
             analyzer?: string[];
             /**
@@ -1451,11 +1523,46 @@ export interface components {
             /** Format: int64 */
             segments?: number;
         };
+        v1MatchBoolPrefixQuery: {
+            /** @description "", "_all" or "*" = every Text field. Optional boost ("name^2"). */
+            field?: string;
+            /** @description Multiple Text fields with optional boosts (overrides `field` when non-empty). */
+            fields?: string[];
+            /** @description Optional fuzziness on the last (prefix) token: 0, 1, 2, "auto", or "auto:low,high". */
+            fuzziness?: unknown;
+            /**
+             * Format: int64
+             * @description Maximum dictionary terms the last token expands to per segment (default 50, max 1024).
+             */
+            max_expansions?: number;
+            /**
+             * @description How leading terms and the prefix term combine: "and" or "or".
+             * @enum {string}
+             */
+            operator?: "and" | "or";
+            /**
+             * Format: int64
+             * @description Leading exact characters required when `fuzziness` is set (default 0).
+             */
+            prefix_length?: number;
+            /** @description Leading terms score with BM25; the last term expands as a prefix. */
+            query: string;
+            /** @description Count adjacent swaps as one edit when `fuzziness` is set (default true). */
+            transpositions?: boolean;
+        };
         v1MatchPhraseQuery: {
             /** @description The field the phrase must occur in; "", "_all" or "*" = any one field. */
             field?: string;
             /** @description Several fields, any one of them (overrides field when non-empty). */
             fields?: string[];
+            /** @description Expand the last analyzed token of `phrase` as a prefix (#945). */
+            last_as_prefix?: boolean;
+            /**
+             * Format: int64
+             * @description Maximum dictionary terms the last phrase token expands to per segment
+             *     when `last_as_prefix` is true (default 50, max 1024).
+             */
+            max_expansions?: number;
             phrase: string;
             /** Format: int64 */
             slop?: number;
@@ -1787,6 +1894,7 @@ export interface components {
             highlight?: Record<string, unknown>;
             knn?: components["schemas"]["v1KnnQuery"];
             limit_per?: components["schemas"]["v1LimitPer"];
+            match_bool_prefix?: components["schemas"]["v1MatchBoolPrefixQuery"];
             match_phrase?: components["schemas"]["v1MatchPhraseQuery"];
             /**
              * Format: int64
@@ -1881,6 +1989,12 @@ export interface components {
             knn_mode?: "ann" | "exact" | "mixed";
             /** @description `"explain": true` requests (#821). */
             plan?: Record<string, unknown>;
+            /**
+             * @description Prefix-expanding queries (`match_bool_prefix`, `match_phrase` with
+             *     `last_as_prefix: true`, #945): true when at least one segment capped
+             *     prefix term expansion at `max_expansions`.
+             */
+            prefix_expansions_truncated?: boolean;
             /**
              * @description Reranked requests only: true when the provider timed out or failed and
              *     results are in first-stage order.
@@ -4576,6 +4690,168 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["v1ListBranchesResponse"];
+                };
+            };
+            /** @description invalid_argument, invalid_query */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description payment_required (billing refuses the operation for the account's standing) */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description permission_denied and quota codes */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description not_found, namespace_not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description method_not_allowed; the `Allow` header lists the methods the path takes */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds */
+            408: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds */
+            409: {
+                headers: {
+                    /** @description Seconds to wait before retrying; sent with write_conflict only. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description payload_too_large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description overloaded and tenant rate limits; retry after `Retry-After` seconds */
+            429: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description internal */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description upstream_error: a provider the server called (embedding) failed; retry after `Retry-After` seconds */
+            502: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+            /** @description unavailable; retry after `Retry-After` seconds */
+            503: {
+                headers: {
+                    /** @description Seconds to wait before retrying. */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1ErrorResponse"];
+                };
+            };
+        };
+    };
+    KoshaService_Complete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                namespace: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["KoshaServiceCompleteBody"];
+            };
+        };
+        responses: {
+            /** @description A successful response. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["v1CompleteResponse"];
                 };
             };
             /** @description invalid_argument, invalid_query */

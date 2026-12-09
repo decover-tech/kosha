@@ -143,6 +143,12 @@ pub(crate) static ROUTES: &[Route] = &[
     ),
     public(
         "POST",
+        "/v1/namespaces/{namespace}/complete",
+        "KoshaService_Complete",
+        Search,
+    ),
+    public(
+        "POST",
         "/v1/namespaces/{namespace}/read",
         "KoshaService_ReadDocument",
         Search,

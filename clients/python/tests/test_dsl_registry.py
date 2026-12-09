@@ -164,6 +164,8 @@ def test_each_text_kind_is_a_text_leaf(kind):
         "match": {"title": "breach"},
         "multi_match": {"query": "breach", "fields": ["title"]},
         "match_phrase": {"title": "breach of contract"},
+        "match_phrase_prefix": {"title": "breach of con"},
+        "match_bool_prefix": {"title": "breach con"},
         "wildcard": {"title": "bre*"},
     }[kind]
     assert KoshaClient._text_leaf({kind: sample}) is not None

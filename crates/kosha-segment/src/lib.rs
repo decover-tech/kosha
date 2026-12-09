@@ -806,7 +806,24 @@ impl SegmentWriter {
                     }
                 };
                 let tokens = analyzer.analyze_with_positions(&field.value);
-                field_length += tokens.len() as u32;
+                // Expanding filters (such as `edge_ngram`, #945) emit multiple
+                // terms at the same position for one input word. Count unique
+                // positions so BM25 length normalization reflects real words
+                // instead of inflating `dl` / `avgdl` by the gram count.
+                let token_count = if analyzer.has_expanding_filters() {
+                    let mut count = 0u32;
+                    let mut prev_pos: Option<u32> = None;
+                    for &(_, pos) in &tokens {
+                        if prev_pos != Some(pos) {
+                            count += 1;
+                            prev_pos = Some(pos);
+                        }
+                    }
+                    count
+                } else {
+                    tokens.len() as u32
+                };
+                field_length += token_count;
                 let per_field = self.field_index
                     && !tokens.is_empty()
                     && kosha_core::fields::is_indexable_field_name(&field.name);
@@ -821,7 +838,7 @@ impl SegmentWriter {
                             doc_field_lengths.len() - 1
                         }
                     };
-                    doc_field_lengths[slot].1 += tokens.len() as u32;
+                    doc_field_lengths[slot].1 += token_count;
                     kosha_core::fields::field_term_key(&field.name, "")
                 } else {
                     String::new()
@@ -8968,6 +8985,19 @@ enum TermDictionaryInner<'a> {
     Sorted(Vec<&'a str>),
 }
 
+impl TermDictionary<'_> {
+    /// Encoded posting-span byte length of term `i` (zero-I/O frequency proxy
+    /// for ranking capped prefix expansions, #945).
+    pub fn postings_len(&self, i: usize) -> u32 {
+        match &self.0 {
+            TermDictionaryInner::Lazy(lazy) => lazy.raw_entry(i).3 as u32,
+            TermDictionaryInner::Split(split) => split.monolithic_raw_entry(i).4 as u32,
+            TermDictionaryInner::Blocked(arena) => arena.postings_len(i),
+            TermDictionaryInner::Sorted(_) => 0,
+        }
+    }
+}
+
 impl kosha_core::fuzzy::SortedTerms for TermDictionary<'_> {
     fn term_count(&self) -> usize {
         match &self.0 {
@@ -14851,6 +14881,67 @@ impl SegmentReader {
             },
             InvertedAccess::Eager(_) => TermDictionaryInner::Sorted(inv.all_terms()),
         })
+    }
+
+    /// Expand exact `key_prefix` against this segment's term dictionary,
+    /// capped at `max_expansions` (preferring exact match then largest
+    /// posting spans, #945). On v9 blocked segments this decodes only the
+    /// blocks overlapping `key_prefix`.
+    pub fn expand_prefix(
+        &self,
+        key_prefix: &str,
+        max_expansions: usize,
+    ) -> Result<kosha_core::PrefixExpandResult, KoshaError> {
+        if key_prefix.is_empty() {
+            return Ok(kosha_core::PrefixExpandResult::default());
+        }
+        if let InvertedAccess::Split(split) = self.inverted_loaded()? {
+            if let SplitToc::Blocked(ref toc) = split.toc {
+                return toc.expand_prefix_ranked(key_prefix, max_expansions);
+            }
+        }
+        let dict = self.term_dictionary();
+        Ok(kosha_core::prefix::expand_prefix_sorted(
+            &dict,
+            key_prefix,
+            max_expansions,
+            |i| dict.postings_len(i),
+        ))
+    }
+
+    /// Expand `token` under `key_prefix` as an exact or fuzzy prefix (#945).
+    /// When `params.max_edits == 0`, delegates to [`Self::expand_prefix`] so
+    /// v9 blocked segments avoid full-dictionary materialization.
+    pub fn expand_fuzzy_prefix(
+        &self,
+        key_prefix: &str,
+        token: &str,
+        params: &kosha_core::fuzzy::ExpandParams,
+    ) -> Result<kosha_core::PrefixExpandResult, KoshaError> {
+        if token.is_empty() {
+            return Ok(kosha_core::PrefixExpandResult::default());
+        }
+        if params.max_edits == 0 {
+            let mut full = String::with_capacity(key_prefix.len() + token.len());
+            full.push_str(key_prefix);
+            full.push_str(token);
+            return self.expand_prefix(&full, params.max_expansions);
+        }
+        let dict = self.term_dictionary();
+        if !self.is_tiered() && self.take_blob_read_failure() {
+            return Err(KoshaError::CorruptSegment(format!(
+                "segment {:?}: dictionary unreadable for prefix query \
+                 (evicted or corrupt) — retry after rehydration",
+                self.segment_dir
+            )));
+        }
+        Ok(kosha_core::prefix::expand_fuzzy_prefix(
+            &dict,
+            key_prefix,
+            token,
+            params,
+            |i| dict.postings_len(i),
+        ))
     }
 
     /// All combined-index terms in sorted order (per-field keys, #249,

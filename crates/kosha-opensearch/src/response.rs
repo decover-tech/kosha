@@ -14,6 +14,7 @@ pub const DIAGNOSTIC_KEYS: &[&str] = &[
     "knn_degraded_segments",
     "knn_filtered_candidates",
     "knn_mode",
+    "prefix_expansions_truncated",
     "rerank_degraded",
     "rerank_degraded_reason",
     "timings",

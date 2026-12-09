@@ -227,7 +227,7 @@ impl SegmentReader {
             Some(a) if is_all_field(field) => &a.default,
             Some(a) => a.fields.get(field).unwrap_or(&a.default),
         };
-        crate::analysis::Analyzer::new(spec)
+        crate::analysis::Analyzer::new(&spec.for_query())
     }
 
     /// A clause's tokens with their positions relative to the first: the
