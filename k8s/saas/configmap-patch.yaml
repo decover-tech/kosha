@@ -54,14 +54,20 @@ data:
   # enable the built-in console with KOSHA_CONSOLE=on.
   KOSHA_CONSOLE: "off"
   KOSHA_SIGNUP: "off"
-  # Native embedding (#691): the all-MiniLM-L6-v2 model baked into the image
+  # Native embedding (#691, #950): ONNX models baked into the image
   # (Dockerfile), on CPU. Every ingest and query pod reads this same
   # ConfigMap, as the model map must match across them.
   KOSHA_EMBEDDING_PROVIDERS: onnx
   KOSHA_EMBEDDING_ONNX_MODELS: >-
     {"all-minilm-l6-v2@1": {"model_path": "/models/all-minilm-l6-v2/model.onnx",
     "tokenizer_path": "/models/all-minilm-l6-v2/tokenizer.json",
-    "sequence_length": 256, "pooling": "mean", "normalize": true}}
+    "sequence_length": 256, "pooling": "mean", "normalize": true},
+    "multilingual-e5-small@1": {"model_path": "/models/multilingual-e5-small/model.onnx",
+    "tokenizer_path": "/models/multilingual-e5-small/tokenizer.json",
+    "sequence_length": 256, "pooling": "mean", "normalize": true,
+    "query_prefix": "query: ", "document_prefix": "passage: "}}
   KOSHA_EMBEDDING_MODELS: >-
     [{"model": "all-minilm-l6-v2@1", "provider": "onnx", "dims": 384,
+    "distance_metric": "cosine"},
+    {"model": "multilingual-e5-small@1", "provider": "onnx", "dims": 384,
     "distance_metric": "cosine"}]

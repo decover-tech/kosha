@@ -13434,8 +13434,13 @@ fn embed_documents(
             .iter()
             .map(|&(d, f)| documents[d].fields[f].value.as_str())
             .collect();
-        let vectors = embedding::embed_checked(embedder.as_ref(), spec, &texts)
-            .map_err(|e| api_error_status(e.status(), e.message()))?;
+        let vectors = embedding::embed_checked(
+            embedder.as_ref(),
+            spec,
+            &texts,
+            embedding::EmbedRole::Document,
+        )
+        .map_err(|e| api_error_status(e.status(), e.message()))?;
         for ((d, f), vector) in positions.into_iter().zip(vectors) {
             let value = &mut documents[d].fields[f];
             value.value = serde_json::to_string(&vector).unwrap_or_default();
@@ -13504,8 +13509,13 @@ fn resolve_knn_query_text(
         .embedders
         .get(&spec)
         .map_err(|e| api_error_status(e.status(), e.message()))?;
-    let mut vectors = embedding::embed_checked(embedder.as_ref(), &spec, &[text.as_str()])
-        .map_err(|e| api_error_status(e.status(), e.message()))?;
+    let mut vectors = embedding::embed_checked(
+        embedder.as_ref(),
+        &spec,
+        &[text.as_str()],
+        embedding::EmbedRole::Query,
+    )
+    .map_err(|e| api_error_status(e.status(), e.message()))?;
     knn.vector = vectors.pop().unwrap_or_default();
     knn.embedding_model = Some(spec.model);
     Ok(())

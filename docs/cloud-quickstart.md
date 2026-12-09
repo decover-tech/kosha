@@ -97,6 +97,6 @@ Kosha Cloud uses usage-based pricing with a monthly minimum per plan (no per-sea
 
 - Full MCP tool list and error codes: [clients/python/README.md](../clients/python/README.md#agent-tools-and-the-mcp-server)
 - SDK quickstart (Python, TypeScript, Go), including hosted semantic and hybrid search with
-  `all-minilm-l6-v2@1`: [docs/quickstart.md](quickstart.md)
+  `all-minilm-l6-v2@1` and `multilingual-e5-small@1`: [docs/quickstart.md](quickstart.md)
 - Agent memory and RAG examples: [docs/quickstart.md](quickstart.md#agent-memory-and-rag)
 - Self-hosting Kosha: [deploy/selfhost/README.md](../deploy/selfhost/README.md)

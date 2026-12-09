@@ -1262,32 +1262,90 @@ Build with `cargo build --release -p kosha-server --features onnx`. Enable
 `KOSHA_EMBEDDING_PROVIDERS=onnx` and supply a JSON model map, for example:
 
 ```json
-{"my-model@1": {"model_path": "/models/my-model/model.onnx", "tokenizer_path": "/models/my-model/tokenizer.json", "sequence_length": 128}}
+{"my-model@1": {"model_path": "/models/my-model/model.onnx", "tokenizer_path": "/models/my-model/tokenizer.json", "sequence_length": 256, "pooling": "mean", "normalize": true}}
 ```
 
 Set the field's `embedding` to `{"model":"my-model@1","dims":384,"distance_metric":"cosine","provider":"onnx"}`.
-Kosha loads local files on first use; it does not download artifacts. A plain Hugging Face
-export outputs per-token vectors `[1, sequence_length, dims]`: add `"pooling": "mean"` to
-average them over the attention mask, and `"normalize": true` to scale each vector to unit
-length (what sentence-transformers does for cosine models). The ONNX graph must take
-`int64` `input_ids` and `attention_mask`, with optional `token_type_ids`, shaped
-`[1, sequence_length]`, and output either a pooled `float32` tensor shaped `[1, dims]` or, with
-`"pooling": "mean"`, per-token vectors shaped `[1, sequence_length, dims]`. A tokenizer export must
-declare padding settings, contain a `<pad>` or `[PAD]` token (tried in that order), or specify
-`"pad_token"` in the model map (which overrides any declared padding). Inputs are truncated and
-padded to the configured sequence length (1–512).
+Kosha loads local files lazily on first use; it does not download artifacts at runtime.
 
-The release image is built with `onnx` and carries `all-MiniLM-L6-v2` (384 dims, cosine) at
-`/models/all-minilm-l6-v2`; Kosha Cloud serves it as `all-minilm-l6-v2@1` (`k8s/saas`). The model
-map that enables it:
+**Model map options (`KOSHA_EMBEDDING_ONNX_MODELS`):**
+
+| Key | Required | Purpose |
+| --- | --- | --- |
+| `model_path` | yes | Path to a local `.onnx` file (FP32 standard ONNX opset; Optimum dynamic-INT8 exports using fused/dynamic `Unsqueeze` patterns are not supported by `tract-onnx`). |
+| `tokenizer_path` | yes | Path to a Hugging Face `tokenizer.json`. |
+| `sequence_length` | yes | Maximum token budget (`1`–`512`). Inputs are truncated to this length. When the ONNX graph declares a symbolic sequence axis, Kosha compiles a dynamic `[1, S]` plan so short queries skip padding overhead; fixed-shape graphs pad to `sequence_length`. |
+| `pooling` | no | `"mean"` averages `[1, S, dims]` per-token vectors over the attention mask. Omit when the graph already outputs a pooled `[1, dims]` tensor. |
+| `normalize` | no | `true` scales each vector to unit L2 length (standard for cosine models; default `false`). |
+| `pad_token` | no | Explicit padding token override (for example `"<pad>"` or `"[PAD]"`), taking precedence over `tokenizer.json`. When unset, Kosha uses the tokenizer's declared padding block, falling back to `"<pad>"`, then `"[PAD]"`. |
+| `query_prefix` | no | Prefix prepended automatically to search queries (`knn.query_text`) before tokenization (for example `"query: "` for E5 models). |
+| `document_prefix` | no | Prefix prepended automatically to document text at ingest before tokenization (for example `"passage: "` for E5 models). |
+
+#### Bundled and Kosha Cloud models
+
+The release image is built with `onnx` and carries two models under `/models`; Kosha Cloud serves
+both (`k8s/saas/configmap-patch.yaml`, listed by `GET /v1/embedding-models`):
+
+| Model ID | Upstream checkpoint (license) | Dims / metric | Languages | Server-side prefixes | Artifacts |
+| --- | --- | --- | --- | --- | --- |
+| `all-minilm-l6-v2@1` | `sentence-transformers/all-MiniLM-L6-v2` (Apache-2.0) | 384 / `cosine` | English | none | `/models/all-minilm-l6-v2` (~86 MiB) |
+| `multilingual-e5-small@1` | `intfloat/multilingual-e5-small` (MIT) | 384 / `cosine` | 100+ languages (incl. English, Sinhala, Tamil, Arabic, French, Spanish, Japanese) | `query: ` / `passage: ` | `/models/multilingual-e5-small` (~464 MiB) |
+
+The model map that enables both:
 
 ```json
-{"all-minilm-l6-v2@1": {"model_path": "/models/all-minilm-l6-v2/model.onnx", "tokenizer_path": "/models/all-minilm-l6-v2/tokenizer.json", "sequence_length": 256, "pooling": "mean", "normalize": true}}
+{
+  "all-minilm-l6-v2@1": {
+    "model_path": "/models/all-minilm-l6-v2/model.onnx",
+    "tokenizer_path": "/models/all-minilm-l6-v2/tokenizer.json",
+    "sequence_length": 256,
+    "pooling": "mean",
+    "normalize": true
+  },
+  "multilingual-e5-small@1": {
+    "model_path": "/models/multilingual-e5-small/model.onnx",
+    "tokenizer_path": "/models/multilingual-e5-small/tokenizer.json",
+    "sequence_length": 256,
+    "pooling": "mean",
+    "normalize": true,
+    "query_prefix": "query: ",
+    "document_prefix": "passage: "
+  }
+}
 ```
 
-Mount identical artifacts and use the same sequence length on every ingest and query pod.
-Treat a model ID as immutable: use a new ID for a different graph, tokenizer, or sequence length,
-and reindex before serving queries against that new model.
+**Measured multilingual recall and CPU latency** (`tract-onnx` 0.23.10, Apple M3 Pro, single-threaded
+inference, `sequence_length: 256` with dynamic `[1, S]`, 20-document / 28-query multilingual set
+covering English, Sinhala, Tamil, cross-lingual English↔Sinhala/Tamil, French, Spanish, Japanese,
+and Arabic):
+
+| Model | Query p50 | Batch (20 docs) | Overall R@1 / R@3 / MRR | EN / SI / TA R@1 | Cross-lingual EN→SI / EN→TA / SI,TA→EN R@1 |
+| --- | ---: | ---: | --- | --- | --- |
+| `all-minilm-l6-v2@1` | 3.6 ms | 86 ms (4.3 ms/doc) | 57% / 79% / 0.700 | 100% / 75% / 75% | 25% / 25% / 0% |
+| `multilingual-e5-small@1` (no prefixes) | 7.2 ms | 158 ms (7.9 ms/doc) | 86% / 100% / 0.929 | 100% / 75% / 100% | 75% / 50% / 100% |
+| `multilingual-e5-small@1` (`query: ` / `passage: `) | 6.5 ms | 151 ms (7.5 ms/doc) | **93% / 100% / 0.964** | **100% / 100% / 100%** | **100% / 75% / 75%** (100% R@3) |
+
+Dynamic `[1, S]` inference matches fixed-padded `[1, 256]` vectors to `>= 0.999999` cosine similarity
+while cutting short-query CPU latency ~6–7x (from 46.0 ms to 6.5 ms on `multilingual-e5-small@1` and
+from 22.7 ms to 3.6 ms on `all-minilm-l6-v2@1`). Steady-state `kosha-server` RSS with jemalloc is
+~178 MiB after loading `all-minilm-l6-v2@1` and ~962 MiB with both models loaded.
+
+#### Bringing your own ONNX model
+
+1. Export a standard FP32 ONNX graph whose inputs are `int64` `input_ids` and `attention_mask` (plus
+   optional `token_type_ids`), shaped `[batch, seq]`, and whose first output is `float32` shaped
+   `[1, seq, dims]` (use `"pooling": "mean"`) or already pooled `[1, dims]` (omit `pooling`).
+2. Place `model.onnx` and `tokenizer.json` at the same mounted path on every ingest and query pod.
+   XLM-RoBERTa (`<pad>`) and BERT (`[PAD]`) tokenizers work out of the box; set `"pad_token"` only
+   for non-standard pad tokens.
+3. Add `"query_prefix"` / `"document_prefix"` if the model expects asymmetric prefixes (such as E5 or
+   BGE) so callers can send plain text.
+4. Register the entry in `KOSHA_EMBEDDING_ONNX_MODELS` (and `KOSHA_EMBEDDING_MODELS` if you publish
+   an explicit allowlist).
+
+Mount identical artifacts and use the same sequence length and prefixes on every ingest and query
+pod. Treat a model ID as immutable: use a new ID (`@2`) for a different graph, tokenizer, sequence
+length, or prefix pair, and reindex before serving queries against that new model.
 
 ## CLI and Python client
 
