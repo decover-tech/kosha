@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 # Clauses ``_to_filter`` translates, in filter or query context.
 FILTER_KINDS = frozenset({
     "match_all", "term", "terms", "range", "exists", "prefix", "bool", "ids", "nested",
+    "geo_distance", "geo_bounding_box", "geo_polygon",
 })
 # Full-text leaves ``_text_leaf`` translates.
 TEXT_QUERY_KINDS = frozenset({"match", "multi_match", "match_phrase", "wildcard"})
@@ -708,6 +709,15 @@ class KoshaClient:
 
         if kind == "prefix":
             return cls._prefix_filter(clause, spec)
+
+        if kind == "geo_distance":
+            return cls._geo_distance_filter(clause, spec)
+
+        if kind == "geo_bounding_box":
+            return cls._geo_bounding_box_filter(clause, spec)
+
+        if kind == "geo_polygon":
+            return cls._geo_polygon_filter(clause, spec)
 
         if kind == "nested":
             # One element of the objects at `path` has to pass the inner
@@ -1913,6 +1923,257 @@ class KoshaClient:
             out[name] = translated
         return out
 
+    _GEO_UNITS = frozenset({
+        "m", "meters", "km", "kilometers", "cm", "mm",
+        "mi", "miles", "yd", "yards", "ft", "feet",
+        "in", "inch", "inches", "nmi", "NM", "nauticalmiles",
+    })
+    _MAX_GEO_POLYGON_VERTICES = 10_000
+
+    @classmethod
+    def _finite_geo_num(cls, value: Any) -> float | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            x = float(value)
+        elif isinstance(value, str):
+            try:
+                x = float(value.strip())
+            except ValueError:
+                return None
+        else:
+            return None
+        if x != x or x in (float("inf"), float("-inf")):
+            return None
+        return x
+
+    @classmethod
+    def _parse_geo_point(cls, value: Any) -> tuple[float, float] | None:
+        if isinstance(value, dict):
+            if set(value) != {"lat", "lon"}:
+                return None
+            lat = cls._finite_geo_num(value.get("lat"))
+            lon = cls._finite_geo_num(value.get("lon"))
+        elif isinstance(value, (list, tuple)) and len(value) == 2:
+            lon = cls._finite_geo_num(value[0]) if not isinstance(value[0], str) else None
+            lat = cls._finite_geo_num(value[1]) if not isinstance(value[1], str) else None
+        elif isinstance(value, str):
+            s = value.strip()
+            if s.startswith("{") or s.startswith("["):
+                try:
+                    return cls._parse_geo_point(json.loads(s))
+                except ValueError:
+                    return None
+            if "," not in s:
+                return None
+            a, b = s.split(",", 1)
+            lat = cls._finite_geo_num(a)
+            lon = cls._finite_geo_num(b)
+        else:
+            return None
+        if lat is None or lon is None or not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return None
+        return (lat, lon)
+
+    @classmethod
+    def _valid_geo_distance(cls, value: Any) -> bool:
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, (int, float)):
+            x = float(value)
+            return x == x and x >= 0.0 and x != float("inf")
+        if isinstance(value, str):
+            s = value.strip()
+            m = re.match(r"^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*([A-Za-z]*)$", s)
+            if not m:
+                return False
+            num = float(m.group(1))
+            unit = m.group(2)
+            return num == num and num >= 0.0 and num != float("inf") and (unit == "" or unit in cls._GEO_UNITS)
+        return False
+
+    @classmethod
+    def _geo_distance_filter(cls, clause: dict, spec: Any) -> dict:
+        if not isinstance(spec, dict) or "distance" not in spec:
+            raise cls._unsupported(f"geo_distance without distance {clause!r}")
+        distance = spec["distance"]
+        if not cls._valid_geo_distance(distance):
+            raise cls._unsupported(f"geo_distance distance {distance!r}")
+        ignored = {"distance", "distance_type", "validation_method", "ignore_unmapped", "_name", "boost"}
+        fields = [(k, v) for k, v in spec.items() if k not in ignored]
+        if len(fields) != 1 or not isinstance(fields[0][0], str) or not fields[0][0].strip():
+            raise cls._unsupported(f"geo_distance clause {clause!r}")
+        field, raw_pt = fields[0]
+        pt = cls._parse_geo_point(raw_pt)
+        if pt is None:
+            raise cls._unsupported(f"geo_distance point {raw_pt!r}")
+        return {"geo_distance": {"distance": distance, field: {"lat": pt[0], "lon": pt[1]}}}
+
+    @classmethod
+    def _geo_bounding_box_filter(cls, clause: dict, spec: Any) -> dict:
+        if not isinstance(spec, dict):
+            raise cls._unsupported(f"geo_bounding_box clause {clause!r}")
+        ignored = {"validation_method", "type", "ignore_unmapped", "_name", "boost"}
+        fields = [(k, v) for k, v in spec.items() if k not in ignored]
+        if len(fields) != 1 or not isinstance(fields[0][0], str) or not fields[0][0].strip():
+            raise cls._unsupported(f"geo_bounding_box clause {clause!r}")
+        field, raw_box = fields[0]
+        if not isinstance(raw_box, dict):
+            raise cls._unsupported(f"geo_bounding_box {raw_box!r}")
+        if "top_left" in raw_box or "bottom_right" in raw_box:
+            if set(raw_box) != {"top_left", "bottom_right"}:
+                raise cls._unsupported(f"geo_bounding_box corners {raw_box!r}")
+            tl = cls._parse_geo_point(raw_box["top_left"])
+            br = cls._parse_geo_point(raw_box["bottom_right"])
+            if tl is None or br is None:
+                raise cls._unsupported(f"geo_bounding_box corners {raw_box!r}")
+            top, left = tl
+            bottom, right = br
+        elif "top_right" in raw_box or "bottom_left" in raw_box:
+            if set(raw_box) != {"top_right", "bottom_left"}:
+                raise cls._unsupported(f"geo_bounding_box corners {raw_box!r}")
+            tr = cls._parse_geo_point(raw_box["top_right"])
+            bl = cls._parse_geo_point(raw_box["bottom_left"])
+            if tr is None or bl is None:
+                raise cls._unsupported(f"geo_bounding_box corners {raw_box!r}")
+            top, right = tr
+            bottom, left = bl
+        else:
+            extra = set(raw_box) - {"top", "left", "bottom", "right"}
+            if extra:
+                raise cls._unsupported(f"geo_bounding_box option(s) {sorted(extra)}")
+            if set(raw_box) != {"top", "left", "bottom", "right"}:
+                raise cls._unsupported(f"geo_bounding_box bounds {raw_box!r}")
+            top = cls._finite_geo_num(raw_box["top"])
+            left = cls._finite_geo_num(raw_box["left"])
+            bottom = cls._finite_geo_num(raw_box["bottom"])
+            right = cls._finite_geo_num(raw_box["right"])
+            if (
+                top is None or bottom is None or left is None or right is None
+                or not (-90.0 <= top <= 90.0 and -90.0 <= bottom <= 90.0)
+                or not (-180.0 <= left <= 180.0 and -180.0 <= right <= 180.0)
+            ):
+                raise cls._unsupported(f"geo_bounding_box bounds {raw_box!r}")
+        if top < bottom:
+            raise cls._unsupported(f"geo_bounding_box top ({top}) < bottom ({bottom})")
+        return {
+            "geo_bounding_box": {
+                field: {
+                    "top_left": {"lat": top, "lon": left},
+                    "bottom_right": {"lat": bottom, "lon": right},
+                }
+            }
+        }
+
+    @classmethod
+    def _geo_polygon_filter(cls, clause: dict, spec: Any) -> dict:
+        if not isinstance(spec, dict):
+            raise cls._unsupported(f"geo_polygon clause {clause!r}")
+        ignored = {"validation_method", "ignore_unmapped", "_name", "boost"}
+        fields = [(k, v) for k, v in spec.items() if k not in ignored]
+        if len(fields) != 1 or not isinstance(fields[0][0], str) or not fields[0][0].strip():
+            raise cls._unsupported(f"geo_polygon clause {clause!r}")
+        field, raw = fields[0]
+        points: list[tuple[float, float]] = []
+        if isinstance(raw, list):
+            raw_pts = raw
+        elif isinstance(raw, dict) and "points" in raw:
+            extra = set(raw) - {"points"}
+            if extra:
+                raise cls._unsupported(f"geo_polygon option(s) {sorted(extra)}")
+            if not isinstance(raw["points"], list):
+                raise cls._unsupported(f"geo_polygon points {raw['points']!r}")
+            raw_pts = raw["points"]
+        elif isinstance(raw, dict) and "type" in raw:
+            if raw.get("type") != "Polygon":
+                raise cls._unsupported(f"geo_polygon GeoJSON type {raw.get('type')!r}")
+            extra = set(raw) - {"type", "coordinates"}
+            if extra:
+                raise cls._unsupported(f"geo_polygon GeoJSON option(s) {sorted(extra)}")
+            coords = raw.get("coordinates")
+            if not isinstance(coords, list) or len(coords) != 1 or not isinstance(coords[0], list):
+                raise cls._unsupported("geo_polygon GeoJSON requires a single outer ring without holes")
+            outer = coords[0]
+            if len(outer) > cls._MAX_GEO_POLYGON_VERTICES + 1:
+                raise cls._unsupported("geo_polygon exceeds vertex limit")
+            for pos in outer:
+                if not isinstance(pos, (list, tuple)) or len(pos) != 2:
+                    raise cls._unsupported(f"geo_polygon GeoJSON position {pos!r}")
+                if isinstance(pos[0], (bool, str)) or isinstance(pos[1], (bool, str)):
+                    raise cls._unsupported(f"geo_polygon GeoJSON position {pos!r}")
+                lon = cls._finite_geo_num(pos[0])
+                lat = cls._finite_geo_num(pos[1])
+                if lon is None or lat is None or not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                    raise cls._unsupported(f"geo_polygon coordinate {pos!r}")
+                points.append((lat, lon))
+            raw_pts = None
+        else:
+            raise cls._unsupported(f"geo_polygon {raw!r}")
+        if raw_pts is not None:
+            if len(raw_pts) > cls._MAX_GEO_POLYGON_VERTICES + 1:
+                raise cls._unsupported("geo_polygon exceeds vertex limit")
+            for item in raw_pts:
+                pt = cls._parse_geo_point(item)
+                if pt is None:
+                    raise cls._unsupported(f"geo_polygon point {item!r}")
+                points.append(pt)
+        while len(points) > 1 and points[-1] == points[0]:
+            points.pop()
+        if len(points) < 3 or len(points) > cls._MAX_GEO_POLYGON_VERTICES:
+            raise cls._unsupported(
+                f"geo_polygon requires between 3 and {cls._MAX_GEO_POLYGON_VERTICES} vertices, got {len(points)}"
+            )
+        return {
+            "geo_polygon": {
+                field: {"points": [{"lat": lat, "lon": lon} for lat, lon in points]}
+            }
+        }
+
+    @classmethod
+    def _geo_distance_sort(cls, spec: Any) -> dict:
+        if not isinstance(spec, dict):
+            raise cls._unsupported(f"_geo_distance sort {spec!r}")
+        options = {"order", "unit", "missing", "mode", "distance_type", "ignore_unmapped"}
+        fields = [(k, v) for k, v in spec.items() if k not in options]
+        if len(fields) != 1 or not isinstance(fields[0][0], str) or not fields[0][0].strip():
+            raise cls._unsupported(f"_geo_distance sort {spec!r}")
+        field, raw_pt = fields[0]
+        if field in ("_id", "_score", "_geo_distance"):
+            raise cls._unsupported(f"_geo_distance sort field {field!r}")
+        pt = cls._parse_geo_point(raw_pt)
+        if pt is None:
+            raise cls._unsupported(f"_geo_distance sort point {raw_pt!r}")
+        raw_order = spec.get("order")
+        if raw_order is None:
+            order = "asc"
+        elif isinstance(raw_order, str) and raw_order.lower() in ("asc", "desc"):
+            order = raw_order.lower()
+        else:
+            raise cls._unsupported(f"_geo_distance sort order {raw_order!r}")
+        raw_unit = spec.get("unit")
+        if raw_unit is None:
+            unit = "m"
+        elif isinstance(raw_unit, str) and raw_unit.strip() in cls._GEO_UNITS:
+            unit = raw_unit.strip()
+        else:
+            raise cls._unsupported(f"_geo_distance sort unit {raw_unit!r}")
+        out: dict[str, Any] = {field: {"lat": pt[0], "lon": pt[1]}, "order": order, "unit": unit}
+        if spec.get("missing") is not None:
+            if spec["missing"] not in ("_first", "_last"):
+                raise cls._unsupported(f"_geo_distance sort missing {spec['missing']!r}")
+            out["missing"] = spec["missing"]
+        if spec.get("mode") is not None:
+            m = spec["mode"]
+            if not isinstance(m, str) or m.lower() not in ("min", "max"):
+                raise cls._unsupported(f"_geo_distance sort mode {m!r}")
+            out["mode"] = m.lower()
+        if spec.get("distance_type") is not None:
+            if spec["distance_type"] not in ("arc", "plane"):
+                raise cls._unsupported(f"_geo_distance sort distance_type {spec['distance_type']!r}")
+        if spec.get("ignore_unmapped") is not None and not isinstance(spec["ignore_unmapped"], bool):
+            raise cls._unsupported(f"_geo_distance sort ignore_unmapped {spec['ignore_unmapped']!r}")
+        return {"_geo_distance": out}
+
     @staticmethod
     def _extract_sort(body: dict | None) -> list[dict] | None:
         """Translate OpenSearch ``sort`` into Kosha ``SortSpec`` objects.
@@ -1937,6 +2198,11 @@ class KoshaClient:
             if isinstance(entry, str):
                 entry = {entry: "asc"}
             if not isinstance(entry, dict):
+                continue
+            if "_geo_distance" in entry:
+                if len(entry) != 1:
+                    raise KoshaClient._unsupported(f"_geo_distance sort with sibling fields {entry!r}")
+                out.append(KoshaClient._geo_distance_sort(entry["_geo_distance"]))
                 continue
             spec: dict[str, dict[str, str]] = {}
             for field, val in entry.items():
@@ -2003,16 +2269,20 @@ class KoshaClient:
             if sort:
                 # The values this hit sorted by, in sort-key order: what a
                 # caller passes back as ``search_after`` for the next page.
-                values = []
-                for spec in sort:
-                    for field in spec:
-                        if field == "_id":
-                            values.append(doc_id)
-                        elif field == "_score":
-                            values.append(score)
-                        else:
-                            values.append(source.get(field))
-                hit["sort"] = values
+                native_sort = k_hit.get("sort")
+                if isinstance(native_sort, list):
+                    hit["sort"] = list(native_sort)
+                else:
+                    values = []
+                    for spec in sort:
+                        for field in spec:
+                            if field == "_id":
+                                values.append(doc_id)
+                            elif field == "_score":
+                                values.append(score)
+                            else:
+                                values.append(source.get(field))
+                    hit["sort"] = values
             if collapse_field:
                 base = collapse_field
                 for suffix in (".keyword", ".raw"):
@@ -3113,7 +3383,7 @@ class IndexOps:
         self._client = client
 
     # Elasticsearch mapping type -> proto ``FieldType`` name. Types not
-    # listed here (object, nested, geo_point, ...) have no Kosha equivalent
+    # listed here (geo_shape, ip, ...) have no Kosha equivalent
     # and are left out of the schema rather than guessed.
     _FIELD_TYPES_FROM_ES = {
         "text": "FIELD_TYPE_TEXT",
@@ -3133,6 +3403,7 @@ class IndexOps:
         "boolean": "FIELD_TYPE_BOOLEAN",
         "knn_vector": "FIELD_TYPE_VECTOR",
         "dense_vector": "FIELD_TYPE_VECTOR",
+        "geo_point": "FIELD_TYPE_GEO_POINT",
     }
 
     @staticmethod

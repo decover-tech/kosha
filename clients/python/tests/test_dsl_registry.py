@@ -145,6 +145,9 @@ def test_each_filter_kind_is_translated(kind):
         "bool": {"filter": [{"term": {"status": "open"}}]},
         "ids": {"values": ["d1"]},
         "nested": {"path": "a", "query": {"term": {"a.x": "1"}}},
+        "geo_distance": {"distance": "10km", "loc": {"lat": 48.85, "lon": 2.35}},
+        "geo_bounding_box": {"loc": {"top_left": {"lat": 50.0, "lon": 0.0}, "bottom_right": {"lat": 48.0, "lon": 4.0}}},
+        "geo_polygon": {"loc": {"points": [{"lat": 0.0, "lon": 0.0}, {"lat": 0.0, "lon": 1.0}, {"lat": 1.0, "lon": 0.0}]}},
     }[kind]
     assert KoshaClient._to_filter({kind: sample})
 

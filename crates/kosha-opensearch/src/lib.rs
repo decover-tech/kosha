@@ -8,6 +8,7 @@
 //! dropped, since dropping it would change which documents match.
 
 mod dates;
+mod geo;
 pub mod lucene;
 pub mod mapping;
 pub mod query;

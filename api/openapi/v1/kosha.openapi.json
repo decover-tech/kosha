@@ -261,7 +261,7 @@
             "type": "array"
           },
           "filter": {
-            "description": "Kosha-native filter clause (term/terms/range/bool/exists/geo_distance).",
+            "description": "Kosha-native filter clause\n(term/terms/range/bool/exists/geo_distance/geo_bounding_box/geo_polygon/...).",
             "type": "object"
           },
           "from": {
@@ -338,7 +338,7 @@
             "type": "array"
           },
           "sort": {
-            "description": "Sort keys, in order: `[{\"date\": {\"order\": \"desc\"}}, {\"_score\": {...}}]`.",
+            "description": "Sort keys, in order: `[{\"date\": {\"order\": \"desc\"}}, {\"_geo_distance\": {...}}, {\"_score\": {...}}]`.",
             "items": {
               "type": "object"
             },
@@ -1880,6 +1880,11 @@
             "description": "The fused RRF score for a hybrid request; the rerank score when\nreranked.",
             "format": "double",
             "type": "number"
+          },
+          "sort": {
+            "description": "Values this hit sorted by, in `sort` key order (#944). Set whenever the\nrequest specifies `sort`; for `_geo_distance`, holds the numeric distance\nin the requested `unit` (or `null` when missing).",
+            "items": {},
+            "type": "array"
           }
         },
         "type": "object"
@@ -1927,7 +1932,7 @@
             "type": "array"
           },
           "filter": {
-            "description": "Kosha-native filter clause (term/terms/range/bool/exists/geo_distance).",
+            "description": "Kosha-native filter clause\n(term/terms/range/bool/exists/geo_distance/geo_bounding_box/geo_polygon/...).",
             "type": "object"
           },
           "from": {
@@ -2007,7 +2012,7 @@
             "type": "array"
           },
           "sort": {
-            "description": "Sort keys, in order: `[{\"date\": {\"order\": \"desc\"}}, {\"_score\": {...}}]`.",
+            "description": "Sort keys, in order: `[{\"date\": {\"order\": \"desc\"}}, {\"_geo_distance\": {...}}, {\"_score\": {...}}]`.",
             "items": {
               "type": "object"
             },
@@ -2371,7 +2376,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.10.1"
+    "version": "1.11.0"
   },
   "openapi": "3.0.3",
   "paths": {

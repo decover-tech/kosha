@@ -164,7 +164,7 @@ def cursor_for(hit: dict, keys: list[str], descending: list[bool] | None = None)
     descending = descending or []
     sort_values = hit.get("sort")
     if isinstance(sort_values, list) and len(sort_values) == len(keys):
-        return [str(v) for v in sort_values]
+        return ["" if v is None else str(v) for v in sort_values]
     out = []
     for i, k in enumerate(keys):
         if k == "_id":

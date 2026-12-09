@@ -35,9 +35,9 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | Area | Supported | Partial | Rejected |
 | --- | ---: | ---: | ---: |
 | [Query DSL](#query-dsl) | 21 | 6 | 8 |
-| [Filters (bool filter context)](#filters-bool-filter-context) | 14 | 1 | 2 |
+| [Filters (bool filter context)](#filters-bool-filter-context) | 17 | 1 | 2 |
 | [Aggregations](#aggregations) | 11 | 1 | 3 |
-| [Sort](#sort) | 2 | 2 | 0 |
+| [Sort](#sort) | 3 | 2 | 0 |
 | [Paging and totals](#paging-and-totals) | 3 | 0 | 0 |
 | [Top-level search body keys](#top-level-search-body-keys) | 7 | 4 | 0 |
 | [Index and document APIs](#index-and-document-apis) | 11 | 9 | 1 |
@@ -80,7 +80,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | constant_score, dis_max, boosting | rejected (client) | Put the clause in a bool `filter` instead. | client | `query.constant_score` |
 | script_score with cosineSimilarity | partial | A kNN search on the field, filtered by the inner query. **Divergence:** Scores are Kosha's vector similarity, not the script's value, and the nearest `size + from` (at least 10) are returned rather than every hit. Any other script is refused. | live | `query.script_score.cosine` |
 | script_score with another script, script, more_like_this, span_*, intervals | rejected (client) | No scripting or similarity queries. | client | `query.script_score` |
-| geo_distance, geo_bounding_box, geo_shape | rejected (client) | Not translated by the client, although the native /v1 filter has geo_distance; send a native body for geo search. | client | `query.geo_distance` |
+| geo_shape | rejected (client) | Arbitrary `geo_shape` queries are not supported; use `geo_bounding_box`, `geo_polygon`, or `geo_distance`. | client | `query.geo_shape` |
 
 ## Filters (bool filter context)
 
@@ -102,7 +102,10 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | match_all as a filter | supported | A no-op next to other clauses. | exact | `filter.match_all` |
 | nested bool (must, filter, must_not, should) | supported | Any depth. `should` follows Elasticsearch: required (at least one) when the bool has no must/filter, optional otherwise. | exact | `filter.bool` |
 | minimum_should_match as a percentage or combination | rejected (client) | Only an integer count. | client | `filter.bool.msm_percent` |
-| regexp, wildcard, script, geo_* as filters | rejected (client) | Refused, never dropped; dropping a filter would return documents the caller excluded. | client | `filter.unsupported` |
+| geo_bounding_box (top_left/bottom_right and top/left/bottom/right, incl. antimeridian) | supported | Inclusive bounding box on `GeoPoint` fields; handles antimeridian boxes (`left > right`) and prunes columnar segments via column `geo_bounds`. | exact | `filter.geo_bounding_box` |
+| geo_polygon (points list or GeoJSON Polygon outer ring) | supported | Simple polygon (point list or GeoJSON `Polygon` outer ring only; holes are refused). Prunes columnar segments via `geo_bounds`. | exact | `filter.geo_polygon` |
+| geo_distance | supported | Great-circle (haversine) radius filter on `GeoPoint` fields; prunes columnar segments via `geo_bounds`. | exact | `filter.geo_distance` |
+| regexp, wildcard, script, geo_shape as filters | rejected (client) | Refused, never dropped; dropping a filter would return documents the caller excluded. | client | `filter.unsupported` |
 
 ## Aggregations
 
@@ -130,6 +133,7 @@ Migrating from Elasticsearch or OpenSearch: see [the migration guide](../migrati
 | --- | --- | --- | --- | --- |
 | sort by a field (asc / desc, string or object form) | supported | Numeric fields sort numerically, others as strings; ties break by `_id`. | exact | `sort.field` |
 | sort by _score and _id | supported | `_score` sorts by BM25; `_id` sorts by document id. | exact | `sort.score_and_id` |
+| sort by _geo_distance | supported | Exact haversine distance sort in the requested `unit` (`m`, `km`, `mi`, ...); each hit's `sort` array carries its computed distance. | exact | `sort.geo_distance` |
 | sort by _doc | partial | Stable, so it still walks a result set exactly once. **Divergence:** `_doc` (index order) becomes `_id` ascending. | exact | `sort.doc` |
 | sort with missing, mode, unmapped_type, nested | partial | Field, order and `missing` (`_first` or `_last`, by default `_last` as in OpenSearch) are applied. `unmapped_type` needs nothing: hits without the field sort as missing. **Divergence:** A custom `missing` value is refused; `mode` and `nested` are dropped, so a multi-valued field always sorts by its smallest value ascending and its largest descending (OpenSearch's default `mode`). | exact | `sort.options` |
 

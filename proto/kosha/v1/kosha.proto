@@ -17,7 +17,7 @@ option (grpc.gateway.protoc_gen_openapiv2.options.openapiv2_swagger) = {
     // The contract revision (ADR-350 §a): 1.MINOR.PATCH now that v1 is GA
     // (0.9.x and 0.10.x were pre-GA). Independent of the crate version; kept
     // equal to `api_error::API_VERSION` by a test.
-    version: "1.10.1"
+    version: "1.11.0"
     description:
       "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; "
       "proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries "
@@ -4398,9 +4398,10 @@ message SearchRequest {
   uint32 from = 4;
   // BM25 overrides.
   optional Bm25Params bm25_params = 5;
-  // Kosha-native filter clause (term/terms/range/bool/exists/geo_distance).
+  // Kosha-native filter clause
+  // (term/terms/range/bool/exists/geo_distance/geo_bounding_box/geo_polygon/...).
   google.protobuf.Struct filter = 6;
-  // Sort keys, in order: `[{"date": {"order": "desc"}}, {"_score": {...}}]`.
+  // Sort keys, in order: `[{"date": {"order": "desc"}}, {"_geo_distance": {...}}, {"_score": {...}}]`.
   repeated google.protobuf.Struct sort = 7;
   // Keyset pagination: the `sort` values of the last hit of the previous
   // page, as strings.
@@ -4713,6 +4714,10 @@ message ScoredDocument {
   // The request's `compute` values for this hit (#824); null when the hit
   // has no vector of that name and width.
   google.protobuf.Struct computed = 9;
+  // Values this hit sorted by, in `sort` key order (#944). Set whenever the
+  // request specifies `sort`; for `_geo_distance`, holds the numeric distance
+  // in the requested `unit` (or `null` when missing).
+  repeated google.protobuf.Value sort = 10;
 }
 
 // 1-based ranks in each retriever's namespace-wide list; unset when the hit

@@ -9,7 +9,7 @@
       "rejected": 8
     },
     "filter": {
-      "supported": 14,
+      "supported": 17,
       "partial": 1,
       "rejected": 2
     },
@@ -19,7 +19,7 @@
       "rejected": 3
     },
     "sort": {
-      "supported": 2,
+      "supported": 3,
       "partial": 2,
       "rejected": 0
     },
@@ -964,27 +964,31 @@
       }
     },
     {
-      "id": "query.geo_distance",
+      "id": "query.geo_shape",
       "category": "query",
-      "construct": "geo_distance, geo_bounding_box, geo_shape",
+      "construct": "geo_shape",
       "outcome": "rejected",
-      "note": "Not translated by the client, although the native /v1 filter has geo_distance; send a native body for geo search.",
+      "note": "Arbitrary `geo_shape` queries are not supported; use `geo_bounding_box`, `geo_polygon`, or `geo_distance`.",
       "rejected_by": "client",
       "verified": "client",
       "es_body": {
         "query": {
-          "bool": {
-            "filter": [
-              {
-                "geo_distance": {
-                  "distance": "10km",
-                  "location": {
-                    "lat": 40.0,
-                    "lon": -70.0
-                  }
-                }
+          "geo_shape": {
+            "location": {
+              "shape": {
+                "type": "envelope",
+                "coordinates": [
+                  [
+                    -10.0,
+                    50.0
+                  ],
+                  [
+                    10.0,
+                    40.0
+                  ]
+                ]
               }
-            ]
+            }
           }
         }
       }
@@ -1376,9 +1380,115 @@
       }
     },
     {
+      "id": "filter.geo_bounding_box",
+      "category": "filter",
+      "construct": "geo_bounding_box (top_left/bottom_right and top/left/bottom/right, incl. antimeridian)",
+      "outcome": "supported",
+      "note": "Inclusive bounding box on `GeoPoint` fields; handles antimeridian boxes (`left > right`) and prunes columnar segments via column `geo_bounds`.",
+      "verified": "exact",
+      "es_body": {
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "geo_bounding_box": {
+                  "location": {
+                    "top": -13.0,
+                    "left": 175.0,
+                    "bottom": -21.0,
+                    "right": -175.0
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "filter.geo_polygon",
+      "category": "filter",
+      "construct": "geo_polygon (points list or GeoJSON Polygon outer ring)",
+      "outcome": "supported",
+      "note": "Simple polygon (point list or GeoJSON `Polygon` outer ring only; holes are refused). Prunes columnar segments via `geo_bounds`.",
+      "verified": "exact",
+      "es_body": {
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "geo_polygon": {
+                  "location": {
+                    "type": "Polygon",
+                    "coordinates": [
+                      [
+                        [
+                          -76.0,
+                          39.0
+                        ],
+                        [
+                          -71.0,
+                          39.0
+                        ],
+                        [
+                          -71.0,
+                          42.0
+                        ],
+                        [
+                          -73.5,
+                          42.0
+                        ],
+                        [
+                          -73.5,
+                          43.5
+                        ],
+                        [
+                          -76.0,
+                          43.5
+                        ],
+                        [
+                          -76.0,
+                          39.0
+                        ]
+                      ]
+                    ]
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "filter.geo_distance",
+      "category": "filter",
+      "construct": "geo_distance",
+      "outcome": "supported",
+      "note": "Great-circle (haversine) radius filter on `GeoPoint` fields; prunes columnar segments via `geo_bounds`.",
+      "verified": "exact",
+      "es_body": {
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "geo_distance": {
+                  "distance": "500km",
+                  "location": {
+                    "lat": 48.8566,
+                    "lon": 2.3522
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
       "id": "filter.unsupported",
       "category": "filter",
-      "construct": "regexp, wildcard, script, geo_* as filters",
+      "construct": "regexp, wildcard, script, geo_shape as filters",
       "outcome": "rejected",
       "note": "Refused, never dropped; dropping a filter would return documents the caller excluded.",
       "rejected_by": "client",
@@ -1992,6 +2102,51 @@
         "sort": [
           {
             "_score": "desc"
+          },
+          {
+            "_id": "asc"
+          }
+        ]
+      }
+    },
+    {
+      "id": "sort.geo_distance",
+      "category": "sort",
+      "construct": "sort by _geo_distance",
+      "outcome": "supported",
+      "note": "Exact haversine distance sort in the requested `unit` (`m`, `km`, `mi`, ...); each hit's `sort` array carries its computed distance.",
+      "verified": "exact",
+      "es_body": {
+        "query": {
+          "bool": {
+            "filter": [
+              {
+                "geo_bounding_box": {
+                  "location": {
+                    "top_left": {
+                      "lat": 54.0,
+                      "lon": -2.0
+                    },
+                    "bottom_right": {
+                      "lat": 46.0,
+                      "lon": 15.0
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "sort": [
+          {
+            "_geo_distance": {
+              "location": {
+                "lat": 48.8566,
+                "lon": 2.3522
+              },
+              "order": "asc",
+              "unit": "km"
+            }
           },
           {
             "_id": "asc"

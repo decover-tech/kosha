@@ -103,17 +103,21 @@ pub fn build_search_response(
             }
         }
         if !context.sort.is_empty() {
-            let mut values = Vec::new();
-            for spec in &context.sort {
-                for field in spec.as_object().into_iter().flat_map(|m| m.keys()) {
-                    values.push(match field.as_str() {
-                        "_id" => doc_id.clone(),
-                        "_score" => score.clone(),
-                        f => source.get(f).cloned().unwrap_or(Value::Null),
-                    });
+            if let Some(native_sort) = k_hit.get("sort").and_then(Value::as_array) {
+                hit["sort"] = Value::Array(native_sort.clone());
+            } else {
+                let mut values = Vec::new();
+                for spec in &context.sort {
+                    for field in spec.as_object().into_iter().flat_map(|m| m.keys()) {
+                        values.push(match field.as_str() {
+                            "_id" => doc_id.clone(),
+                            "_score" => score.clone(),
+                            f => source.get(f).cloned().unwrap_or(Value::Null),
+                        });
+                    }
                 }
+                hit["sort"] = json!(values);
             }
-            hit["sort"] = json!(values);
         }
         if let Some(cf) = &context.collapse_field {
             let mut base = cf.as_str();

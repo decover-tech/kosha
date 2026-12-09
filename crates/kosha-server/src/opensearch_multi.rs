@@ -349,12 +349,56 @@ fn sort_tagged_hits(hits: &mut [(String, ScoredDocument)], sort_specs: Option<&[
         return;
     };
     hits.sort_by(|(idx_a, a), (idx_b, b)| {
+        let mut val_idx = 0usize;
         for spec in specs {
+            if let Some(ref geo) = spec.geo_distance {
+                let va = a
+                    .sort
+                    .as_ref()
+                    .and_then(|s| s.get(val_idx))
+                    .and_then(serde_json::Value::as_f64);
+                let vb = b
+                    .sort
+                    .as_ref()
+                    .and_then(|s| s.get(val_idx))
+                    .and_then(serde_json::Value::as_f64);
+                let ord = match (va, vb) {
+                    (None, None) => Ordering::Equal,
+                    (None, Some(_)) => {
+                        if geo.missing_first() {
+                            Ordering::Less
+                        } else {
+                            Ordering::Greater
+                        }
+                    }
+                    (Some(_), None) => {
+                        if geo.missing_first() {
+                            Ordering::Greater
+                        } else {
+                            Ordering::Less
+                        }
+                    }
+                    (Some(x), Some(y)) => {
+                        let c = x.total_cmp(&y);
+                        if geo.is_descending() {
+                            c.reverse()
+                        } else {
+                            c
+                        }
+                    }
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                val_idx += 1;
+                continue;
+            }
             for (field, opts) in &spec.fields {
                 let ord = compare_sort_field(a, b, field, opts);
                 if ord != Ordering::Equal {
                     return ord;
                 }
+                val_idx += 1;
             }
         }
         a.doc_id.0.cmp(&b.doc_id.0).then_with(|| idx_a.cmp(idx_b))

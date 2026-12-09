@@ -263,6 +263,34 @@ pub fn evaluate_filter(clause: &FilterClause, store: &FilterStore, doc_count: u3
             }
             set
         }
+        FilterClause::GeoBoundingBox {
+            geo_bounding_box: bbox,
+        } => {
+            let mut set = DocSet::empty(doc_count);
+            if let Some(entries) = lookup_field(&store.string_fields, &bbox.field) {
+                for (doc_seq, value) in entries {
+                    if crate::rank::parse_geo_str(value)
+                        .is_some_and(|(lat, lon)| bbox.contains(lat, lon))
+                    {
+                        set.insert(*doc_seq);
+                    }
+                }
+            }
+            set
+        }
+        FilterClause::GeoPolygon { geo_polygon: poly } => {
+            let mut set = DocSet::empty(doc_count);
+            if let Some(entries) = lookup_field(&store.string_fields, &poly.field) {
+                for (doc_seq, value) in entries {
+                    if crate::rank::parse_geo_str(value)
+                        .is_some_and(|(lat, lon)| poly.contains(lat, lon))
+                    {
+                        set.insert(*doc_seq);
+                    }
+                }
+            }
+            set
+        }
         FilterClause::Prefix { prefix } => {
             let mut set = DocSet::empty(doc_count);
             mark_prefixed(&mut set, store, prefix);
@@ -357,7 +385,9 @@ pub fn check_filter(clause: &FilterClause, store: &FilterStore) -> Result<(), St
         | FilterClause::Range { .. }
         | FilterClause::MatchAll { .. }
         | FilterClause::Exists { .. }
-        | FilterClause::GeoDistance { .. } => Ok(()),
+        | FilterClause::GeoDistance { .. }
+        | FilterClause::GeoBoundingBox { .. }
+        | FilterClause::GeoPolygon { .. } => Ok(()),
         FilterClause::Nested { nested } if nested.query.has_token_clause() => {
             Err(TOKEN_CLAUSE_NEEDS_POSTINGS.to_string())
         }

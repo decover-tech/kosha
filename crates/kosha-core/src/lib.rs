@@ -6,6 +6,7 @@ pub mod export;
 pub mod fields;
 pub mod fuzzy;
 pub mod gc;
+pub mod geo;
 pub mod rank;
 pub mod schema_evolution;
 pub mod stopwords;
@@ -36,6 +37,7 @@ pub use analysis::{
 pub use docset::{check_filter, evaluate_filter, DocSet};
 pub use fields::{FieldBoost, FieldIndex, FieldStats, ALL_FIELD};
 pub use fuzzy::{Fuzziness, FuzzyQuery};
+pub use geo::{GeoBoundingBoxFilter, GeoDistanceSort, GeoPolygonFilter, GeoSortMode};
 pub use rank::{CompiledRankBy, RankBySpec};
 
 /// Live writer-lease holder metadata for a namespace or shard (sharding v2 P2-1).
@@ -951,6 +953,14 @@ pub enum FilterClause {
     GeoDistance {
         geo_distance: GeoDistanceFilter,
     },
+    /// A `GeoPoint` field inside a latitude/longitude bounding box (issue #944).
+    GeoBoundingBox {
+        geo_bounding_box: GeoBoundingBoxFilter,
+    },
+    /// A `GeoPoint` field inside a simple polygon or GeoJSON `Polygon` (issue #944).
+    GeoPolygon {
+        geo_polygon: GeoPolygonFilter,
+    },
     /// A `Text` field holds all (or any) of a list of indexed tokens. See
     /// [`ContainsTokensFilter`].
     ContainsTokens {
@@ -1368,6 +1378,8 @@ impl FilterClause {
             Self::Range { range } => range.keys().for_each(|k| f(k)),
             Self::Exists { exists } => f(&exists.field),
             Self::GeoDistance { geo_distance } => f(&geo_distance.field),
+            Self::GeoBoundingBox { geo_bounding_box } => f(&geo_bounding_box.field),
+            Self::GeoPolygon { geo_polygon } => f(&geo_polygon.field),
             Self::Prefix { prefix } => f(&prefix.field),
             Self::Glob { glob }
             | Self::Regex {
@@ -2036,7 +2048,7 @@ impl<'de> Deserialize<'de> for FilterValue {
 }
 
 /// Clause keys `FilterClause` accepts, as reported in parse errors.
-const FILTER_CLAUSE_KEYS: [&str; 14] = [
+const FILTER_CLAUSE_KEYS: [&str; 16] = [
     "term",
     "terms",
     "range",
@@ -2044,6 +2056,8 @@ const FILTER_CLAUSE_KEYS: [&str; 14] = [
     "match_all",
     "exists",
     "geo_distance",
+    "geo_bounding_box",
+    "geo_polygon",
     "prefix",
     "glob",
     "regex",
@@ -2147,6 +2161,12 @@ impl<'de> Deserialize<'de> for FilterClause {
             }
             "geo_distance" => Ok(FilterClause::GeoDistance {
                 geo_distance: body(inner)?,
+            }),
+            "geo_bounding_box" => Ok(FilterClause::GeoBoundingBox {
+                geo_bounding_box: body(inner)?,
+            }),
+            "geo_polygon" => Ok(FilterClause::GeoPolygon {
+                geo_polygon: body(inner)?,
             }),
             "prefix" => Ok(FilterClause::Prefix {
                 prefix: body(inner)?,
@@ -2335,10 +2355,58 @@ impl SortOrder {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SortSpec {
-    #[serde(flatten)]
     pub fields: std::collections::HashMap<String, SortOrder>,
+    /// A `_geo_distance` sort entry (issue #944). Mutually exclusive with
+    /// `fields` on the wire.
+    pub geo_distance: Option<GeoDistanceSort>,
+}
+
+impl SortSpec {
+    pub fn geo_distance(spec: GeoDistanceSort) -> Self {
+        Self {
+            fields: std::collections::HashMap::new(),
+            geo_distance: Some(spec),
+        }
+    }
+}
+
+impl Serialize for SortSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        if let Some(ref geo) = self.geo_distance {
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry("_geo_distance", geo)?;
+            return map.end();
+        }
+        self.fields.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SortSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut obj = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        if let Some(raw_geo) = obj.remove("_geo_distance") {
+            if !obj.is_empty() {
+                return Err(D::Error::custom(
+                    "_geo_distance sort must be its own sort entry without sibling fields",
+                ));
+            }
+            let geo: GeoDistanceSort = serde_json::from_value(raw_geo).map_err(D::Error::custom)?;
+            return Ok(Self {
+                fields: std::collections::HashMap::new(),
+                geo_distance: Some(geo),
+            });
+        }
+        let fields: std::collections::HashMap<String, SortOrder> =
+            serde_json::from_value(serde_json::Value::Object(obj)).map_err(D::Error::custom)?;
+        Ok(Self {
+            fields,
+            geo_distance: None,
+        })
+    }
 }
 
 /// A search request's `highlight` clause (#195).
@@ -3971,6 +4039,11 @@ pub struct FilterColumnStats {
     pub min_epoch_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_epoch_ms: Option<i64>,
+    /// Numeric `[min_lat, max_lat, min_lon, max_lon]` bounding box when every
+    /// term in a string column parses as a `GeoPoint` (#944). Enables segment
+    /// pruning for `geo_bounding_box`, `geo_polygon`, and `geo_distance`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_bounds: Option<[f64; 4]>,
 }
 
 /// Longest string min/max kept in [`FilterColumnStats`].
@@ -4714,6 +4787,24 @@ fn segment_filter_may_match(
             None => true, // no column stats (filters.bin segment) — cannot prune
         };
     }
+    if let FilterClause::GeoBoundingBox { geo_bounding_box } = filter {
+        return match columns {
+            Some(columns) => geo_box_may_match(columns, geo_bounding_box),
+            None => true,
+        };
+    }
+    if let FilterClause::GeoPolygon { geo_polygon } = filter {
+        return match columns {
+            Some(columns) => geo_polygon_may_match(columns, geo_polygon),
+            None => true,
+        };
+    }
+    if let FilterClause::GeoDistance { geo_distance } = filter {
+        return match columns {
+            Some(columns) => geo_distance_may_match(columns, geo_distance),
+            None => true,
+        };
+    }
     if let FilterClause::Bool { bool: b } = filter {
         for child in &b.must {
             if !segment_filter_may_match(child, blooms, columns) {
@@ -4759,14 +4850,17 @@ fn segment_filter_may_match(
                     })
         }
         // Handled above.
-        FilterClause::Range { .. } | FilterClause::Bool { .. } => true,
+        FilterClause::Range { .. }
+        | FilterClause::Bool { .. }
+        | FilterClause::GeoBoundingBox { .. }
+        | FilterClause::GeoPolygon { .. }
+        | FilterClause::GeoDistance { .. } => true,
         // A bloom answers "is this exact value present?", which says
         // nothing about values that merely start with a prefix, so `prefix`
         // and `glob` never prune.
         FilterClause::MatchAll { .. }
         | FilterClause::Ids { .. }
         | FilterClause::Exists { .. }
-        | FilterClause::GeoDistance { .. }
         | FilterClause::Prefix { .. }
         | FilterClause::Glob { .. }
         | FilterClause::Regex { .. }
@@ -4784,6 +4878,53 @@ fn segment_filter_may_match(
 /// each looked up by exact name and then by [`base_field_name`]. A bound
 /// that does not parse as the column's type is ignored, as there. Unknown
 /// stats, or a field with no column, never prune.
+/// Widen segment geo bounds by two ULPs so JSON float round-tripping in a
+/// reloaded footer never prunes a segment holding its own boundary point.
+fn widened_geo_bounds(columns: &[FilterColumnMeta], field: &str) -> Option<(f64, f64, f64, f64)> {
+    let column = find_column(columns, field, FilterColumnKind::String)?;
+    let [min_lat, max_lat, min_lon, max_lon] = column.stats.geo_bounds?;
+    if !(min_lat.is_finite() && max_lat.is_finite() && min_lon.is_finite() && max_lon.is_finite()) {
+        return None;
+    }
+    Some((
+        min_lat.next_down().next_down().max(-90.0),
+        max_lat.next_up().next_up().min(90.0),
+        min_lon.next_down().next_down().max(-180.0),
+        max_lon.next_up().next_up().min(180.0),
+    ))
+}
+
+fn geo_box_may_match(columns: &[FilterColumnMeta], bbox: &GeoBoundingBoxFilter) -> bool {
+    let Some((min_lat, max_lat, min_lon, max_lon)) = widened_geo_bounds(columns, &bbox.field)
+    else {
+        return true;
+    };
+    bbox.overlaps_bounds(min_lat, max_lat, min_lon, max_lon)
+}
+
+fn geo_polygon_may_match(columns: &[FilterColumnMeta], poly: &GeoPolygonFilter) -> bool {
+    let Some((min_lat, max_lat, min_lon, max_lon)) = widened_geo_bounds(columns, &poly.field)
+    else {
+        return true;
+    };
+    poly.overlaps_bounds(min_lat, max_lat, min_lon, max_lon)
+}
+
+fn geo_distance_may_match(columns: &[FilterColumnMeta], geo: &GeoDistanceFilter) -> bool {
+    let Some((min_lat, max_lat, min_lon, max_lon)) = widened_geo_bounds(columns, &geo.field) else {
+        return true;
+    };
+    geo::geo_distance_overlaps_bounds(
+        geo.lat,
+        geo.lon,
+        geo.distance,
+        min_lat,
+        max_lat,
+        min_lon,
+        max_lon,
+    )
+}
+
 fn range_may_match(columns: &[FilterColumnMeta], field: &str, bound: &RangeBound) -> bool {
     let find = |kind| find_column(columns, field, kind);
     if let Some(column) = find(FilterColumnKind::Integer) {
@@ -6488,7 +6629,8 @@ impl SearchQuery {
     }
 
     pub fn multi_rrf_sorts_by_id(&self) -> bool {
-        matches!(self.sort.as_slice(), [spec] if spec.fields.len() == 1
+        matches!(self.sort.as_slice(), [spec] if spec.geo_distance.is_none()
+            && spec.fields.len() == 1
             && spec.fields.get("_id").is_some_and(|order| order.order == "asc"))
     }
 
@@ -6970,9 +7112,11 @@ impl SearchQuery {
             || self.sparse_knn.is_some()
             || !self.aggs.is_empty()
             || self.sort.iter().any(|spec| {
-                spec.fields
-                    .keys()
-                    .any(|field| field != "_score" && field != "_id")
+                spec.geo_distance.is_some()
+                    || spec
+                        .fields
+                        .keys()
+                        .any(|field| field != "_score" && field != "_id")
             })
     }
 
@@ -7022,6 +7166,9 @@ impl SearchQuery {
             rank_by.fields().for_each(&mut add);
         }
         for spec in &self.sort {
+            if let Some(ref geo) = spec.geo_distance {
+                add(&geo.field);
+            }
             for field in spec.fields.keys() {
                 if field != "_score" && field != "_id" {
                     add(field);
@@ -7190,6 +7337,9 @@ mod field_pattern_tests {
 /// True when `sort` orders by score, best first (ties by `_id`): no sort,
 /// `[_score desc]` or `[_score desc, _id asc]`.
 pub fn sort_is_by_score(sort: &[SortSpec]) -> bool {
+    if sort.iter().any(|spec| spec.geo_distance.is_some()) {
+        return false;
+    }
     let keys: Vec<(&str, &str)> = sort
         .iter()
         .flat_map(|spec| spec.fields.iter())
@@ -7243,6 +7393,12 @@ pub struct ScoredDocument {
     /// first-stage score).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank_score: Option<f64>,
+    /// Values this hit sorted by, in `SearchQuery::sort` order (#944).
+    /// Set whenever `SearchQuery::sort` is non-empty; for `_geo_distance`,
+    /// holds the numeric distance in the requested `unit` (or `null` if the
+    /// hit lacks the field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<Vec<serde_json::Value>>,
 }
 
 /// Whether `SearchResult.total_hits` is the exact match count or a capped
@@ -8397,6 +8553,7 @@ mod tests {
             non_finite: false,
             min_epoch_ms: Some(day1_start),
             max_epoch_ms: Some(day1_end),
+            geo_bounds: None,
         };
         let bound: RangeBound =
             serde_json::from_value(serde_json::json!({"gte": "2026-12-01T20:00:00-08:00"}))
@@ -8555,6 +8712,7 @@ mod tests {
             non_finite: false,
             min_epoch_ms: None,
             max_epoch_ms: None,
+            geo_bounds: None,
         }
     }
 
@@ -8684,6 +8842,94 @@ mod tests {
             "must_not": [{"range": {"status": {"gte": "0"}}}]}}))
         .unwrap();
         assert!(footer_may_match(&must_not, &footer));
+    }
+
+    #[test]
+    fn footer_may_match_prunes_geo_on_geo_bounds() {
+        let nyc_stats = FilterColumnStats {
+            values: 100,
+            docs: 100,
+            distinct: 100,
+            geo_bounds: Some([40.5, 40.9, -74.2, -73.7]),
+            ..Default::default()
+        };
+        let nyc = range_footer(vec![("loc", FilterColumnKind::String, nyc_stats)]);
+
+        let clause = |v: serde_json::Value| -> FilterClause { serde_json::from_value(v).unwrap() };
+
+        // Overlapping box keeps NYC segment; Paris box prunes it (for both search and delete).
+        let nyc_box = clause(serde_json::json!({
+            "geo_bounding_box": {"loc": {"top_left": {"lat": 41.0, "lon": -74.5}, "bottom_right": {"lat": 40.6, "lon": -73.8}}}
+        }));
+        let paris_box = clause(serde_json::json!({
+            "geo_bounding_box": {"loc": {"top": 49.0, "left": 2.0, "bottom": 48.5, "right": 2.6}}
+        }));
+        assert!(footer_may_match(&nyc_box, &nyc));
+        assert!(!footer_may_match(&paris_box, &nyc));
+        assert!(!footer_stats_may_match(&paris_box, &nyc));
+
+        // Antimeridian box prunes NYC (lon ~ -74) but keeps Tokyo (lon ~ 139..140 -> wait, check Fiji lon 175).
+        let fiji_box = clause(serde_json::json!({
+            "geo_bounding_box": {"loc": {"top": 50.0, "left": 170.0, "bottom": -50.0, "right": -170.0}}
+        }));
+        assert!(!footer_may_match(&fiji_box, &nyc));
+        let fiji_stats = FilterColumnStats {
+            geo_bounds: Some([-18.5, -17.5, -179.0, -177.0]),
+            ..Default::default()
+        };
+        let fiji = range_footer(vec![("loc", FilterColumnKind::String, fiji_stats)]);
+        assert!(footer_may_match(&fiji_box, &fiji));
+
+        // Polygon and geo_distance also prune on geo_bounds.
+        let paris_poly = clause(serde_json::json!({
+            "geo_polygon": {"loc": {"points": [{"lat": 48.8, "lon": 2.2}, {"lat": 48.8, "lon": 2.5}, {"lat": 49.0, "lon": 2.35}]}}
+        }));
+        assert!(!footer_may_match(&paris_poly, &nyc));
+        let nyc_poly = clause(serde_json::json!({
+            "geo_polygon": {"loc": {"type": "Polygon", "coordinates": [[[-74.3, 40.4], [-73.6, 40.4], [-73.6, 41.0], [-74.3, 41.0], [-74.3, 40.4]]]}}
+        }));
+        assert!(footer_may_match(&nyc_poly, &nyc));
+
+        let paris_dist = clause(serde_json::json!({
+            "geo_distance": {"distance": "50km", "loc": {"lat": 48.8566, "lon": 2.3522}}
+        }));
+        assert!(!footer_may_match(&paris_dist, &nyc));
+        let nyc_dist = clause(serde_json::json!({
+            "geo_distance": {"distance": "50km", "loc": {"lat": 40.7128, "lon": -74.0060}}
+        }));
+        assert!(footer_may_match(&nyc_dist, &nyc));
+
+        // Missing geo_bounds never prunes.
+        let no_geo = range_footer(vec![(
+            "loc",
+            FilterColumnKind::String,
+            FilterColumnStats::default(),
+        )]);
+        assert!(footer_may_match(&paris_box, &no_geo));
+
+        // SearchQuery::filter_column_fields & validate with _geo_distance sort.
+        let q: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "coffee",
+            "filter": {"bool": {"must": [
+                {"geo_bounding_box": {"loc_a": {"top": 41.0, "left": -75.0, "bottom": 40.0, "right": -73.0}}},
+                {"geo_polygon": {"loc_b": {"points": [{"lat": 40.0, "lon": -75.0}, {"lat": 40.0, "lon": -73.0}, {"lat": 41.0, "lon": -74.0}]}}}
+            ]}},
+            "sort": [{"_geo_distance": {"loc_c": {"lat": 40.7, "lon": -74.0}, "order": "asc", "unit": "km"}}]
+        }))
+        .unwrap();
+        assert!(q.validate().is_ok());
+        assert!(!sort_is_by_score(&q.sort));
+        let cols: Vec<String> = q.filter_column_fields().into_iter().collect();
+        assert_eq!(cols, vec!["loc_a", "loc_b", "loc_c"]);
+
+        // rank_by rejects _geo_distance sort.
+        let bad: SearchQuery = serde_json::from_value(serde_json::json!({
+            "query_text": "coffee",
+            "rank_by": {"functions": [{"field_value": {"field": "rating"}}]},
+            "sort": [{"_geo_distance": {"loc": {"lat": 40.7, "lon": -74.0}}}]
+        }))
+        .unwrap();
+        assert!(matches!(bad.validate(), Err(KoshaError::InvalidQuery(_))));
     }
 
     /// Stats that cannot bound every value a range compares never prune:

@@ -336,7 +336,8 @@ type KoshaServiceSearchBody struct {
 	// explicitly.
 	Fields *[]string `json:"fields,omitempty"`
 
-	// Filter Kosha-native filter clause (term/terms/range/bool/exists/geo_distance).
+	// Filter Kosha-native filter clause
+	// (term/terms/range/bool/exists/geo_distance/geo_bounding_box/geo_polygon/...).
 	Filter *map[string]interface{} `json:"filter,omitempty"`
 
 	// From Offset of the page (default 0).
@@ -385,7 +386,7 @@ type KoshaServiceSearchBody struct {
 	// page, as strings.
 	SearchAfter *[]string `json:"search_after,omitempty"`
 
-	// Sort Sort keys, in order: `[{"date": {"order": "desc"}}, {"_score": {...}}]`.
+	// Sort Sort keys, in order: `[{"date": {"order": "desc"}}, {"_geo_distance": {...}}, {"_score": {...}}]`.
 	Sort *[]map[string]interface{} `json:"sort,omitempty"`
 
 	// SourceExcludes Leave out these stored fields.
@@ -1250,6 +1251,11 @@ type V1ScoredDocument struct {
 	// Score The fused RRF score for a hybrid request; the rerank score when
 	// reranked.
 	Score *float64 `json:"score,omitempty"`
+
+	// Sort Values this hit sorted by, in `sort` key order (#944). Set whenever the
+	// request specifies `sort`; for `_geo_distance`, holds the numeric distance
+	// in the requested `unit` (or `null` when missing).
+	Sort *[]interface{} `json:"sort,omitempty"`
 }
 
 // V1SearchRequest defines model for v1SearchRequest.
@@ -1284,7 +1290,8 @@ type V1SearchRequest struct {
 	// explicitly.
 	Fields *[]string `json:"fields,omitempty"`
 
-	// Filter Kosha-native filter clause (term/terms/range/bool/exists/geo_distance).
+	// Filter Kosha-native filter clause
+	// (term/terms/range/bool/exists/geo_distance/geo_bounding_box/geo_polygon/...).
 	Filter *map[string]interface{} `json:"filter,omitempty"`
 
 	// From Offset of the page (default 0).
@@ -1334,7 +1341,7 @@ type V1SearchRequest struct {
 	// page, as strings.
 	SearchAfter *[]string `json:"search_after,omitempty"`
 
-	// Sort Sort keys, in order: `[{"date": {"order": "desc"}}, {"_score": {...}}]`.
+	// Sort Sort keys, in order: `[{"date": {"order": "desc"}}, {"_geo_distance": {...}}, {"_score": {...}}]`.
 	Sort *[]map[string]interface{} `json:"sort,omitempty"`
 
 	// SourceExcludes Leave out these stored fields.

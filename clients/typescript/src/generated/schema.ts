@@ -828,7 +828,10 @@ export interface components {
              *     explicitly.
              */
             fields?: string[];
-            /** @description Kosha-native filter clause (term/terms/range/bool/exists/geo_distance). */
+            /**
+             * @description Kosha-native filter clause
+             *     (term/terms/range/bool/exists/geo_distance/geo_bounding_box/geo_polygon/...).
+             */
             filter?: Record<string, unknown>;
             /**
              * Format: int64
@@ -889,7 +892,7 @@ export interface components {
              *     page, as strings.
              */
             search_after?: string[];
-            /** @description Sort keys, in order: `[{"date": {"order": "desc"}}, {"_score": {...}}]`. */
+            /** @description Sort keys, in order: `[{"date": {"order": "desc"}}, {"_geo_distance": {...}}, {"_score": {...}}]`. */
             sort?: Record<string, unknown>[];
             /** @description Leave out these stored fields. */
             source_excludes?: string[];
@@ -1720,6 +1723,12 @@ export interface components {
              *     reranked.
              */
             score?: number;
+            /**
+             * @description Values this hit sorted by, in `sort` key order (#944). Set whenever the
+             *     request specifies `sort`; for `_geo_distance`, holds the numeric distance
+             *     in the requested `unit` (or `null` when missing).
+             */
+            sort?: unknown[];
         };
         v1SearchRequest: {
             /**
@@ -1759,7 +1768,10 @@ export interface components {
              *     explicitly.
              */
             fields?: string[];
-            /** @description Kosha-native filter clause (term/terms/range/bool/exists/geo_distance). */
+            /**
+             * @description Kosha-native filter clause
+             *     (term/terms/range/bool/exists/geo_distance/geo_bounding_box/geo_polygon/...).
+             */
             filter?: Record<string, unknown>;
             /**
              * Format: int64
@@ -1821,7 +1833,7 @@ export interface components {
              *     page, as strings.
              */
             search_after?: string[];
-            /** @description Sort keys, in order: `[{"date": {"order": "desc"}}, {"_score": {...}}]`. */
+            /** @description Sort keys, in order: `[{"date": {"order": "desc"}}, {"_geo_distance": {...}}, {"_score": {...}}]`. */
             sort?: Record<string, unknown>[];
             /** @description Leave out these stored fields. */
             source_excludes?: string[];
