@@ -196,6 +196,109 @@ fn onnx_loads_xlmr_style_pad_token_and_explicit_pad_token_override() {
 }
 
 #[cfg(feature = "onnx")]
+#[test]
+fn onnx_applies_query_and_document_prefixes_with_dynamic_sequence_length() {
+    use base64::Engine;
+
+    // Dynamic `[1, seq]` opset-13 graph outputting `[1, seq, 2]` token embeddings:
+    // 0:<pad>=[0,0], 1:red=[1,0], 2:blue=[0,1], 3:query:=[3,0], 4:passage:=[0,3], 5:same=[1,1].
+    let graph = base64::engine::general_purpose::STANDARD
+        .decode(concat!(
+            "CAg6rAIKLAoJaW5wdXRfaWRzCg5hdHRlbnRpb25fbWFzaxIKbWFza2VkX2lkcyIDTXVsCi8KB3dlaWdodHMKCm1hc2",
+            "tlZF9pZHMSEHRva2VuX2VtYmVkZGluZ3MiBkdhdGhlchIYZHluYW1pY190b2tlbl9lbWJlZGRpbmdzKkEIBggCEAFC",
+            "B3dlaWdodHNKMAAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAQEAAAAAAAAAAAAAAQEAAAIA/AACAP1oeCglpbnB1dF",
+            "9pZHMSEQoPCAcSCwoCCAEKBRIDc2VxWiMKDmF0dGVudGlvbl9tYXNrEhEKDwgHEgsKAggBCgUSA3NlcWIpChB0b2tl",
+            "bl9lbWJlZGRpbmdzEhUKEwgBEg8KAggBCgUSA3NlcQoCCAJCAhAN",
+        ))
+        .unwrap();
+    let dir = test_dir();
+    let model_path = dir.join("model.onnx");
+    let tokenizer_path = dir.join("tokenizer.json");
+    std::fs::write(&model_path, graph).unwrap();
+    std::fs::write(
+        &tokenizer_path,
+        serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "<pad>",
+                "vocab": {
+                    "<pad>": 0, "red": 1, "blue": 2,
+                    "query:": 3, "passage:": 4, "same": 5
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let model_config = serde_json::json!({"e5-mini@1": {
+        "model_path": model_path,
+        "tokenizer_path": tokenizer_path,
+        "sequence_length": 8,
+        "pooling": "mean",
+        "normalize": true,
+        "query_prefix": "query: ",
+        "document_prefix": "passage: "
+    }});
+    let state = state_with(EmbedderRegistry::from_lookup(|key| match key {
+        "KOSHA_EMBEDDING_PROVIDERS" => Some("onnx".into()),
+        "KOSHA_EMBEDDING_ONNX_MODELS" => Some(model_config.to_string()),
+        _ => None,
+    }));
+    let schema = serde_json::json!({"fields": {"emb": {"type": "FIELD_TYPE_VECTOR",
+        "embedding": {"model": "e5-mini@1", "dims": 2, "distance_metric": "cosine", "provider": "onnx"}
+    }}});
+    let (status, body) = call(
+        &state,
+        "POST /v1/namespaces",
+        serde_json::json!({"namespace": "prefixed", "schema": schema}),
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // At ingest, `document_prefix` ("passage: ", [0, 3]) is prepended to "same" ([1, 1]) ->
+    // mean [0.5, 2.0] normalized (~[0.2425, 0.9701]), whereas "red red red" + "passage: "
+    // gives mean [0.75, 0.75] normalized (~[0.7071, 0.7071]).
+    let (status, body) = index_texts(
+        &state,
+        "prefixed",
+        &[("doc_same", "same"), ("doc_red", "red red red")],
+    );
+    assert_eq!(status, 200, "{body}");
+    flush(&state, "prefixed");
+
+    // At query time, `query_prefix` ("query: ", [3, 0]) is prepended to "same" ([1, 1]) ->
+    // mean [2.0, 0.5] normalized (~[0.9701, 0.2425]), which is closer to `doc_red` ([0.707, 0.707])
+    // than `doc_same` ([0.2425, 0.9701]) — opposite of what an unprefixed query would return.
+    let (status, body) = knn_text(&state, "prefixed", "same");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(ids(&body), vec!["doc_red", "doc_same"], "{body}");
+
+    // Also inspect the stored document vector to verify `document_prefix` took effect.
+    let doc_same_vec: Vec<f32> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["doc_id"] == "doc_same")
+        .unwrap()["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "emb")
+        .unwrap()["value"]
+        .as_str()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .unwrap();
+    assert!(
+        doc_same_vec[1] > doc_same_vec[0] * 3.5,
+        "stored vector should reflect document_prefix: {doc_same_vec:?}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "onnx")]
 fn exercise_onnx_embedding(truncation: serde_json::Value) {
     let tokenizer = serde_json::json!({
         "version": "1.0",

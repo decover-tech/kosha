@@ -69,8 +69,15 @@ docs.upsert([{"id": "1", "title": "breach of contract", "emb": [0.1] * 8}])
 docs.semantic_search("emb", vector=[0.1] * 8, k=5)
 ```
 
-`kosha.list_embedding_models()` lists the models a schema may name. Kosha Cloud serves
-`all-minilm-l6-v2@1` (384 dims, cosine) on CPU. Write the text to embed into the vector field itself:
+`kosha.list_embedding_models()` lists the models a schema may name. Kosha Cloud serves two local
+CPU models (both 384 dims, cosine):
+
+- `all-minilm-l6-v2@1` — English
+- `multilingual-e5-small@1` — 100+ languages (including Sinhala, Tamil, Arabic, French, Spanish, and
+  Japanese); Kosha adds E5's `"passage: "` and `"query: "` prefixes server-side so clients pass
+  plain text
+
+Write the text to embed into the vector field itself:
 
 ```python
 notes = kosha.namespace("notes")
@@ -79,6 +86,22 @@ notes.upsert([{"id": "1", "text": "A kitten naps on a rug", "emb": "A kitten nap
 notes.semantic_search("emb", text="sleepy feline", k=5)
 notes.hybrid_search("kitten", "emb", semantic_text="small cat resting")
 ```
+
+For multilingual and cross-lingual retrieval (no manual `"query: "` / `"passage: "` prefixes needed):
+
+```python
+menu = kosha.namespace("menu")
+menu.create(schema={"fields": {"emb": {"embedding": {"model": "multilingual-e5-small@1", "dims": 384, "provider": "onnx"}}}})
+menu.upsert([
+    {"id": "si", "text": "කුකුල් මස් කොත්තු රොටි", "emb": "කුකුල් මස් කොත්තු රොටි"},
+    {"id": "ta", "text": "சூடான மசாலா தேநீர்", "emb": "சூடான மசாலா தேநீர்"},
+    {"id": "en", "text": "Fresh salmon sashimi and sushi", "emb": "Fresh salmon sashimi and sushi"},
+])
+menu.semantic_search("emb", text="hot spiced tea", k=2)   # finds "ta" across languages
+```
+
+See [Local ONNX models](configuration.md#local-onnx-models) for benchmark recall/latency numbers and
+how to bring your own ONNX model.
 
 ### Agent memory and RAG
 

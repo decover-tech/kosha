@@ -35,12 +35,16 @@ COPY . .
 RUN if [ -n "$KOSHA_RUSTFLAGS" ]; then export RUSTFLAGS="$KOSHA_RUSTFLAGS"; fi \
     && cargo build --release --locked --package kosha-server --features migrate,onnx
 
-# ---------- Embedding model (#691) ----------
-# all-MiniLM-L6-v2 (Apache-2.0), pinned by revision and checksum. Served by
-# the onnx provider when KOSHA_EMBEDDING_PROVIDERS includes onnx; inert
-# otherwise. Its graph outputs per-token vectors, hence "pooling": "mean".
+# ---------- Embedding models (#691, #950) ----------
+# Bundled ONNX sentence-embedding models, pinned by revision and checksum.
+# Served by the onnx provider when KOSHA_EMBEDDING_PROVIDERS includes onnx;
+# inert otherwise. Both graphs output per-token vectors, hence "pooling": "mean".
+# - all-MiniLM-L6-v2 (Apache-2.0): English, 384 dims.
+# - multilingual-e5-small (MIT): 100+ languages (incl. Sinhala & Tamil), 384 dims,
+#   expects "query: " / "passage: " prefixes via query_prefix / document_prefix.
 FROM debian:bookworm-slim AS model
 ARG MINILM_REV=1110a243fdf4706b3f48f1d95db1a4f5529b4d41
+ARG E5_SMALL_REV=614241f622f53c4eeff9890bdc4f31cfecc418b3
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
@@ -51,6 +55,14 @@ RUN mkdir -p /models/all-minilm-l6-v2 && cd /models/all-minilm-l6-v2 \
     && printf '%s  %s\n' \
         6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452 model.onnx \
         be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037 tokenizer.json \
+        | sha256sum -c -
+RUN mkdir -p /models/multilingual-e5-small && cd /models/multilingual-e5-small \
+    && base="https://huggingface.co/intfloat/multilingual-e5-small/resolve/$E5_SMALL_REV" \
+    && curl -fsSL --retry 3 -o model.onnx "$base/onnx/model.onnx" \
+    && curl -fsSL --retry 3 -o tokenizer.json "$base/onnx/tokenizer.json" \
+    && printf '%s  %s\n' \
+        ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665 model.onnx \
+        0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39 tokenizer.json \
         | sha256sum -c -
 
 # ---------- Runtime ----------
@@ -66,8 +78,10 @@ RUN apt-get update \
     && mkdir -p /var/lib/kosha/data \
     && chown -R kosha /var/lib/kosha
 
-COPY --from=builder /app/target/release/kosha-server /usr/local/bin/kosha-server
+# Copy the rarely-changing model weights before the binary so code-only
+# commits reuse the cached /models layer across builds, pushes, and rollouts.
 COPY --from=model /models /models
+COPY --from=builder /app/target/release/kosha-server /usr/local/bin/kosha-server
 
 USER kosha
 # 8080 = HTTP/JSON, 50051 = gRPC.
