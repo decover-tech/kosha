@@ -7,9 +7,12 @@
 //! what a token is.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use kosha_core::{AnalyzerSpec, TokenFilterSpec, TokenizerKind};
+use kosha_core::{
+    AnalyzerSpec, ResolvedSynonyms, SynonymLookup, SynonymSlot, TokenFilterSpec, TokenizerKind,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// A built analysis chain.
@@ -75,23 +78,28 @@ impl Analyzer {
         let filters: Vec<Filter> = spec
             .filters
             .iter()
-            .map(|filter| match filter {
-                TokenFilterSpec::Lowercase => Filter::Lowercase,
-                TokenFilterSpec::AsciiFolding => Filter::AsciiFolding,
-                TokenFilterSpec::Stop { words } => Filter::Stop(words.iter().cloned().collect()),
-                TokenFilterSpec::Stem { language } => {
-                    Filter::Stem(rust_stemmers::Stemmer::create(stem_algorithm(language)))
+            .filter_map(|filter| match filter {
+                TokenFilterSpec::Lowercase => Some(Filter::Lowercase),
+                TokenFilterSpec::AsciiFolding => Some(Filter::AsciiFolding),
+                TokenFilterSpec::Stop { words } => {
+                    Some(Filter::Stop(words.iter().cloned().collect()))
                 }
-                TokenFilterSpec::Length { max } => Filter::MaxLength(*max as usize),
+                TokenFilterSpec::Stem { language } => Some(Filter::Stem(
+                    rust_stemmers::Stemmer::create(stem_algorithm(language)),
+                )),
+                TokenFilterSpec::Length { max } => Some(Filter::MaxLength(*max as usize)),
                 TokenFilterSpec::EdgeNgram {
                     min_gram,
                     max_gram,
                     preserve_original,
-                } => Filter::EdgeNgram {
+                } => Some(Filter::EdgeNgram {
                     min_gram: *min_gram as usize,
                     max_gram: *max_gram as usize,
                     preserve_original: *preserve_original,
-                },
+                }),
+                // Query-time-only filter (#947): never expands during indexing;
+                // query analysis uses `analyze_query_slots` with live synonym sets.
+                TokenFilterSpec::Synonym { .. } => None,
             })
             .collect();
         let has_expanding = filters
@@ -177,6 +185,191 @@ impl Analyzer {
             .into_iter()
             .map(|(token, _)| token)
             .collect()
+    }
+
+    /// Analyze query text into [`SynonymSlot`]s, expanding any
+    /// `synonym:<set>` filters in `self.spec` against `synonyms` at their
+    /// declared position in the filter chain (#947).
+    ///
+    /// Chains without a synonym filter take the zero-overhead
+    /// [`Self::analyze_with_positions`] path.
+    pub fn analyze_query_slots(&self, text: &str, synonyms: &ResolvedSynonyms) -> Vec<SynonymSlot> {
+        let Some((pre_analyzer, post_analyzer, lookup)) =
+            compile_chain_synonyms(&self.spec, synonyms)
+        else {
+            return self
+                .analyze_with_positions(text)
+                .into_iter()
+                .map(|(term, pos)| SynonymSlot::single(term, pos))
+                .collect();
+        };
+        let base_tokens = pre_analyzer.analyze_with_positions(text);
+        lookup.expand_positioned(&base_tokens, |tok| post_analyzer.filter(tok))
+    }
+
+    /// Single-token synonym expansions whose synonym key starts with the
+    /// pre-analyzed form of `prefix_text` (for type-ahead prefix queries,
+    /// #947 + #945).
+    pub fn synonym_prefix_expansions(
+        &self,
+        prefix_text: &str,
+        synonyms: &ResolvedSynonyms,
+        max_terms: usize,
+    ) -> Vec<String> {
+        let Some((pre_analyzer, _post_analyzer, lookup)) =
+            compile_chain_synonyms(&self.spec, synonyms)
+        else {
+            return Vec::new();
+        };
+        let tokens = pre_analyzer.analyze(prefix_text);
+        let Some(last) = tokens.last() else {
+            return Vec::new();
+        };
+        lookup.prefix_expansions(last, max_terms)
+    }
+
+    /// Analyze a prefix query (`match_bool_prefix` or `match_phrase` with
+    /// `last_as_prefix: true`, #947 + #945): leading tokens (before the final
+    /// prefix token) expand through any `synonym:<set>` filter into
+    /// [`SynonymSlot`]s, while the final token returns both its post-filtered
+    /// prefix string/position and any single-token synonym expansions whose key
+    /// starts with the final pre-analyzed token.
+    pub fn analyze_prefix_query_with_synonyms(
+        &self,
+        text: &str,
+        synonyms: &ResolvedSynonyms,
+        max_prefix_synonyms: usize,
+    ) -> (Vec<SynonymSlot>, Option<(String, u32)>, Vec<String>) {
+        let Some((pre_analyzer, post_analyzer, lookup)) =
+            compile_chain_synonyms(&self.spec, synonyms)
+        else {
+            let mut positioned = self.analyze_with_positions(text);
+            let last = positioned.pop();
+            let leading = positioned
+                .into_iter()
+                .map(|(t, p)| SynonymSlot::single(t, p))
+                .collect();
+            return (leading, last, Vec::new());
+        };
+        let base_tokens = pre_analyzer.analyze_with_positions(text);
+        if base_tokens.is_empty() {
+            return (Vec::new(), None, Vec::new());
+        }
+        let split = base_tokens.len() - 1;
+        let leading_slots =
+            lookup.expand_positioned(&base_tokens[..split], |tok| post_analyzer.filter(tok));
+        let (last_raw, last_pos) = &base_tokens[split];
+        let last_term = post_analyzer
+            .filter(last_raw)
+            .unwrap_or_else(|| last_raw.clone());
+        let prefix_syns = lookup.prefix_expansions(last_raw, max_prefix_synonyms);
+        (leading_slots, Some((last_term, *last_pos)), prefix_syns)
+    }
+
+    /// Analyze a `fuzzy` query (#947) returning `(tokens, per_token_synonyms)`
+    /// where `per_token_synonyms[i]` contains `(expanded_term, edits)` pairs
+    /// from any `synonym:<set>` filter in `self.spec` (`edits == 0` for exact
+    /// synonym hits, `1..=max_edits` for fuzzy-matched synonym keys).
+    pub fn analyze_fuzzy_query_with_synonyms<F>(
+        &self,
+        text: &str,
+        synonyms: &ResolvedSynonyms,
+        params_for: F,
+        max_terms: usize,
+    ) -> (Vec<String>, Vec<Vec<(String, u8)>>)
+    where
+        F: Fn(&str) -> (u8, bool, usize),
+    {
+        let Some((pre_analyzer, post_analyzer, lookup)) =
+            compile_chain_synonyms(&self.spec, synonyms)
+        else {
+            return (self.analyze(text), Vec::new());
+        };
+        let pre_tokens = pre_analyzer.analyze(text);
+        let mut tokens = Vec::with_capacity(pre_tokens.len());
+        let mut syn_per_token = Vec::with_capacity(pre_tokens.len());
+        let mut any_syn = false;
+        for pre in pre_tokens {
+            let Some(post) = post_analyzer.filter(&pre) else {
+                continue;
+            };
+            let (max_edits, transpositions, prefix_length) = params_for(&pre);
+            let mut exps: Vec<(String, u8)> = lookup
+                .single_token_expansions(&pre)
+                .into_iter()
+                .map(|t| (t, 0u8))
+                .collect();
+            if max_edits > 0 && exps.len() < max_terms {
+                let remaining = max_terms.saturating_sub(exps.len());
+                for (term, edits) in lookup.fuzzy_key_expansions(
+                    &pre,
+                    max_edits,
+                    transpositions,
+                    prefix_length,
+                    remaining,
+                ) {
+                    if let Some(existing) = exps.iter_mut().find(|(t, _)| *t == term) {
+                        existing.1 = existing.1.min(edits);
+                    } else {
+                        exps.push((term, edits));
+                    }
+                }
+            }
+            if !exps.is_empty() {
+                any_syn = true;
+            }
+            tokens.push(post);
+            syn_per_token.push(exps);
+        }
+        if !any_syn {
+            syn_per_token.clear();
+        }
+        (tokens, syn_per_token)
+    }
+
+    /// Single-token synonym expansions for a `fuzzy` query token (#947):
+    /// returns `(expanded_term, edits)` pairs for exact synonym hits (0 edits)
+    /// and synonym keys within `max_edits` of the pre-analyzed query token.
+    pub fn synonym_fuzzy_expansions(
+        &self,
+        token_text: &str,
+        synonyms: &ResolvedSynonyms,
+        max_edits: u8,
+        transpositions: bool,
+        prefix_length: usize,
+        max_terms: usize,
+    ) -> Vec<(String, u8)> {
+        let Some((pre_analyzer, _post_analyzer, lookup)) =
+            compile_chain_synonyms(&self.spec, synonyms)
+        else {
+            return Vec::new();
+        };
+        let tokens = pre_analyzer.analyze(token_text);
+        let Some(first) = tokens.first() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, u8)> = lookup
+            .single_token_expansions(first)
+            .into_iter()
+            .map(|t| (t, 0u8))
+            .collect();
+        if max_edits > 0 && out.len() < max_terms {
+            let remaining = max_terms.saturating_sub(out.len());
+            for (term, edits) in lookup.fuzzy_key_expansions(
+                first,
+                max_edits,
+                transpositions,
+                prefix_length,
+                remaining,
+            ) {
+                if let Some(existing) = out.iter_mut().find(|(t, _)| *t == term) {
+                    existing.1 = existing.1.min(edits);
+                } else {
+                    out.push((term, edits));
+                }
+            }
+        }
+        out
     }
 
     fn filter(&self, token: &str) -> Option<String> {
@@ -312,6 +505,114 @@ impl Analyzer {
             }
         }
     }
+}
+
+/// Cache key for compiled query-time [`SynonymLookup`] tables: uniquely
+/// determined by the referenced sets' revisions and the surrounding pre/post
+/// analyzer chains.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CompiledSynonymKey {
+    revisions: Vec<(String, String)>,
+    pre_spec: AnalyzerSpec,
+    post_spec: AnalyzerSpec,
+}
+
+const MAX_COMPILED_SYNONYM_CACHE: usize = 512;
+
+fn compiled_synonym_cache() -> &'static Mutex<HashMap<CompiledSynonymKey, Arc<SynonymLookup>>> {
+    static CACHE: OnceLock<Mutex<HashMap<CompiledSynonymKey, Arc<SynonymLookup>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Resolve and cache the `(pre_analyzer, post_analyzer, lookup)` triple for an
+/// [`AnalyzerSpec`] containing one or more `synonym:<set>` filters. Returns
+/// `None` if `spec` references no synonym filter or none of its referenced
+/// sets are present in `synonyms`.
+fn compile_chain_synonyms(
+    spec: &AnalyzerSpec,
+    synonyms: &ResolvedSynonyms,
+) -> Option<(Analyzer, Analyzer, Arc<SynonymLookup>)> {
+    if synonyms.is_empty() {
+        return None;
+    }
+    let first_syn_idx = spec
+        .filters
+        .iter()
+        .position(|f| matches!(f, TokenFilterSpec::Synonym { .. }))?;
+    let mut active_sets = Vec::new();
+    let mut revisions = Vec::new();
+    for f in &spec.filters {
+        if let TokenFilterSpec::Synonym { set } = f {
+            if let Some(found) = synonyms.get(set) {
+                if found.rule_count > 0 {
+                    active_sets.push(found);
+                    revisions.push((set.clone(), found.revision.clone()));
+                }
+            }
+        }
+    }
+    if active_sets.is_empty() {
+        return None;
+    }
+    let pre_spec = AnalyzerSpec {
+        tokenizer: spec.tokenizer,
+        version: spec.version,
+        filters: spec.filters[..first_syn_idx]
+            .iter()
+            .filter(|f| {
+                !matches!(
+                    f,
+                    TokenFilterSpec::EdgeNgram { .. } | TokenFilterSpec::Synonym { .. }
+                )
+            })
+            .cloned()
+            .collect(),
+    };
+    let post_spec = AnalyzerSpec {
+        tokenizer: TokenizerKind::Keyword,
+        version: 0,
+        filters: spec.filters[first_syn_idx + 1..]
+            .iter()
+            .filter(|f| {
+                !matches!(
+                    f,
+                    TokenFilterSpec::EdgeNgram { .. } | TokenFilterSpec::Synonym { .. }
+                )
+            })
+            .cloned()
+            .collect(),
+    };
+    let pre_analyzer = Analyzer::new(&pre_spec);
+    let post_analyzer = Analyzer::new(&post_spec);
+    let key = CompiledSynonymKey {
+        revisions,
+        pre_spec,
+        post_spec,
+    };
+    if let Ok(cache) = compiled_synonym_cache().lock() {
+        if let Some(hit) = cache.get(&key) {
+            return Some((pre_analyzer, post_analyzer, Arc::clone(hit)));
+        }
+    }
+    let mut parsed_rules = Vec::new();
+    for set in active_sets {
+        if let Ok(rules) = kosha_core::synonyms::parse_solr_rules(&set.rules) {
+            parsed_rules.extend(rules);
+        }
+    }
+    let lookup = Arc::new(SynonymLookup::compile(
+        &parsed_rules,
+        |phrase| pre_analyzer.analyze(phrase),
+        |tok| post_analyzer.filter(tok),
+    ));
+    if let Ok(mut cache) = compiled_synonym_cache().lock() {
+        if cache.len() >= MAX_COMPILED_SYNONYM_CACHE {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&lookup));
+    }
+    Some((pre_analyzer, post_analyzer, lookup))
 }
 
 /// `asciifolding`: letters that don't decompose to ASCII get an explicit
@@ -1044,6 +1345,64 @@ mod edge_ngram_tests {
                 "the Café"
             ),
             vec![("ca".into(), 1), ("caf".into(), 1), ("cafe".into(), 1)]
+        );
+    }
+
+    #[test]
+    fn synonyms_apply_pre_and_post_filters_and_skip_index_time() {
+        let spec = AnalyzerSpec::resolve(
+            &[
+                "standard@2".into(),
+                "lowercase".into(),
+                "asciifolding".into(),
+                "synonym:dishes".into(),
+                "stem_english".into(),
+            ],
+            None,
+        )
+        .unwrap();
+        // Index-time form drops `synonym:dishes` completely.
+        let index_spec = spec.for_index();
+        assert!(!index_spec.has_query_only_filters());
+        assert_eq!(
+            Analyzer::new(&index_spec).analyze("Café running"),
+            vec!["cafe", "run"]
+        );
+
+        let mut resolved = ResolvedSynonyms::new();
+        resolved.insert(
+            "dishes".into(),
+            Arc::new(kosha_core::SynonymSet {
+                name: "dishes".into(),
+                rules: vec![
+                    "Café, Coffee Shop".into(),
+                    "running, jogging".into(),
+                    "kottu roti, koththu".into(),
+                ],
+                rule_count: 3,
+                revision: "sha256:test1".into(),
+                updated_at_ms: 0,
+            }),
+        );
+        let analyzer = Analyzer::new(&spec);
+        let slots = analyzer.analyze_query_slots("café jogging", &resolved);
+        assert_eq!(slots.len(), 2);
+        // "café" folds via asciifolding (pre) -> matches "Café, Coffee Shop" ->
+        // expands to Single("cafe") and Phrase(["coffe", "shop"]) after stem_english (post).
+        assert_eq!(
+            slots[0].alternatives,
+            vec![
+                kosha_core::SynonymAlt::Single("cafe".into()),
+                kosha_core::SynonymAlt::Phrase(vec!["coffe".into(), "shop".into()]),
+            ]
+        );
+        // "jogging" matches "running, jogging" (pre) -> stems both outputs to "jog", "run" (post).
+        assert_eq!(
+            slots[1].alternatives,
+            vec![
+                kosha_core::SynonymAlt::Single("jog".into()),
+                kosha_core::SynonymAlt::Single("run".into()),
+            ]
         );
     }
 }

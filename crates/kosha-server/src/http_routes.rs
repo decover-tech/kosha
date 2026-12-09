@@ -15,9 +15,9 @@ use super::{
     handle_search_post, handle_search_post_with_ns, handle_segment_gc, handle_stats, handle_whoami,
     http, is_create_namespace_route, is_list_namespaces_route, json_ok, legacy_route,
     namespace_deletion, opensearch_routes, operator_admin, org_admin, parse_method_and_path,
-    path_decode, routes, service_authorized, shard_forward, tenant_key_admin, tenant_namespace,
-    unindexed, url_decode, usage, usage_reconcile, valid_name_component, with_header, ApiError,
-    AppState, ErrorCode,
+    path_decode, routes, service_authorized, shard_forward, synonyms, tenant_key_admin,
+    tenant_namespace, unindexed, url_decode, usage, usage_reconcile, valid_name_component,
+    with_header, ApiError, AppState, ErrorCode,
 };
 
 /// Authorize before dispatch, including compatibility and internal routes.
@@ -504,6 +504,11 @@ pub(super) fn route_inner(
 
     // Namespace exports (#347); the download streams from `dispatch`.
     if let Some(response) = exports::route(request_line, body, tenant, state) {
+        return response;
+    }
+
+    // Tenant-scoped user-defined synonym sets (#947).
+    if let Some(response) = synonyms::route(request_line, body, tenant, state) {
         return response;
     }
 

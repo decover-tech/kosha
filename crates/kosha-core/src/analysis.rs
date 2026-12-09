@@ -170,6 +170,12 @@ pub enum TokenFilterSpec {
         #[serde(default, skip_serializing_if = "is_false")]
         preserve_original: bool,
     },
+    /// Expand query terms using a tenant-scoped synonym set, **at query time
+    /// only** (#947). Index-time analysis drops this filter
+    /// ([`AnalyzerSpec::for_index`]) so segment footers stay self-describing
+    /// and synonym updates apply to searches immediately without reindexing.
+    #[serde(rename = "synonym")]
+    Synonym { set: String },
 }
 
 /// A fully resolved analysis chain: everything needed to reproduce a
@@ -213,6 +219,44 @@ impl AnalyzerSpec {
         self.filters
             .iter()
             .any(|f| matches!(f, TokenFilterSpec::EdgeNgram { .. }))
+    }
+
+    /// Whether this chain contains any query-time-only filter (such as
+    /// `synonym:<set>`, #947) that must be omitted when indexing segments.
+    pub fn has_query_only_filters(&self) -> bool {
+        self.filters
+            .iter()
+            .any(|f| matches!(f, TokenFilterSpec::Synonym { .. }))
+    }
+
+    /// The index-time form of this chain: strips query-time-only filters
+    /// (`synonym:<set>`, #947) so segment footers stay self-describing and
+    /// readable by older binaries.
+    pub fn for_index(&self) -> Self {
+        if !self.has_query_only_filters() {
+            return self.clone();
+        }
+        Self {
+            tokenizer: self.tokenizer,
+            version: self.version,
+            filters: self
+                .filters
+                .iter()
+                .filter(|f| !matches!(f, TokenFilterSpec::Synonym { .. }))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Names of tenant synonym sets referenced by this chain, in order.
+    pub fn referenced_synonym_sets(&self) -> Vec<&str> {
+        self.filters
+            .iter()
+            .filter_map(|f| match f {
+                TokenFilterSpec::Synonym { set } => Some(set.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The query-time form of this chain: strips index-time-only filters
@@ -329,14 +373,19 @@ impl AnalyzerSpec {
                         None => match parse_edge_ngram_filter(other) {
                             Some(Ok(spec)) => spec,
                             Some(Err(err)) => return Err(err),
-                            None => {
-                                return Err(format!(
-                                    "unknown token filter {other:?}; expected lowercase, asciifolding, stop, stem, \
-                                     stem_<language>, stop_<language>, max_token_length:N or edge_ngram[:MIN:MAX[:preserve_original]] \
-                                     (languages: {}; no built-in stopword list for tamil)",
-                                    STEM_LANGUAGES.join(", ")
-                                ))
-                            }
+                            None => match parse_synonym_filter(other) {
+                                Some(Ok(spec)) => spec,
+                                Some(Err(err)) => return Err(err),
+                                None => {
+                                    return Err(format!(
+                                        "unknown token filter {other:?}; expected lowercase, asciifolding, stop, stem, \
+                                         stem_<language>, stop_<language>, max_token_length:N, \
+                                         edge_ngram[:MIN:MAX[:preserve_original]] or synonym:<set> \
+                                         (languages: {}; no built-in stopword list for tamil)",
+                                        STEM_LANGUAGES.join(", ")
+                                    ))
+                                }
+                            },
                         },
                     },
                 },
@@ -352,6 +401,18 @@ impl AnalyzerSpec {
             return Err("`stopwords` given without a `stop` filter in `analyzer`".into());
         }
         Ok(spec)
+    }
+}
+
+/// Parse `"synonym:<set_name>"` (#947). Returns `None` if `raw` does not
+/// start with `"synonym:"`.
+fn parse_synonym_filter(raw: &str) -> Option<Result<TokenFilterSpec, String>> {
+    let set = raw.strip_prefix("synonym:")?.trim();
+    match crate::synonyms::validate_synonym_set_name(set) {
+        Ok(()) => Some(Ok(TokenFilterSpec::Synonym {
+            set: set.to_string(),
+        })),
+        Err(err) => Some(Err(format!("{raw:?}: {err}"))),
     }
 }
 
@@ -617,6 +678,14 @@ pub struct NamespaceSchema {
     /// Stopword override for `default_analyzer`'s `stop` filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_stopwords: Option<Vec<String>>,
+    /// Optional query-time default analyzer overriding `default_analyzer` at
+    /// search time (#947). When empty, queries use each segment's recorded
+    /// chain (layered with any query-only filters such as `synonym:<set>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_search_analyzer: Vec<String>,
+    /// Stopword override for `default_search_analyzer`'s `stop` filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_search_stopwords: Option<Vec<String>>,
     /// Kosha extension: how `query_text` terms combine when a search names
     /// no `operator`. `None` keeps strict AND; `Some(Or)` makes the
     /// namespace match-any for natural-language questions (BM25 still
@@ -689,6 +758,14 @@ pub struct FieldSchema {
     /// field's `stop` filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopwords: Option<Vec<String>>,
+    /// Optional query-time analyzer overriding `analyzer` at search time
+    /// (#947). Applies immediately to searches across existing segments
+    /// without reindexing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_analyzer: Vec<String>,
+    /// Stopword override for `search_analyzer`'s `stop` filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_stopwords: Option<Vec<String>>,
     /// Kosha extension (#209): the server embeds text sent for this
     /// `Vector` field (and `knn.query_text` against it) with this model.
     /// Absent = the client supplies vectors, as always.
@@ -816,17 +893,50 @@ impl NamespaceSchema {
         if let Some(ref retention) = self.retention {
             retention.validate()?;
         }
-        let default =
+        let default_full =
             AnalyzerSpec::resolve(&self.default_analyzer, self.default_stopwords.as_deref())
                 .map_err(|e| format!("default_analyzer: {e}"))?;
+        let default = default_full.for_index();
+        let search_default = if !self.default_search_analyzer.is_empty()
+            || self.default_search_stopwords.is_some()
+        {
+            Some(
+                AnalyzerSpec::resolve(
+                    &self.default_search_analyzer,
+                    self.default_search_stopwords.as_deref(),
+                )
+                .map_err(|e| format!("default_search_analyzer: {e}"))?
+                .for_query(),
+            )
+        } else if default_full.has_query_only_filters() {
+            Some(default_full.for_query())
+        } else {
+            None
+        };
         let mut fields = BTreeMap::new();
+        let mut search_fields = BTreeMap::new();
         for (name, field) in &self.fields {
-            if field.analyzer.is_empty() && field.stopwords.is_none() {
-                continue;
+            let index_full = if !field.analyzer.is_empty() || field.stopwords.is_some() {
+                let spec = AnalyzerSpec::resolve(&field.analyzer, field.stopwords.as_deref())
+                    .map_err(|e| format!("field {name:?}: {e}"))?;
+                fields.insert(name.clone(), spec.for_index());
+                Some(spec)
+            } else {
+                None
+            };
+            if !field.search_analyzer.is_empty() || field.search_stopwords.is_some() {
+                let spec = AnalyzerSpec::resolve(
+                    &field.search_analyzer,
+                    field.search_stopwords.as_deref(),
+                )
+                .map_err(|e| format!("field {name:?} search_analyzer: {e}"))?
+                .for_query();
+                search_fields.insert(name.clone(), spec);
+            } else if let Some(spec) = index_full {
+                if spec.has_query_only_filters() {
+                    search_fields.insert(name.clone(), spec.for_query());
+                }
             }
-            let spec = AnalyzerSpec::resolve(&field.analyzer, field.stopwords.as_deref())
-                .map_err(|e| format!("field {name:?}: {e}"))?;
-            fields.insert(name.clone(), spec);
         }
         let embedding_models = self
             .embedded_fields()
@@ -841,19 +951,54 @@ impl NamespaceSchema {
         Ok(AnalysisConfig {
             default,
             fields,
+            search_default,
+            search_fields,
             embedding_models,
             unindexed,
         })
+    }
+
+    /// All distinct tenant synonym set names referenced anywhere in this
+    /// schema (`default_analyzer`, `default_search_analyzer`, and per-field
+    /// `analyzer` / `search_analyzer`).
+    pub fn referenced_synonym_sets(&self) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut scan = |names: &[String]| {
+            for raw in names {
+                if let Some(set) = raw.trim().strip_prefix("synonym:") {
+                    let set = set.trim();
+                    if !set.is_empty() {
+                        out.insert(set.to_string());
+                    }
+                }
+            }
+        };
+        scan(&self.default_analyzer);
+        scan(&self.default_search_analyzer);
+        for field in self.fields.values() {
+            scan(&field.analyzer);
+            scan(&field.search_analyzer);
+        }
+        out
     }
 }
 
 /// A namespace's resolved analysis settings, handed to the segment writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalysisConfig {
-    /// Chain for `Text` fields not in `fields`.
+    /// Index-time chain for `Text` fields not in `fields` (query-only filters
+    /// stripped so segment footers stay self-describing).
     pub default: AnalyzerSpec,
-    /// Per-field chains.
+    /// Per-field index-time chains.
     pub fields: BTreeMap<String, AnalyzerSpec>,
+    /// Optional query-time default chain override (from
+    /// `default_search_analyzer`, or `default_analyzer` when it includes a
+    /// query-only filter such as `synonym:<set>`).
+    pub search_default: Option<AnalyzerSpec>,
+    /// Optional per-field query-time chain overrides (from `search_analyzer`,
+    /// or `analyzer` when it includes a query-only filter such as
+    /// `synonym:<set>`).
+    pub search_fields: BTreeMap<String, AnalyzerSpec>,
     /// Vector fields the schema embeds server-side, with their model id
     /// (#209). The segment writer records the model in each such column's
     /// [`crate::VectorFieldMeta::embedding_model`].
@@ -883,6 +1028,8 @@ impl Default for AnalysisConfig {
         Self {
             default: AnalyzerSpec::legacy(),
             fields: BTreeMap::new(),
+            search_default: None,
+            search_fields: BTreeMap::new(),
             embedding_models: BTreeMap::new(),
             unindexed: Default::default(),
         }
@@ -896,9 +1043,23 @@ impl AnalysisConfig {
         !is_store_only_path(&self.unindexed, name)
     }
 
-    /// The chain for a `Text` field called `name`.
+    /// The index-time chain for a `Text` field called `name`.
     pub fn spec_for(&self, name: &str) -> &AnalyzerSpec {
         self.fields.get(name).unwrap_or(&self.default)
+    }
+
+    /// Whether this namespace configures any query-time override (`search_analyzer`,
+    /// `default_search_analyzer`, or a `synonym:<set>` filter).
+    pub fn has_search_overrides(&self) -> bool {
+        self.search_default.is_some() || !self.search_fields.is_empty()
+    }
+
+    /// The query-time override for `field`, if the schema configures one
+    /// (`search_fields[field]` else `search_default`).
+    pub fn search_spec_for(&self, field: &str) -> Option<&AnalyzerSpec> {
+        self.search_fields
+            .get(field)
+            .or(self.search_default.as_ref())
     }
 }
 

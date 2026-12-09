@@ -211,6 +211,21 @@
         ],
         "type": "object"
       },
+      "KoshaServicePutSynonymSetBody": {
+        "properties": {
+          "rules": {
+            "description": "Solr-format synonym rules: equivalent groups (`\"a, b, c\"`) or explicit\none-way mappings (`\"a, b => c\"`), supporting multi-word phrases (up to 6\ntokens per phrase, up to 5,000 rules per set).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rules"
+        ],
+        "type": "object"
+      },
       "KoshaServiceReadDocumentBody": {
         "properties": {
           "bytes": {
@@ -792,6 +807,17 @@
         },
         "type": "object"
       },
+      "v1DeleteSynonymSetResponse": {
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "v1DeletionRecord": {
         "description": "One hard delete of a namespace or a tenant, as the control store keeps it\n(kosha.deletion_records). Holds identifiers and counters only.",
         "properties": {
@@ -1043,7 +1069,7 @@
       "v1FieldSchema": {
         "properties": {
           "analyzer": {
-            "description": "Analyzer, then token filters. Analyzers: \"standard\" (legacy tokenizer),\n\"standard@2\" (Unicode UAX #29), \"keyword\", \"lowercase\", \"whitespace\",\n\"path_hierarchy\", \"cjk\", or a language analyzer.\nFilters: \"lowercase\", \"asciifolding\", \"stop\", \"stem\", \"stop_<lang>\",\n\"stem_<lang>\", \"max_token_length:N\", \"edge_ngram[:MIN:MAX[:preserve_original]]\"\n(index-time only, #945). Empty = \"standard\".",
+            "description": "Analyzer, then token filters. Analyzers: \"standard\" (legacy tokenizer),\n\"standard@2\" (Unicode UAX #29), \"keyword\", \"lowercase\", \"whitespace\",\n\"path_hierarchy\", \"cjk\", or a language analyzer.\nFilters: \"lowercase\", \"asciifolding\", \"stop\", \"stem\", \"stop_<lang>\",\n\"stem_<lang>\", \"max_token_length:N\", \"edge_ngram[:MIN:MAX[:preserve_original]]\"\n(index-time only, #945), \"synonym:<set>\" (query-time only, #947).\nEmpty = \"standard\".",
             "items": {
               "type": "string"
             },
@@ -1060,6 +1086,20 @@
           "indexed": {
             "description": "Whether the field is indexed (#727). `false` makes it store-only: its\nvalue is stored and returned but cannot be searched, filtered or\nsorted on. Omitted = true.",
             "type": "boolean"
+          },
+          "search_analyzer": {
+            "description": "Optional query-time analyzer override (issue #947). Applies immediately\nwithout reindexing existing segments (commonly used with `\"synonym:<set>\"`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "search_stopwords": {
+            "description": "Stopword list for `search_analyzer`'s \"stop\" filter.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "stopwords": {
             "description": "Stopword list for this field's \"stop\" filter (built-in English list if\nempty).",
@@ -1259,6 +1299,31 @@
             "type": "integer"
           },
           "version": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "v1GetSynonymSetResponse": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "rule_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rules": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "updated_at_ms": {
             "format": "int64",
             "type": "integer"
           }
@@ -1470,6 +1535,24 @@
           "namespaces": {
             "items": {
               "$ref": "#/components/schemas/v1ListedNamespace"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "v1ListSynonymSetsResponse": {
+        "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_after": {
+            "description": "Cursor for the next page, omitted when `has_more` is false.",
+            "type": "string"
+          },
+          "synonyms": {
+            "items": {
+              "$ref": "#/components/schemas/v1SynonymSetSummary"
             },
             "type": "array"
           }
@@ -1722,6 +1805,20 @@
             ],
             "type": "string"
           },
+          "default_search_analyzer": {
+            "description": "Query-time default analyzer override for Text fields not declaring a\ncustom analyzer (issue #947). Applies immediately without reindexing.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default_search_stopwords": {
+            "description": "Stopword list for `default_search_analyzer`'s \"stop\" filter.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "default_stopwords": {
             "description": "Stopword list for `default_analyzer`'s \"stop\" filter (built-in English\nlist if empty).",
             "items": {
@@ -1789,6 +1886,25 @@
             "type": "string"
           },
           "shards": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "v1PutSynonymSetResponse": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "rule_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "updated_at_ms": {
             "format": "int64",
             "type": "integer"
           }
@@ -2335,6 +2451,25 @@
         },
         "type": "object"
       },
+      "v1SynonymSetSummary": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "rule_count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "v1UpdateDocumentsResponse": {
         "properties": {
           "created": {
@@ -2534,7 +2669,7 @@
   "info": {
     "description": "The public Kosha HTTP/JSON API. The OpenAPI document is the wire contract; proto3 canonical JSON is not (see docs/api/versioning.md). Every request carries a tenant API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`), and every namespace in a path is relative to that key's tenant.",
     "title": "Kosha API",
-    "version": "1.12.0"
+    "version": "1.13.0"
   },
   "openapi": "3.0.3",
   "paths": {
@@ -11605,6 +11740,935 @@
           "write_conflict"
         ],
         "x-stability-level": "stable"
+      }
+    },
+    "/v1/synonyms": {
+      "get": {
+        "operationId": "KoshaService_ListSynonymSets",
+        "parameters": [
+          {
+            "description": "Page size (default 100, max 1000).",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Cursor: list sets lexicographically after this set name (`next_after` of\nthe previous page).",
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional set-name prefix filter.",
+            "in": "query",
+            "name": "prefix",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ListSynonymSetsResponse"
+                }
+              }
+            },
+            "description": "A successful response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "invalid_argument, invalid_query"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unauthenticated"
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payment_required (billing refuses the operation for the account's standing)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "permission_denied and quota codes"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_found, namespace_not_found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "method_not_allowed; the `Allow` header lists the methods the path takes"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying; sent with write_conflict only.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payload_too_large"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "overloaded and tenant rate limits; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "internal"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "upstream_error: a provider the server called failed; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unavailable; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "List the caller tenant's synonym sets with cursor pagination and optional\nprefix filtering (issue #947).",
+        "tags": [
+          "KoshaService"
+        ],
+        "x-kosha-error-codes": [
+          "internal",
+          "invalid_argument",
+          "method_not_allowed",
+          "overloaded",
+          "permission_denied",
+          "request_timeout",
+          "tenant_concurrency_exceeded",
+          "tenant_qps_exceeded",
+          "tenant_queue_full",
+          "unauthenticated",
+          "unavailable"
+        ],
+        "x-stability-level": "beta"
+      }
+    },
+    "/v1/synonyms/{name}": {
+      "delete": {
+        "operationId": "KoshaService_DeleteSynonymSet",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1DeleteSynonymSetResponse"
+                }
+              }
+            },
+            "description": "A successful response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "invalid_argument, invalid_query"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unauthenticated"
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payment_required (billing refuses the operation for the account's standing)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "permission_denied and quota codes"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_found, namespace_not_found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "method_not_allowed; the `Allow` header lists the methods the path takes"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "conflict (synonym set still referenced by a namespace schema), already_exists, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying; sent with write_conflict only.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payload_too_large"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "overloaded and tenant rate limits; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "internal"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "upstream_error: a provider the server called failed; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unavailable; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Delete a synonym set (issue #947). Returns 409 Conflict when any namespace\nschema in the tenant still references the set.",
+        "tags": [
+          "KoshaService"
+        ],
+        "x-kosha-error-codes": [
+          "conflict",
+          "internal",
+          "invalid_argument",
+          "method_not_allowed",
+          "not_found",
+          "overloaded",
+          "permission_denied",
+          "request_timeout",
+          "tenant_concurrency_exceeded",
+          "tenant_qps_exceeded",
+          "tenant_queue_full",
+          "unauthenticated",
+          "unavailable"
+        ],
+        "x-stability-level": "beta"
+      },
+      "get": {
+        "operationId": "KoshaService_GetSynonymSet",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1GetSynonymSetResponse"
+                }
+              }
+            },
+            "description": "A successful response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "invalid_argument, invalid_query"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unauthenticated"
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payment_required (billing refuses the operation for the account's standing)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "permission_denied and quota codes"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_found, namespace_not_found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "method_not_allowed; the `Allow` header lists the methods the path takes"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying; sent with write_conflict only.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payload_too_large"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "overloaded and tenant rate limits; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "internal"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "upstream_error: a provider the server called failed; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unavailable; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Fetch one synonym set's rules and metadata (issue #947).",
+        "tags": [
+          "KoshaService"
+        ],
+        "x-kosha-error-codes": [
+          "internal",
+          "invalid_argument",
+          "method_not_allowed",
+          "not_found",
+          "overloaded",
+          "permission_denied",
+          "request_timeout",
+          "tenant_concurrency_exceeded",
+          "tenant_qps_exceeded",
+          "tenant_queue_full",
+          "unauthenticated",
+          "unavailable"
+        ],
+        "x-stability-level": "beta"
+      },
+      "put": {
+        "operationId": "KoshaService_PutSynonymSet",
+        "parameters": [
+          {
+            "description": "Synonym set name (1..=120 ASCII `[A-Za-z0-9._-]`, not starting with `.`).",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KoshaServicePutSynonymSetBody"
+              }
+            }
+          },
+          "required": true,
+          "x-originalParamName": "body"
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1PutSynonymSetResponse"
+                }
+              }
+            },
+            "description": "A successful response."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "invalid_argument, invalid_query"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unauthenticated"
+          },
+          "402": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payment_required (billing refuses the operation for the account's standing)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "permission_denied and quota codes"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_found, namespace_not_found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "method_not_allowed; the `Allow` header lists the methods the path takes"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "request_timeout: the request body did not arrive in time; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "already_exists, conflict, write_conflict; write_conflict is retryable after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying; sent with write_conflict only.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "payload_too_large"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "overloaded and tenant rate limits; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "internal"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "not_implemented: this server was built or configured without the feature (an embedding provider, s3, postgres); not retryable"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "upstream_error: a provider the server called failed; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/v1ErrorResponse"
+                }
+              }
+            },
+            "description": "unavailable; retry after `Retry-After` seconds",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Create or replace a tenant-scoped Solr-format synonym set (issue #947).\nChanges apply immediately on the writer pod and within the manifest refresh\nwindow on query pods without reindexing.",
+        "tags": [
+          "KoshaService"
+        ],
+        "x-kosha-error-codes": [
+          "internal",
+          "invalid_argument",
+          "method_not_allowed",
+          "overloaded",
+          "payload_too_large",
+          "permission_denied",
+          "request_timeout",
+          "tenant_concurrency_exceeded",
+          "tenant_qps_exceeded",
+          "tenant_queue_full",
+          "unauthenticated",
+          "unavailable"
+        ],
+        "x-stability-level": "beta"
       }
     },
     "/v1/usage": {

@@ -307,6 +307,8 @@ const MIGRATIONS: &[Migration] = &[
     migration!("015_ingest_placement.sql", "migration 015 failed"),
     // Tenant-scoped namespace aliases (#707).
     migration!("016_namespace_aliases.sql", "migration 016 failed"),
+    // Tenant-scoped synonym sets (#947).
+    migration!("017_synonym_sets.sql", "migration 017 failed"),
 ];
 
 /// The migrator's own bookkeeping: one row per embedded migration file
@@ -1676,6 +1678,212 @@ impl ControlStore for PgStore {
                 .await
                 .map_err(control_plane_error)?;
             Ok(())
+        })
+    }
+
+    fn put_synonym_set(
+        &mut self,
+        tenant: &str,
+        name: &str,
+        rules: Vec<String>,
+    ) -> Result<kosha_core::SynonymSet, KoshaError> {
+        kosha_core::synonyms::validate_synonym_set_name(name).map_err(KoshaError::InvalidQuery)?;
+        let (normalized, rule_count) = kosha_core::synonyms::validate_and_normalize_rules(&rules)
+            .map_err(KoshaError::InvalidQuery)?;
+        let rules_json = serde_json::to_string(&normalized)
+            .map_err(|e| KoshaError::ControlPlane(format!("serialize synonym rules: {e}")))?;
+        let revision = kosha_core::synonyms::synonym_set_revision(&normalized);
+        let updated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        self.pg.rt.block_on(async {
+            let mut tx = self.pg.pool.begin().await.map_err(control_plane_error)?;
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM kosha.synonym_sets WHERE tenant = $1 AND name = $2)",
+            )
+            .bind(tenant)
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(control_plane_error)?;
+            if !exists {
+                let count: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM kosha.synonym_sets WHERE tenant = $1")
+                        .bind(tenant)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(control_plane_error)?;
+                if count as usize >= kosha_core::MAX_SYNONYM_SETS_PER_TENANT {
+                    return Err(KoshaError::InvalidQuery(format!(
+                        "tenant has reached the maximum of {} synonym sets",
+                        kosha_core::MAX_SYNONYM_SETS_PER_TENANT
+                    )));
+                }
+            }
+            sqlx::query(
+                "INSERT INTO kosha.synonym_sets (tenant, name, rules_json, rule_count, revision, updated_at_ms) \
+                 VALUES ($1, $2, $3, $4, $5, $6) \
+                 ON CONFLICT (tenant, name) DO UPDATE SET \
+                     rules_json = EXCLUDED.rules_json, \
+                     rule_count = EXCLUDED.rule_count, \
+                     revision = EXCLUDED.revision, \
+                     updated_at_ms = EXCLUDED.updated_at_ms",
+            )
+            .bind(tenant)
+            .bind(name)
+            .bind(&rules_json)
+            .bind(rule_count as i32)
+            .bind(&revision)
+            .bind(updated_at_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(control_plane_error)?;
+            tx.commit().await.map_err(control_plane_error)?;
+            Ok(kosha_core::SynonymSet {
+                name: name.to_string(),
+                rules: normalized,
+                rule_count,
+                revision,
+                updated_at_ms,
+            })
+        })
+    }
+
+    fn get_synonym_set(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> Result<Option<kosha_core::SynonymSet>, KoshaError> {
+        self.pg.rt.block_on(async {
+            let row: Option<(String, String, i32, String, i64)> = sqlx::query_as(
+                "SELECT name, rules_json, rule_count, revision, updated_at_ms \
+                 FROM kosha.synonym_sets WHERE tenant = $1 AND name = $2",
+            )
+            .bind(tenant)
+            .bind(name)
+            .fetch_optional(&self.pg.pool)
+            .await
+            .map_err(control_plane_error)?;
+            match row {
+                Some((name, rules_json, rule_count, revision, updated_at_ms)) => {
+                    let rules: Vec<String> = serde_json::from_str(&rules_json).map_err(|e| {
+                        KoshaError::ControlPlane(format!("corrupt synonym rules for {name:?}: {e}"))
+                    })?;
+                    Ok(Some(kosha_core::SynonymSet {
+                        name,
+                        rules,
+                        rule_count: rule_count.max(0) as usize,
+                        revision,
+                        updated_at_ms,
+                    }))
+                }
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn get_synonym_sets(
+        &self,
+        tenant: &str,
+        names: &[String],
+    ) -> Result<std::collections::BTreeMap<String, kosha_core::SynonymSet>, KoshaError> {
+        if names.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        self.pg.rt.block_on(async {
+            let rows: Vec<(String, String, i32, String, i64)> = sqlx::query_as(
+                "SELECT name, rules_json, rule_count, revision, updated_at_ms \
+                 FROM kosha.synonym_sets WHERE tenant = $1 AND name = ANY($2)",
+            )
+            .bind(tenant)
+            .bind(names)
+            .fetch_all(&self.pg.pool)
+            .await
+            .map_err(control_plane_error)?;
+            let mut out = std::collections::BTreeMap::new();
+            for (name, rules_json, rule_count, revision, updated_at_ms) in rows {
+                let rules: Vec<String> = serde_json::from_str(&rules_json).map_err(|e| {
+                    KoshaError::ControlPlane(format!("corrupt synonym rules for {name:?}: {e}"))
+                })?;
+                out.insert(
+                    name.clone(),
+                    kosha_core::SynonymSet {
+                        name,
+                        rules,
+                        rule_count: rule_count.max(0) as usize,
+                        revision,
+                        updated_at_ms,
+                    },
+                );
+            }
+            Ok(out)
+        })
+    }
+
+    fn list_synonym_sets(
+        &self,
+        tenant: &str,
+        prefix: Option<&str>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<kosha_core::SynonymSetSummary>, bool), KoshaError> {
+        let cap = limit.clamp(1, kosha_core::MAX_SYNONYM_LIST_LIMIT);
+        let fetch_limit = (cap + 1) as i64;
+        self.pg.rt.block_on(async {
+            let rows: Vec<(String, i32, String, i64)> = sqlx::query_as(
+                "SELECT name, rule_count, revision, updated_at_ms \
+                 FROM kosha.synonym_sets \
+                 WHERE tenant = $1 \
+                   AND ($2::text IS NULL OR starts_with(name, $2)) \
+                   AND ($3::text IS NULL OR name > $3) \
+                 ORDER BY name ASC \
+                 LIMIT $4",
+            )
+            .bind(tenant)
+            .bind(prefix)
+            .bind(after)
+            .bind(fetch_limit)
+            .fetch_all(&self.pg.pool)
+            .await
+            .map_err(control_plane_error)?;
+            let has_more = rows.len() > cap;
+            let page = rows
+                .into_iter()
+                .take(cap)
+                .map(
+                    |(name, rule_count, revision, updated_at_ms)| kosha_core::SynonymSetSummary {
+                        name,
+                        rule_count: rule_count.max(0) as usize,
+                        revision,
+                        updated_at_ms,
+                    },
+                )
+                .collect();
+            Ok((page, has_more))
+        })
+    }
+
+    fn delete_synonym_set(&mut self, tenant: &str, name: &str) -> Result<bool, KoshaError> {
+        self.pg.rt.block_on(async {
+            let res = sqlx::query("DELETE FROM kosha.synonym_sets WHERE tenant = $1 AND name = $2")
+                .bind(tenant)
+                .bind(name)
+                .execute(&self.pg.pool)
+                .await
+                .map_err(control_plane_error)?;
+            Ok(res.rows_affected() > 0)
+        })
+    }
+
+    fn delete_tenant_synonym_sets(&mut self, tenant: &str) -> Result<u64, KoshaError> {
+        self.pg.rt.block_on(async {
+            let res = sqlx::query("DELETE FROM kosha.synonym_sets WHERE tenant = $1")
+                .bind(tenant)
+                .execute(&self.pg.pool)
+                .await
+                .map_err(control_plane_error)?;
+            Ok(res.rows_affected())
         })
     }
 }

@@ -7,6 +7,24 @@ independent of the server's crate version; see `docs/api/versioning.md`.
 
 Sections: Added, Changed, Deprecated, Removed.
 
+## [1.13.0]
+
+### Added
+
+- Tenant-scoped user-defined synonym sets (#947): `PUT /v1/synonyms/{name}`,
+  `GET /v1/synonyms` (paginated with `limit`, `after`, `prefix`),
+  `GET /v1/synonyms/{name}`, and `DELETE /v1/synonyms/{name}` (`409 Conflict`
+  when still referenced by any namespace schema). Supports Solr equivalence
+  (`a, b, c`) and explicit one-way (`a => b`) rules, including multi-word
+  phrases (up to 6 tokens), expanded at query time with Lucene-style blended
+  DF scoring.
+- Query-time `"synonym:<set>"` token filter in `FieldSchema.analyzer` and
+  `NamespaceSchema.default_analyzer`, plus optional query-time overrides
+  `FieldSchema.search_analyzer`, `FieldSchema.search_stopwords`,
+  `NamespaceSchema.default_search_analyzer`, and
+  `NamespaceSchema.default_search_stopwords` (#947). Changes take effect online
+  without reindexing existing segments.
+
 ## [1.12.0]
 
 ### Added

@@ -3617,8 +3617,22 @@ class IndexOps:
     _TOKENIZERS = ("standard", "whitespace", "keyword", "path_hierarchy")
     _STEMMER_LANGUAGES = ("english", "porter", "light_english", "minimal_english")
 
+    @staticmethod
+    def _inline_synonym_set_name(index: str, filt: str) -> str:
+        def _clean(s: str) -> str:
+            return "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in s)
+
+        return f"_es_{_clean(index)}_{_clean(filt)}"[:120]
+
     @classmethod
-    def _analyzer_chain(cls, name: str, analysis: Any) -> dict:
+    def _analyzer_chain(
+        cls,
+        name: str,
+        analysis: Any,
+        *,
+        index_name: str = "default",
+        inline_synonyms: dict[str, list[str]] | None = None,
+    ) -> dict:
         """A mapping's ``analyzer`` name as a ``FieldSchema`` ``analyzer``
         chain (and ``stopwords``), resolving ``settings.analysis`` custom
         analyzers. A name that is neither is passed through for the server
@@ -3717,6 +3731,41 @@ class IndexOps:
                     )
                 encoded = f"edge_ngram:{min_g}:{max_g}:preserve_original" if po else f"edge_ngram:{min_g}:{max_g}"
                 chain.append(encoded)
+            elif kind in ("synonym", "synonym_graph"):
+                if not isinstance(spec, dict):
+                    raise KoshaClient._unsupported(
+                        f"token filter {f!r}: synonym filter requires 'synonyms' or 'synonyms_set'"
+                    )
+                extra = set(spec) - {
+                    "type",
+                    "synonyms",
+                    "synonyms_set",
+                    "lenient",
+                    "updateable",
+                    "expand",
+                }
+                if extra:
+                    raise KoshaClient._unsupported(
+                        f"token filter {f!r} option(s) {sorted(extra)}"
+                    )
+                if spec.get("expand") is False:
+                    raise KoshaClient._unsupported(
+                        f"token filter {f!r} option expand=false (use explicit 'a, b => a' rules)"
+                    )
+                set_ref = spec.get("synonyms_set")
+                raw_rules = spec.get("synonyms")
+                if isinstance(set_ref, str) and set_ref:
+                    chain.append(f"synonym:{set_ref}")
+                elif isinstance(raw_rules, list):
+                    rules = [str(r) for r in raw_rules]
+                    set_name = cls._inline_synonym_set_name(index_name, f)
+                    if inline_synonyms is not None:
+                        inline_synonyms[set_name] = rules
+                    chain.append(f"synonym:{set_name}")
+                else:
+                    raise KoshaClient._unsupported(
+                        f"token filter {f!r}: synonym filter requires 'synonyms' or 'synonyms_set'"
+                    )
             else:
                 raise KoshaClient._unsupported(f"token filter {f!r}")
         if trailing_edge_ngram is not None:
@@ -3724,72 +3773,126 @@ class IndexOps:
         return {"analyzer": chain, **out}
 
     @classmethod
-    def _schema_from_mappings(cls, mappings: Any, settings: Any = None) -> dict | None:
+    def _schema_from_mappings(
+        cls,
+        mappings: Any,
+        settings: Any = None,
+        *,
+        index_name: str = "default",
+        inline_synonyms: dict[str, list[str]] | None = None,
+    ) -> dict | None:
         """``NamespaceSchema`` for the plain fields of an ES ``mappings``.
 
         Each top-level property with a type Kosha has (see
         ``_FIELD_TYPES_FROM_ES``) becomes a ``FieldSchema``: ``index: false``
-        maps to ``indexed: false``, a text field's ``analyzer`` becomes its
-        chain (see ``_analyzer_chain``). A ``keyword`` multi-field
-        (``fields: {keyword: {type: keyword}}``) is declared as
-        ``name.keyword``: searches read it from its parent's exact values.
-        An ``object`` or ``nested`` property becomes a keyword field holding
-        the JSON of its values (``get_mapping`` then reports ``keyword``).
-        Other multi-fields and unknown types are skipped. ``None`` when
-        nothing translates.
+        maps to ``indexed: false``, a text field's ``analyzer`` and
+        ``search_analyzer`` become its chains (see ``_analyzer_chain``). A
+        ``keyword`` multi-field (``fields: {keyword: {type: keyword}}``) is
+        declared as ``name.keyword``: searches read it from its parent's exact
+        values. An ``object`` or ``nested`` property becomes a keyword field
+        holding the JSON of its values (``get_mapping`` then reports
+        ``keyword``). Other multi-fields and unknown types are skipped.
+        ``None`` when nothing translates.
         """
         settings = settings if isinstance(settings, dict) else {}
         analysis = settings.get("analysis") or (settings.get("index") or {}).get("analysis")
-        if not isinstance(mappings, dict):
-            return None
-        properties = mappings.get("properties")
-        if not isinstance(properties, dict):
-            return None
+        analyzers = analysis.get("analyzer") if isinstance(analysis, dict) else None
+        analyzers = analyzers if isinstance(analyzers, dict) else {}
+        properties = mappings.get("properties") if isinstance(mappings, dict) else None
         fields: dict[str, dict] = {}
-        for name, spec in properties.items():
-            if not isinstance(spec, dict):
-                continue
-            es_type = spec.get("type", "object" if "properties" in spec else "")
-            if es_type in ("nested", "object"):
-                # Object values are stored as their JSON text in a keyword
-                # field, which `nested` queries and aggregations walk
-                # element by element (#717).
-                fields[name] = {"type": "FIELD_TYPE_KEYWORD", "indexed": True, "stored": True}
-                continue
-            field_type = cls._FIELD_TYPES_FROM_ES.get(str(spec.get("type", "")))
-            if field_type is None:
-                logger.info(
-                    "IndexOps.create: mapping for %r (type %r) has no Kosha "
-                    "equivalent; left out of the schema",
-                    name,
-                    spec.get("type", "object"),
-                )
-                continue
-            field = {
-                "type": field_type,
-                "indexed": spec.get("index", True) is not False,
-                "stored": True,
-            }
-            analyzer = spec.get("analyzer")
-            if field_type == "FIELD_TYPE_TEXT" and isinstance(analyzer, str):
-                field.update(cls._analyzer_chain(analyzer, analysis))
-            fields[name] = field
-            subs = spec.get("fields")
-            for sub, sub_spec in (subs if isinstance(subs, dict) else {}).items():
-                if isinstance(sub_spec, dict) and sub_spec.get("type") == "keyword":
-                    fields[f"{name}.{sub}"] = {
-                        "type": "FIELD_TYPE_KEYWORD",
-                        "indexed": True,
-                        "stored": True,
-                    }
-                else:
+        if isinstance(properties, dict):
+            for name, spec in properties.items():
+                if not isinstance(spec, dict):
+                    continue
+                es_type = spec.get("type", "object" if "properties" in spec else "")
+                if es_type in ("nested", "object"):
+                    # Object values are stored as their JSON text in a keyword
+                    # field, which `nested` queries and aggregations walk
+                    # element by element (#717).
+                    fields[name] = {"type": "FIELD_TYPE_KEYWORD", "indexed": True, "stored": True}
+                    continue
+                field_type = cls._FIELD_TYPES_FROM_ES.get(str(spec.get("type", "")))
+                if field_type is None:
                     logger.info(
-                        "IndexOps.create: multi-field %r of %r has no Kosha "
+                        "IndexOps.create: mapping for %r (type %r) has no Kosha "
                         "equivalent; left out of the schema",
-                        sub,
                         name,
+                        spec.get("type", "object"),
                     )
-        return {"fields": fields} if fields else None
+                    continue
+                field = {
+                    "type": field_type,
+                    "indexed": spec.get("index", True) is not False,
+                    "stored": True,
+                }
+                analyzer = spec.get("analyzer")
+                if analyzer is None and "default" in analyzers:
+                    analyzer = "default"
+                if field_type == "FIELD_TYPE_TEXT" and isinstance(analyzer, str):
+                    field.update(
+                        cls._analyzer_chain(
+                            analyzer,
+                            analysis,
+                            index_name=index_name,
+                            inline_synonyms=inline_synonyms,
+                        )
+                    )
+                search_analyzer = spec.get("search_analyzer")
+                if field_type == "FIELD_TYPE_TEXT" and isinstance(search_analyzer, str):
+                    resolved_sa = cls._analyzer_chain(
+                        search_analyzer,
+                        analysis,
+                        index_name=index_name,
+                        inline_synonyms=inline_synonyms,
+                    )
+                    if "analyzer" in resolved_sa:
+                        field["search_analyzer"] = resolved_sa["analyzer"]
+                    if "stopwords" in resolved_sa:
+                        field["search_stopwords"] = resolved_sa["stopwords"]
+                fields[name] = field
+                subs = spec.get("fields")
+                for sub, sub_spec in (subs if isinstance(subs, dict) else {}).items():
+                    if isinstance(sub_spec, dict) and sub_spec.get("type") == "keyword":
+                        fields[f"{name}.{sub}"] = {
+                            "type": "FIELD_TYPE_KEYWORD",
+                            "indexed": True,
+                            "stored": True,
+                        }
+                    else:
+                        logger.info(
+                            "IndexOps.create: multi-field %r of %r has no Kosha "
+                            "equivalent; left out of the schema",
+                            sub,
+                            name,
+                        )
+        out: dict[str, Any] = {}
+        if fields:
+            out["fields"] = fields
+        if "default_search" in analyzers:
+            resolved_ds = cls._analyzer_chain(
+                "default_search",
+                analysis,
+                index_name=index_name,
+                inline_synonyms=inline_synonyms,
+            )
+            out.setdefault("fields", fields)
+            if "analyzer" in resolved_ds:
+                out["default_search_analyzer"] = resolved_ds["analyzer"]
+            if "stopwords" in resolved_ds:
+                out["default_search_stopwords"] = resolved_ds["stopwords"]
+        if not fields and "default" in analyzers:
+            resolved_d = cls._analyzer_chain(
+                "default",
+                analysis,
+                index_name=index_name,
+                inline_synonyms=inline_synonyms,
+            )
+            out.setdefault("fields", fields)
+            if "analyzer" in resolved_d:
+                out["default_analyzer"] = resolved_d["analyzer"]
+            if "stopwords" in resolved_d:
+                out["default_stopwords"] = resolved_d["stopwords"]
+        return out or None
 
     @classmethod
     def _mapping_rules(cls, schema: Any) -> dict:
@@ -3870,10 +3973,18 @@ class IndexOps:
         """
         ns = self._client._resolve_ns(index)
         request: dict[str, Any] = {"namespace": ns}
+        inline_synonyms: dict[str, list[str]] = {}
         schema = self._schema_from_mappings(
-            (body or {}).get("mappings"), (body or {}).get("settings")
+            (body or {}).get("mappings"),
+            (body or {}).get("settings"),
+            index_name=ns,
+            inline_synonyms=inline_synonyms,
         )
         self._client.__dict__.get("_mapping_cache", {}).pop(ns, None)
+        if inline_synonyms:
+            for set_name, rules in inline_synonyms.items():
+                encoded = urllib.parse.quote(set_name, safe="")
+                self._client._transport.request("PUT", f"v1/synonyms/{encoded}", {"rules": rules})
         if schema is not None:
             request["schema"] = schema
         if (body or {}).get("settings"):

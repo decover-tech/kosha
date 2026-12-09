@@ -197,9 +197,16 @@ pub(crate) fn search_multi(
         };
         let manifest = &view.search;
         let tombstones = Some(&manifest.tombstones);
+        let resolved_synonyms = crate::synonyms::resolve_for_schema(
+            state,
+            &ns,
+            manifest.schema.as_ref(),
+            consistency == crate::unindexed::Consistency::Strong,
+        )
+        .unwrap_or_default();
         let (partial_result, partial_aggs) = state
             .searcher
-            .search_partial(&ns, manifest, &sub_query, tombstones)
+            .search_partial_with_synonyms(&ns, manifest, &sub_query, tombstones, &resolved_synonyms)
             .map_err(|e| bad_request(e.to_string()))?;
         searched_count += 1;
         total_hits = total_hits.saturating_add(partial_result.total_hits);

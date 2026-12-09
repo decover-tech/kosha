@@ -14,6 +14,7 @@ use crate::opensearch_routes::{native, OsError};
 use crate::AppState;
 
 type Done = Result<(u16, Value), OsError>;
+type InlineSynonymSets = BTreeMap<String, Vec<String>>;
 
 const BUILTIN_ANALYZERS: [(&str, &[&str]); 4] = [
     ("standard", &["standard"]),
@@ -79,9 +80,37 @@ fn es_type(field: &Map<String, Value>) -> Option<&'static str> {
     }
 }
 
+/// Sanitize an OpenSearch `(index, filter)` pair into a valid tenant synonym
+/// set name `_es_{index}_{filter}` (<= 120 ASCII `[A-Za-z0-9._-]`, #947).
+fn inline_synonym_set_name(index: &str, filter: &str) -> String {
+    let sanitize = |s: &str| -> String {
+        s.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                    b as char
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    let mut name = format!("_es_{}_{}", sanitize(index), sanitize(filter));
+    if name.len() > kosha_core::MAX_SYNONYM_SET_NAME_BYTES {
+        name.truncate(kosha_core::MAX_SYNONYM_SET_NAME_BYTES);
+    }
+    name
+}
+
 /// A mapping's `analyzer` name as a `FieldSchema` analyzer chain (and
-/// `stopwords`), resolving `settings.analysis` custom analyzers.
-fn analyzer_chain(name: &str, analysis: &Value) -> Result<Map<String, Value>, Unsupported> {
+/// `stopwords`), resolving `settings.analysis` custom analyzers. Inline
+/// `synonym` / `synonym_graph` filters populate `inline_synonyms` keyed by
+/// their generated `_es_{index}_{filter}` set name (#947).
+fn analyzer_chain(
+    name: &str,
+    analysis: &Value,
+    index: &str,
+    inline_synonyms: &mut InlineSynonymSets,
+) -> Result<Map<String, Value>, Unsupported> {
     let mut out = Map::new();
     let Some(custom) = analysis.get("analyzer").and_then(|a| a.get(name)) else {
         out.insert(
@@ -265,6 +294,68 @@ fn analyzer_chain(name: &str, analysis: &Value) -> Result<Map<String, Value>, Un
                 };
                 chain.push(json!(encoded));
             }
+            "synonym" | "synonym_graph" => {
+                let Some(s) = spec.and_then(Value::as_object) else {
+                    return Err(Unsupported::new(format!(
+                        "token filter '{f}': synonym filter requires 'synonyms' or 'synonyms_set'"
+                    )));
+                };
+                let mut extra: Vec<&String> = s
+                    .keys()
+                    .filter(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "type"
+                                | "synonyms"
+                                | "synonyms_set"
+                                | "lenient"
+                                | "updateable"
+                                | "expand"
+                        )
+                    })
+                    .collect();
+                if !extra.is_empty() {
+                    extra.sort();
+                    return Err(Unsupported::new(format!(
+                        "token filter '{f}' option(s) {extra:?}"
+                    )));
+                }
+                if s.get("expand").and_then(Value::as_bool) == Some(false) {
+                    return Err(Unsupported::new(format!(
+                        "token filter '{f}' option expand=false (use explicit 'a, b => a' rules)"
+                    )));
+                }
+                if let Some(set_name) = s.get("synonyms_set").and_then(Value::as_str) {
+                    if let Err(err) = kosha_core::synonyms::validate_synonym_set_name(set_name) {
+                        return Err(Unsupported::new(format!(
+                            "token filter '{f}' invalid synonyms_set: {err}"
+                        )));
+                    }
+                    chain.push(json!(format!("synonym:{set_name}")));
+                } else if let Some(arr) = s.get("synonyms").and_then(Value::as_array) {
+                    let mut rules = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(line) = item.as_str() else {
+                            return Err(Unsupported::new(format!(
+                                "token filter '{f}': 'synonyms' entries must be strings"
+                            )));
+                        };
+                        rules.push(line.to_string());
+                    }
+                    if let Err(err) = kosha_core::synonyms::parse_solr_rules(&rules) {
+                        return Err(Unsupported::new(format!(
+                            "token filter '{f}': invalid synonym rules: {err}"
+                        )));
+                    }
+                    let set_name = inline_synonym_set_name(index, &f);
+                    inline_synonyms.insert(set_name.clone(), rules);
+                    chain.push(json!(format!("synonym:{set_name}")));
+                } else {
+                    return Err(Unsupported::new(format!(
+                        "token filter '{f}': synonym filter requires 'synonyms' or 'synonyms_set'"
+                    )));
+                }
+            }
             _ => return Err(Unsupported::new(format!("token filter '{f}'"))),
         }
     }
@@ -347,10 +438,22 @@ fn settings_dynamic_mapping(settings: &Value) -> Option<String> {
 
 /// `NamespaceSchema` for the plain fields of an OpenSearch `mappings`;
 /// `None` when nothing translates.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn schema_from_mappings(
     mappings: Option<&Value>,
     settings: Option<&Value>,
 ) -> Result<Option<Value>, Unsupported> {
+    schema_from_mappings_with_synonyms("default", mappings, settings).map(|(schema, _)| schema)
+}
+
+/// Like [`schema_from_mappings`], also returning any inline `synonym` /
+/// `synonym_graph` filter rules to upsert as tenant synonym sets
+/// `_es_{index}_{filter}` before creating the namespace (#947).
+pub(crate) fn schema_from_mappings_with_synonyms(
+    index: &str,
+    mappings: Option<&Value>,
+    settings: Option<&Value>,
+) -> Result<(Option<Value>, InlineSynonymSets), Unsupported> {
     let null = Value::Null;
     let settings = settings.unwrap_or(&null);
     let analysis = settings
@@ -359,6 +462,7 @@ pub(crate) fn schema_from_mappings(
         .unwrap_or(&null);
     let total_fields_limit = settings_total_fields_limit(settings);
     let dynamic_mapping = settings_dynamic_mapping(settings);
+    let mut inline_synonyms: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let properties = mappings
         .and_then(|m| m.get("properties"))
         .and_then(Value::as_object);
@@ -394,8 +498,21 @@ pub(crate) fn schema_from_mappings(
                 .map(|_| "default")
         });
         if let (Some("FIELD_TYPE_TEXT"), Some(analyzer)) = (Some(field_type), analyzer) {
-            for (k, v) in analyzer_chain(analyzer, analysis)? {
+            for (k, v) in analyzer_chain(analyzer, analysis, index, &mut inline_synonyms)? {
                 field[k] = v;
+            }
+        }
+        if field_type == "FIELD_TYPE_TEXT" {
+            if let Some(search_analyzer) = spec.get("search_analyzer").and_then(Value::as_str) {
+                for (k, v) in
+                    analyzer_chain(search_analyzer, analysis, index, &mut inline_synonyms)?
+                {
+                    match k.as_str() {
+                        "analyzer" => field["search_analyzer"] = v,
+                        "stopwords" => field["search_stopwords"] = v,
+                        _ => {}
+                    }
+                }
             }
         }
         fields.insert(name.clone(), field);
@@ -410,8 +527,42 @@ pub(crate) fn schema_from_mappings(
             }
         }
     }
-    if fields.is_empty() && total_fields_limit.is_none() && dynamic_mapping.is_none() {
-        return Ok(None);
+    let default_search = if analysis
+        .get("analyzer")
+        .and_then(|a| a.get("default_search"))
+        .is_some()
+    {
+        Some(analyzer_chain(
+            "default_search",
+            analysis,
+            index,
+            &mut inline_synonyms,
+        )?)
+    } else {
+        None
+    };
+    let default_index = if fields.is_empty()
+        && analysis
+            .get("analyzer")
+            .and_then(|a| a.get("default"))
+            .is_some()
+    {
+        Some(analyzer_chain(
+            "default",
+            analysis,
+            index,
+            &mut inline_synonyms,
+        )?)
+    } else {
+        None
+    };
+    if fields.is_empty()
+        && total_fields_limit.is_none()
+        && dynamic_mapping.is_none()
+        && default_search.is_none()
+        && default_index.is_none()
+    {
+        return Ok((None, inline_synonyms));
     }
     let mut out = Map::new();
     out.insert("fields".into(), Value::Object(fields));
@@ -421,7 +572,23 @@ pub(crate) fn schema_from_mappings(
     if let Some(mode) = dynamic_mapping {
         out.insert("dynamic_mapping".into(), json!(mode));
     }
-    Ok(Some(Value::Object(out)))
+    if let Some(def) = default_index {
+        if let Some(a) = def.get("analyzer") {
+            out.insert("default_analyzer".into(), a.clone());
+        }
+        if let Some(sw) = def.get("stopwords") {
+            out.insert("default_stopwords".into(), sw.clone());
+        }
+    }
+    if let Some(def_s) = default_search {
+        if let Some(a) = def_s.get("analyzer") {
+            out.insert("default_search_analyzer".into(), a.clone());
+        }
+        if let Some(sw) = def_s.get("stopwords") {
+            out.insert("default_search_stopwords".into(), sw.clone());
+        }
+    }
+    Ok((Some(Value::Object(out)), inline_synonyms))
 }
 
 /// OpenSearch `properties` for exactly the fields a schema declares.
@@ -449,6 +616,21 @@ pub(crate) fn properties(schema: &Value) -> Map<String, Value> {
                 .find(|(_, c)| c.iter().map(|s| json!(s)).collect::<Vec<_>>() == chain)
                 .map(|(n, _)| json!(n));
             entry.insert("analyzer".into(), named.unwrap_or_else(|| chain[0].clone()));
+        }
+        let search_chain = field
+            .get("search_analyzer")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if es == Some("text") && !search_chain.is_empty() {
+            let named = BUILTIN_ANALYZERS
+                .iter()
+                .find(|(_, c)| c.iter().map(|s| json!(s)).collect::<Vec<_>>() == search_chain)
+                .map(|(n, _)| json!(n));
+            entry.insert(
+                "search_analyzer".into(),
+                named.unwrap_or_else(|| search_chain[0].clone()),
+            );
         }
         props.insert(name.clone(), Value::Object(entry));
     }
@@ -486,7 +668,25 @@ fn settings(index: &str) -> Value {
 
 pub(crate) fn create(index: &str, body: &Value, tenant: &str, state: &AppState) -> Done {
     let mut request = json!({"namespace": index});
-    if let Some(schema) = schema_from_mappings(body.get("mappings"), body.get("settings"))? {
+    let (schema, inline_synonyms) =
+        schema_from_mappings_with_synonyms(index, body.get("mappings"), body.get("settings"))?;
+    if !inline_synonyms.is_empty() && exists(index, tenant, state) == 200 {
+        return Err(OsError {
+            status: 400,
+            kind: "resource_already_exists_exception",
+            reason: format!("index [{index}] already exists"),
+        });
+    }
+    for (set_name, rules) in &inline_synonyms {
+        crate::synonyms::upsert_synonym_set(state, tenant, set_name, rules.clone()).map_err(
+            |e| OsError {
+                status: 400,
+                kind: "illegal_argument_exception",
+                reason: e.to_string(),
+            },
+        )?;
+    }
+    if let Some(schema) = schema {
         request["schema"] = schema;
     }
     match native(&crate::handle_create_namespace(

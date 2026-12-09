@@ -311,6 +311,25 @@ pub(crate) static ROUTES: &[Route] = &[
         "KoshaService_DownloadExport",
         Read,
     ),
+    public(
+        "PUT",
+        "/v1/synonyms/{name}",
+        "KoshaService_PutSynonymSet",
+        Write,
+    ),
+    public("GET", "/v1/synonyms", "KoshaService_ListSynonymSets", Read),
+    public(
+        "GET",
+        "/v1/synonyms/{name}",
+        "KoshaService_GetSynonymSet",
+        Read,
+    ),
+    public(
+        "DELETE",
+        "/v1/synonyms/{name}",
+        "KoshaService_DeleteSynonymSet",
+        Write,
+    ),
     // ── Admin: proto/kosha/v1/admin.proto `AdminService` ───────────────────
     admin("GET", "/v1/stats", "AdminService_GetServerStats", Read),
     admin(
@@ -739,6 +758,7 @@ mod tests {
         ("POST /v1/namespaces/docs/documents HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/search HTTP/1.1", false, true),
         ("POST /v1/namespaces/docs/msearch HTTP/1.1", false, true),
+        ("POST /v1/namespaces/docs/complete HTTP/1.1", false, true),
         ("POST /v1/namespaces/docs/read HTTP/1.1", false, true),
         ("POST /v1/namespaces/docs/exists HTTP/1.1", true, false),
         ("POST /v1/namespaces/docs/flush HTTP/1.1", true, false),
@@ -880,6 +900,10 @@ mod tests {
             false,
             false,
         ),
+        ("PUT /v1/synonyms/dishes HTTP/1.1", true, false),
+        ("GET /v1/synonyms HTTP/1.1", false, false),
+        ("GET /v1/synonyms/dishes HTTP/1.1", false, false),
+        ("DELETE /v1/synonyms/dishes HTTP/1.1", true, false),
         ("POST /v1/admin/billing/dunning HTTP/1.1", true, false),
         (
             "POST /v1/admin/billing/catalog/reload HTTP/1.1",

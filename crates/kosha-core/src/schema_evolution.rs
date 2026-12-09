@@ -131,6 +131,15 @@ fn analysis_of(field: Option<&FieldSchema>) -> (Vec<String>, Option<Vec<String>>
     })
 }
 
+fn search_analysis_of(field: Option<&FieldSchema>) -> (Vec<String>, Option<Vec<String>>) {
+    field.map_or((Vec::new(), None), |f| {
+        (
+            f.search_analyzer.clone(),
+            f.search_stopwords.clone().filter(|w| !w.is_empty()),
+        )
+    })
+}
+
 fn refuse(field: &str, rule: &'static str, what: String) -> SchemaChangeError {
     SchemaChangeError {
         field: field.to_string(),
@@ -233,6 +242,7 @@ pub fn check(
                 // `"FIELD_TYPE_FLOAT"`, an absent flag and `true`).
                 let same = before.embedding == after.embedding
                     && analysis_of(Some(before)) == analysis_of(Some(after))
+                    && search_analysis_of(Some(before)) == search_analysis_of(Some(after))
                     && declarative_of(before) == declarative_of(after)
                     && old.store_only(name) == new.store_only(name);
                 if before == after || same {
@@ -266,6 +276,13 @@ pub fn check(
                         effect: "new segments use the new chain; existing segments answer \
                                  with the chain they recorded until compaction re-analyzes \
                                  them (POST /v1/admin/compact-namespace) or a reindex",
+                    });
+                }
+                if search_analysis_of(Some(before)) != search_analysis_of(Some(after)) {
+                    changes.push(SchemaChange {
+                        field: name.clone(),
+                        change: "search_analyzer_changed",
+                        effect: "applies to searches immediately",
                     });
                 }
                 if old.store_only(name) != new.store_only(name) {
@@ -305,6 +322,15 @@ pub fn check(
             effect: "new segments use the new default chain; existing segments answer with \
                      the chain they recorded until compaction re-analyzes them \
                      (POST /v1/admin/compact-namespace) or a reindex",
+        });
+    }
+    let old_default_search = (&old.default_search_analyzer, &old.default_search_stopwords);
+    let new_default_search = (&new.default_search_analyzer, &new.default_search_stopwords);
+    if old_default_search != new_default_search {
+        changes.push(SchemaChange {
+            field: "*".into(),
+            change: "search_analyzer_changed",
+            effect: "applies to searches immediately",
         });
     }
     if old.default_operator != new.default_operator {

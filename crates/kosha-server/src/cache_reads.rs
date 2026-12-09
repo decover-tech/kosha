@@ -307,7 +307,15 @@ impl AppState {
                     .and_then(|footer| footer.analysis.clone())
             })
             .collect();
-        let analysis = kosha_query::QueryAnalysis::new(query);
+        let analysis_cfg = manifest.schema.as_ref().and_then(|s| s.resolve().ok());
+        let resolved_syns =
+            crate::synonyms::resolve_for_schema(self, ns, manifest.schema.as_ref(), false)
+                .unwrap_or_default();
+        let analysis = kosha_query::QueryAnalysis::new_with_analysis(
+            query,
+            analysis_cfg.as_ref(),
+            &resolved_syns,
+        );
         Some(posting_blob_files_for_query(
             query,
             &analysis,
