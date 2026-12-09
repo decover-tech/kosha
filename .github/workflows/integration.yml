@@ -33,6 +33,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Reset Docker state left by earlier jobs
+        run: scripts/ci/docker_reset.sh
+
       - name: Start stack
         run: $COMPOSE up --build -d
 

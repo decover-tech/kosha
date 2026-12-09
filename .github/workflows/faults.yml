@@ -44,6 +44,9 @@ jobs:
           python3 scripts/faults/run_faults.py --self-test
           python3 scripts/soak/soak.py --self-test
 
+      - name: Reset Docker state left by earlier jobs
+        run: scripts/ci/docker_reset.sh
+
       - name: Start stack
         run: $COMPOSE up --build -d
 
